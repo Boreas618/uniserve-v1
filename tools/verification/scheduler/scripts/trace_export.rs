@@ -1,4 +1,4 @@
-use hlse_core::executor::{BatchSeq, Position, Rank, Sequencer, Unit, Word, merge};
+use hlse_core::executor::{BatchSeq, Position, Rank, Sequencer, Unit, Watermark, merge};
 
 fn json_batches(batches: &[Batch]) -> String {
     let items: Vec<String> = batches
@@ -77,7 +77,7 @@ fn json_run(run: &Run) -> String {
 
 /// A scripted run of the executor's parties for one group of two ranks, as the engine runs them
 /// (`Sequencer` on the route, a `Rank` per worker thread, `merge` of a release's stamps, the
-/// `Word` under `Sequences`), recorded as a behaviour of `KvExecutor.tla`: every event names the
+/// `Watermark` under `Sequences`), recorded as a behaviour of `KvExecutor.tla`: every event names the
 /// action and its parameters with the parties' values after it (`nbatch`, how many table jobs
 /// each rank applied, each rank's `launched` and `done`, what each rank reported, `ended`, and the
 /// `word`), which `trace.py` makes TLC check against `KvExecutor!Next` and `ExecutorSafety`. The
@@ -89,7 +89,7 @@ fn json_run(run: &Run) -> String {
 struct GroupTrace {
     sequencer: Sequencer,
     ranks: Vec<Rank>,
-    word: Word,
+    word: Watermark,
     /// Per rank, what it last reported to the word (`ended`).
     reported: Vec<BatchSeq>,
     /// Per release handed (by its stamp job's index among the table jobs), each rank's stamp.
@@ -121,7 +121,7 @@ impl GroupTrace {
         Self {
             sequencer: Sequencer::new(),
             ranks: vec![Rank::new(), Rank::new()],
-            word: Word::new(2),
+            word: Watermark::new(2),
             reported: vec![0, 0],
             stamps: BTreeMap::new(),
             releases: BTreeMap::new(),

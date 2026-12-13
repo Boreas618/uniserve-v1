@@ -19,7 +19,7 @@ use hlse_core::device_storage::{
     DeviceStorage, Done as DsDone, GetMode, Input as DsInput, Output as DsOutput, ProcIdentity,
     Put, Refusal, TensorAccess,
 };
-use hlse_core::executor::{Rank, Sequencer, Word, merge};
+use hlse_core::executor::{Rank, Sequencer, Watermark, merge};
 use hlse_core::fault::{GroupId, RequestId};
 use hlse_core::handles::{Access, Extent, Handles};
 use hlse_core::ledger::Term;
@@ -410,7 +410,7 @@ fn fault_injection_preserves_contexts_requests_connections_and_executor() {
     let mut sequencer = Sequencer::new();
     let first = sequencer.hand().unwrap();
     let mut ranks = [Rank::new(), Rank::new()];
-    let mut word = Word::new(2);
+    let mut word = Watermark::new(2);
     for rank in &mut ranks {
         assert!(rank.launch(first));
     }

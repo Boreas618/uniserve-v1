@@ -86,7 +86,7 @@ impl Interface for dyn Architecture {
             // sampling, following, draft, draft_rows], contexts, requests, workspace) -> the
             // outputs, whose tensors the base holds from here on.
             methods::FORWARD => {
-                type Lent = (
+                type DecodedArgs = (
                     u64,
                     String,
                     u32,
@@ -95,7 +95,7 @@ impl Interface for dyn Architecture {
                     Vec<Request>,
                     Vec<(String, u32)>,
                 );
-                let (model, function, id, inputs, contexts, requests, workspace): Lent =
+                let (model, function, id, inputs, contexts, requests, workspace): DecodedArgs =
                     abi::decode(input)?;
                 let workspace: Vec<(String, Tensor)> = workspace
                     .into_iter()
@@ -201,17 +201,17 @@ pub(crate) fn next_guest_handle() -> u64 {
     NEXT_GUEST_HANDLE.fetch_add(1, Ordering::Relaxed)
 }
 
-struct Typed<M> {
+struct ErasedModel<M> {
     models: Vec<(u64, M)>,
 }
 
-impl<M> Typed<M> {
+impl<M> ErasedModel<M> {
     const fn new() -> Self {
         Self { models: Vec::new() }
     }
 }
 
-impl<M: Model> Typed<M> {
+impl<M: Model> ErasedModel<M> {
     fn model(&self, handle: u64) -> Result<&M> {
         self.models
             .iter()
@@ -220,7 +220,7 @@ impl<M: Model> Typed<M> {
     }
 }
 
-impl<M: Model> Architecture for Typed<M> {
+impl<M: Model> Architecture for ErasedModel<M> {
     fn blocks(&self, checkpoint: &Checkpoint) -> Result<Vec<Block>> {
         M::blocks(checkpoint)
     }
@@ -308,11 +308,11 @@ pub mod model {
     #[cfg(not(hlse_slice = "device"))]
     use crate::processor::{self, Processing};
 
-    use super::{Architecture, Typed};
+    use super::{Architecture, ErasedModel};
 
     /// Registers the model `M` for checkpoints whose `config.json` states `architecture`.
     pub fn register<M: Model>(architecture: &str) {
-        interface::register::<dyn Architecture>(architecture, Box::new(Typed::<M>::new()));
+        interface::register::<dyn Architecture>(architecture, Box::new(ErasedModel::<M>::new()));
     }
 
     /// Registers the model `M` together with its companion request processor `P` for
@@ -329,7 +329,7 @@ pub mod model {
         {
             interface::register::<dyn Processing>(
                 architecture,
-                Box::new(processor::Typed::<P>::new()),
+                Box::new(processor::ErasedProcessor::<P>::new()),
             );
         }
         #[cfg(hlse_slice = "device")]
@@ -487,7 +487,7 @@ mod tests {
 
     #[test]
     fn forward_with_unbound_ids_does_not_query_handle_zero() {
-        let mut arch = Typed::<DummyModel>::new();
+        let mut arch = ErasedModel::<DummyModel>::new();
         let open_input = abi::encode(&(0u32, DeviceMesh::WHOLE)).unwrap();
         let open_reply =
             <dyn Architecture as Interface>::dispatch(&mut arch, 0, &open_input).unwrap();
@@ -512,8 +512,8 @@ mod tests {
 
     #[test]
     fn handle_from_another_architecture_is_refused_safely() {
-        let mut first = Typed::<DummyModel>::new();
-        let second = Typed::<DummyModel>::new();
+        let mut first = ErasedModel::<DummyModel>::new();
+        let second = ErasedModel::<DummyModel>::new();
         let open_input = abi::encode(&(0u32, DeviceMesh::WHOLE)).unwrap();
         let open_reply =
             <dyn Architecture as Interface>::dispatch(&mut first, 0, &open_input).unwrap();

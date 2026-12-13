@@ -9,7 +9,7 @@
 use std::os::unix::fs::PermissionsExt as _;
 use std::time::Duration;
 
-use builder::child::{Outcome, Sink};
+use builder::child::{ChildExit, Sink};
 
 /// cargo run by the base reads no configuration from the directories above a toolchain child's
 /// scratch directory: the host's temporary directory, where any user may write a `.cargo`
@@ -59,7 +59,7 @@ fn cargo_runs_no_wrapper_a_configuration_above_its_scratch_directory_names() {
         .run()
         .unwrap();
     assert!(
-        matches!(finished.outcome, Outcome::Exited(status) if status.success()),
+        matches!(finished.outcome, ChildExit::Exited(status) if status.success()),
         "{:?}: {}",
         finished.outcome,
         String::from_utf8_lossy(&finished.stderr)

@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use proto::process::{Described, Reply, reply};
 
-use super::supervisor::Asker;
+use super::supervisor::Requester;
 
 /// How long a description's process may run: opening the target's model on the meta device for
 /// each of the host's ranks and reading the host's weights manifests, without any device memory
@@ -30,7 +30,7 @@ pub(crate) const BOUND: Duration = Duration::from_secs(600);
 /// The descriptions running on this node and the replies of those that ended.
 #[derive(Default)]
 pub(crate) struct Descriptions {
-    ended: Arc<Mutex<Vec<(Asker, Reply)>>>,
+    ended: Arc<Mutex<Vec<(Requester, Reply)>>>,
     /// The socket pair a description's thread wakes the service through as it ends: the end the
     /// service polls, and the end the threads write, made with the first description.
     wake: Option<(UnixStream, Arc<UnixStream>)>,
@@ -47,7 +47,7 @@ impl Descriptions {
     pub(crate) fn start(
         &mut self,
         image: &std::path::Path,
-        (asker, id): (Asker, u64),
+        (asker, id): (Requester, u64),
         describing: &proto::config::Describing,
     ) -> Result<(), String> {
         let input = serde_json::to_vec(describing)
@@ -118,7 +118,7 @@ impl Descriptions {
     }
 
     /// The replies of the descriptions that ended since the last call, each with its asker.
-    pub(crate) fn ended(&self) -> Vec<(Asker, Reply)> {
+    pub(crate) fn ended(&self) -> Vec<(Requester, Reply)> {
         if let Some((polled, _)) = &self.wake {
             let mut drained = [0_u8; 64];
             while matches!((&*polled).read(&mut drained), Ok(read) if read > 0) {}

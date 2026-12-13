@@ -32,10 +32,21 @@ impl Updater {
                 spec_held_proven(pre, self.spec_view()),
             decreases events@.len() - e,
         {
-            if let EngineEvent::Exit { launch, .. } = &events[e] {
-                let ghost before = self.spec_view();
-                self.prove_held(*launch);
-                proof { lemma_held_proven_trans(pre, before, self.spec_view()); }
+            match &events[e] {
+                EngineEvent::Exit { host, launch, .. } => {
+                    let ghost before = self.spec_view();
+                    self.settle_releasing_commit(host.as_str(), *launch, None);
+                    self.prove_held(*launch);
+                    proof { lemma_held_proven_trans(pre, before, self.spec_view()); }
+                }
+                EngineEvent::Report {
+                    host,
+                    launch,
+                    report: EngineReport::Committed { update },
+                } => {
+                    self.settle_releasing_commit(host.as_str(), *launch, Some(*update));
+                }
+                _ => {}
             }
             e = e + 1;
         }
@@ -1195,7 +1206,7 @@ impl Updater {
     /// Whether the targets of launches `targets` may keep serving the replica whose previous
     /// engine did not start again: there is one at least, the targets are not draining yet, and
     /// each is a target of the update that has not left, ended, or been lost.
-    fn serve_on(t: &EpochTrial, targets: &[u64]) -> bool {
+    fn serve_on(t: &EpochUpdate, targets: &[u64]) -> bool {
         if targets.len() == 0 || t.targets_draining {
             return false;
         }

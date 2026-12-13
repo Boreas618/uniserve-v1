@@ -120,14 +120,14 @@ fn smallest(ended: &Vec<BatchSeq>) -> (res: BatchSeq)
 
 /// The completed word of one worker group (module documentation).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Word {
+pub struct Watermark {
     /// Per reporter, the number it last stated ended. Each only rises.
     ended: Vec<BatchSeq>,
     /// The group's word: never above any reporter's number, and only rising.
     word: BatchSeq,
 }
 
-impl Word {
+impl Watermark {
     /// Per reporter, the number it last stated ended (`KvExecutor.tla`'s `ended`).
     pub closed spec fn ended_view(&self) -> Seq<BatchSeq> {
         self.ended@
@@ -152,8 +152,8 @@ impl Word {
     /// `res` tells whether the reporter's number rose, and the word it rose to. A reporter the
     /// word does not count changes nothing.
     pub open spec fn spec_report(
-        pre: Word,
-        post: Word,
+        pre: Watermark,
+        post: Watermark,
         reporter: usize,
         seq: BatchSeq,
         res: (bool, Option<BatchSeq>),
@@ -189,7 +189,7 @@ impl Word {
             forall|r: int| 0 <= r < reporters ==> #[trigger] res.ended_view()[r] == 0,
     {
         #[cfg(not(verus_keep_ghost))]
-        assert!(reporters >= 1, "Word requires at least one reporter");
+        assert!(reporters >= 1, "Watermark requires at least one reporter");
 
         let mut ended: Vec<BatchSeq> = Vec::with_capacity(reporters);
         while ended.len() < reporters
@@ -222,7 +222,7 @@ impl Word {
         self.word
     }
 
-    /// Reporter `reporter` states its jobs ended up to `seq` ([`Word::spec_report`]): returns
+    /// Reporter `reporter` states its jobs ended up to `seq` ([`Watermark::spec_report`]): returns
     /// whether its number rose, and the word it raised.
     pub fn report(&mut self, reporter: usize, seq: BatchSeq) -> (res: (bool, Option<BatchSeq>))
         requires

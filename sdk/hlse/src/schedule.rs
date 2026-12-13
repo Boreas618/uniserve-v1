@@ -380,12 +380,12 @@ pub fn reclaim<'s, B: Ord, R: Ord>(
 
 /// The picks of one decision's candidates of one kind, by their position in the order the
 /// candidates crossed the module boundary: what a stub turns an answer's positions back into.
-type Lent<'s, T> = Vec<Option<Pick<'s, T>>>;
+type CandidatePool<'s, T> = Vec<Option<Pick<'s, T>>>;
 
 /// A step's batches cross the boundary as each batch's group and each work's request by their
 /// candidates' positions.
 impl<'s> Answer<'s> for Vec<Batch<'s>> {
-    type Lent = (Lent<'s, Request>, Lent<'s, Group>);
+    type Candidates = (CandidatePool<'s, Request>, CandidatePool<'s, Group>);
     type Wire = Vec<(u32, Vec<(u32, NonZeroU32)>)>;
 
     fn encode(self, brand: &Brand<'s>) -> Self::Wire {
@@ -401,7 +401,7 @@ impl<'s> Answer<'s> for Vec<Batch<'s>> {
             .collect()
     }
 
-    fn decode(wire: Self::Wire, (requests, groups): &mut Self::Lent) -> Result<Self> {
+    fn decode(wire: Self::Wire, (requests, groups): &mut Self::Candidates) -> Result<Self> {
         wire.into_iter()
             .map(|(group, work)| {
                 let group = interface::picked(groups, group)?;
@@ -423,7 +423,7 @@ impl<'s> Answer<'s> for Vec<Batch<'s>> {
 /// Victims cross the boundary by their candidates' positions: `Ok` a request's, `Err` a
 /// block's.
 impl<'s> Answer<'s> for Vec<Victim<'s>> {
-    type Lent = (Lent<'s, Request>, Lent<'s, Block>);
+    type Candidates = (CandidatePool<'s, Request>, CandidatePool<'s, Block>);
     type Wire = Vec<std::result::Result<u32, u32>>;
 
     fn encode(self, brand: &Brand<'s>) -> Self::Wire {
@@ -435,7 +435,7 @@ impl<'s> Answer<'s> for Vec<Victim<'s>> {
             .collect()
     }
 
-    fn decode(wire: Self::Wire, (requests, blocks): &mut Self::Lent) -> Result<Self> {
+    fn decode(wire: Self::Wire, (requests, blocks): &mut Self::Candidates) -> Result<Self> {
         wire.into_iter()
             .map(|victim| match victim {
                 Ok(request) => interface::picked(requests, request).map(Victim::Request),
@@ -447,7 +447,7 @@ impl<'s> Answer<'s> for Vec<Victim<'s>> {
 
 /// Rejected requests cross the boundary by their candidates' positions.
 impl<'s> Answer<'s> for Vec<Pick<'s, Request>> {
-    type Lent = (Lent<'s, Request>,);
+    type Candidates = (CandidatePool<'s, Request>,);
     type Wire = Vec<u32>;
 
     fn encode(self, brand: &Brand<'s>) -> Self::Wire {
@@ -456,7 +456,7 @@ impl<'s> Answer<'s> for Vec<Pick<'s, Request>> {
             .collect()
     }
 
-    fn decode(wire: Self::Wire, (requests,): &mut Self::Lent) -> Result<Self> {
+    fn decode(wire: Self::Wire, (requests,): &mut Self::Candidates) -> Result<Self> {
         wire.into_iter()
             .map(|request| interface::picked(requests, request))
             .collect()

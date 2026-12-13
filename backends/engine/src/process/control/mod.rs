@@ -64,6 +64,8 @@ use crate::executor::peers::Liveness;
 use crate::scheduler::Output;
 
 use daemon::connect;
+use hlse_core::Machine as _;
+use hlse_core::epoch::{EpochControl, EpochInput, EpochOutput};
 use host::CancelSignal;
 use jobs::{FnJob, Job, JobQueue, Lane, OperatedJob, SilentJob, pool_thread_counts};
 use lifecycle::Lifecycle;
@@ -525,7 +527,10 @@ pub(crate) struct EpochLoop {
     /// pools, and completion channel watched by `EpochLoop::serve`.
     pub(in crate::process) jobs: JobQueue,
     pub(in crate::process) launch: EngineArgs,
-    pub(in crate::process) lifecycle: Lifecycle,
+    /// Verified control state machine owning lifecycle, generation/program update state,
+    /// promotion/drain generation gating, KV growth coordination, predecessor relist tracking,
+    /// and prepared-expert byte accounting.
+    pub(in crate::process) control: EpochControl,
     /// The started epoch; `None` while starting.
     pub(in crate::process) engine: Option<Engine>,
     /// Shared peer-link liveness tracker installed before startup begins so peer disconnects during
@@ -654,7 +659,7 @@ impl EpochLoop {
             inbox,
             jobs,
             launch,
-            lifecycle: Lifecycle::Starting,
+            control: EpochControl::new(),
             engine: None,
             peer_liveness,
             links,
@@ -678,6 +683,54 @@ impl EpochLoop {
             start_done: None,
             announced_handler_metadata: 0,
         })
+    }
+
+    /// Applies `input` to the verified [`EpochControl`] state machine and drains its directives.
+    pub(in crate::process) fn step_control(&mut self, input: EpochInput) -> Vec<EpochOutput> {
+        self.control.take(input);
+        hlse_core::machine::drain(&mut self.control)
+    }
+
+    /// Drives `self.control` legitimately into [`Lifecycle::Serving`] for unit tests.
+    #[cfg(test)]
+    pub(in crate::process) fn enter_serving_for_test(&mut self) {
+        let outputs = self.step_control(EpochInput::BeginOpenAdmission);
+        let promote_gen = outputs
+            .into_iter()
+            .find_map(|out| match out {
+                EpochOutput::OpenAdmission { promote_gen, .. } => Some(promote_gen),
+                _ => None,
+            })
+            .expect("BeginOpenAdmission emits OpenAdmission");
+        let _ = self.step_control(EpochInput::AdmissionOpened {
+            promote_gen,
+            ok: true,
+        });
+        assert_eq!(self.control.lifecycle(), Lifecycle::Serving);
+    }
+
+    /// Drives `self.control` legitimately into [`Lifecycle::Parked`] for unit tests.
+    #[cfg(test)]
+    pub(in crate::process) fn enter_parked_for_test(&mut self) {
+        let _ = self.step_control(EpochInput::Park);
+        assert_eq!(self.control.lifecycle(), Lifecycle::Parked);
+    }
+
+    /// Drives `self.control` legitimately into [`Lifecycle::Draining`] for unit tests and returns
+    /// the active `drain_gen`.
+    #[cfg(test)]
+    pub(in crate::process) fn enter_draining_for_test(&mut self, epoch: u64) -> u64 {
+        if self.control.lifecycle() == Lifecycle::Starting {
+            self.enter_serving_for_test();
+        }
+        let outputs = self.step_control(EpochInput::Drain { epoch });
+        outputs
+            .into_iter()
+            .find_map(|out| match out {
+                EpochOutput::StartDrain { drain_gen, .. } => Some(drain_gen),
+                _ => None,
+            })
+            .expect("Drain from Serving emits StartDrain")
     }
 
     /// Returns `true` when either no resident host runtime is bound to this epoch or the bound
@@ -805,7 +858,7 @@ impl EpochLoop {
         self.start_handle = Some(start_handle);
         self.start_done = Some(start_done_rx);
         for command in filed {
-            self.command(background, command);
+            self.command(command);
         }
 
         // Clone static channel handles and pre-allocate select/watchdog buffers once outside the
@@ -847,7 +900,7 @@ impl EpochLoop {
                         match ready.recv(&inbox) {
                             Ok(input) => {
                                 let work = account::Work::input(&input);
-                                self.input(background, input);
+                                self.input(input);
                                 work
                             }
                             Err(_) => account::Work::closed("input"),
@@ -866,7 +919,7 @@ impl EpochLoop {
                         match ready.recv(&outputs[scheduler]) {
                             Ok(output) => {
                                 let work = account::Work::output(&output);
-                                self.output(background, scheduler, output);
+                                self.output(scheduler, output);
                                 work
                             }
                             Err(_) => {
@@ -895,7 +948,7 @@ impl EpochLoop {
     }
 
     /// Applies one input of the inbox.
-    pub(in crate::process) fn input(&mut self, background: &Background, input: Input) {
+    pub(in crate::process) fn input(&mut self, input: Input) {
         match input {
             Input::Frame(front, frame, media) => match frame.kind {
                 Some(wire::to_engine::Kind::Submit(submit)) => self.submit(front, submit, media),
@@ -937,7 +990,7 @@ impl EpochLoop {
             }
             Input::Command(link, Some(command)) => {
                 if link == self.links.process_link {
-                    self.command(background, *command);
+                    self.command(*command);
                 }
             }
             Input::Command(link, None) => {
@@ -955,7 +1008,7 @@ impl EpochLoop {
             }
             Input::Faulted(rank) => self.faulted(rank),
             Input::StartProgress(stage) => {
-                if self.lifecycle == Lifecycle::Starting {
+                if self.control.lifecycle() == Lifecycle::Starting {
                     self.start_stage = stage;
                     self.report_start_progress(Instant::now());
                 }
@@ -988,7 +1041,7 @@ impl EpochLoop {
                 // `MainProcessResponse::Closing` while this scheduler epoch was already drained
                 // (`Parked`) with every request front closed, awaiting its own `StopEpoch`.
                 if liveness.peer_closed_in_order()
-                    && self.lifecycle == Lifecycle::Parked
+                    && self.control.lifecycle() == Lifecycle::Parked
                     && self.links.all_fronts_closed()
                 {
                     tracing::info!(
@@ -1010,7 +1063,7 @@ impl EpochLoop {
                 let fault =
                     lifecycle::fault(proto::process::FaultKind::ProcessExit, reason.clone(), None);
                 let full_reason = format!("a main process of this epoch was lost: {reason}");
-                if self.lifecycle != Lifecycle::Serving || peer_closed_in_order {
+                if self.control.lifecycle() != Lifecycle::Serving || peer_closed_in_order {
                     // Peer disconnect outside active serving (for example, during candidate
                     // startup, parked trial, or drain) or an explicit orderly peer close is not a
                     // device hardware fault: fail without marking `sticky_fault` so this epoch
@@ -1040,12 +1093,7 @@ impl EpochLoop {
     }
 
     /// Applies one output of scheduler `scheduler`.
-    pub(in crate::process) fn output(
-        &mut self,
-        background: &Background,
-        scheduler: usize,
-        output: Output,
-    ) {
+    pub(in crate::process) fn output(&mut self, scheduler: usize, output: Output) {
         match output {
             Output::Events(events) => self.events(events),
             Output::FollowReady {
@@ -1055,10 +1103,10 @@ impl EpochLoop {
             } => self.follow_ready(request, session, owner),
             Output::Stats(stats) => self.stats(scheduler, stats),
             Output::ScheduleRolledBack(reason) => {
-                self.schedule_rolled_back(background, scheduler, reason);
+                self.schedule_rolled_back(scheduler, reason);
             }
             Output::NumericalFault(batch, requests) => {
-                self.numerical_fault(background, batch, requests)
+                self.numerical_fault(batch, requests)
             }
             Output::Shrunk(region, units) => self.shrunk(region, units),
             Output::ExpandArena {
@@ -1108,12 +1156,12 @@ impl EpochLoop {
     }
 
     /// Applies every output the schedulers have sent, before what arrived after them.
-    pub(in crate::process) fn outputs_sent(&mut self, background: &Background) {
+    pub(in crate::process) fn outputs_sent(&mut self) {
         let mut outputs = Vec::new();
         self.fill_outputs(&mut outputs);
         for (index, outputs) in outputs.into_iter().enumerate() {
             for output in outputs.try_iter() {
-                self.output(background, index, output);
+                self.output(index, output);
             }
         }
     }
@@ -1258,7 +1306,7 @@ impl EpochLoop {
 
         let orderly = ending.is_ok();
         if orderly {
-            self.lifecycle = Lifecycle::Stopped;
+            let _ = self.step_control(EpochInput::Stop);
         }
         // If shutdown or a non-sticky failure arrived while rank startup was still running, wait
         // for the cancelled start thread to unwind its communicators, weights, and accounting
@@ -1545,7 +1593,7 @@ impl EpochLoop {
             }
             Kind::StartExperts(start) => self.start_experts(front, start.id),
             Kind::AbortExperts(abort) => {
-                self.storage.prepared_experts.clear();
+                let _ = self.step_control(EpochInput::ClearPreparedExperts);
                 self.on_ranks(front, abort.id, Ok(RankOperation::AbortExperts));
             }
             Kind::LoadAdapter(load) => {
@@ -1583,14 +1631,18 @@ impl EpochLoop {
             Kind::SetTransfer(set_transfer) => self.set_transfer(front, set_transfer),
             Kind::ResizeCache(resize) => self.resize_cache(front, &resize),
             Kind::CommitExperts(commit) => {
-                self.storage.prepared_experts.clear();
+                let _ = self.step_control(EpochInput::ClearPreparedExperts);
                 let order: BTreeMap<String, Vec<u32>> = commit
                     .order
                     .into_iter()
                     .map(|(module, order)| (module, order.experts))
                     .collect();
-                if let Some(refusal) = self.lifecycle.boundary_refusal() {
-                    return self.operated(front, commit.id, Err(anyhow::anyhow!(refusal)));
+                if self.control.is_boundary_blocked() {
+                    return self.operated(
+                        front,
+                        commit.id,
+                        Err(anyhow::anyhow!(lifecycle::BOUNDARY_REFUSAL)),
+                    );
                 }
                 let Some(engine) = self.engine.as_ref() else {
                     return self.operated(front, commit.id, Err(starting()));
@@ -1608,8 +1660,8 @@ impl EpochLoop {
                 ));
             }
             Kind::FlushCache(_) => {
-                if let Some(refusal) = self.lifecycle.boundary_refusal() {
-                    tracing::warn!(refusal, "a flush is refused");
+                if self.control.is_boundary_blocked() {
+                    tracing::warn!(refusal = lifecycle::BOUNDARY_REFUSAL, "a flush is refused");
                     return;
                 }
                 let Some(engine) = self.engine.as_ref() else {
@@ -1632,8 +1684,12 @@ impl EpochLoop {
         use crate::scheduler::Message;
         use proto::request::RequestId;
 
-        if let Some(refusal) = self.lifecycle.boundary_refusal() {
-            return self.operated(front, req.id, Err(anyhow::anyhow!(refusal)));
+        if self.control.is_boundary_blocked() {
+            return self.operated(
+                front,
+                req.id,
+                Err(anyhow::anyhow!(lifecycle::BOUNDARY_REFUSAL)),
+            );
         }
         let Some(engine) = self.engine.as_ref() else {
             return self.operated(front, req.id, Err(starting()));

@@ -8,11 +8,11 @@ use layers::ops::{Accept, AcceptArgs, KEYS, KvWrite, KvWriteArgs, VALUES};
 use layers::prelude::*;
 use layers::step::{VERIFY, greedy, next_step};
 
-use crate::attention::{Attention, Layout, Lent, MARK, PLANE_FIELDS, PLANES, Rope};
+use crate::attention::{Attention, Lent, MARK, PLANE_FIELDS, PLANES, PlaneMap, Rope};
 use crate::config::Config;
 use crate::dspark::{Captures, Dspark, TARGET_LAYERS};
 use crate::engram::{Engram, EngramPlan, Hashing};
-use crate::hyper::{Connection, NormQuant, Spread, Streams};
+use crate::hyper::{Connection, HcMixes, NormQuant, Streams};
 use crate::kernels::{ENGRAM_LATE_LEAD, is_sm10x};
 use crate::linear::{BlockScaled, Head};
 use crate::moe::Experts;
@@ -53,7 +53,7 @@ struct Block {
 /// Mutable stream state carried between backbone blocks during one forward pass.
 struct StreamCarry {
     h: Option<Tensor>,
-    pre: Option<Spread>,
+    pre: Option<HcMixes>,
     pre_input: Option<NormQuant>,
     final_normalized: Option<Tensor>,
 }
@@ -139,7 +139,7 @@ enum BlockTail<'a> {
 /// input when it computed it (boxed: three tensors and a spread against the final norm's one), or
 /// the final normalized rows.
 enum BlockOut {
-    Streams(Box<(Tensor, Spread, Option<NormQuant>)>),
+    Streams(Box<(Tensor, HcMixes, Option<NormQuant>)>),
     Normalized(Tensor),
 }
 
@@ -154,7 +154,7 @@ impl Block {
     fn forward_attn(
         &self,
         h: &Tensor,
-        pre: (Option<Spread>, Option<NormQuant>),
+        pre: (Option<HcMixes>, Option<NormQuant>),
         engram: EngramInput<'_>,
         streams: &Streams,
         lent: &mut Lent<'_>,
@@ -294,7 +294,7 @@ impl Block {
     fn forward(
         &self,
         h: &Tensor,
-        pre: (Option<Spread>, Option<NormQuant>),
+        pre: (Option<HcMixes>, Option<NormQuant>),
         engram: EngramInput<'_>,
         tail: BlockTail<'_>,
         streams: &Streams,
@@ -313,7 +313,7 @@ pub struct DeepseekV41 {
     norm: RmsNorm,
     head: Head,
     streams: Streams,
-    layout: Layout,
+    layout: PlaneMap,
     rope: Rope,
     dspark: Option<Dspark>,
     /// Whether the checkpoint carries the DSpark drafter (`Config::has_dspark`): its draft
@@ -340,7 +340,7 @@ impl Model for DeepseekV41 {
             true => None,
             false => Some(Hashing::new(&config.engram, config.vocab_size, checkpoint)?),
         };
-        let layout = Layout::new(
+        let layout = PlaneMap::new(
             &config.attention,
             config.num_hidden_layers,
             config.positions(),

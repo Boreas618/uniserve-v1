@@ -20,7 +20,7 @@
 //! its writer's statement before it is fused ([`Format::check`]), because a truncated file is
 //! otherwise indistinguishable from a small one and would serve mostly base weights.
 //!
-//! ## Fusion
+//! ## Merge
 //!
 //! An adapter is fused into the deployment's weights, once, at the loading boundary
 //! ([`crate::Checkpoint::attach`]): every byte a weight load or a host read takes of an edited
@@ -253,7 +253,7 @@ impl Adapter {
     /// Fuse this adapter into `checkpoint`, a flat shard set: the adapter's file joins the
     /// checkpoint's files, each assigned parameter becomes one of its tensors, and each edited one
     /// reads fused from then on.
-    pub(crate) fn fuse_into(self, checkpoint: &mut Shards) -> Result<Fusion> {
+    pub(crate) fn fuse_into(self, checkpoint: &mut Shards) -> Result<Merge> {
         let Self {
             path,
             shards,
@@ -353,7 +353,7 @@ impl Adapter {
 
         // The adapter's file lies in the directory it was opened from.
         let directory = path.parent().map(Path::to_path_buf).unwrap_or_default();
-        Ok(Fusion {
+        Ok(Merge {
             edits: fused,
             assigned: placed,
             directory,
@@ -375,13 +375,13 @@ pub(crate) struct Delta {
 /// An adapter fused into a checkpoint: what it changed, and the directory it was read from,
 /// whose files state what the adapter makes of the checkpoint (a student's contract).
 #[derive(Clone, Debug)]
-pub struct Fusion {
+pub struct Merge {
     edits: BTreeMap<String, Delta>,
     assigned: BTreeSet<String>,
     directory: PathBuf,
 }
 
-impl Fusion {
+impl Merge {
     /// The directory the adapter was read from.
     pub fn directory(&self) -> &Path {
         &self.directory

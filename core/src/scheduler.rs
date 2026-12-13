@@ -175,7 +175,7 @@
 //! The executor (`crate::executor`) runs the group job/stamp/completed-word protocol of
 //! `KvExecutor.tla` (guarantees A1–A4 / X1–X4 to the buffer pool) as its parties:
 //! [`crate::executor::Sequencer`], one [`crate::executor::Rank`] per rank,
-//! [`crate::executor::merge`] and [`crate::executor::Word`], each where it runs on the serving
+//! [`crate::executor::merge`] and [`crate::executor::Watermark`], each where it runs on the serving
 //! path, and their ghost composition [`crate::executor::Group`].
 //!
 //! [`Scheduler`] and the executor are verified in place by Verus against 1-to-1 TLA+ action

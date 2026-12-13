@@ -27,7 +27,7 @@ impl BufferPool {
     /// a copy an epoch on trial made is its own until its update is
     /// committed (R8). Returns, for each key held, the place of its host
     /// block. A key without such a copy is left out.
-    pub fn hold(&mut self, holder: u64, keys: &[Key]) -> (held: Vec<(Key, crate::storage::Page)>)
+    pub(crate) fn hold(&mut self, holder: u64, keys: &[Key]) -> (held: Vec<(Key, crate::storage::Page)>)
         requires
             old(self).inv(),
         ensures
@@ -103,7 +103,7 @@ impl BufferPool {
 
     /// Ends every hold of `holder`; a block whose last holder this was is
     /// reclaimed. Returns whether the holder held anything.
-    pub fn release_holds(&mut self, holder: u64) -> (changed: bool)
+    pub(crate) fn release_holds(&mut self, holder: u64) -> (changed: bool)
         requires
             old(self).inv(),
         ensures

@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use super::{
     ActiveForm, ActiveUpdate, ClaimFinish, ClaimStep, Continuation, Effect, EngineCommand,
     EpochRecord, FailureKind, Input, Node, Outcome, Output, ProgramSwap, Retention, RetireClaims,
-    Scope, UnavailableMark, UpdateForm, UpdateSpec, WHOLE,
+    Scope, UnavailableMark, UpdateConfig, UpdateForm, WHOLE,
 };
 
 /// Minimal dependency-free JSON builder implemented by both `serde_json::Value` (via a local
@@ -157,8 +157,8 @@ fn program_json<J: Json>(program: Option<&ProgramSwap>) -> J {
     }
 }
 
-/// Projects an initial [`UpdateSpec`] into the `Updater.tla` `apply` input record.
-pub fn spec_json<J: Json>(spec: &UpdateSpec, queued_retire: &[u64]) -> J {
+/// Projects an initial [`UpdateConfig`] into the `Updater.tla` `apply` input record.
+pub fn spec_json<J: Json>(spec: &UpdateConfig, queued_retire: &[u64]) -> J {
     let form = match &spec.form {
         UpdateForm::Generation => "generation",
         UpdateForm::Epoch(_) => "epoch",

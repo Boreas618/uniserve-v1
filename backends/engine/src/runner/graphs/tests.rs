@@ -1880,14 +1880,14 @@ fn on_demand_install_enforces_deterministic_lru_bound_and_allows_reinstall() {
             }
             let mut state = runner.graphs.state.borrow_mut();
             if let Some(bid) = state.lookup_bucket(bucket)
-                && let Some(&gid) = state.lifecycle.active.get(&(bid, 1))
+                && let Some(&gid) = state.lifecycle.active().get(&(bid, 1))
                 && state
                     .lifecycle
-                    .graphs
+                    .graphs()
                     .get(&gid)
                     .is_some_and(|r| !r.launched)
             {
-                let _ = state.lifecycle.launch_graph(gid);
+                let _ = super::update::lc_launch(&mut state.lifecycle, gid);
             }
         }
         let next_bucket = &buckets[64 % 3];
@@ -1902,45 +1902,63 @@ fn on_demand_install_enforces_deterministic_lru_bound_and_allows_reinstall() {
         let state = runner.graphs.state.borrow();
         assert_eq!(state.graphs.len(), 2);
         assert!(
-            state.lifecycle.stream_queue.is_empty(),
+            state.lifecycle.stream_queue().is_empty(),
             "steady-state LRU eviction must drain stream_queue instead of leaking: len={}",
-            state.lifecycle.stream_queue.len()
+            state.lifecycle.stream_queue().len()
         );
         assert!(
-            state.lifecycle.graphs.len() <= 2,
+            state.lifecycle.graphs().len() <= 2,
             "retired graph records must not accumulate across LRU evictions: len={}",
-            state.lifecycle.graphs.len()
+            state.lifecycle.graphs().len()
         );
     });
 }
 
 #[test]
 fn faulted_front_stream_point_freezes_queue_without_returning_faulted_graph_leases() {
-    use hlse_core::graph_lease::lifecycle::{GraphLifecycle, StreamItemKind};
+    use hlse_core::graph_lease::{GraphLifecycle, LifecycleInput, StreamItemKind};
 
-    use super::update::{StreamDrainQueue, StreamPoll};
+    use super::update::{
+        StreamDrainQueue, StreamPoll, lc_ack, lc_install, lc_launch, lc_pass_stream,
+    };
 
     let mut lifecycle = GraphLifecycle::new(1);
-    lifecycle.map_range(1).unwrap();
-    lifecycle.map_range(2).unwrap();
-    lifecycle.install_on_demand(0, 1, &[1]).unwrap();
-    let g1 = *lifecycle.active.get(&(0, 1)).unwrap();
-    lifecycle.launch_graph(g1).unwrap();
-    lifecycle.drop_graph(g1).unwrap();
+    lc_ack(&mut lifecycle, LifecycleInput::MapRange { range: 1 }).unwrap();
+    lc_ack(&mut lifecycle, LifecycleInput::MapRange { range: 2 }).unwrap();
+    lc_install(
+        &mut lifecycle,
+        LifecycleInput::InstallOnDemand {
+            bucket: 0,
+            generation: 1,
+            ranges: vec![1],
+        },
+    )
+    .unwrap();
+    let g1 = *lifecycle.active().get(&(0, 1)).unwrap();
+    lc_launch(&mut lifecycle, g1).unwrap();
+    lc_ack(&mut lifecycle, LifecycleInput::DropGraph { graph: g1 }).unwrap();
 
     let mut drains = StreamDrainQueue::new();
     // Point 1 covers `g1`'s launch + drop point (2 entries) and will fault when polled.
-    drains.record(lifecycle.stream_queue.len(), false);
-    assert_eq!(drains.untracked(lifecycle.stream_queue.len()), 0);
+    drains.record(lifecycle.stream_queue().len(), false);
+    assert_eq!(drains.untracked(lifecycle.stream_queue().len()), 0);
 
-    lifecycle.install_on_demand(1, 1, &[2]).unwrap();
-    let g2 = *lifecycle.active.get(&(1, 1)).unwrap();
-    lifecycle.launch_graph(g2).unwrap();
-    lifecycle.drop_graph(g2).unwrap();
+    lc_install(
+        &mut lifecycle,
+        LifecycleInput::InstallOnDemand {
+            bucket: 1,
+            generation: 1,
+            ranges: vec![2],
+        },
+    )
+    .unwrap();
+    let g2 = *lifecycle.active().get(&(1, 1)).unwrap();
+    lc_launch(&mut lifecycle, g2).unwrap();
+    lc_ack(&mut lifecycle, LifecycleInput::DropGraph { graph: g2 }).unwrap();
 
     // Point 2 covers `g2`'s entries and reports Ready, sitting strictly behind faulted Point 1.
-    drains.record(lifecycle.stream_queue.len(), true);
-    let queue_len_before = lifecycle.stream_queue.len();
+    drains.record(lifecycle.stream_queue().len(), true);
+    let queue_len_before = lifecycle.stream_queue().len();
     assert_eq!(queue_len_before, 4);
 
     let mut passed = 0usize;
@@ -1952,11 +1970,14 @@ fn faulted_front_stream_point_freezes_queue_without_returning_faulted_graph_leas
                 StreamPoll::Faulted
             }
         },
-        || match lifecycle.pass_stream() {
+        || match lc_pass_stream(&mut lifecycle) {
             Ok(item) => {
                 passed += 1;
                 if matches!(item.kind, StreamItemKind::Point) {
-                    let _ = lifecycle.return_leases(item.graph);
+                    let _ = lc_ack(
+                        &mut lifecycle,
+                        LifecycleInput::ReturnLeases { graph: item.graph },
+                    );
                 }
                 true
             }
@@ -1967,20 +1988,20 @@ fn faulted_front_stream_point_freezes_queue_without_returning_faulted_graph_leas
     assert!(drains.is_faulted());
     assert_eq!(passed, 0, "must not advance past a faulted front point");
     assert_eq!(
-        lifecycle.stream_queue.len(),
+        lifecycle.stream_queue().len(),
         queue_len_before,
         "stream_queue head must remain intact when the front drain point faults"
     );
     assert!(
-        lifecycle.is_range_leased(1) && lifecycle.graphs.contains_key(&g1),
+        lifecycle.is_range_leased(1) && lifecycle.graphs().contains_key(&g1),
         "faulted graph g1 must retain its leases rather than being released prematurely"
     );
     assert!(
-        lifecycle.is_range_leased(2) && lifecycle.graphs.contains_key(&g2),
+        lifecycle.is_range_leased(2) && lifecycle.graphs().contains_key(&g2),
         "graph g2 behind a faulted front must not be released out of FIFO order"
     );
     // Subsequent ready points recorded after a fault stay quarantined without shifting `tracked`.
-    drains.record(lifecycle.stream_queue.len(), true);
+    drains.record(lifecycle.stream_queue().len(), true);
     drains.drain(
         |_| StreamPoll::Ready,
         || {

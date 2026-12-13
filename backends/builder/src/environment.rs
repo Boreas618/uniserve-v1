@@ -499,12 +499,12 @@ impl Environment {
 /// A toolchain entry of the environment's description: what the host has, or why it has none.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Entry<T> {
+pub enum Availability<T> {
     Available(T),
     Missing(String),
 }
 
-impl<T> Entry<T> {
+impl<T> Availability<T> {
     /// What the host has, or an [`Error::Toolchain`] of `kind` naming why it has none.
     fn require(&self, kind: Kind) -> Result<&T> {
         match self {
@@ -584,14 +584,14 @@ pub struct Toolchain {
     #[serde(default)]
     pub drivers: BTreeMap<String, String>,
     /// The kernel sources' shared library: its digests and its include directory.
-    pub kernels: Entry<Kernels>,
+    pub kernels: Availability<Kernels>,
     /// Every installed distribution by its normalized name, with its version.
     pub distributions: BTreeMap<String, String>,
-    pub triton: Entry<String>,
-    pub cute_dsl: Entry<String>,
-    pub cuda: Entry<Cuda>,
-    pub cudnn: Entry<Cudnn>,
-    pub host_compiler: Entry<HostCompiler>,
+    pub triton: Availability<String>,
+    pub cute_dsl: Availability<String>,
+    pub cuda: Availability<Cuda>,
+    pub cudnn: Availability<Cudnn>,
+    pub host_compiler: Availability<HostCompiler>,
     /// The SHA-256 of what the environment installs beyond the distributions' names and
     /// versions: every distribution's normalized record of its files and every normalized `.pth`
     /// file of its site directories (`hlse_compile.toolchain.installed`).
@@ -654,27 +654,27 @@ impl Toolchain {
                 .map_or(self.driver.as_str(), String::as_str)
         };
         let kernels_all = match &self.kernels {
-            Entry::Available(kernels) => kernels.digest.as_str(),
-            Entry::Missing(_) => "none",
+            Availability::Available(kernels) => kernels.digest.as_str(),
+            Availability::Missing(_) => "none",
         };
         let kernels_python = match &self.kernels {
-            Entry::Available(kernels) if !kernels.python_digest.is_empty() => {
+            Availability::Available(kernels) if !kernels.python_digest.is_empty() => {
                 kernels.python_digest.as_str()
             }
-            Entry::Available(kernels) => kernels.digest.as_str(),
-            Entry::Missing(_) => "none",
+            Availability::Available(kernels) => kernels.digest.as_str(),
+            Availability::Missing(_) => "none",
         };
         let cuda_ver = match &self.cuda {
-            Entry::Available(cuda) => cuda.version.as_str(),
-            Entry::Missing(_) => "none",
+            Availability::Available(cuda) => cuda.version.as_str(),
+            Availability::Missing(_) => "none",
         };
         let cudnn_ver = match &self.cudnn {
-            Entry::Available(cudnn) => cudnn.version.as_str(),
-            Entry::Missing(_) => "none",
+            Availability::Available(cudnn) => cudnn.version.as_str(),
+            Availability::Missing(_) => "none",
         };
         let host_cc_ver = match &self.host_compiler {
-            Entry::Available(host) => host.version.as_str(),
-            Entry::Missing(_) => "none",
+            Availability::Available(host) => host.version.as_str(),
+            Availability::Missing(_) => "none",
         };
 
         // Canonical deterministic encoding of `self.distributions` (never Rust's `Debug` format,
@@ -752,10 +752,10 @@ fn canonical_distributions(distributions: &BTreeMap<String, String>) -> String {
 }
 
 /// A compiler's version, or `none`.
-fn version(entry: &Entry<String>) -> &str {
+fn version(entry: &Availability<String>) -> &str {
     match entry {
-        Entry::Available(version) => version,
-        Entry::Missing(_) => "none",
+        Availability::Available(version) => version,
+        Availability::Missing(_) => "none",
     }
 }
 

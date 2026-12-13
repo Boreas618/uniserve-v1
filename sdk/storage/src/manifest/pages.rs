@@ -170,7 +170,7 @@ pub struct Part {
 /// pages whose bytes are `pages[p]`, page `p` from entry `first + p ·
 /// per_page`, and of an E4M3 part each page's scale `scales[p]`.
 #[derive(Debug, Clone, Copy)]
-pub struct Held<'a> {
+pub struct PartEntries<'a> {
     pub extent: u64,
     pub first: u64,
     pub entries: u64,
@@ -192,7 +192,7 @@ impl Part {
     /// tensor, another count of pages (or of scales) than the entries fill,
     /// a page whose pieces do not hold its entries, or an E4M3 part of
     /// other than one dense field.
-    pub fn storage(&self, held: Held<'_>, instance: &str) -> Result<Storage> {
+    pub fn storage(&self, held: PartEntries<'_>, instance: &str) -> Result<Storage> {
         let invalid = |reason: String| Error::Manifest(format!("a page part {reason}"));
         if self.per_page == 0 || self.entry_bytes == 0 {
             return Err(invalid(
@@ -742,7 +742,7 @@ mod tests {
     fn field() -> Field {
         let pages = vec![vec![piece(0, 32)], vec![piece(4096, 32)]];
         let scales = vec![piece(8192, 4), piece(8196, 4)];
-        let held = Held {
+        let held = PartEntries {
             extent: 64,
             first: 0,
             entries: 6,
@@ -822,7 +822,7 @@ mod tests {
     #[test]
     fn pages_the_entries_do_not_fill_are_refused() {
         let storage = |pages: Vec<Vec<Piece>>| {
-            let held = Held {
+            let held = PartEntries {
                 extent: 64,
                 first: 4,
                 entries: 9,

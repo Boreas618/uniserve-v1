@@ -1,6 +1,6 @@
 //! Holding requests while no engine serves.
 //!
-//! The leader submits every request through its [`RequestHold`]. While an
+//! The leader submits every request through its [`AdmissionGate`]. While an
 //! engine is ready, a submission goes straight to it. While none is, a
 //! submission waits until one is, instead of being refused; once the hold
 //! closes, because no engine will serve again, held and new submissions fail.
@@ -22,7 +22,7 @@ use crate::engine::client::{EngineClient, EngineState, EventStream, StateSeeds, 
 
 /// Whom a hold directs submissions to.
 #[derive(Clone)]
-pub enum HoldTarget {
+pub enum GateTarget {
     /// No engine is ready: submissions wait.
     Holding,
     /// This engine serves submissions while it is ready.
@@ -31,14 +31,14 @@ pub enum HoldTarget {
     Closed(String),
 }
 
-/// The changes of a hold from the moment they were taken ([`RequestHold::changes`]): of the
+/// The changes of a hold from the moment they were taken ([`AdmissionGate::changes`]): of the
 /// engine that serves, the hold's holding or closing, and its pause.
-pub(crate) struct HoldChanges {
-    serving: watch::Receiver<HoldTarget>,
+pub(crate) struct GateChanges {
+    serving: watch::Receiver<GateTarget>,
     paused: watch::Receiver<bool>,
 }
 
-impl HoldChanges {
+impl GateChanges {
     /// Resolves at the hold's next change; never once the hold is gone, which changes nothing
     /// more.
     pub(crate) async fn changed(&mut self) {
@@ -51,8 +51,8 @@ impl HoldChanges {
 }
 
 /// The leader's submissions and the engine that serves them.
-pub struct RequestHold {
-    serving: watch::Sender<HoldTarget>,
+pub struct AdmissionGate {
+    serving: watch::Sender<GateTarget>,
     /// Monotonic permanent-shutdown lock: once `close_permanently` records a shutdown reason,
     /// `set_target` becomes a strict no-op so concurrent restarts cannot revert `Closed` back to
     /// `Holding` or `Engine`. Only acquired on rare lifecycle transitions, never on request hot
@@ -67,7 +67,7 @@ pub struct RequestHold {
 
 /// What a hold does with a submission now.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HoldState {
+pub enum GateState {
     /// It goes to an engine in this state.
     Engine(EngineState),
     /// It waits for an engine.
@@ -76,17 +76,17 @@ pub enum HoldState {
     Closed(String),
 }
 
-impl Default for RequestHold {
+impl Default for AdmissionGate {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl RequestHold {
+impl AdmissionGate {
     /// A hold no engine serves yet: submissions wait.
     pub fn new() -> Self {
         Self {
-            serving: watch::Sender::new(HoldTarget::Holding),
+            serving: watch::Sender::new(GateTarget::Holding),
             shutdown: std::sync::Mutex::new(None),
             paused: watch::Sender::new(false),
             kept: std::sync::Mutex::new(None),
@@ -115,16 +115,16 @@ impl RequestHold {
         self.paused.send_replace(paused)
     }
 
-    /// The hold's changes from now on ([`HoldChanges`]).
-    pub(crate) fn changes(&self) -> HoldChanges {
-        HoldChanges {
+    /// The hold's changes from now on ([`GateChanges`]).
+    pub(crate) fn changes(&self) -> GateChanges {
+        GateChanges {
             serving: self.serving.subscribe(),
             paused: self.paused.subscribe(),
         }
     }
 
     /// Whom the hold directs submissions to, as it changes from now on.
-    pub(crate) fn targets(&self) -> watch::Receiver<HoldTarget> {
+    pub(crate) fn targets(&self) -> watch::Receiver<GateTarget> {
         self.serving.subscribe()
     }
 
@@ -134,11 +134,11 @@ impl RequestHold {
     }
 
     /// What the hold does with a submission now, paused or not.
-    pub fn state(&self) -> HoldState {
+    pub fn state(&self) -> GateState {
         match &*self.serving.borrow() {
-            HoldTarget::Engine(client) => HoldState::Engine(client.state()),
-            HoldTarget::Holding => HoldState::Holding,
-            HoldTarget::Closed(reason) => HoldState::Closed(reason.clone()),
+            GateTarget::Engine(client) => GateState::Engine(client.state()),
+            GateTarget::Holding => GateState::Holding,
+            GateTarget::Closed(reason) => GateState::Closed(reason.clone()),
         }
     }
 
@@ -146,7 +146,7 @@ impl RequestHold {
     /// back into holding, or closed with a failure reason. Once [`Self::close_permanently`] has
     /// closed this hold for shutdown, later `set_target` calls are ignored so shutdown closure is
     /// monotonically irreversible.
-    pub fn set_target(&self, target: HoldTarget) {
+    pub fn set_target(&self, target: GateTarget) {
         let shutdown = ::service::lock(&self.shutdown);
         if shutdown.is_some() {
             return;
@@ -155,19 +155,19 @@ impl RequestHold {
     }
 
     /// Permanently closes this hold for daemon shutdown; subsequent [`Self::set_target`] calls
-    /// cannot revert it back to [`HoldTarget::Holding`] or [`HoldTarget::Engine`].
+    /// cannot revert it back to [`GateTarget::Holding`] or [`GateTarget::Engine`].
     pub fn close_permanently(&self, reason: String) {
         let mut shutdown = ::service::lock(&self.shutdown);
         *shutdown = Some(reason.clone());
-        self.serving.send_replace(HoldTarget::Closed(reason));
+        self.serving.send_replace(GateTarget::Closed(reason));
     }
 
     /// The engine that serves submissions, ready or not; `None` while the
     /// hold holds them or after it closed.
     pub fn client(&self) -> Option<Arc<EngineClient>> {
         match &*self.serving.borrow() {
-            HoldTarget::Engine(client) => Some(Arc::clone(client)),
-            HoldTarget::Holding | HoldTarget::Closed(_) => None,
+            GateTarget::Engine(client) => Some(Arc::clone(client)),
+            GateTarget::Holding | GateTarget::Closed(_) => None,
         }
     }
 
@@ -176,7 +176,7 @@ impl RequestHold {
         !self.is_paused()
             && matches!(
                 &*self.serving.borrow(),
-                HoldTarget::Engine(client) if client.state() == EngineState::Serving
+                GateTarget::Engine(client) if client.state() == EngineState::Serving
             )
     }
 
@@ -225,22 +225,22 @@ impl RequestHold {
             // so a waiter follows the engine's state too and goes to it once it serves. The
             // receiver is taken before the state is read, so no change between the two is lost.
             let mut states = match &current {
-                HoldTarget::Engine(client) => Some(client.states()),
-                HoldTarget::Holding | HoldTarget::Closed(_) => None,
+                GateTarget::Engine(client) => Some(client.states()),
+                GateTarget::Holding | GateTarget::Closed(_) => None,
             };
             let engine_state = states
                 .as_mut()
                 .map(|states| states.borrow_and_update().clone());
             match current {
-                HoldTarget::Engine(client)
+                GateTarget::Engine(client)
                     if !held && engine_state == Some(EngineState::Serving) =>
                 {
                     return Ok((client, previous_epoch.and_then(|epoch| self.kept(epoch))));
                 }
-                HoldTarget::Closed(reason) => return Err(SubmitError::Unavailable(reason)),
+                GateTarget::Closed(reason) => return Err(SubmitError::Unavailable(reason)),
                 // An engine that is not ready serves nothing until it serves, or until whoever
                 // watches it replaces it or closes the hold.
-                HoldTarget::Engine(_) | HoldTarget::Holding => {}
+                GateTarget::Engine(_) | GateTarget::Holding => {}
             }
             let engine_changed = async {
                 match states.as_mut() {
@@ -322,7 +322,7 @@ mod tests {
     /// to serve accepts it.
     #[tokio::test]
     async fn a_held_request_is_served_once_an_engine_is_ready() {
-        let hold = RequestHold::new();
+        let hold = AdmissionGate::new();
         let submission = hold.submit(request(), None);
         tokio::pin!(submission);
         assert!(
@@ -331,7 +331,7 @@ mod tests {
         );
         assert!(!hold.is_serving());
 
-        hold.set_target(HoldTarget::Engine(client()));
+        hold.set_target(GateTarget::Engine(client()));
         let (mut events, scheduler) = submission.await.expect("the request is served");
         assert_eq!(scheduler, Some(0));
         let mut finished = false;
@@ -344,12 +344,12 @@ mod tests {
     /// Closing the hold fails the requests it holds and every later one.
     #[tokio::test]
     async fn closing_the_hold_fails_held_and_later_requests() {
-        let hold = RequestHold::new();
+        let hold = AdmissionGate::new();
         let submission = hold.submit(request(), None);
         tokio::pin!(submission);
         assert!(futures::poll!(&mut submission).is_pending());
 
-        hold.set_target(HoldTarget::Closed("no engine serves".to_owned()));
+        hold.set_target(GateTarget::Closed("no engine serves".to_owned()));
         let expected = SubmitError::Unavailable("no engine serves".to_owned());
         assert_eq!(submission.await.err(), Some(expected.clone()));
         assert_eq!(hold.submit(request(), None).await.err(), Some(expected));
@@ -362,8 +362,8 @@ mod tests {
     async fn a_waiter_goes_to_the_hold_s_engine_once_it_serves() {
         let (client, mut link) = parked_client(2);
         let client = Arc::new(client);
-        let hold = RequestHold::new();
-        hold.set_target(HoldTarget::Engine(Arc::clone(&client)));
+        let hold = AdmissionGate::new();
+        hold.set_target(GateTarget::Engine(Arc::clone(&client)));
 
         let ready = hold.ready(None);
         tokio::pin!(ready);
@@ -397,11 +397,11 @@ mod tests {
     /// that serves next.
     #[tokio::test]
     async fn a_withdrawn_engine_receives_no_request() {
-        let hold = RequestHold::new();
-        hold.set_target(HoldTarget::Engine(client()));
+        let hold = AdmissionGate::new();
+        hold.set_target(GateTarget::Engine(client()));
         assert!(hold.is_serving());
 
-        hold.set_target(HoldTarget::Holding);
+        hold.set_target(GateTarget::Holding);
         let submission = hold.submit(request(), None);
         tokio::pin!(submission);
         assert!(
@@ -409,7 +409,7 @@ mod tests {
             "a withdrawn engine takes nothing"
         );
 
-        hold.set_target(HoldTarget::Engine(client()));
+        hold.set_target(GateTarget::Engine(client()));
         let (_events, scheduler) = submission.await.expect("the next engine serves");
         assert_eq!(scheduler, Some(0));
     }
@@ -417,12 +417,12 @@ mod tests {
     /// A paused hold keeps its engine but holds submissions until resumed.
     #[tokio::test]
     async fn a_paused_hold_holds_submissions_until_resumed() {
-        let hold = RequestHold::new();
-        hold.set_target(HoldTarget::Engine(client()));
+        let hold = AdmissionGate::new();
+        hold.set_target(GateTarget::Engine(client()));
         assert!(!hold.set_paused(true), "the hold was not paused before");
         assert!(hold.set_paused(true), "a second pause finds it paused");
         assert!(!hold.is_serving());
-        assert_eq!(hold.state(), HoldState::Engine(EngineState::Serving));
+        assert_eq!(hold.state(), GateState::Engine(EngineState::Serving));
 
         let submission = hold.submit(request(), None);
         tokio::pin!(submission);
@@ -459,7 +459,7 @@ mod tests {
             }
         );
 
-        let hold = RequestHold::new();
+        let hold = AdmissionGate::new();
         hold.keep(kept.clone());
         assert_eq!(hold.kept(1), Some(kept));
         assert_eq!(hold.kept(2), None);

@@ -19,9 +19,9 @@ const NEAR: usize = 5;
 
 /// The judge, attached to the model's `forward`: the positions both sides computed, those chosen
 /// otherwise, and those past a near tie.
-pub struct Agreement;
+pub struct TokenAgreement;
 
-impl Probe for Agreement {
+impl Probe for TokenAgreement {
     fn enabled(&self, function: &Function) -> bool {
         function.is("Model::forward")
     }
@@ -61,5 +61,5 @@ impl Probe for Agreement {
 
 /// Attaches the judge (`agreement`).
 pub fn register() {
-    register::protocol::probe("agreement", Agreement);
+    register::protocol::probe("agreement", TokenAgreement);
 }

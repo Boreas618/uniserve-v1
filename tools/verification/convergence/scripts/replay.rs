@@ -19,7 +19,7 @@ use hlse_core::replay::{JsonValue, ReplayDriver, StepAction, TraceReplay, TraceS
 use hlse_core::updater::{
     Claim, Command, CopySource, EngineCommand, EngineEvent, EngineReport, EpochPlan, EpochRecord,
     EpochStatus, Failure, FailureKind, HoldSanitizer, Input, KeepWeights, Node, Output, Program,
-    Publish, Relaunch, Restart, Revoke, Scope, Spawn, Stop, Ticket, UpdateForm, UpdateSpec,
+    Publish, Relaunch, Restart, Revoke, Scope, Spawn, Stop, Ticket, UpdateForm, UpdateConfig,
     Updater, WHOLE, model,
 };
 
@@ -254,7 +254,7 @@ fn parse_node(v: &JsonValue) -> Node {
     )
 }
 
-fn apply_spec(v: &JsonValue) -> UpdateSpec {
+fn apply_spec(v: &JsonValue) -> UpdateConfig {
     let tmods = v.get("tmods").as_str().to_owned();
     let form = match v.get("form").as_str() {
         "generation" => UpdateForm::Generation,
@@ -291,7 +291,7 @@ fn apply_spec(v: &JsonValue) -> UpdateSpec {
         })),
         other => panic!("unknown form {other:?}"),
     };
-    UpdateSpec {
+    UpdateConfig {
         number: v.get("n").as_u64(),
         digest: v.get("digest").as_str().to_owned(),
         serving_epoch: v.get("se").as_u64(),

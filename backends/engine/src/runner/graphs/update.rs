@@ -5,8 +5,90 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use hlse_core::graph_lease::{
-    BucketId, GraphLifecycle, InstallOutcome, LifecycleError, Phase, StreamItemKind,
+    BucketId, CommitPlan, GraphLifecycle, InstallOutcome, LifecycleError, LifecycleInput,
+    LifecycleOutput, Phase, RollbackPlan, StreamItem, StreamItemKind,
 };
+use hlse_core::machine::Machine;
+
+#[inline]
+pub(super) fn lc_step(lc: &mut GraphLifecycle, input: LifecycleInput) -> LifecycleOutput {
+    lc.take(input);
+    let Some(out) = lc.next() else {
+        unreachable!("GraphLifecycle::take must emit exactly one LifecycleOutput")
+    };
+    out
+}
+
+#[inline]
+pub(super) fn lc_ack(
+    lc: &mut GraphLifecycle,
+    input: LifecycleInput,
+) -> std::result::Result<(), LifecycleError> {
+    match lc_step(lc, input) {
+        LifecycleOutput::Ok => Ok(()),
+        LifecycleOutput::Refused(err) => Err(err),
+        other => unreachable!("unexpected GraphLifecycle output {other:?}"),
+    }
+}
+
+#[inline]
+pub(super) fn lc_install(
+    lc: &mut GraphLifecycle,
+    input: LifecycleInput,
+) -> std::result::Result<InstallOutcome, LifecycleError> {
+    match lc_step(lc, input) {
+        LifecycleOutput::Installed(out) => Ok(out),
+        LifecycleOutput::Refused(err) => Err(err),
+        other => unreachable!("unexpected GraphLifecycle output {other:?}"),
+    }
+}
+
+#[inline]
+pub(super) fn lc_commit(
+    lc: &mut GraphLifecycle,
+    generation: u64,
+) -> std::result::Result<CommitPlan, LifecycleError> {
+    match lc_step(lc, LifecycleInput::Commit { generation }) {
+        LifecycleOutput::Committed(plan) => Ok(plan),
+        LifecycleOutput::Refused(err) => Err(err),
+        other => unreachable!("unexpected GraphLifecycle output {other:?}"),
+    }
+}
+
+#[inline]
+pub(super) fn lc_rollback(
+    lc: &mut GraphLifecycle,
+    generation: u64,
+) -> std::result::Result<RollbackPlan, LifecycleError> {
+    match lc_step(lc, LifecycleInput::Rollback { generation }) {
+        LifecycleOutput::RolledBack(plan) => Ok(plan),
+        LifecycleOutput::Refused(err) => Err(err),
+        other => unreachable!("unexpected GraphLifecycle output {other:?}"),
+    }
+}
+
+#[inline]
+pub(super) fn lc_launch(
+    lc: &mut GraphLifecycle,
+    graph: hlse_core::graph_lease::GraphId,
+) -> std::result::Result<hlse_core::graph_lease::GraphId, LifecycleError> {
+    match lc_step(lc, LifecycleInput::LaunchGraph { graph }) {
+        LifecycleOutput::Launched(gid) => Ok(gid),
+        LifecycleOutput::Refused(err) => Err(err),
+        other => unreachable!("unexpected GraphLifecycle output {other:?}"),
+    }
+}
+
+#[inline]
+pub(super) fn lc_pass_stream(
+    lc: &mut GraphLifecycle,
+) -> std::result::Result<StreamItem, LifecycleError> {
+    match lc_step(lc, LifecycleInput::PassStream) {
+        LifecycleOutput::Passed(item) => Ok(item),
+        LifecycleOutput::Refused(err) => Err(err),
+        other => unreachable!("unexpected GraphLifecycle output {other:?}"),
+    }
+}
 use ops::allocator::ALIGNMENT;
 use ops::collective::Meeting;
 use ops::moe::{ExchangeTransport, ExpertLoad};
@@ -1033,10 +1115,15 @@ impl Graphs {
         let mut state = self.state.borrow_mut();
         let bid = state.intern_bucket(bucket);
         let serving = state.serving.number();
-        match state
-            .lifecycle
-            .install_background(bid, number, graph.is_some(), &[])
-        {
+        match lc_install(
+            &mut state.lifecycle,
+            LifecycleInput::InstallBackground {
+                bucket: bid,
+                generation: number,
+                has_graph: graph.is_some(),
+                ranges: Vec::new(),
+            },
+        ) {
             Ok(InstallOutcome::AlreadyInstalled) => return Ok(()),
             Ok(InstallOutcome::Installed(_)) => {}
             Err(LifecycleError::BucketNotPending) => {
@@ -1096,11 +1183,11 @@ impl Graphs {
             if state.graphs.contains_key(&(bucket.clone(), number)) {
                 return Ok(());
             }
-            let serving = state.lifecycle.serving;
-            let allowed = match state.lifecycle.phase {
+            let serving = state.lifecycle.serving();
+            let allowed = match state.lifecycle.phase() {
                 Phase::Steady => serving == number,
-                Phase::Preparing => serving == number || state.lifecycle.next_gen == Some(number),
-                Phase::Trial => serving == number || state.lifecycle.kept_gen == Some(number),
+                Phase::Preparing => serving == number || state.lifecycle.next_gen() == Some(number),
+                Phase::Trial => serving == number || state.lifecycle.kept_gen() == Some(number),
             };
             if !allowed {
                 return Err(Error::Invariant(format!(
@@ -1166,7 +1253,14 @@ impl Graphs {
             state.drain_completed_stream_points();
             let bid = state.intern_bucket(bucket);
             let serving = state.serving.number();
-            match state.lifecycle.install_on_demand(bid, number, &[]) {
+            match lc_install(
+                &mut state.lifecycle,
+                LifecycleInput::InstallOnDemand {
+                    bucket: bid,
+                    generation: number,
+                    ranges: Vec::new(),
+                },
+            ) {
                 Ok(InstallOutcome::AlreadyInstalled) => return Ok(()),
                 Ok(InstallOutcome::Installed(_)) => {}
                 Err(_) => {
@@ -1181,7 +1275,7 @@ impl Graphs {
             let tick = state.lru_tick;
             state.last_used.insert(bucket.clone(), tick);
 
-            if state.lifecycle.phase == Phase::Steady
+            if state.lifecycle.phase() == Phase::Steady
                 && let Some(cap) = state.max_resident_graphs
             {
                 while state.graphs.len() > cap {
@@ -1201,19 +1295,27 @@ impl Graphs {
                     let Some(vbid) = state.lookup_bucket(&victim) else {
                         break;
                     };
-                    let Some(&gid) = state.lifecycle.active.get(&(vbid, serving)) else {
+                    let Some(&gid) = state.lifecycle.active().get(&(vbid, serving)) else {
                         break;
                     };
                     let launched = state
                         .lifecycle
-                        .graphs
+                        .graphs()
                         .get(&gid)
                         .is_some_and(|rec| rec.launched);
-                    if state.lifecycle.drop_graph(gid).is_err() {
+                    if lc_ack(
+                        &mut state.lifecycle,
+                        LifecycleInput::DropGraph { graph: gid },
+                    )
+                    .is_err()
+                    {
                         break;
                     }
                     if !launched {
-                        let _ = state.lifecycle.return_leases(gid);
+                        let _ = lc_ack(
+                            &mut state.lifecycle,
+                            LifecycleInput::ReturnLeases { graph: gid },
+                        );
                     }
                     state.last_used.remove(&victim);
                     if let Some(evicted) = state.graphs.remove(&(victim.clone(), serving)) {
@@ -1357,8 +1459,8 @@ impl Graphs {
         replaced: &BTreeMap<builder::Key, builder::Key>,
     ) -> Result<RetargetPlan> {
         let state = self.state.borrow();
-        let next = if state.lifecycle.phase == Phase::Preparing
-            && state.lifecycle.next_gen == Some(number)
+        let next = if state.lifecycle.phase() == Phase::Preparing
+            && state.lifecycle.next_gen() == Some(number)
         {
             state.generations.get(&number).cloned().ok_or_else(|| {
                 Error::Invariant(format!(
@@ -1411,7 +1513,13 @@ impl Graphs {
     pub fn prepare_shape(&self, next: Arc<Generation>) -> Result<()> {
         let mut state = self.state.borrow_mut();
         let number = next.number();
-        map_prepare_err(state.lifecycle.prepare_shape(number), number)?;
+        map_prepare_err(
+            lc_ack(
+                &mut state.lifecycle,
+                LifecycleInput::PrepareShape { next: number },
+            ),
+            number,
+        )?;
         state.generations.insert(number, next);
         Ok(())
     }
@@ -1433,8 +1541,8 @@ impl Graphs {
     /// Whether `number` is currently being prepared or serving on trial on these graphs.
     pub(crate) fn is_rollbackable(&self, number: u64) -> bool {
         let state = self.state.borrow();
-        (state.lifecycle.phase == Phase::Preparing && state.lifecycle.next_gen == Some(number))
-            || (state.lifecycle.phase == Phase::Trial && state.lifecycle.serving == number)
+        (state.lifecycle.phase() == Phase::Preparing && state.lifecycle.next_gen() == Some(number))
+            || (state.lifecycle.phase() == Phase::Trial && state.lifecycle.serving() == number)
     }
 
     /// Switches `buckets` to the prepared generation `number` ahead of the others: from the
@@ -1455,7 +1563,13 @@ impl Graphs {
             .iter()
             .filter_map(|bucket| state.lookup_bucket(bucket))
             .collect();
-        match state.lifecycle.switch_buckets(number, &bids) {
+        match lc_ack(
+            &mut state.lifecycle,
+            LifecycleInput::SwitchBuckets {
+                generation: number,
+                buckets: bids,
+            },
+        ) {
             Ok(()) => Ok(()),
             Err(LifecycleError::BucketPending) => Err(Error::Invariant(format!(
                 "a bucket switches to generation {number} before its capture was installed"
@@ -1480,7 +1594,11 @@ impl Graphs {
     pub fn switch(&self, number: u64) -> Result<()> {
         let mut state = self.state.borrow_mut();
         let serving = state.serving.number();
-        state.lifecycle.switch(number).map_err(|_| {
+        lc_ack(
+            &mut state.lifecycle,
+            LifecycleInput::Switch { generation: number },
+        )
+        .map_err(|_| {
             Error::Invariant(format!(
                 "generation {number} was not prepared: generation {serving} serves"
             ))
@@ -1513,7 +1631,7 @@ impl Graphs {
     pub fn commit(&self, number: u64) -> Result<()> {
         {
             let state = self.state.borrow();
-            if state.lifecycle.phase != Phase::Trial || state.lifecycle.serving != number {
+            if state.lifecycle.phase() != Phase::Trial || state.lifecycle.serving() != number {
                 return Err(Error::Invariant(format!(
                     "generation {number} is not on trial: generation {} serves",
                     state.serving.number()
@@ -1541,7 +1659,7 @@ impl Graphs {
 
         let mut state = self.state.borrow_mut();
         state.drain_completed_stream_points();
-        let plan = state.lifecycle.commit(number).map_err(|_| {
+        let plan = lc_commit(&mut state.lifecycle, number).map_err(|_| {
             Error::Invariant(format!(
                 "generation {number} is not on trial: generation {} serves",
                 state.serving.number()
@@ -1655,10 +1773,10 @@ impl Graphs {
     pub fn rollback(&self, number: u64) -> Result<()> {
         {
             let state = self.state.borrow();
-            let valid = (state.lifecycle.phase == Phase::Trial
-                && state.lifecycle.serving == number)
-                || (state.lifecycle.phase == Phase::Preparing
-                    && state.lifecycle.next_gen == Some(number));
+            let valid = (state.lifecycle.phase() == Phase::Trial
+                && state.lifecycle.serving() == number)
+                || (state.lifecycle.phase() == Phase::Preparing
+                    && state.lifecycle.next_gen() == Some(number));
             if !valid {
                 return Err(Error::Invariant(format!(
                     "generation {number} is neither on trial nor being prepared: generation {} serves",
@@ -1669,7 +1787,7 @@ impl Graphs {
         self.settle()?;
 
         let mut state = self.state.borrow_mut();
-        let plan = state.lifecycle.rollback(number).map_err(|_| {
+        let plan = lc_rollback(&mut state.lifecycle, number).map_err(|_| {
             Error::Invariant(format!(
                 "generation {number} is neither on trial nor being prepared: generation {} serves",
                 state.serving.number()
@@ -1913,7 +2031,7 @@ impl Graphs {
     /// later (for example when a role changes from prefill to decode/unified).
     pub fn evict_unused_matching(&self, predicate: impl Fn(&Bucket) -> bool) -> Vec<Bucket> {
         let mut state = self.state.borrow_mut();
-        if !matches!(state.lifecycle.phase, Phase::Steady)
+        if !matches!(state.lifecycle.phase(), Phase::Steady)
             || !state.uses.values().any(|&count| count > 0)
         {
             return Vec::new();
@@ -1933,8 +2051,8 @@ impl Graphs {
                     return None;
                 }
                 let bid = state.lookup_bucket(bucket)?;
-                let gid = *state.lifecycle.active.get(&(bid, *generation))?;
-                let rec = state.lifecycle.graphs.get(&gid)?;
+                let gid = *state.lifecycle.active().get(&(bid, *generation))?;
+                let rec = state.lifecycle.graphs().get(&gid)?;
                 (!rec.launched).then(|| (bucket.clone(), gid))
             })
             .collect();
@@ -1942,8 +2060,16 @@ impl Graphs {
         let mut evicted = Vec::with_capacity(candidates.len());
         let mut dropped = Vec::with_capacity(candidates.len());
         for (bucket, gid) in candidates {
-            if state.lifecycle.drop_graph(gid).is_ok() {
-                let _ = state.lifecycle.return_leases(gid);
+            if lc_ack(
+                &mut state.lifecycle,
+                LifecycleInput::DropGraph { graph: gid },
+            )
+            .is_ok()
+            {
+                let _ = lc_ack(
+                    &mut state.lifecycle,
+                    LifecycleInput::ReturnLeases { graph: gid },
+                );
                 if let Some(graph) = state.graphs.remove(&(bucket.clone(), serving)) {
                     state.evicted_ready.push((serving, bucket.clone()));
                     dropped.push(graph);
@@ -2442,10 +2568,13 @@ impl Graphs {
         // Record the first launch of this graph handle in `GraphLifecycle` so `evict_unused` sees
         // accurate `rec.launched` state without growing `stream_queue` per step.
         if let Some(bid) = bid
-            && let Some(&gid) = lifecycle.active.get(&(bid, key.1))
-            && lifecycle.graphs.get(&gid).is_some_and(|rec| !rec.launched)
+            && let Some(&gid) = lifecycle.active().get(&(bid, key.1))
+            && lifecycle
+                .graphs()
+                .get(&gid)
+                .is_some_and(|rec| !rec.launched)
         {
-            let _ = lifecycle.launch_graph(gid);
+            let _ = lc_launch(lifecycle, gid);
         }
         *uses.entry(key.0.clone()).or_default() += 1;
         *lru_tick = lru_tick.saturating_add(1);
@@ -2507,7 +2636,16 @@ impl Graphs {
         });
 
         let bids: Vec<BucketId> = order.iter().map(|b| state.intern_bucket(b)).collect();
-        map_prepare_err(state.lifecycle.prepare(number, &bids), number)?;
+        map_prepare_err(
+            lc_ack(
+                &mut state.lifecycle,
+                LifecycleInput::Prepare {
+                    next: number,
+                    buckets: bids,
+                },
+            ),
+            number,
+        )?;
         state.generations.insert(number, next);
         Ok(order)
     }
@@ -2672,23 +2810,26 @@ impl State {
     /// non-blocking GPU drain point.
     pub(super) fn untracked_stream_entries(&self) -> usize {
         self.stream_drains
-            .untracked(self.lifecycle.stream_queue.len())
+            .untracked(self.lifecycle.stream_queue().len())
     }
 
     /// Enqueues `point` to drain all currently untracked `lifecycle.stream_queue` entries once the
     /// GPU passes `point`.
     pub(super) fn record_stream_drain_point(&mut self, point: platform::Point) {
-        let len = self.lifecycle.stream_queue.len();
+        let len = self.lifecycle.stream_queue().len();
         self.stream_drains.record(len, point);
     }
 
     /// Pops one item from `lifecycle.stream_queue` and, if it is a drop-observation point,
     /// immediately returns that dropped graph's leases so `lifecycle.graphs` stays strictly bounded.
     pub(super) fn pass_one_stream_item(&mut self) -> bool {
-        match self.lifecycle.pass_stream() {
+        match lc_pass_stream(&mut self.lifecycle) {
             Ok(item) => {
                 if matches!(item.kind, StreamItemKind::Point) {
-                    let _ = self.lifecycle.return_leases(item.graph);
+                    let _ = lc_ack(
+                        &mut self.lifecycle,
+                        LifecycleInput::ReturnLeases { graph: item.graph },
+                    );
                 }
                 true
             }
@@ -2707,10 +2848,13 @@ impl State {
                 Ok(Err(still_pending)) => StreamPoll::Pending(still_pending),
                 Err(_) => StreamPoll::Faulted,
             },
-            || match lifecycle.pass_stream() {
+            || match lc_pass_stream(lifecycle) {
                 Ok(item) => {
                     if matches!(item.kind, StreamItemKind::Point) {
-                        let _ = lifecycle.return_leases(item.graph);
+                        let _ = lc_ack(
+                            lifecycle,
+                            LifecycleInput::ReturnLeases { graph: item.graph },
+                        );
                     }
                     true
                 }
@@ -2740,7 +2884,7 @@ impl State {
     /// captured for.
     pub(super) fn served(&self, bucket: &Bucket) -> Option<(u64, &Graph)> {
         let bid = self.lookup_bucket(bucket)?;
-        let gen_id = self.lifecycle.served_gen(bid, self.lifecycle.serving)?;
+        let gen_id = self.lifecycle.served_gen(bid, self.lifecycle.serving())?;
         self.graphs
             .get(&(bucket.clone(), gen_id))
             .map(|graph| (gen_id, graph))

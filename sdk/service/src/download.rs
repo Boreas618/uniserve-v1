@@ -170,10 +170,10 @@ impl Client {
     /// starting the process.
     pub fn spawn(mut command: Command) -> io::Result<Self> {
         let (ours, theirs) = UnixStream::pair()?;
-        let crate::Lifeline {
+        let crate::ParentDeathPipe {
             read: lifeline_read,
             write: lifeline_write,
-        } = crate::Lifeline::new()?;
+        } = crate::ParentDeathPipe::new()?;
         let reason = crate::exit_reason::create()?;
 
         command

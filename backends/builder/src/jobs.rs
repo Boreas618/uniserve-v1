@@ -50,8 +50,8 @@ use hlse::compute::{Constant, Source, Value};
 use proto::config::{BuilderConfig, PeakMemory};
 use serde::{Deserialize, Serialize};
 
-use crate::cache::{Cache, Record};
-use crate::child::{Cancellation, Outcome, Sink};
+use crate::cache::{BuildRecord, Cache};
+use crate::child::{Cancellation, ChildExit, Sink};
 use crate::environment::{Environment, Toolchain};
 use crate::key::{Build, Key};
 use crate::source::{File as SourceFile, JsonValue, Kind};
@@ -736,7 +736,7 @@ impl Jobs {
 
             // Every process of the job ended with it, so the output is the job's last word: the
             // cache seals exactly what is there now.
-            let record = Record {
+            let record = BuildRecord {
                 source: format!("{kind} {}", request.source.name()),
                 constants: constants(&request.constants),
                 target: self.build.target.clone(),
@@ -845,20 +845,20 @@ impl Jobs {
             log: format!("{reason}; {}:\n{}", log_path.display(), log_tail(&log_path)),
         };
         match finished.outcome {
-            Outcome::Exited(status) if status.success() => Ok(()),
-            Outcome::Exited(status) => Err(failed(status.to_string())),
-            Outcome::TimedOut { elapsed, limit } => Err(failed(format!(
+            ChildExit::Exited(status) if status.success() => Ok(()),
+            ChildExit::Exited(status) => Err(failed(status.to_string())),
+            ChildExit::TimedOut { elapsed, limit } => Err(failed(format!(
                 "compile job timed out after {:.2}s (limit {:.2}s) and was killed",
                 elapsed.as_secs_f64(),
                 limit.as_secs_f64(),
             ))),
-            Outcome::MemoryExceeded { observed, limit } => Err(failed(format!(
+            ChildExit::MemoryExceeded { observed, limit } => Err(failed(format!(
                 "compile job exceeded memory limit ({observed} bytes > {limit} bytes) and was \
                  killed: a package whose module needs more states it as \
                  `builder_config.peak_memory.{}`",
                 kind.name()
             ))),
-            Outcome::Cancelled => Err(Error::Cancelled),
+            ChildExit::Cancelled => Err(Error::Cancelled),
         }
     }
 
@@ -898,7 +898,7 @@ impl Jobs {
         if finished.success() {
             return Ok(());
         }
-        if matches!(finished.outcome, Outcome::Cancelled) {
+        if matches!(finished.outcome, ChildExit::Cancelled) {
             return Err(Error::Cancelled);
         }
         Err(Error::Job {

@@ -6,7 +6,7 @@
 
 use chat::{Formats, ToolCallFormat};
 use hlse::checkpoint::Checkpoint;
-use hlse::processor::{Completion, Messages, Processor, Prompt, Refusal};
+use hlse::processor::{Completion, Messages, Processor, Prompt, RenderError};
 
 use crate::encoding;
 
@@ -26,7 +26,7 @@ impl Processor for ErgoProcessor {
         Ok(Self)
     }
 
-    fn render(&self, messages: &Messages) -> Result<Prompt, Refusal> {
+    fn render(&self, messages: &Messages) -> Result<Prompt, RenderError> {
         encoding::encode(messages)
     }
 

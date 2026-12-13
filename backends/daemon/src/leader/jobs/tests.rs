@@ -10,7 +10,7 @@ use proto::request::wire::{JobRecord, JobStatus};
 use proto::request::{Elapsed, Event, FinishReason, MigrationCause, RejectionKind, Request};
 
 use super::{Jobs, drive, unix_now};
-use crate::engine::hold::{HoldTarget, RequestHold};
+use crate::engine::hold::{AdmissionGate, GateTarget};
 use crate::leader::wal::Migrator;
 use crate::test_support::{ScriptedEngine, scripted_client, video_jobs};
 
@@ -73,7 +73,7 @@ fn engine(
 
 /// Creates a job of `jobs` under `bounds` and submits its request through `hold`, leaving its
 /// driver to record it; returns its identifier.
-async fn start(jobs: &Arc<Jobs>, hold: &Arc<RequestHold>, bounds: VideoJobs) -> String {
+async fn start(jobs: &Arc<Jobs>, hold: &Arc<AdmissionGate>, bounds: VideoJobs) -> String {
     let (record, cancel) = jobs.create(lowered(), &bounds, unix_now()).unwrap();
     assert_eq!(record.status, JobStatus::Queued as i32);
     assert_eq!(record.completed_steps, 0);
@@ -147,23 +147,23 @@ async fn a_job_survives_an_epoch_change_and_completes_with_its_video() {
     );
 
     let jobs = Arc::new(Jobs::default());
-    let hold = Arc::new(RequestHold::new());
+    let hold = Arc::new(AdmissionGate::new());
     // Held to the test's end, as an epoch update keeps the client of each engine it moves a hold
     // off (`Replicas::follow_epoch`) to the update's end: moving the hold off the engine
     // never lets go of a link (`EngineClient::detach`) whose answers, such as the drain's
     // migratable end, are still on their way.
-    hold.set_target(HoldTarget::Engine(Arc::clone(&first)));
+    hold.set_target(GateTarget::Engine(Arc::clone(&first)));
     let bounds = limits(4, 1 << 30);
     let id = start(&jobs, &hold, bounds).await;
     // Between the epochs no engine serves: the migrated request waits in the hold.
-    hold.set_target(HoldTarget::Holding);
+    hold.set_target(GateTarget::Holding);
 
     let running = until(&jobs, &id, |record| record.completed_steps == 2).await;
     assert_eq!(running.status, JobStatus::InProgress as i32, "{running:?}");
     assert_eq!(running.phase.as_deref(), Some("denoising"));
     assert_eq!(running.inference_time_s, Some(2.0));
 
-    hold.set_target(HoldTarget::Engine(second));
+    hold.set_target(GateTarget::Engine(second));
     let done = until(&jobs, &id, status(JobStatus::Completed)).await;
     assert!(second_engine.submitted.try_recv().is_ok());
     assert_eq!(done.completed_steps, done.total_steps);
@@ -196,8 +196,8 @@ async fn a_job_survives_an_epoch_change_and_completes_with_its_video() {
 async fn a_cancelled_job_ends_its_request_and_leaves_no_record() {
     let (serving, serving_engine) = engine(1, vec![progress("denoising", 1)]);
     let jobs = Arc::new(Jobs::default());
-    let hold = Arc::new(RequestHold::new());
-    hold.set_target(HoldTarget::Engine(serving));
+    let hold = Arc::new(AdmissionGate::new());
+    hold.set_target(GateTarget::Engine(serving));
     let id = start(&jobs, &hold, limits(4, 1 << 30)).await;
     until(&jobs, &id, status(JobStatus::InProgress)).await;
 
@@ -251,8 +251,8 @@ async fn a_refused_or_videoless_request_fails_its_job() {
     ] {
         let (serving, _engine) = engine(1, events);
         let jobs = Arc::new(Jobs::default());
-        let hold = Arc::new(RequestHold::new());
-        hold.set_target(HoldTarget::Engine(serving));
+        let hold = Arc::new(AdmissionGate::new());
+        hold.set_target(GateTarget::Engine(serving));
         let id = start(&jobs, &hold, limits(4, 1 << 30)).await;
 
         let failed = until(&jobs, &id, status(JobStatus::Failed)).await;
@@ -323,9 +323,9 @@ async fn a_video_beyond_the_retained_bytes_fails_its_job() {
     let length = 3000;
     let bounds = limits(4, length + length / 2);
     let jobs = Arc::new(Jobs::default());
-    let hold = Arc::new(RequestHold::new());
+    let hold = Arc::new(AdmissionGate::new());
     let (serving, _engine) = engine(1, vec![video_jobs::artifact(video(length)), completed()]);
-    hold.set_target(HoldTarget::Engine(serving));
+    hold.set_target(GateTarget::Engine(serving));
 
     let kept = start(&jobs, &hold, bounds).await;
     until(&jobs, &kept, status(JobStatus::Completed)).await;
@@ -351,8 +351,8 @@ async fn a_video_beyond_the_retained_bytes_fails_its_job() {
 async fn a_job_submits_its_lowered_request() {
     let (serving, serving_engine) = engine(1, vec![video_jobs::artifact(video(10)), completed()]);
     let jobs = Arc::new(Jobs::default());
-    let hold = Arc::new(RequestHold::new());
-    hold.set_target(HoldTarget::Engine(serving));
+    let hold = Arc::new(AdmissionGate::new());
+    hold.set_target(GateTarget::Engine(serving));
     let id = start(&jobs, &hold, limits(4, 1 << 30)).await;
     until(&jobs, &id, status(JobStatus::Completed)).await;
 

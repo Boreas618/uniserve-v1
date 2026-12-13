@@ -34,9 +34,8 @@ use super::replay::{
     select_fitting_batch, shrink_prefix_caps, shrink_row_counts, trim_row_to_cap,
 };
 use super::worker::{
-    HostGpuCandidate, PlacementPlan, ReplaySide, calibrate, choose_sanitizer_devices,
-    evaluate_candidate_tally, merge_calibration_baselines, project_forced_for_half,
-    resolve_publish_baseline, run_replay_steps, tally_against_predecessor,
+    ReplaySide, calibrate, evaluate_candidate_tally, merge_calibration_baselines,
+    project_forced_for_half, resolve_publish_baseline, run_replay_steps, tally_against_predecessor,
 };
 use super::*;
 
@@ -2784,43 +2783,6 @@ fn published_layout_distinguishes_expert_parallel_and_expert_union_topologies() 
 }
 
 #[test]
-fn idle_gpu_offload_selects_disjoint_idle_gpus_and_falls_back_to_colocated_when_scarce() {
-    let gpu = |index: u32, active_processes: usize| HostGpuCandidate {
-        index,
-        active_processes,
-    };
-    let gpus = vec![gpu(0, 1), gpu(1, 1), gpu(2, 0), gpu(3, 0)];
-
-    // TP2 serving on [0, 1] with idle [2, 3] offloads cleanly to [2, 3].
-    assert_eq!(
-        choose_sanitizer_devices(&[0, 1], &gpus),
-        PlacementPlan {
-            devices: vec![2, 3],
-            offloaded: true,
-        }
-    );
-
-    // TP4 serving on [0, 1, 2, 3] has zero disjoint idle GPUs -> stays colocated in-process.
-    assert_eq!(
-        choose_sanitizer_devices(&[0, 1, 2, 3], &gpus),
-        PlacementPlan {
-            devices: vec![0, 1, 2, 3],
-            offloaded: false,
-        }
-    );
-
-    // A GPU another process computes on is no idle GPU: one serving GPU with no idle GPU beside
-    // it stays colocated.
-    assert_eq!(
-        choose_sanitizer_devices(&[0], &[gpu(0, 1), gpu(2, 1)]),
-        PlacementPlan {
-            devices: vec![0],
-            offloaded: false,
-        }
-    );
-}
-
-#[test]
 fn isomorphic_fingerprints_skip_identical_updates_and_never_skip_divergent_or_zero_digests() {
     let mut entries_a = BTreeSet::new();
     entries_a.insert("launch:rmsnorm:k1".to_owned());
@@ -4736,54 +4698,6 @@ fn a_host_without_the_predecessors_reference_scores_nothing_and_keeps_the_hard_g
     // No host holds the reference: nothing was compared, which is refused, never admitted.
     let (verdict, _) = verdict_of(vec![host(&reference, false), host(&reference, false)]);
     assert!(matches!(verdict, Verdict::Refused(_)));
-}
-
-/// A sanitizer offloaded onto idle GPUs runs the deployment's own ranks there: each rank of this
-/// host keeps its number, group and position and is placed on the offload device that stands in
-/// for its serving device, so every rank lands on a device the sanitizer's process serves. Ranks
-/// of other hosts keep the devices the deployment gave them.
-#[test]
-fn offloaded_sanitizer_ranks_are_placed_on_the_devices_the_sanitizer_serves() {
-    use proto::config::{RankDevice, WorkerRank};
-
-    use crate::process::topology::ranks::members;
-
-    let mut launch = testkit::serving::launch();
-    let host = launch.host.clone();
-    launch.devices = vec![0, 1];
-    let group = &mut launch.engine_config.parallel.worker_groups[0];
-    group.ranks = vec![
-        WorkerRank {
-            host: host.clone(),
-            device: RankDevice::cuda(0),
-        },
-        WorkerRank {
-            host: "another-host".to_owned(),
-            device: RankDevice::cuda(0),
-        },
-        WorkerRank {
-            host,
-            device: RankDevice::cuda(1),
-        },
-    ];
-    let serving: Vec<_> = members(&launch).expect("the serving placement");
-
-    let plan = PlacementPlan {
-        devices: vec![2, 3],
-        offloaded: true,
-    };
-    plan.place(&mut launch);
-
-    assert_eq!(launch.devices, [2, 3]);
-    let offloaded = members(&launch).expect("every rank is on a device the sanitizer serves");
-    assert_eq!(offloaded.len(), serving.len());
-    for (was, now) in serving.iter().zip(&offloaded) {
-        assert_eq!((was.0, was.1, was.2), (now.0, now.1, now.2));
-    }
-    let devices: Vec<i32> = offloaded.iter().map(|member| member.3.0).collect();
-    assert_eq!(devices, [2, 3]);
-    let ranks = &launch.engine_config.parallel.worker_groups[0].ranks;
-    assert_eq!(ranks[1].device, RankDevice::cuda(0));
 }
 
 /// The divisions a batch is calibrated over part every two of its rows, with the fewest

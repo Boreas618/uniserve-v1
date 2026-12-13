@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 use super::duration::{AudioClip, audio_clip, start_offset};
 use super::{REFERENCES, Vision};
 use crate::request::video::media::{AudioMetadata, MediaMetadata, VideoMetadata};
-use crate::request::video::{InputError, Reference, ReferenceKind, Resolution, VideoSpec};
+use crate::request::video::{InputError, Reference, ReferenceKind, Resolution, VideoConfig};
 use crate::request::{FPS, FRAMES, RESOLUTION_RULE, ReferenceLimits, VideoTask};
 
 /// The keyframe sets a request may anchor, by the generated frames their `frame_index` values
@@ -26,7 +26,7 @@ pub(crate) fn reference(index: usize, message: impl Into<String>) -> InputError 
 
 /// The task a request's references select: none is `t2va`, image keyframes alone (`frame_index` 0
 /// or -1) are `fl2va`, and any reference without a frame index makes it `ref2va`.
-pub fn task(request: &VideoSpec) -> VideoTask {
+pub fn task(request: &VideoConfig) -> VideoTask {
     let keyframes = request.references.iter().filter(|r| is_keyframe(r)).count() as u32;
     let references = request.references.len() as u32 - keyframes;
     VideoTask::of(keyframes, 0, references)

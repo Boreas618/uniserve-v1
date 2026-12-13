@@ -37,23 +37,25 @@
 
 use std::collections::VecDeque;
 use std::io;
-use std::time::Duration;
 
 use storage::protocol::Segment;
 use storage::runtime::{Completion, Request};
 
 use super::outstanding::Outstanding;
 use super::trace::{Input, TICK, frame, frames};
-use super::{BufferPool, Input as PoolInput, QueueId, Revoke};
+use super::{BufferPool, Input as PoolInput, Output as PoolOutput, QueueId, Revoke};
 use hlse_core::Machine;
+use hlse_core::pool_gate::{PoolGate, PoolGateInput, PoolGateOutput};
 
 /// What the buffer pool's thread holds for a pool between its inputs, as a replay holds it:
-/// the revocations the pool asked and no input answered yet, the tokens of what it asked its
-/// queue pairs' allocators ([`Outstanding`]), and the completions under request number 0 that
-/// stated them, in order, until the replay takes them.
+/// the revocations the pool asked and no input answered yet, the verified question/displacement
+/// gate ([`PoolGate`]), the data-plane tokens of what it asked its queue pairs' allocators
+/// ([`Outstanding`]), and the completions under request number 0 that stated them, in order,
+/// until the replay takes them.
 #[derive(Default)]
 pub(crate) struct Held {
     pub(crate) revoking: Vec<Revoke>,
+    pub(crate) gate: PoolGate,
     pub(crate) outstanding: Outstanding,
     pub(crate) asked: VecDeque<(QueueId, Completion)>,
 }
@@ -63,19 +65,24 @@ impl Held {
     /// completion that states one kept in order.
     fn take_asked(&mut self, pool: &mut BufferPool) {
         while let Some(output) = pool.next_asked() {
-            if let Ok(stated) = self.outstanding.take(output) {
+            if let Ok(stated) = self.outstanding.take(&mut self.gate, output) {
                 self.asked.push_back(stated);
             }
         }
     }
 }
 
-/// The pool takes `input` as the buffer pool's thread gives it, and the tokens of what the pool
-/// asked its allocators follow it: a `Request::Lease { arena }` that passed the lease of the ledger
-/// holding `arena` to its queue pair displaces the questions the other queue pairs held for that
-/// arena ([`Outstanding::clear_other_lessee_questions`]), since the ledger withdrew them
-/// (`Arenas::lease`). The thread and the replay take every request through this function.
-pub(crate) fn take(pool: &mut BufferPool, outstanding: &mut Outstanding, input: PoolInput) {
+/// The pool takes `input` as the buffer pool's thread gives it, and the verified [`PoolGate`]
+/// plus data-plane allocator tokens follow it: a `Request::Lease { arena }` that passed the lease
+/// of the ledger holding `arena` to its queue pair displaces the other queue pairs' open questions
+/// for that arena via [`PoolGateInput::DisplaceQuestions`] and drops their displaced tokens from
+/// `outstanding`. The thread and the replay take every request through this function.
+pub(crate) fn take(
+    pool: &mut BufferPool,
+    gate: &mut PoolGate,
+    outstanding: &mut Outstanding,
+    input: PoolInput,
+) {
     let lease = match &input {
         PoolInput::Request {
             queue,
@@ -90,12 +97,47 @@ pub(crate) fn take(pool: &mut BufferPool, outstanding: &mut Outstanding, input: 
     if let Some((queue, arena)) = lease
         && pool.lessee_of(arena) == Some(queue)
     {
-        outstanding.clear_other_lessee_questions(queue, arena);
+        gate.take(PoolGateInput::DisplaceQuestions {
+            new_lessee: queue,
+            arena,
+        });
+        while let Some(output) = gate.next() {
+            match output {
+                PoolGateOutput::DropQuestionToken { queue, question } => {
+                    outstanding.drop_question(queue, question);
+                }
+                other => {
+                    unreachable!("DisplaceQuestions only emits DropQuestionToken, got {other:?}")
+                }
+            }
+        }
     }
 }
 
+/// Drives `pool` through its verified [`Machine::take`] entry and returns any single synchronous
+/// control response queued for the input, leaving `responses_out` empty so no later control call
+/// can observe a stale response.
+pub(crate) fn step(pool: &mut BufferPool, input: PoolInput) -> Option<PoolOutput> {
+    Machine::take(pool, input);
+    pool.next_response()
+}
+
+/// Drives `PoolInput::BorrowerGone` through [`Machine::take`] and drains every queued
+/// [`PoolOutput::Revoke`] response in order.
+pub(crate) fn step_borrower_gone(pool: &mut BufferPool, peer: u64) -> Vec<Revoke> {
+    Machine::take(pool, PoolInput::BorrowerGone { peer });
+    let mut asked = Vec::new();
+    while let Some(output) = pool.next_response() {
+        match output {
+            PoolOutput::Revoke(revoke) => asked.push(revoke),
+            other => unreachable!("BorrowerGone only responds with Revoke, got {other:?}"),
+        }
+    }
+    asked
+}
+
 /// Grants the region named `region` the run `run` from unit `first` on behalf of epoch
-/// `by_epoch` ([`BufferPool::grant_segments`]), as the thread grants it and a replay acts on its
+/// `by_epoch` (`PoolInput::GrantSegments`), as the thread grants it and a replay acts on its
 /// record: the pool's response, or a refusal for a region the pool does not name.
 pub(crate) fn grant(
     pool: &mut BufferPool,
@@ -104,14 +146,25 @@ pub(crate) fn grant(
     run: &[(Segment, u32)],
     by_epoch: Option<u64>,
 ) -> Result<(), String> {
-    match pool.region_number(region) {
-        Some(number) => pool.grant_segments(number, first, run, by_epoch),
-        None => Err(format!("no region {region}")),
+    let Some(number) = pool.region_number(region) else {
+        return Err(format!("no region {region}"));
+    };
+    match step(
+        pool,
+        PoolInput::GrantSegments {
+            region: number,
+            first,
+            segments: run.to_vec(),
+            by_epoch,
+        },
+    ) {
+        Some(PoolOutput::Segment(result)) => result,
+        other => unreachable!("GrantSegments always responds with Segment, got {other:?}"),
     }
 }
 
 /// Withdraws `segment` from the region named `region` on behalf of epoch `by_epoch`
-/// ([`BufferPool::withdraw_segment`]), as the thread withdraws it and a replay acts on its record:
+/// (`PoolInput::WithdrawSegment`), as the thread withdraws it and a replay acts on its record:
 /// the pool's response, or a refusal for a region the pool does not name.
 pub(crate) fn withdraw(
     pool: &mut BufferPool,
@@ -119,9 +172,19 @@ pub(crate) fn withdraw(
     segment: Segment,
     by_epoch: Option<u64>,
 ) -> Result<(), String> {
-    match pool.region_number(region) {
-        Some(number) => pool.withdraw_segment(number, segment, by_epoch),
-        None => Err(format!("no region {region}")),
+    let Some(number) = pool.region_number(region) else {
+        return Err(format!("no region {region}"));
+    };
+    match step(
+        pool,
+        PoolInput::WithdrawSegment {
+            region: number,
+            segment,
+            by_epoch,
+        },
+    ) {
+        Some(PoolOutput::Segment(result)) => result,
+        other => unreachable!("WithdrawSegment always responds with Segment, got {other:?}"),
     }
 }
 
@@ -161,11 +224,22 @@ fn act(
             let (restored, outstanding) =
                 super::serde_image::from_slice(image).map_err(|error| error.to_string())?;
             *pool = restored;
+            held.gate.take(PoolGateInput::ResetQuestions);
             held.outstanding = Outstanding::default();
-            held.outstanding.resume(outstanding);
+            held.outstanding.resume(&mut held.gate, outstanding);
         }
         Input::Open(client, open, _) => {
-            return Ok(Some(pool.admit(*client, open).map(|_| ())));
+            let admitted = match step(
+                pool,
+                PoolInput::Admit {
+                    client: *client,
+                    open: open.clone(),
+                },
+            ) {
+                Some(PoolOutput::Admitted(result)) => result,
+                other => unreachable!("Admit always responds with Admitted, got {other:?}"),
+            };
+            return Ok(Some(admitted.map(|_| ())));
         }
         Input::Close(client, budget) => {
             Machine::take(
@@ -176,18 +250,19 @@ fn act(
                 },
             );
             held.take_asked(pool);
-            for ended in held.outstanding.close(*client) {
+            for ended in held.outstanding.close(&mut held.gate, *client) {
                 Machine::take(pool, ended);
             }
         }
         Input::Request(queue, budget, record) => match Request::decode(record) {
             Ok((_, request)) if Outstanding::replies(&request) => {
-                if let Some(reply) = held.outstanding.reply(*queue, request) {
+                if let Some(reply) = held.outstanding.reply(&mut held.gate, *queue, request) {
                     Machine::take(pool, reply);
                 }
             }
             Ok((id, request)) => take(
                 pool,
+                &mut held.gate,
                 &mut held.outstanding,
                 PoolInput::Request {
                     queue: *queue,
@@ -201,27 +276,70 @@ fn act(
         Input::StepMaintenance(budget) => {
             Machine::take(pool, PoolInput::StepMaintenance { budget: *budget });
         }
-        Input::Completed(client, group, value) => pool.advance(*client, *group, *value),
-        Input::Tick(now) => {
-            pool.tick(*now);
-        }
-        Input::Start(_) => {}
-        Input::Done(task, tokens) => pool.done(*task, *tokens),
-        Input::Ended(task, ok) => pool.ended(*task, *ok),
-        Input::Lost(task) => pool.lost(*task),
-        Input::Publish(epoch) => pool.commit_update(*epoch),
-        Input::RollBack(epoch, budget) => Machine::take(
+        Input::Completed(client, group, value) => Machine::take(
             pool,
-            PoolInput::RollBack {
-                epoch: *epoch,
-                budget: *budget,
+            PoolInput::Advance {
+                client: *client,
+                group: *group,
+                completed: *value,
             },
         ),
+        Input::Tick(now) => {
+            let _ = step(pool, PoolInput::Tick(*now));
+        }
+        Input::Start(_) => {}
+        Input::Done((queue, request), tokens) => {
+            let _ = step(
+                pool,
+                PoolInput::Done {
+                    queue: *queue,
+                    request: *request,
+                    tokens: *tokens,
+                },
+            );
+        }
+        Input::Ended((queue, request), ok) => {
+            let _ = step(
+                pool,
+                PoolInput::Ended {
+                    queue: *queue,
+                    request: *request,
+                    ok: *ok,
+                },
+            );
+        }
+        Input::Lost((queue, request)) => {
+            let _ = step(
+                pool,
+                PoolInput::Lost {
+                    queue: *queue,
+                    request: *request,
+                },
+            );
+        }
+        Input::Publish(epoch) => {
+            let _ = step(pool, PoolInput::CommitUpdate(*epoch));
+        }
+        Input::RollBack(epoch, budget) => {
+            let _ = step(
+                pool,
+                PoolInput::RollBack {
+                    epoch: *epoch,
+                    budget: *budget,
+                },
+            );
+        }
         Input::Hold(holder, keys) => {
-            pool.hold(*holder, keys);
+            let _ = step(
+                pool,
+                PoolInput::Hold {
+                    holder: *holder,
+                    keys: keys.clone(),
+                },
+            );
         }
         Input::ReleaseHolds(holder) => {
-            pool.release_holds(*holder);
+            let _ = step(pool, PoolInput::ReleaseHolds(*holder));
         }
         Input::Grant(region, first, run, by_epoch, _) => {
             return Ok(Some(grant(pool, region, *first, run, *by_epoch)));
@@ -230,24 +348,63 @@ fn act(
             return Ok(Some(withdraw(pool, region, *segment, *by_epoch)));
         }
         Input::Borrow(peer, client, owner) => {
-            pool.borrow(*peer, *client, *owner);
+            let _ = step(
+                pool,
+                PoolInput::Borrow {
+                    peer: *peer,
+                    client: *client,
+                    owner: *owner,
+                },
+            );
         }
         Input::BorrowFollow(peer, client, owner) => {
-            pool.borrow_follow(*peer, *client, *owner);
+            let _ = step(
+                pool,
+                PoolInput::BorrowFollow {
+                    peer: *peer,
+                    client: *client,
+                    owner: *owner,
+                },
+            );
         }
-        Input::FollowRemoteBatch(task, positions) => {
-            pool.follow_remote_batch(*task, positions.clone());
+        Input::FollowRemoteBatch((queue, request), positions) => {
+            let _ = step(
+                pool,
+                PoolInput::FollowBatch {
+                    queue: *queue,
+                    request: *request,
+                    positions: positions.clone(),
+                },
+            );
         }
-        Input::FollowRemoteEnded(task) => {
-            pool.follow_remote_ended(*task);
+        Input::FollowRemoteEnded((queue, request)) => {
+            let _ = step(
+                pool,
+                PoolInput::FollowEnded {
+                    queue: *queue,
+                    request: *request,
+                },
+            );
         }
         Input::GiveBack(client, owner) => {
-            pool.give_back(*client, *owner);
+            let _ = step(
+                pool,
+                PoolInput::GiveBack {
+                    client: *client,
+                    owner: *owner,
+                },
+            );
         }
         Input::ReleaseBorrows(peer, lend) => {
-            pool.release_borrows(*peer, *lend);
+            let _ = step(
+                pool,
+                PoolInput::ReleaseBorrows {
+                    peer: *peer,
+                    lend: *lend,
+                },
+            );
         }
-        Input::BorrowerGone(peer) => revoking.extend(pool.borrower_gone(*peer)),
+        Input::BorrowerGone(peer) => revoking.extend(step_borrower_gone(pool, *peer)),
         Input::Revoked(peer, lend) => {
             let asked = revoking
                 .iter()
@@ -259,35 +416,88 @@ fn act(
                         lend.0, lend.1.0
                     )
                 })?;
-            pool.revoked(revoking.remove(asked).revoked());
+            let _ = step(pool, PoolInput::Revoked(revoking.remove(asked).revoked()));
         }
         // The server retires only a region the pool names.
         Input::RetireRegion(region, budget) => {
             if let Some(number) = pool.region_number(region) {
-                pool.retire_region_budgeted(number, *budget);
+                let _ = step(
+                    pool,
+                    PoolInput::RetireRegion {
+                        region: number,
+                        budget: *budget,
+                    },
+                );
             }
         }
         Input::AttachHost(client, attach) => {
-            pool.attach_host(*client, attach)?;
+            match step(
+                pool,
+                PoolInput::AttachHost {
+                    client: *client,
+                    attach: attach.clone(),
+                },
+            ) {
+                Some(PoolOutput::HostAttached(result)) => {
+                    result?;
+                }
+                other => {
+                    unreachable!("AttachHost always responds with HostAttached, got {other:?}")
+                }
+            }
         }
         Input::DetachHost(client, region, budget) => {
             if let Some(number) = pool.region_number(region) {
-                pool.detach_host_budgeted(*client, number, *budget);
+                let _ = step(
+                    pool,
+                    PoolInput::DetachHost {
+                        client: *client,
+                        region: number,
+                        budget: *budget,
+                    },
+                );
             }
         }
         // The server reserves and grows only a region the pool names.
         Input::ReserveHost(client, region, units) => {
             if let Some(number) = pool.region_number(region) {
-                pool.reserve_host(*client, number, *units)?;
+                match step(
+                    pool,
+                    PoolInput::ReserveHost {
+                        client: *client,
+                        region: number,
+                        units: *units,
+                    },
+                ) {
+                    Some(PoolOutput::HostReserved(result)) => {
+                        result?;
+                    }
+                    other => {
+                        unreachable!("ReserveHost always responds with HostReserved, got {other:?}")
+                    }
+                }
             }
         }
         Input::GrowHost(client, region, units) => {
             if let Some(number) = pool.region_number(region) {
-                pool.grow_host(*client, number, *units);
+                let _ = step(
+                    pool,
+                    PoolInput::GrowHost {
+                        client: *client,
+                        region: number,
+                        units: *units,
+                    },
+                );
             }
         }
         Input::EndReservation(client, reservation) => {
-            pool.end_reservation(*client, *reservation);
+            let _ = step(
+                pool,
+                PoolInput::EndReservation {
+                    client: *client,
+                    reservation: *reservation,
+                },
+            );
         }
     }
     Ok(None)
@@ -384,12 +594,15 @@ pub(crate) fn restore_format(
             super::FORMATS
         ));
     };
-    pool.set_deadlines(
-        Duration::from_nanos(limits.0),
-        Duration::from_nanos(limits.1),
+    Machine::take(
+        &mut pool,
+        PoolInput::SetDeadlines {
+            transfer_ns: limits.0,
+            put_ns: limits.1,
+        },
     );
     let mut held = Held::default();
-    held.outstanding.resume(outstanding);
+    held.outstanding.resume(&mut held.gate, outstanding);
     Ok((pool, held))
 }
 
@@ -447,4 +660,5 @@ pub(crate) fn discard_effects(pool: &mut BufferPool, held: &mut Held) {
     while pool.next_started().is_some() {}
     while pool.next_stopped().is_some() {}
     while pool.next_span().is_some() {}
+    while pool.next_response().is_some() {}
 }

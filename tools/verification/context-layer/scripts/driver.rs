@@ -15,7 +15,7 @@ use hlse_core::replay::{JsonValue, ReplayDriver, StepAction, TraceReplay, TraceS
 
 /// A TLA key `<<ver, context, form, tokens, salt>>`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct TKey {
+struct TraceKey {
     ver: usize,
     ctx: usize,
     form: KeyForm,
@@ -28,7 +28,7 @@ struct TKey {
 enum TCell {
     None,
     Own,
-    Ref(TKey),
+    Ref(TraceKey),
 }
 
 /// A TLA step record; `out` is the whole record the step leaves.
@@ -56,14 +56,14 @@ struct TState {
     tab: Vec<Vec<Vec<TCell>>>,
     live: Vec<Vec<bool>>,
     steps: Vec<Vec<TStep>>,
-    shared: BTreeSet<(usize, TKey)>,
-    tier: BTreeSet<TKey>,
+    shared: BTreeSet<(usize, TraceKey)>,
+    tier: BTreeSet<TraceKey>,
     ver: usize,
     publishing: bool,
 }
 
 impl TState {
-    fn has(&self, g: usize, key: &TKey) -> bool {
+    fn has(&self, g: usize, key: &TraceKey) -> bool {
         self.shared.contains(&(g, key.clone()))
     }
 }
@@ -82,10 +82,10 @@ fn parse_form(s: &str) -> KeyForm {
     }
 }
 
-fn parse_key(v: &JsonValue) -> TKey {
+fn parse_key(v: &JsonValue) -> TraceKey {
     let a = v.as_arr();
     assert_eq!(a.len(), 5, "key {v:?}");
-    TKey {
+    TraceKey {
         ver: a[0].as_usize(),
         ctx: a[1].as_usize(),
         form: parse_form(a[2].as_str()),
@@ -202,7 +202,7 @@ fn dev_rec(st: &TState, r: usize) -> Vec<Token> {
 /// The digest of a TLA key: a content key is the block's own tokens; a prefix key the
 /// tokens through its block and the context's `after` tokens past it; a snapshot key its
 /// whole (block-aligned) prefix; a tail key the prefix through its last position.
-fn digest(key: &TKey, decls: &[ContextDecl], b: usize) -> Key {
+fn digest(key: &TraceKey, decls: &[ContextDecl], b: usize) -> Key {
     let after = decls[key.ctx].after;
     match key.form {
         KeyForm::Content => block_digest(key.ver, key.ctx, true, 0, &key.salt, &key.toks, 0, b),
@@ -300,7 +300,7 @@ struct Driver {
     ids: BTreeMap<(usize, Key), usize>,
     next_id: usize,
     /// The `BlockKey` the Rust machine published under each TLA key.
-    published: BTreeMap<TKey, BlockKey>,
+    published: BTreeMap<TraceKey, BlockKey>,
     /// How often the replay reached each behaviour of note (its coverage).
     cover: BTreeMap<&'static str, usize>,
 }
@@ -351,7 +351,7 @@ impl Driver {
         }
     }
 
-    fn digest(&self, key: &TKey) -> Key {
+    fn digest(&self, key: &TraceKey) -> Key {
         digest(key, &self.decls, self.b)
     }
 
@@ -370,7 +370,7 @@ impl Driver {
     /// The `BlockKey` the pool states for a TLA key: the one the Rust machine published, or
     /// (for a key published before by another group's request and never stated here) its
     /// executable identity alone.
-    fn block_key(&self, key: &TKey) -> BlockKey {
+    fn block_key(&self, key: &TraceKey) -> BlockKey {
         match self.published.get(key) {
             Some(k) => k.clone(),
             None => BlockKey::stated(computation_key(key.ver), key.ctx, key.form, self.digest(key)),
@@ -469,7 +469,7 @@ impl Driver {
 
         // The catalogue: every group's (digest, key) under the TLA keys, with the identities
         // the driver named.
-        let want: BTreeMap<(usize, Key), &TKey> =
+        let want: BTreeMap<(usize, Key), &TraceKey> =
             st.shared.iter().map(|(g, key)| ((*g, self.digest(key)), key)).collect();
         assert_eq!(want.len(), st.shared.len(), "{ctx}: two TLA keys under one digest");
         let mut got: BTreeSet<(usize, Key)> = BTreeSet::new();
@@ -510,7 +510,7 @@ impl Driver {
         post: &TState,
         r: usize,
         ctx: &str,
-    ) -> (Vec<usize>, Vec<CellRange>, Output, Vec<(usize, usize, TKey)>, bool, bool, bool) {
+    ) -> (Vec<usize>, Vec<CellRange>, Output, Vec<(usize, usize, TraceKey)>, bool, bool, bool) {
         let b = self.b as i64;
         let nc = self.decls.len();
         let ni = self.ni();
@@ -555,12 +555,12 @@ impl Driver {
         };
         // Every key the request publishes is named under its own salt.
         let salt = self.salts[r].clone();
-        let pub_key = |c: usize, k: usize| -> TKey {
+        let pub_key = |c: usize, k: usize| -> TraceKey {
             let bu = self.b;
             if self.decls[c].by_content {
-                TKey { ver, ctx: c, form: KeyForm::Content, toks: r2[k * bu..(k + 1) * bu].to_vec(), salt: salt.clone() }
+                TraceKey { ver, ctx: c, form: KeyForm::Content, toks: r2[k * bu..(k + 1) * bu].to_vec(), salt: salt.clone() }
             } else {
-                TKey {
+                TraceKey {
                     ver,
                     ctx: c,
                     form: KeyForm::Prefix,
@@ -573,9 +573,9 @@ impl Driver {
         // The deepest block boundary the step crossed and committed.
         let crossed = (s.m / self.b) * self.b;
         let boundary = if crossed > s.base { crossed } else { 0 };
-        let snap_key = |c: usize| -> TKey {
+        let snap_key = |c: usize| -> TraceKey {
             assert_eq!(s.inputs[..boundary], r2[..boundary], "{ctx}: inputs and record differ below the boundary");
-            TKey { ver, ctx: c, form: KeyForm::Snapshot, toks: s.inputs[..boundary].to_vec(), salt: salt.clone() }
+            TraceKey { ver, ctx: c, form: KeyForm::Snapshot, toks: s.inputs[..boundary].to_vec(), salt: salt.clone() }
         };
 
         // The snapshots TLA took: a snapshot cell at the boundary, or (the request ending) a
@@ -648,7 +648,7 @@ impl Driver {
         // The cells handed the pool under their keys, and released cells. Every block the kept
         // positions newly fill and every snapshot taken goes to the pool, a duplicate (its key
         // the group knows) too; the group gains the keys it did not know.
-        let mut published: Vec<(usize, usize, TKey)> = Vec::new();
+        let mut published: Vec<(usize, usize, TraceKey)> = Vec::new();
         let mut released: Vec<(usize, usize)> = Vec::new();
         let mut duplicated = false;
         let mut window = false;
@@ -731,9 +731,9 @@ impl Driver {
         let held = |c: usize, k: usize| {
             let decl = &self.decls[c];
             let key = if decl.by_content {
-                TKey { ver: pre.ver, ctx: c, form: KeyForm::Content, toks: rec[k * b..(k + 1) * b].to_vec(), salt: salt.clone() }
+                TraceKey { ver: pre.ver, ctx: c, form: KeyForm::Content, toks: rec[k * b..(k + 1) * b].to_vec(), salt: salt.clone() }
             } else {
-                TKey { ver: pre.ver, ctx: c, form: KeyForm::Prefix, toks: rec[..(k + 1) * b + decl.after].to_vec(), salt: salt.clone() }
+                TraceKey { ver: pre.ver, ctx: c, form: KeyForm::Prefix, toks: rec[..(k + 1) * b + decl.after].to_vec(), salt: salt.clone() }
             };
             pre.has(pre.grp[r], &key)
         };
@@ -764,7 +764,7 @@ impl Driver {
                         match cell {
                             TCell::Ref(key) => mapped.push((c, k, self.digest(key))),
                             TCell::Own => {
-                                let key = TKey {
+                                let key = TraceKey {
                                     ver: pre.ver,
                                     ctx: c,
                                     form: KeyForm::Tail,

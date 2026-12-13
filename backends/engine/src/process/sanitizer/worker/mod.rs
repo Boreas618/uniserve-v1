@@ -3,8 +3,7 @@
 //! Runs directly inside `hlse engine` on isolated thread-scoped [`ops::SourceScope`],
 //! [`platform::StreamScope`], [`platform::private::PrivateScope`], and [`CancelSignal`] contexts:
 //! - Full physical SMs on the shared `PrimaryContext` with hardware least-priority CUDA streams
-//!   (`Stream::with_sanitizer_priority`) and least-priority NCCL collectives (`Group::with_least_priority`),
-//!   or automatic zero-copy P2P offload onto idle GPUs when available.
+//!   (`Stream::with_sanitizer_priority`) and least-priority NCCL collectives (`Group::with_least_priority`).
 //! - CUDA-graphed replay (`Graphs::run_shadow_graphed` under `GroupMode::GraphSubmit`) on decode
 //!   and repeated buckets with shared-`GroupHold` eager fallback.
 //! - Zero-copy read-only shared `WeightStore` and warm shared `Compiler` (`CUlibrary` / `StageCache`).
@@ -42,10 +41,6 @@ use super::progress::{Progress, Standing};
 use super::{MemberHosts, Role, SanitizerRequest, SanitizerSpec, Succession, VerifyOutcome};
 
 pub(in crate::process::sanitizer) use self::candidate::judged;
-#[cfg(test)]
-pub(in crate::process::sanitizer) use self::memory::{
-    HostGpuCandidate, PlacementPlan, choose_sanitizer_devices,
-};
 #[cfg(test)]
 pub(crate) use self::replay::{ReplaySide, merge_calibration_baselines, run_replay_steps};
 #[cfg(test)]

@@ -16,8 +16,10 @@ use ::storage::protocol::{
     Usage,
 };
 use hlse_core::device_storage::{
-    Credit, DeploymentId, Done, ItemId, LocationId, OverrunEntry, ReclaimImage, ReclaimInput,
-    ReclaimOutput, ReclaimQueue, ReclaimRefusal, Refusal, WindowOwner, item_quota_class,
+    Credit, CreditBook, CreditImage, CreditInput, CreditOutput, DeploymentEpochs, DeploymentId,
+    Done, EpochDelta, GivenUp, Handover, ItemId, LocationId, OverrunEntry, ReclaimCoordinator,
+    ReclaimCoordinatorImage, ReclaimEvent, ReclaimImage, ReclaimInput, ReclaimOutput,
+    ReclaimRefusal, ReclaimStep, Refusal, WindowOwner, item_quota_class,
 };
 use hlse_core::machine::Machine as _;
 
@@ -511,75 +513,20 @@ struct PendingPayload {
     waiter: Waiter,
 }
 
-/// The handover of quota on one GPU from the epoch of a deployment that is leaving to one that
-/// stays: from a serving epoch to the epoch that succeeds it while an update prepares the
-/// successor, and back from a given-up target to the serving epoch once the update rolls back
-/// ([`Request::GiveUp`](::storage::protocol::Request::GiveUp)).
-///
-/// The bytes the leaving epoch (`source`) releases, while the server's reclaim demand stands
-/// against it or once it was given up, are booked to the staying one (`target`) in a [`Credit`]:
-/// they are free in the deployment's quota, and the leaving epoch's own raises must leave them
-/// free ([`Server::check_credit`]). The staying epoch's occupancy draws on the credit as it grows.
-/// The handover ends, and the booking with it, once its source no longer leaves or its target
-/// does ([`Handover::active`]): the successor is published, the update gives the successor up,
-/// or either epoch leaves the deployment.
-#[derive(
-    Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize,
-)]
-pub(super) struct Handover {
-    gpu: LocationId,
-    deployment: DeploymentId,
-    source: u64,
-    target: u64,
-    /// The claim of the deployment the handover was opened under: a later claim's epochs are
-    /// other epochs, whatever their numbers.
-    claim: u64,
-}
-
-impl Handover {
-    /// Whether the handover still moves quota the way it was opened: both epochs are the
-    /// deployment's under the claim it opened with, and its source leaves while its target stays
-    /// ([`leaving`]). A retired or discarded epoch holds nothing a booking could protect.
-    fn active(self, store: &super::ledger::Store, given_up: &BTreeSet<GivenUp>) -> bool {
-        store
-            .ledger()
-            .deployment(self.deployment)
-            .is_some_and(|dep| {
-                dep.claim == self.claim
-                    && dep.epochs.contains(&self.source)
-                    && dep.epochs.contains(&self.target)
-                    && leaving(store, given_up, self.deployment, self.source)
-                    && !leaving(store, given_up, self.deployment, self.target)
-            })
-    }
-}
-
-/// An epoch of a deployment its head gave up under one of its claims
-/// ([`Request::GiveUp`](::storage::protocol::Request::GiveUp)): (deployment, claim, epoch).
-pub(super) type GivenUp = (DeploymentId, u64, u64);
-
-/// Whether `epoch` of `deployment` is leaving the deployment: an epoch the head holds, not
-/// discarded, that it gave up under the current claim, or a published epoch while an epoch the
-/// head holds and did not give up is not yet published (the successor an update prepares). The
-/// one reading of which epoch leaves, for both directions of a [`Handover`].
-pub(super) fn leaving(
+/// Extracts the deployment epoch facts needed by [`CreditBook`] from the ledger.
+fn deployment_epochs(
     store: &super::ledger::Store,
-    given_up: &BTreeSet<GivenUp>,
     deployment: DeploymentId,
-    epoch: u64,
-) -> bool {
-    store.ledger().deployment(deployment).is_some_and(|dep| {
-        let gave_up = |of: u64| given_up.contains(&(deployment, dep.claim, of));
-        dep.epochs.contains(&epoch)
-            && !dep.discarded.contains(&epoch)
-            && (gave_up(epoch)
-                || (dep.published.contains(&epoch)
-                    && dep.epochs.iter().any(|&other| {
-                        !dep.published.contains(&other)
-                            && !dep.discarded.contains(&other)
-                            && !gave_up(other)
-                    })))
-    })
+) -> Option<DeploymentEpochs> {
+    store
+        .ledger()
+        .deployment(deployment)
+        .map(|dep| DeploymentEpochs {
+            claim: dep.claim,
+            epochs: dep.epochs.clone(),
+            published: dep.published.clone(),
+            discarded: dep.discarded.clone(),
+        })
 }
 
 /// What one ledger input may move on the quota of a deployment's handovers on one GPU, read
@@ -626,48 +573,25 @@ fn stated_reservations(
     Some((process.epoch, reservations))
 }
 
-/// Thin event-driven RPC shell owning [`ReclaimQueue`] and suspended [`Waiter`] payloads.
+/// Thin event-driven RPC shell owning [`CreditBook`], [`ReclaimCoordinator`], and suspended
+/// [`Waiter`] payloads. All protocol-advancing state lives inside the Verus-verified `core/`
+/// machines.
 pub(super) struct Coordinator {
-    /// The quota handovers open from a leaving epoch to a staying one, with the bytes booked to
-    /// the staying one ([`Handover`]).
-    credits: BTreeMap<Handover, Credit>,
-    /// The epochs the deployments' heads gave up and that the ledger still holds ([`GivenUp`]).
-    given_up: BTreeSet<GivenUp>,
-    queue: ReclaimQueue,
+    /// Verus-verified machine owning all open quota handovers and given-up epochs.
+    credits: CreditBook,
+    /// Verus-verified machine owning device windows, FIFO pending requests, driver overruns,
+    /// standing reclaim demands, in-flight notification tracking, deferred exhausted reports,
+    /// failure causes, TransferContext release tracking, and freed-GPU markers.
+    queue: ReclaimCoordinator,
     next_req: u64,
     pending: BTreeMap<u64, PendingPayload>,
-    /// GPUs where device storage or reservations were freed since the last drain.
-    freed_gpus: BTreeSet<LocationId>,
-    /// GPUs where an explicit `Event::Reclaim` has been sent to the Transfer Server requesting it
-    /// to yield its `StorageTag::TransferContext` when idle; cleared once `TransferContext`
-    /// settles to `0` on that GPU, a server-known Transfer Server `Hold` pins the GPU, or the
-    /// Transfer Server disconnects.
-    transfer_reclaim_in_flight: BTreeSet<LocationId>,
-    /// GPU temporarily pinned by an incoming Transfer Server `Request::Quota(Staging > 0)` or
-    /// `Request::RequestReclaim` while flushing any `TransferContext`-only waiters ahead of it
-    /// before checking `must_queue_on`.
-    transfer_pinned_transient: Option<LocationId>,
-    /// Maximum `Event::Reclaim` byte demand currently in flight for each `(gpu, deployment, epoch)`
-    /// since the last [`Request::Reclaimed`] report, lift, or retirement. Suppresses redundant
-    /// mid-pass `Event::Reclaim` notifications while an engine pass is already freeing segments
-    /// (`bytes <= in_flight`), immediately re-notifying mid-pass only when demand strictly grows
-    /// (`bytes > in_flight`) and re-notifying any remaining shortfall once [`Request::Reclaimed`]
-    /// clears the marker.
-    in_flight_reclaim: BTreeMap<(LocationId, DeploymentId, u64), u64>,
-    /// Engine head `Request::Reclaimed { exhausted: true }` reports deferred while `location` has
-    /// in-flight Transfer Server physical releases (`releasing_bytes > 0`) that already satisfy a
-    /// pending waiter's ledger shortfall (`remaining_shortfall == 0`). Replayed immediately once
-    /// `Request::Released` resolves those waiters (or cleared if a fresh `Event::Reclaim` or
-    /// `exhausted: false` report supersedes them).
-    deferred_exhausted: BTreeMap<LocationId, Vec<ClientId>>,
-    /// The cause each engine head last reported for a failed reclaim pass on a GPU
-    /// (`Request::ReclaimFailed`), until the head reports a pass of its own on that GPU again or
-    /// disconnects. A pending request refused because its reclaim targets yield nothing is
-    /// refused with these causes instead of being told the epochs are exhausted.
-    reclaim_failures: BTreeMap<(LocationId, ClientId), String>,
 }
 
 /// Whole-struct persistent reclaim boundary serialized across live switchover.
+///
+/// Preserves the exact named MessagePack wire fields across live upgrades and rollbacks while
+/// every field is produced from and restored fail-closed through [`CreditBook`] and
+/// [`ReclaimCoordinator`].
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(in crate::server) struct ReclaimBoundary {
     /// The handovers open at the boundary with their credits. A predecessor that knows none
@@ -679,9 +603,11 @@ pub(in crate::server) struct ReclaimBoundary {
     given_up: Vec<GivenUp>,
     pub(in crate::server) image: ReclaimImage,
     pub(in crate::server) next_req: u64,
+    #[serde(default)]
     pub(in crate::server) in_flight_reclaim: Vec<(LocationId, DeploymentId, u64, u64)>,
+    #[serde(default)]
     pub(in crate::server) transfer_reclaim_in_flight: BTreeSet<LocationId>,
-    // A head's last failure remains relevant until it reports another pass or disconnects.
+    #[serde(default)]
     reclaim_failures: BTreeMap<(LocationId, ClientId), String>,
 }
 
@@ -689,23 +615,11 @@ impl MustBeEmpty for Coordinator {
     fn is_empty(&self) -> bool {
         let Self {
             credits: _,
-            given_up: _,
             queue,
             next_req: _,
             pending,
-            freed_gpus,
-            transfer_reclaim_in_flight: _,
-            transfer_pinned_transient,
-            in_flight_reclaim: _,
-            deferred_exhausted,
-            reclaim_failures: _,
         } = self;
-        pending.is_empty()
-            && freed_gpus.is_empty()
-            && transfer_pinned_transient.is_none()
-            && deferred_exhausted.is_empty()
-            && queue.pending_len() == 0
-            && !(0..GPUS).any(|g| queue.window_holder(g).is_some())
+        pending.is_empty() && queue.is_boundary_quiescent()
     }
 }
 
@@ -718,7 +632,7 @@ impl Coordinator {
         input: &hlse_core::device_storage::Input,
     ) -> Vec<Reading> {
         let mut readings: Vec<Reading> = Vec::new();
-        for pair in self.credits.keys() {
+        for (pair, _) in self.credits.handovers() {
             // The handovers are ordered by GPU and deployment, so those of one quota are adjacent.
             if readings
                 .last()
@@ -765,16 +679,7 @@ impl Coordinator {
     pub(super) fn settle(&mut self, store: &super::ledger::Store, readings: Vec<Reading>) {
         for reading in readings {
             let (gpu, deployment) = (reading.gpu, reading.deployment);
-            let pairs: Vec<Handover> = self
-                .credits
-                .keys()
-                .filter(|pair| (pair.gpu, pair.deployment) == (gpu, deployment))
-                .copied()
-                .collect();
-
-            let storages = store.tally().storage_bytes(deployment, gpu);
-            let freed = reading.storages.saturating_sub(storages);
-            let taken = storages.saturating_sub(reading.storages);
+            let storage_after = store.tally().storage_bytes(deployment, gpu);
             let reservations = reading.stated.map(|(epoch, before)| {
                 let after = store
                     .ledger()
@@ -783,35 +688,47 @@ impl Coordinator {
                     .unwrap_or(u64::MAX);
                 (epoch, before, after)
             });
-            // The bytes `epoch`'s occupancy decreased and increased by.
-            let moved = |epoch: u64| {
-                let before = reading
-                    .exclusive
-                    .iter()
-                    .find(|&&(read, _)| read == epoch)
-                    .map_or(0, |&(_, bytes)| bytes);
-                let after = store.tally().exclusive_bytes(deployment, gpu, epoch);
-                let mut lowered = before.saturating_sub(after).min(freed);
-                let mut raised = after.saturating_sub(before).min(taken);
-                if let Some((stating, before, after)) = reservations
-                    && stating == epoch
-                {
-                    lowered = lowered.saturating_add(before.saturating_sub(after));
-                    raised = raised.saturating_add(after.saturating_sub(before));
-                }
-                (lowered, raised)
-            };
+            let deltas: Vec<EpochDelta> = reading
+                .exclusive
+                .iter()
+                .map(|&(epoch, exclusive_before)| {
+                    let exclusive_after = store.tally().exclusive_bytes(deployment, gpu, epoch);
+                    let (reservations_before, reservations_after) = match reservations {
+                        Some((stating, before, after)) if stating == epoch => (before, after),
+                        _ => (0, 0),
+                    };
+                    EpochDelta {
+                        epoch,
+                        exclusive_before,
+                        exclusive_after,
+                        reservations_before,
+                        reservations_after,
+                    }
+                })
+                .collect();
+            let demand_targets: Vec<u64> = self
+                .queue
+                .demands()
+                .iter()
+                .filter(|d| d.gpu == gpu && d.deployment == deployment)
+                .map(|d| d.epoch)
+                .collect();
 
-            // What is left to book of each source's release, and to draw and return of each
-            // target's change, as the handovers take their part in order.
-            let mut released: BTreeMap<u64, u64> = BTreeMap::new();
-            let mut drawn: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
-            for pair in pairs {
-                if !pair.active(store, &self.given_up) {
-                    if let Some(credit) = self.credits.remove(&pair) {
+            self.credits.take(CreditInput::Settle {
+                gpu,
+                deployment,
+                state: deployment_epochs(store, deployment),
+                storage_before: reading.storages,
+                storage_after,
+                deltas,
+                demand_targets,
+            });
+            while let Some(out) = self.credits.next() {
+                match out {
+                    CreditOutput::HandoverEnded { pair, credit, .. } => {
                         tracing::info!(
-                            ?gpu,
-                            ?deployment,
+                            gpu = ?pair.gpu,
+                            deployment = ?pair.deployment,
                             source = pair.source,
                             target = pair.target,
                             released = credit.recovered(),
@@ -819,62 +736,44 @@ impl Coordinator {
                             "a handover ended and its booking returned to the deployment's quota"
                         );
                     }
-                    self.note_freed_gpu(gpu);
-                    continue;
-                }
-                let Some(credit) = self.credits.get_mut(&pair) else {
-                    continue;
-                };
-
-                let left = released
-                    .entry(pair.source)
-                    .or_insert_with(|| moved(pair.source).0);
-                // A given-up source books every byte it releases: giving it up is the demand.
-                if *left > 0
-                    && (self
-                        .given_up
-                        .contains(&(deployment, pair.claim, pair.source))
-                        || self
-                            .queue
-                            .has_demand_targeting(gpu, deployment, pair.source))
-                {
-                    credit.released(*left);
-                    tracing::info!(
-                        ?gpu,
-                        ?deployment,
-                        source = pair.source,
-                        target = pair.target,
-                        bytes = *left,
-                        booked = credit.remaining(),
-                        released = credit.recovered(),
-                        "booked the bytes a predecessor released to its successor"
-                    );
-                    *left = 0;
-                }
-
-                let (lowered, raised) = drawn
-                    .entry(pair.target)
-                    .or_insert_with(|| moved(pair.target));
-                let before = credit.remaining();
-                if *raised > 0 {
-                    let draws = (*raised).min(before);
-                    credit.settle(0, draws);
-                    *raised -= draws;
-                } else if *lowered > 0 {
-                    credit.settle(*lowered, 0);
-                    *lowered -= credit.remaining() - before;
-                }
-                if credit.remaining() != before {
-                    tracing::info!(
-                        ?gpu,
-                        ?deployment,
-                        source = pair.source,
-                        target = pair.target,
+                    CreditOutput::Booked {
+                        pair,
+                        bytes,
+                        booked,
+                        released,
+                    } => {
+                        tracing::info!(
+                            gpu = ?pair.gpu,
+                            deployment = ?pair.deployment,
+                            source = pair.source,
+                            target = pair.target,
+                            bytes,
+                            booked,
+                            released,
+                            "booked the bytes a predecessor released to its successor"
+                        );
+                    }
+                    CreditOutput::Settled {
+                        pair,
                         before,
-                        booked = credit.remaining(),
-                        released = credit.recovered(),
-                        "a successor's occupancy moved the bytes booked to it"
-                    );
+                        booked,
+                        released,
+                    } => {
+                        tracing::info!(
+                            gpu = ?pair.gpu,
+                            deployment = ?pair.deployment,
+                            source = pair.source,
+                            target = pair.target,
+                            before,
+                            booked,
+                            released,
+                            "a successor's occupancy moved the bytes booked to it"
+                        );
+                    }
+                    CreditOutput::GpuAffected { gpu } => {
+                        self.note_freed_gpu(gpu);
+                    }
+                    CreditOutput::GiveUpRefused { .. } | CreditOutput::GivenUp { .. } => {}
                 }
             }
         }
@@ -882,17 +781,10 @@ impl Coordinator {
 
     pub(super) fn new() -> io::Result<Self> {
         Ok(Self {
-            credits: BTreeMap::new(),
-            given_up: BTreeSet::new(),
-            queue: ReclaimQueue::new(),
+            credits: CreditBook::new(),
+            queue: ReclaimCoordinator::new(),
             next_req: 1,
             pending: BTreeMap::new(),
-            freed_gpus: BTreeSet::new(),
-            transfer_reclaim_in_flight: BTreeSet::new(),
-            transfer_pinned_transient: None,
-            in_flight_reclaim: BTreeMap::new(),
-            deferred_exhausted: BTreeMap::new(),
-            reclaim_failures: BTreeMap::new(),
         })
     }
 
@@ -901,37 +793,35 @@ impl Coordinator {
     pub(super) fn checkpoint_boundary(&self, _empty: &EmptyWitness<Self>) -> ReclaimBoundary {
         let Self {
             credits,
-            given_up,
             queue,
             next_req,
             pending: _,
-            freed_gpus: _,
-            transfer_reclaim_in_flight,
-            transfer_pinned_transient: _,
-            in_flight_reclaim,
-            deferred_exhausted: _,
-            reclaim_failures,
         } = self;
+        let CreditImage { credits, given_up } = credits.image();
+        let ReclaimCoordinatorImage {
+            queue,
+            in_flight_reclaim,
+            transfer_reclaim_in_flight,
+            reclaim_failures,
+        } = queue.image();
         ReclaimBoundary {
-            credits: credits
-                .iter()
-                .map(|(pair, credit)| (*pair, *credit))
-                .collect(),
-            given_up: given_up.iter().copied().collect(),
-            image: queue.image(),
+            credits,
+            given_up,
+            image: queue,
             next_req: *next_req,
-            in_flight_reclaim: in_flight_reclaim
-                .iter()
-                .map(|(&(loc, dep, epoch), &bytes)| (loc, dep, epoch, bytes))
+            in_flight_reclaim,
+            transfer_reclaim_in_flight: transfer_reclaim_in_flight.into_iter().collect(),
+            reclaim_failures: reclaim_failures
+                .into_iter()
+                .map(|(loc, cid, cause)| ((loc, cid), cause))
                 .collect(),
-            transfer_reclaim_in_flight: transfer_reclaim_in_flight.clone(),
-            reclaim_failures: reclaim_failures.clone(),
         }
     }
 
     /// Restores a [`Coordinator`] from a quiescent switchover boundary's [`ReclaimBoundary`],
-    /// failing closed if the image violates [`ReclaimQueue::restore`]'s invariants or carries
-    /// non-empty windows/pending entries across the boundary.
+    /// failing closed if the image violates [`CreditBook::restore`] or
+    /// [`ReclaimCoordinator::restore`]'s invariants or carries non-empty windows/pending entries
+    /// across the boundary.
     pub(super) fn restore(boundary: ReclaimBoundary) -> io::Result<Self> {
         let ReclaimBoundary {
             credits,
@@ -948,108 +838,52 @@ impl Coordinator {
                 "the boundary's reclaim state is not quiescent",
             ));
         }
-        let queue = ReclaimQueue::restore(image).ok_or_else(|| {
+        let credits = CreditBook::restore(CreditImage { credits, given_up }).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                "the boundary's reclaim queue does not hold its invariant",
+                "the boundary's credit book does not hold its invariant",
+            )
+        })?;
+        let queue = ReclaimCoordinator::restore(ReclaimCoordinatorImage {
+            queue: image,
+            in_flight_reclaim,
+            transfer_reclaim_in_flight: transfer_reclaim_in_flight.into_iter().collect(),
+            reclaim_failures: reclaim_failures
+                .into_iter()
+                .map(|((loc, cid), cause)| (loc, cid, cause))
+                .collect(),
+        })
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the boundary's reclaim coordinator does not hold its invariant",
             )
         })?;
         Ok(Self {
-            credits: credits.into_iter().collect(),
-            given_up: given_up.into_iter().collect(),
+            credits,
             queue,
             next_req: next_req.max(1),
             pending: BTreeMap::new(),
-            freed_gpus: BTreeSet::new(),
-            transfer_reclaim_in_flight,
-            transfer_pinned_transient: None,
-            in_flight_reclaim: in_flight_reclaim
-                .into_iter()
-                .map(|(loc, dep, epoch, bytes)| ((loc, dep, epoch), bytes))
-                .collect(),
-            deferred_exhausted: BTreeMap::new(),
-            reclaim_failures,
         })
-    }
-
-    fn note_reclaim_notified(
-        &mut self,
-        location: LocationId,
-        deployment: DeploymentId,
-        epoch: u64,
-        bytes: u64,
-    ) {
-        self.in_flight_reclaim
-            .entry((location, deployment, epoch))
-            .and_modify(|cur| *cur = (*cur).max(bytes))
-            .or_insert(bytes);
-    }
-
-    fn clear_reclaim_notified(
-        &mut self,
-        location: LocationId,
-        deployment: DeploymentId,
-        epoch: u64,
-    ) {
-        self.in_flight_reclaim
-            .remove(&(location, deployment, epoch));
-    }
-
-    fn clear_epoch_reclaim_notified(&mut self, deployment: DeploymentId, epoch: u64) {
-        self.in_flight_reclaim
-            .retain(|&(_, d, e), _| d != deployment || e != epoch);
-    }
-
-    fn should_notify_reclaim(
-        &self,
-        location: LocationId,
-        deployment: DeploymentId,
-        epoch: u64,
-        bytes: u64,
-    ) -> bool {
-        self.in_flight_reclaim
-            .get(&(location, deployment, epoch))
-            .is_none_or(|&in_flight| bytes > in_flight)
-    }
-
-    fn defer_exhausted(&mut self, location: LocationId, proc_id: ClientId) {
-        let heads = self.deferred_exhausted.entry(location).or_default();
-        if !heads.contains(&proc_id) {
-            heads.push(proc_id);
-        }
-    }
-
-    fn clear_deferred_exhausted_head(&mut self, location: LocationId, proc_id: ClientId) {
-        if let Some(heads) = self.deferred_exhausted.get_mut(&location) {
-            heads.retain(|&id| id != proc_id);
-            if heads.is_empty() {
-                self.deferred_exhausted.remove(&location);
-            }
-        }
     }
 
     /// The causes of the failed reclaim passes engine heads reported on `location`, joined for
     /// a refusal's text; `None` when no head's last pass there failed.
     fn failures_on(&self, location: LocationId) -> Option<String> {
         let causes: Vec<&str> = self
-            .reclaim_failures
+            .queue
+            .reclaim_failures()
             .iter()
-            .filter(|((failed, _), _)| *failed == location)
-            .map(|(_, cause)| cause.as_str())
+            .filter(|(failed, _, _)| *failed == location)
+            .map(|(_, _, cause)| cause.as_str())
             .collect();
 
         (!causes.is_empty()).then(|| causes.join("; "))
     }
 
-    fn remove_deferred_exhausted_client(&mut self, proc_id: ClientId) {
-        self.deferred_exhausted.retain(|_, heads| {
-            heads.retain(|&id| id != proc_id);
-            !heads.is_empty()
-        });
-    }
-
     pub(super) fn note_freed_gpu(&mut self, location: LocationId) {
-        self.freed_gpus.insert(location);
+        self.queue.take(ReclaimStep::NoteFreedGpu { gpu: location });
+        while self.queue.next().is_some() {}
     }
 
     /// Lowers the totals that `owner`'s suspended reservations on `location` state by the bytes
@@ -1090,11 +924,24 @@ impl Coordinator {
     }
 
     pub(super) fn clear_freed_gpu(&mut self, location: LocationId) {
-        self.freed_gpus.remove(&location);
+        self.queue
+            .take(ReclaimStep::ClearFreedGpu { gpu: location });
+        while self.queue.next().is_some() {}
     }
 
     pub(super) fn has_freed_gpus(&self) -> bool {
-        !self.freed_gpus.is_empty()
+        self.queue.has_freed_gpus()
+    }
+
+    fn drain_freed_gpu_list(&mut self) -> Vec<LocationId> {
+        self.queue.take(ReclaimStep::DrainFreedGpus);
+        let mut gpus = Vec::new();
+        while let Some(out) = self.queue.next() {
+            if let ReclaimEvent::FreedGpu { gpu } = out {
+                gpus.push(gpu);
+            }
+        }
+        gpus
     }
 
     pub(super) fn overruns(&self) -> &[OverrunEntry] {
@@ -1113,12 +960,13 @@ impl Coordinator {
         epoch: u64,
         is_engine_head: bool,
     ) {
-        self.queue.take(ReclaimInput::ProcConnected {
-            proc_id,
-            deployment,
-            epoch,
-            reclaimable: is_engine_head,
-        });
+        self.queue
+            .take(ReclaimStep::Queue(ReclaimInput::ProcConnected {
+                proc_id,
+                deployment,
+                epoch,
+                reclaimable: is_engine_head,
+            }));
         while self.queue.next().is_some() {}
     }
 }
@@ -1191,10 +1039,6 @@ impl Server {
             .filter(|ov| ov.owner == owner)
             .map(|ov| ov.gpu)
             .collect();
-        self.reclaim.remove_deferred_exhausted_client(proc_id);
-        self.reclaim
-            .reclaim_failures
-            .retain(|&(_, head), _| head != proc_id);
         self.reclaim
             .pending
             .retain(|_, entry| entry.client != proc_id);
@@ -1203,13 +1047,18 @@ impl Server {
         // engine head so a reconnecting or surviving head is notified cleanly.
         let orphan_keys: Vec<(LocationId, DeploymentId, u64)> = self
             .reclaim
-            .in_flight_reclaim
-            .keys()
-            .copied()
+            .queue
+            .in_flight_reclaim()
+            .iter()
+            .map(|&(loc, dep, ep, _)| (loc, dep, ep))
             .filter(|&(loc, dep, ep)| self.reclaim_heads_for_gpu(dep, ep, loc).is_empty())
             .collect();
-        for (loc, dep, ep) in orphan_keys {
-            self.reclaim.clear_reclaim_notified(loc, dep, ep);
+        for (gpu, deployment, epoch) in orphan_keys {
+            self.step_coordinator(ReclaimStep::ClearInFlightReclaim {
+                gpu,
+                deployment,
+                epoch,
+            });
         }
         // A standing demand against an epoch that has no connected head responsible for the GPU
         // any more can never be answered: only a head carries out a reclaim command
@@ -1226,7 +1075,6 @@ impl Server {
             .collect();
         let mut judged_gpus = overrun_gpus;
         for (gpu, deployment, epoch) in headless {
-            self.reclaim.clear_reclaim_notified(gpu, deployment, epoch);
             self.step_reclaim(ReclaimInput::TargetReleased {
                 gpu,
                 deployment,
@@ -1234,8 +1082,7 @@ impl Server {
             });
             judged_gpus.insert(gpu);
         }
-        let deferred_locs: Vec<LocationId> =
-            self.reclaim.deferred_exhausted.keys().copied().collect();
+        let deferred_locs = self.reclaim.queue.deferred_exhausted_gpus();
         for loc in deferred_locs {
             self.replay_deferred_exhausted(loc);
         }
@@ -1254,7 +1101,13 @@ impl Server {
             .filter(|ov| ov.owner == WindowOwner::TransferServer)
             .map(|ov| ov.gpu)
             .collect();
-        wake_gpus.extend(std::mem::take(&mut self.reclaim.transfer_reclaim_in_flight));
+        wake_gpus.extend(
+            self.reclaim
+                .queue
+                .transfer_reclaim_in_flight()
+                .iter()
+                .copied(),
+        );
         self.reclaim
             .pending
             .retain(|_, entry| !entry.waiter.is_transfer_server());
@@ -1270,9 +1123,9 @@ impl Server {
     pub(super) fn reclaim_epoch_retired(&mut self, deployment: DeploymentId, epoch: u64) {
         // A retired epoch leaves nothing to give up: its storage ended with it.
         self.reclaim
-            .given_up
-            .retain(|&(of, _, gave)| (of, gave) != (deployment, epoch));
-        self.reclaim.clear_epoch_reclaim_notified(deployment, epoch);
+            .credits
+            .take(CreditInput::EpochRetired { deployment, epoch });
+        while self.reclaim.credits.next().is_some() {}
         self.step_reclaim(ReclaimInput::EpochRetired { deployment, epoch });
         let demand_gpus: Vec<LocationId> = self
             .reclaim
@@ -1379,7 +1232,7 @@ impl Server {
         if self.transfers.client().is_none() || self.transfer_context_bytes_on(location) == 0 {
             return false;
         }
-        if self.reclaim.transfer_pinned_transient == Some(location) {
+        if self.reclaim.queue.transfer_pinned_transient() == Some(location) {
             return false;
         }
         let Some(gpu) = self.store.names.gpu(location) else {
@@ -1397,7 +1250,7 @@ impl Server {
     /// re-entering [`Self::try_resolve_pending`] (used when a `Hold` is created while already
     /// inside FIFO waiter dispatch).
     pub(super) fn note_transfer_context_pinned(&mut self, location: LocationId) {
-        self.reclaim.transfer_reclaim_in_flight.remove(&location);
+        self.step_coordinator(ReclaimStep::ClearTransferReclaim { gpu: location });
     }
 
     /// Called whenever a server-known Transfer Server `Hold` permanently pins `location`
@@ -1406,9 +1259,10 @@ impl Server {
     /// waiters on `location` so waiters relying solely on `TransferContext` settle or refuse
     /// without hanging.
     pub(super) fn on_transfer_context_pinned(&mut self, location: LocationId) {
-        if !self.reclaim.transfer_reclaim_in_flight.remove(&location) {
+        if !self.reclaim.queue.is_transfer_reclaim_in_flight(location) {
             return;
         }
+        self.step_coordinator(ReclaimStep::ClearTransferReclaim { gpu: location });
         if !self.reclaim.queue.pending_on(location).is_empty() {
             self.try_resolve_pending(location);
         }
@@ -1419,15 +1273,19 @@ impl Server {
     /// AB-BA deadlock where Transfer Server's request would otherwise queue behind a waiter
     /// waiting for Transfer Server's own `Hold` to drop.
     pub(super) fn on_transfer_context_pinned_transient(&mut self, location: LocationId) {
-        if !self.reclaim.transfer_reclaim_in_flight.remove(&location) {
+        if !self.reclaim.queue.is_transfer_reclaim_in_flight(location) {
             return;
         }
+        self.step_coordinator(ReclaimStep::ClearTransferReclaim { gpu: location });
         if self.reclaim.queue.pending_on(location).is_empty() {
             return;
         }
-        let prev = self.reclaim.transfer_pinned_transient.replace(location);
+        let prev = self.reclaim.queue.transfer_pinned_transient();
+        self.step_coordinator(ReclaimStep::SetTransferPinnedTransient {
+            gpu: Some(location),
+        });
         self.try_resolve_pending(location);
-        self.reclaim.transfer_pinned_transient = prev;
+        self.step_coordinator(ReclaimStep::SetTransferPinnedTransient { gpu: prev });
     }
 
     /// Arms an asynchronous `Event::Reclaim` on the Transfer Server for an active physical
@@ -1435,23 +1293,18 @@ impl Server {
     /// `OpenSession` or staging `Hold`), so Transfer Server sets `release_requested = true` and
     /// tears down its context as soon as its active holds end.
     pub(super) fn arm_transfer_context_release(&mut self, location: LocationId, bytes: u64) {
-        if bytes == 0 {
+        if bytes == 0
+            || self.transfers.client().is_none()
+            || self.store.names.gpu(location).is_none()
+        {
             return;
         }
-        let Some(transfer_client) = self.transfers.client() else {
-            return;
-        };
-        if self.transfer_context_bytes_on(location) == 0 {
-            self.reclaim.transfer_reclaim_in_flight.remove(&location);
-            return;
-        }
-        let Some(gpu) = self.store.names.gpu(location) else {
-            return;
-        };
-        if self.reclaim.transfer_reclaim_in_flight.insert(location) {
-            self.connections
-                .push_event(transfer_client, Event::Reclaim { gpu, bytes }, Vec::new());
-        }
+        let context_bytes_nonzero = self.transfer_context_bytes_on(location) > 0;
+        self.step_coordinator(ReclaimStep::ArmTransferReclaim {
+            gpu: location,
+            bytes,
+            context_bytes_nonzero,
+        });
     }
 
     /// Sends an explicit memory-pressure [`Event::Reclaim`] to the Transfer Server on `location`
@@ -1468,29 +1321,23 @@ impl Server {
         if bytes == 0 {
             return false;
         }
-        if !self.transfer_context_releasable_on(location) {
-            if self.transfer_context_bytes_on(location) == 0 {
-                self.reclaim.transfer_reclaim_in_flight.remove(&location);
-            }
-            return false;
-        }
-        let Some(transfer_client) = self.transfers.client() else {
-            return false;
-        };
-        let Some(gpu) = self.store.names.gpu(location) else {
-            return false;
-        };
-        if self.reclaim.transfer_reclaim_in_flight.insert(location) {
-            self.connections
-                .push_event(transfer_client, Event::Reclaim { gpu, bytes }, Vec::new());
-        }
-        true
+        let context_bytes_nonzero = self.transfer_context_bytes_on(location) > 0;
+        let releasable = self.transfer_context_releasable_on(location)
+            && self.transfers.client().is_some()
+            && self.store.names.gpu(location).is_some();
+        self.step_coordinator(ReclaimStep::RequestTransferReclaim {
+            gpu: location,
+            bytes,
+            releasable,
+            context_bytes_nonzero,
+        });
+        releasable
     }
 
     /// Whether an explicit pressure release of `StorageTag::TransferContext` is currently in
     /// flight on `location` and the context is unpinned and releasable.
     fn awaiting_transfer_context_release(&self, location: LocationId) -> bool {
-        self.reclaim.transfer_reclaim_in_flight.contains(&location)
+        self.reclaim.queue.is_transfer_reclaim_in_flight(location)
             && self.transfer_context_releasable_on(location)
     }
 
@@ -1572,7 +1419,7 @@ impl Server {
     /// releases an idle `TransferContext` if no other usage or work remains on `location`.
     pub(super) fn on_gpu_space_freed(&mut self, location: LocationId) {
         if self.transfer_context_bytes_on(location) == 0 {
-            self.reclaim.transfer_reclaim_in_flight.remove(&location);
+            self.step_coordinator(ReclaimStep::ClearTransferReclaim { gpu: location });
         }
         self.absorb_overruns(location);
         let holders = self.gpu_epoch_holders(location);
@@ -1585,7 +1432,6 @@ impl Server {
             .map(|d| (d.deployment, d.epoch))
             .collect();
         for (dep, epoch) in released_targets {
-            self.reclaim.clear_reclaim_notified(location, dep, epoch);
             self.step_reclaim(ReclaimInput::TargetReleased {
                 gpu: location,
                 deployment: dep,
@@ -1603,7 +1449,8 @@ impl Server {
     /// freed device memory across multiple GPUs (e.g. `Claim { retire }`, `KeepWeights`,
     /// `Unclaim`, `Retain`, worker exit).
     pub(super) fn on_any_gpu_space_freed(&mut self) {
-        let mut gpus: BTreeSet<LocationId> = std::mem::take(&mut self.reclaim.freed_gpus);
+        let mut gpus: BTreeSet<LocationId> =
+            self.reclaim.drain_freed_gpu_list().into_iter().collect();
         for ov in self.reclaim.queue.overruns() {
             gpus.insert(ov.gpu);
         }
@@ -1619,7 +1466,7 @@ impl Server {
     /// Drains any GPUs recorded by [`Coordinator::note_freed_gpu`] safely outside
     /// `DeviceStorage::take`.
     pub(super) fn drain_freed_gpus(&mut self) {
-        let gpus = std::mem::take(&mut self.reclaim.freed_gpus);
+        let gpus = self.reclaim.drain_freed_gpu_list();
         for loc in gpus {
             self.on_gpu_space_freed(loc);
         }
@@ -1637,36 +1484,38 @@ impl Server {
         if self.reclaim.queue.window_holder(location) == Some(owner) {
             return Ok(Handling::ok(Response::WindowEntered));
         }
-        self.reclaim.queue.take(ReclaimInput::EnterWindow {
-            owner,
-            gpu: location,
-            tag: request_id,
-        });
+        self.reclaim
+            .queue
+            .take(ReclaimStep::Queue(ReclaimInput::EnterWindow {
+                owner,
+                gpu: location,
+                tag: request_id,
+            }));
         let mut granted_now = false;
         let mut queued = false;
         let mut refused_window = false;
         let mut other_outputs = Vec::new();
         while let Some(out) = self.reclaim.queue.next() {
             match out {
-                ReclaimOutput::WindowGranted {
+                ReclaimEvent::Queue(ReclaimOutput::WindowGranted {
                     owner: o,
                     gpu: g,
                     tag: t,
-                } if o == owner && g == location && t == request_id => {
+                }) if o == owner && g == location && t == request_id => {
                     granted_now = true;
                 }
-                ReclaimOutput::WindowQueued {
+                ReclaimEvent::Queue(ReclaimOutput::WindowQueued {
                     owner: o,
                     gpu: g,
                     tag: t,
-                } if o == owner && g == location && t == request_id => {
+                }) if o == owner && g == location && t == request_id => {
                     queued = true;
                 }
-                ReclaimOutput::WindowRefused {
+                ReclaimEvent::Queue(ReclaimOutput::WindowRefused {
                     owner: o,
                     gpu: g,
                     tag: t,
-                } if o == owner && g == location && t == request_id => {
+                }) if o == owner && g == location && t == request_id => {
                     refused_window = true;
                 }
                 other => other_outputs.push(other),
@@ -1779,7 +1628,7 @@ impl Server {
         let staging_pinned =
             owner == WindowOwner::TransferServer && tag == StorageTag::Staging && bytes > 0;
         if self.transfer_context_bytes_on(location) == 0 || staging_pinned {
-            self.reclaim.transfer_reclaim_in_flight.remove(&location);
+            self.step_coordinator(ReclaimStep::ClearTransferReclaim { gpu: location });
         }
 
         // Exit the exclusive window and promote any queued window waiter / retry pending entries.
@@ -1823,44 +1672,6 @@ impl Server {
         exhausted: bool,
     ) -> Result<Handling, (ErrorKind, String)> {
         let location = self.store.names.location_id(Location::Device { gpu })?;
-        // A pass the head completed supersedes the failure of an earlier one.
-        self.reclaim.reclaim_failures.remove(&(location, proc_id));
-        self.note_reclaim_pass(proc_id, location, exhausted)
-    }
-
-    /// Handles [`Request::ReclaimFailed`]: the head's pass on `gpu` failed with `reason`, so it
-    /// frees nothing more for the standing demand. The demand ends as it does for an exhausted
-    /// head, and `reason` is kept so that a request refused for want of that head's memory is
-    /// told the failure ([`Self::complete_refused_pending`]).
-    pub(super) fn reclaim_failed(
-        &mut self,
-        proc_id: ClientId,
-        gpu: [u8; 16],
-        reason: &str,
-    ) -> Result<Handling, (ErrorKind, String)> {
-        let location = self.store.names.location_id(Location::Device { gpu })?;
-        tracing::warn!(
-            proc_id,
-            gpu = %platform::DeviceUuid(gpu),
-            reason,
-            "an engine head's reclaim pass failed"
-        );
-        if self.head_handles_gpu(proc_id, location) {
-            self.reclaim
-                .reclaim_failures
-                .insert((location, proc_id), reason.to_owned());
-        }
-        self.note_reclaim_pass(proc_id, location, true)
-    }
-
-    /// Records the end of an engine head's reclaim pass on `location` in [`ReclaimQueue`]:
-    /// `exhausted` when the head frees nothing more for the standing demand.
-    fn note_reclaim_pass(
-        &mut self,
-        proc_id: ClientId,
-        location: LocationId,
-        exhausted: bool,
-    ) -> Result<Handling, (ErrorKind, String)> {
         self.absorb_overruns(location);
         if exhausted && !self.head_handles_gpu(proc_id, location) {
             tracing::debug!(
@@ -1881,27 +1692,55 @@ impl Server {
             // (`Request::Released`). Defer `exhausted: true` until `Request::Released` resolves
             // those ledger-satisfied waiters in FIFO order so they are never falsely failed with
             // `ErrorKind::Quota`.
-            self.reclaim.defer_exhausted(location, proc_id);
+            self.step_coordinator(ReclaimStep::DeferExhausted {
+                proc_id,
+                gpu: location,
+            });
             return Ok(Handling::ok(Response::ReclaimNoted));
-        }
-        self.reclaim
-            .clear_deferred_exhausted_head(location, proc_id);
-        if let Some(Role::Head {
-            deployment, epoch, ..
-        }) = self
-            .connections
-            .clients
-            .get(&proc_id)
-            .and_then(|client| client.role.as_ref())
-            && *epoch > 0
-            && let Some(dep) = self.store.names.find_deployment(deployment)
-        {
-            self.reclaim.clear_reclaim_notified(location, dep, *epoch);
         }
         self.step_reclaim(ReclaimInput::Reclaimed {
             proc_id,
             gpu: location,
             exhausted,
+        });
+        Ok(Handling::ok(Response::ReclaimNoted))
+    }
+
+    /// Handles [`Request::ReclaimFailed`]: the head's pass on `gpu` failed with `reason`, so it
+    /// frees nothing more for the standing demand. The demand ends as it does for an exhausted
+    /// head, and `reason` is kept so that a request refused for want of that head's memory is
+    /// told the failure ([`Self::complete_refused_pending`]).
+    pub(super) fn reclaim_failed(
+        &mut self,
+        proc_id: ClientId,
+        gpu: [u8; 16],
+        reason: &str,
+    ) -> Result<Handling, (ErrorKind, String)> {
+        let location = self.store.names.location_id(Location::Device { gpu })?;
+        tracing::warn!(
+            proc_id,
+            gpu = %platform::DeviceUuid(gpu),
+            reason,
+            "an engine head's reclaim pass failed"
+        );
+        self.absorb_overruns(location);
+        if !self.head_handles_gpu(proc_id, location) {
+            tracing::debug!(
+                proc_id,
+                ?location,
+                "ignoring reclaim failure report from engine head not resident on GPU"
+            );
+            return Ok(Handling::ok(Response::ReclaimNoted));
+        }
+        if !self.reclaim.queue.pending_on(location).is_empty() {
+            self.try_resolve_pending(location);
+        }
+        let defer_exhausted = self.has_waiter_awaiting_physical_release(location);
+        self.step_coordinator(ReclaimStep::ReclaimFailed {
+            proc_id,
+            gpu: location,
+            reason: Some(reason.to_owned()),
+            defer_exhausted,
         });
         Ok(Handling::ok(Response::ReclaimNoted))
     }
@@ -1972,8 +1811,7 @@ impl Server {
             deployment: dep,
             epoch,
         });
-        let deferred_locs: Vec<LocationId> =
-            self.reclaim.deferred_exhausted.keys().copied().collect();
+        let deferred_locs = self.reclaim.queue.deferred_exhausted_gpus();
         for loc in deferred_locs {
             self.replay_deferred_exhausted(loc);
         }
@@ -2287,7 +2125,7 @@ impl Server {
         let primary_waiter = Waiter::Operation { operation, members };
 
         let mut enqueued_ids: Vec<u64> = Vec::with_capacity(planned_ids.len());
-        let mut outputs: Vec<ReclaimOutput> = Vec::new();
+        let mut outputs: Vec<ReclaimEvent> = Vec::new();
         let mut failed = false;
         let mut primary_slot = Some(primary_waiter);
         for (id, loc, needed_bytes, shortfall, targets) in planned_ids {
@@ -2304,19 +2142,23 @@ impl Server {
                     waiter,
                 },
             );
-            self.reclaim.queue.take(ReclaimInput::Enqueue {
-                id,
-                requester: owner,
-                gpu: loc,
-                deployment: caller.deployment(),
-                epoch: caller.epoch(),
-                bytes: shortfall,
-                targets,
-            });
+            self.reclaim
+                .queue
+                .take(ReclaimStep::Queue(ReclaimInput::Enqueue {
+                    id,
+                    requester: owner,
+                    gpu: loc,
+                    deployment: caller.deployment(),
+                    epoch: caller.epoch(),
+                    bytes: shortfall,
+                    targets,
+                }));
             let mut refused_now = false;
             while let Some(out) = self.reclaim.queue.next() {
                 match out {
-                    ReclaimOutput::PendingRefused { id: rid, .. } if rid == id => {
+                    ReclaimEvent::Queue(ReclaimOutput::PendingRefused { id: rid, .. })
+                        if rid == id =>
+                    {
                         refused_now = true;
                     }
                     other => outputs.push(other),
@@ -2337,9 +2179,13 @@ impl Server {
             for sib_id in enqueued_ids {
                 self.reclaim
                     .queue
-                    .take(ReclaimInput::ExpireOne { id: sib_id });
+                    .take(ReclaimStep::Queue(ReclaimInput::ExpireOne { id: sib_id }));
                 while let Some(out) = self.reclaim.queue.next() {
-                    if !matches!(out, ReclaimOutput::PendingRefused { id, .. } if id == sib_id) {
+                    if !matches!(
+                        out,
+                        ReclaimEvent::Queue(ReclaimOutput::PendingRefused { id, .. })
+                            if id == sib_id
+                    ) {
                         outputs.push(out);
                     }
                 }
@@ -2511,20 +2357,22 @@ impl Server {
                 waiter,
             },
         );
-        self.reclaim.queue.take(ReclaimInput::Enqueue {
-            id,
-            requester,
-            gpu,
-            deployment: caller.deployment(),
-            epoch: caller.epoch(),
-            bytes,
-            targets,
-        });
+        self.reclaim
+            .queue
+            .take(ReclaimStep::Queue(ReclaimInput::Enqueue {
+                id,
+                requester,
+                gpu,
+                deployment: caller.deployment(),
+                epoch: caller.epoch(),
+                bytes,
+                targets,
+            }));
         let mut refused_now = false;
         let mut other_outputs = Vec::new();
         while let Some(out) = self.reclaim.queue.next() {
             match out {
-                ReclaimOutput::PendingRefused { id: rid, .. } if rid == id => {
+                ReclaimEvent::Queue(ReclaimOutput::PendingRefused { id: rid, .. }) if rid == id => {
                     refused_now = true;
                 }
                 other => other_outputs.push(other),
@@ -2934,36 +2782,22 @@ impl Server {
     /// Replays any deferred `Request::Reclaimed { exhausted: true }` reports on `location` once no
     /// reclaiming waiter remains blocked solely on in-flight `Request::Released` physical frees.
     fn replay_deferred_exhausted(&mut self, location: LocationId) {
-        if !self.reclaim.deferred_exhausted.contains_key(&location)
+        if !self.reclaim.queue.has_deferred_exhausted_on(location)
             || self.has_waiter_awaiting_physical_release(location)
         {
             return;
         }
-        let Some(heads) = self.reclaim.deferred_exhausted.remove(&location) else {
-            return;
-        };
-        for proc_id in heads {
-            if !self.head_handles_gpu(proc_id, location) {
-                continue;
-            }
-            if let Some(Role::Head {
-                deployment, epoch, ..
-            }) = self
-                .connections
-                .clients
-                .get(&proc_id)
-                .and_then(|client| client.role.as_ref())
-                && *epoch > 0
-                && let Some(dep) = self.store.names.find_deployment(deployment)
-            {
-                self.reclaim.clear_reclaim_notified(location, dep, *epoch);
-            }
-            self.step_reclaim(ReclaimInput::Reclaimed {
-                proc_id,
-                gpu: location,
-                exhausted: true,
-            });
-        }
+        let eligible_heads: Vec<ClientId> = self
+            .reclaim
+            .queue
+            .deferred_exhausted_heads_on(location)
+            .into_iter()
+            .filter(|&proc_id| self.head_handles_gpu(proc_id, location))
+            .collect();
+        self.step_coordinator(ReclaimStep::FlushDeferredExhausted {
+            gpu: location,
+            eligible_heads,
+        });
     }
 
     /// Ledger-accounted bytes on `location` (ledger device usage + unabsorbed overruns, excluding
@@ -3283,9 +3117,14 @@ impl Server {
         }
     }
 
-    /// Steps [`ReclaimQueue`] with `input` and dispatches all emitted outputs.
+    /// Steps [`ReclaimCoordinator`] with a queue input and dispatches all emitted outputs.
     fn step_reclaim(&mut self, input: ReclaimInput) {
-        self.reclaim.queue.take(input);
+        self.step_coordinator(ReclaimStep::Queue(input));
+    }
+
+    /// Steps [`ReclaimCoordinator`] with `step` and dispatches all emitted outputs.
+    fn step_coordinator(&mut self, step: ReclaimStep) {
+        self.reclaim.queue.take(step);
         let mut outputs = Vec::new();
         while let Some(out) = self.reclaim.queue.next() {
             outputs.push(out);
@@ -3298,12 +3137,7 @@ impl Server {
     /// the epochs it reclaims from. A demand another deployment's request raised opens none: its
     /// quota is another one, and the device's room is the only thing the two share.
     fn open_handovers(&mut self, gpu: LocationId, deployment: DeploymentId, source: u64) {
-        let Some(claim) = self
-            .store
-            .ledger()
-            .deployment(deployment)
-            .map(|dep| dep.claim)
-        else {
+        let Some(state) = deployment_epochs(&self.store, deployment) else {
             return;
         };
         let targets: Vec<u64> = self
@@ -3318,18 +3152,14 @@ impl Server {
             })
             .filter_map(|request| request.epoch)
             .collect();
-        for target in targets {
-            let pair = Handover {
-                gpu,
-                deployment,
-                source,
-                target,
-                claim,
-            };
-            if target != source && pair.active(&self.store, &self.reclaim.given_up) {
-                self.reclaim.credits.entry(pair).or_default();
-            }
-        }
+        self.reclaim.credits.take(CreditInput::Open {
+            gpu,
+            deployment,
+            source,
+            targets,
+            state,
+        });
+        while self.reclaim.credits.next().is_some() {}
     }
 
     /// `give_up`: see [`Request::GiveUp`](::storage::protocol::Request::GiveUp). Refused unless
@@ -3354,47 +3184,11 @@ impl Server {
         let Some(dep_id) = self.store.names.find_deployment(deployment) else {
             return Err(invalid("the deployment holds no claim on this host"));
         };
-        let Some(dep) = self.store.ledger().deployment(dep_id) else {
+        let Some(state) = deployment_epochs(&self.store, dep_id) else {
             return Err(invalid("the deployment holds no claim on this host"));
         };
-        let claim = dep.claim;
-        if let Some(epoch) = epochs
-            .iter()
-            .find(|epoch| !dep.epochs.contains(epoch) || dep.published.contains(epoch))
-        {
-            return Err(invalid(&format!(
-                "epoch {epoch} is not an unpublished epoch the head holds: only those are given up"
-            )));
-        }
-        let published: Vec<u64> = dep.published.clone();
-        for &epoch in epochs {
-            self.reclaim.given_up.insert((dep_id, claim, epoch));
-        }
 
-        // The bookings to the given-up epochs end, and the reverse handovers open where they
-        // took quota.
         let mut gpus: BTreeSet<LocationId> = BTreeSet::new();
-        let ended: Vec<Handover> = self
-            .reclaim
-            .credits
-            .keys()
-            .filter(|pair| pair.deployment == dep_id && epochs.contains(&pair.target))
-            .copied()
-            .collect();
-        for pair in ended {
-            if let Some(credit) = self.reclaim.credits.remove(&pair) {
-                tracing::info!(
-                    gpu = ?pair.gpu,
-                    deployment,
-                    source = pair.source,
-                    target = pair.target,
-                    released = credit.recovered(),
-                    unused = credit.remaining(),
-                    "a given-up epoch's booking returned to the deployment's quota"
-                );
-            }
-            gpus.insert(pair.gpu);
-        }
         for gpu in 0..GPUS {
             if epochs
                 .iter()
@@ -3429,44 +3223,53 @@ impl Server {
                 );
             }
         }
-        for &gpu in &gpus {
-            for &source in epochs {
-                for &target in &published {
-                    let pair = Handover {
-                        gpu,
-                        deployment: dep_id,
-                        source,
-                        target,
-                        claim,
-                    };
-                    if pair.active(&self.store, &self.reclaim.given_up) {
-                        self.reclaim.credits.entry(pair).or_default();
-                    }
+
+        self.reclaim.credits.take(CreditInput::GiveUp {
+            deployment: dep_id,
+            epochs: epochs.to_vec(),
+            gpus: gpus.into_iter().collect(),
+            state,
+        });
+        while let Some(out) = self.reclaim.credits.next() {
+            match out {
+                CreditOutput::GiveUpRefused { epoch } => {
+                    while self.reclaim.credits.next().is_some() {}
+                    return Err(invalid(&format!(
+                        "epoch {epoch} is not an unpublished epoch the head holds: only those are given up"
+                    )));
                 }
+                CreditOutput::HandoverEnded { pair, credit, .. } => {
+                    tracing::info!(
+                        gpu = ?pair.gpu,
+                        deployment,
+                        source = pair.source,
+                        target = pair.target,
+                        released = credit.recovered(),
+                        unused = credit.remaining(),
+                        "a given-up epoch's booking returned to the deployment's quota"
+                    );
+                }
+                CreditOutput::GpuAffected { gpu } => {
+                    self.reclaim.note_freed_gpu(gpu);
+                }
+                CreditOutput::GivenUp { gpu_count, .. } => {
+                    tracing::info!(
+                        deployment,
+                        ?epochs,
+                        gpus = gpu_count,
+                        "the head gave up epochs of its deployment"
+                    );
+                }
+                CreditOutput::Booked { .. } | CreditOutput::Settled { .. } => {}
             }
-            self.reclaim.note_freed_gpu(gpu);
         }
-        tracing::info!(
-            deployment,
-            ?epochs,
-            gpus = gpus.len(),
-            "the head gave up epochs of its deployment"
-        );
         self.on_any_gpu_space_freed();
         Ok(Handling::ok(Response::GivenUp))
     }
 
     /// The bytes on `gpu` booked away from `source` of `deployment`, which leaves.
     fn booked_against(&self, gpu: LocationId, deployment: DeploymentId, source: u64) -> u64 {
-        self.reclaim
-            .credits
-            .iter()
-            .filter(|(pair, _)| {
-                (pair.gpu, pair.deployment, pair.source) == (gpu, deployment, source)
-            })
-            .fold(0u64, |sum, (_, credit)| {
-                sum.saturating_add(credit.remaining())
-            })
+        self.reclaim.credits.booked_against(gpu, deployment, source)
     }
 
     /// Refuses a raise of `add` bytes inside the quota on `gpu` by a leaving epoch whose released
@@ -3511,34 +3314,30 @@ impl Server {
         ))
     }
 
-    fn dispatch_reclaim_outputs(&mut self, outputs: Vec<ReclaimOutput>) {
+    fn dispatch_reclaim_outputs(&mut self, outputs: Vec<ReclaimEvent>) {
         let mut retry_gpus: Vec<LocationId> = Vec::new();
         for out in outputs {
             match out {
-                ReclaimOutput::SendReclaim {
+                ReclaimEvent::Queue(ReclaimOutput::SendReclaim {
                     proc_id,
                     gpu,
                     deployment,
                     epoch,
                     bytes,
-                } => {
+                }) => {
                     if let Some(gpu_uuid) = self.store.names.gpu(gpu)
                         && self.head_handles_gpu(proc_id, gpu)
                     {
                         self.open_handovers(gpu, deployment, epoch);
-                        self.reclaim.clear_deferred_exhausted_head(gpu, proc_id);
-                        self.reclaim
-                            .note_reclaim_notified(gpu, deployment, epoch, bytes);
                         self.connections
                             .push_reclaim_event(proc_id, gpu_uuid, bytes);
                     }
                 }
-                ReclaimOutput::LiftReclaim {
+                ReclaimEvent::Queue(ReclaimOutput::LiftReclaim {
                     gpu,
                     deployment,
                     epoch,
-                } => {
-                    self.reclaim.clear_reclaim_notified(gpu, deployment, epoch);
+                }) => {
                     if let Some(gpu_uuid) = self.store.names.gpu(gpu) {
                         for cid in self.reclaim_heads_for_gpu(deployment, epoch, gpu) {
                             self.connections.push_event(
@@ -3549,7 +3348,21 @@ impl Server {
                         }
                     }
                 }
-                ReclaimOutput::WindowGranted { owner, tag, .. } => {
+                ReclaimEvent::SendTransferReclaim { gpu, bytes } => {
+                    if let Some(transfer_client) = self.transfers.client()
+                        && let Some(gpu_uuid) = self.store.names.gpu(gpu)
+                    {
+                        self.connections.push_event(
+                            transfer_client,
+                            Event::Reclaim {
+                                gpu: gpu_uuid,
+                                bytes,
+                            },
+                            Vec::new(),
+                        );
+                    }
+                }
+                ReclaimEvent::Queue(ReclaimOutput::WindowGranted { owner, tag, .. }) => {
                     let client_id = match owner {
                         WindowOwner::Proc(pid) => Some(pid),
                         WindowOwner::TransferServer => self.transfers.client(),
@@ -3560,19 +3373,22 @@ impl Server {
                         self.serve_queue(client_id);
                     }
                 }
-                ReclaimOutput::PendingRefused { id, reason, .. } => {
+                ReclaimEvent::Queue(ReclaimOutput::PendingRefused { id, reason, .. }) => {
                     self.complete_refused_pending(id, reason);
                 }
-                ReclaimOutput::RetryPending { gpu } => {
+                ReclaimEvent::Queue(ReclaimOutput::RetryPending { gpu }) => {
                     if !retry_gpus.contains(&gpu) {
                         retry_gpus.push(gpu);
                     }
                 }
-                ReclaimOutput::WindowQueued { .. }
-                | ReclaimOutput::WindowExited { .. }
-                | ReclaimOutput::WindowRefused { .. }
-                | ReclaimOutput::PendingQueued { .. }
-                | ReclaimOutput::PendingGranted { .. } => {}
+                ReclaimEvent::Queue(
+                    ReclaimOutput::WindowQueued { .. }
+                    | ReclaimOutput::WindowExited { .. }
+                    | ReclaimOutput::WindowRefused { .. }
+                    | ReclaimOutput::PendingQueued { .. }
+                    | ReclaimOutput::PendingGranted { .. },
+                )
+                | ReclaimEvent::FreedGpu { .. } => {}
             }
         }
         for gpu in retry_gpus {
@@ -3736,9 +3552,9 @@ impl Server {
         if allow_transfer_ctx {
             self.request_transfer_context_release(location, shortfall);
         }
-        let Some(gpu) = self.store.names.gpu(location) else {
+        if self.store.names.gpu(location).is_none() {
             return;
-        };
+        }
         let targets: Vec<(DeploymentId, u64)> = self
             .reclaim
             .queue
@@ -3747,25 +3563,22 @@ impl Server {
             .filter(|d| d.gpu == location && !d.exhausted)
             .map(|d| (d.deployment, d.epoch))
             .collect();
+        let mut eligible_heads: Vec<ClientId> = Vec::new();
         for (dep, epoch) in targets {
-            if !self
-                .reclaim
-                .should_notify_reclaim(location, dep, epoch, shortfall)
-            {
-                continue;
-            }
-            let heads = self.reclaim_heads_for_gpu(dep, epoch, location);
-            if heads.is_empty() {
-                continue;
-            }
-            self.open_handovers(location, dep, epoch);
-            self.reclaim
-                .note_reclaim_notified(location, dep, epoch, shortfall);
-            for cid in heads {
-                self.reclaim.clear_deferred_exhausted_head(location, cid);
-                self.connections.push_reclaim_event(cid, gpu, shortfall);
+            for cid in self.reclaim_heads_for_gpu(dep, epoch, location) {
+                if !eligible_heads.contains(&cid) {
+                    eligible_heads.push(cid);
+                }
             }
         }
+        if eligible_heads.is_empty() {
+            return;
+        }
+        self.step_coordinator(ReclaimStep::NotifyShortfall {
+            gpu: location,
+            bytes: shortfall,
+            eligible_heads,
+        });
     }
 
     /// The current gap of the FIFO head `head_id` on `location` while an unabsorbed `overrun`

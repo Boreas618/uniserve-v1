@@ -164,7 +164,11 @@ impl DedupRig {
             }],
             schedulers: vec![vec![GroupId(0)]],
         };
-        let nums = self.pool.admit(client, &open).expect("admit session");
+        Machine::take(&mut self.pool, hlse_core::buffer_pool::Input::Admit { client, open });
+        let nums = match self.pool.next_response() {
+            Some(Output::Admitted(res)) => res.expect("admit session"),
+            other => panic!("expected Admitted, got {other:?}"),
+        };
         let kv = nums[0].0;
         let offsets: BTreeSet<u64> = (1..=u64::from(pages)).map(|p| p * PAGE).collect();
         self.free.insert(u32::from(kv), offsets);
@@ -201,7 +205,15 @@ impl DedupRig {
 
     fn take_sync(&mut self, q: (u32, u16), req: Request) -> Option<Completion> {
         let id = self.next_id();
-        self.pool.take(q, id, req);
+        Machine::take(
+            &mut self.pool,
+            hlse_core::buffer_pool::Input::Request {
+                queue: q,
+                id,
+                request: req,
+                budget: usize::MAX,
+            },
+        );
         self.answer();
         let mut found = None;
         while let Some((cq, cid, comp)) = self.pool.next_completion() {
@@ -375,20 +387,24 @@ impl TraceReplay for Driver {
                 if !rig.owner_positions.entry((dst, ow)).or_default().contains(&pos) {
                     let q = (dst, 0u16);
                     let id = rig.next_id();
-                    rig.pool.take(
-                        q,
-                        id,
-                        Request::Import {
-                            owner: OwnerId(row),
-                            tables: vec![(0, pos, 1)],
-                            lender: Lender {
-                                endpoint: None,
-                                session: LENDER_CLIENT,
-                                owner: OwnerId(1),
+                    Machine::take(
+                        &mut rig.pool,
+                        hlse_core::buffer_pool::Input::Request {
+                            queue: q,
+                            id,
+                            request: Request::Import {
+                                owner: OwnerId(row),
+                                tables: vec![(0, pos, 1)],
+                                lender: Lender {
+                                    endpoint: None,
+                                    session: LENDER_CLIENT,
+                                    owner: OwnerId(1),
+                                },
+                                follow: false,
+                                transport: TransportCode(0),
+                                trace: 0,
                             },
-                            follow: false,
-                            transport: TransportCode(0),
-                            trace: 0,
+                            budget: usize::MAX,
                         },
                     );
                     rig.answer();
@@ -407,7 +423,14 @@ impl TraceReplay for Driver {
                         .get(&post_imp[&(dst, pos)])
                         .is_some_and(|s| s.contains(&(dst, ow)));
                 if let Some((q, id)) = rig.inflight.remove(&(dst, ow, pos)) {
-                    rig.pool.ended((q, id), ok);
+                    Machine::take(
+                        &mut rig.pool,
+                        hlse_core::buffer_pool::Input::Ended {
+                            queue: q,
+                            request: id,
+                            ok,
+                        },
+                    );
                     rig.answer();
                     let mut comp = None;
                     while let Some((cq, cid, c)) = rig.pool.next_completion() {
@@ -561,7 +584,13 @@ impl TraceReplay for Driver {
             }
             "CloseSession" => {
                 let &s = pre_open.difference(&post_open).next().unwrap();
-                rig.pool.close(s);
+                Machine::take(
+                    &mut rig.pool,
+                    hlse_core::buffer_pool::Input::Close {
+                        client: s,
+                        budget: usize::MAX,
+                    },
+                );
                 rig.answer();
                 rig.open_sessions.remove(&s);
                 rig.owner_ids.retain(|&(c, _, _), _| c != s);

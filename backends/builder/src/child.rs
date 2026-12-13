@@ -131,7 +131,7 @@ pub enum Sink {
 
 /// How a child ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Outcome {
+pub enum ChildExit {
     /// The program exited, or was killed by a signal it did not get from the base, with this
     /// status. Every process it left was killed before the child was reported finished.
     Exited(ExitStatus),
@@ -147,7 +147,7 @@ pub enum Outcome {
 /// A child that ended: how, and the output it was asked to keep.
 #[derive(Debug)]
 pub struct Finished {
-    pub outcome: Outcome,
+    pub outcome: ChildExit,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
 }
@@ -155,7 +155,7 @@ pub struct Finished {
 impl Finished {
     /// Whether the program exited successfully within its limits.
     pub fn success(&self) -> bool {
-        matches!(self.outcome, Outcome::Exited(status) if status.success())
+        matches!(self.outcome, ChildExit::Exited(status) if status.success())
     }
 }
 
@@ -327,7 +327,7 @@ impl Child {
             .is_some_and(|signal| signal.0.is_cancelled())
         {
             return Ok(Finished {
-                outcome: Outcome::Cancelled,
+                outcome: ChildExit::Cancelled,
                 stdout: Vec::new(),
                 stderr: Vec::new(),
             });
@@ -464,9 +464,9 @@ impl Child {
                     .as_ref()
                     .is_some_and(|signal| signal.0.is_cancelled())
                 {
-                    limited = Some(Outcome::Cancelled);
+                    limited = Some(ChildExit::Cancelled);
                 } else if now >= deadline {
-                    limited = Some(Outcome::TimedOut {
+                    limited = Some(ChildExit::TimedOut {
                         elapsed: now.saturating_duration_since(started),
                         limit: self.timeout,
                     });
@@ -479,7 +479,7 @@ impl Child {
                         last_memory_check = Some(now);
                         let observed = held_memory(reaper as u32);
                         if observed > self.memory {
-                            limited = Some(Outcome::MemoryExceeded {
+                            limited = Some(ChildExit::MemoryExceeded {
                                 observed,
                                 limit: self.memory,
                             });
@@ -554,7 +554,7 @@ impl Child {
         let outcome = match limited {
             Some(limited) => limited,
             None => match records {
-                Record::Exited(status) => Outcome::Exited(ExitStatus::from_raw(status)),
+                Record::Exited(status) => ChildExit::Exited(ExitStatus::from_raw(status)),
                 Record::Failed { stage, errno } => {
                     return Err(spawn(io::Error::other(format!(
                         "{stage}: {}",
@@ -1788,7 +1788,7 @@ mod tests {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::time::{Duration, Instant};
 
-    use super::{Child, Outcome, REAPER_SIGCHLD_PIPE_WRITE, Sink, reaper_sigchld_handler};
+    use super::{Child, ChildExit, REAPER_SIGCHLD_PIPE_WRITE, Sink, reaper_sigchld_handler};
 
     #[test]
     fn reaper_sigchld_handler_preserves_errno() {
@@ -1850,7 +1850,7 @@ mod tests {
             .unwrap();
         trigger.join().unwrap();
 
-        assert_eq!(finished.outcome, Outcome::Cancelled);
+        assert_eq!(finished.outcome, ChildExit::Cancelled);
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "cancel_with took too long: {:?}",
@@ -1953,7 +1953,7 @@ mod tests {
             .run()
             .unwrap();
         assert!(
-            matches!(stalled.outcome, Outcome::TimedOut { .. }),
+            matches!(stalled.outcome, ChildExit::TimedOut { .. }),
             "expected TimedOut, got {:?}",
             stalled.outcome
         );
