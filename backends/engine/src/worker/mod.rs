@@ -1540,8 +1540,10 @@ impl Worker {
     }
 
     /// Phase 2 of queue shutdown: wakes the worker thread out of `Queue::next()` so it enters
-    /// `Thread::retire()`.
+    /// `Thread::retire()`, and cancels all readiness/capture waiters immediately so background
+    /// jobs and trial bucket switchers unwind before worker join.
     pub(crate) fn finish_close_queue(&self) {
+        self.readiness.shutdown();
         self.queue.finish_close();
     }
 
@@ -1557,6 +1559,7 @@ impl Worker {
     ///
     /// Returns `true` if closing the queue cancelled a pending or parked batch execution turn.
     pub(crate) fn close_queue(&self) -> bool {
+        self.readiness.shutdown();
         self.queue.close()
     }
 

@@ -174,13 +174,21 @@ impl ExecutionPlane {
         }
     }
 
+    /// Aborts every bound rank's `StorageClient` transport so background jobs parked on Storage
+    /// Server allocations unwind before background threads join and [`Self::join_workers`] asserts
+    /// unique ownership of every [`Worker`] and [`WeightBinding`].
+    pub(crate) fn abort_rank_storage(&self) {
+        self.binding.abort_rank_storage();
+    }
+
     /// Drops the executor route, takes unique ownership of every worker via [`Arc::into_inner`],
     /// joins every worker thread, and returns `(worker_result, storage_teardown)` so peer links
     /// and GPU markers can close before the storage session and CUDA primary contexts are flushed
     /// or reset.
     ///
-    /// Callers must stop all other [`Route`] holders (schedulers on the leader, [`Upstream`] on a
-    /// peer) before invoking this method so [`ExecutionPlane`] is the sole strong owner of every
+    /// Callers must stop all other [`Route`] and [`Worker`] holders (schedulers on the leader,
+    /// [`Upstream`] on a peer, and all control-thread background jobs and trial bucket switchers)
+    /// before invoking this method so [`ExecutionPlane`] is the sole strong owner of every
     /// [`Worker`].
     pub(crate) fn join_workers(self) -> (Result<()>, StorageTeardown) {
         let Self {
@@ -231,12 +239,6 @@ impl ExecutionPlane {
 }
 
 impl StorageTeardown {
-    /// Aborts every bound rank's `StorageClient` transport so background jobs parked on Storage
-    /// Server allocations unwind before [`Self::finish`] asserts unique ownership of `binding`.
-    pub(crate) fn abort_rank_storage(&self) {
-        self.binding.abort_rank_storage();
-    }
-
     /// Releases weight bindings, flushes or discards deferred CUDA unmaps, closes the Storage
     /// Server session, and resets primary contexts on standalone (non-hosted) engines.
     pub(crate) fn finish(

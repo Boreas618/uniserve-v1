@@ -1413,22 +1413,27 @@ impl EpochLoop {
         self.fail_pending_operated("the engine shut down");
         // Signal any in-flight trial bucket switcher before closing ranks so it wakes once workers
         // stop, then join all background job threads and the switcher strictly BEFORE
-        // `EngineTeardown::finish` drops `WeightBinding`, flushes deferred CUDA unmaps, closes the
+        // `ExecutionPlane::join_workers` asserts unique `Arc<Worker>` ownership and
+        // `StorageTeardown::finish` drops `WeightBinding`, flushes deferred CUDA unmaps, closes the
         // Storage Server session, and reports `Stopped`.
         self.generations.stop_switching();
         // Every scheduler ends the requests it holds as aborted and stops; on orderly shutdown
         // their events are written before the engine states that it stopped (on a non-sticky
         // failure `EpochLoop::fail` already broadcast `EngineState::Failed` and `self.lose()`).
         let closed = if let Some(engine) = self.engine.take() {
-            let (compute, teardown) = engine.close_compute(background, |_, output| {
-                if orderly && let Output::Events(events) = output {
-                    self.events(events);
-                }
-            });
-            teardown.abort_rank_storage();
-            self.jobs.join_all();
-            self.generations.finish_switching();
-            compute.and(teardown.finish(background))
+            engine.close_with(
+                background,
+                &mut self,
+                |proc, _, output| {
+                    if orderly && let Output::Events(events) = output {
+                        proc.events(events);
+                    }
+                },
+                |proc| {
+                    proc.jobs.join_all();
+                    proc.generations.finish_switching();
+                },
+            )
         } else {
             self.jobs.join_all();
             self.generations.finish_switching();
