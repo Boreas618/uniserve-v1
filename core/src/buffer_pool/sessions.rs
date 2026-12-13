@@ -3253,6 +3253,7 @@ impl BufferPool {
                 super::keeps_outputs(*old(self), *self),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() >= old(self).topology.regions@.len(),
+                numbers@.len() == open.regions@.len(),
                 0 <= mi <= numbers@.len(),
             decreases numbers@.len() - mi,
         {
@@ -3260,7 +3261,22 @@ impl BufferPool {
             if (num as usize) < self.topology.regions.len()
                 && medium_eq(self.topology.regions[num as usize].tier, Medium::Device)
             {
-                let mapped = self.table_mapped_units(num);
+                let table_mapped = self.table_mapped_units(num);
+                // A region that opens unsegmented (`segments` empty, `table_mapped == 0`) with
+                // backed units still gives this session a mapped extent of those units; if a
+                // later epoch grants tail segments above them, `mapped` must retain the initial
+                // extent rather than collapsing to 0.
+                let mapped = if table_mapped > 0 {
+                    table_mapped
+                } else {
+                    let region_units = self.topology.regions[num as usize].units();
+                    let stated_units = open.regions[mi].units;
+                    if stated_units < region_units {
+                        stated_units
+                    } else {
+                        region_units
+                    }
+                };
                 let _ = self.topology.mapped.insert((client, num), mapped);
             }
             mi = mi + 1;
