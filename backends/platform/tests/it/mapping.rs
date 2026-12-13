@@ -106,8 +106,11 @@ fn frame_mapping_costs_against_copies() {
                 .map(drop)
                 .unwrap();
         }
-        stream.synchronize().unwrap();
-        origin.release_segments(background, &all).unwrap();
+        let fence = platform::StreamFence::synchronize_stream(background, &stream).unwrap();
+        origin
+            .release_segments(background, &fence, &all)
+            .unwrap()
+            .into_detached();
         assert!(!origin.is_mapped(0));
         assert!(!origin.is_mapped(FRAMES - 1));
 
@@ -123,9 +126,13 @@ fn frame_mapping_costs_against_copies() {
         }
         assert!(arena.is_mapped(0));
         assert!(arena.is_mapped(FRAMES - 1));
+        let unexposed = platform::StreamFence::unexposed(DEVICE);
         for &index in &all {
             let began = Instant::now();
-            arena.release_segment(background, index).unwrap();
+            arena
+                .release_segment(background, &unexposed, index)
+                .unwrap()
+                .into_detached();
             unmap.push(began.elapsed());
         }
         assert!(!arena.is_mapped(0));
@@ -169,8 +176,12 @@ fn frame_mapping_costs_against_copies() {
             "last imported frame must preserve sentinel bytes"
         );
 
+        let fence = platform::StreamFence::synchronize_stream(background, &stream).unwrap();
         let began = Instant::now();
-        arena.release_segments(background, &all).unwrap();
+        arena
+            .release_segments(background, &fence, &all)
+            .unwrap()
+            .into_detached();
         let unmap_many = began.elapsed();
         assert!(!arena.is_mapped(0));
         assert!(!arena.is_mapped(FRAMES - 1));
@@ -268,9 +279,13 @@ fn frame_mapping_costs_against_copies() {
                             .unwrap();
                         map.push(began.elapsed());
                     }
+                    let unexposed = platform::StreamFence::unexposed(DEVICE);
                     for index in 0..FRAMES {
                         let began = Instant::now();
-                        arena.release_segment(background, index).unwrap();
+                        arena
+                            .release_segment(background, &unexposed, index)
+                            .unwrap()
+                            .into_detached();
                         unmap.push(began.elapsed());
                     }
                 }

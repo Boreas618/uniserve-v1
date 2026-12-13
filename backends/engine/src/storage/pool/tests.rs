@@ -1491,7 +1491,8 @@ fn sync_entries_refuses_unmapped_step_slots_without_mapping_and_accepts_premappe
         assert_eq!(cache.mapped_step_slots(), 20);
         assert_eq!(cache.extent().step_end(), step_end);
 
-        let (released_chunks, released_bytes) = handle.release_all(background).unwrap();
+        let fence = platform::StreamFence::unexposed(platform::DeviceId(0));
+        let (released_chunks, released_bytes) = handle.release_all(background, &fence).unwrap();
         assert_eq!(released_chunks, 3);
         assert_eq!(released_bytes, full_step_bytes);
         assert_eq!(handle.mapped_chunks(), 0);

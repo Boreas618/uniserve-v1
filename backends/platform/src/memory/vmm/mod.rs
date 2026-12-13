@@ -13,4 +13,4 @@ pub use handle::{HandleType, Protection, ShareableHandle};
 pub(crate) use handle::{OwnedAllocationHandle, ReservedAddress};
 pub use physical::{PhysicalAllocation, created_bytes};
 pub(crate) use range::VirtualRange;
-pub use release::ReleasedSegments;
+pub use release::{PendingRelease, ReleasedSegments, StreamFence};

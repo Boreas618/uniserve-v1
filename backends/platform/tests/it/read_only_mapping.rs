@@ -661,19 +661,23 @@ fn dual_mapping_and_guard_page_enforce_hardware_isolation() {
 
         // Populate seg 4 (ReadWrite) with 0x7E before migrating it into seg 1 (DualReadOnly).
         let seg4_lease = arena.segment_ro_lease(4).unwrap();
-        platform::fill_u8(&seg4_lease, 0x7E, &stream)
+        let completed = platform::fill_u8(&seg4_lease, 0x7E, &stream)
             .unwrap()
             .wait()
             .unwrap();
+        let fence = platform::StreamFence::from_completed(DEVICE, &completed);
         drop(seg4_lease);
         drop(rw_cross);
 
         let mut arena = Arc::try_unwrap(arena)
             .ok()
             .expect("unique DualMapping owner");
-        arena.release_segment(background, 1).unwrap();
+        arena
+            .release_segment(background, &fence, 1)
+            .unwrap()
+            .into_detached();
         assert_eq!(arena.mapped_bytes(), 3 * g);
-        arena.move_segment(background, 4, 1).unwrap();
+        arena.move_segment(background, &fence, 4, 1).unwrap();
         assert_eq!(arena.mapped_bytes(), 3 * g);
         assert!(arena.is_mapped(1));
         assert!(!arena.is_mapped(4));

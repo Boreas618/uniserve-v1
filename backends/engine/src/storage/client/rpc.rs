@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::fd::OwnedFd;
 
-use platform::{Background, DeviceId};
+use platform::{Background, DeviceId, PendingRelease, StreamFence};
 use service::lock;
 use storage::protocol::{
     ErrorKind, Priority, Request, Response, Rounds, Sharing, Span, TaskStatus, TensorListing,
@@ -1088,16 +1088,21 @@ impl<'a> SegmentAllocationTxn<'a> {
                 continue;
             }
             let indices = std::mem::take(undo_indices);
-            match self.planes[plane_idx]
-                .1
-                .release_segments(background, &indices)
-            {
-                Ok(completion) => returned.push(completion),
-                Err(undo) => unmap_failed(indices.len(), undo),
+            let count = indices.len();
+            let (config, storage) = self.planes[plane_idx];
+            // Unpublished segments allocated inside this transaction were never exposed to any GPU
+            // stream or page table.
+            let unexposed = StreamFence::unexposed(config.device);
+            let released = storage
+                .prepare_unmap(indices, true, &unexposed)
+                .and_then(|permit| storage.release_segments(background, permit));
+            match released {
+                Ok(pending) => returned.push(pending),
+                Err(undo) => unmap_failed(count, undo),
             }
         }
 
-        if let Err(error) = await_returned(background, returned) {
+        if let Err(error) = await_returned(background, PendingRelease::combine(returned, ())) {
             tracing::warn!(
                 %error,
                 "the handles of a cache plane's unpublished segments were not released"
