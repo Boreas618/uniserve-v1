@@ -10,8 +10,20 @@ mod read_only_mapping;
 mod sm_copy;
 
 use std::sync::Arc;
+use std::thread::{Builder, JoinHandle};
 
-use platform::{DeviceRange, Keeper, Lease};
+use platform::{Admission, Background, DeviceRange, Keeper, Lease};
+
+/// [`std::thread::spawn`] for a test thread whose work holds a capability admitted at once: the
+/// work maps, captures or waits for devices as background work does ([`Background`]).
+pub(crate) fn spawn_background<F, T>(work: F) -> JoinHandle<T>
+where
+    F: FnOnce(&Background) -> T + Send + 'static,
+    T: Send + 'static,
+{
+    platform::background::spawn(Builder::new(), Admission::Immediate, work)
+        .expect("the operating system starts a thread")
+}
 
 /// A lease of the `bytes` from byte `offset` of `owner`'s device memory, as the owner states its
 /// range, of a lender that keeps nothing.

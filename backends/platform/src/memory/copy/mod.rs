@@ -16,6 +16,7 @@
 mod pitched;
 mod sm;
 
+use crate::Background;
 use crate::driver::driver;
 use crate::memory::lease::{Access, CopyDst, Event, Keeper, Lease, Memory, Recording};
 use crate::sys::cuda as sys;
@@ -159,14 +160,49 @@ const PAGEABLE_ASYNC_STAGE_BYTES: usize = 64 * 1024;
 /// `from` is pageable memory: page-locked memory is reached through its lease, whose owner never
 /// lends it as a slice ([`Lease::page_locked`]).
 ///
+/// A source larger than the driver stages itself goes through the pinned slab pool, which the
+/// copy enlarges when the pool has no room.
+///
 /// # Errors
 ///
 /// [`Error::InvalidArgument`] when the lengths differ; [`Error::Capturing`] on a capturing stream;
 /// the driver's refusal.
 pub fn copy_from_host<A: Access>(
+    background: &Background,
     to: &Lease<A>,
     from: &[u8],
     stream: &Stream,
+) -> Result<Event<Recording>> {
+    copy_from_host_staged(to, from, stream, |bytes| {
+        crate::PinnedBuffer::new(background, stream.device(), bytes)
+    })
+}
+
+/// As [`copy_from_host`], staging a large source through page-locked memory its owner reserved
+/// beforehand ([`crate::PinnedBuffer::carve`]), so the copy calls the driver for no allocation
+/// and any thread may make it.
+///
+/// # Errors
+///
+/// As [`copy_from_host`], and [`Error::PinnedReserve`] when the reserved staging has no room for
+/// `from`.
+pub fn copy_from_host_reserved<A: Access>(
+    to: &Lease<A>,
+    from: &[u8],
+    stream: &Stream,
+) -> Result<Event<Recording>> {
+    copy_from_host_staged(to, from, stream, |bytes| {
+        crate::PinnedBuffer::carve(stream.device(), bytes)
+    })
+}
+
+/// The copy of [`copy_from_host`] through the staging `stage` hands for a source the driver does
+/// not stage itself.
+fn copy_from_host_staged<A: Access>(
+    to: &Lease<A>,
+    from: &[u8],
+    stream: &Stream,
+    stage: impl FnOnce(usize) -> Result<crate::PinnedBuffer>,
 ) -> Result<Event<Recording>> {
     require_same_length(to.bytes(), from.len() as u64)?;
     stream.require_eager(ENTRY_CALL)?;
@@ -181,10 +217,9 @@ pub fn copy_from_host<A: Access>(
         // (`<= 64 KiB`) before `cuMemcpyAsync` returns, within the borrow of `from`.
         unsafe { memcpy_async(to.raw_address(), from.as_ptr() as u64, from.len(), stream) }?;
     } else {
-        // Stage through a pinned buffer from the pinned slab pool (O(1) alloc/free, zero runtime
-        // `cuMemHostAlloc`/`cuMemFreeHost`) so the H2D transfer stays purely asynchronous on
-        // `stream` without synchronizing or busy-spinning inside `cuMemcpyAsync`.
-        let mut staged = crate::PinnedBuffer::new(stream.device(), from.len())?;
+        // Stage through a pinned buffer so the H2D transfer stays purely asynchronous on `stream`
+        // without synchronizing or busy-spinning inside `cuMemcpyAsync`.
+        let mut staged = stage(from.len())?;
         // SAFETY: `staged` is freshly carved and not yet visible to any GPU stream.
         unsafe { staged.as_mut_slice() }.copy_from_slice(from);
         let staged = std::sync::Arc::new(staged);
@@ -199,13 +234,45 @@ pub fn copy_from_host<A: Access>(
 
 /// Copies the bytes `from` lends into the pageable host bytes `to`, behind the work `stream`
 /// holds, and returns once they are there: a copy into pageable memory completes before the call
-/// returns, and a point recorded behind it is observed before this returns.
+/// returns, and a point recorded behind it is observed before this returns. The copy stages
+/// through the pinned slab pool, which it enlarges when the pool has no room.
 ///
 /// # Errors
 ///
 /// [`Error::InvalidArgument`] when the lengths differ; [`Error::Capturing`] on a capturing stream;
 /// the driver's refusal, or a device fault reported for the work the stream held.
-pub fn copy_to_host(to: &mut [u8], from: &Lease, stream: &Stream) -> Result<()> {
+pub fn copy_to_host(
+    background: &Background,
+    to: &mut [u8],
+    from: &Lease,
+    stream: &Stream,
+) -> Result<()> {
+    copy_to_host_staged(to, from, stream, |bytes| {
+        crate::PinnedBuffer::new(background, stream.device(), bytes)
+    })
+}
+
+/// As [`copy_to_host`], staging through page-locked memory its owner reserved beforehand
+/// ([`crate::PinnedBuffer::carve`]), so the copy calls the driver for no allocation and any
+/// thread may make it.
+///
+/// # Errors
+///
+/// As [`copy_to_host`], and [`Error::PinnedReserve`] when the reserved staging has no room for
+/// `to`.
+pub fn copy_to_host_reserved(to: &mut [u8], from: &Lease, stream: &Stream) -> Result<()> {
+    copy_to_host_staged(to, from, stream, |bytes| {
+        crate::PinnedBuffer::carve(stream.device(), bytes)
+    })
+}
+
+/// The copy of [`copy_to_host`] through the staging `stage` hands for its bytes.
+fn copy_to_host_staged(
+    to: &mut [u8],
+    from: &Lease,
+    stream: &Stream,
+    stage: impl FnOnce(usize) -> Result<crate::PinnedBuffer>,
+) -> Result<()> {
     require_same_length(to.len() as u64, from.bytes())?;
     stream.require_eager(ENTRY_CALL)?;
     if to.is_empty() {
@@ -213,10 +280,10 @@ pub fn copy_to_host(to: &mut [u8], from: &Lease, stream: &Stream) -> Result<()> 
     }
 
     trace_read(stream, from)?;
-    // Bounce through a pinned buffer from the pinned slab pool and wait via an OS-blocking stream
-    // point (`CU_EVENT_BLOCKING_SYNC`) so D2H readback never busy-spins inside synchronous
-    // pageable `cuMemcpyAsync`.
-    let staged = crate::PinnedBuffer::new(stream.device(), to.len())?;
+    // Bounce through a pinned buffer and wait via an OS-blocking stream point
+    // (`CU_EVENT_BLOCKING_SYNC`) so D2H readback never busy-spins inside synchronous pageable
+    // `cuMemcpyAsync`.
+    let staged = stage(to.len())?;
     // SAFETY: `staged` is live and exclusively owned until the blocking point below completes.
     unsafe { memcpy_async(staged.address(), from.address(), to.len(), stream) }?;
     Point::record_blocking(stream)?.wait()?;
@@ -548,6 +615,32 @@ pub struct CopyBatch {
     host: Vec<(CopyDst, Lease)>,
 }
 
+/// Sorts and merges adjacent contiguous `(destination, source)` copy pairs sharing the same
+/// backing owners, memory attributes, and permission regions.
+///
+/// Safe because [`CopyBatch`] requires all destinations in a batch to be disjoint and never read
+/// by another entry in the same batch.
+fn coalesce_copy_pairs(pairs: &[(CopyDst, Lease)]) -> Vec<(CopyDst, Lease)> {
+    if pairs.len() <= 1 {
+        return pairs.to_vec();
+    }
+    let mut sorted = pairs.to_vec();
+    sorted.sort_unstable_by_key(|(to, from)| (to.address(), from.address()));
+    let mut merged: Vec<(CopyDst, Lease)> = Vec::with_capacity(sorted.len());
+    for (to, from) in sorted {
+        if let Some((prev_to, prev_from)) = merged.last_mut()
+            && let (Some(merged_to), Some(merged_from)) =
+                (prev_to.merge_contiguous(&to), prev_from.merge_contiguous(&from))
+        {
+            *prev_to = merged_to;
+            *prev_from = merged_from;
+            continue;
+        }
+        merged.push((to, from));
+    }
+    merged
+}
+
 impl CopyBatch {
     /// An empty batch.
     pub fn new() -> Self {
@@ -601,18 +694,21 @@ impl CopyBatch {
         require_batch_stream(stream, BATCH_CALL)?;
         let _scope = stream.enter()?;
 
-        for (to, from) in &self.host {
-            trace_copy_raw(stream, to.address(), to.trace_id(), from, true)?;
-            recording.hold_erased(to.clone().into_held());
-            recording.hold(from.clone());
+        let host = coalesce_copy_pairs(&self.host);
+        for (to, from) in host {
+            trace_copy_raw(stream, to.address(), to.trace_id(), &from, true)?;
+            let dst_addr = to.address();
+            let src_addr = from.address();
+            let bytes = to.bytes() as usize;
+            recording.hold_erased(to.into_held());
+            recording.hold(from);
             // SAFETY: both ends are leased, `recording` holds them from here on, and `_scope`
             // already made `stream`'s context current above.
-            unsafe {
-                memcpy_async_in_context(to.address(), from.address(), to.bytes() as usize, stream)
-            }?;
+            unsafe { memcpy_async_in_context(dst_addr, src_addr, bytes, stream) }?;
         }
 
-        for chunk in self.device.chunks(COPY_BATCH_CAPACITY) {
+        let device = coalesce_copy_pairs(&self.device);
+        for chunk in device.chunks(COPY_BATCH_CAPACITY) {
             let destinations: Vec<u64> = chunk.iter().map(|(to, _)| to.address()).collect();
             let sources: Vec<u64> = chunk.iter().map(|(_, from)| from.address()).collect();
             let sizes: Vec<usize> = chunk.iter().map(|(to, _)| to.bytes() as usize).collect();
@@ -746,5 +842,53 @@ mod tests {
         batch.push(pitched(224 + 16)).unwrap();
         assert!(batch.push(pitched(224 + 15)).is_err());
         assert_eq!(batch.len(), 1);
+    }
+
+    /// Contiguous host and device copy entries sharing backing owners coalesce into single runs,
+    /// while non-contiguous entries remain separate.
+    #[test]
+    fn a_batch_coalesces_contiguous_host_and_device_copies() {
+        let dst_owner = Arc::new(());
+        let src_owner = Arc::new(());
+        let mk = |owner: &Arc<()>, addr: u64, bytes: usize, memory: Memory| {
+            let range = DeviceRange::new(DevicePtr::from_address(addr), bytes);
+            // SAFETY: synthetic addresses for coalescing logic only; never dereferenced.
+            unsafe {
+                match memory {
+                    Memory::Device => Lease::new(Arc::clone(owner), range),
+                    Memory::PageLocked => Lease::page_locked(Arc::clone(owner), range),
+                }
+            }
+        };
+
+        let mut batch = CopyBatch::new();
+        // Out-of-order contiguous host run [0x1000..0x3000) <- [0x8000..0xA000) plus a gap entry.
+        batch
+            .push(
+                mk(&dst_owner, 0x2000, 0x1000, Memory::PageLocked),
+                mk(&src_owner, 0x9000, 0x1000, Memory::Device),
+            )
+            .unwrap();
+        batch
+            .push(
+                mk(&dst_owner, 0x1000, 0x1000, Memory::PageLocked),
+                mk(&src_owner, 0x8000, 0x1000, Memory::Device),
+            )
+            .unwrap();
+        batch
+            .push(
+                mk(&dst_owner, 0x5000, 0x1000, Memory::PageLocked),
+                mk(&src_owner, 0xC000, 0x1000, Memory::Device),
+            )
+            .unwrap();
+
+        let coalesced = coalesce_copy_pairs(&batch.host);
+        assert_eq!(coalesced.len(), 2);
+        assert_eq!(coalesced[0].0.address(), 0x1000);
+        assert_eq!(coalesced[0].0.bytes(), 0x2000);
+        assert_eq!(coalesced[0].1.address(), 0x8000);
+        assert_eq!(coalesced[0].1.bytes(), 0x2000);
+        assert_eq!(coalesced[1].0.address(), 0x5000);
+        assert_eq!(coalesced[1].0.bytes(), 0x1000);
     }
 }

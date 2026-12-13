@@ -6,7 +6,8 @@
 //! on the capturing thread, and launches them again on the stream of the context installed on the
 //! replaying thread (`ops::capture`). What this module adds is the base's: the kernels a
 //! recording calls stay loaded while it can be replayed, and a recording the process declared
-//! stale is instantiated again before its next replay ([`crate::profiling::graph_renewals`]).
+//! stale is instantiated again by background work, its forward running eagerly meanwhile
+//! ([`crate::profiling::graph_renewals`]).
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -16,8 +17,9 @@ use tensor::backend::{BackendDevice, Recording};
 
 use crate::error::{Error, Result};
 
-/// Captures `forward` through `device` on this thread: the recording of its device work, which
-/// nothing has performed, and what `forward` returned.
+/// Captures `forward` on this thread: the recording of its device work, which nothing has
+/// performed, and what `forward` returned. Background work only (`background`): a capture ends
+/// in a graph the driver makes under its resource lock ([`ops::capture`]).
 ///
 /// The caller installed the context `forward` computes under on this thread; it launches on the
 /// stream the recording is captured on.
@@ -27,13 +29,13 @@ use crate::error::{Error, Result};
 /// When `forward` fails, another capture is in progress on this thread, or the device refuses
 /// the capture.
 pub(crate) fn capture<T>(
-    device: &dyn BackendDevice,
+    background: &platform::Background,
     forward: impl FnOnce() -> Result<T>,
 ) -> Result<(Box<dyn Recording>, T)> {
     let mut forward = Some(forward);
     let mut output: Option<Result<T>> = None;
 
-    let recorded = device.capture(&mut || {
+    let recorded = ops::capture(background, &mut || {
         let forward = forward
             .take()
             .ok_or_else(|| tensor::Error::Msg("a capture ran its forward twice".into()))?;
@@ -60,11 +62,17 @@ pub(crate) fn capture<T>(
 
 /// One bucket's captured forward on the device: the recording and the kernels it calls.
 ///
-/// The recording is instantiated at its first replay ([`Executable::refresh`]), not when it is
+/// The recording is instantiated by background work ([`Executable::refresh`]), not when it is
 /// captured: a driver executable takes about three times its template's host memory (about
 /// 6.2 KiB a kernel node against 1.9 KiB on GB200 with driver 580.82.07), and a runner captures
 /// every bucket of its ladder while a workload replays few of them, so a bucket that never runs
 /// holds its template alone. The template stays, since a renewal instantiates it again.
+///
+/// An instantiation holds the driver's process-wide resource lock, so a thread that launches
+/// steps never makes one: a step only compares the executable's renewal number with the
+/// process's ([`Executable::needs_refresh`]) and runs its forward eagerly while they differ,
+/// and the background instantiates the executable and installs it
+/// ([`super::Graphs::plan_instantiate`]).
 ///
 /// The recording is released before the kernels, so a kernel stays loaded while a graph that
 /// calls it can still be launched; the driver releases an executable still in flight once it
@@ -81,7 +89,7 @@ pub(crate) struct Executable {
 
 impl Executable {
     /// The executable of `recording`, holding `kernels`, every kernel it calls; the recording
-    /// is instantiated before its first replay ([`Executable::refresh`]).
+    /// is instantiated by background work before it replays ([`Executable::refresh`]).
     pub(crate) fn new(recording: Box<dyn Recording>, kernels: Vec<Arc<Image>>) -> Self {
         Self {
             recording,
@@ -130,15 +138,14 @@ impl Executable {
     /// the storage the graph addresses was mapped again. Returns whether it instantiated; a
     /// current executable is left as it is.
     ///
-    /// Each executable is made and renewed before its own next replay, so it costs the
-    /// instantiation of the buckets that run, one at a time as each first runs, and never holds
-    /// a batch for the instantiation of every bucket the runner captured.
+    /// Background work only (`background`): the instantiation holds the driver's resource
+    /// lock, which every graph launch of the process waits behind.
     ///
     /// # Errors
     ///
-    /// When the device refuses an instantiation; the executable then stays stale, and the next
-    /// replay instantiates it again.
-    pub(crate) fn refresh(&mut self) -> Result<bool> {
+    /// When the device refuses an instantiation; the executable then stays stale, and its
+    /// forward runs eagerly until a later instantiation succeeds.
+    pub(crate) fn refresh(&mut self, background: &platform::Background) -> Result<bool> {
         // Read before the recording is instantiated, so that a renewal declared meanwhile
         // leaves the executable stale rather than counted current.
         let renewals = crate::profiling::graph_renewals();
@@ -146,16 +153,17 @@ impl Executable {
             return Ok(false);
         }
 
-        self.recording.instantiate()?;
+        ops::instantiate(background, &mut *self.recording)?;
         self.renewals = Some(renewals);
         Ok(true)
     }
 
     /// Instantiates or renews the executable on `device` inside `device`'s exclusive per-GPU
     /// measurement window and records its first-instantiation latency and exact per-process NVML
-    /// memory delta in `costs`.
+    /// memory delta in `costs`. Background work only, as [`Executable::refresh`].
     pub(super) fn refresh_costs(
         &mut self,
+        background: &platform::Background,
         device: platform::DeviceId,
         costs: &mut super::Costs,
     ) -> Result<()> {
@@ -165,15 +173,17 @@ impl Executable {
         }
         let first = self.renewed().is_none();
         let began = std::time::Instant::now();
-        let mut instantiate_error: Option<tensor::Error> = None;
+        let mut instantiate_error: Option<ops::Error> = None;
         let (refreshed, delta_bytes) =
-            platform::private::measure_process(device, || match self.recording.instantiate() {
-                Ok(()) => Ok(true),
-                Err(err) => {
-                    instantiate_error = Some(err);
-                    Err(platform::Error::InvalidArgument(
-                        "graph instantiation failed".to_owned(),
-                    ))
+            platform::private::measure_process(background, device, || {
+                match ops::instantiate(background, &mut *self.recording) {
+                    Ok(()) => Ok(true),
+                    Err(err) => {
+                        instantiate_error = Some(err);
+                        Err(platform::Error::InvalidArgument(
+                            "graph instantiation failed".to_owned(),
+                        ))
+                    }
                 }
             })
             .map_err(|err| {

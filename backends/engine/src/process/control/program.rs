@@ -165,7 +165,7 @@ impl EpochLoop {
 
         self.dispatch(FnJob::new(
             Lane::Detached("work"),
-            move || -> Result<Program> {
+            move |_| -> Result<Program> {
                 let installing = std::time::Instant::now();
                 let builtins = crate::modules::installed(&target.0, handed.0.as_ref())?;
                 let module = target
@@ -241,7 +241,7 @@ impl EpochLoop {
                     instances,
                 })))
             },
-            move |prepared, proc| match prepared {
+            move |prepared, proc, _| match prepared {
                 Ok(Program::Swap(program)) => proc.install_program(front, id, program),
                 Ok(Program::Generation(built)) => {
                     proc.end_program_update();
@@ -290,7 +290,7 @@ impl EpochLoop {
             Lane::Detached("work"),
             front,
             id,
-            move || {
+            move |background| {
                 let built = (
                     crate::modules::Built::of(&crate::modules::module(&builtins)?),
                     package
@@ -301,7 +301,8 @@ impl EpochLoop {
                         })
                         .transpose()?,
                 );
-                let added = binding.added_weights((&builtins, package.as_ref()), &built)?;
+                let added =
+                    binding.added_weights(background, (&builtins, package.as_ref()), &built)?;
                 Ok(Some(wire::operated::Reports::AddedWeights(
                     wire::AddedWeights {
                         weights: added.weights,
@@ -341,7 +342,7 @@ impl EpochLoop {
         let pooled = self.services.handlers.idle();
         self.dispatch(FnJob::new(
             Lane::Detached("work"),
-            move || {
+            move |_| {
                 let kept = (|| -> Result<ProgramReady> {
                     let builtins = crate::modules::module(&replaced.0)?;
                     let module = replaced
@@ -376,7 +377,7 @@ impl EpochLoop {
                     }
                 }
             },
-            move |program, proc| {
+            move |program, proc, _| {
                 // A program kept is the swapped one's alternative only while nothing changed since.
                 if proc.control.is_current_changes(changes) {
                     proc.generations.kept_program = program;

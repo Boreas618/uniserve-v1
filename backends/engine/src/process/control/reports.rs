@@ -408,7 +408,11 @@ impl EpochLoop {
 
     /// A batch computed non-finite logits for `requests`: each is reported, and a generation on
     /// trial rolls back by itself; outside a trial the daemon decides.
-    pub(in crate::process) fn numerical_fault(&mut self, batch: BatchId, requests: Vec<RequestId>) {
+    pub(in crate::process) fn numerical_fault(
+        &mut self,
+        batch: BatchId,
+        requests: Vec<RequestId>,
+    ) {
         tracing::warn!(
             batch = batch.0,
             ?requests,
@@ -440,7 +444,11 @@ impl EpochLoop {
 
     /// The schedule of scheduler `scheduler` faulted and the previous one serves again; a
     /// generation on trial rolls back by itself.
-    pub(in crate::process) fn schedule_rolled_back(&mut self, scheduler: usize, reason: String) {
+    pub(in crate::process) fn schedule_rolled_back(
+        &mut self,
+        scheduler: usize,
+        reason: String,
+    ) {
         let report = lifecycle::report(report::Kind::ScheduleRolledBack(
             proto::process::ScheduleRolledBack {
                 scheduler: u32::try_from(scheduler).unwrap_or(u32::MAX),
@@ -504,7 +512,9 @@ impl EpochLoop {
             Lane::Detached("work"),
             front,
             id,
-            move || operations::on_ranks(&binding, &operation).map(rank_reports),
+            move |background| {
+                operations::on_ranks(background, &binding, &operation).map(rank_reports)
+            },
         ));
     }
 
@@ -528,28 +538,32 @@ impl EpochLoop {
             Lane::Detached("work"),
             front,
             id,
-            move || {
+            move |background| {
                 let cached = service::lock(&pager).take_page(since, page_bytes);
                 match cached {
                     Some(result) => result.map_err(anyhow::Error::from),
                     None => {
                         let cutoff = service::span::now();
-                        operations::on_ranks(&binding, &RankOperation::ReadSpans { since })
-                            .and_then(|reports| {
-                                let RankReports::Spans(processes) = reports else {
-                                    anyhow::bail!(
-                                        "the processes responded to a read of their spans with \
+                        operations::on_ranks(
+                            background,
+                            &binding,
+                            &RankOperation::ReadSpans { since },
+                        )
+                        .and_then(|reports| {
+                            let RankReports::Spans(processes) = reports else {
+                                anyhow::bail!(
+                                    "the processes responded to a read of their spans with \
                                          {reports:?}"
-                                    );
-                                };
-                                let spans = processes
-                                    .into_iter()
-                                    .flatten()
-                                    .filter(|span| span.end <= cutoff)
-                                    .collect();
-                                Ok(service::lock(&pager)
-                                    .start_snapshot(spans, since, cutoff, page_bytes)?)
-                            })
+                                );
+                            };
+                            let spans = processes
+                                .into_iter()
+                                .flatten()
+                                .filter(|span| span.end <= cutoff)
+                                .collect();
+                            Ok(service::lock(&pager)
+                                .start_snapshot(spans, since, cutoff, page_bytes)?)
+                        })
                     }
                 }
                 .map(|(spans, next)| {
@@ -706,7 +720,7 @@ impl EpochLoop {
             Lane::Detached("work"),
             front,
             id,
-            move || {
+            move |_| {
                 binding
                     .on_peers(&RankOperation::Tune(Box::new(tuning.clone())))
                     .map(|_| {
@@ -764,7 +778,7 @@ impl EpochLoop {
             Lane::Detached("work"),
             front,
             id,
-            move || {
+            move |_| {
                 sanitizer.hold(replay_batches, Some(room));
                 Ok(None)
             },
@@ -876,14 +890,24 @@ impl EpochLoop {
         // A change of the cache reports nothing beyond its success.
         match change {
             Ok(wire::CacheChange::Sleep) => {
-                self.dispatch(OperatedJob::new(Lane::Serial, front, id, move || {
-                    operations::sleep(&schedulers, &head, &binding).map(|()| None)
-                }));
+                self.dispatch(OperatedJob::new(
+                    Lane::Serial,
+                    front,
+                    id,
+                    move |background| {
+                        operations::sleep(background, &schedulers, &head, &binding).map(|()| None)
+                    },
+                ));
             }
             Ok(wire::CacheChange::Wake) => {
-                self.dispatch(OperatedJob::new(Lane::Serial, front, id, move || {
-                    operations::wake(&schedulers, &head, &binding).map(|_| None)
-                }));
+                self.dispatch(OperatedJob::new(
+                    Lane::Serial,
+                    front,
+                    id,
+                    move |background| {
+                        operations::wake(background, &schedulers, &head, &binding).map(|_| None)
+                    },
+                ));
             }
             Ok(wire::CacheChange::Grow) => {
                 self.request_grow(super::super::updates::GrowTrigger::Operated { front, id });
@@ -897,8 +921,9 @@ impl EpochLoop {
                 let config = Box::new(config);
                 self.dispatch(FnJob::new(
                     Lane::Serial,
-                    move || {
+                    move |background| {
                         let lowered = operations::set_shares(
+                            background,
                             &schedulers,
                             &head,
                             &binding,
@@ -908,7 +933,7 @@ impl EpochLoop {
                         );
                         (config, lowered)
                     },
-                    move |(config, result), proc| {
+                    move |(config, result), proc, _| {
                         // A relaunch of this process's ranks divides the shares it serves with.
                         if result.is_ok() {
                             proc.launch.engine_config = *config;

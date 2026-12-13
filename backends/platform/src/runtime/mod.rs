@@ -23,6 +23,8 @@ use std::sync::{Arc, Mutex};
 pub use cuda::CudaRuntime;
 pub use slab::{EpochId, PhysicalSlab, SlabDeviceStats, SlabLease, SlabPool, align_slab_bytes};
 
+use crate::Background;
+use crate::memory::copy::COPY_BATCH_CAPACITY;
 use crate::memory::lease::{Access, Event, Pending};
 use crate::{DeviceId, Error, Pitched, PrimaryContext, Result, lock};
 
@@ -220,6 +222,195 @@ pub(crate) fn coalesce_pitched<A: Access>(
     Ok(merged)
 }
 
+/// Splits tall cross-device strided [`Pitched`] ops into row/layer strips of at most
+/// [`COPY_BATCH_CAPACITY`] rows so no single background `cuMemcpy3DPeerAsync` driver call holds
+/// the CUDA context lock or fills the copy-engine pushbuffer across thousands of rows.
+pub(super) fn split_background_peer_slices<A: Access>(
+    ops: Vec<(DeviceId, DeviceId, Pitched<A>)>,
+) -> Result<Vec<(DeviceId, DeviceId, Pitched<A>)>> {
+    let mut sliced = Vec::with_capacity(ops.len());
+    for (src_dev, dst_dev, op) in ops {
+        let rows_total = op.height.saturating_mul(op.depth);
+        if src_dev == dst_dev || op.is_linear() || rows_total <= COPY_BATCH_CAPACITY {
+            sliced.push((src_dev, dst_dev, op));
+            continue;
+        }
+        if op.depth == 1 {
+            let mut row = 0usize;
+            while row < op.height {
+                let rows = (op.height - row).min(COPY_BATCH_CAPACITY);
+                let src_off = (row as u64)
+                    .checked_mul(op.source_pitch as u64)
+                    .ok_or_else(|| Error::invalid("peer slice source offset overflow"))?;
+                let dst_off = (row as u64)
+                    .checked_mul(op.destination_pitch as u64)
+                    .ok_or_else(|| Error::invalid("peer slice destination offset overflow"))?;
+                let src_extent = ((rows - 1) as u64)
+                    .checked_mul(op.source_pitch as u64)
+                    .and_then(|v| v.checked_add(op.width as u64))
+                    .ok_or_else(|| Error::invalid("peer slice source extent overflow"))?;
+                let dst_extent = ((rows - 1) as u64)
+                    .checked_mul(op.destination_pitch as u64)
+                    .and_then(|v| v.checked_add(op.width as u64))
+                    .ok_or_else(|| Error::invalid("peer slice destination extent overflow"))?;
+                let strip = Pitched {
+                    destination: op.destination.slice(dst_off, dst_extent)?,
+                    destination_pitch: op.destination_pitch,
+                    destination_layer: rows,
+                    source: op.source.slice(src_off, src_extent)?,
+                    source_pitch: op.source_pitch,
+                    source_layer: rows,
+                    width: op.width,
+                    height: rows,
+                    depth: 1,
+                }
+                .normalized();
+                sliced.push((src_dev, dst_dev, strip));
+                row += rows;
+            }
+            continue;
+        }
+
+        // 3D strided cross-device copy: partition along depth layers (and rows when a single layer
+        // exceeds `COPY_BATCH_CAPACITY`).
+        let src_layer_bytes = (op.source_layer as u64)
+            .checked_mul(op.source_pitch as u64)
+            .ok_or_else(|| Error::invalid("peer 3D slice source layer stride overflow"))?;
+        let dst_layer_bytes = (op.destination_layer as u64)
+            .checked_mul(op.destination_pitch as u64)
+            .ok_or_else(|| Error::invalid("peer 3D slice destination layer stride overflow"))?;
+        let layers_per_chunk = (COPY_BATCH_CAPACITY / op.height.max(1)).max(1);
+        let mut layer = 0usize;
+        while layer < op.depth {
+            let layers = (op.depth - layer).min(layers_per_chunk);
+            if layers == 1 && op.height > COPY_BATCH_CAPACITY {
+                let src_layer_base = (layer as u64)
+                    .checked_mul(src_layer_bytes)
+                    .ok_or_else(|| Error::invalid("peer 3D slice source offset overflow"))?;
+                let dst_layer_base = (layer as u64)
+                    .checked_mul(dst_layer_bytes)
+                    .ok_or_else(|| Error::invalid("peer 3D slice destination offset overflow"))?;
+                let mut row = 0usize;
+                while row < op.height {
+                    let rows = (op.height - row).min(COPY_BATCH_CAPACITY);
+                    let src_off = src_layer_base
+                        .checked_add((row as u64).saturating_mul(op.source_pitch as u64))
+                        .ok_or_else(|| Error::invalid("peer 3D row slice source overflow"))?;
+                    let dst_off = dst_layer_base
+                        .checked_add((row as u64).saturating_mul(op.destination_pitch as u64))
+                        .ok_or_else(|| Error::invalid("peer 3D row slice destination overflow"))?;
+                    let src_extent = ((rows - 1) as u64)
+                        .checked_mul(op.source_pitch as u64)
+                        .and_then(|v| v.checked_add(op.width as u64))
+                        .ok_or_else(|| Error::invalid("peer 3D row slice source extent overflow"))?;
+                    let dst_extent = ((rows - 1) as u64)
+                        .checked_mul(op.destination_pitch as u64)
+                        .and_then(|v| v.checked_add(op.width as u64))
+                        .ok_or_else(|| {
+                            Error::invalid("peer 3D row slice destination extent overflow")
+                        })?;
+                    let strip = Pitched {
+                        destination: op.destination.slice(dst_off, dst_extent)?,
+                        destination_pitch: op.destination_pitch,
+                        destination_layer: rows,
+                        source: op.source.slice(src_off, src_extent)?,
+                        source_pitch: op.source_pitch,
+                        source_layer: rows,
+                        width: op.width,
+                        height: rows,
+                        depth: 1,
+                    }
+                    .normalized();
+                    sliced.push((src_dev, dst_dev, strip));
+                    row += rows;
+                }
+            } else {
+                let src_off = (layer as u64)
+                    .checked_mul(src_layer_bytes)
+                    .ok_or_else(|| Error::invalid("peer 3D chunk source offset overflow"))?;
+                let dst_off = (layer as u64)
+                    .checked_mul(dst_layer_bytes)
+                    .ok_or_else(|| Error::invalid("peer 3D chunk destination offset overflow"))?;
+                let src_extent = ((layers - 1) as u64)
+                    .checked_mul(src_layer_bytes)
+                    .and_then(|v| v.checked_add(((op.height - 1) as u64) * (op.source_pitch as u64)))
+                    .and_then(|v| v.checked_add(op.width as u64))
+                    .ok_or_else(|| Error::invalid("peer 3D chunk source extent overflow"))?;
+                let dst_extent = ((layers - 1) as u64)
+                    .checked_mul(dst_layer_bytes)
+                    .and_then(|v| {
+                        v.checked_add(((op.height - 1) as u64) * (op.destination_pitch as u64))
+                    })
+                    .and_then(|v| v.checked_add(op.width as u64))
+                    .ok_or_else(|| Error::invalid("peer 3D chunk destination extent overflow"))?;
+                let strip = Pitched {
+                    destination: op.destination.slice(dst_off, dst_extent)?,
+                    destination_pitch: op.destination_pitch,
+                    destination_layer: op.destination_layer,
+                    source: op.source.slice(src_off, src_extent)?,
+                    source_pitch: op.source_pitch,
+                    source_layer: op.source_layer,
+                    width: op.width,
+                    height: op.height,
+                    depth: layers,
+                }
+                .normalized();
+                sliced.push((src_dev, dst_dev, strip));
+            }
+            layer += layers;
+        }
+    }
+    Ok(sliced)
+}
+
+/// Partitions sliced background [`Pitched`] ops into bounded waves across destination devices so
+/// each destination device issues at most [`COPY_BATCH_CAPACITY`] work units (same-device ops or
+/// peer rows) per wave, draining copy-engine pushbuffers between waves outside `driver_gate`.
+pub(super) fn partition_background_waves<A: Access>(
+    ops: Vec<(DeviceId, DeviceId, Pitched<A>)>,
+) -> Vec<Vec<(DeviceId, DeviceId, Pitched<A>)>> {
+    use std::collections::VecDeque;
+
+    let mut queues: BTreeMap<DeviceId, VecDeque<(DeviceId, Pitched<A>)>> = BTreeMap::new();
+    for (src_dev, dst_dev, op) in ops {
+        queues.entry(dst_dev).or_default().push_back((src_dev, op));
+    }
+
+    let mut waves = Vec::new();
+    while !queues.is_empty() {
+        let mut wave = Vec::new();
+        let dsts: Vec<DeviceId> = queues.keys().copied().collect();
+        for dst_dev in dsts {
+            let Some(queue) = queues.get_mut(&dst_dev) else {
+                continue;
+            };
+            let mut weight = 0usize;
+            while let Some((src_dev, op)) = queue.front() {
+                let op_weight = if *src_dev != dst_dev && !op.is_linear() {
+                    op.height.saturating_mul(op.depth).max(1)
+                } else {
+                    1
+                };
+                if weight > 0 && weight.saturating_add(op_weight) > COPY_BATCH_CAPACITY {
+                    break;
+                }
+                let Some((src_dev, op)) = queue.pop_front() else {
+                    break;
+                };
+                weight = weight.saturating_add(op_weight);
+                wave.push((src_dev, dst_dev, op));
+            }
+            if queue.is_empty() {
+                queues.remove(&dst_dev);
+            }
+        }
+        if !wave.is_empty() {
+            waves.push(wave);
+        }
+    }
+    waves
+}
+
 /// Cumulative counters recorded by a [`CopyEngine`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CopyStats {
@@ -322,11 +513,31 @@ impl CopyEngine {
         }
     }
 
-    /// Submits same-device and cross-device P2P [`Pitched`] copies concurrently across each
-    /// destination device's persistent `priority` copy stream, returning one [`CopyTicket`] that
-    /// holds all operand leases until every destination stream finishes.
-    pub fn submit<A: Access>(
+    /// Submits background same-device and cross-device P2P [`Pitched`] copies on each destination
+    /// device's persistent low-priority copy stream, gating driver submission calls through
+    /// [`crate::driver_gate::enter_driver_op`] in bounded [`COPY_BATCH_CAPACITY`] row/op waves so
+    /// background weight derivation never stalls concurrent online serving steps.
+    pub fn submit_background<A: Access>(
         &self,
+        background: &Background,
+        ops: &[(DeviceId, DeviceId, Pitched<A>)],
+    ) -> Result<CopyTicket> {
+        self.submit_inner(Some(background), ops, CopyPriority::Background)
+    }
+
+    /// Submits latency-critical same-device and cross-device P2P [`Pitched`] copies directly on
+    /// each destination device's persistent critical-priority copy stream without background
+    /// wave throttling.
+    pub fn submit_critical<A: Access>(
+        &self,
+        ops: &[(DeviceId, DeviceId, Pitched<A>)],
+    ) -> Result<CopyTicket> {
+        self.submit_inner(None, ops, CopyPriority::Critical)
+    }
+
+    fn submit_inner<A: Access>(
+        &self,
+        background: Option<&Background>,
         ops: &[(DeviceId, DeviceId, Pitched<A>)],
         priority: CopyPriority,
     ) -> Result<CopyTicket> {
@@ -334,10 +545,14 @@ impl CopyEngine {
         if coalesced.is_empty() {
             return Ok(CopyTicket::completed());
         }
+        let prepared = match priority {
+            CopyPriority::Background => split_background_peer_slices(coalesced)?,
+            CopyPriority::Critical => coalesced,
+        };
         let mut total_ops = 0u64;
         let mut total_strided = 0u64;
         let mut total_bytes = 0u64;
-        for (_, _, op) in &coalesced {
+        for (_, _, op) in &prepared {
             total_ops += 1;
             if !op.is_linear() {
                 total_strided += 1;
@@ -345,29 +560,44 @@ impl CopyEngine {
             total_bytes = total_bytes.saturating_add(op.total_bytes() as u64);
         }
 
-        let ticket = match &self.backend {
-            CopyBackend::Cuda(cuda) => cuda.submit_batch(coalesced, priority)?,
+        let (ticket, bg_chunks) = match &self.backend {
+            CopyBackend::Cuda(cuda) => match (priority, background) {
+                (CopyPriority::Background, Some(background)) => {
+                    cuda.submit_background(background, prepared)?
+                }
+                _ => (cuda.submit_critical(prepared)?, 0),
+            },
             CopyBackend::Simulated {
                 record_ops,
                 recorded_ops,
             } => {
+                let waves = match priority {
+                    CopyPriority::Background => partition_background_waves(prepared),
+                    CopyPriority::Critical => vec![prepared],
+                };
+                let bg_chunks = match priority {
+                    CopyPriority::Background => waves.len() as u64,
+                    CopyPriority::Critical => 0,
+                };
                 if *record_ops {
                     let mut log = lock(recorded_ops);
-                    for (src_dev, dst_dev, op) in coalesced {
-                        log.push((
-                            priority,
-                            src_dev,
-                            op.src_address(),
-                            dst_dev,
-                            op.dst_address(),
-                            op.width,
-                            op.height,
-                            op.source_pitch,
-                            op.destination_pitch,
-                        ));
+                    for wave in waves {
+                        for (src_dev, dst_dev, op) in wave {
+                            log.push((
+                                priority,
+                                src_dev,
+                                op.src_address(),
+                                dst_dev,
+                                op.dst_address(),
+                                op.width,
+                                op.height,
+                                op.source_pitch,
+                                op.destination_pitch,
+                            ));
+                        }
                     }
                 }
-                CopyTicket::completed()
+                (CopyTicket::completed(), bg_chunks)
             }
         };
 
@@ -376,8 +606,9 @@ impl CopyEngine {
             self.ops_submitted.fetch_add(total_ops, Ordering::Relaxed);
             self.strided_ops_submitted
                 .fetch_add(total_strided, Ordering::Relaxed);
-            if priority == CopyPriority::Background {
-                self.background_chunks.fetch_add(1, Ordering::Relaxed);
+            if bg_chunks > 0 {
+                self.background_chunks
+                    .fetch_add(bg_chunks, Ordering::Relaxed);
             }
             self.bytes_submitted
                 .fetch_add(total_bytes, Ordering::Relaxed);
@@ -437,7 +668,7 @@ pub trait DeviceRuntime: Send + Sync {
     fn total_memory(&self, device: DeviceId) -> Result<u64>;
 
     /// Minimum VMM allocation granularity of `device` in bytes.
-    fn granularity(&self, device: DeviceId) -> Result<usize>;
+    fn granularity(&self, background: &Background, device: DeviceId) -> Result<usize>;
 
     /// Resident physical slab pool recycling VMM slabs across epoch slots.
     fn slab_pool(&self) -> &SlabPool;
@@ -453,7 +684,7 @@ pub trait DeviceRuntime: Send + Sync {
 
     /// Releases pooled resources (copy streams, free slabs) when the last epoch slot retires.
     /// Non-last slots must never call this; they only drop their leases.
-    fn shutdown(&self) -> Result<()>;
+    fn shutdown(&self, background: &Background) -> Result<()>;
 
     /// Destroys backend device contexts immediately prior to final process exit (only invoked
     /// after the last active epoch slot has retired).
@@ -461,17 +692,23 @@ pub trait DeviceRuntime: Send + Sync {
     /// # Safety
     ///
     /// Caller guarantees no active epoch slot or device thread remains in the process.
-    unsafe fn reset_devices_on_exit(&self) -> Result<Vec<DeviceId>>;
+    unsafe fn reset_devices_on_exit(&self, background: &Background) -> Result<Vec<DeviceId>>;
 }
 
 /// Opens a [`DeviceRuntime`] for `kind` using `config`.
 ///
 /// `DeviceKind::Cpu` and `DeviceKind::Meta` open a non-recording host stub so production CPU/Meta
 /// processes never accumulate unbounded copy logs in memory.
-pub fn open_runtime(kind: DeviceKind, config: &RuntimeConfig) -> Result<Arc<dyn DeviceRuntime>> {
+pub fn open_runtime(
+    background: &Background,
+    kind: DeviceKind,
+    config: &RuntimeConfig,
+) -> Result<Arc<dyn DeviceRuntime>> {
     match kind {
-        DeviceKind::Cuda => Ok(Arc::new(CudaRuntime::open(config)?)),
-        DeviceKind::Cpu | DeviceKind::Meta => Ok(Arc::new(MockRuntime::open_host(kind, config)?)),
+        DeviceKind::Cuda => Ok(Arc::new(CudaRuntime::open(background, config)?)),
+        DeviceKind::Cpu | DeviceKind::Meta => {
+            Ok(Arc::new(MockRuntime::open_host(background, kind, config)?))
+        }
     }
 }
 
@@ -480,12 +717,15 @@ pub fn open_runtime(kind: DeviceKind, config: &RuntimeConfig) -> Result<Arc<dyn 
 /// Preserves the non-empty `config.devices` list and enables symmetric P2P access whenever
 /// contexts are retained or [`DeviceRuntime::ensure_peer_access`] is invoked.
 pub fn open_runtime_deferred(
+    background: &Background,
     kind: DeviceKind,
     config: &RuntimeConfig,
 ) -> Result<Arc<dyn DeviceRuntime>> {
     match kind {
         DeviceKind::Cuda => Ok(Arc::new(CudaRuntime::open_deferred(config)?)),
-        DeviceKind::Cpu | DeviceKind::Meta => Ok(Arc::new(MockRuntime::open_host(kind, config)?)),
+        DeviceKind::Cpu | DeviceKind::Meta => {
+            Ok(Arc::new(MockRuntime::open_host(background, kind, config)?))
+        }
     }
 }
 
@@ -509,31 +749,51 @@ pub struct MockRuntime {
 impl MockRuntime {
     /// Opens a recording pure-CPU runtime of `kind` using live host memory and OS page size
     /// (for deterministic unit tests with synthetic capacity, use [`Self::open_with_capacity`]).
-    pub fn open(kind: DeviceKind, config: &RuntimeConfig) -> Result<Self> {
+    pub fn open(background: &Background, kind: DeviceKind, config: &RuntimeConfig) -> Result<Self> {
         let total = crate::host::available_memory()
             .map_err(|error| Error::invalid(format!("reading host available memory: {error}")))?;
-        Self::open_inner(kind, config, total, crate::host::page_size(), true)
+        Self::open_inner(
+            background,
+            kind,
+            config,
+            total,
+            crate::host::page_size(),
+            true,
+        )
     }
 
     /// Opens a recording pure-CPU runtime with explicit simulated `total_memory` and `granularity`.
     pub fn open_with_capacity(
+        background: &Background,
         kind: DeviceKind,
         config: &RuntimeConfig,
         total_memory: u64,
         granularity: usize,
     ) -> Result<Self> {
-        Self::open_inner(kind, config, total_memory, granularity, true)
+        Self::open_inner(background, kind, config, total_memory, granularity, true)
     }
 
     /// Opens a non-recording pure-CPU host stub for production `DeviceKind::Cpu` / `Meta` paths so
     /// copy submissions never accumulate in memory.
-    fn open_host(kind: DeviceKind, config: &RuntimeConfig) -> Result<Self> {
+    fn open_host(
+        background: &Background,
+        kind: DeviceKind,
+        config: &RuntimeConfig,
+    ) -> Result<Self> {
         let total = crate::host::available_memory()
             .map_err(|error| Error::invalid(format!("reading host available memory: {error}")))?;
-        Self::open_inner(kind, config, total, crate::host::page_size(), false)
+        Self::open_inner(
+            background,
+            kind,
+            config,
+            total,
+            crate::host::page_size(),
+            false,
+        )
     }
 
     fn open_inner(
+        background: &Background,
         kind: DeviceKind,
         config: &RuntimeConfig,
         total_memory: u64,
@@ -542,7 +802,7 @@ impl MockRuntime {
     ) -> Result<Self> {
         let slabs = SlabPool::simulated(granularity, total_memory, config.slab_bytes);
         for &(device, target_bytes) in &config.preallocate_bytes {
-            slabs.preallocate(device, target_bytes)?;
+            slabs.preallocate(background, device, target_bytes)?;
         }
         Ok(Self {
             kind,
@@ -593,7 +853,7 @@ impl DeviceRuntime for MockRuntime {
         Ok(self.total_memory)
     }
 
-    fn granularity(&self, _device: DeviceId) -> Result<usize> {
+    fn granularity(&self, _background: &Background, _device: DeviceId) -> Result<usize> {
         Ok(self.granularity)
     }
 
@@ -605,13 +865,13 @@ impl DeviceRuntime for MockRuntime {
         &self.copies
     }
 
-    fn shutdown(&self) -> Result<()> {
+    fn shutdown(&self, _background: &Background) -> Result<()> {
         self.slabs.clear();
         Ok(())
     }
 
-    unsafe fn reset_devices_on_exit(&self) -> Result<Vec<DeviceId>> {
-        let _ = self.shutdown();
+    unsafe fn reset_devices_on_exit(&self, background: &Background) -> Result<Vec<DeviceId>> {
+        let _ = self.shutdown(background);
         self.reset_called.store(true, Ordering::Release);
         Ok(self.devices.clone())
     }
@@ -623,161 +883,181 @@ mod tests {
 
     #[test]
     fn align_slab_bytes_satisfies_os_fd_bound_and_validates_explicit_override() {
-        let mib = 1usize << 20;
-        let gib = 1u64 << 30;
-        let fd_bound = libc::FD_SETSIZE as u64;
+        crate::background::run(crate::Admission::Immediate, |background| {
+            let mib = 1usize << 20;
+            let gib = 1u64 << 30;
+            let fd_bound = libc::FD_SETSIZE as u64;
 
-        // Unconfigured sizes derive the minimal power-of-two multiple of `granularity` satisfying
-        // `total_device_bytes.div_ceil(slab) <= libc::FD_SETSIZE` across all device capacities.
-        let cases: &[(usize, u64, usize)] = &[
-            (2 * mib, 192 * gib, 256 * mib),
-            (2 * mib, 180 * gib, 256 * mib),
-            (2 * mib, 80 * gib, 128 * mib),
-            (2 * mib, 24 * gib, 32 * mib),
-            (2 * mib, 2 * gib, 2 * mib),
-            (2 * mib, 2 * gib + 1, 4 * mib),
-            (2 * mib, gib, 2 * mib),
-            (2 * mib, 0, 2 * mib),
-            (64 * mib, 160 * gib, 256 * mib),
-            (3 * mib, 128 * gib, 192 * mib),
-        ];
-        for &(granularity, total, expected) in cases {
-            let slab = align_slab_bytes(granularity, total, None).expect("derived slab");
-            assert_eq!(slab, expected, "granularity={granularity} total={total}");
-            assert!(slab >= granularity && slab.is_multiple_of(granularity));
-            assert!((slab / granularity).is_power_of_two());
-            assert!(
-                total.div_ceil(slab as u64) <= fd_bound,
-                "handles exceed FD_SETSIZE for granularity={granularity} total={total}: slab={slab}"
-            );
-            if slab > granularity {
+            // Unconfigured sizes derive the minimal power-of-two multiple of `granularity` satisfying
+            // `total_device_bytes.div_ceil(slab) <= libc::FD_SETSIZE` across all device capacities.
+            let cases: &[(usize, u64, usize)] = &[
+                (2 * mib, 192 * gib, 256 * mib),
+                (2 * mib, 180 * gib, 256 * mib),
+                (2 * mib, 80 * gib, 128 * mib),
+                (2 * mib, 24 * gib, 32 * mib),
+                (2 * mib, 2 * gib, 2 * mib),
+                (2 * mib, 2 * gib + 1, 4 * mib),
+                (2 * mib, gib, 2 * mib),
+                (2 * mib, 0, 2 * mib),
+                (64 * mib, 160 * gib, 256 * mib),
+                (3 * mib, 128 * gib, 192 * mib),
+            ];
+            for &(granularity, total, expected) in cases {
+                let slab = align_slab_bytes(granularity, total, None).expect("derived slab");
+                assert_eq!(slab, expected, "granularity={granularity} total={total}");
+                assert!(slab >= granularity && slab.is_multiple_of(granularity));
+                assert!((slab / granularity).is_power_of_two());
                 assert!(
-                    total.div_ceil((slab / 2) as u64) > fd_bound,
-                    "derived slab={slab} is not minimal for granularity={granularity} total={total}"
+                    total.div_ceil(slab as u64) <= fd_bound,
+                    "handles exceed FD_SETSIZE for granularity={granularity} total={total}: slab={slab}"
+                );
+                if slab > granularity {
+                    assert!(
+                        total.div_ceil((slab / 2) as u64) > fd_bound,
+                        "derived slab={slab} is not minimal for granularity={granularity} total={total}"
+                    );
+                }
+            }
+
+            // Extreme capacity (`u64::MAX`) uses checked u128 math without overflow or panic.
+            let extreme = align_slab_bytes(2 * mib, u64::MAX, None).expect("u64::MAX capacity");
+            assert!(extreme.is_multiple_of(2 * mib));
+            assert!((extreme / (2 * mib)).is_power_of_two());
+            assert!(u64::MAX.div_ceil(extreme as u64) <= fd_bound);
+
+            // Explicit positive multiples of granularity are accepted verbatim regardless of capacity.
+            assert_eq!(
+                align_slab_bytes(2 * mib, 192 * gib, Some(16 * mib)).ok(),
+                Some(16 * mib)
+            );
+            assert_eq!(
+                align_slab_bytes(2 * mib, 192 * gib, Some(64 * mib)).ok(),
+                Some(64 * mib)
+            );
+            // Misaligned, zero, or zero-granularity inputs are refused.
+            assert!(align_slab_bytes(2 * mib, 192 * gib, Some(3 * mib)).is_err());
+            assert!(align_slab_bytes(2 * mib, 192 * gib, Some(0)).is_err());
+            assert!(align_slab_bytes(0, 192 * gib, None).is_err());
+
+            // `MockRuntime` passes its registered capacity into `SlabPool::slab_bytes(device)`.
+            for &(total, expected) in &[
+                (192 * gib, 256 * mib),
+                (80 * gib, 128 * mib),
+                (24 * gib, 32 * mib),
+                (gib, 2 * mib),
+            ] {
+                let config = RuntimeConfig {
+                    devices: vec![DeviceId(0)],
+                    slab_bytes: None,
+                    preallocate_bytes: Vec::new(),
+                };
+                let rt = MockRuntime::open_with_capacity(
+                    background,
+                    DeviceKind::Cpu,
+                    &config,
+                    total,
+                    2 * mib,
+                )
+                .expect("open mock runtime");
+                assert_eq!(
+                    rt.slab_pool().slab_bytes(background, DeviceId(0)).ok(),
+                    Some(expected)
                 );
             }
-        }
-
-        // Extreme capacity (`u64::MAX`) uses checked u128 math without overflow or panic.
-        let extreme = align_slab_bytes(2 * mib, u64::MAX, None).expect("u64::MAX capacity");
-        assert!(extreme.is_multiple_of(2 * mib));
-        assert!((extreme / (2 * mib)).is_power_of_two());
-        assert!(u64::MAX.div_ceil(extreme as u64) <= fd_bound);
-
-        // Explicit positive multiples of granularity are accepted verbatim regardless of capacity.
-        assert_eq!(
-            align_slab_bytes(2 * mib, 192 * gib, Some(16 * mib)).ok(),
-            Some(16 * mib)
-        );
-        assert_eq!(
-            align_slab_bytes(2 * mib, 192 * gib, Some(64 * mib)).ok(),
-            Some(64 * mib)
-        );
-        // Misaligned, zero, or zero-granularity inputs are refused.
-        assert!(align_slab_bytes(2 * mib, 192 * gib, Some(3 * mib)).is_err());
-        assert!(align_slab_bytes(2 * mib, 192 * gib, Some(0)).is_err());
-        assert!(align_slab_bytes(0, 192 * gib, None).is_err());
-
-        // `MockRuntime` passes its registered capacity into `SlabPool::slab_bytes(device)`.
-        for &(total, expected) in &[
-            (192 * gib, 256 * mib),
-            (80 * gib, 128 * mib),
-            (24 * gib, 32 * mib),
-            (gib, 2 * mib),
-        ] {
-            let config = RuntimeConfig {
-                devices: vec![DeviceId(0)],
-                slab_bytes: None,
-                preallocate_bytes: Vec::new(),
-            };
-            let rt = MockRuntime::open_with_capacity(DeviceKind::Cpu, &config, total, 2 * mib)
-                .expect("open mock runtime");
-            assert_eq!(rt.slab_pool().slab_bytes(DeviceId(0)).ok(), Some(expected));
-        }
+        })
     }
 
     #[test]
     fn slab_pool_recycles_across_epochs_with_zero_driver_allocs_and_exact_accounting() {
-        let dev0 = DeviceId(0);
-        let dev1 = DeviceId(1);
-        let mib = 1usize << 20;
-        let slab = 64 * mib;
-        let config = RuntimeConfig {
-            devices: vec![dev0, dev1],
-            slab_bytes: Some(slab),
-            preallocate_bytes: vec![(dev0, 4 * slab)],
-        };
-        let rt = MockRuntime::open_with_capacity(DeviceKind::Cpu, &config, 64 << 30, 2 * mib).ok();
-        assert!(rt.is_some());
-        let Some(rt) = rt else {
-            return;
-        };
+        crate::background::run(crate::Admission::Immediate, |background| {
+            let dev0 = DeviceId(0);
+            let dev1 = DeviceId(1);
+            let mib = 1usize << 20;
+            let slab = 64 * mib;
+            let config = RuntimeConfig {
+                devices: vec![dev0, dev1],
+                slab_bytes: Some(slab),
+                preallocate_bytes: vec![(dev0, 4 * slab)],
+            };
+            let rt = MockRuntime::open_with_capacity(
+                background,
+                DeviceKind::Cpu,
+                &config,
+                64 << 30,
+                2 * mib,
+            )
+            .ok();
+            assert!(rt.is_some());
+            let Some(rt) = rt else {
+                return;
+            };
 
-        let pool = rt.slab_pool();
-        assert_eq!(pool.slab_bytes(dev0).ok(), Some(slab));
-        let cold = pool.stats(dev0);
-        assert_eq!(cold.total_slabs, 4);
-        assert_eq!(cold.free_slabs, 4);
-        assert_eq!(cold.total_physical_bytes, (4 * slab) as u64);
-        assert_eq!(cold.free_bytes, (4 * slab) as u64);
-        assert_eq!(cold.driver_allocs, 4);
-        assert_eq!(cold.driver_releases, 0);
+            let pool = rt.slab_pool();
+            assert_eq!(pool.slab_bytes(background, dev0).ok(), Some(slab));
+            let cold = pool.stats(dev0);
+            assert_eq!(cold.total_slabs, 4);
+            assert_eq!(cold.free_slabs, 4);
+            assert_eq!(cold.total_physical_bytes, (4 * slab) as u64);
+            assert_eq!(cold.free_bytes, (4 * slab) as u64);
+            assert_eq!(cold.driver_allocs, 4);
+            assert_eq!(cold.driver_releases, 0);
 
-        // Epoch 1 acquires 3 coarse slabs (384 MiB) from preallocated free list -> 0 new allocs.
-        let e1_lease = match pool.acquire_slabs(EpochId(1), dev0, 3) {
-            Ok(lease) => lease,
-            Err(_) => return,
-        };
-        assert_eq!(e1_lease.len(), 3);
-        assert_eq!(pool.epoch_bytes(EpochId(1), dev0), (3 * slab) as u64);
-        assert_eq!(pool.stats(dev0).driver_allocs, 4);
-        assert_eq!(pool.stats(dev0).reuse_hits, 3);
-        assert_eq!(pool.stats(dev0).free_bytes, slab as u64);
+            // Epoch 1 acquires 3 coarse slabs (384 MiB) from preallocated free list -> 0 new allocs.
+            let e1_lease = match pool.acquire_slabs(background, EpochId(1), dev0, 3) {
+                Ok(lease) => lease,
+                Err(_) => return,
+            };
+            assert_eq!(e1_lease.len(), 3);
+            assert_eq!(pool.epoch_bytes(EpochId(1), dev0), (3 * slab) as u64);
+            assert_eq!(pool.stats(dev0).driver_allocs, 4);
+            assert_eq!(pool.stats(dev0).reuse_hits, 3);
+            assert_eq!(pool.stats(dev0).free_bytes, slab as u64);
 
-        // Epoch 1 releases its lease; Epoch 2 immediately reuses slabs with zero driver allocs.
-        drop(e1_lease);
-        assert_eq!(pool.epoch_bytes(EpochId(1), dev0), 0);
+            // Epoch 1 releases its lease; Epoch 2 immediately reuses slabs with zero driver allocs.
+            drop(e1_lease);
+            assert_eq!(pool.epoch_bytes(EpochId(1), dev0), 0);
 
-        let e2_lease = match pool.acquire_slabs(EpochId(2), dev0, 4) {
-            Ok(lease) => lease,
-            Err(_) => return,
-        };
-        assert_eq!(pool.epoch_bytes(EpochId(2), dev0), (4 * slab) as u64);
-        assert_eq!(pool.stats(dev0).driver_allocs, 4);
-        assert_eq!(pool.stats(dev0).driver_releases, 0);
-        assert_eq!(pool.stats(dev0).free_slabs, 0);
+            let e2_lease = match pool.acquire_slabs(background, EpochId(2), dev0, 4) {
+                Ok(lease) => lease,
+                Err(_) => return,
+            };
+            assert_eq!(pool.epoch_bytes(EpochId(2), dev0), (4 * slab) as u64);
+            assert_eq!(pool.stats(dev0).driver_allocs, 4);
+            assert_eq!(pool.stats(dev0).driver_releases, 0);
+            assert_eq!(pool.stats(dev0).free_slabs, 0);
 
-        // Exact-size 16 MiB bucket (for smaller unsegmented state planes) works alongside coarse
-        // 128 MiB slabs with zero cross-bucket contamination and zero driver allocs on reuse.
-        let seg_e1 = match pool.acquire_sized(EpochId(1), dev0, 16 * mib, 2) {
-            Ok(lease) => lease,
-            Err(_) => return,
-        };
-        assert_eq!(pool.epoch_bytes(EpochId(1), dev0), (2 * 16 * mib) as u64);
-        drop(seg_e1);
-        let allocs_before_e3 = pool.stats(dev0).driver_allocs;
-        let seg_e3 = match pool.acquire_sized(EpochId(3), dev0, 16 * mib, 2) {
-            Ok(lease) => lease,
-            Err(_) => return,
-        };
-        assert_eq!(pool.stats(dev0).driver_allocs, allocs_before_e3);
-        assert_eq!(pool.epoch_bytes(EpochId(3), dev0), (2 * 16 * mib) as u64);
+            // Exact-size 16 MiB bucket (for smaller unsegmented state planes) works alongside coarse
+            // 128 MiB slabs with zero cross-bucket contamination and zero driver allocs on reuse.
+            let seg_e1 = match pool.acquire_sized(background, EpochId(1), dev0, 16 * mib, 2) {
+                Ok(lease) => lease,
+                Err(_) => return,
+            };
+            assert_eq!(pool.epoch_bytes(EpochId(1), dev0), (2 * 16 * mib) as u64);
+            drop(seg_e1);
+            let allocs_before_e3 = pool.stats(dev0).driver_allocs;
+            let seg_e3 = match pool.acquire_sized(background, EpochId(3), dev0, 16 * mib, 2) {
+                Ok(lease) => lease,
+                Err(_) => return,
+            };
+            assert_eq!(pool.stats(dev0).driver_allocs, allocs_before_e3);
+            assert_eq!(pool.epoch_bytes(EpochId(3), dev0), (2 * 16 * mib) as u64);
 
-        // Retiring all epoch leases returns every byte cleanly with zero `cuMemRelease`.
-        drop(e2_lease);
-        drop(seg_e3);
-        assert_eq!(pool.epoch_total_bytes(EpochId(1)), 0);
-        assert_eq!(pool.epoch_total_bytes(EpochId(2)), 0);
-        assert_eq!(pool.epoch_total_bytes(EpochId(3)), 0);
-        let after_retire = pool.stats(dev0);
-        assert_eq!(after_retire.leased_slabs, 0);
-        assert_eq!(after_retire.free_bytes, after_retire.total_physical_bytes);
-        assert_eq!(after_retire.driver_releases, 0);
+            // Retiring all epoch leases returns every byte cleanly with zero `cuMemRelease`.
+            drop(e2_lease);
+            drop(seg_e3);
+            assert_eq!(pool.epoch_total_bytes(EpochId(1)), 0);
+            assert_eq!(pool.epoch_total_bytes(EpochId(2)), 0);
+            assert_eq!(pool.epoch_total_bytes(EpochId(3)), 0);
+            let after_retire = pool.stats(dev0);
+            assert_eq!(after_retire.leased_slabs, 0);
+            assert_eq!(after_retire.free_bytes, after_retire.total_physical_bytes);
+            assert_eq!(after_retire.driver_releases, 0);
 
-        // Final runtime shutdown releases all resident slabs.
-        assert!(rt.shutdown().is_ok());
-        assert_eq!(pool.stats(dev0).driver_releases, 6);
-        assert_eq!(pool.stats(dev0).total_physical_bytes, 0);
+            // Final runtime shutdown releases all resident slabs.
+            assert!(rt.shutdown(background).is_ok());
+            assert_eq!(pool.stats(dev0).driver_releases, 6);
+            assert_eq!(pool.stats(dev0).total_physical_bytes, 0);
+        })
     }
 
     fn synthetic_lease(owner: &Arc<()>, address: u64, bytes: usize) -> crate::Lease {
@@ -788,296 +1068,366 @@ mod tests {
 
     #[test]
     fn copy_engine_submits_same_device_and_cross_device_p2p_ops() {
-        let rt = match MockRuntime::open(DeviceKind::Cpu, &RuntimeConfig::default()) {
-            Ok(rt) => rt,
-            Err(_) => return,
-        };
-        let engine = rt.copy_engine();
-        let owner_a = Arc::new(());
-        let owner_b = Arc::new(());
+        crate::background::run(crate::Admission::Immediate, |background| {
+            let rt = match MockRuntime::open(background, DeviceKind::Cpu, &RuntimeConfig::default())
+            {
+                Ok(rt) => rt,
+                Err(_) => return,
+            };
+            let engine = rt.copy_engine();
+            let owner_a = Arc::new(());
+            let owner_b = Arc::new(());
 
-        let ops = [
-            (
-                DeviceId(0),
-                DeviceId(0),
-                Pitched::linear(
-                    synthetic_lease(&owner_b, 0x20_0000, 4096),
-                    synthetic_lease(&owner_a, 0x10_0000, 4096),
-                )
-                .expect("linear pitched"),
-            ),
-            (
-                DeviceId(2),
-                DeviceId(0),
-                Pitched::linear(
-                    synthetic_lease(&owner_b, 0x40_0000, 8192),
-                    synthetic_lease(&owner_a, 0x30_0000, 8192),
-                )
-                .expect("peer linear pitched"),
-            ),
-        ];
-        let mut op_ticket = match engine.submit(&ops, CopyPriority::Background) {
-            Ok(t) => t,
-            Err(_) => return,
-        };
-        assert_eq!(op_ticket.is_complete().ok(), Some(true));
-        assert!(op_ticket.wait().is_ok());
+            let ops = [
+                (
+                    DeviceId(0),
+                    DeviceId(0),
+                    Pitched::linear(
+                        synthetic_lease(&owner_b, 0x20_0000, 4096),
+                        synthetic_lease(&owner_a, 0x10_0000, 4096),
+                    )
+                    .expect("linear pitched"),
+                ),
+                (
+                    DeviceId(2),
+                    DeviceId(0),
+                    Pitched::linear(
+                        synthetic_lease(&owner_b, 0x40_0000, 8192),
+                        synthetic_lease(&owner_a, 0x30_0000, 8192),
+                    )
+                    .expect("peer linear pitched"),
+                ),
+            ];
+            let mut op_ticket = match engine.submit_background(background, &ops) {
+                Ok(t) => t,
+                Err(_) => return,
+            };
+            assert_eq!(op_ticket.is_complete().ok(), Some(true));
+            assert!(op_ticket.wait().is_ok());
 
-        let stats = engine.stats();
-        assert_eq!(stats.batches_submitted, 1);
-        assert_eq!(stats.ops_submitted, 2);
-        assert_eq!(stats.strided_ops_submitted, 0);
-        assert_eq!(stats.background_chunks, 1);
-        assert_eq!(stats.bytes_submitted, 12_288);
-        assert_eq!(rt.recorded_copies().len(), 2);
+            let stats = engine.stats();
+            assert_eq!(stats.batches_submitted, 1);
+            assert_eq!(stats.ops_submitted, 2);
+            assert_eq!(stats.strided_ops_submitted, 0);
+            assert_eq!(stats.background_chunks, 1);
+            assert_eq!(stats.bytes_submitted, 12_288);
+            assert_eq!(rt.recorded_copies().len(), 2);
+        })
     }
 
     #[test]
     fn copy_engine_coalesces_linear_and_strided_ops_and_chunks_background_with_driver_gate() {
-        let src_owner = Arc::new(());
-        let dst_owner = Arc::new(());
+        crate::background::run(crate::Admission::Immediate, |background| {
+            let src_owner = Arc::new(());
+            let dst_owner = Arc::new(());
 
-        // Verify contiguous 1D merging, tightly-packed 2D collapse, and adjacent identical-stride
-        // 2D merging when sharing backing owners.
-        let raw = [
-            (
-                DeviceId(1),
+            // Verify contiguous 1D merging, tightly-packed 2D collapse, and adjacent identical-stride
+            // 2D merging when sharing backing owners.
+            let raw = [
+                (
+                    DeviceId(1),
+                    DeviceId(0),
+                    Pitched::linear(
+                        synthetic_lease(&dst_owner, 0x2000, 512),
+                        synthetic_lease(&src_owner, 0x1000, 512),
+                    )
+                    .unwrap(),
+                ),
+                (
+                    DeviceId(1),
+                    DeviceId(0),
+                    Pitched::linear(
+                        synthetic_lease(&dst_owner, 0x2200, 1024),
+                        synthetic_lease(&src_owner, 0x1200, 1024),
+                    )
+                    .unwrap(),
+                ),
+                // Tightly packed 2D collapses to contiguous 1D and merges with the preceding run!
+                (
+                    DeviceId(1),
+                    DeviceId(0),
+                    Pitched {
+                        destination: synthetic_lease(&dst_owner, 0x2600, 1024),
+                        destination_pitch: 256,
+                        destination_layer: 4,
+                        source: synthetic_lease(&src_owner, 0x1600, 1024),
+                        source_pitch: 256,
+                        source_layer: 4,
+                        width: 256,
+                        height: 4,
+                        depth: 1,
+                    },
+                ),
+                // Two adjacent 2D strided ops with matching pitches merge along `height`.
+                (
+                    DeviceId(1),
+                    DeviceId(0),
+                    Pitched {
+                        destination: synthetic_lease(&dst_owner, 0x9000, 2 * 256 + 128),
+                        destination_pitch: 256,
+                        destination_layer: 3,
+                        source: synthetic_lease(&src_owner, 0x8000, 2 * 512 + 128),
+                        source_pitch: 512,
+                        source_layer: 3,
+                        width: 128,
+                        height: 3,
+                        depth: 1,
+                    },
+                ),
+                (
+                    DeviceId(1),
+                    DeviceId(0),
+                    Pitched {
+                        destination: synthetic_lease(&dst_owner, 0x9000 + 3 * 256, 4 * 256 + 128),
+                        destination_pitch: 256,
+                        destination_layer: 5,
+                        source: synthetic_lease(&src_owner, 0x8000 + 3 * 512, 4 * 512 + 128),
+                        source_pitch: 512,
+                        source_layer: 5,
+                        width: 128,
+                        height: 5,
+                        depth: 1,
+                    },
+                ),
+            ];
+            let coalesced = coalesce_pitched(&raw).expect("valid ops coalesce");
+            assert_eq!(coalesced.len(), 2);
+            assert_eq!(coalesced[0].0, DeviceId(1));
+            assert_eq!(coalesced[0].1, DeviceId(0));
+            assert!(coalesced[0].2.is_linear());
+            assert_eq!(coalesced[0].2.src_address(), 0x1000);
+            assert_eq!(coalesced[0].2.dst_address(), 0x2000);
+            assert_eq!(coalesced[0].2.total_bytes(), 2560);
+            assert_eq!(coalesced[0].2.source.bytes(), 2560);
+            assert_eq!(coalesced[0].2.destination.bytes(), 2560);
+
+            assert_eq!(coalesced[1].2.src_address(), 0x8000);
+            assert_eq!(coalesced[1].2.dst_address(), 0x9000);
+            assert_eq!(coalesced[1].2.width, 128);
+            assert_eq!(coalesced[1].2.height, 8);
+            assert_eq!(coalesced[1].2.source_pitch, 512);
+            assert_eq!(coalesced[1].2.destination_pitch, 256);
+
+            // Verify invalid overlapping pitch is rejected.
+            let invalid = [(
                 DeviceId(0),
-                Pitched::linear(
-                    synthetic_lease(&dst_owner, 0x2000, 512),
-                    synthetic_lease(&src_owner, 0x1000, 512),
-                )
-                .unwrap(),
-            ),
-            (
-                DeviceId(1),
                 DeviceId(0),
-                Pitched::linear(
-                    synthetic_lease(&dst_owner, 0x2200, 1024),
-                    synthetic_lease(&src_owner, 0x1200, 1024),
-                )
-                .unwrap(),
-            ),
-            // Tightly packed 2D collapses to contiguous 1D and merges with the preceding run!
-            (
+                Pitched {
+                    destination: synthetic_lease(&dst_owner, 0x2000, 1024),
+                    destination_pitch: 256,
+                    destination_layer: 2,
+                    source: synthetic_lease(&src_owner, 0x1000, 1024),
+                    source_pitch: 128,
+                    source_layer: 2,
+                    width: 256,
+                    height: 2,
+                    depth: 1,
+                },
+            )];
+            assert!(coalesce_pitched(&invalid).is_err());
+
+            let rt = MockRuntime::open(background, DeviceKind::Cpu, &RuntimeConfig::default())
+                .expect("open mock");
+            let bg_ops = [(
                 DeviceId(1),
                 DeviceId(0),
                 Pitched {
-                    destination: synthetic_lease(&dst_owner, 0x2600, 1024),
-                    destination_pitch: 256,
+                    destination: synthetic_lease(&dst_owner, 0x2_0000, 3 * 2048 + 1024),
+                    destination_pitch: 2048,
                     destination_layer: 4,
-                    source: synthetic_lease(&src_owner, 0x1600, 1024),
-                    source_pitch: 256,
+                    source: synthetic_lease(&src_owner, 0x1_0000, 3 * 2048 + 1024),
+                    source_pitch: 2048,
                     source_layer: 4,
-                    width: 256,
+                    width: 1024,
                     height: 4,
                     depth: 1,
                 },
-            ),
-            // Two adjacent 2D strided ops with matching pitches merge along `height`.
-            (
+            )];
+            let ticket = rt
+                .copy_engine()
+                .submit_background(background, &bg_ops)
+                .expect("background submit");
+            ticket.wait().expect("wait");
+            let stats = rt.copy_engine().stats();
+            assert_eq!(stats.strided_ops_submitted, 1);
+            assert_eq!(stats.background_chunks, 1);
+            assert_eq!(stats.bytes_submitted, 4096);
+
+            // Tall cross-device 2D strided ops slice into `COPY_BATCH_CAPACITY`-row strips and
+            // partition into multiple background waves with exact byte/address preservation.
+            let tall_rows = COPY_BATCH_CAPACITY * 2 + 88;
+            let tall_span = (tall_rows - 1) * 2048 + 1024;
+            let tall_ops = [(
                 DeviceId(1),
                 DeviceId(0),
                 Pitched {
-                    destination: synthetic_lease(&dst_owner, 0x9000, 2 * 256 + 128),
-                    destination_pitch: 256,
-                    destination_layer: 3,
-                    source: synthetic_lease(&src_owner, 0x8000, 2 * 512 + 128),
-                    source_pitch: 512,
-                    source_layer: 3,
-                    width: 128,
-                    height: 3,
+                    destination: synthetic_lease(&dst_owner, 0x100_0000, tall_span),
+                    destination_pitch: 2048,
+                    destination_layer: tall_rows,
+                    source: synthetic_lease(&src_owner, 0x200_0000, tall_span),
+                    source_pitch: 2048,
+                    source_layer: tall_rows,
+                    width: 1024,
+                    height: tall_rows,
                     depth: 1,
                 },
-            ),
-            (
-                DeviceId(1),
-                DeviceId(0),
-                Pitched {
-                    destination: synthetic_lease(&dst_owner, 0x9000 + 3 * 256, 4 * 256 + 128),
-                    destination_pitch: 256,
-                    destination_layer: 5,
-                    source: synthetic_lease(&src_owner, 0x8000 + 3 * 512, 4 * 512 + 128),
-                    source_pitch: 512,
-                    source_layer: 5,
-                    width: 128,
-                    height: 5,
-                    depth: 1,
-                },
-            ),
-        ];
-        let coalesced = coalesce_pitched(&raw).expect("valid ops coalesce");
-        assert_eq!(coalesced.len(), 2);
-        assert_eq!(coalesced[0].0, DeviceId(1));
-        assert_eq!(coalesced[0].1, DeviceId(0));
-        assert!(coalesced[0].2.is_linear());
-        assert_eq!(coalesced[0].2.src_address(), 0x1000);
-        assert_eq!(coalesced[0].2.dst_address(), 0x2000);
-        assert_eq!(coalesced[0].2.total_bytes(), 2560);
-        assert_eq!(coalesced[0].2.source.bytes(), 2560);
-        assert_eq!(coalesced[0].2.destination.bytes(), 2560);
-
-        assert_eq!(coalesced[1].2.src_address(), 0x8000);
-        assert_eq!(coalesced[1].2.dst_address(), 0x9000);
-        assert_eq!(coalesced[1].2.width, 128);
-        assert_eq!(coalesced[1].2.height, 8);
-        assert_eq!(coalesced[1].2.source_pitch, 512);
-        assert_eq!(coalesced[1].2.destination_pitch, 256);
-
-        // Verify invalid overlapping pitch is rejected.
-        let invalid = [(
-            DeviceId(0),
-            DeviceId(0),
-            Pitched {
-                destination: synthetic_lease(&dst_owner, 0x2000, 1024),
-                destination_pitch: 256,
-                destination_layer: 2,
-                source: synthetic_lease(&src_owner, 0x1000, 1024),
-                source_pitch: 128,
-                source_layer: 2,
-                width: 256,
-                height: 2,
-                depth: 1,
-            },
-        )];
-        assert!(coalesce_pitched(&invalid).is_err());
-
-        let rt = MockRuntime::open(DeviceKind::Cpu, &RuntimeConfig::default()).expect("open mock");
-        let bg_ops = [(
-            DeviceId(1),
-            DeviceId(0),
-            Pitched {
-                destination: synthetic_lease(&dst_owner, 0x2_0000, 3 * 2048 + 1024),
-                destination_pitch: 2048,
-                destination_layer: 4,
-                source: synthetic_lease(&src_owner, 0x1_0000, 3 * 2048 + 1024),
-                source_pitch: 2048,
-                source_layer: 4,
-                width: 1024,
-                height: 4,
-                depth: 1,
-            },
-        )];
-        let ticket = rt
-            .copy_engine()
-            .submit(&bg_ops, CopyPriority::Background)
-            .expect("background submit");
-        ticket.wait().expect("wait");
-        let stats = rt.copy_engine().stats();
-        assert_eq!(stats.strided_ops_submitted, 1);
-        assert_eq!(stats.background_chunks, 1);
-        assert_eq!(stats.bytes_submitted, 4096);
+            )];
+            let tall_ticket = rt
+                .copy_engine()
+                .submit_background(background, &tall_ops)
+                .expect("tall background submit");
+            tall_ticket.wait().expect("wait tall");
+            let stats = rt.copy_engine().stats();
+            assert_eq!(stats.strided_ops_submitted, 4);
+            assert_eq!(stats.background_chunks, 4);
+            let recorded = rt.recorded_copies();
+            assert_eq!(recorded.len(), 4);
+            assert_eq!(recorded[1].2, 0x200_0000);
+            assert_eq!(recorded[1].4, 0x100_0000);
+            assert_eq!(recorded[1].6, COPY_BATCH_CAPACITY);
+            assert_eq!(
+                recorded[2].2,
+                0x200_0000 + (COPY_BATCH_CAPACITY * 2048) as u64
+            );
+            assert_eq!(
+                recorded[2].4,
+                0x100_0000 + (COPY_BATCH_CAPACITY * 2048) as u64
+            );
+            assert_eq!(recorded[2].6, COPY_BATCH_CAPACITY);
+            assert_eq!(
+                recorded[3].2,
+                0x200_0000 + (COPY_BATCH_CAPACITY * 2 * 2048) as u64
+            );
+            assert_eq!(
+                recorded[3].4,
+                0x100_0000 + (COPY_BATCH_CAPACITY * 2 * 2048) as u64
+            );
+            assert_eq!(recorded[3].6, 88);
+        })
     }
 
     #[test]
     fn open_runtime_dispatches_host_stubs_without_unbounded_copy_log_and_supports_faults() {
-        let config = RuntimeConfig {
-            devices: vec![DeviceId(0), DeviceId(1)],
-            slab_bytes: None,
-            preallocate_bytes: Vec::new(),
-        };
-        let owner = Arc::new(());
-        // Production `Cpu` / `Meta` host stubs do not retain submitted copy descriptors in memory.
-        let host_stub = MockRuntime::open_host(DeviceKind::Cpu, &config).expect("open host stub");
-        let op = [(
-            DeviceId(0),
-            DeviceId(0),
-            Pitched::linear(
-                synthetic_lease(&owner, 0x2000, 4096),
-                synthetic_lease(&owner, 0x1000, 4096),
-            )
-            .unwrap(),
-        )];
-        let ticket = host_stub
-            .copy_engine()
-            .submit(&op, CopyPriority::Critical)
-            .expect("submit");
-        assert!(ticket.wait().is_ok());
-        assert_eq!(host_stub.copy_engine().stats().ops_submitted, 1);
-        assert!(
-            host_stub.recorded_copies().is_empty(),
-            "production host stub must not retain unbounded copy logs"
-        );
+        crate::background::run(crate::Admission::Immediate, |background| {
+            let config = RuntimeConfig {
+                devices: vec![DeviceId(0), DeviceId(1)],
+                slab_bytes: None,
+                preallocate_bytes: Vec::new(),
+            };
+            let owner = Arc::new(());
+            // Production `Cpu` / `Meta` host stubs do not retain submitted copy descriptors in memory.
+            let host_stub = MockRuntime::open_host(background, DeviceKind::Cpu, &config)
+                .expect("open host stub");
+            let op = [(
+                DeviceId(0),
+                DeviceId(0),
+                Pitched::linear(
+                    synthetic_lease(&owner, 0x2000, 4096),
+                    synthetic_lease(&owner, 0x1000, 4096),
+                )
+                .unwrap(),
+            )];
+            let ticket = host_stub
+                .copy_engine()
+                .submit_critical(&op)
+                .expect("submit");
+            assert!(ticket.wait().is_ok());
+            assert_eq!(host_stub.copy_engine().stats().ops_submitted, 1);
+            assert!(
+                host_stub.recorded_copies().is_empty(),
+                "production host stub must not retain unbounded copy logs"
+            );
 
-        let meta = open_runtime(DeviceKind::Meta, &config).expect("open meta runtime");
-        assert_eq!(meta.kind(), DeviceKind::Meta);
-        assert_eq!(meta.devices(), &[DeviceId(0), DeviceId(1)]);
-        assert_eq!(meta.health(), DeviceHealth::Healthy);
-        assert!("rocm".parse::<DeviceKind>().is_err());
+            let meta =
+                open_runtime(background, DeviceKind::Meta, &config).expect("open meta runtime");
+            assert_eq!(meta.kind(), DeviceKind::Meta);
+            assert_eq!(meta.devices(), &[DeviceId(0), DeviceId(1)]);
+            assert_eq!(meta.health(), DeviceHealth::Healthy);
+            assert!("rocm".parse::<DeviceKind>().is_err());
 
-        // Sticky fault detection transitions runtime health so the host exits cleanly for WAL
-        // recovery.
-        let faultable = MockRuntime::open(DeviceKind::Cpu, &config).expect("open mock");
-        assert!(faultable.health().is_healthy());
-        faultable.inject_fault(DeviceId(1), "synthetic illegal address");
-        assert_eq!(
-            faultable.health(),
-            DeviceHealth::StickyFault {
-                device: DeviceId(1),
-                message: "synthetic illegal address".to_owned(),
-            }
-        );
+            // Sticky fault detection transitions runtime health so the host exits cleanly for WAL
+            // recovery.
+            let faultable =
+                MockRuntime::open(background, DeviceKind::Cpu, &config).expect("open mock");
+            assert!(faultable.health().is_healthy());
+            faultable.inject_fault(DeviceId(1), "synthetic illegal address");
+            assert_eq!(
+                faultable.health(),
+                DeviceHealth::StickyFault {
+                    device: DeviceId(1),
+                    message: "synthetic illegal address".to_owned(),
+                }
+            );
 
-        // SAFETY: no active device threads in this pure-CPU unit test.
-        let reset = unsafe { faultable.reset_devices_on_exit() };
-        assert_eq!(reset.ok(), Some(vec![DeviceId(0), DeviceId(1)]));
-        assert!(faultable.was_reset());
+            // SAFETY: no active device threads in this pure-CPU unit test.
+            let reset = unsafe { faultable.reset_devices_on_exit(background) };
+            assert_eq!(reset.ok(), Some(vec![DeviceId(0), DeviceId(1)]));
+            assert!(faultable.was_reset());
+        })
     }
 
     #[test]
     fn slab_pool_drops_stale_leases_after_clear_and_prevents_concurrent_prealloc_overcommit() {
-        let dev0 = DeviceId(0);
-        let mib = 1usize << 20;
-        let slab = 64 * mib;
-        let config = RuntimeConfig {
-            devices: vec![dev0],
-            slab_bytes: Some(slab),
-            preallocate_bytes: Vec::new(),
-        };
-        let rt = MockRuntime::open_with_capacity(DeviceKind::Cpu, &config, 64 << 30, 2 * mib)
+        crate::background::run(crate::Admission::Immediate, |background| {
+            let dev0 = DeviceId(0);
+            let mib = 1usize << 20;
+            let slab = 64 * mib;
+            let config = RuntimeConfig {
+                devices: vec![dev0],
+                slab_bytes: Some(slab),
+                preallocate_bytes: Vec::new(),
+            };
+            let rt = MockRuntime::open_with_capacity(
+                background,
+                DeviceKind::Cpu,
+                &config,
+                64 << 30,
+                2 * mib,
+            )
             .expect("open mock");
-        let pool = rt.slab_pool();
+            let pool = rt.slab_pool();
 
-        // Acquire a lease, then clear the pool while the lease is still in flight.
-        let lease = pool
-            .acquire_slabs(EpochId(1), dev0, 2)
-            .expect("acquire slabs");
-        assert_eq!(pool.stats(dev0).total_slabs, 2);
-        pool.clear();
-        assert_eq!(pool.stats(dev0).free_slabs, 0);
-        assert_eq!(pool.stats(dev0).total_slabs, 2);
+            // Acquire a lease, then clear the pool while the lease is still in flight.
+            let lease = pool
+                .acquire_slabs(background, EpochId(1), dev0, 2)
+                .expect("acquire slabs");
+            assert_eq!(pool.stats(dev0).total_slabs, 2);
+            pool.clear();
+            assert_eq!(pool.stats(dev0).free_slabs, 0);
+            assert_eq!(pool.stats(dev0).total_slabs, 2);
 
-        // Dropping the pre-clear lease must release its slabs directly rather than re-populating
-        // `bucket.free`, and account them in `driver_releases`.
-        drop(lease);
-        let after = pool.stats(dev0);
-        assert_eq!(after.free_slabs, 0);
-        assert_eq!(after.total_slabs, 0);
-        assert_eq!(after.driver_releases, 2);
-        assert_eq!(pool.epoch_bytes(EpochId(1), dev0), 0);
+            // Dropping the pre-clear lease must release its slabs directly rather than re-populating
+            // `bucket.free`, and account them in `driver_releases`.
+            drop(lease);
+            let after = pool.stats(dev0);
+            assert_eq!(after.free_slabs, 0);
+            assert_eq!(after.total_slabs, 0);
+            assert_eq!(after.driver_releases, 2);
+            assert_eq!(pool.epoch_bytes(EpochId(1), dev0), 0);
 
-        // Concurrent `preallocate` calls targeting the same bucket must never double-allocate.
-        let barrier = Arc::new(std::sync::Barrier::new(4));
-        let rt = Arc::new(rt);
-        let mut handles = Vec::new();
-        for _ in 0..4 {
-            let rt = Arc::clone(&rt);
-            let barrier = Arc::clone(&barrier);
-            handles.push(std::thread::spawn(move || {
-                barrier.wait();
-                rt.slab_pool()
-                    .preallocate(dev0, 6 * slab)
-                    .expect("concurrent preallocate")
-            }));
-        }
-        let created_total: usize = handles
-            .into_iter()
-            .map(|h| h.join().expect("join thread"))
-            .sum();
-        assert_eq!(created_total, 6);
-        let stats = rt.slab_pool().stats(dev0);
-        assert_eq!(stats.total_slabs, 6);
-        assert_eq!(stats.free_slabs, 6);
+            // Concurrent `preallocate` calls targeting the same bucket must never double-allocate.
+            let barrier = Arc::new(std::sync::Barrier::new(4));
+            let rt = Arc::new(rt);
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let rt = Arc::clone(&rt);
+                let barrier = Arc::clone(&barrier);
+                handles.push(crate::background::spawn_immediate(move |background| {
+                    barrier.wait();
+                    rt.slab_pool()
+                        .preallocate(background, dev0, 6 * slab)
+                        .expect("concurrent preallocate")
+                }));
+            }
+            let created_total: usize = handles
+                .into_iter()
+                .map(|h| h.join().expect("join thread"))
+                .sum();
+            assert_eq!(created_total, 6);
+            let stats = rt.slab_pool().stats(dev0);
+            assert_eq!(stats.total_slabs, 6);
+            assert_eq!(stats.free_slabs, 6);
+        })
     }
 
     /// Child entry point invoked by [`pitched_copy_carries_real_leases_through_live_device_ledger`]

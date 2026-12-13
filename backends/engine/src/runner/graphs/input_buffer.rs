@@ -6,10 +6,11 @@
 //! has passed the copies. The buffer is therefore a pool of slots of page-locked memory, as the
 //! runner's readback and slot staging keep their turns: a replay takes a slot no copy in flight
 //! reads, writes it, issues its copies and records the slot's event behind them; the slot is free
-//! again once that event has completed. A replay that finds every slot still read takes a new
-//! one, so the worker thread never waits here for the steps in flight: the pool holds as many
-//! slots as replays were ever in flight at once, which the scheduler's queue depth and the
-//! graphs each step replays bound, and none is allocated on the step path once it has.
+//! again once that event has completed. The pool starts with the slots its owner states, made
+//! by the background work that builds the graphs; a replay that finds every slot still read
+//! takes a new one carved from the page-locked memory the rank reserved for its steps
+//! ([`platform::PinnedBuffer::carve`]), which calls no driver, so the worker thread never waits
+//! here for the steps in flight and never allocates.
 //!
 //! One slot is `[columns | values]`: the bytes of the runner's input tensors in the layout of
 //! their device block, then the area the forward's host-to-device copies write at the offsets the
@@ -55,18 +56,25 @@ pub(crate) struct InputBuffer {
 
 impl InputBuffer {
     /// A pool of `slots` slots of page-locked memory on `device` to start with, each of
-    /// `columns` bytes of input tensors and `values` bytes of host values.
+    /// `columns` bytes of input tensors and `values` bytes of host values: background work
+    /// (`background`), which allocates the slots.
     ///
     /// # Errors
     ///
     /// When `slots` is zero or the page-locked allocation fails.
     pub(crate) fn pinned(
+        background: &platform::Background,
         device: DeviceId,
         columns: u64,
         values: u64,
         slots: usize,
     ) -> Result<Self> {
-        Self::over(Some(device), columns, values, slots)
+        let mut buffer = Self::over(Some(device), columns, values, slots)?;
+        for _ in 0..slots {
+            let memory = PinnedBuffer::new(background, device, buffer.slot_bytes())?;
+            buffer.push(Memory::Pinned(Arc::new(memory)));
+        }
+        Ok(buffer)
     }
 
     /// A pool of the same layout over ordinary host memory, for graphs that hold no device.
@@ -75,42 +83,66 @@ impl InputBuffer {
     ///
     /// When `slots` is zero.
     pub(crate) fn host(columns: u64, values: u64, slots: usize) -> Result<Self> {
-        Self::over(None, columns, values, slots)
+        let mut buffer = Self::over(None, columns, values, slots)?;
+        for _ in 0..slots {
+            let memory = Memory::Host(vec![0; buffer.slot_bytes()]);
+            buffer.push(memory);
+        }
+        Ok(buffer)
     }
 
+    /// An empty pool of the layout, for `slots` slots to start with.
     fn over(device: Option<DeviceId>, columns: u64, values: u64, slots: usize) -> Result<Self> {
         if slots == 0 {
             return Err(Error::Invalid(
                 "an input buffer holds at least one slot".to_owned(),
             ));
         }
-
-        let mut buffer = Self {
+        Ok(Self {
             device,
             columns: aligned(columns),
             values: aligned(values),
             slots: Vec::with_capacity(slots),
-        };
-        for _ in 0..slots {
-            buffer.grow()?;
-        }
-        Ok(buffer)
+        })
     }
 
-    /// Adds a slot, of page-locked memory for a pool on a device, and returns its index.
-    fn grow(&mut self) -> Result<usize> {
-        // At least one alignment unit: an allocation of no byte is refused by the driver.
-        let bytes = ((self.columns + self.values) as usize).max(ALIGNMENT as usize);
-        let memory = match self.device {
-            Some(device) => Memory::Pinned(Arc::new(PinnedBuffer::new(device, bytes)?)),
-            None => Memory::Host(vec![0; bytes]),
-        };
+    /// The bytes of one slot: at least one alignment unit, since an allocation of no byte is
+    /// refused.
+    fn slot_bytes(&self) -> usize {
+        ((self.columns + self.values) as usize).max(ALIGNMENT as usize)
+    }
 
+    /// Adds a slot over `memory` and returns its index.
+    fn push(&mut self, memory: Memory) -> usize {
         self.slots.push(Slot {
             memory,
             event: CudaEvent::new(EventFlags::default()),
         });
-        Ok(self.slots.len() - 1)
+        self.slots.len() - 1
+    }
+
+    /// Adds a slot while every slot is still read: of page-locked memory carved from what the
+    /// rank reserved for its steps for a pool on a device, which calls no driver.
+    ///
+    /// # Errors
+    ///
+    /// [`platform::Error::PinnedReserve`] when the reservation holds no room for the slot.
+    fn grow(&mut self) -> Result<usize> {
+        let bytes = self.slot_bytes();
+        let memory = match self.device {
+            Some(device) => Memory::Pinned(Arc::new(PinnedBuffer::carve(device, bytes)?)),
+            None => Memory::Host(vec![0; bytes]),
+        };
+        Ok(self.push(memory))
+    }
+
+    /// The page-locked bytes one slot takes, which a replay carves from the rank's reservation
+    /// when every slot is still read: zero for a pool over ordinary host memory.
+    pub(crate) fn staging_bytes(&self) -> u64 {
+        match self.device {
+            Some(_) => self.slot_bytes() as u64,
+            None => 0,
+        }
     }
 
     /// The bytes of the values area of a slot.

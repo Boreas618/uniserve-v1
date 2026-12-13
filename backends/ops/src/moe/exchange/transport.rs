@@ -92,7 +92,8 @@ impl OwnedHostGroup {
 /// The worker ends a transport with [`Transport::release`], which frees what the module
 /// created: its device memory and, for a module that drives NCCL itself, its communicator,
 /// whose proxies' host shared memory outlives the process otherwise. A transport that is dropped
-/// unreleased runs fallback cleanup while its view leases are idle.
+/// unreleased keeps its memory, still counted, until the process exits: its release frees
+/// device memory, which only background work does.
 /// A transport is driven exclusively by its device thread and is not `Sync`:
 ///
 /// ```compile_fail,E0277
@@ -138,16 +139,18 @@ impl Drop for Transport {
         if self.released {
             return;
         }
-        tracing::warn!(
+        // The release is collective and frees device memory, which only background work may do
+        // ([`platform::Background`]), and a drop is handed none: the memory and its ledger
+        // reservation stay until the process exits, still counted.
+        tracing::error!(
             rank = self.shape.rank,
             device = self.shape.device,
-            "expert transport dropped without calling Transport::release; running fallback cleanup"
+            "expert transport dropped without Transport::release; its memory stays until exit"
         );
-        if let Err(error) = self.release_inner() {
-            tracing::error!(
-                %error,
-                "fallback expert transport release failed; retaining NVML ledger reservation"
-            );
+        self.released = true;
+        self.leak_reservation();
+        if let Some(private) = self._private.take() {
+            let _ = std::mem::ManuallyDrop::new(private);
         }
     }
 }
@@ -160,6 +163,7 @@ impl Transport {
     /// [`Self::views`]. Every rank of the group calls this at the same point of its startup, each
     /// on its own thread, because `create` blocks until the ranks have met.
     pub fn create(
+        background: &platform::Background,
         kernel: Arc<Image>,
         group: OwnedHostGroup,
         shape: TransportShape,
@@ -184,7 +188,9 @@ impl Transport {
             Kind::DeepEp => {
                 let bytes = usize::try_from(footprint)
                     .map_err(|_| Error::Shape("exchange private storage overflows usize".into()))?;
-                let alloc = Arc::new(private::allocate(device, bytes).map_err(Error::Platform)?);
+                let alloc = Arc::new(
+                    private::allocate(background, device, bytes).map_err(Error::Platform)?,
+                );
                 call.private_storage = alloc.address() as *mut c_void;
                 call.private_bytes = i64::try_from(footprint)
                     .map_err(|_| Error::Shape("exchange private storage overflows i64".into()))?;
@@ -251,19 +257,19 @@ impl Transport {
     /// the memory is then left to the process's exit, and the other ranks' releases wait for
     /// this one; [`Error::Platform`] when the stream's context cannot be made current, or the
     /// module's refusal.
-    pub fn release(mut self) -> Result<()> {
-        self.release_inner()
+    pub fn release(mut self, background: &platform::Background) -> Result<()> {
+        self.release_inner(background)
     }
 
-    /// Shared teardown core for [`Self::release`] and [`Drop`]: verifies all view leases are idle,
+    /// Teardown core of [`Self::release`]: verifies all view leases are idle,
     /// invokes `hlse_expert_exchange_release` on the transport's CUDA context, and releases the
     /// ledger reservation/private allocation only on success (retaining the NVML reservation on
     /// failure so live device memory is never under-counted).
-    fn release_inner(&mut self) -> Result<()> {
+    fn release_inner(&mut self, background: &platform::Background) -> Result<()> {
         if self.released {
             return Ok(());
         }
-        if let Err(error) = self.lender.require_idle("an expert transport") {
+        if let Err(error) = self.lender.require_idle(background, "an expert transport") {
             self.released = true;
             self.leak_reservation();
             return Err(error.into());

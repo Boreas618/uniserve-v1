@@ -18,7 +18,8 @@
 //! staging, and its marks are cleared first. A later request reuses an image only through the
 //! cached blocks of a prefix that holds it.
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use hlse::objects::Media as _;
@@ -51,6 +52,10 @@ pub(crate) struct ContentState {
     storage: Option<Arc<Storage>>,
     tokens: usize,
     marked: bool,
+    /// The host bytes an image's encode stages, measured once for each frame size and output
+    /// rows ([`ContentState::encode_inputs`]), keyed by `(width, height, encoded rows)`: the
+    /// encode's host values depend on those alone.
+    inputs: RefCell<HashMap<(u32, u32, u32), u64>>,
 }
 
 /// The staging's byte layout over `tokens` rows of `fields`: the offset of each field's staging
@@ -146,12 +151,13 @@ impl ContentState {
         Ok(layout_offsets(tokens, fields)?.3)
     }
 
-    /// Allocates fixed-address staging tensors over `stream`'s device (or meta tensors when `None`)
-    /// for all fields declared by `model`'s content-keyed context.
+    /// Allocates fixed-address staging tensors over the device of `device`'s stream, background
+    /// work of its capability (or meta tensors when `None`), for all fields declared by `model`'s
+    /// content-keyed context.
     pub(crate) fn new(
         model: &PackageModel,
         tokens: usize,
-        stream: Option<&Stream>,
+        device: Option<(&platform::Background, &Stream)>,
     ) -> Result<Self> {
         let function = Self::function_name(model)
             .ok_or_else(|| Error::Invalid("model declares no content-keyed context".into()))?;
@@ -160,11 +166,11 @@ impl ContentState {
             .to_vec();
         let (offsets, marks_offset, spill_offsets, bytes) = layout_offsets(tokens, &fields)?;
 
-        let storage = match stream {
-            Some(stream) => {
+        let storage = match device {
+            Some((background, stream)) => {
                 let bytes = usize::try_from(bytes)
                     .map_err(|_| Error::Resource("content staging buffer exceeds address space"))?;
-                let storage = Storage::linear(stream.device(), bytes)?;
+                let storage = Storage::linear(background, stream.device(), bytes)?;
                 let marks = storage.lease().slice(marks_offset, tokens as u64)?;
                 drop(platform::fill_u8(&marks, 0, stream)?);
                 Some(storage)
@@ -207,20 +213,22 @@ impl ContentState {
             storage,
             tokens,
             marked: false,
+            inputs: RefCell::new(HashMap::new()),
         })
     }
 
-    /// Reuses this staging buffer when it already fits `tokens`, or allocates a larger one.
+    /// Reuses this staging buffer when it already fits `tokens`, or allocates a larger one, as
+    /// [`ContentState::new`] does over `device`.
     pub(crate) fn with_tokens(
         &self,
         model: &PackageModel,
         tokens: usize,
-        stream: Option<&Stream>,
+        device: Option<(&platform::Background, &Stream)>,
     ) -> Result<Self> {
         if tokens <= self.tokens {
             return Ok(self.clone());
         }
-        Self::new(model, tokens, stream)
+        Self::new(model, tokens, device)
     }
 
     /// Computes `batch`'s image blocks into the staging, on `stream` ahead of the batch's forward:
@@ -263,6 +271,73 @@ impl ContentState {
         Ok(())
     }
 
+    /// The page-locked bytes the encodes of `batch`'s image blocks carve from the rank's
+    /// reservation: each block's eager run stages its encode's host values
+    /// ([`ContentState::encode_inputs`]), as [`crate::runner::graphs::Graphs::run_eager`] carves
+    /// for them, and the blocks' runs may all be in flight at once. Zero for staging that holds
+    /// no device. What the worker reserves for the batch before its first turn
+    /// ([`crate::runner::Runner::staging`]).
+    ///
+    /// A block whose image cannot be probed, or whose measuring encode the model refuses, stages
+    /// nothing: its step refuses the batch at the same probe or encode before it carves.
+    pub(crate) fn staging(
+        &self,
+        model: &PackageModel,
+        graphs: &crate::runner::graphs::Graphs,
+        batch: &ScheduleOutput,
+    ) -> u64 {
+        if self.storage.is_none() {
+            return 0;
+        }
+        batch
+            .columns
+            .vision
+            .iter()
+            .filter_map(|block| self.encode_inputs(model, graphs, block).ok())
+            .map(|inputs| graphs.eager_staging(inputs))
+            .fold(0, u64::saturating_add)
+    }
+
+    /// The host bytes the encode of `block`'s image stages: the frame, decoded at the size its
+    /// header states, and the small tensors the encode computes from it, laid out as the eager
+    /// run lays its copies. Measured by the encode itself under the meta context that states a
+    /// forward's host values ([`crate::runner::graphs::Graphs::eager_inputs`]), over a frame
+    /// and output rows of the block's sizes, once for each such size; nothing is decoded or
+    /// launched, and no driver is called.
+    ///
+    /// # Errors
+    ///
+    /// An image the media backend cannot probe, or the model's refusal of the measuring encode.
+    fn encode_inputs(
+        &self,
+        model: &PackageModel,
+        graphs: &crate::runner::graphs::Graphs,
+        block: &VisionRows,
+    ) -> Result<u64> {
+        let facts = media::probe::probe_image(&block.image)
+            .map_err(|error| Error::Invalid(format!("probing an image block's image: {error}")))?;
+        let key = (facts.width, facts.height, block.encoded);
+        if let Some(inputs) = self.inputs.borrow().get(&key) {
+            return Ok(*inputs);
+        }
+
+        // A frame of the image's size and the fields' views of the encode's output rows, as the
+        // eager run passes them; their values do not change what the encode stages.
+        let frame = (facts.height as usize, facts.width as usize, 3);
+        let payload = Tensor::zeros(frame, DType::U8, &Device::Cpu)?;
+        let mut views = Vec::with_capacity(self.tensors.len());
+        for (name, _, tensor) in &self.tensors {
+            let mut dims = tensor.dims().to_vec();
+            dims[0] = block.encoded as usize;
+            views.push((name.clone(), ops::meta_tensor(dims, tensor.dtype())?));
+        }
+        let inputs =
+            graphs.eager_inputs(model.packages(), || model.encode_content(&payload, &views))?;
+
+        self.inputs.borrow_mut().insert(key, inputs);
+        Ok(inputs)
+    }
+
     /// Encodes `block`'s image into the staging's rows of the block (see [`ContentState::encode`]):
     /// a whole block straight into them, a partial one into the spill, whose rows of the block
     /// are then copied there on `stream`; returns those copies.
@@ -303,13 +378,11 @@ impl ContentState {
             .decode_image(&block.image)
             .map_err(|error| Error::Invalid(format!("decoding an image block's image: {error}")))?;
         let payload = Tensor::from_slice(&rgb, (height as usize, width as usize, 3), &Device::Cpu)?;
-        // The staging the eager run moves host tensors through: the frame, and room for the
-        // small tensors the encode computes on the host (filters, coordinates).
-        let staging_bytes = rgb
-            .len()
-            .saturating_mul(2)
-            .saturating_add(4 * 1024 * 1024)
-            .next_multiple_of(4096);
+        // The staging the eager run moves host tensors through: exactly what the encode of a
+        // frame of this size stages, measured when the worker reserved the batch's staging
+        // ([`ContentState::staging`]).
+        let staging_bytes = usize::try_from(self.encode_inputs(model, graphs, block)?)
+            .map_err(|_| Error::Resource("an image's staging exceeds the address space"))?;
         graphs.run_eager(model.packages(), staging_bytes, || {
             model.encode_content(&payload, &views)
         })?;

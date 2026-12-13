@@ -53,6 +53,7 @@ impl Counters {
     /// The driver's refusal of an allocation, of the fill or of the event; [`Error::Invalid`]
     /// for no layer, or a layer of no expert.
     pub(super) fn new(
+        background: &platform::Background,
         layers: &BTreeMap<String, u32>,
         stream: &Stream,
     ) -> Result<(Self, ExpertLoad)> {
@@ -72,10 +73,10 @@ impl Counters {
         let total: usize = layers.iter().map(|(_, experts)| experts).sum();
         let bytes = total * COUNTER;
 
-        let device = private::allocate(stream.device(), bytes)?;
+        let device = private::allocate(background, stream.device(), bytes)?;
         // The stream orders the fill before every forward that adds into the counters.
         drop(platform::fill_u8(&device.lease(), 0, stream)?);
-        let host = Arc::new(PinnedBuffer::new(stream.device(), bytes)?);
+        let host = Arc::new(PinnedBuffer::new(background, stream.device(), bytes)?);
 
         // Each layer's run, as the external tensor its top-k adds into.
         let mut lent = BTreeMap::new();

@@ -228,8 +228,11 @@ impl KvStorage {
 
     /// Convenience single-threaded retire completion for direct GPU unit tests.
     #[cfg(test)]
-    pub(crate) fn complete_dual_retire(&mut self) -> Result<(u32, u32)> {
-        self.arena.complete_dual_retire()
+    pub(crate) fn complete_dual_retire(
+        &mut self,
+        background: &platform::Background,
+    ) -> Result<(u32, u32)> {
+        self.arena.complete_dual_retire(background)
     }
 
     /// Cancels an active two-phase dual-arena retire before VMM remapping and restores extents.

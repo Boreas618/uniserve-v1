@@ -45,7 +45,7 @@ impl Spare {
 
 impl Drop for Spare {
     fn drop(&mut self) {
-        let Some(storage) = &self.storage else {
+        let Some(storage) = self.storage.take() else {
             return;
         };
         platform::trace::spare(
@@ -55,15 +55,24 @@ impl Drop for Spare {
             (storage.address() + self.offset, self.bytes),
             self.tokens,
         );
-        match storage.release_segments(&[self.index]) {
-            Ok(_) => tracing::info!(
-                bytes = self.bytes,
-                "released step pages past the arena's from a spare segment"
-            ),
-            // The addresses stay reserved, so the storage is freed with the arena's at the
-            // latest; the segment is not handed out while it is mapped.
-            Err(error) => tracing::error!(%error, "a spare segment's step pages were not released"),
-        }
+        // Releasing the segment unmaps it, a driver call that takes the capability of background
+        // work, which a drop is not given: the release thread runs it with its own, as it runs
+        // every release a drop defers.
+        let (index, bytes) = (self.index, self.bytes);
+        platform::reclaim::defer(move |background| {
+            match storage.release_segments(background, &[index]) {
+                Ok(_) => tracing::info!(
+                    bytes,
+                    "released step pages past the arena's from a spare segment"
+                ),
+                // The addresses stay reserved, so the storage is freed with the arena's at the
+                // latest; the segment is not handed out while it is mapped.
+                Err(error) => {
+                    tracing::error!(%error, "a spare segment's step pages were not released");
+                }
+            }
+            Ok(())
+        });
     }
 }
 

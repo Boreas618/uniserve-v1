@@ -845,13 +845,13 @@ fn call(
 
             // Offline profile sizing and sanitizer operator comparisons stay strictly off the
             // hot path unless a sanitizer CompareHook is installed and active.
-            let recorded_shadow = if has_compare
+            let recorded = has_compare
                 && caller
                     .data_mut()
                     .objects
                     .sanitizer_compare_mut()
-                    .is_some_and(|compare| compare.records())
-            {
+                    .is_some_and(|compare| compare.records());
+            if recorded {
                 let (arguments, _) = decode_arguments(&mut caller, &memory, entries, count)?;
                 let written: Vec<u32> = arguments
                     .iter()
@@ -861,12 +861,10 @@ fn call(
                     })
                     .collect();
                 let (handles, compare) = caller.data_mut().objects.handles_and_sanitizer_compare();
-                Some(compare.map_or(0, |compare| {
-                    compare.shadow_bytes(handles, key, &arguments, &written)
-                }))
-            } else {
-                None
-            };
+                if let Some(compare) = compare {
+                    compare.begin_recorded(handles, key, &arguments, &written);
+                }
+            }
 
             let compares = has_compare
                 && caller
@@ -919,15 +917,13 @@ fn call(
                 }
             })?;
 
-            let ended = if let Some(shadow) = recorded_shadow {
+            let ended = if recorded {
                 let path_str = path.as_deref().unwrap_or("");
                 caller
                     .data_mut()
                     .objects
                     .sanitizer_compare_mut()
-                    .map_or(Ok(()), |compare| {
-                        compare.end_recorded(key, path_str, shadow)
-                    })
+                    .map_or(Ok(()), |compare| compare.end_recorded(key, path_str))
             } else if has_tracer {
                 let path_str = path.as_deref().unwrap_or("");
                 caller

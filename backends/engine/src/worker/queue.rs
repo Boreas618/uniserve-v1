@@ -41,10 +41,12 @@
 //!   stopped making progress like one the worker stopped inside ([`Queue::in_flight`]).
 //! - **The close.** A closed queue takes no job, and the jobs it still held end as cancelled, so
 //!   a thread waiting on one of them is woken.
-//! - **Background.** The queue hands the worker a [`Background`] with every job that is not a
-//!   batch's turn, and with no batch's turn. A wait for the device to pass what the rank issued
-//!   requires one ([`Background`]), so a batch's turn, whose functions take none and cannot make
-//!   one, cannot wait for the device beyond its own work.
+//! - **Background.** The worker thread holds the capability of background work
+//!   ([`platform::Background`]), and the queue lends it with every job that is not a batch's
+//!   turn, and with no batch's turn. A driver call that maps, registers or releases storage, and
+//!   a wait for the device to pass what the rank issued, require one, so a batch's turn, whose
+//!   functions take none and cannot make one, makes no such call and waits for no device work
+//!   beyond its own.
 //!
 //! A batch is refused where it is submitted when no runner of the worker serves its phase: a
 //! job in the queue is one the worker can perform.
@@ -61,16 +63,8 @@ use storage::runtime::{Request, RequestId};
 use super::Job;
 use crate::worker::completion::{Fault, Status, Submission, SubmissionId, SubmissionState};
 use crate::worker::{Error, Result};
+use platform::Background;
 use service::lock;
-
-/// The capability of the worker's background work: what a function that waits for the device to
-/// pass everything the rank issued requires of its caller (module documentation, "Background").
-///
-/// It is zero-sized and only [`Queue::next`] makes one, for a job that is not a batch's turn
-/// ([`Job::Execute`], [`Job::Resume`], [`Job::Pass`]). The functions a batch's turn runs
-/// (`Thread::execute`, `Thread::ended`, the copies it starts, the moves it carries, a runner's
-/// `start` and `execute`) take none, so the serving path cannot call such a function.
-pub(crate) struct Background(());
 
 /// Disjoint key identifying a parked job waiting for off-thread completion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -536,10 +530,19 @@ impl Queue {
     }
 
     /// Takes the next job the worker, having come as far as `progress`, can perform (module
-    /// documentation, "Two lanes"), which is in flight from here on, with a [`Background`] unless
-    /// the job is a batch's turn; blocks while the queue holds none. `None` once the queue is
-    /// closed.
-    pub(super) fn next(&self, progress: Progress) -> Option<(Entry, Option<Background>)> {
+    /// documentation, "Two lanes"), which is in flight from here on, with the worker thread's
+    /// `background` lent unless the job is a batch's turn ([`Job::Execute`], [`Job::Resume`],
+    /// [`Job::Pass`]); blocks while the queue holds none. `None` once the queue is closed.
+    ///
+    /// Only this function lends the capability: the functions a batch's turn runs
+    /// (`Thread::execute`, `Thread::ended`, the copies it starts, the moves it carries, a
+    /// runner's `start` and `execute`) take none, so the serving path cannot call a function that
+    /// requires one.
+    pub(super) fn next<'a>(
+        &self,
+        background: &'a Background,
+        progress: Progress,
+    ) -> Option<(Entry, Option<&'a Background>)> {
         let mut state = lock(&self.state);
 
         loop {
@@ -552,8 +555,7 @@ impl Queue {
                     entry.job,
                     Job::Execute { .. } | Job::Resume { .. } | Job::Pass { .. }
                 );
-                let background = (!batch).then_some(Background(()));
-                return Some((entry, background));
+                return Some((entry, (!batch).then_some(background)));
             }
             if state.closed {
                 return None;
@@ -961,7 +963,7 @@ mod tests {
     fn control_job() -> Job {
         Job::Control {
             label: "control".to_owned(),
-            operation: Box::new(|_| Ok(())),
+            operation: Box::new(|_, _| Ok(())),
             quiesce: true,
         }
     }
@@ -1046,35 +1048,41 @@ mod tests {
 
     #[test]
     fn a_failed_batchs_settlement_takes_no_table_jobs_place_before_a_control() {
-        let queue = Queue::new(vec!["decode".to_owned()]);
-        let _ = queue.submit(batch_job(1, 0)).unwrap();
-        let (failed, background) = queue.next(progress(0, 0)).expect("the batch is taken");
-        assert!(
-            background.is_none(),
-            "a batch's turn holds no background capability"
-        );
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let queue = Queue::new(vec!["decode".to_owned()]);
+            let _ = queue.submit(batch_job(1, 0)).unwrap();
+            let (failed, lent) = queue
+                .next(background, progress(0, 0))
+                .expect("the batch is taken");
+            assert!(
+                lent.is_none(),
+                "a batch's turn holds no background capability"
+            );
 
-        // The batch failed: its settlement goes to the lane of table jobs before the map and
-        // the control operation that runs behind the map are submitted.
-        queue.requeue(Entry {
-            job: Job::Settle {
-                sequence: Some(1),
-                error: Box::new(Error::State("the batch failed")),
-                copies: Vec::new(),
-            },
-            ..failed
-        });
-        let _ = queue.submit(map_job(1)).unwrap();
-        let _ = queue.submit(control_job()).unwrap();
+            // The batch failed: its settlement goes to the lane of table jobs before the map and
+            // the control operation that runs behind the map are submitted.
+            queue.requeue(Entry {
+                job: Job::Settle {
+                    sequence: Some(1),
+                    error: Box::new(Error::State("the batch failed")),
+                    copies: Vec::new(),
+                },
+                ..failed
+            });
+            let _ = queue.submit(map_job(1)).unwrap();
+            let _ = queue.submit(control_job()).unwrap();
 
-        let (settle, background) = queue.next(progress(0, 1)).expect("the settlement is taken");
-        assert!(matches!(settle.job, Job::Settle { .. }));
-        assert!(
-            background.is_some(),
-            "a settlement holds the background capability"
-        );
-        assert_eq!(taken(&queue, progress(0, 1)), "M1");
-        assert_eq!(taken(&queue, progress(1, 1)), "C");
+            let (settle, lent) = queue
+                .next(background, progress(0, 1))
+                .expect("the settlement is taken");
+            assert!(matches!(settle.job, Job::Settle { .. }));
+            assert!(
+                lent.is_some(),
+                "a settlement holds the background capability"
+            );
+            assert_eq!(taken(&queue, progress(0, 1)), "M1");
+            assert_eq!(taken(&queue, progress(1, 1)), "C");
+        })
     }
 
     #[test]
@@ -1097,10 +1105,17 @@ mod tests {
 
         let (exited_tx, exited_rx) = crossbeam_channel::bounded::<bool>(1);
         let q = Arc::clone(&queue);
-        let worker = std::thread::spawn(move || {
-            let next = q.next(Progress::default()).map(|(entry, _)| entry);
-            let _ = exited_tx.send(next.is_none());
-        });
+        let worker = platform::background::spawn(
+            std::thread::Builder::new(),
+            platform::Admission::Immediate,
+            move |background| {
+                let next = q
+                    .next(background, Progress::default())
+                    .map(|(entry, _)| entry);
+                let _ = exited_tx.send(next.is_none());
+            },
+        )
+        .unwrap();
 
         // While only `begin_close` has run (`closed == false`), `next()` must not return `None`.
         assert!(exited_rx.try_recv().is_err());
@@ -1117,22 +1132,26 @@ mod tests {
 
     #[test]
     fn begin_close_atomically_reports_in_flight_job() {
-        let queue = Queue::new(vec!["decode".to_owned()]);
-        let submission = queue.submit(decode_job()).expect("submit");
-        let (entry, _) = queue.next(Progress::default()).expect("worker takes job");
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let queue = Queue::new(vec!["decode".to_owned()]);
+            let submission = queue.submit(decode_job()).expect("submit");
+            let (entry, _) = queue
+                .next(background, Progress::default())
+                .expect("worker takes job");
 
-        let report = queue.begin_close();
-        assert_eq!(
-            report,
-            CloseReport {
-                in_flight: true,
-                cancelled_execute: false,
-            }
-        );
-        queue.complete(entry.submission, Ok((BatchOutput::default(), Vec::new())));
-        assert!(matches!(submission.wait(), Status::Success(_)));
+            let report = queue.begin_close();
+            assert_eq!(
+                report,
+                CloseReport {
+                    in_flight: true,
+                    cancelled_execute: false,
+                }
+            );
+            queue.complete(entry.submission, Ok((BatchOutput::default(), Vec::new())));
+            assert!(matches!(submission.wait(), Status::Success(_)));
 
-        queue.finish_close();
-        assert!(queue.next(Progress::default()).is_none());
+            queue.finish_close();
+            assert!(queue.next(background, Progress::default()).is_none());
+        })
     }
 }

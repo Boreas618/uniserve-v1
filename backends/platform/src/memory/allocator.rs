@@ -27,6 +27,7 @@ use std::sync::Arc;
 
 use super::pool::{Block, Budget, POOLS, PoolKind, VirtualPool};
 use super::vmm::HandleType;
+use crate::Background;
 use crate::{Device, DeviceId, DevicePtr, DeviceRange, Drained, Error, Quiet, Result};
 
 /// A block of device storage given out by an [`Allocator`]: its address, the
@@ -100,8 +101,8 @@ impl Buffer {
     /// retired worker's `retainable` allocation); a pool block passed on with
     /// this descriptor is memory mapped in two processes and NVML counts it in
     /// both.
-    pub fn export(&self) -> Result<OwnedFd> {
-        self.block.export()
+    pub fn export(&self, background: &Background) -> Result<OwnedFd> {
+        self.block.export(background)
     }
 }
 
@@ -166,7 +167,7 @@ impl Allocator {
     /// allocation granularity; nothing is mapped and nothing is reserved until
     /// the first allocation from the pool. Reserving a pool that already has a
     /// range fails.
-    pub fn reserve(&mut self, pool: PoolKind, bytes: usize) -> Result<()> {
+    pub fn reserve(&mut self, background: &Background, pool: PoolKind, bytes: usize) -> Result<()> {
         let index = pool.index();
         if self.pools[index].is_some() {
             return Err(Error::invalid(format!(
@@ -178,6 +179,7 @@ impl Allocator {
         // The design gives every block a POSIX descriptor handle so that the
         // Storage Server, or another process on this host, can import it.
         let range = VirtualPool::with_budget(
+            background,
             self.device.id(),
             bytes,
             HandleType::Descriptor,
@@ -199,9 +201,14 @@ impl Allocator {
     /// when the driver cannot create or map the storage, and when the reservation
     /// refuses the pool's new total — in which case nothing was created or
     /// mapped.
-    pub fn allocate(&mut self, pool: PoolKind, bytes: usize) -> Result<Buffer> {
+    pub fn allocate(
+        &mut self,
+        background: &Background,
+        pool: PoolKind,
+        bytes: usize,
+    ) -> Result<Buffer> {
         let allocator = self.pool(pool)?;
-        let (address, block) = allocator.allocate_block(bytes)?;
+        let (address, block) = allocator.allocate_block(background, bytes)?;
         crate::trace::map(crate::trace::Range::Address(address));
         Ok(Buffer {
             block,
@@ -235,13 +242,14 @@ impl Allocator {
     /// when a reservation refuses; nothing of the range stays mapped then.
     pub fn allocate_parts(
         &mut self,
+        background: &Background,
         pool: PoolKind,
         bytes: usize,
         parts: usize,
     ) -> Result<Vec<Buffer>> {
         let device = self.device.id();
         let allocator = self.pool(pool)?;
-        let given = allocator.allocate_parts(bytes, parts)?;
+        let given = allocator.allocate_parts(background, bytes, parts)?;
         for (address, _) in &given {
             crate::trace::map(crate::trace::Range::Address(*address));
         }
@@ -281,10 +289,16 @@ impl Allocator {
     /// suspended, when the permission map refuses (a buffer not retired), and when the driver
     /// refuses the unmap, the buffer's storage then being as it was; and when the driver refuses
     /// the release of its handle or the budget its lower total once it was unmapped.
-    pub fn release(&mut self, buffer: Buffer, drained: Drained) -> Result<()> {
+    pub fn release(
+        &mut self,
+        background: &Background,
+        buffer: Buffer,
+        drained: Drained,
+    ) -> Result<()> {
         self.owns(&buffer)?;
         let address = buffer.address();
-        self.pool(buffer.pool())?.release(address, drained)?;
+        self.pool(buffer.pool())?
+            .release(background, address, drained)?;
         crate::trace::release(crate::trace::Range::Address(address));
         crate::trace::unmap(crate::trace::Range::Address(address));
         Ok(())
@@ -323,18 +337,18 @@ impl Allocator {
     /// # Errors
     ///
     /// Fails when a copy, permission-map grant, or unmap fails.
-    pub fn suspend(&mut self, quiet: &Quiet) -> Result<()> {
+    pub fn suspend(&mut self, background: &Background, quiet: &Quiet) -> Result<()> {
         let mut suspended_now = [false; POOLS];
         for (index, pool) in self.pools.iter_mut().enumerate() {
             let Some(pool) = pool.as_mut() else {
                 continue;
             };
             let was_live = !pool.is_suspended();
-            if let Err(error) = pool.suspend(quiet) {
+            if let Err(error) = pool.suspend(background, quiet) {
                 let mut rollback = Ok(());
                 for (other, newly_suspended) in suspended_now.iter().enumerate() {
                     if *newly_suspended && let Some(prev) = self.pools[other].as_mut() {
-                        rollback = rollback.and(prev.restore());
+                        rollback = rollback.and(prev.restore(background));
                     }
                 }
                 return Err(match rollback {
@@ -372,7 +386,7 @@ impl Allocator {
     /// a copy or the budget refuses; if one of the already-restored pools
     /// cannot be parked again, the error says so, since only then is the standby
     /// left partially promoted.
-    pub fn restore(&mut self, quiet: &Quiet) -> Result<()> {
+    pub fn restore(&mut self, background: &Background, quiet: &Quiet) -> Result<()> {
         let mut restored = [false; POOLS];
         for (index, kind) in PoolKind::ALL.into_iter().enumerate() {
             // Only a pool that was parked can be a rollback candidate: a pool
@@ -381,7 +395,7 @@ impl Allocator {
             let (was_parked, result) = match self.pools[index].as_mut() {
                 Some(pool) => {
                     let parked = pool.is_suspended();
-                    (parked, pool.restore())
+                    (parked, pool.restore(background))
                 }
                 None => continue,
             };
@@ -392,7 +406,7 @@ impl Allocator {
                         continue;
                     }
                     if let Some(pool) = self.pools[other].as_mut() {
-                        rollback = rollback.and(pool.suspend(quiet));
+                        rollback = rollback.and(pool.suspend(background, quiet));
                     }
                 }
                 return Err(match rollback {

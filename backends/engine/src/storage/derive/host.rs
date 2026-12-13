@@ -79,7 +79,7 @@ impl Drop for TransferSessionGuard {
     fn drop(&mut self) {
         let client = Arc::clone(&self.client);
         let session = self.session;
-        crate::reaper::run(move || {
+        crate::reaper::run(move |_| {
             if let Err(error) = client
                 .close_transfer_session("closing the weight migration transfer session", session)
             {
@@ -163,7 +163,7 @@ impl Drop for WaveLender {
         if !remaining.is_empty() {
             let client = Arc::clone(&self.driver_client);
             let drop_context = self.drop_context;
-            crate::reaper::run(move || {
+            crate::reaper::run(move |_| {
                 let _ = client.end_retention(&remaining, drop_context);
             });
         }

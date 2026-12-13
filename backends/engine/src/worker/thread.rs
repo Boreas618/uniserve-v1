@@ -14,7 +14,7 @@ use storage::runtime::{Request, RequestId};
 
 use super::capture::{self, Capturer, Key, Readiness, Work};
 use super::completion::{Status, SubmissionState, Waker, add_stamp};
-use super::queue::{Background, Entry, ParkKey, Progress, Queue};
+use super::queue::{Entry, ParkKey, Progress, Queue};
 use super::{
     COUNT_PERIOD, Change, Counters, Error, Fault, Job, PassGate, PassGuard, Profiled, Reshape,
     Result, Started, Watermark, alone, empty, forwards,
@@ -25,6 +25,7 @@ use crate::runner::Runner;
 use crate::runner::buckets::Bucket;
 use crate::runner::graphs::Retargeted;
 use crate::storage::pool::{BlockCopy, PageTable};
+use platform::Background;
 
 /// The retarget plans of a generation's modules, each by the key of the module it replaces.
 type Retargets = Vec<(Key, crate::runner::graphs::RetargetPlan)>;
@@ -66,30 +67,44 @@ struct StampLanding {
 }
 
 /// The block copies a batch started, for the rank's copy lander to observe ([`Thread::copy_lander`]):
-/// the number of the batch they started with, which names the set, and their pending work.
+/// the number of the batch they started with, which names the set, any immediate pending device
+/// work, and any off-thread host-tier submission tasks to run before observing completion.
 struct CopyLanding {
     set: u64,
     copied: Event<Pending>,
+    deferred: Vec<crate::runner::DeferredCopy>,
     ends: Arc<CopyEnds>,
     queue: Arc<Queue>,
 }
 
 impl CopyLanding {
-    /// Waits until the device ran the set's copies, publishes its end, and resumes every job
-    /// parked for it.
-    fn land(self) {
-        let ok = match self.copied.wait() {
-            Ok(_) => true,
-            Err(error) => {
-                tracing::error!(
-                    set = self.set,
-                    %error,
-                    "the block copies that started with a batch did not end on the device; they \
-                     are reported failed"
-                );
-                false
+    /// Submits any deferred host-tier copies off `hlse.worker.execute`, waits until the device
+    /// ran the set's copies, publishes its end, and resumes every job parked for it.
+    fn land(mut self) {
+        let mut ok = true;
+        for submit in self.deferred {
+            match submit() {
+                Ok(pending) => self.copied.join(pending),
+                Err(error) => {
+                    tracing::warn!(
+                        set = self.set,
+                        %error,
+                        "deferred host-tier block copies could not be issued; the set is reported \
+                         failed"
+                    );
+                    ok = false;
+                }
             }
-        };
+        }
+        if let Err(error) = self.copied.wait() {
+            tracing::error!(
+                set = self.set,
+                %error,
+                "the block copies that started with a batch did not end on the device; they are \
+                 reported failed"
+            );
+            ok = false;
+        }
         for id in self.ends.publish(self.set, ok) {
             self.queue.resume(ParkKey::Copies(id));
         }
@@ -226,11 +241,22 @@ pub(super) struct Thread {
     /// request its `Copy` responds to: the number of the batch it started with, which names its
     /// set, and whether its runner issued it.
     copying: HashMap<u64, (u64, bool)>,
+    /// Number of un-finished block copies remaining per started copy set, so `CopyEnds::forget`
+    /// runs in O(1) per `Request::Finish` rather than scanning `self.copying`.
+    copy_set_remaining: HashMap<u64, usize>,
     /// The rank's statement of the steps it has in flight, by which background driver calls of
     /// the process enter in the slack between its launches ([`platform::step_slack`]).
     launcher: platform::step_slack::Launcher,
     /// By runner, tokens and requests of a batch: the time from the launch of the last such
     /// batch to the landing of its outputs, which predicts when the next such batch ends.
+    /// The page-locked staging reserved for each batch in flight, by its submission's number:
+    /// what its step carves ([`Runner::host_staging`] and [`Runner::staging`]), held until
+    /// the batch ended ([`Thread::reserve_staging`]).
+    staging: HashMap<u64, platform::PinnedReservation>,
+    /// For each runner, by its index, whether the executables its steps found stale are being
+    /// instantiated off this thread ([`Thread::catch_up`]): set when the plans leave, cleared
+    /// when the instantiated executables are installed.
+    renewing: HashMap<usize, Arc<AtomicBool>>,
     step_times: HashMap<(usize, usize, usize), Duration>,
 }
 
@@ -367,8 +393,11 @@ impl Thread {
             copy_lander: None,
             ends: Arc::new(CopyEnds::default()),
             copying: HashMap::new(),
+            copy_set_remaining: HashMap::new(),
             launcher: platform::step_slack::Launcher::new(),
             step_times: HashMap::new(),
+            staging: HashMap::new(),
+            renewing: HashMap::new(),
         }
     }
 
@@ -393,8 +422,10 @@ impl Thread {
             })
     }
 
-    /// Performs the queue's jobs until it closes.
-    pub(super) fn run(mut self) {
+    /// Performs the queue's jobs until it closes. `background` is the thread's capability, which
+    /// the queue lends to every job that is not a batch's turn ([`Queue::next`]) and which the
+    /// thread's retirement uses once the queue closed.
+    pub(super) fn run(mut self, background: &Background) {
         // The device's context stays current on this thread: a native module reads the device
         // from the runtime to find its per-device handles, and a thread with no current context
         // reads device zero.
@@ -432,11 +463,14 @@ impl Thread {
                 number,
                 behind,
             },
+            lent,
+        )) = self.queue.next(
             background,
-        )) = self.queue.next(Progress {
-            applied: self.tables.position(),
-            launched: self.numbered.launched(),
-        }) {
+            Progress {
+                applied: self.tables.position(),
+                launched: self.numbered.launched(),
+            },
+        ) {
             if let Some(sticky) = &self.sticky {
                 // Nothing is issued to an unusable context, and the job fails with the sticky
                 // error instead of a launch error that would hide it.
@@ -476,11 +510,22 @@ impl Thread {
                 job_range,
                 job.batch().map(|batch| batch.id.0),
             );
+            // A batch's step carves its page-locked staging from what is reserved for it: the
+            // worker reserves it here, before the batch's first turn, with its capability, and
+            // only this batch waits for the reservation.
+            if let Job::Execute { batch, .. } = &job
+                && let Err(error) = self.reserve_staging(background, number, batch)
+            {
+                drop(range);
+                tracing::warn!(device = ?self.device, %error, "a batch's staging was not reserved");
+                self.queue.complete(submission, Err(error));
+                continue;
+            }
             let turn = self.turn(
                 job,
                 &submission,
                 started.saturating_duration_since(submitted),
-                background,
+                lent,
             );
             drop(range);
             let turn_wall_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -504,6 +549,10 @@ impl Thread {
                     .fetch_add(self.launches().saturating_sub(launched), Ordering::Relaxed);
             }
 
+            // What a step found it lacked and could not make itself, a current executable or a
+            // capture, the worker makes now, between two jobs, with its capability.
+            self.catch_up(background);
+
             match turn {
                 Ok(Turn::Continue(job)) => {
                     let waits = job.waits();
@@ -520,9 +569,15 @@ impl Thread {
                         None => self.queue.requeue(entry),
                     }
                 }
-                Ok(Turn::Complete(returned)) => self.queue.complete(submission, Ok(returned)),
-                Ok(Turn::Detached) => {}
+                Ok(Turn::Complete(returned)) => {
+                    self.staging.remove(&number);
+                    self.queue.complete(submission, Ok(returned));
+                }
+                Ok(Turn::Detached) => {
+                    self.staging.remove(&number);
+                }
                 Err(error) => {
+                    self.staging.remove(&number);
                     tracing::warn!(
                         device = ?self.device,
                         %error,
@@ -534,7 +589,131 @@ impl Thread {
             }
         }
 
-        self.retire();
+        self.retire(background);
+    }
+
+    /// Reserves the page-locked staging the step of `batch`, submission `number`, carves: what one
+    /// step of its runner carves ([`Runner::host_staging`]) and what this batch's requests add
+    /// ([`Runner::staging`]). The reservation is held until the batch ended, beside those of
+    /// the other batches in flight, so the steps in flight never carve into each other's room;
+    /// it calls the driver only when the reservations of the device's NUMA domain need more than
+    /// its pool holds ([`platform::reserve_pinned`]).
+    ///
+    /// # Errors
+    ///
+    /// No runner serves the batch's function, the runner cannot measure the batch's staging, or
+    /// the driver refuses page-locked storage.
+    fn reserve_staging(
+        &mut self,
+        background: &Background,
+        number: u64,
+        batch: &ScheduleOutput,
+    ) -> Result<()> {
+        let Some(device) = self.device else {
+            return Ok(());
+        };
+        let runner = &self.runners[self.runner_of(&batch.function)?];
+        let bytes = runner.host_staging().saturating_add(runner.staging(batch));
+        if bytes == 0 {
+            return Ok(());
+        }
+        let bytes = usize::try_from(bytes)
+            .map_err(|_| Error::Invariant(format!("a step's staging of {bytes} bytes")))?;
+        let reserved = platform::reserve_pinned(background, device, bytes)?;
+        self.staging.insert(number, reserved);
+        Ok(())
+    }
+
+    /// The background work the runners' steps asked for, which a batch's turn cannot do.
+    ///
+    /// - Executables a step found stale (it ran its bucket eagerly instead): their
+    ///   instantiation is planned here, calling no driver; a thread of its own instantiates them
+    ///   with a capability of its own, so no batch waits behind an instantiation (each takes 0.1
+    ///   to 0.6 s on GB200 while unmaps hold the driver's lock); and a control job of this queue
+    ///   installs them between two batches, in microseconds. A runner's renewal runs once at a
+    ///   time; its buckets stay eager until it is installed.
+    /// - A capture a step wanted ([`Runner::wants_warm`]): the runner captures it here with
+    ///   `background`, as the runner is this thread's alone.
+    ///
+    /// The checks compare versions and call no driver. A failure leaves the step's eager path in
+    /// place and is reported; the next step that wants the work asks for it again.
+    fn catch_up(&mut self, background: &Background) {
+        for index in 0..self.runners.len() {
+            let runner = &mut self.runners[index];
+            let renewing = Arc::clone(self.renewing.entry(index).or_default());
+            if runner.graphs().wants_instantiation() && !renewing.load(Ordering::Acquire) {
+                match runner.graphs().plan_instantiate() {
+                    Ok(plans) if !plans.is_empty() => {
+                        renewing.store(true, Ordering::Release);
+                        let renewer = Arc::clone(&renewing);
+                        let queue = Arc::clone(&self.queue);
+                        let device = self.device;
+                        let admission =
+                            crate::process::control::host::EpochContext::current().admission();
+                        let started = platform::background::spawn(
+                            std::thread::Builder::new().name("renew-graphs".into()),
+                            admission,
+                            move |background| {
+                                let ready = plans
+                                    .into_iter()
+                                    .filter_map(|plan| {
+                                        plan.execute(background)
+                                            .map_err(|error| {
+                                                tracing::warn!(
+                                                    ?device,
+                                                    %error,
+                                                    "a stale executable was not instantiated: \
+                                                     its bucket stays eager"
+                                                );
+                                            })
+                                            .ok()
+                                    })
+                                    .collect::<Vec<_>>();
+                                let installing = Arc::clone(&renewer);
+                                let submitted = queue.submit(Job::Control {
+                                    label: "installing renewed executables".into(),
+                                    operation: Box::new(move |_, runners| {
+                                        if let Some(runner) = runners.get(index) {
+                                            runner.graphs().install_instantiated(ready);
+                                        }
+                                        installing.store(false, Ordering::Release);
+                                        Ok(())
+                                    }),
+                                    quiesce: false,
+                                });
+                                if submitted.is_err() {
+                                    renewer.store(false, Ordering::Release);
+                                }
+                            },
+                        );
+                        if let Err(error) = started {
+                            renewing.store(false, Ordering::Release);
+                            tracing::warn!(
+                                device = ?self.device,
+                                %error,
+                                "no thread instantiates the stale executables: their buckets stay eager"
+                            );
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => tracing::warn!(
+                        device = ?self.device,
+                        %error,
+                        "the stale executables were not planned: their buckets stay eager"
+                    ),
+                }
+            }
+            let runner = &mut self.runners[index];
+            if runner.wants_warm()
+                && let Err(error) = runner.warm(background)
+            {
+                tracing::warn!(
+                    device = ?self.device,
+                    %error,
+                    "the capture a step wanted was not made: its calls stay eager"
+                );
+            }
+        }
     }
 
     /// Ends the thread's state once its queue closed: the capture thread and the runners, with
@@ -554,7 +733,7 @@ impl Thread {
     /// error, or whose observation fails, never states that its work ended: the runners, the
     /// capture thread, the transports and the communicators are quarantined for the process's
     /// life instead, so nothing a use may still address is released.
-    fn retire(&mut self) {
+    fn retire(&mut self, background: &Background) {
         // Close every current collective launch barrier (including any attached dynamically via
         // shape/model updates) and end the runners' meetings before tearing down runners and
         // communicators.
@@ -577,7 +756,7 @@ impl Thread {
 
         if sticky.is_none()
             && let Some(device) = device
-            && let Err(error) = platform::quiesce(device)
+            && let Err(error) = platform::quiesce(background, device)
         {
             sticky = Some(error);
         }
@@ -614,7 +793,7 @@ impl Thread {
         // lease returns onto `cuda-reclaim` asynchronously; flush the reclaimer before releasing
         // expert transports or destroying NCCL communicators so every graph callback has executed.
         if device.is_some()
-            && let Err(error) = platform::reclaim::flush()
+            && let Err(error) = platform::reclaim::flush(background)
         {
             tracing::warn!(
                 ?device,
@@ -624,7 +803,7 @@ impl Thread {
         }
 
         for member in members {
-            if let Err(error) = member.release() {
+            if let Err(error) = member.release(background) {
                 tracing::warn!(
                     ?device,
                     %error,
@@ -634,7 +813,7 @@ impl Thread {
         }
         for group in groups {
             let destroyed = match Arc::into_inner(group) {
-                Some(group) => group.destroy(),
+                Some(group) => group.destroy(background),
                 None => Err(ops::Error::Unsupported {
                     operation: "destroying a group's communicator",
                     reason: "another holder outlived the worker's runners".to_owned(),
@@ -665,7 +844,7 @@ impl Thread {
         job: Job,
         submission: &Arc<SubmissionState>,
         queued: Duration,
-        background: Option<Background>,
+        background: Option<&Background>,
     ) -> Result<Turn> {
         // The number of a numbered job, whether this turn is its first, and the step id of any
         // forward batch so an error before `Graphs::replay` wakes peer ranks immediately.
@@ -695,7 +874,7 @@ impl Thread {
             let _traced = sequence.map(|sequence| {
                 platform::trace::batch(self.watermark.trace_rank(self.rank), sequence)
             });
-            self.perform(job, submission, queued, background.as_ref())
+            self.perform(job, submission, queued, background)
         };
         if turn.is_err() {
             // Wake peer TP or expert-union ranks waiting at the collective launch barrier for this
@@ -902,11 +1081,11 @@ impl Thread {
                 Ok(done)
             }
             Job::Capture { profile } => {
-                self.capture(profile)?;
+                self.capture(handed(background)?, profile)?;
                 Ok(done)
             }
             Job::Prepare(next, change) => {
-                self.prepare(&next, change)?;
+                self.prepare(handed(background)?, &next, change)?;
                 Ok(done)
             }
             Job::Captured { generation, key } => {
@@ -939,7 +1118,7 @@ impl Thread {
                 Ok(done)
             }
             Job::Commit(number) => {
-                if self.commit(number, submission)? {
+                if self.commit(handed(background)?, number, submission)? {
                     Ok(ControlFlow::Break(Ended::detached()))
                 } else {
                     Ok(done)
@@ -965,7 +1144,7 @@ impl Thread {
                     self.quiesce(handed(background)?)?;
                     written.wait()?;
                 }
-                operation(&mut self.runners)?;
+                operation(handed(background)?, &mut self.runners)?;
                 Ok(done)
             }
             Job::Settle {
@@ -1141,7 +1320,17 @@ impl Thread {
             match started {
                 Some(set) => {
                     add_stamp(request, group, set);
-                    if !self.copying.values().any(|(other, _)| *other == set) {
+                    let drop_set = match self.copy_set_remaining.get_mut(&set) {
+                        Some(remaining) if *remaining > 1 => {
+                            *remaining -= 1;
+                            false
+                        }
+                        _ => {
+                            self.copy_set_remaining.remove(&set);
+                            true
+                        }
+                    };
+                    if drop_set {
                         self.ends.forget(set);
                     }
                 }
@@ -1694,8 +1883,9 @@ impl Thread {
             return Vec::new();
         }
 
-        // Each copy's request, its runner, and whether a runner can run it. A copy without runs
-        // lies in other ranks' memory and asks nothing of this rank.
+        // Cache runner-to-region membership once per `start_copies` call so bulk host offloads
+        // never lock `Mutex<KvStorage>` or allocate a `BTreeSet` per block copy.
+        let mut runner_maps: Vec<HashMap<u8, bool>> = vec![HashMap::new(); self.runners.len()];
         let mut routes = Vec::with_capacity(copies.len());
         let mut given: BTreeMap<usize, Vec<BlockCopy>> = BTreeMap::new();
         for copy in copies {
@@ -1705,18 +1895,57 @@ impl Thread {
                 continue;
             }
 
-            let regions: BTreeSet<u8> = copy
-                .pages
-                .iter()
-                .flat_map(|(from, to)| [from.arena, to.arena])
-                .filter_map(|arena| u8::try_from(arena).ok())
-                .collect();
-            match self.copier(index, &regions) {
+            let mut preferred_maps = true;
+            for (from, to) in &copy.pages {
+                for arena in [from.arena, to.arena] {
+                    if let Ok(region) = u8::try_from(arena) {
+                        let mapped = *runner_maps[index]
+                            .entry(region)
+                            .or_insert_with(|| self.runners[index].maps(region));
+                        if !mapped {
+                            preferred_maps = false;
+                            break;
+                        }
+                    }
+                }
+                if !preferred_maps {
+                    break;
+                }
+            }
+
+            let matched_runner = if preferred_maps {
+                Some(index)
+            } else {
+                (0..self.runners.len()).find(|&candidate| {
+                    if candidate == index {
+                        return false;
+                    }
+                    copy.pages.iter().all(|(from, to)| {
+                        [from.arena, to.arena].into_iter().all(|arena| {
+                            u8::try_from(arena).is_err_and(|_| true)
+                                || *runner_maps[candidate]
+                                    .entry(u8::try_from(arena).unwrap_or(0))
+                                    .or_insert_with(|| {
+                                        self.runners[candidate]
+                                            .maps(u8::try_from(arena).unwrap_or(0))
+                                    })
+                        })
+                    })
+                })
+            };
+
+            match matched_runner {
                 Some(runner) => {
                     routes.push((request, Some(runner), true));
                     given.entry(runner).or_default().push(copy);
                 }
                 None => {
+                    let regions: BTreeSet<u8> = copy
+                        .pages
+                        .iter()
+                        .flat_map(|(from, to)| [from.arena, to.arena])
+                        .filter_map(|arena| u8::try_from(arena).ok())
+                        .collect();
                     tracing::error!(
                         device = ?self.device,
                         request = request.0,
@@ -1729,14 +1958,16 @@ impl Thread {
             }
         }
 
-        // Each runner issues its copies in one call, in the order they were queued, and returns
-        // the pending work of what it issued, also when it refused part of them.
+        // Each runner issues its immediate device copies in one call, in the order they were
+        // queued, and may defer host-tier submission closures onto the rank's copy lander.
         let mut issued = BTreeMap::new();
         let mut copied = Event::empty();
+        let mut deferred = Vec::new();
         for (&runner, copies) in &given {
-            let mut pending = self.runners[runner].copy(copies);
-            let result = std::mem::replace(pending.value_mut(), Ok(()));
-            copied.join(pending);
+            let mut work = self.runners[runner].copy(copies);
+            let result = std::mem::replace(work.pending.value_mut(), Ok(()));
+            copied.join(work.pending);
+            deferred.extend(work.deferred);
             if let Err(error) = &result {
                 tracing::warn!(
                     device = ?self.device,
@@ -1757,26 +1988,41 @@ impl Thread {
             })
             .collect();
         for &(request, ok) in &started {
-            self.copying.insert(request.0, (sequence, ok));
+            if let Some((previous_set, _)) = self.copying.insert(request.0, (sequence, ok))
+                && let Some(remaining) = self.copy_set_remaining.get_mut(&previous_set)
+            {
+                if *remaining > 1 {
+                    *remaining -= 1;
+                } else {
+                    self.copy_set_remaining.remove(&previous_set);
+                }
+            }
+            *self.copy_set_remaining.entry(sequence).or_insert(0) += 1;
         }
-        self.land_copies(sequence, copied);
+        self.land_copies(sequence, copied, deferred);
         started
     }
 
-    /// Hands `copied`, the pending work of the copies that started with the batch numbered `set`,
-    /// to the copy lander, which observes it apart from every batch and publishes its end. Work
-    /// that holds nothing (copies of a rank that issues nothing on a device, and holds no memory
-    /// for them) ended as it was issued, and its end is published here. A lander that cannot start or has
-    /// stopped leaves the observation to this thread, which waits for the copies here: their end
-    /// must be published for their `Finish` to be reported.
-    fn land_copies(&mut self, set: u64, copied: Event<Pending>) {
+    /// Hands `copied` and any `deferred` host-tier copy submissions started with the batch
+    /// numbered `set` to the copy lander, which submits deferred host copies off
+    /// `hlse.worker.execute`, observes completion apart from every batch, and publishes its end.
+    /// Work that holds nothing and defers nothing ended as it was issued, and its end is
+    /// published here. A lander that cannot start or has stopped leaves submission and
+    /// observation to this thread.
+    fn land_copies(
+        &mut self,
+        set: u64,
+        copied: Event<Pending>,
+        deferred: Vec<crate::runner::DeferredCopy>,
+    ) {
         let landing = CopyLanding {
             set,
             copied,
+            deferred,
             ends: Arc::clone(&self.ends),
             queue: Arc::clone(&self.queue),
         };
-        if landing.copied.holds_nothing() {
+        if landing.copied.holds_nothing() && landing.deferred.is_empty() {
             landing.land();
             return;
         }
@@ -1802,18 +2048,6 @@ impl Thread {
         if let Some(landing) = refused {
             landing.land();
         }
-    }
-
-    /// The runner that runs a copy whose runs lie in `regions`, those of both runs of each of its
-    /// pairs: runner `index`, which serves the batch, when it maps every one ([`Runner::maps`]),
-    /// otherwise the first runner of the rank that does; `None` when no runner does.
-    fn copier(&mut self, index: usize, regions: &BTreeSet<u8>) -> Option<usize> {
-        let maps = |runner: &mut Box<dyn Runner>| regions.iter().all(|region| runner.maps(*region));
-
-        if maps(&mut self.runners[index]) {
-            return Some(index);
-        }
-        self.runners.iter_mut().position(maps)
     }
 
     /// The runner that carries out a move whose places lie in `regions`: the one runner of the
@@ -2112,14 +2346,18 @@ impl Thread {
 
     /// Warms up: hands the active startup buckets of each runner to the capture thread under the
     /// serving generation. Any uncaptured bucket is captured lazily on first demand.
-    fn capture(&mut self, profile: crate::runner::buckets::WarmupProfile) -> Result<()> {
+    fn capture(
+        &mut self,
+        background: &Background,
+        profile: crate::runner::buckets::WarmupProfile,
+    ) -> Result<()> {
         let kernels = self.serving()?;
         let number = kernels.number();
 
         // What a runner captures itself is captured first, on this thread, before any request.
         for runner in &mut self.runners {
             runner
-                .warm()
+                .warm(background)
                 .inspect_err(|error| self.readiness.fail(number, error.to_string()))?;
         }
 
@@ -2166,16 +2404,26 @@ impl Thread {
     ///   it beside the serving model (`Runner::prepare_model`) and hands the buckets whose
     ///   launches the model changes, which the generation examined already, with the instances
     ///   that profiled them; every other bucket keeps its graph.
-    fn prepare(&mut self, next: &Arc<Generation>, change: Change) -> Result<()> {
+    fn prepare(
+        &mut self,
+        background: &Background,
+        next: &Arc<Generation>,
+        change: Change,
+    ) -> Result<()> {
         let number = next.number();
         // Cancel only currently in-flight background cold captures of older serving generations so
         // the capture thread transitions promptly to `next` without pausing new cold captures on the
         // live serving epoch between `Prepare` and `Commit`.
         self.capturer()?.cancel_background_older_than(number);
-        self.prepare_inner(next, change)
+        self.prepare_inner(background, next, change)
     }
 
-    fn prepare_inner(&mut self, next: &Arc<Generation>, change: Change) -> Result<()> {
+    fn prepare_inner(
+        &mut self,
+        background: &Background,
+        next: &Arc<Generation>,
+        change: Change,
+    ) -> Result<()> {
         let number = next.number();
         let serving = self.serving()?;
 
@@ -2204,14 +2452,20 @@ impl Thread {
                 let profiled = replacement.runners.get_mut(index).and_then(Option::take);
                 (&replacement.model, profiled)
             });
-            let mut prepared =
-                match self.prepare_runner(index, next, reshape.as_deref(), remodel, recapture) {
-                    Ok(prepared) => prepared,
-                    Err(error) => {
-                        self.rollback_prepared_runners(index + 1, number);
-                        return Err(error);
-                    }
-                };
+            let mut prepared = match self.prepare_runner(
+                background,
+                index,
+                next,
+                reshape.as_deref(),
+                remodel,
+                recapture,
+            ) {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    self.rollback_prepared_runners(index + 1, number);
+                    return Err(error);
+                }
+            };
             preplans.extend(prepared.preplans);
             let split = prepared.hot_sent.min(prepared.sent.len());
             let rest = prepared.sent.split_off(split);
@@ -2448,6 +2702,7 @@ impl Thread {
     /// instances for the capture thread, and `(hot_captures, hot_retargets)` foreground counts.
     fn prepare_runner(
         &mut self,
+        background: &Background,
         index: usize,
         next: &Arc<Generation>,
         reshape: Option<&Reshape>,
@@ -2467,7 +2722,11 @@ impl Thread {
         // replacements use zero-recapture `Graph::with_functions` retargeting; remaining changed
         // buckets are captured again over the instances that profiled them.
         if let Some((model, Some(profiled))) = remodel {
-            if !runner.prepare_resource(number, crate::runner::PrepareSpec::Model(model))? {
+            if !runner.prepare_resource(
+                background,
+                number,
+                crate::runner::PrepareSpec::Model(model),
+            )? {
                 return Err(Error::Invariant(format!(
                     "runner {index} was profiled with the generation's model and does not \
                      compute with it"
@@ -2574,6 +2833,7 @@ impl Thread {
                     .get(index)
                     .and_then(|booked| service::lock(booked).take());
                 runner.prepare_resource(
+                    background,
                     number,
                     crate::runner::PrepareSpec::Shape {
                         options: &reshape.options,
@@ -2648,7 +2908,7 @@ impl Thread {
             graphs.adopt_profiles(profiles);
         }
         // The shape's graphs hold the planning region its measure sized (`Graphs::over`).
-        let ((capture, planning), all_buckets) = runner.reshaped_capture_pair()?;
+        let ((capture, planning), all_buckets) = runner.reshaped_capture_pair(background)?;
         let (ordered, hot_count) =
             crate::runner::buckets::order_for_update(&all_buckets, &uses, rank, ranks, true);
         let examined = adopted_profiles.is_some();
@@ -2911,7 +3171,12 @@ impl Thread {
     ///
     /// Returns `Ok(true)` when `submission` was detached for asynchronous completion on the
     /// capture thread, or `Ok(false)` when no renewal or teardown was required.
-    fn commit(&mut self, number: u64, submission: &Arc<SubmissionState>) -> Result<bool> {
+    fn commit(
+        &mut self,
+        background: &Background,
+        number: u64,
+        submission: &Arc<SubmissionState>,
+    ) -> Result<bool> {
         let mut committed = Ok(());
         let mut renew = Vec::new();
         let mut retired = Vec::new();
@@ -2955,8 +3220,10 @@ impl Thread {
                         profiles: graphs.profiles(),
                     })
                 } else {
-                    let pair =
-                        runner.capture_pair(graphs.beside()?, super::planning(runner.as_ref())?)?;
+                    let pair = runner.capture_pair(
+                        graphs.beside()?,
+                        super::planning(background, runner.as_ref())?,
+                    )?;
                     Ok(capture::RenewAction::Install {
                         runner: index,
                         pair,
@@ -3135,9 +3402,9 @@ impl Thread {
     /// A device fault: whether the work ended is unknown then, and nothing is stated ended; the
     /// moves' pending work stays with its batches, and what it holds is never released before
     /// its points are observed.
-    fn quiesce(&mut self, _background: &Background) -> Result<Event<Completed>> {
+    fn quiesce(&mut self, background: &Background) -> Result<Event<Completed>> {
         if let Some(device) = self.device {
-            platform::quiesce(device)?;
+            platform::quiesce(background, device)?;
         }
         let mut pending = Event::empty();
         for carried in self.moved.values_mut() {
