@@ -1960,3 +1960,70 @@ fn repoint_targeting_unmapped_arena_marks_impossible_and_keeps_source_named() {
         "source page remains named after failed repoint"
     );
 }
+
+#[test]
+fn moved_repoint_resolves_destination_through_carried_translations() {
+    const ARENA_RO: u8 = 2;
+    let mut tables = PageTable::new(GROUP, &[(ARENA, 4096), (ARENA_RO, 4096)], &[1])
+        .with_immutable_regions(&[ARENA_RO]);
+    attach(&mut tables, 1, 1);
+    attach(&mut tables, 2, 2);
+
+    let rw_owner1 = arena_page(ARENA, 0, 4096);
+    let rw_owner2 = arena_page(ARENA, 4096, 4096);
+    let ro_dest = arena_page(ARENA_RO, 0, 4096);
+    place(&mut tables, (1, 1), vec![(KV, 0, vec![rw_owner1])]).expect("place owner 1");
+    place(&mut tables, (2, 2), vec![(KV, 0, vec![rw_owner2])]).expect("place owner 2");
+    let _ = written(&mut tables);
+
+    // Owner 1's page moves `rw_owner1 -> ro_dest` first (recording `carried[rw_owner1] = ro_dest`),
+    // then a repoint `rw_owner2 -> rw_owner1` executes: `PageTable::moved` must follow `carried`
+    // so Owner 2 lands on `ro_dest` (read-only), leaving `rw_owner1` unreferenced and safe to free.
+    tables
+        .map(
+            u32::MAX,
+            RequestId(0),
+            None,
+            &Completion::Move {
+                id: 10,
+                page: rw_owner1,
+                to: Location::Page(ro_dest),
+                after: vec![],
+            },
+        )
+        .expect("queue publish move");
+    tables
+        .map(
+            u32::MAX,
+            RequestId(0),
+            None,
+            &Completion::Repoint {
+                id: 11,
+                page: rw_owner2,
+                to: rw_owner1,
+                after: vec![],
+            },
+        )
+        .expect("queue repoint");
+
+    let moves = tables.start_moves(u64::MAX, u64::MAX);
+    assert_eq!(moves.len(), 2);
+    tables.moved(&moves[0], true);
+    tables.moved(&moves[1], true);
+
+    assert_eq!(tables.pages(1, KV, 0), [ro_dest]);
+    assert_eq!(tables.pages(2, KV, 0), [ro_dest]);
+    assert!(!tables.writable(1, KV, 0));
+    assert!(!tables.writable(2, KV, 0));
+
+    tables
+        .map(
+            u32::MAX,
+            RequestId(0),
+            None,
+            &Completion::Freed {
+                pages: vec![rw_owner1, rw_owner2],
+            },
+        )
+        .expect("both old rw pages are no longer named after carried resolution");
+}
