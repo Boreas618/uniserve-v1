@@ -109,7 +109,7 @@ impl PlanSubmitter for platform::runtime::CopyEngine {
         &self,
         ops: &[(platform::DeviceId, platform::DeviceId, platform::Pitched<A>)],
     ) -> platform::Result<Self::Ticket> {
-        platform::runtime::CopyEngine::submit(self, ops, platform::runtime::CopyPriority::Critical)
+        platform::runtime::CopyEngine::submit_critical(self, ops)
     }
 }
 
