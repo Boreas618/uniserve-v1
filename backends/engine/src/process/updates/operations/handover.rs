@@ -273,6 +273,10 @@ struct Region {
     /// The first segment the epoch alone holds from there on to the tail.
     tail_start: usize,
     retained: bool,
+    /// Whether this region is a dual arena's epoch-private writable half (`kv_rw`), whose
+    /// physical segments are owned by `DualPool(Mutable)` rather than tracked in the Storage
+    /// Server's shared segment table.
+    unsegmented: bool,
 }
 
 impl Region {
@@ -306,11 +310,7 @@ fn regions_on(parts: &Parts<'_>, gpu: [u8; 16]) -> Result<Vec<Region>> {
     let retained_regions = reclaim::retained_regions(&open);
     let mut regions = Vec::new();
     for index in epoch::kv_regions(&open) {
-        // A dual arena's writable half holds no segment of its own: its pages lie in the
-        // segments of the read-only half, which is planned instead.
-        if dual_mutable.contains(&index) {
-            continue;
-        }
+        let unsegmented = dual_mutable.contains(&index);
         let (Some(stated), Some(&(number, _))) =
             (open.regions.get(index), opened.regions.get(index))
         else {
@@ -329,13 +329,47 @@ fn regions_on(parts: &Parts<'_>, gpu: [u8; 16]) -> Result<Vec<Region>> {
                 None => continue,
             }
         };
-        let table =
+        let mut table =
             epoch::region_segment_table(&open, &opened, parts.binding, index, number, &groups)?;
+        let retained = retained_regions.contains(&index);
+        let tail_start = if unsegmented {
+            // An epoch-private dual writable half (`kv_rw`) owns its physical segments directly in
+            // `DualPool(Mutable)` and may also map borrowed `kv_ro` handles. Only contiguous
+            // `Mutable`-owned slots below any borrowed tail (`owned_tail_end`) and above any
+            // interior borrowed `kv_ro` slot can be detached by `DualPool::detach(Mutable)`
+            // without double-counting `kv_ro`'s segments.
+            let Some(rw_layout) = parts.binding.dual_layout(&groups, number)? else {
+                continue;
+            };
+            let owned_tail_end = rw_layout.mapped.saturating_sub(rw_layout.borrowed_tail) as usize;
+            table.truncate(owned_tail_end);
+            let interior_borrowed_end = parts
+                .binding
+                .dual_layout(&groups, rw_layout.peer_region)?
+                .map_or(0, |ro_layout| {
+                    ro_layout
+                        .borrowed_slots()
+                        .iter()
+                        .copied()
+                        .filter(|&slot| (slot as usize) < owned_tail_end)
+                        .map(|slot| (slot as usize).saturating_add(1))
+                        .max()
+                        .unwrap_or(0)
+                });
+            // Keep at least `peer_borrowed` owned handles intact per `DualPool::detach`'s
+            // `MutablePeerPreserved` invariant.
+            let mapped_owned_cap = rw_layout
+                .owned
+                .saturating_sub(rw_layout.peer_borrowed)
+                .saturating_sub(rw_layout.parked_owned) as usize;
+            let peer_floor = owned_tail_end.saturating_sub(mapped_owned_cap);
+            interior_borrowed_end.max(peer_floor).max(1)
+        } else {
+            reclaim::unshared_tail_start(&table, &shared)
+        };
         if table.len() <= 1 {
             continue;
         }
-        let retained = retained_regions.contains(&index);
-        let tail_start = reclaim::unshared_tail_start(&table, &shared);
         regions.push(Region {
             index,
             number,
@@ -348,6 +382,7 @@ fn regions_on(parts: &Parts<'_>, gpu: [u8; 16]) -> Result<Vec<Region>> {
             table,
             tail_start,
             retained,
+            unsegmented,
         });
     }
     Ok(regions)
@@ -463,6 +498,9 @@ impl Writable {
 /// The writable half of `region`'s dual arena, or `None` when `region` is no dual arena's
 /// read-only half.
 fn writable_of(parts: &Parts<'_>, region: &Region) -> Result<Option<Writable>> {
+    if region.unsegmented {
+        return Ok(None);
+    }
     let Some(layout) = parts.binding.dual_layout(&region.groups, region.number)? else {
         return Ok(None);
     };
@@ -571,15 +609,23 @@ fn return_unheld(parts: &Parts<'_>, region: &Region) -> Result<bool> {
 /// The hole fence is sent under the structural lock the layout is read under: a handle the
 /// writable half borrows after the read is mapped only once the fence stands in its scheduler, so
 /// no page lands in any borrowed hole or past the mapped end, while owned slots stay usable.
-fn fence_writable(parts: &Parts<'_>, region: &Region) -> Result<Option<(usize, SegmentHolders)>> {
+fn fence_writable(
+    parts: &Parts<'_>,
+    region: &Region,
+    rw_tail_floors: &BTreeMap<u8, u64>,
+) -> Result<Option<(usize, SegmentHolders)>> {
     let writable = {
         let _held = parts.binding.restructuring_groups(&region.groups);
         let Some(writable) = writable_of(parts, region)? else {
             return Ok(None);
         };
+        let mut ranges = writable.fence_ranges();
+        if let Some(&tail_start) = rw_tail_floors.get(&writable.region) {
+            ranges.push((tail_start, u64::MAX));
+        }
         writable
             .inbox(parts)?
-            .send(Message::Fence(writable.region, writable.fence_ranges()))
+            .send(Message::Fence(writable.region, ranges))
             .map_err(|_| stopped(writable.scheduler))?;
         writable
     };
@@ -764,6 +810,12 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
     // Each region is fenced, before its holders are read, at the lowest segment the plan could
     // take from it: what covers the rest of the demand by this region alone.
     let mut holders: HashMap<(usize, usize), SegmentHolders> = HashMap::new();
+    let mut tail_floors: BTreeMap<u8, u64> = BTreeMap::new();
+    for region in &regions {
+        if let Some(&segment) = planned.get(&region.number) {
+            tail_floors.insert(region.number, region.start_bytes(segment));
+        }
+    }
     for (at, candidates) in &mut queues {
         let region = &regions[*at];
         let mut covered = listed;
@@ -782,6 +834,7 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
         let floor = planned
             .get(&region.number)
             .map_or(lowest, |&segment| segment.min(lowest));
+        tail_floors.insert(region.number, region.start_bytes(floor));
         fence(parts, region, floor)?;
         let mut ascending = candidates.clone();
         ascending.reverse();
@@ -805,7 +858,7 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
         if !takes && !planned.contains_key(&region.number) {
             continue;
         }
-        let Some((scheduler, found)) = fence_writable(parts, region)? else {
+        let Some((scheduler, found)) = fence_writable(parts, region, &tail_floors)? else {
             continue;
         };
         if found.foreign {
@@ -953,20 +1006,6 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
         .gpus
         .get(&gpu)
         .ok_or_else(|| anyhow!("the plan of the GPU vanished"))?;
-    for region in &regions {
-        let inbox = parts
-            .schedulers
-            .get(region.scheduler)
-            .ok_or_else(|| stopped(region.scheduler))?;
-        let ranges = lowest
-            .get(&region.number)
-            .map_or_else(Vec::new, |&segment| {
-                vec![(region.start_bytes(segment), u64::MAX)]
-            });
-        inbox
-            .send(Message::Fence(region.number, ranges))
-            .map_err(|_| stopped(region.scheduler))?;
-    }
     // The writable half of a dual arena whose read-only half a plan holds keeps the fence it was
     // given before its holders were read ([`fence_writable`]); the others' is lifted below.
     let unplanned: Vec<&Region> = regions
@@ -1025,8 +1064,41 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
         "stated the epoch's release plan to the Storage Server"
     );
     drop(plans);
+    // Compose each region's final fence after releasing `plans`: a dual writable half (`kv_rw`)
+    // combines its own planned tail fence (if any) with the hole fence demanded by its planned
+    // read-only peer (`kv_ro`, if any), so neither overwrites the other.
+    let mut peer_writable_fences: BTreeMap<u8, Vec<(u64, u64)>> = BTreeMap::new();
+    for region in &regions {
+        if lowest.contains_key(&region.number)
+            && let Some(writable) = writable_of(parts, region)?
+        {
+            peer_writable_fences
+                .entry(writable.region)
+                .or_default()
+                .extend(writable.fence_ranges());
+        }
+    }
+    for region in &regions {
+        let inbox = parts
+            .schedulers
+            .get(region.scheduler)
+            .ok_or_else(|| stopped(region.scheduler))?;
+        let mut ranges = lowest
+            .get(&region.number)
+            .map_or_else(Vec::new, |&segment| {
+                vec![(region.start_bytes(segment), u64::MAX)]
+            });
+        if let Some(extra) = peer_writable_fences.remove(&region.number) {
+            ranges.extend(extra);
+        }
+        inbox
+            .send(Message::Fence(region.number, ranges))
+            .map_err(|_| stopped(region.scheduler))?;
+    }
     for region in unplanned {
-        if let Some(writable) = writable_of(parts, region)? {
+        if let Some(writable) = writable_of(parts, region)?
+            && !regions.iter().any(|r| r.number == writable.region)
+        {
             writable
                 .inbox(parts)?
                 .send(Message::Fence(writable.region, Vec::new()))
@@ -1214,12 +1286,50 @@ fn release_segments(parts: &Parts<'_>, gpu: [u8; 16], region: &Region, from: usi
         owned = before.as_ref().map(|layout| layout.owned),
         "a planned KV tail is withdrawn and released"
     );
-    let (released_from, withdrawn) =
-        epoch::withdraw_from_reclaim(parts.head, region.index, from, region.retained);
+    let (released_from, withdrawn) = if region.unsegmented {
+        (from, Ok(()))
+    } else {
+        epoch::withdraw_from_reclaim(parts.head, region.index, from, region.retained)
+    };
     let first = u32::try_from(released_from).unwrap_or(u32::MAX);
-    let layout = parts.binding.dual_layout(&region.groups, region.number)?;
+    let mut layout = parts.binding.dual_layout(&region.groups, region.number)?;
+    // For an epoch-private dual writable half (`kv_rw`), park any borrowed `kv_ro` tail above
+    // `bounded_mapped` first so `DualPool::detach(Mutable)` releases the exact owned tail
+    // `released_from..owned_tail_end` without shrinking below `bounded_mapped`.
+    if region.unsegmented
+        && let Some(ref info) = layout
+        && info.borrowed_tail > 0
+        && bounded_mapped < info.mapped
+    {
+        let parkable = info
+            .mapped
+            .saturating_sub(bounded_mapped)
+            .min(info.borrowed_tail);
+        if parkable > 0 {
+            parts.binding.park_dual_segments(
+                parts.background,
+                &region.groups,
+                region.number,
+                parkable,
+            )?;
+            parts
+                .binding
+                .place_peers(parts.head, Some(&region.groups))?;
+            layout = parts.binding.dual_layout(&region.groups, region.number)?;
+        }
+    }
     let keep_owned = layout.as_ref().map_or(first, |layout| {
-        layout.safe_keep_owned(first, bounded_mapped)
+        if region.unsegmented {
+            let owned_tail_end = layout.mapped.saturating_sub(layout.borrowed_tail);
+            let mapped_release = owned_tail_end.saturating_sub(first);
+            let target_keep = layout
+                .owned
+                .saturating_sub(layout.parked_owned)
+                .saturating_sub(mapped_release);
+            layout.safe_keep_owned(target_keep, bounded_mapped)
+        } else {
+            layout.safe_keep_owned(first, bounded_mapped)
+        }
     });
     parts.binding.release_segments_bounded(
         parts.background,
@@ -1240,32 +1350,45 @@ fn release_segments(parts: &Parts<'_>, gpu: [u8; 16], region: &Region, from: usi
             .binding
             .dual_pool_units_versioned(&region.groups, region.number)?
     {
-        let _ = inbox.send(Message::PoolFree(
-            layout.peer_region,
-            pool.free_units,
-            pool.version,
-        ));
+        let rw_region = if region.unsegmented {
+            region.number
+        } else {
+            layout.peer_region
+        };
+        let _ = inbox.send(Message::PoolFree(rw_region, pool.free_units, pool.version));
     }
 
-    // The writable half's fence follows what the plans still hold of this region: its floor or
-    // the end of what it maps now that its own handles are mapped again, or none once no plan
-    // holds an object of the region.
+    // The writable half's fence follows what the plans still hold of this region (plus any
+    // remaining planned tail of the writable half itself): its floor or the end of what it maps
+    // now that its own handles are mapped again, or none once no plan holds either.
     if let Some(writable) = writable_of(parts, region)? {
-        let planned = lock(parts.plans)
-            .gpus
-            .values()
-            .flat_map(|plan| &plan.objects)
-            .any(|object| object.region == region.number && object.segment < from);
+        let (ro_planned, rw_lowest) = {
+            let plans = lock(parts.plans);
+            let mut ro_planned = false;
+            let mut rw_lowest: Option<usize> = None;
+            for object in plans.gpus.values().flat_map(|plan| &plan.objects) {
+                if object.region == region.number && object.segment < from {
+                    ro_planned = true;
+                } else if object.region == writable.region {
+                    rw_lowest = Some(rw_lowest.map_or(object.segment, |s| s.min(object.segment)));
+                }
+            }
+            (ro_planned, rw_lowest)
+        };
+        let mut ranges = if ro_planned {
+            writable.fence_ranges()
+        } else {
+            Vec::new()
+        };
+        if let Some(segment) = rw_lowest {
+            ranges.push((
+                writable.slot_bytes(u32::try_from(segment).unwrap_or(u32::MAX)),
+                u64::MAX,
+            ));
+        }
         writable
             .inbox(parts)?
-            .send(Message::Fence(
-                writable.region,
-                if planned {
-                    writable.fence_ranges()
-                } else {
-                    Vec::new()
-                },
-            ))
+            .send(Message::Fence(writable.region, ranges))
             .map_err(|_| stopped(writable.scheduler))?;
     }
     withdrawn.context("withdrawing the released KV tail segments")?;

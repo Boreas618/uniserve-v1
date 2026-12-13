@@ -1547,9 +1547,20 @@ pub(super) fn compute_import_tasks(
         let mut blocks: BTreeMap<u8, arena::Blocks<'_>> = BTreeMap::new();
         for page in &region.pages {
             let class = page.class;
+            // A multi-class handoff swapped to per-class switch-time host regions lists every
+            // class's host region in `region.from`, while each host region describes only its own
+            // class (`host_ranks`). Validate `class` strictly against the source regions that
+            // `page.reads` actually references (plus the destination region).
+            let mut read_regions: BTreeSet<&str> = BTreeSet::new();
+            for (_, pages) in &page.reads {
+                for (name, ..) in pages {
+                    read_regions.insert(name.as_str());
+                }
+            }
             if let Some((name, part)) = region
                 .from
                 .iter()
+                .filter(|(name, _)| read_regions.contains(name.as_str()))
                 .flat_map(|(name, ranks)| ranks.iter().map(move |ranks| (name, ranks)))
                 .chain(
                     region
@@ -2483,5 +2494,177 @@ mod tests {
         // A block past the lender's last one, and a lent block missing inside the range.
         assert!(read(5, (64, 32), 9, &[]).is_err());
         assert!(read(3, (64, 32), 9, &[6]).is_err());
+    }
+
+    /// Regression test: a multi-class handoff swapped to per-class switch-time host regions
+    /// (`host kv 0` describing class 0, `host kv 1` describing class 1) places all host regions in
+    /// `PlanRegion::from` while each `ImportPage` reads only its own class's host region.
+    /// `compute_import_tasks` must validate `page.class` only against the source regions that
+    /// `page.reads` references (and the destination region), while still refusing an `ImportPage`
+    /// that genuinely reads from a source region lacking its class.
+    #[test]
+    fn compute_import_tasks_accepts_per_class_host_regions_in_multi_class_handoff() {
+        use storage::manifest::Segment;
+        use storage::manifest::pages::{EntryField, Part};
+        use storage::manifest::region::IndexRange as Indices;
+        use storage::protocol::{
+            ArenaClass, ArenaPage, Key, Link, LinkBandwidth, ReadBandwidth, UnitLayout, UnitRun,
+        };
+
+        let gpu = [0x44u8; 16];
+        let make_class = |class: u8, tensor: &str| ArenaClass {
+            class,
+            positions: 4,
+            pages: vec![ArenaPage {
+                bytes: 256,
+                parts: vec![Part {
+                    offset: 0,
+                    per_page: 4,
+                    entry_bytes: 32,
+                    fields: vec![EntryField {
+                        tensor: tensor.into(),
+                        dtype: "bfloat16".into(),
+                        element: 2,
+                        offset: 0,
+                        entry: vec![2, 8],
+                        dims: vec!["h".into(), "d".into()],
+                        units: vec![1, 0],
+                        held: vec![
+                            vec![Segment {
+                                span: Indices::range(0, 2),
+                                local: 0,
+                            }],
+                            vec![Segment {
+                                span: Indices::range(0, 8),
+                                local: 0,
+                            }],
+                        ],
+                        strides: vec![8, 1],
+                    }],
+                    scaled: false,
+                    local: false,
+                }],
+            }],
+            scales: Vec::new(),
+        };
+
+        let host_rank = |key_byte: u8, class: u8, tensor: &str| Rank {
+            endpoint: None,
+            runs: vec![UnitRun {
+                field: format!("host/{class}"),
+                key: Key([key_byte; 32]),
+                location: Location::Host { numa_node: Some(0) },
+                first: 0,
+                count: 4,
+                offset: 0,
+                bytes: 256,
+            }],
+            layout: Some(UnitLayout {
+                paged: vec![make_class(class, tensor)],
+            }),
+            host_part: Some(format!("host kv {class}")),
+        };
+
+        let dest_rank = Rank {
+            endpoint: None,
+            runs: vec![UnitRun {
+                field: "arena/0".into(),
+                key: Key([9u8; 32]),
+                location: Location::Device { gpu },
+                first: 0,
+                count: 8,
+                offset: 0,
+                bytes: 256,
+            }],
+            layout: Some(UnitLayout {
+                paged: vec![make_class(0, "kv/0/keys/0"), make_class(1, "kv/1/keys/0")],
+            }),
+            host_part: None,
+        };
+
+        let from: arena::Lender = [
+            (
+                "host kv 0".to_owned(),
+                [(0, host_rank(1, 0, "kv/0/keys/0"))].into(),
+            ),
+            (
+                "host kv 1".to_owned(),
+                [(0, host_rank(2, 1, "kv/1/keys/0"))].into(),
+            ),
+        ]
+        .into();
+        let to_ranks: BTreeMap<u32, Rank> = [(0, dest_rank)].into();
+        let calibration = CopyCosts {
+            bandwidths: Bandwidths {
+                links: vec![LinkBandwidth {
+                    link: Link {
+                        source: LinkEnd::Host,
+                        destination: LinkEnd::Device { gpu },
+                    },
+                    bytes_per_second: 50_000_000_000,
+                }],
+                reads: vec![ReadBandwidth {
+                    destination: LinkEnd::Device { gpu },
+                    bytes_per_second: 50_000_000_000,
+                }],
+                ..Bandwidths::default()
+            },
+            task_ns: None,
+        };
+
+        let ok_input = PlanInput {
+            regions: vec![PlanRegion {
+                to_region: "kv".into(),
+                from: from.clone(),
+                to_ranks: to_ranks.clone(),
+                pages: vec![
+                    ImportPage {
+                        class: 0,
+                        position: 0,
+                        reads: vec![(0, vec![("host kv 0".into(), 0, 256)])],
+                        destination: vec![("kv".into(), 0, 256)],
+                    },
+                    ImportPage {
+                        class: 1,
+                        position: 0,
+                        reads: vec![(0, vec![("host kv 1".into(), 0, 256)])],
+                        destination: vec![("kv".into(), 256, 256)],
+                    },
+                ],
+            }],
+            transport: TransportCode(0),
+            calibration: calibration.clone(),
+        };
+        let mut templates = arena::TemplateCache::default();
+        let (tasks, cost) = compute_import_tasks(&ok_input, &mut templates)
+            .expect("per-class switch-time host regions must plan cleanly for both classes");
+        assert!(
+            tasks.get(&None).is_some_and(|spans| spans.len() >= 2),
+            "expected local host->device copy spans for both classes, got {tasks:?}"
+        );
+        assert!(cost.moved > 0);
+
+        // Reading class 0 from `host kv 1` (which describes only class 1) must still be refused.
+        let bad_input = PlanInput {
+            regions: vec![PlanRegion {
+                to_region: "kv".into(),
+                from,
+                to_ranks,
+                pages: vec![ImportPage {
+                    class: 0,
+                    position: 0,
+                    reads: vec![(0, vec![("host kv 1".into(), 0, 256)])],
+                    destination: vec![("kv".into(), 0, 256)],
+                }],
+            }],
+            transport: TransportCode(0),
+            calibration,
+        };
+        let err = compute_import_tasks(&bad_input, &mut templates)
+            .expect_err("reading class 0 from a host region describing only class 1 must fail");
+        assert!(
+            err.contains("host kv 1") && err.contains("class 0"),
+            "unexpected error: {err}"
+        );
     }
 }
