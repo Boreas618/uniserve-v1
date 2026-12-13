@@ -7118,3 +7118,387 @@ fn request_seal_finalizes_private_block_for_follow_take_and_preserves_across_imp
         }
     }
 }
+
+/// Breaks the `SwapOut` vs `Import`/`Follow` circular deadlock inside `BufferPool`:
+/// 1. Once an owner is lent, `Request::Owners` skips it and a late `Request::Import { follow: true }`
+///    immediately returns `Completion::Followed { done: true }` without leaving a zombie follow.
+/// 2. A local `Request::Import` still parked in `paging.placing` (`waits_placing`) is preempted by
+///    `Request::SwapOut` (answering the importer with `Completion::Shortage` and clearing
+///    `Owner::moving`) so `SwapOut` succeeds instead of deadlocking with `Cause::Copy`, and any
+///    late allocator placement for the cancelled set is released cleanly.
+/// 3. An actively executing (`!waits_placing`) import still causes `SwapOut` to return `Cause::Copy`.
+#[test]
+fn swap_out_preempts_waits_placing_import_and_rejects_late_follow_on_lent_owner() {
+    use crate::buffer_pool::ClientId;
+    use crate::storage::{Open, Region as OpenRegion, TransportCode, VERSIONS};
+
+    let mut pool = BufferPool::new((1_000_000, 1_000_000));
+    let mut seq = 0u64;
+    let mut next_id = || {
+        seq += 1;
+        RequestId(seq)
+    };
+
+    // Session 1: lender with a device KV region and a host swap region.
+    let open1 = Open {
+        oldest: VERSIONS.oldest(),
+        newest: Some(VERSIONS.newest()),
+        epoch: 1,
+        trial: false,
+        regions: vec![
+            OpenRegion {
+                name: "kv-1".to_owned(),
+                tier: Medium::Device,
+                space: "dev-1".to_owned(),
+                unit_bytes: PAGE,
+                part_bytes: PAGE,
+                reserved: 0,
+                units: 8,
+                limit: 8,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            OpenRegion {
+                name: "slots-1".to_owned(),
+                tier: Medium::Device,
+                space: "slot-1".to_owned(),
+                unit_bytes: 8,
+                part_bytes: 8,
+                reserved: 1,
+                units: 8,
+                limit: 9,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            OpenRegion {
+                name: "host-1".to_owned(),
+                tier: Medium::Host,
+                space: "host-1".to_owned(),
+                unit_bytes: PAGE,
+                part_bytes: PAGE,
+                reserved: 0,
+                units: 8,
+                limit: 8,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+        ],
+        classes: vec![Class {
+            units: 1,
+            host: Some((2, 1)),
+            tensors: [3u8; 32],
+            encoding: [1u8; 32],
+            context: Some(Context::Appended { positions: 64 }),
+            pages: vec![(PAGE, PAGE)],
+        }],
+        trajectory: 0,
+        groups: vec![crate::storage::Group {
+            id: GroupId(0),
+            memory: "gpu-0".to_owned(),
+            slots: 1,
+            regions: vec![vec![0]],
+            receives: Vec::new(),
+            parts: vec![vec![("host".to_owned(), 0)]],
+        }],
+        schedulers: vec![vec![GroupId(0)]],
+    };
+    let _nums1 = pool.admit(1 as ClientId, &open1).expect("admit session 1");
+
+    // Session 2: paged importer on the same device (`gpu-0`), different encoding.
+    let open2 = Open {
+        oldest: VERSIONS.oldest(),
+        newest: Some(VERSIONS.newest()),
+        epoch: 2,
+        trial: false,
+        regions: vec![
+            OpenRegion {
+                name: "kv-2".to_owned(),
+                tier: Medium::Device,
+                space: "dev-2".to_owned(),
+                unit_bytes: PAGE,
+                part_bytes: PAGE,
+                reserved: 0,
+                units: 8,
+                limit: 8,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            OpenRegion {
+                name: "slots-2".to_owned(),
+                tier: Medium::Device,
+                space: "slot-2".to_owned(),
+                unit_bytes: 8,
+                part_bytes: 8,
+                reserved: 1,
+                units: 8,
+                limit: 9,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+        ],
+        classes: vec![Class {
+            units: 1,
+            host: None,
+            tensors: [3u8; 32],
+            encoding: [2u8; 32],
+            context: Some(Context::Appended { positions: 64 }),
+            pages: vec![(PAGE, PAGE)],
+        }],
+        trajectory: 0,
+        groups: vec![crate::storage::Group {
+            id: GroupId(0),
+            memory: "gpu-0".to_owned(),
+            slots: 1,
+            regions: vec![vec![0]],
+            receives: Vec::new(),
+            parts: vec![vec![("host".to_owned(), 0)]],
+        }],
+        schedulers: vec![vec![GroupId(0)]],
+    };
+    let nums2 = pool.admit(2 as ClientId, &open2).expect("admit session 2");
+    let kv2 = nums2[0].0;
+    let q1 = (1u32, 0u16);
+    let q2 = (2u32, 0u16);
+
+    // Session 1 attaches owner 1, allocates and seals 1 block, and lends owner 1.
+    let id = next_id();
+    pool.take(
+        q1,
+        id,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    assert!(matches!(
+        pool.next_completion(),
+        Some((_, _, Completion::Attached { .. }))
+    ));
+    let id = next_id();
+    pool.take(
+        q1,
+        id,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, 1)])],
+        },
+    );
+    let grow_alloc = match pool.next_asked() {
+        Some(PoolOutput::Allocate(q)) => q,
+        other => panic!("expected session 1 Grow to allocate, got {other:?}"),
+    };
+    crate::machine::Machine::take(&mut pool, grow_alloc.answer(vec![Some(PAGE)]));
+    assert!(matches!(
+        pool.next_completion(),
+        Some((_, _, Completion::Place { .. }))
+    ));
+    let id = next_id();
+    pool.take(
+        q1,
+        id,
+        Request::Seal {
+            owner: OwnerId(1),
+            class: 0,
+            at: 0,
+            after: Vec::new(),
+        },
+    );
+    assert_eq!(pool.next_completion(), Some((q1, id, Completion::Done)));
+    let id = next_id();
+    pool.take(
+        q1,
+        id,
+        Request::Lend {
+            owner: OwnerId(1),
+            lease: u64::MAX,
+            after: Vec::new(),
+        },
+    );
+    assert_eq!(pool.next_completion(), Some((q1, id, Completion::Done)));
+
+    // 1. Lent owner 1 must not be advertised by `Owners` and a late `Follow` must finish immediately.
+    let id = next_id();
+    pool.take(q2, id, Request::Owners);
+    assert_eq!(
+        pool.next_completion(),
+        Some((q2, id, Completion::Owners { runs: Vec::new() }))
+    );
+    let id = next_id();
+    pool.take(
+        q2,
+        id,
+        Request::Attach {
+            owner: OwnerId(10),
+            group: GroupId(0),
+        },
+    );
+    assert!(matches!(
+        pool.next_completion(),
+        Some((_, _, Completion::Attached { .. }))
+    ));
+    let follow_id = next_id();
+    pool.take(
+        q2,
+        follow_id,
+        Request::Import {
+            owner: OwnerId(10),
+            tables: vec![(0, 0, 1)],
+            lender: lender(1, 1),
+            follow: true,
+            transport: TransportCode(0),
+            trace: 0,
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((
+            q2,
+            follow_id,
+            Completion::Followed {
+                blocks: Vec::new(),
+                pages: Vec::new(),
+                done: true,
+            }
+        ))
+    );
+
+    // 2. One-shot `Import` parks in `paging.placing` (do NOT answer `PoolOutput::Allocate` yet).
+    let imp_id = next_id();
+    pool.take(
+        q2,
+        imp_id,
+        Request::Import {
+            owner: OwnerId(10),
+            tables: vec![(0, 0, 1)],
+            lender: lender(1, 1),
+            follow: false,
+            transport: TransportCode(0),
+            trace: 0,
+        },
+    );
+    assert!(pool.next_completion().is_none());
+    assert!(drain_started(&mut pool).is_empty());
+    let pending_alloc = match pool.next_asked() {
+        Some(PoolOutput::Allocate(q)) => q,
+        other => panic!("expected paged import to wait on Allocate, got {other:?}"),
+    };
+
+    // `SwapOut` preempts the parked import (answering it with `Shortage`) and succeeds!
+    let swap_id = next_id();
+    pool.take(
+        q1,
+        swap_id,
+        Request::SwapOut {
+            owner: OwnerId(1),
+            reservations: Vec::new(),
+        },
+    );
+    let mut saw_shortage = false;
+    let mut saw_swap_copy = false;
+    while let Some((q, rid, comp)) = pool.next_completion() {
+        if (q, rid) == (q2, imp_id) {
+            assert!(
+                matches!(
+                    comp,
+                    Completion::Shortage {
+                        owner: Some(OwnerId(10)),
+                        ..
+                    }
+                ),
+                "expected parked import to receive Shortage, got {comp:?}"
+            );
+            saw_shortage = true;
+        } else if (q, rid) == (q1, swap_id) {
+            assert!(
+                matches!(comp, Completion::Copy { .. }),
+                "expected SwapOut to succeed after preempting parked import, got {comp:?}"
+            );
+            saw_swap_copy = true;
+        }
+    }
+    assert!(saw_shortage, "parked import must be answered with Shortage");
+    assert!(saw_swap_copy, "SwapOut must succeed without Cause::Copy");
+
+    // Answering the stale `Allocate` afterwards releases the late page cleanly without starting
+    // the cancelled import.
+    crate::machine::Machine::take(&mut pool, pending_alloc.answer(vec![Some(PAGE)]));
+    assert!(drain_started(&mut pool).is_empty());
+    let mut released_late = false;
+    while let Some(out) = pool.next_asked() {
+        if let PoolOutput::Freed { queue, pages } = out {
+            assert_eq!(queue, q2);
+            if pages
+                .iter()
+                .any(|p| p.arena == u32::from(kv2) && p.offset == PAGE)
+            {
+                released_late = true;
+            }
+        }
+    }
+    assert!(
+        released_late,
+        "late page for cancelled import must be released"
+    );
+
+    // Finish SwapOut, then verify owner 10's `moving` flag was cleared by retrying `Import` from
+    // host and verifying that once actively copying (`!waits_placing`), a second `SwapOut` on a
+    // device block would still see `Cause::Copy`.
+    let fin = next_id();
+    pool.take(
+        q1,
+        fin,
+        Request::Finish {
+            copy: swap_id,
+            ok: true,
+            after: Vec::new(),
+        },
+    );
+    assert_eq!(pool.next_completion(), Some((q1, fin, Completion::Done)));
+
+    let retry_id = next_id();
+    pool.take(
+        q2,
+        retry_id,
+        Request::Import {
+            owner: OwnerId(10),
+            tables: vec![(0, 0, 1)],
+            lender: lender(1, 1),
+            follow: false,
+            transport: TransportCode(0),
+            trace: 0,
+        },
+    );
+    // Owner 10 is no longer stuck in `moving = true`: the retry enters `Allocate` cleanly.
+    let mut retry_alloc = None;
+    while let Some(out) = pool.next_asked() {
+        if let PoolOutput::Allocate(q) = out {
+            retry_alloc = Some(q);
+            break;
+        }
+    }
+    let retry_alloc =
+        retry_alloc.expect("expected retried import to allocate after moving cleared");
+    crate::machine::Machine::take(&mut pool, retry_alloc.answer(vec![Some(2 * PAGE)]));
+    assert_eq!(drain_started(&mut pool), [(q2, retry_id)]);
+    // Actively copying (`!waits_placing`) import must STILL block `SwapOut` with `Cause::Copy`.
+    let swap2 = next_id();
+    pool.take(
+        q1,
+        swap2,
+        Request::SwapOut {
+            owner: OwnerId(1),
+            reservations: Vec::new(),
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q1, swap2, Completion::Refused { cause: Cause::Copy }))
+    );
+    pool.ended((q2, retry_id), true);
+    assert!(matches!(
+        pool.next_completion(),
+        Some((q, rid, Completion::Imported { .. })) if (q, rid) == (q2, retry_id)
+    ));
+    pool.check().unwrap();
+}

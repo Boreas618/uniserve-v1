@@ -1554,7 +1554,9 @@ impl BufferPool {
         proof {
             self.workload.owners.lemma_map_view_at(oidx as int);
         }
-        if self.workload.owners.val_at(oidx).moving {
+        if self.workload.owners.val_at(oidx).moving
+            || self.handoffs.lends_find(client, owner).is_some()
+        {
             return None;
         }
         let group_id = self.workload.owners.val_at(oidx).group;
@@ -1899,7 +1901,11 @@ impl BufferPool {
                 }
                 None => false,
             };
-            if session != client && addressed && !found.moving {
+            if session != client
+                && addressed
+                && !found.moving
+                && self.handoffs.lends_find(session, owner).is_none()
+            {
                 let in_place = self.in_place_groups(client, session, found.group);
                 let tables = &found.tables;
                 let mut c: usize = 0;
@@ -5487,10 +5493,7 @@ impl BufferPool {
     /// so subsequent handovers (`Owners`, `Follow`, `Take`) can stream or adopt the full block.
     fn mount_imported_private_copy(
         &mut self,
-        client: ClientId,
-        owner: OwnerId,
-        class: u8,
-        at: u32,
+        (client, owner, class, at): (ClientId, OwnerId, u8, u32),
         write_id: BlockId,
         committed: bool,
         runs: &mut Vec<crate::storage::Page>,
@@ -5645,10 +5648,7 @@ impl BufferPool {
             );
         } else {
             self.mount_imported_private_copy(
-                client,
-                owner,
-                class,
-                at,
+                (client, owner, class, at),
                 write_id,
                 committed,
                 runs,

@@ -7572,6 +7572,51 @@ fn a_given_demand_resumes_the_import_through_the_dual_expansion() {
     );
 }
 
+/// When an arena's raw free bytes (`capacity - held`) cover `need`, yet a real slab-fragmentation
+/// shortage (`shortage` non-empty) prevented placing a page of a needed slab size, `demand_room`
+/// must demand the exact slab shortfall (and return `true` to defer instead of spinning while the
+/// demand is in flight).
+#[test]
+fn demand_room_demands_slab_shortage_when_raw_free_bytes_cover_need() {
+    let (mut sched, _pool, out_rx, _owner, _) = short_continuation();
+    // Clear the initial demand from `short_continuation()` so we test a fresh slab-fragmented
+    // shortage where raw free bytes on `kv_rw` (arena 0) >= `need`.
+    sched.arenas.demands.clear();
+    let _ = out_rx.try_iter().collect::<Vec<_>>();
+
+    let (held, capacity) = sched.allocator.usage(0);
+    let room = capacity.saturating_sub(held);
+    assert!(
+        room >= PAGE,
+        "fixture kv_rw should have at least 1 free page"
+    );
+
+    let needs = HashMap::from([(0u32, PAGE)]);
+    let in_flight = HashMap::new();
+    let shortage = HashMap::from([(0u32, PAGE)]);
+
+    // Without `shortage`, raw byte check sees `room >= PAGE` and asks nothing.
+    assert!(!sched.demand_room(&needs, &in_flight, None));
+    assert!(out_rx.try_iter().next().is_none());
+
+    // With slab-aware `shortage`, `demand_room` demands exact `PAGE` on donor `kv_ro` (region 1)
+    // and returns `true` so `relief.rs` defers instead of spinning `Grow -> Shortage`.
+    assert!(sched.demand_room(&needs, &in_flight, Some(&shortage)));
+    let demands: Vec<(u8, u64)> = out_rx
+        .try_iter()
+        .filter_map(|out| match out {
+            Output::Demand { region, bytes } => Some((region, bytes)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(demands, vec![(1, PAGE)]);
+
+    // While that demand is in flight, repeated calls with `shortage` continue returning `true`
+    // without emitting duplicate demands.
+    assert!(sched.demand_room(&needs, &in_flight, Some(&shortage)));
+    assert!(out_rx.try_iter().next().is_none());
+}
+
 /// A refused demand states its exact shortfall and fails the update (`Output::DrainFailed`, so
 /// `EpochLoop` reports `FaultKind::Drain` and the update rolls back); the import no room will
 /// hold then submits a zero-page `Request::Import { tables: [] }` that returns the lender's
