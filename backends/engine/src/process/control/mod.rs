@@ -1123,7 +1123,7 @@ impl EpochLoop {
                 self.schedule_rolled_back(scheduler, reason);
             }
             Output::NumericalFault(batch, requests) => self.numerical_fault(batch, requests),
-            Output::Shrunk(region, units) => self.shrunk(region, units),
+            Output::Shrunk(region, units) => self.shrunk(scheduler, region, units),
             Output::MapStepChunks { group, chunks } => {
                 self.map_step_chunks(scheduler, group, chunks);
             }

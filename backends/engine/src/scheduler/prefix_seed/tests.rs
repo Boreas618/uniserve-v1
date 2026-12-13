@@ -2603,11 +2603,14 @@ fn prefix_seed_deducts_precopy_demand_zero_copy_pins_and_falls_back_on_short_pin
     );
     target.step();
     let demand = demand_rx.try_recv().expect("PrecopyDemand replied");
-    // Class 0 block = 64B, Class 2 block = 64B -> only 2 unseeded blocks per class = 4 * 64 = 256B!
+    // Class 0 block = 64B (2 unseeded + 1 active tail = 192B), Class 2 block = 64B (2 unseeded +
+    // 1 active tail = 192B), Class 1 overwritten = 128B (live + checkpoint = 256B) -> 640B total,
+    // strictly deducting all 4 seeded prefix blocks per appended class (512B).
     assert_eq!(
         demand,
-        vec![(0u8, 256u64)],
-        "PrecopyDemand must deduct all 4 seeded prefix blocks per class and report only 2 tail blocks"
+        vec![(0u8, 640u64)],
+        "PrecopyDemand must deduct all 4 seeded prefix blocks per class while reserving active \
+         tail blocks and overwritten live+checkpoint state for switch instant"
     );
 
     // Phase 4: `Message::Precopy` lists `Owners` to start, submits zero-copy `Request::Pin` for

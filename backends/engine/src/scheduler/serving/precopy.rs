@@ -442,33 +442,8 @@ impl Scheduler {
                         && let PrecopyReply::Demand(tx) = handle.reply
                     {
                         let missing = missing.take().unwrap_or_default();
-                        let mut needed_by_region: BTreeMap<u8, u64> = BTreeMap::new();
-                        if let Some(group) = self.groups.first() {
-                            for (&lender, runs) in &missing {
-                                let (_, unseeded) = self.split_seeded_and_unseeded(0, lender, runs);
-                                for (class, _, count) in unseeded {
-                                    if let Some(&region) = group.regions(class).first() {
-                                        let bytes = u64::from(count)
-                                            .saturating_mul(self.class_block_bytes(class));
-                                        if bytes > 0 {
-                                            *needed_by_region.entry(region).or_insert(0) += bytes;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        let needed: Vec<(u8, u64)> = needed_by_region
-                            .into_iter()
-                            .filter_map(|(region, bytes)| {
-                                let region_num = self
-                                    .arenas
-                                    .region_numbers
-                                    .get(usize::from(region))
-                                    .copied()
-                                    .unwrap_or(region);
-                                (bytes > 0).then_some((region_num, bytes))
-                            })
-                            .collect();
+                        let listed = listed.take().unwrap_or_default();
+                        let needed = self.precopy_demand_bytes(&missing, &listed);
                         let _ = tx.send(needed);
                     }
                 }
@@ -506,6 +481,102 @@ impl Scheduler {
                 }
             }
         }
+    }
+
+    /// Computes exact per-region bytes required in the target's unshared writable arena to hold:
+    /// 1. every unseeded committed appended block in `missing` (pre-copy phase),
+    /// 2. each listed running owner's unfinalized active tail block per appended context class
+    ///    (not reported by `Request::Owners`, which lists only committed whole blocks), and
+    /// 3. each listed running owner's overwritten recurrent-state live page (`position 0`) plus
+    ///    committed checkpoint page (`position checkpoint > 0`, when the owner holds committed
+    ///    blocks) imported simultaneously at switch instant (`Scheduler::import`).
+    ///
+    /// The aggregate per-region page counts are rounded through the arena allocator's exact
+    /// slab/cell geometry (`Allocator::minimum_bytes`) so cross-layout switches enter the switch
+    /// instant without immediate `Shortage` / `Demand` bursts.
+    fn precopy_demand_bytes(&self, missing: &Missing, listed: &[OwnerRun]) -> Vec<(u8, u64)> {
+        let Some(group) = self.groups.first() else {
+            return Vec::new();
+        };
+
+        let mut class_blocks: BTreeMap<u8, u64> = BTreeMap::new();
+        for (&lender, runs) in missing {
+            let (_, unseeded) = self.split_seeded_and_unseeded(0, lender, runs);
+            for (class, _, count) in unseeded {
+                *class_blocks.entry(class).or_insert(0) += u64::from(count);
+            }
+        }
+
+        // Collect every distinct running predecessor owner assigned to this scheduler, tracking
+        // whether each owner already holds committed blocks (so its switch-instant `Import`
+        // brings a committed checkpoint alongside its live page for overwritten classes).
+        let mut owners: HashSet<(u32, u64)> = HashSet::new();
+        let mut has_committed: HashSet<(u32, u64)> = HashSet::new();
+        for &(session, owner, _, _, count) in listed {
+            let key = (session, owner.0);
+            owners.insert(key);
+            if count > 0 {
+                has_committed.insert(key);
+            }
+        }
+        for &lender in missing.keys() {
+            owners.insert(lender);
+            has_committed.insert(lender);
+        }
+
+        let owner_count = owners.len() as u64;
+        if owner_count > 0 {
+            let committed_owners = has_committed.len() as u64;
+            let mut contexts = self.arenas.contexts.clone();
+            contexts.sort_unstable();
+            contexts.dedup();
+            for class in contexts {
+                if self.arenas.overwritten.contains(&class) {
+                    // Live state (`at = 0`) for every running owner + checkpoint (`at > 0`) for
+                    // every owner with committed blocks, matching `Scheduler::import`.
+                    let pages = owner_count.saturating_add(committed_owners);
+                    *class_blocks.entry(class).or_insert(0) += pages;
+                } else {
+                    // One active unfinalized tail block currently being written on the
+                    // predecessor per running owner.
+                    *class_blocks.entry(class).or_insert(0) += owner_count;
+                }
+            }
+        }
+
+        let mut pages_by_region: BTreeMap<u8, Vec<(u64, u64, u64)>> = BTreeMap::new();
+        for (class, blocks) in class_blocks {
+            if blocks == 0 {
+                continue;
+            }
+            let Some(&region) = group.regions(class).first() else {
+                continue;
+            };
+            let Some(shape) = self.arenas.layout_classes.get(usize::from(class)) else {
+                continue;
+            };
+            let entry = pages_by_region.entry(region).or_default();
+            for &(bytes, align) in &shape.pages {
+                if bytes > 0 {
+                    entry.push((bytes, align.max(1), blocks));
+                }
+            }
+        }
+
+        pages_by_region
+            .into_iter()
+            .filter_map(|(region, pages)| {
+                let arena = self.arena(region);
+                let bytes = self.allocator.minimum_bytes(arena, &pages);
+                let region_num = self
+                    .arenas
+                    .region_numbers
+                    .get(usize::from(region))
+                    .copied()
+                    .unwrap_or(region);
+                (bytes > 0).then_some((region_num, bytes))
+            })
+            .collect()
     }
 
     /// Starts either a full streaming pre-copy (`PrecopyReply::Run`) or a demand-only probe
@@ -960,7 +1031,7 @@ impl Scheduler {
             PrecopyInput::OwnersListed { has_missing },
             None,
             Some(missing),
-            None,
+            Some(runs),
         );
     }
 

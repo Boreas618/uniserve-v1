@@ -58,6 +58,7 @@ use crossbeam_channel::Sender;
 use proto::config::EngineConfig;
 use service::lock;
 use storage::protocol::{Holder, ReleaseStep, RequestKey};
+use storage::runtime::GroupId;
 
 use super::handover_steps::{self, StepObject};
 use super::reclaim::{self, HostContext, HostReservations, ReclaimState, reserve_switch_host_for};
@@ -91,13 +92,37 @@ pub(crate) struct Parts<'a> {
 #[derive(Default)]
 pub(crate) struct Plans {
     gpus: HashMap<[u8; 16], GpuPlan>,
-    /// One plan statement or release at a time over every GPU: a region spans the GPUs of its
-    /// ranks, and a release of its tail bounds, withdraws and releases it on all of them, so two
-    /// releases of one region from two GPUs' commands would end each other's bound.
-    releasing: Arc<Mutex<()>>,
+    /// Per-group plan/release locks (`GroupId` -> `Arc<Mutex<()>>`), acquired in strict ascending
+    /// `GroupId` order so GPUs belonging to disjoint worker groups (e.g. DP4 / DEP4) state and
+    /// release their plans concurrently while GPUs sharing a region still serialize its bounds,
+    /// withdrawals, and releases cleanly.
+    releasing: BTreeMap<GroupId, Arc<Mutex<()>>>,
+    /// Fallback lock for rankless test harnesses whose GPU group set is empty.
+    releasing_all: Arc<Mutex<()>>,
     /// The requests handed over while the epoch leaves: none holds anything in a plan's objects
     /// any more, so no plan names them, including one stated while the hand over ended.
     handed: BTreeSet<RequestKey>,
+}
+
+/// Returns the sorted ascending plan/release mutexes for the worker groups residing on `gpu`
+/// (falling back to the process-wide `releasing_all` mutex only in rankless test harnesses).
+fn releasing_locks(parts: &Parts<'_>, gpu: [u8; 16]) -> Vec<Arc<Mutex<()>>> {
+    let groups = parts.binding.groups_on_gpu(gpu);
+    let mut plans = lock(parts.plans);
+    if groups.is_empty() {
+        return vec![Arc::clone(&plans.releasing_all)];
+    }
+    groups
+        .into_iter()
+        .map(|group| {
+            Arc::clone(
+                plans
+                    .releasing
+                    .entry(group)
+                    .or_insert_with(|| Arc::new(Mutex::new(()))),
+            )
+        })
+        .collect()
 }
 
 /// The plan of one GPU: the objects not yet released, in plan order, and the scheduler that
@@ -274,7 +299,8 @@ impl Region {
 /// The KV regions of the epoch that span `gpu` and can give segments back.
 fn regions_on(parts: &Parts<'_>, gpu: [u8; 16]) -> Result<Vec<Region>> {
     let shared = reclaim::gpu_reclaim_info(parts.head, parts.binding, gpu)?.shared_cache_segments;
-    let _held = parts.binding.restructuring();
+    let gpu_groups = parts.binding.groups_on_gpu(gpu);
+    let _held = parts.binding.restructuring_groups(&gpu_groups);
     let (open, opened) = epoch::session(parts.head)?;
     let dual_mutable = epoch::dual_mutable_regions(&open);
     let retained_regions = reclaim::retained_regions(&open);
@@ -291,6 +317,9 @@ fn regions_on(parts: &Parts<'_>, gpu: [u8; 16]) -> Result<Vec<Region>> {
             continue;
         };
         let groups = epoch::groups_of(&open, index);
+        if !gpu_groups.is_empty() && !groups.iter().any(|group| gpu_groups.contains(group)) {
+            continue;
+        }
         let rooms = parts.binding.device_rooms(&groups, number)?;
         let unit_bytes = if rooms.is_empty() {
             stated.part_bytes
@@ -508,7 +537,7 @@ fn give_back(
 /// page blocks relocation (no page in borrowed slots and no non-relocatable/fixed page in mover
 /// slots), so no request holds the return. Returns whether the dual pool's layout changed.
 fn return_unheld(parts: &Parts<'_>, region: &Region) -> Result<bool> {
-    let mut held = parts.binding.restructuring();
+    let mut held = parts.binding.restructuring_groups(&region.groups);
     let Some(writable) = writable_of(parts, region)? else {
         return Ok(false);
     };
@@ -544,7 +573,7 @@ fn return_unheld(parts: &Parts<'_>, region: &Region) -> Result<bool> {
 /// no page lands in any borrowed hole or past the mapped end, while owned slots stay usable.
 fn fence_writable(parts: &Parts<'_>, region: &Region) -> Result<Option<(usize, SegmentHolders)>> {
     let writable = {
-        let _held = parts.binding.restructuring();
+        let _held = parts.binding.restructuring_groups(&region.groups);
         let Some(writable) = writable_of(parts, region)? else {
             return Ok(None);
         };
@@ -656,10 +685,11 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
     let parked = parts
         .binding
         .release_free_slabs_for_gpu(parts.background, gpu, u64::MAX);
-    // Plans are stated and released one at a time over every GPU: a release changes the objects
-    // a later plan starts with, and a region's release acts on every GPU it spans.
-    let serial = Arc::clone(&lock(parts.plans).releasing);
-    let _serial = lock(&serial);
+    // Plans are stated and released one at a time per overlapping worker-group set: disjoint
+    // GPUs (such as DP4/DEP4 replicas) proceed concurrently while GPUs sharing a region still
+    // serialize its plan, fences, and releases.
+    let serial = releasing_locks(parts, gpu);
+    let _serial: Vec<_> = serial.iter().map(|mutex| lock(mutex)).collect();
     // A dual arena's writable half that maps no page past its floor gives its borrowed handles
     // back before the plan is read: no request holds that return.
     let regions = regions_on(parts, gpu)?;
@@ -1020,8 +1050,8 @@ pub(crate) fn release(
     command: u64,
     objects: &[u64],
 ) -> Result<()> {
-    let serial = Arc::clone(&lock(parts.plans).releasing);
-    let _serial = lock(&serial);
+    let serial = releasing_locks(parts, gpu);
+    let _serial: Vec<_> = serial.iter().map(|mutex| lock(mutex)).collect();
 
     // Step-page chunks are named apart from the regions' tail segments and released on their
     // own, wherever the plan lists them.
@@ -1120,7 +1150,7 @@ fn release_segments(parts: &Parts<'_>, gpu: [u8; 16], region: &Region, from: usi
         ),
     }
 
-    let mut held = parts.binding.restructuring();
+    let mut held = parts.binding.restructuring_groups(&region.groups);
     // The writable half gives back, under the lock the release runs under, every handle it
     // borrows of this region: the dual pool releases none of them while it maps one. Its slots
     // from the floor on hold no page: the requests that held one were handed over, its cached
