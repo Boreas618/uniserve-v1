@@ -1965,8 +1965,15 @@ impl Scheduler {
             self.blocks.cache_reporter.last_scope = Some(scope.clone());
 
             let contexts = self.serving.contexts();
-            let mut by_prefix: std::collections::BTreeMap<u64, u8> =
-                std::collections::BTreeMap::new();
+            let cap = (0..contexts.groups())
+                .map(|g| contexts.shared_blocks(g).len())
+                .sum::<usize>()
+                .saturating_add(contexts.tier_blocks().len());
+            let mut by_prefix: HashMap<u64, u8, crate::scheduler::catalogue::FastBuildHasher> =
+                HashMap::with_capacity_and_hasher(
+                    cap,
+                    crate::scheduler::catalogue::FastBuildHasher,
+                );
             for group in 0..contexts.groups() {
                 for (key, _) in contexts.shared_blocks(group) {
                     *by_prefix
@@ -1999,7 +2006,11 @@ impl Scheduler {
         }
         let touched = std::mem::take(&mut self.blocks.cache_reporter.touched);
         let contexts = self.serving.contexts();
-        let mut by_prefix: std::collections::BTreeMap<u64, u8> = std::collections::BTreeMap::new();
+        let mut by_prefix: HashMap<u64, u8, crate::scheduler::catalogue::FastBuildHasher> =
+            HashMap::with_capacity_and_hasher(
+                touched.len(),
+                crate::scheduler::catalogue::FastBuildHasher,
+            );
         for key in touched {
             let mut tiers = 0u8;
             if (0..contexts.groups()).any(|group| contexts.shared_entry(group, &key).is_some()) {

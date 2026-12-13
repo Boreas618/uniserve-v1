@@ -1123,19 +1123,40 @@ impl Scheduler {
         let Completion::Listing { keys } = completion else {
             return;
         };
-        let mut all_held: HashSet<Key, FastBuildHasher> =
-            HashSet::with_capacity_and_hasher(keys.len(), FastBuildHasher);
+        let need_all_held = self.has_evict_retries();
+        let multi_group = self.groups.len() > 1;
+        let mut all_held: HashSet<Key, FastBuildHasher> = HashSet::with_capacity_and_hasher(
+            if need_all_held && multi_group {
+                keys.len()
+            } else {
+                0
+            },
+            FastBuildHasher,
+        );
         for group in 0..self.groups.len() {
             let bit = self.listing_bit(group);
+            // Size from the group's known device blocks rather than `keys.len()`, which can
+            // include tens of thousands of host-only keys whose `group_mask & bit == 0`.
+            let cap = self
+                .serving
+                .contexts()
+                .shared_blocks(group)
+                .len()
+                .min(keys.len());
             let mut held: HashSet<Key, FastBuildHasher> =
-                HashSet::with_capacity_and_hasher(keys.len(), FastBuildHasher);
+                HashSet::with_capacity_and_hasher(cap, FastBuildHasher);
             for &(key, .., group_mask, _) in &keys {
                 if group_mask & bit != 0 {
                     held.insert(key);
-                    all_held.insert(key);
+                    if need_all_held && multi_group {
+                        all_held.insert(key);
+                    }
                 }
             }
             self.forget_unlisted(group, &held);
+            if need_all_held && !multi_group {
+                all_held = held;
+            }
         }
         self.finish_forget_shrunk(&all_held);
     }

@@ -35,7 +35,7 @@
 //! or evicts a held block, and what it leaves (a true overload) still falls short and is relieved
 //! by the schedule's `preempt` (`Scheduler::relieve`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::Instant;
 
 use hlse::allocator::{Fit, Room};
@@ -75,6 +75,26 @@ impl Places {
         let mut scaled = Places::default();
         scaled.add_all(self, times);
         scaled
+    }
+
+    /// Subtracts `pages` of `size`, removing the entry when its count reaches zero.
+    fn sub(&mut self, size: Size, pages: u64) {
+        if pages == 0 {
+            return;
+        }
+        if let Some(entry) = self.0.get_mut(&size) {
+            *entry = entry.saturating_sub(pages);
+            if *entry == 0 {
+                self.0.remove(&size);
+            }
+        }
+    }
+
+    /// Subtracts every size counted in `other`.
+    fn sub_all(&mut self, other: &Places) {
+        for (&size, &pages) in &other.0 {
+            self.sub(size, pages);
+        }
     }
 
     /// The pages counted of `size`.
@@ -212,25 +232,57 @@ pub(in crate::scheduler) fn choose<T>(
 ///   they never hold off later evictions.
 #[derive(Default)]
 pub(in crate::scheduler) struct Reserve {
-    awaiting_evict: std::collections::HashMap<Key, (usize, Places)>,
-    awaiting_free: BTreeMap<(usize, Size), u64>,
+    awaiting_evict: HashMap<Key, (usize, Places)>,
+    /// Index of keys in `awaiting_evict` with remaining pages of `(arena, bytes)` so
+    /// [`Self::arrived`] matches in O(1) amortized instead of scanning all awaiting keys.
+    /// Entries whose key was removed, confirmed, or zeroed are lazily pruned on pop.
+    evict_by_size: HashMap<(u32, u64), VecDeque<(Key, Size)>>,
+    /// Pages confirmed evicted (`Completion::Evicted`) awaiting `Completion::Freed`, indexed by
+    /// `(arena, bytes)` -> `(group, align)` -> remaining count.
+    awaiting_free: HashMap<(u32, u64), BTreeMap<(usize, u64), u64>>,
+    /// Incremental per-group sum of all returning places (`awaiting_evict` + `awaiting_free`) so
+    /// [`Self::returning`] runs in O(|distinct sizes|) instead of scanning `awaiting_evict`.
+    returning_by_group: HashMap<usize, Places>,
 }
 
 impl Reserve {
+    fn add_returning(&mut self, index: usize, places: &Places) {
+        if places.is_empty() {
+            return;
+        }
+        self.returning_by_group
+            .entry(index)
+            .or_default()
+            .add_all(places, 1);
+    }
+
+    fn sub_returning_all(&mut self, index: usize, places: &Places) {
+        if places.is_empty() {
+            return;
+        }
+        if let Some(entry) = self.returning_by_group.get_mut(&index) {
+            entry.sub_all(places);
+            if entry.is_empty() {
+                self.returning_by_group.remove(&index);
+            }
+        }
+    }
+
+    fn sub_returning_one(&mut self, index: usize, size: Size) {
+        if let Some(entry) = self.returning_by_group.get_mut(&index) {
+            entry.sub(size, 1);
+            if entry.is_empty() {
+                self.returning_by_group.remove(&index);
+            }
+        }
+    }
+
     /// The places of each size evicted on group `index` whose pages the pool has not freed yet.
     pub(in crate::scheduler) fn returning(&self, index: usize) -> Places {
-        let mut returning = Places::default();
-        for (group, places) in self.awaiting_evict.values() {
-            if *group == index {
-                returning.add_all(places, 1);
-            }
-        }
-        for (&(group, size), &pages) in &self.awaiting_free {
-            if group == index && pages > 0 {
-                returning.add(size, pages);
-            }
-        }
-        returning
+        self.returning_by_group
+            .get(&index)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Records a block `key` evicted on group `index` whose `Request::Evict` has been queued;
@@ -239,6 +291,18 @@ impl Reserve {
     pub(in crate::scheduler) fn evicted(&mut self, index: usize, key: Key, places: &Places) {
         if places.is_empty() {
             return;
+        }
+        if let Some((old_index, old_places)) = self.awaiting_evict.remove(&key) {
+            self.sub_returning_all(old_index, &old_places);
+        }
+        self.add_returning(index, places);
+        for (&size @ (arena, bytes, _), &pages) in places.iter() {
+            if pages > 0 {
+                self.evict_by_size
+                    .entry((arena, bytes))
+                    .or_default()
+                    .push_back((key, size));
+            }
         }
         self.awaiting_evict.insert(key, (index, places.clone()));
     }
@@ -249,9 +313,17 @@ impl Reserve {
         let Some((index, places)) = self.awaiting_evict.remove(key) else {
             return;
         };
-        for (&size, &pages) in places.iter() {
+        if self.awaiting_evict.is_empty() {
+            self.evict_by_size.clear();
+        }
+        for (&(arena, bytes, align), &pages) in places.iter() {
             if pages > 0 {
-                *self.awaiting_free.entry((index, size)).or_insert(0) += pages;
+                *self
+                    .awaiting_free
+                    .entry((arena, bytes))
+                    .or_default()
+                    .entry((index, align))
+                    .or_insert(0) += pages;
             }
         }
     }
@@ -260,47 +332,87 @@ impl Reserve {
     /// the key was re-learned before eviction reached the pool: drops its returning places
     /// immediately so subsequent evictions are never held off.
     pub(in crate::scheduler) fn kept(&mut self, key: &Key) {
-        self.awaiting_evict.remove(key);
+        if let Some((index, places)) = self.awaiting_evict.remove(key) {
+            self.sub_returning_all(index, &places);
+            if self.awaiting_evict.is_empty() {
+                self.evict_by_size.clear();
+            }
+        }
     }
 
     /// The pool freed `pages`, each `(arena, bytes)`: subtracts one returning place of that size
     /// from `awaiting_free` first (or from `awaiting_evict` if `Completion::Freed` arrived on the
     /// hot lane ahead of `Completion::Evicted` on the cold lane).
     pub(in crate::scheduler) fn arrived(&mut self, pages: impl IntoIterator<Item = (u32, u64)>) {
+        if self.awaiting_free.is_empty() && self.awaiting_evict.is_empty() {
+            return;
+        }
         for (arena, bytes) in pages {
-            if let Some(count) = self
-                .awaiting_free
-                .iter_mut()
-                .find(|((_, (of, page, _)), count)| (*of, *page) == (arena, bytes) && **count > 0)
-                .map(|(_, count)| count)
-            {
-                *count -= 1;
-                continue;
-            }
-            let matching_key = self.awaiting_evict.iter().find_map(|(&key, (_, places))| {
-                places
-                    .iter()
-                    .find(|&(&(of, page, _), &n)| (of, page) == (arena, bytes) && n > 0)
-                    .map(|(&size, _)| (key, size))
-            });
-            if let Some((key, size)) = matching_key {
-                let empty = if let Some((_, places)) = self.awaiting_evict.get_mut(&key) {
-                    if let Some(count) = places.0.get_mut(&size) {
-                        *count = count.saturating_sub(1);
-                        if *count == 0 {
-                            places.0.remove(&size);
-                        }
-                    }
-                    places.is_empty()
+            if let Some(groups) = self.awaiting_free.get_mut(&(arena, bytes)) {
+                let matched = if let Some((&(group, align), count)) = groups.iter_mut().next() {
+                    *count -= 1;
+                    let zero = *count == 0;
+                    Some((group, align, zero))
                 } else {
-                    false
+                    None
                 };
-                if empty {
-                    self.awaiting_evict.remove(&key);
+                if let Some((group, align, zero)) = matched {
+                    if zero {
+                        groups.remove(&(group, align));
+                    }
+                    if groups.is_empty() {
+                        self.awaiting_free.remove(&(arena, bytes));
+                    }
+                    self.sub_returning_one(group, (arena, bytes, align));
+                    continue;
                 }
             }
+
+            let mut matched_evict: Option<(usize, Size)> = None;
+            let mut empty_queue = false;
+            if let Some(queue) = self.evict_by_size.get_mut(&(arena, bytes)) {
+                while let Some(&(key, size)) = queue.front() {
+                    let hit = if let Some((group, places)) = self.awaiting_evict.get_mut(&key) {
+                        if let Some(count) = places.0.get_mut(&size)
+                            && *count > 0
+                        {
+                            *count -= 1;
+                            let size_empty = *count == 0;
+                            if size_empty {
+                                places.0.remove(&size);
+                            }
+                            let key_empty = places.is_empty();
+                            Some((*group, size_empty, key_empty))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((group, size_empty, key_empty)) = hit {
+                        if size_empty {
+                            queue.pop_front();
+                        }
+                        if key_empty {
+                            self.awaiting_evict.remove(&key);
+                        }
+                        matched_evict = Some((group, size));
+                        break;
+                    }
+                    queue.pop_front();
+                }
+                empty_queue = queue.is_empty();
+            }
+            if empty_queue {
+                self.evict_by_size.remove(&(arena, bytes));
+            }
+            if let Some((group, size)) = matched_evict {
+                self.sub_returning_one(group, size);
+            }
         }
-        self.awaiting_free.retain(|_, count| *count > 0);
+        if self.awaiting_evict.is_empty() && !self.evict_by_size.is_empty() {
+            self.evict_by_size.clear();
+        }
     }
 }
 
@@ -1577,5 +1689,55 @@ mod tests {
         ]);
         let wanted = publish_wanted(RO, &mixed, &ro_classes);
         assert_eq!(wanted, places(&[(LARGE_RO, 2), (SMALL_RO, 3)]));
+    }
+
+    /// Indexed `Reserve` preserves `awaiting_free`-first matching, overwrite/kept cleanup, and
+    /// scales linearly over large batches of awaiting evictions and freed pages.
+    #[test]
+    fn reserve_indexed_arrived_matches_free_first_and_scales_linearly() {
+        const ARENA_A: Size = (0, 65_536, 4096);
+        const ARENA_B: Size = (1, 131_072, 4096);
+
+        let mut reserve = Reserve::default();
+        let k_free = Key([1; 32]);
+        let k_evict = Key([2; 32]);
+        let k_kept = Key([3; 32]);
+
+        // Group 0 has confirmed `awaiting_free`; group 1 has unconfirmed `awaiting_evict`.
+        reserve.evicted(0, k_free, &places(&[(ARENA_A, 2)]));
+        reserve.confirm_evicted(&k_free);
+        reserve.evicted(1, k_evict, &places(&[(ARENA_A, 2)]));
+        reserve.evicted(1, k_kept, &places(&[(ARENA_A, 3)]));
+        reserve.kept(&k_kept);
+
+        assert_eq!(reserve.returning(0), places(&[(ARENA_A, 2)]));
+        assert_eq!(reserve.returning(1), places(&[(ARENA_A, 2)]));
+
+        // Two freed pages drain group 0's `awaiting_free` first before touching `awaiting_evict`.
+        reserve.arrived([(0, ARENA_A.1), (0, ARENA_A.1)]);
+        assert!(reserve.returning(0).is_empty());
+        assert_eq!(reserve.returning(1), places(&[(ARENA_A, 2)]));
+
+        // Next freed page drains group 1's `awaiting_evict`, and a later `confirm_evicted`
+        // promotes only the 1 remaining page.
+        reserve.arrived([(0, ARENA_A.1)]);
+        assert_eq!(reserve.returning(1), places(&[(ARENA_A, 1)]));
+        reserve.confirm_evicted(&k_evict);
+        assert_eq!(reserve.returning(1), places(&[(ARENA_A, 1)]));
+        reserve.arrived([(0, ARENA_A.1)]);
+        assert!(reserve.returning(1).is_empty());
+
+        // Large batch: 10_000 awaiting evictions + 10_000 mismatched frees + 10_000 matching frees.
+        const N: usize = 10_000;
+        for i in 0..N {
+            let mut raw = [0u8; 32];
+            raw[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            reserve.evicted(0, Key(raw), &places(&[(ARENA_A, 1)]));
+        }
+        assert_eq!(reserve.returning(0), places(&[(ARENA_A, N as u64)]));
+        reserve.arrived((0..N).map(|_| (1, ARENA_B.1)));
+        assert_eq!(reserve.returning(0), places(&[(ARENA_A, N as u64)]));
+        reserve.arrived((0..N).map(|_| (0, ARENA_A.1)));
+        assert!(reserve.returning(0).is_empty());
     }
 }

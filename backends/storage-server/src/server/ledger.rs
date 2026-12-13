@@ -1127,40 +1127,59 @@ impl Server {
             })
     }
 
-    /// The copies of `key` at the locations `at` selects (every location when empty) that
-    /// `deployment` retains: the tensor's location, storage, offset, length, access and name.
-    pub(super) fn retained_copies(
+    /// Resolves the retained copy of `key` for `deployment` (optionally constrained to `at`),
+    /// avoiding full location scans when `at` is specified and deferring metadata decoding to
+    /// error paths via [`Copy::name`].
+    pub(super) fn retained_copy(
         &self,
-        deployment: &str,
+        deployment: DeploymentId,
         key: &Key,
-        at: &[Location],
-    ) -> Vec<Copy> {
-        let Some(deployment) = self.store.names.find_deployment(deployment) else {
-            return Vec::new();
-        };
-        self.store
-            .ledger()
-            .copies(*key)
-            .into_iter()
-            .filter_map(|location| {
-                let named = self.store.names.location(location)?;
-                if !at.is_empty() && !at.contains(&named) {
-                    return None;
-                }
-                let tensor = self.store.ledger().tensor(*key, location)?;
-                tensor
-                    .retainers
-                    .iter()
-                    .any(|(of, _, _)| *of == deployment)
-                    .then(|| Copy {
-                        storage: tensor.storage,
-                        offset: tensor.offset,
-                        bytes: tensor.len,
-                        access: sharing_of(tensor.access),
-                        name: Meta::decode(&tensor.meta).name,
-                    })
-            })
-            .collect()
+        at: Option<&Location>,
+    ) -> RetainedCopy<'_> {
+        let ledger = self.store.ledger();
+        if let Some(target) = at {
+            let Some(location) = self.store.names.find_location(target) else {
+                return RetainedCopy::None;
+            };
+            let Some(tensor) = ledger.tensor(*key, location) else {
+                return RetainedCopy::None;
+            };
+            return if tensor.retainers.iter().any(|(of, _, _)| *of == deployment) {
+                RetainedCopy::One(Copy {
+                    storage: tensor.storage,
+                    offset: tensor.offset,
+                    bytes: tensor.len,
+                    access: sharing_of(tensor.access),
+                    meta: &tensor.meta,
+                })
+            } else {
+                RetainedCopy::None
+            };
+        }
+
+        let mut found: Option<Copy<'_>> = None;
+        for location in ledger.copies(*key) {
+            let Some(tensor) = ledger.tensor(*key, location) else {
+                continue;
+            };
+            if !tensor.retainers.iter().any(|(of, _, _)| *of == deployment) {
+                continue;
+            }
+            if found.is_some() {
+                return RetainedCopy::Ambiguous;
+            }
+            found = Some(Copy {
+                storage: tensor.storage,
+                offset: tensor.offset,
+                bytes: tensor.len,
+                access: sharing_of(tensor.access),
+                meta: &tensor.meta,
+            });
+        }
+        match found {
+            Some(copy) => RetainedCopy::One(copy),
+            None => RetainedCopy::None,
+        }
     }
 
     /// Whether the Transfer Server maps `storage` for writing: it holds an exclusive tensor.
@@ -1179,12 +1198,26 @@ impl Server {
     }
 }
 
-/// One copy of a key a deployment retains ([`Server::retained_copies`]).
-pub(super) struct Copy {
+/// Result of resolving a deployment's retained copy of a tensor key ([`Server::retained_copy`]).
+pub(super) enum RetainedCopy<'a> {
+    None,
+    One(Copy<'a>),
+    Ambiguous,
+}
+
+/// One copy of a key a deployment retains ([`Server::retained_copy`]).
+pub(super) struct Copy<'a> {
     pub(super) storage: StorageId,
     pub(super) offset: u64,
     /// The tensor's length from its offset, as its put stated it.
     pub(super) bytes: u64,
     pub(super) access: Sharing,
-    pub(super) name: String,
+    meta: &'a [u8],
+}
+
+impl Copy<'_> {
+    /// Decodes the tensor's name lazily (used only when formatting refusal diagnostics).
+    pub(super) fn name(&self) -> String {
+        Meta::decode(self.meta).name
+    }
 }

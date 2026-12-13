@@ -4495,3 +4495,56 @@ fn an_image_in_an_older_format_waits_for_a_state_that_format_states() {
     assert_eq!(successor.refused, 0);
     assert!(successor.is_quiet(DEPLOYMENT, &BTreeSet::new()));
 }
+
+#[test]
+fn next_maintenance_quantum_adapts_to_remaining_slice_and_resets_on_completion() {
+    // Completing a maintenance item resets quantum to 1 regardless of prior ramp.
+    assert_eq!(
+        next_maintenance_quantum(
+            65_536,
+            Duration::from_micros(10),
+            Duration::from_millis(5),
+            true,
+        ),
+        1
+    );
+
+    // Sub-nanosecond steps double smoothly.
+    assert_eq!(
+        next_maintenance_quantum(16, Duration::ZERO, Duration::from_millis(1), false),
+        32
+    );
+
+    // Abundant remaining budget ramps up to at most 2x.
+    assert_eq!(
+        next_maintenance_quantum(
+            128,
+            Duration::from_micros(10),
+            Duration::from_millis(10),
+            false,
+        ),
+        256
+    );
+
+    // Tight remaining budget tapers down proportionally (`1024 * 400 / (2 * 600) = 341`).
+    assert_eq!(
+        next_maintenance_quantum(
+            1024,
+            Duration::from_micros(600),
+            Duration::from_micros(400),
+            false,
+        ),
+        341
+    );
+
+    // Overrun clamps safely to 1 instead of growing exponentially.
+    assert_eq!(
+        next_maintenance_quantum(
+            1024,
+            Duration::from_millis(10),
+            Duration::from_micros(5),
+            false,
+        ),
+        1
+    );
+}
