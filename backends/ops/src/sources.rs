@@ -550,7 +550,7 @@ impl<I, S> KernelCatalog<I, S> {
     /// its staged artifact.
     ///
     /// Evicted device images and staged artifacts are dropped outside the catalog lock so CUDA
-    /// driver unloads (`cuLibraryUnload` / `dlclose`) never contend with concurrent lookups.
+    /// driver unloads (`cuLibraryUnload`) and handle closes never contend with concurrent lookups.
     /// Returns the number of device images unloaded.
     pub fn reclaim_unused(&self, exceeded: bool, max_evict: Option<usize>) -> usize {
         let (dropped_images, dropped_staged) = {
