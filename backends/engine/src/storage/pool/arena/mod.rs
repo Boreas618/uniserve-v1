@@ -655,14 +655,15 @@ impl Arena {
     }
 
     /// Base-private `Lease<ReadWrite>` into `ImmutableArena`'s writable alias (`immut_rw`) for
-    /// `[kernel_offset, kernel_offset + bytes)`.
+    /// `[kernel_offset, kernel_offset + bytes)`, tracked by [`Extent`] so `wait_ro_returned`
+    /// observes every in-flight host-to-RO copy, block clear, and publish before VMM unmap.
     pub(crate) fn write_lease_at(
         &self,
         kernel_offset: u64,
         bytes: u64,
     ) -> Result<Lease<ReadWrite>> {
-        let device = self.device()?;
-        device.storage.write_lease_at(kernel_offset, bytes)
+        let _ = self.device()?;
+        self.extent.write_lease_at(kernel_offset, bytes)
     }
 
     /// Validates an `ImmutableArena`-relative range and returns its unified kernel VA offset.

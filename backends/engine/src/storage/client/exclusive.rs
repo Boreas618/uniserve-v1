@@ -5,8 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::os::fd::OwnedFd;
 use std::sync::{Arc, Weak};
 
-use platform::reclaim::Completion;
-use platform::{Background, DeviceId, Protection};
+use platform::{Background, DeviceId, PendingRelease, Protection, StreamFence};
 use service::lock;
 use storage::protocol::Sharing;
 use storage::{Key, Location, Mode, Scope, StorageRecord};
@@ -435,8 +434,9 @@ impl ExclusiveStorage for StorageClient {
         config: &SegmentedConfig<'_>,
         storage: &Storage,
         segments: &[usize],
+        fence: &StreamFence,
     ) -> Result<()> {
-        self.release_many(background, &[(config, storage)], segments)
+        self.release_many(background, &[(config, storage)], segments, fence)
     }
 
     fn release_segments_with_keys(
@@ -446,6 +446,7 @@ impl ExclusiveStorage for StorageClient {
         storage: &Storage,
         segments: &[usize],
         key_parts: &[usize],
+        fence: &StreamFence,
     ) -> Result<()> {
         if segments.is_empty() && key_parts.is_empty() {
             return Ok(());
@@ -463,21 +464,24 @@ impl ExclusiveStorage for StorageClient {
         }
 
         let unmapped = std::time::Instant::now();
-        let returned = if segments.is_empty() {
-            Completion::done()
+        let pending_keys = if segments.is_empty() {
+            PendingRelease::ready(given)
         } else {
-            // `Storage::release_segments` detaches every retiring segment from
-            // `DeviceBufferRegistry` and drains all active in-process `LocalCopy` leases BEFORE
-            // executing `cuMemUnmap`.
-            storage.release_segments(background, segments)?
+            // `Storage::prepare_unmap` verifies `fence`, detaches every retiring segment from
+            // `DeviceBufferRegistry`, and drains all active in-process `LocalCopy` leases BEFORE
+            // `Storage::release_segments` executes `cuMemUnmap`.
+            let permit = storage.prepare_unmap(segments.to_vec(), true, fence)?;
+            storage
+                .release_segments(background, permit)?
+                .with_payload(given)
         };
         let unmapping = unmapped.elapsed();
 
         // The Storage Server frees a part once its last retention ends and admits the requests
-        // waiting for those bytes: this process's handles of the parts are back at the driver
-        // before the retentions end.
+        // waiting for those bytes: `PendingRelease<BTreeSet<Key>>` withholds `given` at compile
+        // time until `cuMemRelease` completes on `cuda-reclaim` and private accounting flushes.
         let releasing = std::time::Instant::now();
-        await_returned(background, [returned])?;
+        let given = await_returned(background, pending_keys)?;
         let release_ms = releasing.elapsed().as_millis() as u64;
 
         let retaining = std::time::Instant::now();
@@ -513,6 +517,7 @@ impl ExclusiveStorage for StorageClient {
         background: &Background,
         releases: &[(&SegmentedConfig<'_>, &Storage)],
         segments: &[usize],
+        fence: &StreamFence,
     ) -> Result<()> {
         if releases.is_empty() || segments.is_empty() {
             return Ok(());
@@ -537,14 +542,15 @@ impl ExclusiveStorage for StorageClient {
         for &(_, storage) in releases {
             let unmapped = std::time::Instant::now();
             // Detaches segment registrations and drains active `LocalCopy` leases BEFORE unmap.
-            returned.push(storage.release_segments(background, segments)?);
+            let permit = storage.prepare_unmap(segments.to_vec(), true, fence)?;
+            returned.push(storage.release_segments(background, permit)?);
             unmapping += unmapped.elapsed();
         }
 
-        // As in `release_segments_with_keys`: the driver has every plane's handles back before
-        // the Storage Server hears that the retentions ended.
+        // As in `release_segments_with_keys`: `PendingRelease::combine` withholds `given` until
+        // every plane's `cuMemRelease` has completed on `cuda-reclaim`.
         let releasing = std::time::Instant::now();
-        await_returned(background, returned)?;
+        let given = await_returned(background, PendingRelease::combine(returned, given))?;
         let release_ms = releasing.elapsed().as_millis() as u64;
 
         let retaining = std::time::Instant::now();
@@ -599,7 +605,14 @@ impl ExclusiveStorage for StorageClient {
                 storage.create_segment_local_pooled(background, part_idx, self.inner.epoch, length)
             },
             |storage, parts| {
-                let _ = storage.release_segments(background, &parts);
+                if let Some(device) = storage.device() {
+                    let unexposed = StreamFence::unexposed(device);
+                    if let Ok(permit) = storage.prepare_unmap(parts, true, &unexposed)
+                        && let Ok(pending) = storage.release_segments(background, permit)
+                    {
+                        pending.into_detached();
+                    }
+                }
             },
         )?;
 

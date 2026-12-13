@@ -171,17 +171,18 @@ impl KvStorage {
         self.in_flight_work.drain(..).collect()
     }
 
-    /// Detaches pending GPU events and returns the [`Extent`] drain target for an active
+    /// Detaches all pending GPU events and returns the [`Extent`] drain target for an active
     /// dual-arena retire so the caller can await GPU event completion and [`Extent`]'s condvar
     /// outside `Mutex<KvStorage>` without polling or `thread::sleep`.
+    ///
+    /// Always drains `self.in_flight_work` unconditionally (for every `RetireKind`, including
+    /// `Park(Mutable)`), because `cleared_rw` fills and `copy_states` targeting `MutableArena`
+    /// hold live `Extent` launch leases inside `in_flight_work` that must complete and drop
+    /// before `Extent::wait_returned` can finish.
     pub(crate) fn take_dual_retire_drain(&mut self) -> Result<DualRetireDrain> {
         self.reclaim_work()?;
         let (extent, target_bytes, wait_ro, needs_publish) = self.arena.retire_drain_target()?;
-        let pending = if needs_publish {
-            self.in_flight_work.drain(..).collect()
-        } else {
-            Vec::new()
-        };
+        let pending = self.in_flight_work.drain(..).collect();
         Ok((pending, extent, target_bytes, wait_ro, needs_publish))
     }
 

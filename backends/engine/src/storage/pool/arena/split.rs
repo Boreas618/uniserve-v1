@@ -12,8 +12,9 @@ use hlse_core::dual_pool::{
     DualPool, DualPoolInput, SegmentRange, StepChunks, StepChunksInput, StepChunksOutput, Subregion,
 };
 use hlse_core::machine::Machine;
-use platform::reclaim::Completion;
-use platform::{Background, DeviceId, Event, SegmentKind, Stream};
+use platform::{
+    Background, Completed, DeviceId, Event, PendingRelease, SegmentKind, Stream, StreamFence,
+};
 use proto::config::WriteProtection;
 use service::lock;
 
@@ -21,7 +22,7 @@ use super::dual::DualShell;
 use super::extent::Extent;
 use super::{ARENA, ArenaProtection, SPARES, Segments};
 use crate::error::{Error, Result};
-use crate::storage::allocation::{Storage, await_returned};
+use crate::storage::allocation::{PreparedUnmap, Storage, await_returned};
 use crate::storage::exclusive::{
     CachePlaneRun, CacheSegment, ExclusiveStorage, SegmentPart, SegmentedConfig,
 };
@@ -159,8 +160,11 @@ impl SplitRelease {
         owner: &dyn ExclusiveStorage,
     ) -> Result<()> {
         let began = std::time::Instant::now();
+        let mut last_completed: Option<Event<Completed>> = None;
         let prepared: Vec<CommittedSubregionRelease> = loop {
-            self.drain_outside_lock()?;
+            if let Some(completed) = self.drain_outside_lock()? {
+                last_completed = Some(completed);
+            }
             let mut guard = lock(cache);
             if !guard.in_flight_work_empty() {
                 let extra = guard.take_in_flight_work();
@@ -178,30 +182,46 @@ impl SplitRelease {
             }
         };
 
+        // Construct a verified `StreamFence` for every subregion target (reusing the awaited
+        // worker/in-flight completion when present, or fencing all streams of the target device).
+        let mut fences = Vec::with_capacity(prepared.len());
+        for op in &prepared {
+            let fence = match &last_completed {
+                Some(completed) => StreamFence::from_completed(op.target.device, completed),
+                None => StreamFence::fence_device(background, op.target.device)?,
+            };
+            fences.push(fence);
+        }
+
         // Pre-drain ALL active `LocalCopy` buffer leases BEFORE mutating any VMM mapping or
         // committing `DualPoolInput::Detach`: if an active copy is cancelled here, ZERO physical
         // segments have been unmapped and `SplitRelease::drop` rolls back shrunk extents cleanly.
-        for op in &prepared {
-            if let ReleaseMode::Dual {
+        let mut park_permits: Vec<Option<PreparedUnmap<'_>>> = Vec::with_capacity(prepared.len());
+        for (op, fence) in prepared.iter().zip(&fences) {
+            let park_permit = if let ReleaseMode::Dual {
                 park_tail: Some((start, count, _)),
                 ..
             } = op.mode
             {
-                let range_indices: Vec<usize> = (start..start + count).collect();
-                op.target
-                    .storage
-                    .prepare_unmap_segments(&range_indices, false)?;
-            }
+                Some(
+                    op.target
+                        .storage
+                        .prepare_unmap_range(start, count, false, fence)?,
+                )
+            } else {
+                None
+            };
             if !op.mapped_segments.is_empty() {
                 let segs: Vec<usize> = op.mapped_segments.iter().map(|&(idx, _)| idx).collect();
-                op.target.storage.prepare_unmap_segments(&segs, true)?;
+                let _pre_drained = op.target.storage.prepare_unmap(segs, true, fence)?;
             }
+            park_permits.push(park_permit);
         }
 
         // Execute and commit one subregion at a time so each subregion stages `BeginDetach`
         // before VMM mutations and reconciles in place via `ReconcileDetach` from observed
         // `DualMapping` state on any mid-VMM or Storage Server failure.
-        for op in &prepared {
+        for ((op, fence), park_permit) in prepared.iter().zip(&fences).zip(park_permits) {
             {
                 let mut guard = lock(cache);
                 if let Err(error) =
@@ -212,7 +232,7 @@ impl SplitRelease {
                     return Err(error);
                 }
             }
-            match execute_single_release(background, op, owner, began) {
+            match execute_single_release(background, op, fence, park_permit, owner, began) {
                 Ok(()) => {
                     let mut guard = lock(cache);
                     if let Err(error) =
@@ -246,15 +266,16 @@ impl SplitRelease {
         Ok(())
     }
 
-    fn drain_outside_lock(&self) -> Result<()> {
+    fn drain_outside_lock(&self) -> Result<Option<Event<Completed>>> {
         let pending = std::mem::take(
             &mut *self
                 .pending_work
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner),
         );
+        let mut last_completed = None;
         for work in pending {
-            work.wait()?;
+            last_completed = Some(work.wait()?);
         }
         for entry in &self.planned {
             if entry.wait.wait_ro {
@@ -263,17 +284,19 @@ impl SplitRelease {
                 entry.wait.extent.wait_returned(entry.wait.held)?;
             }
         }
-        Ok(())
+        Ok(last_completed)
     }
 }
 
 fn execute_single_release(
     background: &Background,
     op: &CommittedSubregionRelease,
+    fence: &StreamFence,
+    park_permit: Option<PreparedUnmap<'_>>,
     owner: &dyn ExclusiveStorage,
     began: std::time::Instant,
 ) -> Result<()> {
-    let mut parked_returned = Completion::done();
+    let mut parked_returned = PendingRelease::ready(0usize);
     let (parked_count, parked_back) = match &op.mode {
         ReleaseMode::Single => (0usize, 0usize),
         ReleaseMode::Dual {
@@ -282,18 +305,25 @@ fn execute_single_release(
         } => {
             // Step 1 (matching `DualPool::detach`): release subregion-owned parked handles first.
             if !release_parked_indices.is_empty() {
-                (_, parked_returned) = op
+                parked_returned = op
                     .target
                     .storage
                     .release_parked_indices(release_parked_indices)?;
             }
             // Step 2: park borrowed peer tail handles back into `DualMapping::parked` in one
-            // batched VMM call (`LocalCopy` leases already drained before Step 1).
+            // batched VMM call (`LocalCopy` leases already drained via `park_permit` before Step 1).
             let mut parked_back = 0usize;
             if let Some((start, count, park_front)) = *park_tail {
+                let permit = match park_permit {
+                    Some(permit) => permit,
+                    None => op
+                        .target
+                        .storage
+                        .prepare_unmap_range(start, count, false, fence)?,
+                };
                 op.target
                     .storage
-                    .park_range(background, start, count, park_front, true)?;
+                    .park_range(background, permit, park_front, true)?;
                 parked_back = count;
             }
             (release_parked_indices.len(), parked_back)
@@ -301,7 +331,7 @@ fn execute_single_release(
     };
     // The parked handles are back at the driver before their keys leave the Storage Server in
     // Step 3 and before the caller reports this give-back.
-    await_returned(background, [parked_returned])?;
+    let _ = await_returned(background, parked_returned)?;
 
     // Step 3: unmap subregion-owned mapped tail segments and drop all corresponding Storage
     // Server keys (both parked-only and mapped) in one coalesced VMM + retention update.
@@ -316,7 +346,14 @@ fn execute_single_release(
                 keys.push(key_idx);
             }
         }
-        owner.release_segments_with_keys(background, &config, &op.target.storage, &segs, &keys)?;
+        owner.release_segments_with_keys(
+            background,
+            &config,
+            &op.target.storage,
+            &segs,
+            &keys,
+            fence,
+        )?;
     }
 
     tracing::info!(
@@ -401,6 +438,9 @@ impl SplitRestore {
         owner.restore_segments(background, &config, &self.target.storage, &self.indices)?;
 
         if let Some(park_front) = park_into_free {
+            // Freshly restored segments are parked before being exposed to any GPU stream, page
+            // table, or `LocalCopy` reader.
+            let unexposed = StreamFence::unexposed(self.target.device);
             let mut runs: Vec<(usize, usize)> = Vec::new();
             for &index in &self.indices {
                 match runs.last_mut() {
@@ -417,9 +457,13 @@ impl SplitRestore {
             let mut parked = 0usize;
             let park_res: Result<()> = (|| {
                 for &(start, len) in &runs {
+                    let permit = self
+                        .target
+                        .storage
+                        .prepare_unmap_range(start, len, false, &unexposed)?;
                     self.target
                         .storage
-                        .park_range(background, start, len, park_front, park_front)?;
+                        .park_range(background, permit, park_front, park_front)?;
                     parked += len;
                 }
                 Ok(())
@@ -432,14 +476,18 @@ impl SplitRestore {
                         .target
                         .storage
                         .release_parked(parked, park_front)
-                        .and_then(|(_, returned)| await_returned(background, [returned]))
+                        .and_then(|returned| await_returned(background, returned).map(drop))
                 {
                     fatal |= undo.is_partial_unmap();
                     undo_errors.push(format!("release_parked({parked}): {undo}"));
                 }
-                if let Err(undo) =
-                    owner.release_segments(background, &config, &self.target.storage, &self.indices)
-                {
+                if let Err(undo) = owner.release_segments(
+                    background,
+                    &config,
+                    &self.target.storage,
+                    &self.indices,
+                    &unexposed,
+                ) {
                     fatal |= undo.is_partial_unmap();
                     undo_errors.push(format!("release_segments: {undo}"));
                 }
@@ -483,9 +531,28 @@ impl SplitRestore {
             Ok(())
         })();
         if let Err(error) = zero_res {
-            if let Err(undo) =
-                owner.release_segments(background, &config, &self.target.storage, &self.indices)
-            {
+            // Synchronize `stream` into a `StreamFence` BEFORE rolling back any restored segments
+            // so earlier `fill_u8` commands on `stream` cannot race `cuMemUnmap` / `cuMemRelease`.
+            // If synchronization itself fails (device fault), refuse to unmap over live stream work.
+            let rollback_fence = match StreamFence::synchronize_stream(background, stream) {
+                Ok(fence) => fence,
+                Err(sync_err) => {
+                    return Err(crate::error::rollback_error(
+                        true,
+                        format!(
+                            "a wake failed ({error}), and fencing the zeroing stream before \
+                             rollback failed too ({sync_err}); refusing unmap over live stream work"
+                        ),
+                    ));
+                }
+            };
+            if let Err(undo) = owner.release_segments(
+                background,
+                &config,
+                &self.target.storage,
+                &self.indices,
+                &rollback_fence,
+            ) {
                 return Err(crate::error::rollback_error(
                     error.is_partial_unmap() || undo.is_partial_unmap(),
                     format!(
@@ -516,16 +583,25 @@ impl SplitRestore {
         owner: &dyn ExclusiveStorage,
     ) -> Result<()> {
         let config = self.target.segmented_config();
+        // `Self::run` already awaited `filled.wait()` (or parked without exposing any stream),
+        // and `commit_wake` never published these segments to any runner or page table.
+        let unexposed = StreamFence::unexposed(self.target.device);
         if let Some(park_front) = self.parked() {
             // The handles created for the restore are back at the driver before their keys
             // leave the Storage Server below.
-            let (_, returned) = self
+            let returned = self
                 .target
                 .storage
                 .release_parked(self.indices.len(), park_front)?;
-            await_returned(background, [returned])?;
+            let _ = await_returned(background, returned)?;
         }
-        owner.release_segments(background, &config, &self.target.storage, &self.indices)
+        owner.release_segments(
+            background,
+            &config,
+            &self.target.storage,
+            &self.indices,
+            &unexposed,
+        )
     }
 
     /// Rolls back a subset of directly imported segment indices (e.g. when
@@ -540,7 +616,14 @@ impl SplitRestore {
             return Ok(());
         }
         let config = self.target.segmented_config();
-        owner.release_segments(background, &config, &self.target.storage, indices)
+        let unexposed = StreamFence::unexposed(self.target.device);
+        owner.release_segments(
+            background,
+            &config,
+            &self.target.storage,
+            indices,
+            &unexposed,
+        )
     }
 
     /// Zero-copy imports existing retained predecessor segments in `[from, count)` without
@@ -798,7 +881,11 @@ impl StepGrowHandle {
     /// (`running == 0 && in_flight == 0` and worker stream drained) before calling. Any blocking
     /// wait on [`Extent::wait_all_returned`] executes strictly outside `state.gate` and aborts
     /// immediately if the current epoch cancels.
-    pub(crate) fn release_all(&self, background: &Background) -> Result<(usize, u64)> {
+    pub(crate) fn release_all(
+        &self,
+        background: &Background,
+        fence: &StreamFence,
+    ) -> Result<(usize, u64)> {
         let _releasing = StepChunksGuard::enter(
             &self.state,
             StepChunksInput::EnterRelease,
@@ -843,14 +930,17 @@ impl StepGrowHandle {
             }
             self.state.clear_mapped();
 
-            let mut returned = Completion::done();
+            let mut returned = PendingRelease::ready(());
             if let Some(storage) = &self.storage {
                 let indices: Vec<usize> = chunks_to_release
                     .iter()
                     .map(|&i| self.part_start + i)
                     .collect();
-                match storage.release_segments(background, &indices) {
-                    Ok(completion) => returned = completion,
+                let released = storage
+                    .prepare_unmap(indices, true, fence)
+                    .and_then(|permit| storage.release_segments(background, permit));
+                match released {
+                    Ok(pending) => returned = pending,
                     Err(error) => {
                         // Expose only the contiguous leading mapped prefix to `Extent::step_end`
                         // so kernels can never fault on an unmapped lower chunk; any non-prefix
@@ -873,7 +963,7 @@ impl StepGrowHandle {
             // the driver has the chunks back and the ledger has lowered their reservations
             // before this returns. The wait runs outside `state.gate`.
             drop(guard);
-            await_returned(background, [returned])?;
+            await_returned(background, returned)?;
 
             let released_chunks = chunks_to_release.len();
             tracing::info!(

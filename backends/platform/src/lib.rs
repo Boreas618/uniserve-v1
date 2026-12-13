@@ -104,8 +104,9 @@ pub use memory::pinned::{PinnedBuffer, PinnedReservation, reserve_pinned};
 pub use memory::pool::{Budget, PoolKind};
 pub use memory::private;
 pub use memory::vmm::{
-    DualMapping, DualParkCommit, DualView, HandleType, LocalAllocation, PhysicalAllocation,
-    Protection, ReleasedSegments, SegmentKind, ShareableHandle, created_bytes,
+    DualMapping, DualParkCommit, DualView, HandleType, LocalAllocation, PendingRelease,
+    PhysicalAllocation, Protection, ReleasedSegments, SegmentKind, ShareableHandle, StreamFence,
+    created_bytes,
 };
 pub use nccl::{Communicator, DataType, SymmetricHeap, SymmetricWindow, UniqueId};
 pub use nvml::{
@@ -168,5 +169,7 @@ mod tests {
         shared::<runtime::MockRuntime>();
         movable::<nccl::Communicator>();
         movable::<runtime::CopyTicket>();
+        movable::<StreamFence>();
+        movable::<PendingRelease<()>>();
     }
 }
