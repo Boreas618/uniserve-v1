@@ -6,7 +6,7 @@ use hlse_core::machine::Machine;
 use hlse_core::replay::{JsonValue, ReplayDriver, StepAction, TraceReplay, TraceStep};
 use hlse_core::storage::{
     BlockState, Cause, Class, Completion, Context, GroupId, Lender, Medium, Open, OwnerId, Page,
-    Region, Request, RequestId, Stamps, TransportCode, VERSIONS,
+    REPOINT, Region, Request, RequestId, Stamps, TransportCode, VERSIONS,
 };
 
 const UNIT_BYTES: u64 = 4096;
@@ -466,9 +466,12 @@ impl Driver {
                 context: Some(Context::Appended { positions: 1 }),
                 pages: vec![(UNIT_BYTES, UNIT_BYTES)],
             };
+            // `KvCore.tla` models R4 private duplicate retention on duplicate commits rather than
+            // zero-copy `Completion::Repoint` (`REPOINT` = 25); negotiate `REPOINT - 1` so the
+            // pool executes the exact R4 duplicate-retention contract the model specifies.
             let open = Open {
                 oldest: VERSIONS.oldest(),
-                newest: Some(VERSIONS.newest()),
+                newest: Some(REPOINT - 1),
                 epoch: epoch_to_num[ep],
                 trial: trial.contains(ep),
                 regions: regions.clone(),
