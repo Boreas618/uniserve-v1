@@ -6336,6 +6336,61 @@ fn a_transferred_lend_is_imported_by_sibling_sessions_of_same_epoch_and_rehomes_
     assert_eq!(fixture.free(HOST), host_before);
 }
 
+/// A host-resident lend transferred to a local importing session can still be borrowed across
+/// hosts by a remote peer after the lender closes: the peer receives the recorded lender memory
+/// and live host blocks, its independent borrow keeps those blocks alive even if the local
+/// importing session closes, and releasing both borrows reclaims every host unit cleanly.
+#[test]
+fn a_transferred_lend_is_borrowed_by_a_remote_peer_and_survives_importer_close() {
+    const PEER: u64 = 77;
+
+    let setup = || {
+        let (mut fixture, host_before) = swapped_lend_and_importer();
+        assert!(fixture.pool.transfer_lend(SERVING, OwnerId(1), IMPORTER));
+        fixture.pool.end(SERVING);
+        fixture.checked();
+        (fixture, host_before)
+    };
+
+    // Case 1: peer borrows transferred lend, then local importer closes while peer still holds it.
+    let (mut fixture, host_before) = setup();
+    let (memory, blocks) = fixture
+        .pool
+        .borrow(PEER, SERVING, OwnerId(1))
+        .expect("peer borrow of a transferred lend must succeed after lender closes");
+    assert_eq!(memory, "prefill");
+    assert_eq!(blocks.len(), 2);
+    assert!(blocks.iter().all(|(class, _, pages)| {
+        *class == KV
+            && pages
+                .iter()
+                .all(|(region, ..)| region == fixture.pool.region_name(HOST))
+    }));
+    fixture.checked();
+
+    // Closing IMPORTER ends the local transfer borrow, but PEER's borrow keeps host blocks alive.
+    fixture.pool.end(IMPORTER);
+    fixture.checked();
+    assert!(!fixture.pool.has_transfer(SERVING, OwnerId(1)));
+    assert_eq!(fixture.free(HOST), host_before - 2);
+
+    // Releasing PEER's borrow reclaims every host unit.
+    assert!(fixture.pool.release_borrows(PEER, (SERVING, OwnerId(1))));
+    fixture.checked();
+    assert_eq!(fixture.free(HOST), host_before);
+    assert!(fixture.pool.borrow(PEER, SERVING, OwnerId(1)).is_none());
+
+    // Case 2: normal cross-host Return (`release_borrows` + `return_lend` / `ReturnTransfer`).
+    let (mut fixture, host_before) = setup();
+    assert!(fixture.pool.borrow(PEER, SERVING, OwnerId(1)).is_some());
+    assert!(fixture.pool.release_borrows(PEER, (SERVING, OwnerId(1))));
+    assert!(fixture.pool.return_lend(SERVING, OwnerId(1)));
+    fixture.checked();
+    assert!(!fixture.pool.has_transfer(SERVING, OwnerId(1)));
+    assert_eq!(fixture.free(HOST), host_before);
+    assert!(fixture.pool.borrow(PEER, SERVING, OwnerId(1)).is_none());
+}
+
 /// State of a prefill/decode pool immediately before the prefill workers end a move whose
 /// block a decode import is copying from its old place.
 struct MoveUnderImport {

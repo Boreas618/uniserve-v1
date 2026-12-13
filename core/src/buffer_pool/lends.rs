@@ -1998,8 +1998,10 @@ impl BufferPool {
     /// Storage Server that imports them, until it returns the lend ([`Self::release_borrows`])
     /// or, once its connection closed ([`Self::borrower_gone`]), until the revocation of what
     /// may still read them is answered ([`Self::revoked`]); a held block is a holder like any
-    /// other (R2). Returns the blocks and the memory their group addresses; `None` when no such
-    /// lend stands, or for a peer numbered at or above [`REVOKING`].
+    /// other (R2). Covers both standing lends and host-resident lends transferred to a local
+    /// importing session ([`Self::transfer_lend`]). Returns the blocks and the memory their
+    /// group addresses; `None` when no such lend or transfer stands, or for a peer numbered at
+    /// or above [`REVOKING`].
     pub(crate) fn borrow(&mut self, peer: u64, client: ClientId, owner: OwnerId) -> (res: Option<LentBlocks>)
         requires
             old(self).inv(),
@@ -2034,8 +2036,22 @@ impl BufferPool {
         if peer >= REVOKING {
             return None;
         }
-        let (memory, blocks) = match self.lent_blocks(client, owner) {
-            Some(pair) => pair,
+        // Peer borrows (`peer & TRANSFERRED == 0`) read both standing lends and host-resident
+        // lends transferred to a local importing session, whereas `transfer_lend` itself
+        // (`peer & TRANSFERRED != 0`) only transfers a standing lend.
+        let (mem_name, blocks) = match self.lent_blocks(client, owner) {
+            Some((memory, blocks)) => {
+                let mem_name = if (memory as usize) < self.topology.memories.len() {
+                    self.topology.memories[memory as usize].0.as_str().to_owned()
+                } else {
+                    String::new()
+                };
+                (mem_name, blocks)
+            }
+            None if peer & TRANSFERRED == 0 => match self.transferred_borrow_blocks(client, owner) {
+                Some(pair) => pair,
+                None => return None,
+            },
             None => return None,
         };
         let mut held: Vec<BlockId> = Vec::with_capacity(blocks.len());
@@ -2235,11 +2251,6 @@ impl BufferPool {
             stated.push((class, position, self.named_pages(block_id)));
             j = j + 1;
         }
-        let mem_name = if (memory as usize) < self.topology.memories.len() {
-            self.topology.memories[memory as usize].0.as_str().to_owned()
-        } else {
-            String::new()
-        };
         Some((mem_name, stated))
     }
 
@@ -2651,11 +2662,18 @@ impl BufferPool {
         found
     }
 
-    /// The blocks of the lend of `client`'s `owner` transferred to the session `to`, by class and
-    /// position as the lender's tables held them; `None` when no such transfer stands.
-    fn transferred_blocks(&self, to: ClientId, client: ClientId, owner: OwnerId) -> (res: Option<Vec<LentBlock>>)
+    /// Collects the live host blocks of the standing transfer record at `index` in
+    /// `self.handoffs.transfers`, paired with their recorded `(class, position, shareable)`
+    /// metadata.
+    fn collect_transfer_blocks(
+        &self,
+        index: usize,
+        client: ClientId,
+        owner: OwnerId,
+    ) -> (res: Option<Vec<LentBlock>>)
         requires
             self.inv(),
+            index < self.handoffs.transfers@.len(),
         ensures
             match res {
                 Some(blks) => forall|i: int| 0 <= i < blks@.len() ==>
@@ -2664,13 +2682,7 @@ impl BufferPool {
                 None => true,
             },
     {
-        let transfer = match self.transfer_index((client, owner)) {
-            Some(index) => &self.handoffs.transfers[index].1,
-            None => return None,
-        };
-        if !self.same_session_epoch(transfer.to, to) {
-            return None;
-        }
+        let transfer = &self.handoffs.transfers[index].1;
         let held = match self.handoffs.borrows.get(&(TRANSFERRED | (transfer.to as u64), client, owner)) {
             Some(held) => held,
             None => return None,
@@ -2700,6 +2712,58 @@ impl BufferPool {
             i = i + 1;
         }
         Some(blocks)
+    }
+
+    /// The blocks of the lend of `client`'s `owner` transferred to the session `to`, by class and
+    /// position as the lender's tables held them; `None` when no such transfer stands.
+    fn transferred_blocks(&self, to: ClientId, client: ClientId, owner: OwnerId) -> (res: Option<Vec<LentBlock>>)
+        requires
+            self.inv(),
+        ensures
+            match res {
+                Some(blks) => forall|i: int| 0 <= i < blks@.len() ==>
+                    (#[trigger] blks@[i].2 as int) < self.store.blocks@.len()
+                    && self.store.blocks@[blks@[i].2 as int].is_some(),
+                None => true,
+            },
+    {
+        let index = match self.transfer_index((client, owner)) {
+            Some(index) => index,
+            None => return None,
+        };
+        if !self.same_session_epoch(self.handoffs.transfers[index].1.to, to) {
+            return None;
+        }
+        self.collect_transfer_blocks(index, client, owner)
+    }
+
+    /// The memory name and live host blocks of a lend of `client`'s `owner` that stands
+    /// transferred to a local importing session, for a peer host borrowing it across hosts.
+    fn transferred_borrow_blocks(
+        &self,
+        client: ClientId,
+        owner: OwnerId,
+    ) -> (res: Option<(String, Vec<LentBlock>)>)
+        requires
+            self.inv(),
+        ensures
+            match res {
+                Some((_, blks)) => forall|i: int| 0 <= i < blks@.len() ==>
+                    (#[trigger] blks@[i].2 as int) < self.store.blocks@.len()
+                    && self.store.blocks@[blks@[i].2 as int].is_some(),
+                None => true,
+            },
+    {
+        let index = match self.transfer_index((client, owner)) {
+            Some(index) => index,
+            None => return None,
+        };
+        let blocks = match self.collect_transfer_blocks(index, client, owner) {
+            Some(blocks) => blocks,
+            None => return None,
+        };
+        let mem_name = self.handoffs.transfers[index].1.lender.memory.as_str().to_owned();
+        Some((mem_name, blocks))
     }
 
     /// Ends the transfer of the lend of `client`'s `owner`: the importing session's borrow of
