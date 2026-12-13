@@ -1100,8 +1100,14 @@ impl Scheduler {
             // A store under way copies the block from its device pages, which the pool keeps
             // until the copy ends: the eviction waits for it.
             if self.tier.storing.contains_key(&key) {
+                if let Some(group_idx) = reclaim.group() {
+                    self.blocks.evicts.record_group(key, group_idx);
+                }
                 self.tier.behind_stores.push(key);
                 return true;
+            }
+            if let Some(group_idx) = reclaim.group() {
+                self.blocks.evicts.record_group(key, group_idx);
             }
             self.blocks.evicts.pending_evicts.push(key);
         }

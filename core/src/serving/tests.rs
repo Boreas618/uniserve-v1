@@ -2439,6 +2439,104 @@ fn set_publishing_false_suppresses_publish_and_snapshots_during_trial() {
     ));
 }
 
+#[test]
+fn resolve_shortage_stall_wakes_stalled_dp_group_while_other_dp_group_is_active() {
+    let mut s = serving_on(2, 2);
+
+    // Admit two requests on group 0 and commit one step for each so both hold positions, then
+    // admit one request on group 1 that stays ready (`!shortage_wait`).
+    for (req_id, home, prompt) in [
+        (RequestId(1), 0usize, vec![1, 2, 3, 4, 5]),
+        (RequestId(2), 0usize, vec![6, 7, 8, 9, 10]),
+        (RequestId(3), 1usize, vec![11, 12, 13, 14, 15]),
+    ] {
+        s.take(Input::Arrived(Arrival {
+            request: req_id,
+            seed: 0,
+            stop: stop(4),
+            context: NewRequest {
+                home,
+                prompt,
+                inputs: Vec::new(),
+                salt: Vec::new(),
+                skip_reading_prefix_cache: true,
+                no_write: false,
+                chain: None,
+            },
+            continues: false,
+            import: None,
+        }));
+        let out = settled(&mut s);
+        let _ = answer_next(&mut s, out, 5);
+    }
+
+    // Commit one step for each request on its own home group so all three hold committed positions
+    // (`n > 0`) and have ready decode work.
+    s.dispatch(|requests, groups| {
+        let mut g_iter = groups.split().into_iter();
+        let (g0, _) = g_iter.next().expect("group 0");
+        let (g1, _) = g_iter.next().expect("group 1");
+        let mut w0 = Vec::new();
+        let mut w1 = Vec::new();
+        for (pick, id) in requests.split() {
+            let n = NonZeroU32::new(5).unwrap();
+            if id == RequestId(3) {
+                w1.push((pick, n));
+            } else {
+                w0.push((pick, n));
+            }
+        }
+        vec![(g0, w0), (g1, w1)]
+    });
+    let out = settled(&mut s);
+    let mut out = place(&mut s, out);
+    let mut ls = launches(&mut out);
+    let launch_a = ls.pop_front().expect("first launch");
+    let launch_b = ls.pop_front().expect("second launch");
+    for launch in [launch_a, launch_b] {
+        let n_rows = launch.rows().len();
+        let toks: Vec<&[Token]> = if n_rows == 2 {
+            vec![&[21], &[22]]
+        } else {
+            vec![&[23]]
+        };
+        let _ = finish(&mut s, launch, &toks);
+    }
+
+    // Park BOTH group 0 requests in `shortage_wait`, leaving group 1's request 3 ready and
+    // unparked.
+    s.take(Input::DeferShortage {
+        request: RequestId(1),
+    });
+    let _ = settled(&mut s);
+    s.take(Input::DeferShortage {
+        request: RequestId(2),
+    });
+    let _ = settled(&mut s);
+    assert!(s.is_shortage_waiting(RequestId(1)));
+    assert!(s.is_shortage_waiting(RequestId(2)));
+    assert!(!s.is_shortage_waiting(RequestId(3)));
+
+    // While group 0 itself is still returning, ResolveShortageStall must NOT wake group 0.
+    s.take(Input::ResolveShortageStall {
+        returning_groups: vec![0, 1],
+    });
+    let _ = settled(&mut s);
+    assert!(s.is_shortage_waiting(RequestId(1)));
+    assert!(s.is_shortage_waiting(RequestId(2)));
+
+    // Once group 0 has nothing returning — even while group 1 is BOTH returning (`&[1]`) AND has
+    // an unparked ready request (`RequestId(3)`) — group 0 MUST wake so relief can preempt a
+    // holder on group 0 instead of deadlocking.
+    s.take(Input::ResolveShortageStall {
+        returning_groups: vec![1],
+    });
+    let _ = settled(&mut s);
+    assert!(!s.is_shortage_waiting(RequestId(1)));
+    assert!(!s.is_shortage_waiting(RequestId(2)));
+    assert!(!s.is_shortage_waiting(RequestId(3)));
+}
+
 // The tests of drains, of requests with inputs, of the host tier and of imports.
 mod drains;
 mod imports;

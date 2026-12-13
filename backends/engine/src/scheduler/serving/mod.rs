@@ -2279,6 +2279,9 @@ impl Scheduler {
                         self.blocks.reserve.kept(key);
                     }
                 }
+                for key in &keys {
+                    self.blocks.evicts.clear_evicted(key);
+                }
                 self.count_evicted(keys.len());
                 if !keys.is_empty() {
                     self.wake_short_imports();
@@ -2300,6 +2303,12 @@ impl Scheduler {
                     for key in asked {
                         if !evicted.contains(key) && kept_seen.insert(*key) {
                             self.blocks.evicts.kept.push(*key);
+                        }
+                    }
+                } else {
+                    for key in asked {
+                        if !evicted.contains(key) {
+                            self.blocks.evicts.clear_evicted(key);
                         }
                     }
                 }
