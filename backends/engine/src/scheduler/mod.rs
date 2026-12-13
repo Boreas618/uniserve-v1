@@ -102,6 +102,16 @@ pub use types::{
     Reservations, StoreLoss, TailState, ceilings,
 };
 
+/// Result of one [`Scheduler::step_with_yield`] turn.
+#[derive(Clone, Copy, Debug, Default)]
+pub(in crate::scheduler) struct StepOutcome {
+    /// Whether this step formed at least one GPU batch.
+    pub(in crate::scheduler) formed: bool,
+    /// Whether online-paced `preempt_yielding` or `readmit` yielded at the step budget with
+    /// immediately actionable requests still waiting for the next step.
+    pub(in crate::scheduler) more_work: bool,
+}
+
 /// Parameters for a cross-replica (`ToEngine::Follow`) streaming KV follow request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FollowRequest {
@@ -859,6 +869,12 @@ impl Scheduler {
         }
     }
 
+    /// Marks queued arrival listings as posted and posts all pending queue-pair requests.
+    pub(in crate::scheduler) fn post_pair(&mut self) -> Result<(), Error> {
+        self.tier.mark_arrival_listings_posted();
+        self.pair.post()
+    }
+
     /// Pumps the queue pair on the starting thread, before [`Scheduler::run`], until `done`
     /// holds, `cancel_fd` / host-slot shutdown fires, `timeout` expires, or the scheduler stops.
     ///
@@ -874,7 +890,7 @@ impl Scheduler {
         let deadline = timeout.and_then(|limit| Instant::now().checked_add(limit));
         loop {
             let seen = self.pair.signals();
-            self.pair.post()?;
+            self.post_pair()?;
             let mut handled = false;
             let mut coalesced = CoalescedCompletions::default();
             while let Some((number, request, completion)) =
@@ -978,12 +994,10 @@ impl Scheduler {
             };
 
             let stall_warn = tracing::enabled!(target: "hlse::stall", tracing::Level::WARN);
-            let stall_cpu =
-                stall_warn && tracing::enabled!(target: "hlse::stall", tracing::Level::DEBUG);
             for message in first.into_iter().chain(inbox.try_iter()) {
                 let kind = message.kind_name();
                 let wall_start = stall_warn.then(Instant::now);
-                let cpu_start = stall_cpu.then(service::thread_cpu_us);
+                let cpu_start = stall_warn.then(service::thread_cpu_us);
                 self.apply(message);
                 if let Some(wall_start) = wall_start {
                     let wall_us =
@@ -1012,8 +1026,8 @@ impl Scheduler {
                 }
             }
             let step_wall = stall_warn.then(Instant::now);
-            let step_cpu = stall_cpu.then(service::thread_cpu_us);
-            let formed = self.step_with_yield(&mut || !inbox.is_empty());
+            let step_cpu = stall_warn.then(service::thread_cpu_us);
+            let outcome = self.step_with_yield(&mut || !inbox.is_empty());
             if let Some(step_wall) = step_wall {
                 let step_wall_us =
                     u64::try_from(step_wall.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -1029,7 +1043,7 @@ impl Scheduler {
                         format_args!(
                             "scheduler={} formed={} running={} waiting={}",
                             self.policy.index,
-                            formed,
+                            outcome.formed,
                             self.requests.len(),
                             self.requests.waiting.len()
                         ),
@@ -1038,7 +1052,8 @@ impl Scheduler {
             }
             let idle_moves = self.has_idle_moves();
             let ready_background = self.has_ready_background();
-            ready = formed
+            ready = outcome.formed
+                || outcome.more_work
                 || idle_moves
                 || ready_background
                 || (!self.control.is_stopped() && !self.pair.arm(self.interest(), self.seen));
@@ -1357,7 +1372,7 @@ impl Scheduler {
 
     /// One step after the messages, which waits for nothing. Returns `true` when it formed a batch.
     pub fn step(&mut self) -> bool {
-        self.step_with_yield(&mut || false)
+        self.step_with_yield(&mut || false).formed
     }
 
     /// One step after the messages with a preemption predicate (`should_yield`) polled between
@@ -1366,9 +1381,9 @@ impl Scheduler {
     pub(in crate::scheduler) fn step_with_yield(
         &mut self,
         should_yield: &mut dyn FnMut() -> bool,
-    ) -> bool {
+    ) -> StepOutcome {
         if self.control.is_stopped() {
-            return false;
+            return StepOutcome::default();
         }
         let step_start = Instant::now();
         let tuning = self.policy.tuning.load_full();
@@ -1401,7 +1416,7 @@ impl Scheduler {
                 }
                 Err(error) => {
                     self.fail(error);
-                    return false;
+                    return StepOutcome::default();
                 }
             };
             let (number, request, completion) = response;
@@ -1440,12 +1455,12 @@ impl Scheduler {
             self.dispatch_or_coalesce(&mut coalesced, number, request, completion);
             spans::completion(number.0, read, applied);
             if self.control.is_stopped() {
-                return false;
+                return StepOutcome::default();
             }
         }
         coalesced.flush(self);
         if self.control.is_stopped() {
-            return false;
+            return StepOutcome::default();
         }
         if saw_hold_shrink_progress {
             self.trigger_hold_shrink(&stalled_resize_arenas);
@@ -1481,14 +1496,18 @@ impl Scheduler {
         }
 
         let submitted = self.submitted();
+        let mut more_work = false;
         self.release_stale_holders();
         if !self.control.is_paused() {
+            let step_budget = self.background_deadline(step_start);
             self.control.take(ControlInput::AdvanceStep);
-            self.preempt_yielding();
+            let more_preempt = self.preempt_yielding(step_budget);
+            more_work |= more_preempt;
             self.start_loads();
             self.admit();
             let picked = self.picks_observed().then(registry::clock::now);
-            let asked = self.dispatch();
+            let (asked, more_dispatch) = self.dispatch_budgeted(step_budget, more_preempt);
+            more_work |= more_dispatch;
             if let Some(start) = picked
                 && asked
             {
@@ -1535,17 +1554,17 @@ impl Scheduler {
         self.flush_evicts();
         self.advance_compact_bounds(halted);
         self.pair.flush(self.executor.as_ref());
-        if let Err(error) = self.pair.post() {
+        if let Err(error) = self.post_pair() {
             self.fail(error);
-            return false;
+            return StepOutcome::default();
         }
         // Online batches and ring postings are now in flight; use any remaining half-step slack
         // for deferred background maintenance (`TailDemand`, `Completion::Listing`, `DemoteUnheld`).
         if self.advance_background(step_start, should_yield) {
             self.pair.flush(self.executor.as_ref());
-            if let Err(error) = self.pair.post() {
+            if let Err(error) = self.post_pair() {
                 self.fail(error);
-                return false;
+                return StepOutcome::default();
             }
         }
         self.reply_at_boundary();
@@ -1561,7 +1580,7 @@ impl Scheduler {
         } else {
             self.publish_stats(now);
         }
-        formed
+        StepOutcome { formed, more_work }
     }
 
     /// The batches submitted to every group so far.

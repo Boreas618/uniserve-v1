@@ -210,6 +210,6 @@ impl Scheduler {
             .into_iter()
             .filter(|request| !waiting.contains(request))
             .collect();
-        self.readmit(replaced);
+        let _ = self.readmit(replaced, None);
     }
 }

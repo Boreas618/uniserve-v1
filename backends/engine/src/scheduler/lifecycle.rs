@@ -159,7 +159,7 @@ impl Scheduler {
                 closed_admission = true;
             }
         }
-        if closed_admission && let Err(error) = self.pair.post() {
+        if closed_admission && let Err(error) = self.post_pair() {
             self.fail(error);
             return;
         }
@@ -579,6 +579,6 @@ impl Scheduler {
             self.obs.send_direct(id, event);
         }
         self.pair.flush(self.executor.as_ref());
-        let _ = self.pair.post();
+        let _ = self.post_pair();
     }
 }
