@@ -10,8 +10,8 @@ use hlse_core::dual_pool::{
 use hlse_core::machine::Machine;
 
 use super::split::{
-    CommittedSubregionRelease, ExtentWait, PlannedSubregionRelease, ReleaseMode, RestoreMode,
-    SegmentTarget, SplitRelease, SplitRestore,
+    CommittedSubregionRelease, ExtentWait, PlannedSubregionRelease, ReleaseMode, RestoreKind,
+    RestoreMode, SegmentTarget, SplitRelease, SplitRestore,
 };
 use super::{Arena, first_unit_of};
 use crate::error::{Error, Result};
@@ -537,12 +537,20 @@ impl Arena {
     }
 
     /// The given-back segments of `subregion` to create again, those before segment `to` (up to
-    /// the subregion's physical share for `None`), for the caller to create outside the cache's
-    /// lock and the worker thread, then [`Self::commit_restore_subregion`].
+    /// the subregion's physical share for `None`), for the caller to create or import outside the
+    /// cache's lock and the worker thread, then [`Self::commit_restore_subregion`].
+    ///
+    /// When `kind == RestoreKind::Create`, the planned `indices` in the returned
+    /// [`SplitRestore`]'s cloned `parts` are tagged with `segments.own_epoch` so fresh
+    /// `Allocate`/`Put` calls never collide with a still-retained predecessor exclusive tensor
+    /// (and rollback releases the newly created own-epoch handles without mutating `self` on
+    /// failure). When `kind == RestoreKind::Import`, the planned `parts` keep their predecessor
+    /// segment epochs so `take_parts` maps the predecessor's existing tensors zero-copy.
     pub(crate) fn prepare_restore_subregion(
         &self,
         subregion: Option<Subregion>,
         to: Option<u32>,
+        kind: RestoreKind,
     ) -> Result<Option<SplitRestore>> {
         let device = self.device()?;
         let Some(segments) = device.segments.as_ref() else {
@@ -622,14 +630,28 @@ impl Arena {
             }
         };
 
+        let mut parts = segments.parts.clone();
+        if kind == RestoreKind::Create {
+            for &part_idx in &indices {
+                let part = parts.get_mut(part_idx).ok_or_else(|| {
+                    Error::Invariant(format!(
+                        "planned restore part index {part_idx} exceeds part table length {}",
+                        segments.parts.len()
+                    ))
+                })?;
+                part.segment.epoch = segments.own_epoch;
+            }
+        }
+
         Ok(Some(SplitRestore {
             target: SegmentTarget {
                 device: device.device,
                 peers: device.peers.clone(),
-                parts: segments.parts.clone(),
+                parts,
                 storage: Arc::clone(&device.storage),
             },
             mode,
+            kind,
             indices,
             from,
             count,
@@ -640,6 +662,12 @@ impl Arena {
     /// Records the segments restored by [`SplitRestore`] into [`DualPool`] (or single-arena
     /// `released_from`): the extent grows only once they are mapped again.
     ///
+    /// When `kind == RestoreKind::Create`, updates the committed segment metadata (`dual.meta`,
+    /// `segments.parts`, and `segments.segments` for `Immutable`/single arenas) to `own_epoch`
+    /// only after [`DualPool`]/[`SegmentRange`] accepts the commit so subsequent grants and
+    /// releases match the own-epoch tensors actually allocated on the Storage Server. When
+    /// `kind == RestoreKind::Import`, preserves each imported segment's predecessor epoch.
+    ///
     /// Fails cleanly without mutating [`DualPool`] or `meta` whenever any restored `slot` lacks
     /// authoritative segment metadata (never clamping indices or fabricating `1` unit) or
     /// [`DualPool`] refuses `AllocateParked`/`Restore`.
@@ -649,6 +677,7 @@ impl Arena {
         held: u32,
         parked: Option<bool>,
         part_indices: Option<&[usize]>,
+        kind: RestoreKind,
     ) -> Result<()> {
         let Some(device) = self.device.as_mut() else {
             return Err(Error::State(
@@ -662,7 +691,9 @@ impl Arena {
         };
 
         let own_epoch = segments.own_epoch;
+        let parts_len = segments.parts.len();
         let all_ro = &segments.segments;
+        let mut retagged_parts: Vec<(usize, Option<usize>)> = Vec::new();
         match (&mut segments.dual, subregion) {
             (Some(dual), Some(sub)) => {
                 let owned = dual.pool.owned_count(sub) as u32;
@@ -696,6 +727,12 @@ impl Arena {
                     // or stepping `DualPool`.
                     let mut validated = Vec::with_capacity(resolved.len());
                     for part_index in resolved {
+                        if part_index >= parts_len {
+                            return Err(Error::Invariant(format!(
+                                "restored part index {part_index} exceeds part table length \
+                                 {parts_len}"
+                            )));
+                        }
                         let slot = part_index.checked_sub(base_idx).ok_or_else(|| {
                             Error::Invariant(format!(
                                 "restored part index {part_index} precedes {sub:?} base {base_idx}"
@@ -709,7 +746,17 @@ impl Arena {
                             ))
                         })?;
                         let (seg, run) = match sub {
-                            Subregion::Immutable => (base_seg, device.runs.get(slot).cloned()),
+                            Subregion::Immutable => {
+                                let seg = if kind == RestoreKind::Create {
+                                    CacheSegment {
+                                        epoch: own_epoch,
+                                        ..base_seg
+                                    }
+                                } else {
+                                    base_seg
+                                };
+                                (seg, device.runs.get(slot).cloned())
+                            }
                             Subregion::Mutable => (
                                 CacheSegment {
                                     epoch: own_epoch,
@@ -723,6 +770,10 @@ impl Arena {
                                 device.runs_rw.get(slot).cloned(),
                             ),
                         };
+                        if kind == RestoreKind::Create {
+                            let seg_slot = matches!(sub, Subregion::Immutable).then_some(slot);
+                            retagged_parts.push((part_index, seg_slot));
+                        }
                         validated.push((part_index, seg, run));
                     }
 
@@ -818,10 +869,28 @@ impl Arena {
                         segments.count()
                     )));
                 }
+                if (held as usize) > parts_len {
+                    return Err(Error::Invariant(format!(
+                        "single-arena commit_restore held {held} exceeds part table length \
+                         {parts_len}"
+                    )));
+                }
+                let prev_mapped = segments.range.mapped();
                 segments
                     .range
                     .take(SegmentRangeInput::Restore { up_to: held });
                 let _ = segments.range.next();
+                if kind == RestoreKind::Create {
+                    for idx in (prev_mapped as usize)..(held as usize) {
+                        retagged_parts.push((idx, Some(idx)));
+                    }
+                }
+            }
+        }
+        for (part_idx, seg_slot) in retagged_parts {
+            segments.parts[part_idx].segment.epoch = own_epoch;
+            if let Some(slot) = seg_slot {
+                segments.segments[slot].epoch = own_epoch;
             }
         }
         self.sync_extents();

@@ -2059,3 +2059,343 @@ fn extent_write_lease_at_enforces_live_ro_extent_bound() {
         "dropping prior lease must mark ImmutableArena drained past 64"
     );
 }
+
+/// Regression test for `#867`/`#868` (`ExclusivePutExists` when a successor epoch creates fresh
+/// `kv_ro` segments over indices that carried a predecessor's epoch at `Arena::open`, after the
+/// predecessor reclaimed them from `BufferPool` while still retaining its own exclusive tensors):
+///
+/// 1. `RestoreKind::Import` preserves each planned part's predecessor epoch on both `SplitRestore`
+///    and committed `Arena` metadata (`dual.meta`, `segments.parts`, `segments.segments`), and is
+///    rejected by `SplitRestore::run`.
+/// 2. `RestoreKind::Create` re-tags the planned indices to `own_epoch` on `SplitRestore.target`
+///    while leaving `Arena` untouched until `commit_restore_subregion` succeeds, is rejected by
+///    `SplitRestore::run_import`, and on commit updates `dual.meta`, `segments.parts`, and
+///    `segments.segments` for the created indices to `own_epoch` while leaving imported
+///    predecessor segments at their predecessor epoch.
+/// 3. Single-arena mode follows the same `Import` vs `Create` epoch contract.
+#[test]
+fn shared_ro_restore_retags_created_segments_to_own_epoch_while_imports_preserve_predecessor_epoch()
+{
+    use std::collections::HashMap;
+    use std::os::fd::OwnedFd;
+    use std::sync::Mutex;
+
+    use hlse_core::Machine;
+    use hlse_core::dual_pool::{DualPool, DualPoolInput, SegmentRange, Subregion};
+    use platform::{DeviceId, SegmentKind};
+    use proto::config::WriteProtection;
+
+    use super::{DeviceArena, RestoreKind, Segments};
+    use crate::error::Error;
+    use crate::storage::allocation::Storage;
+    use crate::storage::exclusive::{CacheSegment, LocalStorage, SegmentPart};
+
+    const PRED_EPOCH: u64 = 11;
+    const OWN_EPOCH: u64 = 13;
+    const UNIT_BYTES: u64 = 4096;
+
+    platform::background::spawn(
+        std::thread::Builder::new(),
+        platform::Admission::Immediate,
+        move |background| {
+            let make_cpu_storage = || -> Arc<Storage> {
+                let file = tempfile::tempfile().expect("create backing tempfile");
+                file.set_len(UNIT_BYTES).expect("size backing tempfile");
+                let fd: OwnedFd = file.into();
+                // `active_units = 0` with `writable = true` mmaps the backing file without touching
+                // any CUDA driver API.
+                Storage::map_host_units(
+                    background,
+                    fd,
+                    (1, 0, UNIT_BYTES),
+                    UNIT_BYTES,
+                    DeviceId(0),
+                    true,
+                )
+                .expect("pure-CPU host unit storage")
+            };
+
+            // --- Case 1: Dual-arena (`write_protection = "always"`) ---
+            // Predecessor epoch 11 left 4 RO segments; successor epoch 13 opened with deferred
+            // prefix `0..1` mapped and `1..4` unmapped, plus 4 RW parts at `4..8`.
+            let ro_segments: Vec<CacheSegment> = (0..4u32)
+                .map(|ordinal| CacheSegment {
+                    epoch: PRED_EPOCH,
+                    ordinal,
+                    units: 1,
+                })
+                .collect();
+            let mut parts: Vec<SegmentPart> = ro_segments
+                .iter()
+                .copied()
+                .map(|segment| SegmentPart {
+                    length: UNIT_BYTES as usize,
+                    column: 0,
+                    segment,
+                    create: true,
+                    kind: SegmentKind::DualReadOnly,
+                    local: false,
+                })
+                .collect();
+            for ordinal in 0..4u32 {
+                parts.push(SegmentPart {
+                    length: UNIT_BYTES as usize,
+                    column: 3,
+                    segment: CacheSegment {
+                        epoch: OWN_EPOCH,
+                        ordinal,
+                        units: 1,
+                    },
+                    create: true,
+                    kind: SegmentKind::ReadWrite,
+                    local: true,
+                });
+            }
+
+            let mut shell = DualShell {
+                pool: DualPool::new(4),
+                mut_va_start: 4 * UNIT_BYTES + 4096,
+                meta: HashMap::new(),
+                next_handle_id: 1,
+                rw_warm_segments: 0,
+                rw_demand_segments: 0,
+            };
+            let seg0 = shell.alloc_handle(Subregion::Immutable, ro_segments[0], 0, None);
+            shell.pool.take(DualPoolInput::SeedMapped {
+                subregion: Subregion::Immutable,
+                handle: seg0,
+            });
+            let _ = shell.pool.next();
+
+            let mut dual_arena = Arena {
+                units: 4,
+                unit_bytes: UNIT_BYTES,
+                step_bytes: 0,
+                step_grow: None,
+                protection: ArenaProtection {
+                    mode: WriteProtection::Always,
+                    initial_rw_segments: Some(0),
+                    rw_warm_segments: Some(0),
+                    defer_shared_prefix: Some(1),
+                },
+                guard_bytes: 4096,
+                device: Some(DeviceArena {
+                    device: DeviceId(0),
+                    peers: Vec::new(),
+                    storage: make_cpu_storage(),
+                    segments: Some(Segments {
+                        segments: ro_segments.clone(),
+                        own_epoch: OWN_EPOCH,
+                        range: SegmentRange::new(4, 1),
+                        parts,
+                        spares: Vec::new(),
+                        dual: Some(shell),
+                    }),
+                    spares: None,
+                    runs: Vec::new(),
+                    runs_rw: Vec::new(),
+                }),
+                extent: Extent::new(UNIT_BYTES, None, None),
+                vmm_gate: Arc::new(Mutex::new(())),
+            };
+
+            // 1a. Import predecessor segment 1 (predecessor reclaimed 2..4 before settle_warm):
+            //     must preserve predecessor epoch 11 and carry `RestoreKind::Import`.
+            let import_work = dual_arena
+                .prepare_restore_subregion(Some(Subregion::Immutable), Some(2), RestoreKind::Import)
+                .expect("prepare import")
+                .expect("import work for segment 1");
+            assert_eq!(import_work.indices, vec![1]);
+            assert_eq!(import_work.kind, RestoreKind::Import);
+            assert_eq!(import_work.target.parts[1].segment.epoch, PRED_EPOCH);
+
+            dual_arena
+                .commit_restore_subregion(
+                    Some(Subregion::Immutable),
+                    import_work.count,
+                    import_work.parked(),
+                    Some(&import_work.indices),
+                    RestoreKind::Import,
+                )
+                .expect("commit import");
+            let (table_after_import, held_after_import, mapped_after_import) = dual_arena
+                .subregion_segments(Some(Subregion::Immutable))
+                .expect("dual immutable table");
+            assert_eq!((held_after_import, mapped_after_import), (2, 2));
+            assert_eq!(table_after_import[0].epoch, PRED_EPOCH);
+            assert_eq!(table_after_import[1].epoch, PRED_EPOCH);
+
+            // 1b. Create fresh segments 2..4: `SplitRestore` must re-tag planned parts 2..4 to
+            //     `OWN_EPOCH` while leaving `Arena` untouched before commit (rollback safety), and
+            //     `SplitRestore::run_import` must refuse `RestoreKind::Create`.
+            let create_work = dual_arena
+                .prepare_restore_subregion(Some(Subregion::Immutable), Some(4), RestoreKind::Create)
+                .expect("prepare create")
+                .expect("create work for segments 2..4");
+            assert_eq!(create_work.indices, vec![2, 3]);
+            assert_eq!(create_work.kind, RestoreKind::Create);
+            assert_eq!(create_work.target.parts[0].segment.epoch, PRED_EPOCH);
+            assert_eq!(create_work.target.parts[1].segment.epoch, PRED_EPOCH);
+            assert_eq!(create_work.target.parts[2].segment.epoch, OWN_EPOCH);
+            assert_eq!(create_work.target.parts[3].segment.epoch, OWN_EPOCH);
+            let wrong_import = create_work
+                .run_import(background, &LocalStorage::default())
+                .expect_err("SplitRestore::run_import must reject RestoreKind::Create");
+            assert!(
+                matches!(wrong_import, Error::Invariant(_)),
+                "{wrong_import:?}"
+            );
+
+            // Before commit, `Arena` still holds the pre-commit predecessor epochs (no mutation on
+            // failed/rolled-back `SplitRestore::run`).
+            {
+                let segs = dual_arena
+                    .device
+                    .as_ref()
+                    .unwrap()
+                    .segments
+                    .as_ref()
+                    .unwrap();
+                assert_eq!(segs.parts[2].segment.epoch, PRED_EPOCH);
+                assert_eq!(segs.parts[3].segment.epoch, PRED_EPOCH);
+                assert_eq!(segs.segments[2].epoch, PRED_EPOCH);
+                assert_eq!(segs.segments[3].epoch, PRED_EPOCH);
+            }
+
+            // After commit, created segments 2..4 carry `OWN_EPOCH` across `dual.meta`,
+            // `segments.parts`, and `segments.segments`, while imported 0..2 retain `PRED_EPOCH`.
+            dual_arena
+                .commit_restore_subregion(
+                    Some(Subregion::Immutable),
+                    create_work.count,
+                    create_work.parked(),
+                    Some(&create_work.indices),
+                    RestoreKind::Create,
+                )
+                .expect("commit create");
+            let (table_after_create, held_after_create, mapped_after_create) = dual_arena
+                .subregion_segments(Some(Subregion::Immutable))
+                .expect("dual immutable table after create");
+            assert_eq!((held_after_create, mapped_after_create), (4, 4));
+            let table_epochs: Vec<u64> = table_after_create.iter().map(|s| s.epoch).collect();
+            assert_eq!(
+                table_epochs,
+                vec![PRED_EPOCH, PRED_EPOCH, OWN_EPOCH, OWN_EPOCH]
+            );
+            {
+                let segs = dual_arena
+                    .device
+                    .as_ref()
+                    .unwrap()
+                    .segments
+                    .as_ref()
+                    .unwrap();
+                let part_epochs: Vec<u64> =
+                    segs.parts[..4].iter().map(|p| p.segment.epoch).collect();
+                let seg_epochs: Vec<u64> = segs.segments.iter().map(|s| s.epoch).collect();
+                assert_eq!(
+                    part_epochs,
+                    vec![PRED_EPOCH, PRED_EPOCH, OWN_EPOCH, OWN_EPOCH]
+                );
+                assert_eq!(
+                    seg_epochs,
+                    vec![PRED_EPOCH, PRED_EPOCH, OWN_EPOCH, OWN_EPOCH]
+                );
+            }
+
+            // --- Case 2: Single-arena (`write_protection = "off"`) ---
+            let single_segs: Vec<CacheSegment> = (0..3u32)
+                .map(|ordinal| CacheSegment {
+                    epoch: PRED_EPOCH,
+                    ordinal,
+                    units: 1,
+                })
+                .collect();
+            let single_parts: Vec<SegmentPart> = single_segs
+                .iter()
+                .copied()
+                .map(|segment| SegmentPart {
+                    length: UNIT_BYTES as usize,
+                    column: 0,
+                    segment,
+                    create: true,
+                    kind: SegmentKind::ReadWrite,
+                    local: false,
+                })
+                .collect();
+            let mut single_arena = Arena {
+                units: 3,
+                unit_bytes: UNIT_BYTES,
+                step_bytes: 0,
+                step_grow: None,
+                protection: ArenaProtection {
+                    mode: WriteProtection::Off,
+                    initial_rw_segments: None,
+                    rw_warm_segments: None,
+                    defer_shared_prefix: None,
+                },
+                guard_bytes: 0,
+                device: Some(DeviceArena {
+                    device: DeviceId(0),
+                    peers: Vec::new(),
+                    storage: make_cpu_storage(),
+                    segments: Some(Segments {
+                        segments: single_segs,
+                        own_epoch: OWN_EPOCH,
+                        range: SegmentRange::new(3, 1),
+                        parts: single_parts,
+                        spares: Vec::new(),
+                        dual: None,
+                    }),
+                    spares: None,
+                    runs: Vec::new(),
+                    runs_rw: Vec::new(),
+                }),
+                extent: Extent::new(UNIT_BYTES, None, None),
+                vmm_gate: Arc::new(Mutex::new(())),
+            };
+
+            let single_import = single_arena
+                .prepare_restore_subregion(None, Some(2), RestoreKind::Import)
+                .expect("single import prepare")
+                .expect("single import work");
+            assert_eq!(single_import.kind, RestoreKind::Import);
+            assert_eq!(single_import.target.parts[1].segment.epoch, PRED_EPOCH);
+            single_arena
+                .commit_restore_subregion(None, 2, None, None, RestoreKind::Import)
+                .expect("single import commit");
+
+            let single_create = single_arena
+                .prepare_restore_subregion(None, Some(3), RestoreKind::Create)
+                .expect("single create prepare")
+                .expect("single create work");
+            assert_eq!(single_create.kind, RestoreKind::Create);
+            assert_eq!(single_create.target.parts[1].segment.epoch, PRED_EPOCH);
+            assert_eq!(single_create.target.parts[2].segment.epoch, OWN_EPOCH);
+            single_arena
+                .commit_restore_subregion(None, 3, None, None, RestoreKind::Create)
+                .expect("single create commit");
+            let segs = single_arena
+                .device
+                .as_ref()
+                .unwrap()
+                .segments
+                .as_ref()
+                .unwrap();
+            assert_eq!(
+                segs.parts
+                    .iter()
+                    .map(|p| p.segment.epoch)
+                    .collect::<Vec<_>>(),
+                vec![PRED_EPOCH, PRED_EPOCH, OWN_EPOCH]
+            );
+            assert_eq!(
+                segs.segments.iter().map(|s| s.epoch).collect::<Vec<_>>(),
+                vec![PRED_EPOCH, PRED_EPOCH, OWN_EPOCH]
+            );
+        },
+    )
+    .expect("spawn background thread")
+    .join()
+    .expect("shared RO restore test thread");
+}

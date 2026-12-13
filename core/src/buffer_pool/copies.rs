@@ -1778,6 +1778,29 @@ impl BufferPool {
                 };
             }
             self.hold_copies((queue, id), copies);
+            // Pin any already-placed paged block being filled in another memory against compaction.
+            let mut fi: usize = 0;
+            while fi < sources.len()
+                invariant
+                    self.inv(),
+                    held_eq(self._ghost_held@, old(self)._ghost_held@),
+                    held_eq(self._ghost_priv@, old(self)._ghost_priv@),
+                    self._ghost_commit@ == old(self)._ghost_commit@,
+                    super::keeps_outputs(*old(self), *self),
+                    self.workload.now == old(self).workload.now,
+                    self.topology.regions@.len() == old(self).topology.regions@.len(),
+                    0 <= fi <= sources@.len(),
+                decreases sources@.len() - fi,
+            {
+                if let Some(fid) = sources[fi].2 {
+                    let ghost mid = *self;
+                    self.pin_copy_write_block(fid);
+                    proof {
+                        super::invariants::lemma_keeps_outputs_trans(*old(self), mid, *self);
+                    }
+                }
+                fi = fi + 1;
+            }
             self.apply(effects);
             return Ok(None);
         }
@@ -1979,6 +2002,29 @@ impl BufferPool {
             };
         }
         self.hold_copies((queue, id), copies);
+        // Pin any already-placed paged block being filled in another memory against compaction.
+        let mut fi: usize = 0;
+        while fi < sources.len()
+            invariant
+                self.inv(),
+                held_eq(self._ghost_held@, old(self)._ghost_held@),
+                held_eq(self._ghost_priv@, old(self)._ghost_priv@),
+                self._ghost_commit@ == old(self)._ghost_commit@,
+                super::keeps_outputs(*old(self), *self),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
+                0 <= fi <= sources@.len(),
+            decreases sources@.len() - fi,
+        {
+            if let Some(fid) = sources[fi].2 {
+                let ghost mid = *self;
+                self.pin_copy_write_block(fid);
+                proof {
+                    super::invariants::lemma_keeps_outputs_trans(*old(self), mid, *self);
+                }
+            }
+            fi = fi + 1;
+        }
         Ok(Some(Completion::Copy {
             group,
             keys: stated,
@@ -3420,6 +3466,11 @@ impl BufferPool {
             ));
         }
         self.hold_copies((queue, id), copies);
+        let ghost mid_restore = *self;
+        self.pin_copy_write_block(slot);
+        proof {
+            super::invariants::lemma_keeps_outputs_trans(*old(self), mid_restore, *self);
+        }
         let mut stated_keys: Vec<Key> = Vec::new();
         stated_keys.push(key);
         Ok(Some(Completion::Copy {
@@ -3589,6 +3640,11 @@ impl BufferPool {
             Some(c) => c,
             None => Vec::new(),
         };
+        let ghost pre_unpin = *self;
+        self.unpin_copy_writes(&copies);
+        proof {
+            super::invariants::lemma_keeps_outputs_trans(*old(self), pre_unpin, *self);
+        }
         let ghost orig_copies = copies@;
         proof {
             assert forall|j: int| 0 <= j < orig_copies.len() implies

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use hlse_core::dual_pool::{DualPoolOutput, MigrateDir, Subregion};
 use platform::{Event, Pending, Recording};
 
-use super::arena::{Extent, SplitRelease, SplitRestore};
+use super::arena::{Extent, RestoreKind, SplitRelease, SplitRestore};
 use super::info;
 use super::{CacheRegions, KvStorage, Placement};
 use crate::error::{Error, Result};
@@ -472,17 +472,28 @@ impl KvStorage {
     }
 
     /// Snapshots the given-back segments of `region` to create again, those before segment `to`
-    /// (every one up to its physical budget for `None`).
+    /// (every one up to its physical budget for `None`). Newly created segments are always tagged
+    /// with this epoch's `own_epoch` ([`RestoreKind::Create`]).
     pub(crate) fn prepare_wake(&self, region: u8, to: Option<u32>) -> Result<Option<SplitRestore>> {
         let subregion = self
             .arena_subregion(region)
             .ok_or_else(|| Error::Invalid(format!("region {region} is not the arena's")))?;
-        self.arena.prepare_restore_subregion(subregion, to)
+        self.arena
+            .prepare_restore_subregion(subregion, to, RestoreKind::Create)
     }
 
-    /// Records the segments restored by [`SplitRestore`] into [`DualPool`] (or single-arena
-    /// `released_from`), returning an error without mutating core state on missing metadata or
-    /// [`DualPool`] refusal.
+    /// Snapshots predecessor-owned segments of `region` up to `to` for zero-copy import
+    /// ([`RestoreKind::Import`]), preserving each part's original predecessor `epoch`.
+    pub(crate) fn prepare_import(&self, region: u8, to: u32) -> Result<Option<SplitRestore>> {
+        let subregion = self
+            .arena_subregion(region)
+            .ok_or_else(|| Error::Invalid(format!("region {region} is not the arena's")))?;
+        self.arena
+            .prepare_restore_subregion(subregion, Some(to), RestoreKind::Import)
+    }
+
+    /// Records the segments freshly created by [`SplitRestore::run`] into [`DualPool`] (or
+    /// single-arena `released_from`), re-tagging committed parts to this epoch's `own_epoch`.
     pub(crate) fn commit_wake(
         &mut self,
         region: u8,
@@ -493,8 +504,33 @@ impl KvStorage {
         let subregion = self
             .arena_subregion(region)
             .ok_or_else(|| Error::Invalid(format!("region {region} is not the arena's")))?;
-        self.arena
-            .commit_restore_subregion(subregion, held, parked, part_indices)
+        self.arena.commit_restore_subregion(
+            subregion,
+            held,
+            parked,
+            part_indices,
+            RestoreKind::Create,
+        )
+    }
+
+    /// Records predecessor segments zero-copy imported by [`SplitRestore::run_import`] into
+    /// [`DualPool`] (or single-arena `released_from`), preserving their predecessor epochs.
+    pub(crate) fn commit_import(
+        &mut self,
+        region: u8,
+        held: u32,
+        part_indices: &[usize],
+    ) -> Result<()> {
+        let subregion = self
+            .arena_subregion(region)
+            .ok_or_else(|| Error::Invalid(format!("region {region} is not the arena's")))?;
+        self.arena.commit_restore_subregion(
+            subregion,
+            held,
+            None,
+            Some(part_indices),
+            RestoreKind::Import,
+        )
     }
 
     /// Atomically pre-checks all `regions` read-only and prepares one RAII-guarded

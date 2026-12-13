@@ -40,6 +40,16 @@ pub enum Hold {
     Moving { move_id: u64 },
 }
 
+/// Active compaction pins held on a single live page: an idempotent cross-ledger publish pin
+/// (`publish`) and a count of active copy writers (`writes`) writing directly to the page's
+/// physical offset (such as Transfer Server `Import`/`Follow` or worker `Clone`/`Load`).
+/// A page is unmovable whenever `publish || writes > 0`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PagePin {
+    pub publish: bool,
+    pub writes: u64,
+}
+
 /// One held range of an arena.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
@@ -345,8 +355,17 @@ pub enum Input {
     /// publish copies). Emits [`Output::Fixed`] only on per-page `unfixed -> fixed` transitions.
     PinPages { block: BlockId, pages: Vec<Page> },
     /// Releases the per-page publish pin on each page in `pages` in O(pages.len()). Any live page
-    /// of `block` that was pinned and is neither block-fixed nor moving is stated movable again.
+    /// of `block` that was pinned and is neither block-fixed, copy-write-pinned, nor moving is
+    /// stated movable again.
     UnpinPages { block: BlockId, pages: Vec<Page> },
+    /// Pins each caller-supplied live page of `block` against compaction for an active copy writer
+    /// (`writes += 1`) in O(pages.len()), refusing any in-flight `Migrate` answer that attempts to
+    /// move it and emitting [`Output::Fixed`] only on per-page `unfixed -> fixed` transitions.
+    PinWrite { block: BlockId, pages: Vec<Page> },
+    /// Releases one copy-writer pin on each page in `pages` (`writes -= 1`) in O(pages.len()). Any
+    /// live page of `block` whose pins drop to zero (`!publish && writes == 0`) and is neither
+    /// block-fixed nor moving is stated movable again.
+    UnpinWrite { block: BlockId, pages: Vec<Page> },
     /// The session of `client` closed: the tables of its queue pairs are gone, and they name no
     /// block any more. A block no other queue pair than the lessee names is movable again; when
     /// `client` is the lessee's, a later lease adds no name for it.
@@ -709,7 +728,7 @@ pub ghost struct ArenasView {
     pub tag: u8,
     pub lessee: QueueId,
     pub names: Map<BlockId, Vec<QueueId>>,
-    pub page_pins: Map<(u32, u64, u64), u8>,
+    pub page_pins: Map<(u32, u64, u64), PagePin>,
     pub lessee_open: bool,
     pub arenas: Seq<ArenaView>,
     pub completed: Seq<Stamp>,
