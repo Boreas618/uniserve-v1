@@ -8972,3 +8972,477 @@ fn a_raise_no_holder_can_cover_is_refused_with_its_shortfall() {
         .unwrap();
     assert_eq!(quota_of(&mut worker).usage(), 950);
 }
+
+/// Verifies end-to-end Storage Server exposure and staging lifecycle across normal completion
+/// (both `Quota(Staging, 0)`-first and `Deregistered`-first orderings), aborted/failed
+/// registration, and abrupt peer disconnect: in every case `StorageTag::Staging` returns to 0 and
+/// an idle `StorageTag::TransferContext` converges to `Event::Reclaim` -> 0 without hanging.
+#[test]
+fn peer_exposure_staging_and_context_release_converge_across_completion_abort_and_disconnect() {
+    use std::time::{Duration, Instant};
+
+    use ::storage::protocol::{
+        ContextBytes, Event, Extent, Link, LinkBandwidth, LinkEnd, Location, Registration,
+        Request as ServerRequest, Response as ServerResponse,
+    };
+
+    use crate::server::{PEER_SECRET, peer_head, whole};
+    use crate::transfer::tensor_region;
+
+    let (server, mut transfer, _transfer_keepalive, _handoff_dir) =
+        crate::server::with_transfer_client();
+    let deadline = || Instant::now() + Duration::from_secs(3);
+
+    let meas_id = transfer
+        .submit(
+            &ServerRequest::Measured {
+                bandwidths: ::storage::protocol::Bandwidths {
+                    links: vec![LinkBandwidth {
+                        link: Link {
+                            source: LinkEnd::Host,
+                            destination: LinkEnd::Host,
+                        },
+                        bytes_per_second: 1 << 30,
+                    }],
+                    ..::storage::protocol::Bandwidths::default()
+                },
+                contexts: vec![ContextBytes {
+                    gpu: GPU,
+                    bytes: 400,
+                }],
+                platform: None,
+                granularities: vec![(GPU, 1)],
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(matches!(
+        transfer
+            .wait_response(meas_id, None, Some(deadline()))
+            .unwrap(),
+        ::storage::client::Wait::Done(_)
+    ));
+
+    let settle_transfer_ctx = |transfer: &mut ::storage::Client, bytes: u64| {
+        let wb = transfer
+            .submit(&ServerRequest::WindowBegin { gpu: GPU }, &[])
+            .unwrap();
+        assert!(matches!(
+            transfer.wait_response(wb, None, Some(deadline())).unwrap(),
+            ::storage::client::Wait::Done(_)
+        ));
+        let we = transfer
+            .submit(
+                &ServerRequest::WindowEnd {
+                    gpu: GPU,
+                    total: 2000,
+                    tag: StorageTag::TransferContext,
+                    bytes,
+                },
+                &[],
+            )
+            .unwrap();
+        assert!(matches!(
+            transfer.wait_response(we, None, Some(deadline())).unwrap(),
+            ::storage::client::Wait::Done(_)
+        ));
+    };
+    let set_staging = |transfer: &mut ::storage::Client, bytes: u64| {
+        let id = transfer
+            .submit(
+                &ServerRequest::Quota {
+                    gpu: GPU,
+                    total: 2000,
+                    limit: None,
+                    outside_limit: None,
+                    reservations: vec![(StorageTag::Staging, bytes)],
+                },
+                &[],
+            )
+            .unwrap();
+        assert!(matches!(
+            transfer.wait_response(id, None, Some(deadline())).unwrap(),
+            ::storage::client::Wait::Done((ServerResponse::Usage(_), _))
+        ));
+    };
+    let wait_register = |transfer: &mut ::storage::Client| -> u64 {
+        loop {
+            match transfer.wait_next_event(None, Some(deadline())).unwrap() {
+                ::storage::client::Wait::Done((Event::Register { request, .. }, _)) => {
+                    return request;
+                }
+                ::storage::client::Wait::Done(_) => {}
+                other => panic!("expected Event::Register, got {other:?}"),
+            }
+        }
+    };
+    let wait_deregister = |transfer: &mut ::storage::Client, expected: u64| loop {
+        match transfer.wait_next_event(None, Some(deadline())).unwrap() {
+            ::storage::client::Wait::Done((Event::Deregister { request }, _)) => {
+                assert_eq!(request, expected);
+                return;
+            }
+            ::storage::client::Wait::Done(_) => {}
+            other => panic!("expected Event::Deregister({expected}), got {other:?}"),
+        }
+    };
+    let wait_reclaim = |transfer: &mut ::storage::Client, expected: u64| loop {
+        match transfer.wait_next_event(None, Some(deadline())).unwrap() {
+            ::storage::client::Wait::Done((Event::Reclaim { gpu, bytes }, _)) => {
+                assert_eq!((gpu, bytes), (GPU, expected));
+                return;
+            }
+            ::storage::client::Wait::Done(_) => {}
+            other => panic!("expected Event::Reclaim({expected}), got {other:?}"),
+        }
+    };
+    let report_registered =
+        |transfer: &mut ::storage::Client, request: u64, failure: Option<String>| {
+            let ranges = if failure.is_some() {
+                Vec::new()
+            } else {
+                vec![Registration {
+                    end: LinkEnd::Device { gpu: GPU },
+                    address: 0x1000,
+                    bytes: 64,
+                    key: 1,
+                    fabric: None,
+                }]
+            };
+            let id = transfer
+                .submit(
+                    &ServerRequest::Registered {
+                        request,
+                        metadata: if failure.is_some() {
+                            Vec::new()
+                        } else {
+                            vec![1, 2, 3]
+                        },
+                        ranges,
+                        failure,
+                    },
+                    &[],
+                )
+                .unwrap();
+            assert!(matches!(
+                transfer.wait_response(id, None, Some(deadline())).unwrap(),
+                ::storage::client::Wait::Done((ServerResponse::Noted, _))
+            ));
+        };
+    let report_deregistered = |transfer: &mut ::storage::Client, request: u64| {
+        let id = transfer
+            .submit(
+                &ServerRequest::Deregistered {
+                    request,
+                    failure: None,
+                },
+                &[],
+            )
+            .unwrap();
+        assert!(matches!(
+            transfer.wait_response(id, None, Some(deadline())).unwrap(),
+            ::storage::client::Wait::Done((ServerResponse::Noted, _))
+        ));
+    };
+
+    let mut daemon = peer_head(&server.socket);
+
+    // Helper: publish one 64-byte device tensor for an epoch so the peer can expose it, then
+    // retire the epoch immediately after exposure begins so only `Staging` + `TransferContext`
+    // keep the GPU busy.
+    let publish_ephemeral = |daemon: &mut crate::server::PeerHead,
+                             transfer: &mut ::storage::Client,
+                             epoch: u64|
+     -> (Client, std::fs::File) {
+        let claim = daemon
+            .claim(Claimant::Head, epoch, vec![scope("text", 0)], Vec::new())
+            .unwrap();
+        daemon.publish(vec![epoch]).unwrap();
+        let mut w = epoch_worker(&server.socket, scope("text", 0), epoch, claim);
+        let fd = memfd(&[9; 64]);
+        let alloc_req = w
+            .submit(
+                &ServerRequest::Allocate {
+                    location: Location::Device { gpu: GPU },
+                    bytes: 64,
+                    segment: None,
+                },
+                &[],
+            )
+            .unwrap();
+        loop {
+            match transfer.wait_next_event(None, Some(deadline())).unwrap() {
+                ::storage::client::Wait::Done((Event::Allocate { request, bytes, .. }, _)) => {
+                    let reply_id = transfer
+                        .submit(
+                            &ServerRequest::Allocated {
+                                request,
+                                bytes,
+                                fabric: None,
+                                failure: None,
+                            },
+                            &[fd.as_fd()],
+                        )
+                        .unwrap();
+                    assert!(matches!(
+                        transfer
+                            .wait_response(reply_id, None, Some(deadline()))
+                            .unwrap(),
+                        ::storage::client::Wait::Done((ServerResponse::Noted, _))
+                    ));
+                    break;
+                }
+                ::storage::client::Wait::Done(_) => {}
+                other => panic!("expected Event::Allocate during publish, got {other:?}"),
+            }
+        }
+        let (storage, descriptor) =
+            match w.wait_response(alloc_req, None, Some(deadline())).unwrap() {
+                ::storage::client::Wait::Done((ServerResponse::Allocated { storage, .. }, fds)) => {
+                    (storage, fds.into_iter().next().unwrap())
+                }
+                other => panic!("expected Allocated, got {other:?}"),
+            };
+        w.put(
+            vec![storage],
+            vec![whole(tensor(key(1), "weights", 0, 0, Sharing::Shared), 64)],
+        )
+        .unwrap();
+        (w, std::fs::File::from(descriptor))
+    };
+    let retire_ephemeral = |daemon: &mut crate::server::PeerHead,
+                            transfer: &mut ::storage::Client,
+                            epoch: u64,
+                            w: Client,
+                            file: std::fs::File| {
+        drop(file);
+        drop(w);
+        let unclaim_id = daemon
+            .submit(
+                &ServerRequest::Unclaim {
+                    epoch,
+                    scopes: vec![scope("text", 0)],
+                },
+                &[],
+            )
+            .unwrap();
+        loop {
+            match transfer.wait_next_event(None, Some(deadline())).unwrap() {
+                ::storage::client::Wait::Done((Event::StoragesReleased { storages }, _)) => {
+                    let rel_id = transfer
+                        .submit(&ServerRequest::Released { storages }, &[])
+                        .unwrap();
+                    assert!(matches!(
+                        transfer
+                            .wait_response(rel_id, None, Some(deadline()))
+                            .unwrap(),
+                        ::storage::client::Wait::Done((ServerResponse::Noted, _))
+                    ));
+                    break;
+                }
+                ::storage::client::Wait::Done(_) => {}
+                other => panic!("expected Event::StoragesReleased during unclaim, got {other:?}"),
+            }
+        }
+        assert!(matches!(
+            daemon
+                .wait_response(unclaim_id, None, Some(deadline()))
+                .unwrap(),
+            ::storage::client::Wait::Done((ServerResponse::Unclaimed { .. }, _))
+        ));
+    };
+    let transfer_tag_bytes = |daemon: &mut crate::server::PeerHead, tag: StorageTag| -> u64 {
+        daemon
+            .usage(vec![GPU])
+            .unwrap()
+            .quotas
+            .iter()
+            .flat_map(|q| &q.reservations)
+            .filter(|r| r.tag == tag && r.scope.is_none())
+            .map(|r| r.bytes)
+            .sum()
+    };
+    let extent = Extent {
+        region: tensor_region(1),
+        offset: 0,
+        bytes: 64,
+    };
+
+    // Case 1 (Ordering A): `Quota(Staging, 0)` arrives BEFORE `Request::Deregistered`.
+    let mut peer = {
+        let (w, files) = publish_ephemeral(&mut daemon, &mut transfer, 1);
+        let mut peer = Client::connect_peer(&server.tcp, "model", &PEER_SECRET).unwrap();
+        settle_transfer_ctx(&mut transfer, 400);
+        let req_id = peer
+            .submit(
+                &ServerRequest::Expose {
+                    deployment: "model".to_owned(),
+                    ranges: vec![extent.clone()],
+                    transport: hlse::kv::Transport::Nixl,
+                    reader: None,
+                },
+                &[],
+            )
+            .unwrap();
+        let reg_num = wait_register(&mut transfer);
+        set_staging(&mut transfer, 300);
+        report_registered(&mut transfer, reg_num, None);
+        let exposure = match peer.wait_response(req_id, None, Some(deadline())).unwrap() {
+            ::storage::client::Wait::Done((ServerResponse::Exposed { exposure, .. }, _)) => {
+                exposure
+            }
+            other => panic!("expected Exposed, got {other:?}"),
+        };
+        assert_eq!(transfer_tag_bytes(&mut daemon, StorageTag::Staging), 300);
+
+        peer.unexpose(exposure).unwrap();
+        wait_deregister(&mut transfer, reg_num);
+        retire_ephemeral(&mut daemon, &mut transfer, 1, w, files);
+
+        // `Quota(Staging, 0)` arrives while `exposure_gpus` still holds `reg_num`, then
+        // `Request::Deregistered` clears `exposure_gpus` and must trigger `Event::Reclaim`.
+        set_staging(&mut transfer, 0);
+        assert_eq!(transfer_tag_bytes(&mut daemon, StorageTag::Staging), 0);
+        report_deregistered(&mut transfer, reg_num);
+        wait_reclaim(&mut transfer, 400);
+        settle_transfer_ctx(&mut transfer, 0);
+        assert_eq!(
+            transfer_tag_bytes(&mut daemon, StorageTag::TransferContext),
+            0
+        );
+        peer
+    };
+
+    // Case 2 (Ordering B): `Request::Deregistered` arrives BEFORE `Quota(Staging, 0)`.
+    {
+        let (w, files) = publish_ephemeral(&mut daemon, &mut transfer, 2);
+        settle_transfer_ctx(&mut transfer, 400);
+        let req_id = peer
+            .submit(
+                &ServerRequest::Expose {
+                    deployment: "model".to_owned(),
+                    ranges: vec![extent.clone()],
+                    transport: hlse::kv::Transport::Nixl,
+                    reader: None,
+                },
+                &[],
+            )
+            .unwrap();
+        let reg_num = wait_register(&mut transfer);
+        set_staging(&mut transfer, 300);
+        report_registered(&mut transfer, reg_num, None);
+        let exposure = match peer.wait_response(req_id, None, Some(deadline())).unwrap() {
+            ::storage::client::Wait::Done((ServerResponse::Exposed { exposure, .. }, _)) => {
+                exposure
+            }
+            other => panic!("expected Exposed, got {other:?}"),
+        };
+        peer.unexpose(exposure).unwrap();
+        wait_deregister(&mut transfer, reg_num);
+        retire_ephemeral(&mut daemon, &mut transfer, 2, w, files);
+
+        report_deregistered(&mut transfer, reg_num);
+        set_staging(&mut transfer, 0);
+        assert_eq!(transfer_tag_bytes(&mut daemon, StorageTag::Staging), 0);
+        wait_reclaim(&mut transfer, 400);
+        settle_transfer_ctx(&mut transfer, 0);
+        assert_eq!(
+            transfer_tag_bytes(&mut daemon, StorageTag::TransferContext),
+            0
+        );
+    }
+
+    // Case 3 (Aborted/failed registration): Transfer Server rolls back `Staging` to 0 and reports
+    // `Request::Registered { failure: Some(...) }`; idle `TransferContext` must still release.
+    {
+        let (w, files) = publish_ephemeral(&mut daemon, &mut transfer, 3);
+        settle_transfer_ctx(&mut transfer, 400);
+        let req_id = peer
+            .submit(
+                &ServerRequest::Expose {
+                    deployment: "model".to_owned(),
+                    ranges: vec![extent.clone()],
+                    transport: hlse::kv::Transport::Nixl,
+                    reader: None,
+                },
+                &[],
+            )
+            .unwrap();
+        let reg_num = wait_register(&mut transfer);
+        set_staging(&mut transfer, 300);
+        retire_ephemeral(&mut daemon, &mut transfer, 3, w, files);
+        // Simulate Transfer Server chunk creation rollback (`Staging -> 0`) followed by error
+        // report.
+        set_staging(&mut transfer, 0);
+        report_registered(
+            &mut transfer,
+            reg_num,
+            Some("aborted registration".to_owned()),
+        );
+        assert!(matches!(
+            peer.wait_response(req_id, None, Some(deadline())).unwrap(),
+            ::storage::client::Wait::Done((ServerResponse::Error { .. }, _))
+        ));
+        assert_eq!(transfer_tag_bytes(&mut daemon, StorageTag::Staging), 0);
+        wait_reclaim(&mut transfer, 400);
+        settle_transfer_ctx(&mut transfer, 0);
+        assert_eq!(
+            transfer_tag_bytes(&mut daemon, StorageTag::TransferContext),
+            0
+        );
+    }
+
+    // Case 4 (Abrupt peer disconnect while exposure is live): Storage Server emits
+    // `Event::Deregister` and `Event::PeerEnded`; both `Staging` and idle `TransferContext`
+    // settle to 0.
+    {
+        let (w, files) = publish_ephemeral(&mut daemon, &mut transfer, 4);
+        settle_transfer_ctx(&mut transfer, 400);
+        let req_id = peer
+            .submit(
+                &ServerRequest::Expose {
+                    deployment: "model".to_owned(),
+                    ranges: vec![extent],
+                    transport: hlse::kv::Transport::Nixl,
+                    reader: None,
+                },
+                &[],
+            )
+            .unwrap();
+        let reg_num = wait_register(&mut transfer);
+        set_staging(&mut transfer, 300);
+        report_registered(&mut transfer, reg_num, None);
+        let _exposure = match peer.wait_response(req_id, None, Some(deadline())).unwrap() {
+            ::storage::client::Wait::Done((ServerResponse::Exposed { exposure, .. }, _)) => {
+                exposure
+            }
+            other => panic!("expected Exposed, got {other:?}"),
+        };
+        // Drop peer without calling `Unexpose`.
+        drop(peer);
+        let (mut saw_deregister, mut saw_peer_ended) = (false, false);
+        while !saw_deregister || !saw_peer_ended {
+            match transfer.wait_next_event(None, Some(deadline())).unwrap() {
+                ::storage::client::Wait::Done((Event::Deregister { request }, _)) => {
+                    assert_eq!(request, reg_num);
+                    saw_deregister = true;
+                }
+                ::storage::client::Wait::Done((Event::PeerEnded { .. }, _)) => {
+                    saw_peer_ended = true;
+                }
+                ::storage::client::Wait::Done(_) => {}
+                other => panic!("expected Deregister + PeerEnded on disconnect, got {other:?}"),
+            }
+        }
+        retire_ephemeral(&mut daemon, &mut transfer, 4, w, files);
+        set_staging(&mut transfer, 0);
+        report_deregistered(&mut transfer, reg_num);
+        assert_eq!(transfer_tag_bytes(&mut daemon, StorageTag::Staging), 0);
+        wait_reclaim(&mut transfer, 400);
+        settle_transfer_ctx(&mut transfer, 0);
+        assert_eq!(
+            transfer_tag_bytes(&mut daemon, StorageTag::TransferContext),
+            0
+        );
+    }
+}

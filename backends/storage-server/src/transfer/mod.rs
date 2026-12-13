@@ -49,8 +49,9 @@
 //! first, and it reports the places and its metadata ([`Request::Registered`]); the places, the
 //! allocations their ranges lie in and the GPU contexts they need stay until the server ends the
 //! exposure ([`Event::Deregister`]), a written one landed first, and the Transfer Server then
-//! reports its end ([`Request::Deregistered`]). A peer's staging stays registered until the
-//! peer's connection ended and no exposure holds it. A task READing from or WRITing into another
+//! reports its end ([`Request::Deregistered`]). Each staging chunk is released immediately once
+//! all of its places have returned, so idle chunks and GPU holds never accumulate across
+//! exposures. A task READing from or WRITing into another
 //! host ends its exposures there once it ended, except a task that ended lost, whose exposures
 //! stay while this process runs (`network::Leases`).
 //! What waits on another host, on a GPU's context or on a registration runs
@@ -107,7 +108,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak, mpsc};
 use std::time::Duration;
 
 use ::storage::client::Client;
@@ -1208,9 +1209,10 @@ struct TransferServer {
     /// Exposures to other hosts, by the server's register request: each one's places, the
     /// allocations its ranges lie in and the holds on the GPUs of the device ones.
     exposures: HashMap<u64, Exposure>,
-    /// The staging of each peer connection the server named, on each end, for each transport,
-    /// until its connection ends ([`Event::PeerEnded`]); its exposures hold it until they end.
-    stagings: HashMap<(u64, LinkEnd, hlse::kv::Transport), Arc<Staging>>,
+    /// Weak handles to live peer stagings by `(peer, end, transport)` so concurrent exposures from
+    /// the same peer share a staging while active without retaining idle chunks or GPU holds once
+    /// the last exposure ends.
+    stagings: HashMap<(u64, LinkEnd, hlse::kv::Transport), Weak<Staging>>,
     /// Explicit operation scopes keep contexts between successive tasks.
     sessions: HashMap<u64, Vec<Hold>>,
     /// The exposures of other hosts each running task READs from and WRITEs into, which end
@@ -1545,24 +1547,11 @@ impl TransferServer {
             } => self.allocate_batch(request, gpu, storages),
             Event::Deregister { request } => self.deregister(request),
             Event::PeerEnded { peer } => {
-                // Extract the peer's stagings and drop them on a helper thread so
-                // `StagingReservation::drop` (`platform::reclaim::flush`) never runs on the main
-                // thread; any active exposure still keeps its own `Arc<Staging>` until it ends.
-                let mut removed = Vec::new();
-                self.stagings.retain(|(of, ..), staging| {
-                    if *of == peer {
-                        removed.push(Arc::clone(staging));
-                        false
-                    } else {
-                        true
-                    }
-                });
-                if !removed.is_empty() {
-                    self.helpers.spawn(move |_| {
-                        drop(removed);
-                        None
-                    });
-                }
+                // Drop weak entries for the ended peer (and any other already-dead stagings) on
+                // the main thread; every strong `Arc<Staging>` is owned strictly by active
+                // exposures and tears down on a helper thread when deregistered.
+                self.stagings
+                    .retain(|(of, ..), weak| *of != peer && weak.strong_count() > 0);
             }
             Event::Peers { deployment, secret } => self.network.admit(deployment, secret),
             Event::Reclaim { gpu, bytes } => {
@@ -1741,7 +1730,7 @@ impl TransferServer {
                 } else {
                     None
                 };
-                let staging = self.staging(peer, &mapped, hold.as_ref(), transport)?;
+                let staging = self.staging(peer, &mapped, transport)?;
                 Ok(network::Exposing {
                     mapped,
                     hold,
@@ -1764,32 +1753,33 @@ impl TransferServer {
         });
     }
 
-    /// The staging of the peer connection `peer` at the end of `mapped`, for `transport`: the
-    /// one it has, or a new one without storage yet, made on the GPU of device storage with
-    /// every GPU that can address it, which `hold` holds while the staging lives.
+    /// The staging of the peer connection `peer` at the end of `mapped`, for `transport`: reuses
+    /// the live staging while another exposure of the same peer holds it, or creates a fresh one
+    /// without pinning any storage or GPU [`Hold`] beyond its live chunks.
     fn staging(
         &mut self,
         peer: u64,
         mapped: &Mapping,
-        hold: Option<&Hold>,
         transport: hlse::kv::Transport,
     ) -> Result<Arc<Staging>, String> {
         let end = mapped.link_end();
-        if let Some(staging) = self.stagings.get(&(peer, end.clone(), transport)) {
-            return Ok(Arc::clone(staging));
+        let key = (peer, end.clone(), transport);
+        if let Some(staging) = self.stagings.get(&key).and_then(Weak::upgrade) {
+            return Ok(staging);
         }
-        let device = match hold {
-            Some(hold) => Some((mapped.device()?, mapped.readers().to_vec(), hold.clone())),
-            None => None,
+        self.stagings.retain(|_, weak| weak.strong_count() > 0);
+        let device = if mapped.is_device() {
+            Some((mapped.device()?, mapped.readers().to_vec()))
+        } else {
+            None
         };
         let origin = staging::Origin {
-            end: end.clone(),
+            end,
             device,
             on_drop: self.contexts.forget_hook(),
         };
         let staging = Arc::new(Staging::new(transport, origin));
-        self.stagings
-            .insert((peer, end, transport), Arc::clone(&staging));
+        self.stagings.insert(key, Arc::downgrade(&staging));
         Ok(staging)
     }
 
