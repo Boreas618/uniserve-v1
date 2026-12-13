@@ -487,14 +487,14 @@ pub(super) struct HandoffState {
     /// rows count in [`Scheduler::group_slot_demand`], so no owner is attached to a row the pool
     /// has not freed.
     pub(super) standing: HashMap<OwnerId, usize>,
-    /// The requests being handed over to the deployment's other epoch (`Message::Hand`).
-    pub(super) handing: HashMap<RequestId, serving::Handing>,
-    /// The request each standing lend carries, with the blocks its table maps.
-    pub(super) lent_requests: HashMap<OwnerId, serving::LentRequest>,
-    /// The handed requests whose lend stands and whose terminal is not yet held.
-    pub(super) handed: HashSet<RequestId>,
-    /// The `Migratable` terminals of handed requests, held until the drain begins or the update
-    /// ends ([`Scheduler::release_handed`]).
+    /// Verified request-granular handover & terminal-holding state machine (`core/src/handoff.rs`).
+    pub(super) handover: hlse_core::handoff::RequestHandover,
+    /// Pure I/O reply channels for active handovers (state lives strictly in `handover`).
+    pub(super) handover_channels: HashMap<RequestId, serving::HandoverChannels>,
+    /// Physical layout metadata (home group and shared published blocks) for standing lends
+    /// (protocol state lives strictly in `handover`).
+    pub(super) lent_meta: HashMap<OwnerId, serving::LentMeta>,
+    /// `Migratable` terminal event payloads held at the command of `handover`.
     pub(super) held_terminals: HashMap<RequestId, Event>,
     /// The swap-outs whose copies the workers carry out, by the number of their `SwapOut`, which
     /// the copies' `Finish` names.
@@ -511,8 +511,11 @@ pub(super) struct HandoffState {
     pub(super) adoptions_done: HashSet<OwnerId>,
     /// Blocks a continuation's owner took in place from its lent owner (`(class, position)`).
     pub(super) in_place: HashMap<OwnerId, BlockRanges>,
-    /// Active pre-copy operation (`Message::Precopy`), if any.
-    pub(super) precopy: Option<serving::Precopy>,
+    /// Verified config-switch pre-copy state machine (`core/src/handoff.rs`).
+    pub(super) precopy_gate: hlse_core::handoff::PrecopyGate,
+    /// Pure I/O reply channel and start timestamp for an active pre-copy (phase lives strictly in
+    /// `precopy_gate`).
+    pub(super) precopy_handle: Option<serving::PrecopyHandle>,
     /// Lenders whose streaming follow was abandoned due to target shortage (`noFollow` in
     /// `KvPlane.tla`): never re-followed; falls back cleanly to final `Import`.
     pub(super) abandoned_follows: HashSet<FollowKey>,
@@ -533,9 +536,9 @@ impl HandoffState {
             lending: HashMap::new(),
             imports: HashMap::new(),
             standing: HashMap::new(),
-            handing: HashMap::new(),
-            lent_requests: HashMap::new(),
-            handed: HashSet::new(),
+            handover: hlse_core::handoff::RequestHandover::new(),
+            handover_channels: HashMap::new(),
+            lent_meta: HashMap::new(),
             held_terminals: HashMap::new(),
             swap_copies: HashMap::new(),
             pending_returns: std::collections::VecDeque::new(),
@@ -543,7 +546,8 @@ impl HandoffState {
             adopted: HashMap::new(),
             adoptions_done: HashSet::new(),
             in_place: HashMap::new(),
-            precopy: None,
+            precopy_gate: hlse_core::handoff::PrecopyGate::new(),
+            precopy_handle: None,
             abandoned_follows: HashSet::new(),
             prefix_pin: None,
             prefix_seed: None,

@@ -58,7 +58,7 @@ impl Scheduler {
             .map(|&chunk| (chunk, (BTreeSet::new(), false)))
             .collect();
         for (owner, slot) in self.pair.placed_on(group) {
-            if self.handoff.lent_requests.contains_key(&owner) {
+            if self.handoff.handover.is_lent_owner(owner.0) {
                 continue;
             }
             let key = self.request_of(owner).and_then(|id| self.request_key(id));

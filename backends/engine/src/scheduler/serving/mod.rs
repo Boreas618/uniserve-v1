@@ -74,8 +74,8 @@ use crate::package::Waiting;
 
 pub(super) use admit::{computation_root, isolation_salt};
 pub(super) use bounds::Bound;
-pub(super) use handover::{Handing, LentRequest};
-pub(super) use precopy::Precopy;
+pub(super) use handover::{HandoverChannels, LentMeta};
+pub(super) use precopy::PrecopyHandle;
 pub(super) use tier::{Listing, TierState};
 
 use super::execution::Launched;

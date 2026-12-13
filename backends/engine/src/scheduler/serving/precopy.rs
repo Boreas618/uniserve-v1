@@ -23,6 +23,8 @@ use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
+use hlse_core::Machine as _;
+use hlse_core::handoff::{PrecopyInput, PrecopyOutput};
 use proto::request::wire::PrecopySource;
 use storage::Key;
 use storage::runtime::{self, Completion, OwnerId, TransportCode};
@@ -64,24 +66,11 @@ enum PrecopyReply {
     Demand(Sender<Vec<(u8, u64)>>),
 }
 
-/// Active epoch-update pre-copy (`Message::Precopy` / `Message::PrecopyDemand`).
-///
-/// Lists `Request::Owners` exactly once (`Listing`), then launches zero-copy `Pin` + single
-/// streaming `Request::Import { follow: true }` per unseeded owner (`Following`) and replies once
-/// every holder has caught up to the initially-listed committed blocks (or ended on shortage/error).
-pub(in crate::scheduler) struct Precopy {
+/// Pure I/O handle (reply channel + start timestamp) for an active epoch-update pre-copy; all
+/// phase transitions live inside [`hlse_core::handoff::PrecopyGate`].
+pub(in crate::scheduler) struct PrecopyHandle {
     reply: PrecopyReply,
     began: Instant,
-    phase: Phase,
-}
-
-enum Phase {
-    /// Waiting for the single `Completion::Owners` listing.
-    Listing,
-    /// Waiting for every `FollowOrigin::Precopy` holder to finish its zero-copy pins and cover
-    /// its initial `precopy_target` (or terminate via `Followed { done: true }` / `Shortage` /
-    /// `Failed` / `Refused`).
-    Following,
 }
 
 impl Scheduler {
@@ -401,17 +390,116 @@ impl Scheduler {
         }
     }
 
+    /// Drives `self.handoff.precopy_gate` with `input` and performs every output it emits.
+    fn drive_precopy(
+        &mut self,
+        input: PrecopyInput,
+        mut next_handle: Option<PrecopyHandle>,
+        mut missing: Option<Missing>,
+    ) {
+        self.handoff.precopy_gate.take(input);
+        let outputs = hlse_core::machine::drain(&mut self.handoff.precopy_gate);
+        for output in outputs {
+            match output {
+                PrecopyOutput::ReleaseWaitingHolders => {
+                    self.release_waiting_precopy_holders();
+                }
+                PrecopyOutput::ReplyAborted { .. } => {
+                    if let Some(handle) = self.handoff.precopy_handle.take() {
+                        match handle.reply {
+                            PrecopyReply::Run(tx) => {
+                                let _ = tx.send(self.precopied());
+                            }
+                            PrecopyReply::Demand(tx) => {
+                                let _ = tx.send(Vec::new());
+                            }
+                        }
+                    }
+                }
+                PrecopyOutput::QueryOwners => {
+                    self.handoff.precopy_handle = next_handle.take();
+                    self.pair.submit(runtime::Request::Owners);
+                }
+                PrecopyOutput::ReplyDemand => {
+                    if let Some(handle) = self.handoff.precopy_handle.take()
+                        && let PrecopyReply::Demand(tx) = handle.reply
+                    {
+                        let missing = missing.take().unwrap_or_default();
+                        let mut needed_by_region: BTreeMap<u8, u64> = BTreeMap::new();
+                        if let Some(group) = self.groups.first() {
+                            for (&lender, runs) in &missing {
+                                let (_, unseeded) = self.split_seeded_and_unseeded(0, lender, runs);
+                                for (class, _, count) in unseeded {
+                                    if let Some(&region) = group.regions(class).first() {
+                                        let bytes = u64::from(count)
+                                            .saturating_mul(self.class_block_bytes(class));
+                                        if bytes > 0 {
+                                            *needed_by_region.entry(region).or_insert(0) += bytes;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let needed: Vec<(u8, u64)> = needed_by_region
+                            .into_iter()
+                            .filter_map(|(region, bytes)| {
+                                let region_num = self
+                                    .arenas
+                                    .region_numbers
+                                    .get(usize::from(region))
+                                    .copied()
+                                    .unwrap_or(region);
+                                (bytes > 0).then_some((region_num, bytes))
+                            })
+                            .collect();
+                        let _ = tx.send(needed);
+                    }
+                }
+                PrecopyOutput::StartFollows => {
+                    if let Some(missing) = missing.take() {
+                        self.start_precopy_follows(missing);
+                    }
+                    self.finish_precopy_if_ready();
+                }
+                PrecopyOutput::ReplyRun { zero_missing } => {
+                    if let Some(handle) = self.handoff.precopy_handle.take() {
+                        self.clear_seeded_owners();
+                        let elapsed_ms = self
+                            .clock
+                            .now()
+                            .saturating_duration_since(handle.began)
+                            .as_millis() as u64;
+                        if zero_missing {
+                            tracing::info!(
+                                copied_bytes = self.held_bytes(),
+                                elapsed_ms,
+                                "streaming pre-copy ready: zero missing blocks"
+                            );
+                        } else {
+                            tracing::info!(
+                                copied_bytes = self.held_bytes(),
+                                elapsed_ms,
+                                "streaming pre-copy caught up: ready for switch"
+                            );
+                        }
+                        if let PrecopyReply::Run(tx) = handle.reply {
+                            let _ = tx.send(self.precopied());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Starts either a full streaming pre-copy (`PrecopyReply::Run`) or a demand-only probe
     /// (`PrecopyReply::Demand`), cancelling any superseded pre-copy first.
     fn begin_precopy(&mut self, reply: PrecopyReply) {
-        self.abort_precopy();
-        let now = self.clock.now();
-        self.pair.submit(runtime::Request::Owners);
-        self.handoff.precopy = Some(Precopy {
+        let demand_only = matches!(reply, PrecopyReply::Demand(_));
+        let handle = PrecopyHandle {
             reply,
-            began: now,
-            phase: Phase::Listing,
-        });
+            began: self.clock.now(),
+        };
+        self.drive_precopy(PrecopyInput::Start { demand_only }, Some(handle), None);
     }
 
     /// Reports the unseeded demand of the sources assigned to this scheduler. Growth
@@ -444,17 +532,7 @@ impl Scheduler {
     /// Aborts any active pre-copy on cancellation, drain, fault, or shutdown, detaching holders
     /// that have not yet finished pre-copying.
     pub(in crate::scheduler) fn abort_precopy(&mut self) {
-        if let Some(precopy) = self.handoff.precopy.take() {
-            self.release_waiting_precopy_holders();
-            match precopy.reply {
-                PrecopyReply::Run(tx) => {
-                    let _ = tx.send(self.precopied());
-                }
-                PrecopyReply::Demand(tx) => {
-                    let _ = tx.send(Vec::new());
-                }
-            }
-        }
+        self.drive_precopy(PrecopyInput::Abort, None, None);
     }
 
     /// The runs of each listed owner's appended classes that its holder does not hold, by the
@@ -816,9 +894,9 @@ impl Scheduler {
     /// The pool's answer to the single `Owners` listing: computes demand or launches streaming
     /// follow holders once without any polling loop.
     pub(super) fn owners_answered(&mut self, completion: Completion) {
-        let Some(mut precopy) = self.handoff.precopy.take() else {
+        if !self.handoff.precopy_gate.is_active() {
             return;
-        };
+        }
         let runs = match completion {
             Completion::Owners { mut runs } => {
                 let targets = &self.policy.precopy_targets;
@@ -838,72 +916,18 @@ impl Scheduler {
                     ?other,
                     "the buffer pool refused the listing of running owners"
                 );
-                match precopy.reply {
-                    PrecopyReply::Run(tx) => {
-                        let _ = tx.send(self.precopied());
-                    }
-                    PrecopyReply::Demand(tx) => {
-                        let _ = tx.send(Vec::new());
-                    }
-                }
+                self.drive_precopy(PrecopyInput::OwnersFailed, None, None);
                 return;
             }
         };
 
         let missing = self.missing(&runs);
-        if let PrecopyReply::Demand(tx) = precopy.reply {
-            let mut needed_by_region: BTreeMap<u8, u64> = BTreeMap::new();
-            if let Some(group) = self.groups.first() {
-                for (&lender, runs) in &missing {
-                    let (_, unseeded) = self.split_seeded_and_unseeded(0, lender, runs);
-                    for (class, _, count) in unseeded {
-                        if let Some(&region) = group.regions(class).first() {
-                            let bytes =
-                                u64::from(count).saturating_mul(self.class_block_bytes(class));
-                            if bytes > 0 {
-                                *needed_by_region.entry(region).or_insert(0) += bytes;
-                            }
-                        }
-                    }
-                }
-            }
-            let needed: Vec<(u8, u64)> = needed_by_region
-                .into_iter()
-                .filter_map(|(region, bytes)| {
-                    let region_num = self
-                        .arenas
-                        .region_numbers
-                        .get(usize::from(region))
-                        .copied()
-                        .unwrap_or(region);
-                    (bytes > 0).then_some((region_num, bytes))
-                })
-                .collect();
-            let _ = tx.send(needed);
-            return;
-        }
-        if missing.is_empty() {
-            self.clear_seeded_owners();
-            let elapsed_ms = self
-                .clock
-                .now()
-                .saturating_duration_since(precopy.began)
-                .as_millis() as u64;
-            tracing::info!(
-                copied_bytes = self.held_bytes(),
-                elapsed_ms,
-                "streaming pre-copy ready: zero missing blocks"
-            );
-            if let PrecopyReply::Run(tx) = precopy.reply {
-                let _ = tx.send(self.precopied());
-            }
-            return;
-        }
-
-        self.start_precopy_follows(missing);
-        precopy.phase = Phase::Following;
-        self.handoff.precopy = Some(precopy);
-        self.finish_precopy_if_ready();
+        let has_missing = !missing.is_empty();
+        self.drive_precopy(
+            PrecopyInput::OwnersListed { has_missing },
+            None,
+            Some(missing),
+        );
     }
 
     /// Launches the single coalesced `Request::Import { follow: true }` queued in `pending_follow`
@@ -1126,34 +1150,12 @@ impl Scheduler {
     /// its zero-copy pins, drained any short-pin fallback, and covered its initial
     /// `precopy_target` (or its follow terminated).
     pub(super) fn finish_precopy_if_ready(&mut self) {
-        let ready = matches!(
-            self.handoff.precopy.as_ref().map(|p| &p.phase),
-            Some(Phase::Following)
-        ) && self
+        let any_waiting = self
             .handoff
             .imports
             .values()
-            .all(|entry| !entry.is_precopy_waiting());
-        if !ready {
-            return;
-        }
-        let Some(precopy) = self.handoff.precopy.take() else {
-            return;
-        };
-        self.clear_seeded_owners();
-        let elapsed_ms = self
-            .clock
-            .now()
-            .saturating_duration_since(precopy.began)
-            .as_millis() as u64;
-        tracing::info!(
-            copied_bytes = self.held_bytes(),
-            elapsed_ms,
-            "streaming pre-copy caught up: ready for switch"
-        );
-        if let PrecopyReply::Run(tx) = precopy.reply {
-            let _ = tx.send(self.precopied());
-        }
+            .any(PendingImport::is_precopy_waiting);
+        self.drive_precopy(PrecopyInput::CheckReady { any_waiting }, None, None);
     }
 
     /// Whether a follower holder for `lend` exists and still has an open `follow: true` import,

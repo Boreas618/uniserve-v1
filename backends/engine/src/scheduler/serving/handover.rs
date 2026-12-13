@@ -26,9 +26,13 @@
 //!   continuation to the engine that serves then, never back to this epoch while it still serves
 //!   beside the target.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 
 use crossbeam_channel::Sender;
+use hlse_core::Machine as _;
+use hlse_core::handoff::{
+    RequestHandoverInput, RequestHandoverOutcome, RequestHandoverOutput, SwapOutcome,
+};
 use hlse_core::serving::Input;
 use proto::request::{Event, RequestId};
 use storage::Key;
@@ -39,10 +43,9 @@ use super::super::Scheduler;
 use super::super::catalogue::FastBuildHasher;
 use super::super::types::{Handed, Reservations, SegmentHolders};
 
-/// A request whose hand over is under way, with the channel that tells the head how far it got.
-pub(in crate::scheduler) struct Handing {
-    /// The request's name across epochs, as the Storage Server's command states it.
-    key: RequestKey,
+/// Pure I/O reply channels for an active request handover; all protocol phases and terminal-hold
+/// gating live inside [`hlse_core::handoff::RequestHandover`].
+pub(in crate::scheduler) struct HandoverChannels {
     /// The command that drives the hand over: told [`Handed::Lent`] once the lend stands, and
     /// [`Handed::Done`] or [`Handed::Failed`] at the end.
     reply: Sender<Handed>,
@@ -50,47 +53,16 @@ pub(in crate::scheduler) struct Handing {
     /// (for instance, a tensor-parallel request spanning several GPUs): each waits for the same
     /// hand over to end and receives its final [`Handed::Done`] or [`Handed::Failed`].
     waiters: Vec<Sender<Handed>>,
-    /// How far the hand over got.
-    phase: HandPhase,
-    /// Whether the request's `Migratable` terminal is held while this epoch serves beside the
-    /// update's target. Cleared if the switch ends while the request is still lending so its
-    /// terminal is not held with no later release.
-    hold_terminal: bool,
 }
 
-/// The phases of one hand over, in order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HandPhase {
-    /// The running request forms no new step; it lends once its steps in flight landed.
-    Stopping,
-    /// The request's lend is submitted to the pool.
-    Lending,
-    /// The lend of `owner` stands; the head grows the switch's host region by the exact units its
-    /// swap-out takes and then asks for it (`Message::SwapOut`).
-    Lent { owner: OwnerId },
-    /// The pool copies the pages of `owner` to the host and repoints its table there.
-    SwappingOut { owner: OwnerId },
-    /// An import already reads the lend of `owner`, so its pages are not swapped out: they leave
-    /// as that import returns the lend, which needs no memory of this epoch.
-    Returning { owner: OwnerId },
-}
-
-/// The request a lent owner's lend carries, with the published blocks its table maps.
-pub(in crate::scheduler) struct LentRequest {
-    /// The request's name across epochs.
-    pub(in crate::scheduler) key: RequestKey,
-    /// The engine's number of the request.
-    pub(in crate::scheduler) id: RequestId,
+/// Physical layout metadata for a standing lend (home group and shared published blocks); all
+/// protocol flags (`swapped`, `handed`, key, request) live inside
+/// [`hlse_core::handoff::RequestHandover`].
+pub(in crate::scheduler) struct LentMeta {
     /// The group whose arenas hold the lent owner's pages.
     pub(in crate::scheduler) home: usize,
     /// The published blocks the lent owner's table maps, each with its context class.
     pub(in crate::scheduler) shared: HashMap<Key, u8, FastBuildHasher>,
-    /// Whether the lent owner's blocks have already been swapped out to host memory: a later
-    /// `Message::Hand` for the same request then holds no device page and completes at once.
-    pub(in crate::scheduler) swapped: bool,
-    /// Whether the lend is a hand over's: its pages are in the switch's host memory, which stays
-    /// attached until the lend ends.
-    pub(in crate::scheduler) handed: bool,
 }
 
 impl Scheduler {
@@ -139,9 +111,12 @@ impl Scheduler {
                 mappers.entry(block).or_default().push((key, false));
             }
         }
-        for lent in self.handoff.lent_requests.values() {
-            for &block in lent.shared.keys() {
-                mappers.entry(block).or_default().push((lent.key, true));
+        for (&owner, meta) in &self.handoff.lent_meta {
+            let Some(key) = self.handoff.handover.lent_key(owner.0) else {
+                continue;
+            };
+            for &block in meta.shared.keys() {
+                mappers.entry(block).or_default().push((key, true));
             }
         }
 
@@ -160,8 +135,8 @@ impl Scheduler {
                 Some(owner) => {
                     if let Some(key) = running.get(&owner).and_then(|&id| self.request_key(id)) {
                         segment.holders.push((key, false));
-                    } else if let Some(lent) = self.handoff.lent_requests.get(&owner) {
-                        segment.holders.push((lent.key, true));
+                    } else if let Some(key) = self.handoff.handover.lent_key(owner.0) {
+                        segment.holders.push((key, true));
                     } else {
                         segment.foreign = true;
                         foreign.insert(owner);
@@ -277,216 +252,271 @@ impl Scheduler {
         self.admit();
     }
 
+    /// Drives `self.handoff.handover` with `input` and performs every output it emits.
+    fn drive_handover(
+        &mut self,
+        input: RequestHandoverInput,
+        mut incoming_reply: Option<Sender<Handed>>,
+        mut swap_reservations: Option<Reservations>,
+        fail_reason: Option<&str>,
+        mut incoming_terminal: Option<Event>,
+        direct_terminal: bool,
+    ) -> Option<Event> {
+        self.handoff.handover.take(input);
+        let outputs = hlse_core::machine::drain(&mut self.handoff.handover);
+        let mut send_now = None;
+        let mut lent_any = false;
+        let mut check_drain = false;
+        for output in outputs {
+            match output {
+                RequestHandoverOutput::CoalesceWaiter { request } => {
+                    if let Some(reply) = incoming_reply.take()
+                        && let Some(channels) =
+                            self.handoff.handover_channels.get_mut(&RequestId(request))
+                    {
+                        channels.waiters.push(reply);
+                    }
+                }
+                RequestHandoverOutput::ImmediateDone { .. } => {
+                    if let Some(reply) = incoming_reply.take() {
+                        let _ = reply.send(Handed::Done);
+                    }
+                }
+                RequestHandoverOutput::ImmediateAbsent { .. } => {
+                    if let Some(reply) = incoming_reply.take() {
+                        let _ = reply.send(Handed::Absent);
+                    }
+                }
+                RequestHandoverOutput::StartDriver { request, key } => {
+                    tracing::info!(
+                        request,
+                        origin = key.origin,
+                        number = key.request,
+                        "a request is handed over to the deployment's other epoch"
+                    );
+                    if let Some(reply) = incoming_reply.take() {
+                        self.handoff.handover_channels.insert(
+                            RequestId(request),
+                            HandoverChannels {
+                                reply,
+                                waiters: Vec::new(),
+                            },
+                        );
+                    }
+                }
+                RequestHandoverOutput::StartLentDriver { request, owner } => {
+                    if let Some(reply) = incoming_reply.take() {
+                        self.handoff.handover_channels.insert(
+                            RequestId(request),
+                            HandoverChannels {
+                                reply,
+                                waiters: Vec::new(),
+                            },
+                        );
+                    }
+                    self.tell_lent(RequestId(request), OwnerId(owner));
+                }
+                RequestHandoverOutput::SubmitLend { request } => {
+                    self.take(Input::Lend {
+                        request: RequestId(request),
+                    });
+                    lent_any = true;
+                }
+                RequestHandoverOutput::TellLent { request, owner } => {
+                    self.tell_lent(RequestId(request), OwnerId(owner));
+                }
+                RequestHandoverOutput::SubmitSwapOut { request, owner } => {
+                    if let Some(reservations) = swap_reservations.take() {
+                        tracing::info!(
+                            request,
+                            owner,
+                            "a handed request's pages are swapped out to the host"
+                        );
+                        self.pair.submit(runtime::Request::SwapOut {
+                            owner: OwnerId(owner),
+                            reservations: reservations.pairs(),
+                        });
+                    }
+                }
+                RequestHandoverOutput::ReleaseHeldQuestions { request } => {
+                    self.release_held(RequestId(request));
+                }
+                RequestHandoverOutput::HoldTerminal { request } => {
+                    if let Some(terminal) = incoming_terminal.take() {
+                        self.handoff
+                            .held_terminals
+                            .insert(RequestId(request), terminal);
+                    }
+                }
+                RequestHandoverOutput::SendTerminal { .. } => {
+                    send_now = incoming_terminal.take();
+                }
+                RequestHandoverOutput::ReleaseTerminal { request } => {
+                    let id = RequestId(request);
+                    if let Some(terminal) = self.handoff.held_terminals.remove(&id) {
+                        if direct_terminal {
+                            self.obs.send_direct(id, terminal);
+                        } else {
+                            self.send_unheld(id, terminal);
+                        }
+                    }
+                }
+                RequestHandoverOutput::Finish { request, outcome } => {
+                    let id = RequestId(request);
+                    let handed = match outcome {
+                        RequestHandoverOutcome::Done => Handed::Done,
+                        RequestHandoverOutcome::Failed => {
+                            let reason = fail_reason.map(ToOwned::to_owned).unwrap_or_else(|| {
+                                format!("handing request {request} over failed")
+                            });
+                            tracing::warn!(request, %reason, "handing a request over failed");
+                            Handed::Failed(reason)
+                        }
+                    };
+                    if let Some(channels) = self.handoff.handover_channels.remove(&id) {
+                        for waiter in channels.waiters {
+                            let _ = waiter.send(handed.clone());
+                        }
+                        let _ = channels.reply.send(handed);
+                    }
+                }
+                RequestHandoverOutput::CheckDrain => {
+                    check_drain = true;
+                }
+            }
+        }
+        if lent_any {
+            self.perform();
+        }
+        if check_drain {
+            self.respond_to_drain();
+        }
+        send_now
+    }
+
     /// `Message::ReleaseHanded`: the switch ended while this epoch keeps serving (the update
-    /// rolled back or the other epoch left). Lifts any remaining fence, cancels any hand over
-    /// that has not yet lent (releasing its held model questions), stops holding terminals for
-    /// in-flight hand overs, and sends every held terminal whose `SwapOut` copy is not currently
-    /// in flight.
+    /// rolled back or the other epoch left). Lifts any remaining fence and feeds
+    /// [`RequestHandoverInput::EndSwitch`].
     pub(in crate::scheduler) fn end_handover_switch(&mut self) {
         self.unfence();
-        let stopping: Vec<RequestId> = self
-            .handoff
-            .handing
-            .iter()
-            .filter(|(_, handing)| handing.phase == HandPhase::Stopping)
-            .map(|(&id, _)| id)
-            .collect();
-        for id in stopping {
-            self.release_held(id);
-            self.finish_hand(id, Handed::Done);
-        }
-        for handing in self.handoff.handing.values_mut() {
-            handing.hold_terminal = false;
-        }
-        self.release_handed();
+        self.drive_handover(
+            RequestHandoverInput::EndSwitch,
+            None,
+            None,
+            None,
+            None,
+            false,
+        );
     }
 
     /// `Message::Hand`: hands the request named `key` over to the deployment's other epoch.
     /// `reply` is told [`Handed::Lent`] once the request's lend stands, with the host units its
     /// swap-out takes, and [`Handed::Done`] once the request holds nothing in this epoch's
     /// device memory; [`Handed::Absent`] at once when this scheduler holds no page of it.
-    ///
-    /// A second command naming a request whose hand over is already under way joins it and waits
-    /// for its outcome rather than failing: a tensor-parallel request spans several GPUs whose
-    /// release plans may each command its hand over.
     pub(in crate::scheduler) fn hand(&mut self, key: RequestKey, reply: Sender<Handed>) {
-        if let Some(handing) = self
-            .handoff
-            .handing
-            .values_mut()
-            .find(|handing| handing.key == key)
-        {
-            handing.waiters.push(reply);
-            return;
-        }
-        // A request lent already: if its pages are already on the host it holds nothing on the
-        // device; otherwise only its lent owner's pages move to the host.
-        if let Some((&owner, lent)) = self
-            .handoff
-            .lent_requests
-            .iter()
-            .find(|(_, lent)| lent.key == key)
-        {
-            if lent.swapped {
-                let _ = reply.send(Handed::Done);
-                return;
-            }
-            let id = lent.id;
-            self.handoff.handing.insert(
-                id,
-                Handing {
-                    key,
-                    reply,
-                    waiters: Vec::new(),
-                    phase: HandPhase::Lent { owner },
-                    hold_terminal: true,
-                },
-            );
-            self.tell_lent(id, owner);
-            return;
-        }
         let running = self
             .running_owners()
             .into_values()
-            .find(|&id| self.request_key(id) == Some(key));
-        let Some(id) = running else {
-            let _ = reply.send(Handed::Absent);
-            return;
-        };
-        tracing::info!(
-            request = id.0,
-            origin = key.origin,
-            number = key.request,
-            "a request is handed over to the deployment's other epoch"
-        );
-        self.handoff.handing.insert(
-            id,
-            Handing {
-                key,
-                reply,
-                waiters: Vec::new(),
-                phase: HandPhase::Stopping,
-                hold_terminal: true,
-            },
+            .find(|&id| self.request_key(id) == Some(key))
+            .map(|id| id.0);
+        self.drive_handover(
+            RequestHandoverInput::Hand { key, running },
+            Some(reply),
+            None,
+            None,
+            None,
+            false,
         );
         self.hand_idle();
     }
 
-    /// `Message::Lends`: the requests whose lends stand now, by their names across epochs. A
-    /// release plan names those no planned object names (`Request::ReleasePlan::lends`): each
-    /// keeps the epoch's session, and so its retirement, until it is handed over.
+    /// `Message::Lends`: the requests whose lends stand now, by their names across epochs.
     pub(in crate::scheduler) fn standing_lends(&self) -> Vec<RequestKey> {
-        self.handoff
-            .lent_requests
-            .values()
-            .map(|lent| lent.key)
-            .collect()
+        self.handoff.handover.standing_lends()
     }
 
     /// Whether request `id` is being handed over: it forms no new step.
     pub(in crate::scheduler) fn is_handing(&self, id: RequestId) -> bool {
-        self.handoff.handing.contains_key(&id)
+        self.handoff.handover.is_handing(id.0)
     }
 
     /// Lends every stopping request whose steps in flight landed. A request that ended meanwhile
     /// holds nothing any more, and its hand over is done.
     pub(in crate::scheduler) fn hand_idle(&mut self) {
-        let stopping: Vec<RequestId> = self
-            .handoff
-            .handing
-            .iter()
-            .filter(|(_, handing)| handing.phase == HandPhase::Stopping)
-            .map(|(&id, _)| id)
-            .collect();
+        let stopping = self.handoff.handover.stopping_requests();
         if stopping.is_empty() {
             return;
         }
         let preemptible = self.serving.preemptible();
-        let mut lent_any = false;
-        for id in stopping {
+        for request in stopping {
+            let id = RequestId(request);
             if self.serving.view(id).is_none() {
-                self.finish_hand(id, Handed::Done);
+                self.drive_handover(
+                    RequestHandoverInput::RequestGone { request },
+                    None,
+                    None,
+                    None,
+                    None,
+                    false,
+                );
                 continue;
             }
             if !preemptible.contains(&id) || self.has_in_flight_pins(id) {
                 continue;
             }
-            if let Some(handing) = self.handoff.handing.get_mut(&id) {
-                handing.phase = HandPhase::Lending;
-            }
-            self.take(Input::Lend { request: id });
-            lent_any = true;
-        }
-        if lent_any {
-            self.perform();
+            self.drive_handover(
+                RequestHandoverInput::BeginLend { request },
+                None,
+                None,
+                None,
+                None,
+                false,
+            );
         }
     }
 
     /// Whether the lend of request `id` is a hand over's: it migrates as a drain's does.
     pub(in crate::scheduler) fn lends_for_hand(&self, id: RequestId) -> bool {
-        self.handoff
-            .handing
-            .get(&id)
-            .is_some_and(|handing| handing.phase == HandPhase::Lending)
+        self.handoff.handover.is_lending(id.0)
     }
 
     /// The pool answered the lend of request `id`: it stands under `owner`, or it was refused
-    /// (`None`). A handed request's terminal is held from now on ([`Self::hold_handed`]), and the
-    /// head is told the host units its swap-out takes.
+    /// (`None`).
     pub(in crate::scheduler) fn hand_lent(&mut self, id: RequestId, owner: Option<OwnerId>) {
-        if !self.lends_for_hand(id) {
-            return;
-        }
-        let Some(owner) = owner else {
-            self.finish_hand(
-                id,
-                Handed::Failed(format!(
-                    "the pool refused the lend of handed request {}",
-                    id.0
-                )),
-            );
-            return;
-        };
-        let hold = self
-            .handoff
-            .handing
-            .get(&id)
-            .is_some_and(|handing| handing.hold_terminal);
-        if hold {
-            self.handoff.handed.insert(id);
-        }
-        if let Some(lent) = self.handoff.lent_requests.get_mut(&owner) {
-            lent.handed = true;
-        }
-        if let Some(handing) = self.handoff.handing.get_mut(&id) {
-            handing.phase = HandPhase::Lent { owner };
-        }
-        self.tell_lent(id, owner);
+        let reason = format!("the pool refused the lend of handed request {}", id.0);
+        self.drive_handover(
+            RequestHandoverInput::LendAnswered {
+                request: id.0,
+                owner: owner.map(|o| o.0),
+            },
+            None,
+            None,
+            Some(&reason),
+            None,
+            false,
+        );
     }
 
     /// Tells the head of handed request `id` that the lend of `owner` stands, with the host units
-    /// of each context class its swap-out takes: one per page the owner holds in the class's
-    /// arenas of its group, and one per published block its table maps (the buffer pool's
-    /// `swap_out` deduplicates shared blocks through `imported_sources`, never through the host
-    /// tier's cache, so every shared block in the table may take a host unit). Every count is of
-    /// the owner's own tables, none an estimate.
+    /// of each context class its swap-out takes.
     fn tell_lent(&mut self, id: RequestId, owner: OwnerId) {
-        let Some(lent) = self.handoff.lent_requests.get(&owner) else {
-            self.finish_hand(
-                id,
-                Handed::Failed(format!(
-                    "the lend of handed request {} is not recorded",
-                    id.0
-                )),
-            );
+        let Some(meta) = self.handoff.lent_meta.get(&owner) else {
+            let reason = format!("the lend of handed request {} is not recorded", id.0);
+            if let Some(channels) = self.handoff.handover_channels.remove(&id) {
+                let failure = Handed::Failed(reason);
+                for waiter in channels.waiters {
+                    let _ = waiter.send(failure.clone());
+                }
+                let _ = channels.reply.send(failure);
+            }
             return;
         };
-        let mut units = self.private_units(owner, lent.home);
-        for &class in lent.shared.values() {
+        let mut units = self.private_units(owner, meta.home);
+        for &class in meta.shared.values() {
             add_units(&mut units, class, 1);
         }
-        if let Some(handing) = self.handoff.handing.get(&id) {
-            let _ = handing.reply.send(Handed::Lent { units });
+        if let Some(channels) = self.handoff.handover_channels.get(&id) {
+            let _ = channels.reply.send(Handed::Lent { units });
         }
     }
 
@@ -509,97 +539,73 @@ impl Scheduler {
     }
 
     /// `Message::SwapOut`: the head answered [`Handed::Lent`] for the handed request named `key`.
-    /// With `Ok(reservations)`, the pool copies its lent owner's pages to the host under those
-    /// reservations and repoints the owner's table; with `Err(reason)`, host reservation failed
-    /// and the hand over fails, waking every coalesced command waiting on it.
     pub(in crate::scheduler) fn swap_out(
         &mut self,
         key: RequestKey,
         reservations: Result<Reservations, String>,
     ) {
-        let Some((id, owner, hold_terminal)) = self
-            .handoff
-            .handing
-            .iter()
-            .find(|(_, handing)| handing.key == key)
-            .and_then(|(&id, handing)| match handing.phase {
-                HandPhase::Lent { owner } => Some((id, owner, handing.hold_terminal)),
-                _ => None,
-            })
-        else {
-            return;
-        };
-        if !hold_terminal {
-            // The switch ended while host reservation ran and the terminal was already released
-            // back to this epoch: skip starting a late SwapOut that would race the returning
-            // continuation's import.
-            self.finish_hand(id, Handed::Done);
-            return;
-        }
-        let reservations = match reservations {
-            Ok(reservations) => reservations,
-            Err(reason) => {
-                self.finish_hand(id, Handed::Failed(reason));
-                return;
+        match reservations {
+            Ok(reservations) => {
+                self.drive_handover(
+                    RequestHandoverInput::SwapOut {
+                        key,
+                        reserved: true,
+                    },
+                    None,
+                    Some(reservations),
+                    None,
+                    None,
+                    false,
+                );
             }
-        };
-        if let Some(handing) = self.handoff.handing.get_mut(&id) {
-            handing.phase = HandPhase::SwappingOut { owner };
+            Err(reason) => {
+                self.drive_handover(
+                    RequestHandoverInput::SwapOut {
+                        key,
+                        reserved: false,
+                    },
+                    None,
+                    None,
+                    Some(&reason),
+                    None,
+                    false,
+                );
+            }
         }
-        tracing::info!(
-            request = id.0,
-            owner = owner.0,
-            "a handed request's pages are swapped out to the host"
-        );
-        self.pair.submit(runtime::Request::SwapOut {
-            owner,
-            reservations: reservations.pairs(),
-        });
     }
 
-    /// The pool answered the swap-out of `owner`: its table points at the host and its device
-    /// pages are released (`Done`). The pool refuses the swap-out of a lend an import already
-    /// reads (`Cause::Copy`): that import returns the lend with no memory of this epoch, so the
-    /// pages are left to the return. Any other answer fails the hand over.
+    /// The pool answered the swap-out of `owner`.
     pub(in crate::scheduler) fn swapped_out(&mut self, owner: OwnerId, completion: &Completion) {
-        let Some(id) = self
-            .handoff
-            .handing
-            .iter()
-            .find(|(_, handing)| handing.phase == HandPhase::SwappingOut { owner })
-            .map(|(&id, _)| id)
-        else {
-            return;
-        };
-        match completion {
-            Completion::Done => {
-                if let Some(lent) = self.handoff.lent_requests.get_mut(&owner) {
-                    lent.swapped = true;
-                }
-                self.finish_hand(id, Handed::Done);
-            }
+        let (outcome, reason) = match completion {
+            Completion::Done => (SwapOutcome::Done, None),
             Completion::Refused {
                 cause: runtime::Cause::Copy,
             } => {
                 tracing::info!(
-                    request = id.0,
                     owner = owner.0,
                     "an import reads the lend already: its pages leave as it returns the lend"
                 );
-                if let Some(handing) = self.handoff.handing.get_mut(&id) {
-                    handing.phase = HandPhase::Returning { owner };
-                }
+                (SwapOutcome::Reading, None)
             }
-            other => {
-                self.finish_hand(
-                    id,
-                    Handed::Failed(format!(
-                        "the pool answered the swap-out of handed request {} with {other:?}",
-                        id.0
-                    )),
-                );
-            }
-        }
+            other => (
+                SwapOutcome::Failed,
+                Some(format!(
+                    "the pool answered the swap-out of lent owner {} with {other:?}",
+                    owner.0
+                )),
+            ),
+        };
+        self.drive_handover(
+            RequestHandoverInput::SwapAnswered {
+                owner: owner.0,
+                outcome,
+            },
+            None,
+            None,
+            reason.as_deref(),
+            None,
+            false,
+        );
     }
 
     /// Follows a swap-out: the pool answers `Request::SwapOut` with the copy of the lent owner's
@@ -630,35 +636,17 @@ impl Scheduler {
         }
     }
 
-    /// The lend of `owner` ended: its pages are no request's any more, and any hand over waiting
-    /// on that owner (whether waiting for host reservation, swapping out, or waiting for its
-    /// import's return) is done.
+    /// The lend of `owner` ended: its pages are no request's any more.
     pub(in crate::scheduler) fn forget_lent(&mut self, owner: OwnerId) {
-        let handed = self
-            .handoff
-            .lent_requests
-            .remove(&owner)
-            .is_some_and(|lent| lent.handed);
-        let returned = self
-            .handoff
-            .handing
-            .iter()
-            .find(|(_, handing)| {
-                matches!(
-                    handing.phase,
-                    HandPhase::Lent { owner: held }
-                        | HandPhase::SwappingOut { owner: held }
-                        | HandPhase::Returning { owner: held }
-                        if held == owner
-                )
-            })
-            .map(|(&id, _)| id);
-        if let Some(id) = returned {
-            self.finish_hand(id, Handed::Done);
-        }
-        if handed {
-            self.respond_to_drain();
-        }
+        self.handoff.lent_meta.remove(&owner);
+        self.drive_handover(
+            RequestHandoverInput::LentReturned { owner: owner.0 },
+            None,
+            None,
+            None,
+            None,
+            false,
+        );
     }
 
     /// Records the lend of request `id` by `owner` that now stands, so that its pages and the
@@ -677,94 +665,63 @@ impl Scheduler {
             .iter()
             .filter_map(|((ctx, _), &block)| Some((block, *self.arenas.contexts.get(ctx)?)))
             .collect();
-        self.handoff.lent_requests.insert(
-            owner,
-            LentRequest {
+        self.handoff
+            .lent_meta
+            .insert(owner, LentMeta { home, shared });
+        self.drive_handover(
+            RequestHandoverInput::NoteLent {
+                owner: owner.0,
+                request: id.0,
                 key,
-                id,
-                home,
-                shared,
-                swapped: false,
-                handed: false,
             },
+            None,
+            None,
+            None,
+            None,
+            false,
         );
     }
 
     /// The terminal of handed request `id`, held while this epoch still serves beside the update's
-    /// target: the daemon routes a continuation to the engine that serves, which would be this
-    /// one. Once this epoch drains, the target serves, and the terminal leaves at once; so does
-    /// the terminal of a request that was not handed over. Returns the event when it leaves now.
+    /// target. Returns the event when it leaves now.
     pub(in crate::scheduler) fn hold_handed(
         &mut self,
         id: RequestId,
         terminal: Event,
     ) -> Option<Event> {
-        if !self.handoff.handed.remove(&id) || self.lifecycle.draining.is_some() {
-            return Some(terminal);
-        }
-        self.handoff.held_terminals.insert(id, terminal);
-        None
+        self.drive_handover(
+            RequestHandoverInput::TerminalArrived { request: id.0 },
+            None,
+            None,
+            None,
+            Some(terminal),
+            false,
+        )
     }
 
-    /// Sends the held terminals of the requests handed over: the drain began, or the update
-    /// ended. Any request whose `SwapOut` copy is still in flight stays held until `SwapOut`
-    /// completes (`finish_hand`), so a returning continuation never races the copy with
-    /// `Refused { cause: Copy }`.
+    /// Sends the held terminals of the requests handed over once the drain begins.
     pub(in crate::scheduler) fn release_handed(&mut self) {
-        let swapping: BTreeSet<RequestId> = self
-            .handoff
-            .handing
-            .iter()
-            .filter(|(_, handing)| matches!(handing.phase, HandPhase::SwappingOut { .. }))
-            .map(|(&id, _)| id)
-            .collect();
-        let mut released = BTreeMap::new();
-        let mut kept = HashMap::new();
-        for (id, terminal) in std::mem::take(&mut self.handoff.held_terminals) {
-            if swapping.contains(&id) {
-                kept.insert(id, terminal);
-            } else {
-                released.insert(id, terminal);
-            }
-        }
-        self.handoff.held_terminals = kept;
-        for (id, terminal) in released {
-            self.send_unheld(id, terminal);
-        }
+        self.drive_handover(
+            RequestHandoverInput::BeginDrain,
+            None,
+            None,
+            None,
+            None,
+            false,
+        );
     }
 
-    /// Answers the hand over of request `id` (its driver and every coalesced waiter) and forgets
-    /// it. A request that failed to hand over and still runs takes its held questions back; a
-    /// request whose terminal waited for an in-flight `SwapOut` after the switch ended releases
-    /// it now.
-    fn finish_hand(&mut self, id: RequestId, outcome: Handed) {
-        let Some(handing) = self.handoff.handing.remove(&id) else {
-            return;
-        };
-        if let Handed::Failed(reason) = &outcome {
-            tracing::warn!(request = id.0, %reason, "handing a request over failed");
-            self.release_held(id);
-        }
-        if (!handing.hold_terminal || self.lifecycle.draining.is_some())
-            && let Some(terminal) = self.handoff.held_terminals.remove(&id)
-        {
-            self.send_unheld(id, terminal);
-        }
-        for waiter in handing.waiters {
-            let _ = waiter.send(outcome.clone());
-        }
-        let _ = handing.reply.send(outcome);
-    }
-
-    /// Fails every hand over under way with `reason`: the scheduler stops.
+    /// Fails every hand over under way with `reason` and releases any held terminals directly: the
+    /// scheduler failed or stops.
     pub(in crate::scheduler) fn abort_hands(&mut self, reason: &str) {
-        for (_, handing) in std::mem::take(&mut self.handoff.handing) {
-            let failure = Handed::Failed(reason.to_owned());
-            for waiter in handing.waiters {
-                let _ = waiter.send(failure.clone());
-            }
-            let _ = handing.reply.send(failure);
-        }
+        self.drive_handover(
+            RequestHandoverInput::AbortAll,
+            None,
+            None,
+            Some(reason),
+            None,
+            true,
+        );
     }
 }
 
