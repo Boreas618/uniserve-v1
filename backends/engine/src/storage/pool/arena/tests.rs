@@ -198,7 +198,6 @@ fn dual_plan_restore_parts_skips_retained_parked_and_foreign_slots() {
             next_handle_id: 1,
             rw_warm_segments: super::split::max_dual_rw_segments(capacity as u32),
             rw_demand_segments: 0,
-            pre_detach: None,
         };
         let rw_start = shell.pool.rw_start_index();
         for i in 0..ro_seed {
@@ -662,7 +661,6 @@ fn dual_shell_table_segments_budgets_working_set_rw_and_expands_on_live_demand()
         next_handle_id: 1,
         rw_warm_segments: 17,
         rw_demand_segments: 0,
-        pre_detach: None,
     };
     let all_ro: Vec<CacheSegment> = (0..capacity as u32)
         .map(|ordinal| CacheSegment {
@@ -808,7 +806,6 @@ fn dual_prepare_and_commit_keep_pool_live_prefix_unchanged_until_commit() {
         next_handle_id: 1,
         rw_warm_segments: super::split::max_dual_rw_segments(6),
         rw_demand_segments: 0,
-        pre_detach: None,
     };
     let rw_start = shell.pool.rw_start_index();
     for (i, &seg) in all_ro.iter().take(2).enumerate() {
@@ -1304,7 +1301,6 @@ fn dual_reconcile_preserves_free_slots_and_metadata_across_partial_release_failu
             next_handle_id: 1,
             rw_warm_segments: super::split::max_dual_rw_segments(6),
             rw_demand_segments: 0,
-            pre_detach: None,
         };
         let rw_start = shell.pool.rw_start_index();
         for (i, &seg) in all_ro.iter().take(4).enumerate() {
@@ -1356,22 +1352,19 @@ fn dual_reconcile_preserves_free_slots_and_metadata_across_partial_release_failu
         shell.pool.take(DualPoolInput::CompleteRetire);
         let _ = shell.pool.next();
 
-        // Preview Detach(Mutable, keep_owned = 0) on `post_pool` while keeping live `shell.pool`
-        // uncommitted (matching the new preview-execute-commit order in `SplitRelease::run`).
-        let pre_pool = shell.pool.clone();
-        let pre_ro = pre_pool.ro_slots().to_vec();
-        let pre_rw = pre_pool.rw_slots().to_vec();
-        let pre_free = pre_pool.free_slots().to_vec();
-        let pre_meta = shell.meta.clone();
-        let mut post_pool = pre_pool.clone();
-        post_pool.take(DualPoolInput::Detach {
+        // Stage BeginDetach(Mutable, keep_owned = 0) on live `shell.pool` while keeping slots
+        // uncommitted (matching the staged preview-execute-commit order in `SplitRelease::run`).
+        let pre_ro = shell.pool.ro_slots().to_vec();
+        let pre_rw = shell.pool.rw_slots().to_vec();
+        let pre_free = shell.pool.free_slots().to_vec();
+        shell.pool.take(DualPoolInput::BeginDetach {
             subregion: Subregion::Mutable,
             keep_owned: 0,
             bounded_mapped: 0,
             lease_drained: true,
             publish_drained: true,
         });
-        let (release_parked_indices, park_tail_count) = match post_pool.next() {
+        let (release_parked_indices, park_tail_count) = match shell.pool.next() {
             Some(DualPoolOutput::Detached {
                 release_parked_indices,
                 park_tail_count,
@@ -1381,7 +1374,6 @@ fn dual_reconcile_preserves_free_slots_and_metadata_across_partial_release_failu
         };
         assert_eq!(release_parked_indices.len(), 1);
         assert_eq!(park_tail_count, 1);
-        shell.pre_detach = Some((pre_pool, post_pool, pre_meta));
         (shell, pre_ro, pre_rw, pre_free)
     };
 
@@ -1456,7 +1448,6 @@ fn plan_unpark_restores_exact_borrowed_handles_bit_for_bit() {
         next_handle_id: 1,
         rw_warm_segments: 5,
         rw_demand_segments: 0,
-        pre_detach: None,
     };
     let rw_start = shell.pool.rw_start_index();
     for i in 0..4 {

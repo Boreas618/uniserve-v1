@@ -71,7 +71,7 @@ mod view;
 
 use std::sync::{Arc, Mutex};
 
-use hlse_core::dual_pool::Subregion;
+use hlse_core::dual_pool::{SegmentRange, Subregion};
 use platform::private::PrivateReservation;
 use platform::{DeviceId, DeviceRange, Lease, ReadWrite, SegmentKind, Stream};
 use proto::config::WriteProtection;
@@ -143,8 +143,9 @@ struct Segments {
     segments: Vec<CacheSegment>,
     /// Epoch of this rank, used to key newly restored local mutable segments.
     own_epoch: u64,
-    /// The first segment given back in single-arena mode; the segment count while none is.
-    released_from: u32,
+    /// Authoritative contiguous mapped prefix `[0, mapped)` in single-arena mode (`dual = None`),
+    /// driven exclusively through [`hlse_core::machine::Machine::take`].
+    range: SegmentRange,
     /// The parts of the storage in address order.
     parts: Vec<SegmentPart>,
     /// The reserved length of each recurrent spare segment, which lie after the parts in address
@@ -293,7 +294,7 @@ impl Arena {
             let initial_mapped = step_layout
                 .initial_chunks
                 .map_or(total_chunks, |n| n.min(total_chunks));
-            let state = Arc::new(StepChunkState::new(initial_mapped));
+            let state = Arc::new(StepChunkState::new(total_chunks, initial_mapped));
             let chunk_lengths: Arc<[u64]> = step_layout.chunk_lengths.as_slice().into();
             Some(StepGrowHandle::new(
                 None,
@@ -549,7 +550,10 @@ impl Arena {
             Some((step_part_start, mapped_step_chunks))
                 if !step_layout.chunk_lengths.is_empty() =>
             {
-                let state = Arc::new(StepChunkState::new(mapped_step_chunks));
+                let state = Arc::new(StepChunkState::new(
+                    step_layout.chunk_lengths.len(),
+                    mapped_step_chunks,
+                ));
                 let chunk_lengths: Arc<[u64]> = step_layout.chunk_lengths.as_slice().into();
                 Some(StepGrowHandle::new(
                     Some(Arc::clone(&storage)),
@@ -801,7 +805,7 @@ impl Arena {
                 if let Some(dual) = &segments.dual {
                     Cow::Owned(dual.runs_for(Subregion::Immutable))
                 } else {
-                    let held = usize::try_from(segments.released_from).unwrap_or(usize::MAX);
+                    let held = usize::try_from(segments.range.mapped()).unwrap_or(usize::MAX);
                     Cow::Borrowed(&device.runs[..held.min(device.runs.len())])
                 }
             }
@@ -851,7 +855,7 @@ impl Arena {
                 Cow::Borrowed(&segments.segments),
                 dual.pool.total_held() as u32,
             )),
-            (None, _) => Some((Cow::Borrowed(&segments.segments), segments.released_from)),
+            (None, _) => Some((Cow::Borrowed(&segments.segments), segments.range.mapped())),
         }
     }
 
@@ -881,7 +885,7 @@ impl Arena {
             .and_then(|device| device.segments.as_ref())
         {
             Some(segments) => {
-                u64::from(segments.first_unit(segments.released_from)) * self.unit_bytes
+                u64::from(segments.first_unit(segments.range.mapped())) * self.unit_bytes
             }
             None => self.region_bytes(),
         }

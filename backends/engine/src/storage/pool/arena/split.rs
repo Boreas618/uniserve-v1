@@ -5,10 +5,12 @@
 //! serving steps.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
-use hlse_core::dual_pool::{DualPool, DualPoolInput, Subregion};
+use hlse_core::dual_pool::{
+    DualPool, DualPoolInput, SegmentRange, StepChunks, StepChunksInput, StepChunksOutput, Subregion,
+};
 use hlse_core::machine::Machine;
 use platform::reclaim::Completion;
 use platform::{DeviceId, Event, SegmentKind, Stream};
@@ -195,9 +197,9 @@ impl SplitRelease {
             }
         }
 
-        // Execute and commit one subregion at a time so each subregion records its exact
-        // `pre_detach` snapshot before VMM mutations and reconciles from observed `DualMapping`
-        // state on any mid-VMM or Storage Server failure.
+        // Execute and commit one subregion at a time so each subregion stages `BeginDetach`
+        // before VMM mutations and reconciles in place via `ReconcileDetach` from observed
+        // `DualMapping` state on any mid-VMM or Storage Server failure.
         for op in &prepared {
             {
                 let mut guard = lock(cache);
@@ -565,46 +567,72 @@ pub(crate) struct StepLayout {
 /// Lock hierarchy invariant: `StepGrowHandle::map_to` and `StepGrowHandle::release_all` execute
 /// completely off the inference worker hot path and outside `Mutex<KvStorage>`, and `release_all`
 /// NEVER holds `gate` while waiting on [`Extent::wait_all_returned`] so lease draining never
-/// self-deadlocks on `gate`.
+/// self-deadlocks on `gate`. All protocol-advancing state lives inside the Verus-verified
+/// [`StepChunks`] machine behind leaf mutex `machine` (never held across VMM or wait calls).
 pub(crate) struct StepChunkState {
     gate: Mutex<()>,
-    mapped: AtomicUsize,
-    /// Number of active `release_all` invocations draining step-page leases; off-hotpath growth
-    /// yields cleanly rather than racing a drain release.
-    releasing: AtomicUsize,
-    /// Number of active `release_all` invocations currently awaiting `Extent::wait_all_returned`
-    /// outside `gate`.
-    waiting_leases: AtomicUsize,
+    machine: Mutex<StepChunks>,
 }
 
 impl StepChunkState {
-    pub(crate) fn new(mapped: usize) -> Self {
+    pub(crate) fn new(total: usize, mapped: usize) -> Self {
         Self {
             gate: Mutex::new(()),
-            mapped: AtomicUsize::new(mapped),
-            releasing: AtomicUsize::new(0),
-            waiting_leases: AtomicUsize::new(0),
+            machine: Mutex::new(StepChunks::new(total, mapped)),
         }
     }
 
     pub(crate) fn mapped(&self) -> usize {
-        self.mapped.load(Ordering::Acquire)
+        lock(&self.machine).mapped()
+    }
+
+    fn take(&self, input: StepChunksInput) -> Option<StepChunksOutput> {
+        let mut machine = lock(&self.machine);
+        machine.take(input);
+        machine.next()
+    }
+
+    fn try_begin_map(&self, target: usize) -> Option<usize> {
+        match self.take(StepChunksInput::TryBeginMap { target }) {
+            Some(StepChunksOutput::MapChunk { index }) => Some(index),
+            _ => None,
+        }
+    }
+
+    fn finish_map_chunk(&self) {
+        let _ = self.take(StepChunksInput::FinishMapChunk);
+    }
+
+    fn clear_mapped(&self) {
+        let _ = self.take(StepChunksInput::ClearMapped);
+    }
+
+    fn reconcile_mapped(&self, surviving: usize) {
+        let _ = self.take(StepChunksInput::ReconcileMapped { surviving });
+    }
+
+    #[cfg(test)]
+    fn waiting_leases(&self) -> usize {
+        lock(&self.machine).waiting_leases()
     }
 }
 
-/// RAII counter decrementing an [`AtomicUsize`] on every exit path (normal return, `?`, or panic).
-struct AtomicCounterGuard<'a>(&'a AtomicUsize);
+/// RAII guard advancing [`StepChunks`] on entry/exit (normal return, `?`, or panic).
+struct StepChunksGuard<'a> {
+    state: &'a StepChunkState,
+    leave: StepChunksInput,
+}
 
-impl<'a> AtomicCounterGuard<'a> {
-    fn enter(counter: &'a AtomicUsize) -> Self {
-        counter.fetch_add(1, Ordering::AcqRel);
-        Self(counter)
+impl<'a> StepChunksGuard<'a> {
+    fn enter(state: &'a StepChunkState, enter: StepChunksInput, leave: StepChunksInput) -> Self {
+        let _ = state.take(enter);
+        Self { state, leave }
     }
 }
 
-impl Drop for AtomicCounterGuard<'_> {
+impl Drop for StepChunksGuard<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        let _ = self.state.take(self.leave);
     }
 }
 
@@ -665,13 +693,13 @@ impl StepGrowHandle {
     /// `StepChunkState::gate`.
     #[cfg(test)]
     pub(crate) fn is_waiting_for_leases(&self) -> bool {
-        self.state.waiting_leases.load(Ordering::Acquire) > 0
+        self.state.waiting_leases() > 0
     }
 
     /// Maps and synchronously zeroes any unmapped leading step-page chunks up to `target_chunks`
     /// strictly off the inference worker hot path.
     ///
-    /// Awaits each chunk's zeroing `Event` on `stream` before publishing `state.mapped` and
+    /// Awaits each chunk's zeroing `Event` on `stream` before publishing `state` and
     /// `extent.step_end`, so subsequent kernels on worker streams observe completely zeroed memory
     /// across streams with zero hot-path synchronization. Yields cleanly between chunks whenever a
     /// drain `release_all` is active (`releasing > 0`).
@@ -686,15 +714,10 @@ impl StepGrowHandle {
         // Acquire `state.gate` one chunk at a time so off-hotpath pre-mapping yields cleanly
         // between chunks whenever a drain `release_all` arrives.
         loop {
-            if self.state.mapped() >= target || self.state.releasing.load(Ordering::Acquire) > 0 {
-                break;
-            }
-
             let _guard = lock(&self.state.gate);
-            let current = self.state.mapped();
-            if current >= target || self.state.releasing.load(Ordering::Acquire) > 0 {
+            let Some(current) = self.state.try_begin_map(target) else {
                 break;
-            }
+            };
 
             let offset =
                 self.step_va_start + self.chunk_lengths[..current].iter().copied().sum::<u64>();
@@ -718,9 +741,8 @@ impl StepGrowHandle {
                 }
             }
 
-            let next = current + 1;
             mapped_now += 1;
-            self.state.mapped.store(next, Ordering::Release);
+            self.state.finish_map_chunk();
             self.extent.set_step_end(offset + length);
         }
 
@@ -746,7 +768,11 @@ impl StepGrowHandle {
     /// wait on [`Extent::wait_all_returned`] executes strictly outside `state.gate` and aborts
     /// immediately if the current epoch cancels.
     pub(crate) fn release_all(&self) -> Result<(usize, u64)> {
-        let _releasing = AtomicCounterGuard::enter(&self.state.releasing);
+        let _releasing = StepChunksGuard::enter(
+            &self.state,
+            StepChunksInput::EnterRelease,
+            StepChunksInput::LeaveRelease,
+        );
 
         loop {
             let guard = lock(&self.state.gate);
@@ -774,13 +800,17 @@ impl StepGrowHandle {
             // modified; drop `state.gate` immediately and await `wait_all_returned` completely
             // outside the mutex so concurrent steps and `map_to` never see a transient zero bound.
             if !self.extent.try_clear_step_end_if_idle(self.step_va_start) {
-                let _waiting = AtomicCounterGuard::enter(&self.state.waiting_leases);
+                let _waiting = StepChunksGuard::enter(
+                    &self.state,
+                    StepChunksInput::EnterWaitLeases,
+                    StepChunksInput::LeaveWaitLeases,
+                );
                 drop(guard);
 
                 self.extent.wait_all_returned()?;
                 continue;
             }
-            self.state.mapped.store(0, Ordering::SeqCst);
+            self.state.clear_mapped();
 
             let mut returned = Completion::done();
             if let Some(storage) = &self.storage {
@@ -800,7 +830,7 @@ impl StepGrowHandle {
                         });
                         let surviving_bytes: u64 =
                             self.chunk_lengths[..surviving].iter().copied().sum();
-                        self.state.mapped.store(surviving, Ordering::Release);
+                        self.state.reconcile_mapped(surviving);
                         self.extent
                             .set_step_end(self.step_va_start + surviving_bytes);
                         return Err(error);
@@ -1259,7 +1289,6 @@ pub(super) fn split(
             next_handle_id: 1,
             rw_warm_segments,
             rw_demand_segments: 0,
-            pre_detach: None,
         };
         for (i, &seg) in all_ro_segments.iter().enumerate().take(ro_held as usize) {
             let handle = shell.alloc_handle(Subregion::Immutable, seg, i, runs.get(i).cloned());
@@ -1335,7 +1364,7 @@ pub(super) fn split(
     let segments = Segments {
         segments: all_ro_segments,
         own_epoch: epoch,
-        released_from,
+        range: SegmentRange::new(count as u32, released_from),
         parts: segment_parts,
         spares,
         dual,
