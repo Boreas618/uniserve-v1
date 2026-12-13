@@ -402,6 +402,8 @@ struct Bench {
     region: std::sync::Arc<DeviceAllocation>,
     /// The stream the runner's graphs replay on.
     stream: Stream,
+    /// Page-locked readback staging reserved for the bench's host downloads (`to_vec2`).
+    staging: platform::PinnedReservation,
 }
 
 impl Bench {
@@ -450,6 +452,14 @@ impl Bench {
         // A worker's warm-up ends with the instantiation of every graph it captured.
         runner.graphs.instantiate(background)?;
 
+        // Host readbacks (`outputs[0].to_vec2::<f32>()`) carve page-locked staging via
+        // `platform::copy_to_host_reserved`; reserve the exact size of one full logit matrix.
+        let staging = platform::reserve_pinned(
+            background,
+            DEVICE,
+            ROWS * VOCABULARY * std::mem::size_of::<f32>(),
+        )?;
+
         Ok(Self {
             runner,
             serving,
@@ -457,11 +467,19 @@ impl Bench {
             used,
             region,
             stream,
+            staging,
         })
+    }
+
+    /// Reads the logits of `rows` rows from `outputs` under this bench's staging reservation.
+    fn read(&self, outputs: &[Tensor], rows: usize) -> TestResult<Vec<Vec<f32>>> {
+        let _staging = self.staging.enter();
+        self.runner.read(outputs, rows)
     }
 
     /// One replayed step of `ids` under `bound`: its logits.
     fn step(&mut self, ids: &[u32], bound: u32) -> TestResult<Vec<Vec<f32>>> {
+        let _staging = self.staging.enter();
         let bucket = self.runner.prepare_inputs(&batch(ids, bound), &tables())?;
         let outputs = self.runner.graphs.replay(&bucket)?;
         self.runner.read(&outputs, ids.len())
@@ -676,6 +694,12 @@ fn a_replay_copies_its_columns_and_its_host_values_to_the_device() -> TestResult
         assert!(runner.graphs.launch_table(&bucket).unwrap().is_empty());
         assert_eq!(runner.graphs.input_copies(&bucket).unwrap().len(), 1);
 
+        // Host readbacks (`outputs[0].to_vec1`, `outputs[1].to_vec1`) carve page-locked staging
+        // via `platform::copy_to_host_reserved`; reserve one column's bytes on GPU 0.
+        let staging =
+            platform::reserve_pinned(background, DEVICE, ROWS * std::mem::size_of::<f32>())?;
+        let _staging = staging.enter();
+
         for step in 0..5_u32 {
             let ids: Vec<u32> = (0..ROWS as u32).map(|row| 10 * step + row).collect();
             let prepared = runner.prepare_inputs(&batch(&ids, 100 + step), &tables())?;
@@ -715,7 +739,7 @@ fn a_replay_computes_what_the_eager_forward_and_the_host_formula_compute() -> Te
                 .runner
                 .prepare_inputs(&batch(&ids, bound), &tables())?;
             let outputs = bench.runner.graphs.eager(&bench.runner, &bucket)?;
-            let eager = bench.runner.read(&outputs, ids.len())?;
+            let eager = bench.read(&outputs, ids.len())?;
             assert_eq!(replayed, eager);
 
             assert!(close(&replayed, &host_logits(&ids, bound)?));
