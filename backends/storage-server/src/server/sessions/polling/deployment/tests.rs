@@ -4730,3 +4730,59 @@ fn deployment_control_ops_preserve_pending_stop_follow_remote_notices() {
         "boundary dropped StopFollowRemote"
     );
 }
+
+#[test]
+fn ended_import_flushes_completion_immediately_without_waiting_for_next_turn() {
+    let (mut hosted, mut importers, mut serving, serving_client) =
+        preparing_update(Duration::from_secs(1));
+
+    importers[0].submit(3, import_of(serving_client, 11));
+    let mut started = Vec::new();
+    let (_, notices) = hosted.turn(DEPLOYMENT, 1_000);
+    for notice in notices {
+        if let Notice::StartImport { task, .. } = notice {
+            started.push(task);
+        }
+    }
+    let asked = questions(&drain_completions(&mut serving));
+    if !asked.is_empty() {
+        let mut offset = 64;
+        for (number, (question, owners)) in (100u64..).zip(asked) {
+            let offsets: Vec<Option<u64>> = owners
+                .iter()
+                .map(|_| {
+                    let at = offset;
+                    offset += 64;
+                    Some(at)
+                })
+                .collect();
+            serving.submit(
+                number,
+                Request::Reply {
+                    question,
+                    offsets,
+                    moves: Vec::new(),
+                },
+            );
+            let (_, notices) = hosted.turn(DEPLOYMENT, 1_000);
+            for notice in notices {
+                if let Notice::StartImport { task, .. } = notice {
+                    started.push(task);
+                }
+            }
+        }
+    }
+    assert_eq!(started.len(), 1, "expected one started import task");
+    let _ = drain_completions(&mut importers[0]);
+
+    // Ending the import task must immediately deliver and flush `Completion::Imported` onto the
+    // importing client's queue pair without waiting for another `Deployment::turn`.
+    let _ = hosted.ended(DEPLOYMENT, started[0], true);
+    let completions = drain_completions(&mut importers[0]);
+    assert!(
+        completions
+            .iter()
+            .any(|(_, (id, c))| *id == RequestId(3) && matches!(c, Completion::Imported { .. })),
+        "expected immediate Completion::Imported flush on ended(), got {completions:?}"
+    );
+}

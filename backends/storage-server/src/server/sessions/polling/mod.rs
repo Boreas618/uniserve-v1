@@ -788,10 +788,18 @@ impl Pools {
         }
     }
 
-    /// A task ended and touches its blocks no more ([`BufferPool::ended`]).
+    /// A task ended and touches its blocks no more ([`BufferPool::ended`]), immediately delivering
+    /// and flushing any resulting completions and notices.
     pub(super) fn ended(&mut self, deployment: &str, task: (QueueId, RequestId), ok: bool) {
-        if let Some(hosted) = self.deployments.get_mut(deployment) {
-            hosted.ended(deployment, task, ok);
+        let Some(notices) = self
+            .deployments
+            .get_mut(deployment)
+            .map(|hosted| hosted.ended(deployment, task, ok))
+        else {
+            return;
+        };
+        for notice in notices {
+            self.notify(notice);
         }
     }
 
