@@ -465,15 +465,38 @@ impl Updater {
                     }
                 }
             }
+            // A rollback's target leaves once it drained, or once the daemon accounts that it
+            // holds no request any more (`HandedBack`). Stopping a target that leaves while
+            // sibling targets still serve or before every previous engine serves again frees its
+            // host's memory immediately instead of waiting on sibling lends that depend on that
+            // room; when this leave ends the wait, `progress_rollback` stops all unproven leaving
+            // targets in the same step.
             (Stage::Switching, true, EngineReport::Drained { .. })
             | (Stage::Switching, true, EngineReport::HandedBack) => {
+                let mut stop: Option<(String, u64)> = None;
                 if let Some(mut u) = self.active.take() {
                     if let ActiveForm::Epoch(mut t) = u.form {
-                        let ghost tlen = t.targets@.len();
-                        let _ = idx_set_insert(&mut t.target_left, target, Ghost(tlen));
+                        let launch = t.targets[target].launch;
+                        if !u64_vec_contains(&t.staying, launch) {
+                            let ghost tlen = t.targets@.len();
+                            let inserted = idx_set_insert(&mut t.target_left, target, Ghost(tlen));
+                            let ends_wait = u.acknowledged.len() == u.nodes.len()
+                                && t.relaunching.len() == 0
+                                && Self::all_targets_gone(&t);
+                            if inserted
+                                && !u64_vec_contains(&t.targets_exited, launch)
+                                && !ends_wait
+                            {
+                                stop = Some((clone_string(&u.group), launch));
+                            }
+                        }
                         u.form = ActiveForm::Epoch(t);
                     }
                     self.active = Some(u);
+                }
+                if let Some((group, launch)) = stop {
+                    let ticket = self.issue();
+                    self.emit(Output::Stop(Stop { ticket, group, launch }));
                 }
             }
             // A target that drains for a rollback released memory on `host`: the previous engines
@@ -805,12 +828,28 @@ impl Updater {
             return;
         }
         if is_target {
+            let mut newly_exited_host: Option<String> = None;
+            let mut growing: Vec<Node> = Vec::new();
+            let no_cont = self.continuation.is_none();
             if let Some(mut u) = self.active.take() {
                 if let ActiveForm::Epoch(mut t) = u.form {
                     let ghost tlen = t.targets@.len();
                     let _ = idx_set_insert(&mut t.target_left, index, Ghost(tlen));
-                    // Its node reaped it: the target is proven ended.
+                    // Its node reaped it: the target is proven ended. During an epoch rollback
+                    // before claims begin, its exit freed its host's memory while sibling targets
+                    // may still wait on that room: grow the previous engines on its host at once.
+                    let was_exited = u64_vec_contains(&t.targets_exited, launch);
                     u64_set_insert_sorted(&mut t.targets_exited, launch);
+                    let siblings_remain = !(Self::all_targets_gone(&t) && t.relaunching.len() == 0);
+                    if stage_eq(u.stage, Stage::Switching)
+                        && u.back
+                        && no_cont
+                        && !was_exited
+                        && siblings_remain
+                    {
+                        newly_exited_host = Some(clone_string(&t.targets[index].host));
+                        growing = clone_nodes(u.nodes.as_slice());
+                    }
                     u.form = ActiveForm::Epoch(t);
                 }
                 self.active = Some(u);
@@ -834,6 +873,13 @@ impl Updater {
                         self.relaunch_target(index, launch);
                     } else {
                         self.roll_back(failure, Some(index), now_ns);
+                    }
+                }
+                (Stage::Switching, true) => {
+                    if let Some(target_host) = newly_exited_host {
+                        let mut hvec: Vec<String> = Vec::new();
+                        hvec.push(target_host);
+                        self.emit_grow_on(hvec.as_slice(), growing.as_slice());
                     }
                 }
                 _ => {}
@@ -937,6 +983,7 @@ impl Updater {
             spec_updater_relaunched(old(self).spec_view(), final(self).spec_view()),
     {
         let mut adopt: Option<(String, String, u32, u64)> = None;
+        let mut stop: Option<(String, u64)> = None;
         let mut unstarted: Option<String> = None;
         let back = match &self.active {
             Some(u) => u.back,
@@ -973,6 +1020,16 @@ impl Updater {
                             if !u.back {
                                 let ghost tlen = t.targets@.len();
                                 let _ = idx_set_remove(&mut t.target_left, index, Ghost(tlen));
+                            } else {
+                                let ends_wait = u.acknowledged.len() == u.nodes.len()
+                                    && t.relaunching.len() == 0
+                                    && Self::all_targets_gone(&t);
+                                if !u64_vec_contains(&t.staying, launch)
+                                    && !u64_vec_contains(&t.targets_exited, launch)
+                                    && !ends_wait
+                                {
+                                    stop = Some((clone_string(&u.group), launch));
+                                }
                             }
                             adopt = Some((
                                 clone_string(&t.targets[index].host),
@@ -999,6 +1056,10 @@ impl Updater {
                 launch,
                 epoch: None,
             });
+        }
+        if let Some((group, launch)) = stop {
+            let ticket = self.issue();
+            self.emit(Output::Stop(Stop { ticket, group, launch }));
         }
         match unstarted {
             Some(reason) if !back => {

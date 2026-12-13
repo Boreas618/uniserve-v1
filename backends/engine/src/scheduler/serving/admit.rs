@@ -1481,30 +1481,22 @@ impl Scheduler {
             // requests finish and before growth arrives.
             if let (Some(&home), Some(entry)) =
                 (self.requests.homes.get(&req_id), self.requests.get(&req_id))
+                && self.below_reach(home)
             {
-                let below = match self.below_reach(home) {
+                let fits_now = match self.holds_alone(
+                    home,
+                    entry.prompt.len(),
+                    entry.binding.writes,
+                    super::relief::Extent::Now,
+                ) {
                     Ok(v) => v,
                     Err(error) => {
                         self.fail(error);
                         return (false, false);
                     }
                 };
-                if below {
-                    let fits_now = match self.holds_alone(
-                        home,
-                        entry.prompt.len(),
-                        entry.binding.writes,
-                        super::relief::Extent::Now,
-                    ) {
-                        Ok(v) => v,
-                        Err(error) => {
-                            self.fail(error);
-                            return (false, false);
-                        }
-                    };
-                    if !fits_now {
-                        continue;
-                    }
+                if !fits_now {
+                    continue;
                 }
             }
             preempted.push(req_id);

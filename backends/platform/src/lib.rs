@@ -100,7 +100,9 @@ pub use memory::lease::{
     Access, Completed, Drained, Event, EventState, Keeper, Lease, Lender, Memory, Pending,
     ReadOnly, ReadWrite, Recording, WeakLease,
 };
-pub use memory::pinned::{PinnedBuffer, PinnedReservation, StagingGuard, reserve_pinned};
+pub use memory::pinned::{
+    PinnedBuffer, PinnedReservation, StagingGuard, reserve_pinned, warm_pinned,
+};
 pub use memory::pool::{Budget, PoolKind};
 pub use memory::private;
 pub use memory::vmm::{

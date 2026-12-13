@@ -1888,7 +1888,7 @@ impl Scheduler {
     ) -> Result<bool, Error> {
         // A demand without an answer still gives the arena the bytes it asked for.
         if needs.is_empty()
-            || self.below_reach(index)?
+            || self.below_reach(index)
             || self.demanding(needs)
             || needs.keys().any(|&arena| {
                 self.resizing(arena)

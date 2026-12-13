@@ -1077,6 +1077,11 @@ impl Pair {
         let mut items = Vec::with_capacity(requests.len());
         let mut matched_keys: HashSet<u64, FastBuildHasher> =
             HashSet::with_capacity_and_hasher(requests.len(), FastBuildHasher);
+        let mut candidates_by_owner: HashMap<
+            Option<u64>,
+            (Vec<hlse_core::serving::StampingRef>, usize),
+            FastBuildHasher,
+        > = HashMap::with_hasher(FastBuildHasher);
         let mut unmatched_payloads = VecDeque::new();
 
         for mut request in requests {
@@ -1084,17 +1089,21 @@ impl Pair {
                 .map(std::mem::take)
                 .unwrap_or_default();
             let req_owner = super::types::owner_of(&request).map(|o| o.0);
-            let matched = self
-                .order
-                .stamping_candidates(req_owner)
-                .into_iter()
-                .find(|cand| {
-                    !matched_keys.contains(&cand.key)
-                        && self
-                            .payloads
-                            .get(&cand.entry)
-                            .is_some_and(|waiting| same_ignoring_stamps(waiting, &request))
-                });
+            let (cands, cursor) = candidates_by_owner
+                .entry(req_owner)
+                .or_insert_with(|| (self.order.stamping_candidates(req_owner), 0));
+            // Advance past already-matched head candidates so FIFO stamp returns match in O(1)
+            // amortized time instead of re-scanning earlier matched entries per owner.
+            while *cursor < cands.len() && matched_keys.contains(&cands[*cursor].key) {
+                *cursor += 1;
+            }
+            let matched = cands[*cursor..].iter().copied().find(|cand| {
+                !matched_keys.contains(&cand.key)
+                    && self
+                        .payloads
+                        .get(&cand.entry)
+                        .is_some_and(|waiting| same_ignoring_stamps(waiting, &request))
+            });
             if let Some(cand) = matched {
                 if let Some(waiting) = self.payloads.get_mut(&cand.entry)
                     && let Some(after) = stamps_of(waiting)
@@ -1457,13 +1466,15 @@ impl Pair {
                         is_multi_grow_item,
                     )?;
                     self.map(executor, id, &request, &completion, attached, finish_owner);
-                    if self.order.has_given_up() {
-                        self.order.take(OrderInput::PruneGivenUp);
-                    }
                     return Ok(Some((id, Some(request), completion)));
                 }
                 _ => unreachable!("QueueOrder::Complete always produces an outcome"),
             }
+        }
+        // Prune `given_up` once at the end of a completion drain rather than scanning every
+        // outstanding entry on each individual completion (avoiding O(K * M) blowups on bursts).
+        if self.order.has_given_up() {
+            self.order.take(OrderInput::PruneGivenUp);
         }
         Ok(None)
     }
@@ -1913,6 +1924,32 @@ impl Pair {
             runtime::Request::Store { keys, .. } => {
                 let pages = self.max_class_pages();
                 Some(wire::max_store_copy_payload(keys.len(), pages))
+            }
+            runtime::Request::Clone { class, .. } => {
+                let Some(shape) = self.shape(*class) else {
+                    return ring;
+                };
+                let copy = wire::framed_record_bytes(
+                    ring,
+                    wire::max_store_copy_payload(1, shape.pages)
+                        .max(wire::max_shortage_payload(shape.pages)),
+                );
+                let upcall =
+                    wire::framed_record_bytes(ring, wire::max_upcall_payload(shape.pages, 0));
+                return copy.saturating_add(upcall).min(ring);
+            }
+            runtime::Request::Load { class, keys, .. } => {
+                let Some(shape) = self.shape(*class) else {
+                    return ring;
+                };
+                let pages = keys.len().saturating_mul(shape.pages);
+                let copy = wire::framed_record_bytes(
+                    ring,
+                    wire::max_store_copy_payload(keys.len(), shape.pages)
+                        .max(wire::max_shortage_payload(pages)),
+                );
+                let upcall = wire::framed_record_bytes(ring, wire::max_upcall_payload(pages, 0));
+                return copy.saturating_add(upcall).min(ring);
             }
             runtime::Request::Pin { class, keys, .. } => self
                 .shape(*class)
@@ -3130,6 +3167,52 @@ mod tests {
             pair.response_bytes(Lane::Hot, &store_req) >= copy_bytes,
             "Store budget {} must cover Copy ({copy_bytes})",
             pair.response_bytes(Lane::Hot, &store_req)
+        );
+
+        // `Request::Clone` (1 key) and `Request::Load` (2 keys): tight wire-derived bounds strictly
+        // below `ring` so neither clamps to `ring` and head-of-line blocks `Lane::Hot` behind
+        // in-flight imports/grows.
+        let clone_req = runtime::Request::Clone {
+            owner: OwnerId(1),
+            class: 0,
+            at: 0,
+            key: storage::Key([3; 32]),
+        };
+        let clone_copy = framed(runtime::Completion::Copy {
+            group: GroupId(0),
+            keys: vec![storage::Key([3; 32])],
+            from: vec![sample_page],
+            to: vec![sample_page],
+            encodings: Some(([0xaa; 32], [0xbb; 32])),
+            parts: vec![u64::MAX],
+        });
+        let clone_upcall = framed(runtime::Completion::Upcall {
+            question: 2,
+            migrate: false,
+            demands: vec![worst_demand],
+            held: None,
+            arena: Some(1),
+        });
+        let clone_budget = pair.response_bytes(Lane::Hot, &clone_req);
+        assert!(
+            clone_budget >= clone_copy + clone_upcall && clone_budget < pair.ring(),
+            "Clone budget {clone_budget} must cover Copy+Upcall ({}) and stay below ring ({})",
+            clone_copy + clone_upcall,
+            pair.ring()
+        );
+
+        let load_req = runtime::Request::Load {
+            owner: OwnerId(1),
+            class: 0,
+            at: 0,
+            keys: vec![storage::Key([1; 32]), storage::Key([2; 32])],
+        };
+        let load_budget = pair.response_bytes(Lane::Hot, &load_req);
+        assert!(
+            load_budget >= copy_bytes + upcall_bytes && load_budget < pair.ring(),
+            "Load budget {load_budget} must cover Copy+Upcall ({}) and stay below ring ({})",
+            copy_bytes + upcall_bytes,
+            pair.ring()
         );
 
         // `Request::Import` with 2 blocks: `Imported` + `Upcall`.
