@@ -191,6 +191,27 @@ fn pinned_and_committed_entries_are_read_only() {
 }
 
 #[test]
+fn sealed_entries_become_read_only_and_skip_reset() {
+    let mut tables = host_tables();
+    attach(&mut tables, 1, 3);
+    place(&mut tables, (1, 3), vec![(KV, 0, kv_block(ARENA, 0))]).unwrap();
+    assert!(tables.writable(3, KV, 0));
+
+    let seal = Request::Seal {
+        owner: OwnerId(1),
+        class: KV,
+        at: 0,
+        after: vec![],
+    };
+    tables.apply_request(&seal).unwrap();
+    assert!(!tables.writable(3, KV, 0));
+
+    let updates = written(&mut tables);
+    let entry = updates.iter().find(|entry| entry.position == 0).unwrap();
+    assert!(!entry.writable && !entry.reset);
+}
+
+#[test]
 fn taken_entries_are_read_only_and_bounded_by_count() {
     let mut tables = host_tables();
     attach(&mut tables, 1, 3);

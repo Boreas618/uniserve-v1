@@ -89,7 +89,7 @@ use engine::executor::peers::{Liveness, Remote, accept, register};
 use engine::executor::upstream::Upstream;
 use engine::runner::buckets::Bucket;
 use engine::runner::graphs::Graphs;
-use engine::runner::{Forward, HostForward, Runner};
+use engine::runner::{CopyWork, Forward, HostForward, Runner};
 use engine::scheduler::Mapping;
 use engine::storage::pool::{BlockCopy, PageTable};
 use engine::worker::completion::{Status, Submission};
@@ -1230,13 +1230,13 @@ impl Runner for Reader {
         [KV, HOST].contains(&region)
     }
 
-    fn copy(&mut self, copies: &[BlockCopy]) -> platform::Event<platform::Pending, Result<()>> {
+    fn copy(&mut self, copies: &[BlockCopy]) -> CopyWork {
         self.copies.extend(
             copies
                 .iter()
                 .map(|copy| (copy.request.0, copy.pages.clone())),
         );
-        platform::Event::pending(Ok(()), Vec::new(), Vec::new())
+        CopyWork::immediate(platform::Event::pending(Ok(()), Vec::new(), Vec::new()))
     }
 }
 
@@ -1445,9 +1445,32 @@ fn stamped(request: &Request, stamps: Stamps) -> Request {
         Request::Detach { after, .. }
         | Request::Release { after, .. }
         | Request::Commit { after, .. }
+        | Request::Seal { after, .. }
         | Request::Lend { after, .. }
+        | Request::Replicate { after, .. }
+        | Request::Moved { after, .. }
         | Request::Finish { after, .. } => *after = stamps,
-        _ => {}
+        Request::Attach { .. }
+        | Request::Pin { .. }
+        | Request::Take { .. }
+        | Request::Clone { .. }
+        | Request::Evict { .. }
+        | Request::EvictHost { .. }
+        | Request::Load { .. }
+        | Request::Store { .. }
+        | Request::Save { .. }
+        | Request::Restore { .. }
+        | Request::Prefetch { .. }
+        | Request::List
+        | Request::SetTarget { .. }
+        | Request::Import { .. }
+        | Request::Grow { .. }
+        | Request::Reply { .. }
+        | Request::Instance
+        | Request::Lease { .. }
+        | Request::Owners
+        | Request::SwapOut { .. }
+        | Request::Admission { .. } => {}
     }
     request
 }

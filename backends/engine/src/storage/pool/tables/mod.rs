@@ -948,7 +948,7 @@ impl PageTable {
         }
     }
 
-    /// Applies one stamped buffer-pool request (`Release`, `Detach`, `Lend`, `Commit`,
+    /// Applies one stamped buffer-pool request (`Release`, `Detach`, `Lend`, `Commit`, `Seal`,
     /// `Replicate`, `Moved`, or `Finish`) before the worker stamps and submits it.
     pub(crate) fn apply_request(&mut self, request: &Request) -> Result<()> {
         match request {
@@ -978,6 +978,9 @@ impl PageTable {
             }
 
             Request::Commit {
+                owner, class, at, ..
+            }
+            | Request::Seal {
                 owner, class, at, ..
             }
             | Request::Replicate {
@@ -1034,8 +1037,30 @@ impl PageTable {
                 Ok(())
             }
 
-            other => Err(Error::Invalid(format!(
-                "{other:?} is not a request a worker stamps"
+            // Exhaustive over all non-stamped `Request` variants so adding a new stamped variant
+            // fails at compile time rather than silently falling through at runtime.
+            Request::Attach { .. }
+            | Request::Pin { .. }
+            | Request::Take { .. }
+            | Request::Clone { .. }
+            | Request::Evict { .. }
+            | Request::EvictHost { .. }
+            | Request::Load { .. }
+            | Request::Store { .. }
+            | Request::Save { .. }
+            | Request::Restore { .. }
+            | Request::Prefetch { .. }
+            | Request::List
+            | Request::SetTarget { .. }
+            | Request::Import { .. }
+            | Request::Grow { .. }
+            | Request::Reply { .. }
+            | Request::Instance
+            | Request::Lease { .. }
+            | Request::Owners
+            | Request::SwapOut { .. }
+            | Request::Admission { .. } => Err(Error::Invalid(format!(
+                "{request:?} is not a request a worker stamps"
             ))),
         }
     }

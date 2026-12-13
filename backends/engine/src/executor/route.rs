@@ -2463,16 +2463,37 @@ fn joined(mut parts: Vec<Submission>) -> Result<Submission> {
 /// marks one read-only, or it ends a copy: the end of a copy a batch started, which each rank
 /// applies once the copy ended on its device, or a copy given up (`crate::worker`, "Copies").
 fn stamped(request: &Request) -> bool {
-    matches!(
-        request,
+    match request {
         Request::Release { .. }
-            | Request::Detach { .. }
-            | Request::Commit { .. }
-            | Request::Seal { .. }
-            | Request::Lend { .. }
-            | Request::Replicate { .. }
-            | Request::Finish { .. }
-    )
+        | Request::Detach { .. }
+        | Request::Commit { .. }
+        | Request::Seal { .. }
+        | Request::Lend { .. }
+        | Request::Replicate { .. }
+        | Request::Finish { .. } => true,
+        Request::Attach { .. }
+        | Request::Pin { .. }
+        | Request::Take { .. }
+        | Request::Clone { .. }
+        | Request::Evict { .. }
+        | Request::EvictHost { .. }
+        | Request::Load { .. }
+        | Request::Store { .. }
+        | Request::Save { .. }
+        | Request::Restore { .. }
+        | Request::Prefetch { .. }
+        | Request::List
+        | Request::SetTarget { .. }
+        | Request::Import { .. }
+        | Request::Grow { .. }
+        | Request::Reply { .. }
+        | Request::Moved { .. }
+        | Request::Instance
+        | Request::Lease { .. }
+        | Request::Owners
+        | Request::SwapOut { .. }
+        | Request::Admission { .. } => false,
+    }
 }
 
 /// The refusal of a batch whose phase no rank of `group` serves.
