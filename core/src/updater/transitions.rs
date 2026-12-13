@@ -189,7 +189,7 @@ impl Updater {
     }
 
     /// The identities of the effects whose end the updater awaits.
-    pub closed spec fn spec_asked(&self) -> Seq<Ticket> {
+    pub closed spec fn spec_asked(&self) -> Seq<EffectId> {
         self.asked@
     }
 
@@ -610,7 +610,7 @@ impl Updater {
     }
 
     /// Gives the next effect asked for its identity, which the effect's end carries back.
-    fn issue(&mut self) -> (ticket: Ticket)
+    fn issue(&mut self) -> (ticket: EffectId)
         requires
             old(self).queue_wf(),
         ensures
@@ -675,7 +675,7 @@ impl Updater {
     /// Takes `ticket`'s effect as answered: nothing awaits it anymore. The input being taken has
     /// given no output yet (`outputs.len() == ghost_step_prefix.len()`), so no output of this
     /// step is left unawaited.
-    fn forget(&mut self, ticket: Ticket)
+    fn forget(&mut self, ticket: EffectId)
         requires
             old(self).wf(),
             old(self).outputs.view().len() == old(self).ghost_step_prefix@.len(),
@@ -1417,8 +1417,8 @@ impl Updater {
                 let before = rec.modules;
                 rec.modules = clone_string(target_modules);
                 rec.previous = Some(before);
-                if epoch_status_eq(rec.status, EpochStatus::Serving) {
-                    rec.status = EpochStatus::Trial;
+                if epoch_status_eq(rec.status, EpochRecordState::Serving) {
+                    rec.status = EpochRecordState::Trial;
                 }
                 let emitted = clone_epoch_record(&rec);
                 records_insert(&mut self.records, epoch, rec);
@@ -1463,7 +1463,7 @@ impl Updater {
             if let Some(ridx) = records_find(&self.records, epoch) {
                 let mut rec = clone_epoch_record(&self.records[ridx].1);
                 rec.previous = None;
-                rec.status = EpochStatus::Serving;
+                rec.status = EpochRecordState::Serving;
                 let emitted = clone_epoch_record(&rec);
                 records_insert(&mut self.records, epoch, rec);
                 self.emit(Output::EpochRecorded {
@@ -1509,7 +1509,7 @@ impl Updater {
                 if let Some(prev) = rec.previous.take() {
                     rec.modules = prev;
                 }
-                rec.status = EpochStatus::Serving;
+                rec.status = EpochRecordState::Serving;
                 let emitted = clone_epoch_record(&rec);
                 records_insert(&mut self.records, epoch, rec);
                 self.emit(Output::EpochRecorded {
@@ -1970,7 +1970,7 @@ pub open spec fn spec_updater_step_unless_recovering(pre: SpecUpdater, post: Spe
 /// The identity `output` carries when it is an effect whose end the updater awaits; `None` for a
 /// command, whose undelivery is checked against the update's engines instead, and for records
 /// and notices.
-pub closed spec fn spec_ticket(output: Output) -> Option<Ticket> {
+pub closed spec fn spec_ticket(output: Output) -> Option<EffectId> {
     match output {
         Output::CopySource(e) => Some(e.ticket),
         Output::Spawn(e) => Some(e.ticket),
@@ -1988,7 +1988,7 @@ pub closed spec fn spec_ticket(output: Output) -> Option<Ticket> {
 }
 
 /// Whether the updater will take the end of `output`, the identities it awaits being `asked`.
-pub closed spec fn spec_asked_for(output: Output, asked: Seq<Ticket>) -> bool {
+pub closed spec fn spec_asked_for(output: Output, asked: Seq<EffectId>) -> bool {
     match spec_ticket(output) {
         Some(ticket) => asked.contains(ticket),
         None => true,
@@ -1997,7 +1997,7 @@ pub closed spec fn spec_asked_for(output: Output, asked: Seq<Ticket>) -> bool {
 
 /// Whether `done` answers an effect the updater asked for and has not taken the end of: its
 /// identity is among `asked`, or it is a command's undelivery, which carries none.
-pub closed spec fn spec_answers(done: Done, asked: Seq<Ticket>) -> bool {
+pub closed spec fn spec_answers(done: Done, asked: Seq<EffectId>) -> bool {
     match done.effect {
         Effect::Command { .. } => true,
         _ => asked.contains(done.ticket),

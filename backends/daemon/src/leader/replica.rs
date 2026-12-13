@@ -1359,7 +1359,7 @@ impl Replica {
         self.epochs.get(served).is_some_and(|record| {
             matches!(
                 record.status,
-                core::EpochStatus::Serving | core::EpochStatus::Trial
+                core::EpochRecordState::Serving | core::EpochRecordState::Trial
             )
         })
     }
@@ -1667,7 +1667,7 @@ impl Replica {
             let mut actions = drive_standbys(
                 standbys,
                 StandbyInput::Serve {
-                    status: core::EpochStatus::Serving,
+                    status: core::EpochRecordState::Serving,
                     options,
                     facts: facts.clone(),
                 },
@@ -1690,7 +1690,7 @@ impl Replica {
                 actions = drive_standbys(
                     standbys,
                     StandbyInput::Serve {
-                        status: core::EpochStatus::Serving,
+                        status: core::EpochRecordState::Serving,
                         options,
                         facts,
                     },
@@ -2798,7 +2798,7 @@ pub(crate) fn publish_committed(
 ) -> anyhow::Result<bool> {
     let committed = epochs
         .get(served.epoch)
-        .is_some_and(|record| matches!(record.status, core::EpochStatus::Serving));
+        .is_some_and(|record| matches!(record.status, core::EpochRecordState::Serving));
     if !committed {
         return Ok(false);
     }
@@ -2923,7 +2923,7 @@ fn domain_processes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hlse_core::updater::EpochStatus;
+    use hlse_core::updater::EpochRecordState;
     use proto::admin::{Failure, FailureKind};
     use proto::common::FaultKind;
     use proto::request::StandbyStorage;
@@ -2968,7 +2968,7 @@ mod tests {
         let spawned = drive_standbys(
             &mut standbys,
             StandbyInput::Serve {
-                status: EpochStatus::Serving,
+                status: EpochRecordState::Serving,
                 options: StandbyOptions {
                     enabled: true,
                     storage: storage_policy(StandbyStorage::Auto),

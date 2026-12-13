@@ -166,7 +166,7 @@ impl Connections {
         pre: Connections,
         post: Connections,
         connection: ConnId,
-        generation: EngineGen,
+        generation: Launch,
     ) -> bool {
         &&& !pre.spec_execing()
         &&& pre.spec_engine_alive()
@@ -194,7 +194,7 @@ impl Connections {
         pre: Connections,
         post: Connections,
         connection: ConnId,
-        generation: EngineGen,
+        generation: Launch,
         consumed: usize,
     ) -> bool {
         &&& !pre.spec_execing()
@@ -240,7 +240,7 @@ impl Connections {
         pre: Connections,
         post: Connections,
         connection: ConnId,
-        generation: EngineGen,
+        generation: Launch,
         bytes: Vec<u8>,
     ) -> bool {
         &&& !pre.spec_execing()
@@ -451,7 +451,7 @@ impl Connections {
     }
 
     /// The outputs an image queues once it goes on with the machine after an exec's handover:
-    /// `first`, then exactly one `Write` per open connection with unwritten bytes, in strictly
+    /// `first`, then exactly one `SocketWrite` per open connection with unwritten bytes, in strictly
     /// ascending `ConnId` order, carrying its exact unwritten bytes from `tx_off`. The OS
     /// backend's writers stopped at the handover having reported every byte they wrote, so the
     /// backend writes each pending byte exactly once.
@@ -461,7 +461,7 @@ impl Connections {
         &&& end > base
         &&& post.spec_outputs().subrange(0, base) == pre.spec_outputs()
         &&& post.spec_outputs()[base] == first
-        // Soundness: every appended item after `first` is a non-empty `Write` of an open
+        // Soundness: every appended item after `first` is a non-empty `SocketWrite` of an open
         // connection's pending outbound bytes starting at `tx_off`.
         &&& forall|k: int| base + 1 <= k < end ==>
             match #[trigger] post.spec_outputs()[k] {
@@ -475,7 +475,7 @@ impl Connections {
                     && write.spec_bytes().len() > 0,
                 _ => false,
             }
-        // Completeness: every open connection with pending outbound bytes gets a resumed `Write`.
+        // Completeness: every open connection with pending outbound bytes gets a resumed `SocketWrite`.
         &&& forall|c: ConnId|
             pre.spec_cstate(c) == ConnState::Open
                 && (pre.spec_tx_off(c) as int) < pre.spec_tx_buf(c).len()
@@ -483,7 +483,7 @@ impl Connections {
                 Output::Write(write) => write.spec_connection() == c,
                 _ => false,
             }
-        // Strictly ascending `ConnId` order (implies no connection receives duplicate `Write`s).
+        // Strictly ascending `ConnId` order (implies no connection receives duplicate `SocketWrite`s).
         &&& forall|k1: int, k2: int| base + 1 <= k1 < k2 < end ==>
             match (#[trigger] post.spec_outputs()[k1], #[trigger] post.spec_outputs()[k2]) {
                 (Output::Write(w1), Output::Write(w2)) => w1.spec_connection() < w2.spec_connection(),

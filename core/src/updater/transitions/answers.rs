@@ -392,7 +392,7 @@ impl Updater {
 
     /// The end of the effect in flight of the update's continuation (a copy, a spawn or a
     /// claim): the continuation goes on with it. A response to anything else changes nothing.
-    pub(super) fn reply(&mut self, ticket: Ticket, effect: Effect, outcome: Outcome, now_ns: u64)
+    pub(super) fn reply(&mut self, ticket: EffectId, effect: Effect, outcome: Outcome, now_ns: u64)
         requires
             old(self).wf(),
         ensures

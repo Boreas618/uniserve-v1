@@ -369,7 +369,7 @@ impl Connections {
         closed: Vec<(ConnId, ConnId)>,
         exec_count: u64,
         engine_alive: bool,
-        engine_gen: EngineGen,
+        engine_gen: Launch,
         loss_count: u64,
     ) -> (res: Result<Self, ConnectionError>)
         ensures
@@ -452,7 +452,7 @@ pub struct ConnectionsCheckpoint {
     pub closed: Vec<(ConnId, ConnId)>,
     pub exec_count: u64,
     pub engine_alive: bool,
-    pub engine_gen: EngineGen,
+    pub engine_gen: Launch,
     pub loss_count: u64,
 }
 
@@ -477,7 +477,7 @@ impl Connections {
     }
 
     /// Restores the machine in the new daemon image during `exec` handover (`execing = true`,
-    /// intake stopped), beside the [`Resumed`] whose [`Resumed::finished`] reports the image's
+    /// intake stopped), beside the [`CheckpointRestored`] whose [`CheckpointRestored::finished`] reports the image's
     /// adoption of the handed descriptors ([`Input::DaemonExecFinish`]). Restoring a
     /// [`Self::snapshot`] of a machine yields that machine's listeners, live connections with
     /// their offsets and buffered bytes, closed identities and counters exactly
@@ -489,7 +489,9 @@ impl Connections {
     /// Nor did any handler peek a frame: [`Input::DaemonExecStart`] already cleared completed
     /// peeks, so the next image's first call on a connection hands the whole frame with a peek
     /// offset of 0 (C5).
-    pub fn restore(snapshot: ConnectionsCheckpoint) -> Result<(Self, Resumed), ConnectionError> {
+    pub fn restore(
+        snapshot: ConnectionsCheckpoint,
+    ) -> Result<(Self, CheckpointRestored), ConnectionError> {
         let exec_count = snapshot.exec_count;
         let machine = Self::try_restore_entries(
             snapshot.listeners,
@@ -500,6 +502,6 @@ impl Connections {
             snapshot.engine_gen,
             snapshot.loss_count,
         )?;
-        Ok((machine, Resumed { exec_count }))
+        Ok((machine, CheckpointRestored { exec_count }))
     }
 }

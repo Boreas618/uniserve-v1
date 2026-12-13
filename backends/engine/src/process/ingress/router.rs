@@ -1059,8 +1059,8 @@ impl RouterCore {
         let mut schedule = Stub::<dyn hlse::schedule::Schedule, Fault>::new(&mut call);
         let answer = Brand::new(|brand| {
             let batches = schedule.pick(
-                brand.lease(vec![request]),
-                brand.lease(groups),
+                brand.candidates(vec![request]),
+                brand.candidates(groups),
                 budget.clone(),
             );
             batches

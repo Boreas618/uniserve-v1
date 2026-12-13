@@ -310,13 +310,13 @@ impl Updater {
             let emitted = match records_find(&self.records, epoch) {
                 Some(ridx) => {
                     let mut rec = clone_epoch_record(&self.records[ridx].1);
-                    rec.status = EpochStatus::Trial;
+                    rec.status = EpochRecordState::Trial;
                     let out = clone_epoch_record(&rec);
                     records_insert(&mut self.records, epoch, rec);
                     out
                 }
                 None => EpochRecord {
-                    status: EpochStatus::Trial,
+                    status: EpochRecordState::Trial,
                     modules: String::new(),
                     previous: None,
                     generation,
@@ -656,13 +656,13 @@ impl Updater {
         let emitted = match records_find(&self.records, epoch) {
             Some(ridx) => {
                 let mut rec = clone_epoch_record(&self.records[ridx].1);
-                rec.status = EpochStatus::Serving;
+                rec.status = EpochRecordState::Serving;
                 let out = clone_epoch_record(&rec);
                 records_insert(&mut self.records, epoch, rec);
                 out
             }
             None => EpochRecord {
-                status: EpochStatus::Serving,
+                status: EpochRecordState::Serving,
                 modules: String::new(),
                 previous: None,
                 generation,
@@ -694,7 +694,7 @@ impl Updater {
             if pe != epoch {
                 if let Some(ridx) = records_find(&self.records, pe) {
                     let mut rec = clone_epoch_record(&self.records[ridx].1);
-                    rec.status = EpochStatus::Released;
+                    rec.status = EpochRecordState::Released;
                     let emitted_prev = clone_epoch_record(&rec);
                     records_insert(&mut self.records, pe, rec);
                     self.emit(Output::EpochRecorded {

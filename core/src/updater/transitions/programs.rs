@@ -6,7 +6,7 @@ use super::*;
 
 verus! {
 
-type PendingPrograms = Vec<(Ticket, usize, bool)>;
+type PendingPrograms = Vec<(EffectId, usize, bool)>;
 
 impl Updater {
     /// The replicas of `nodes`: each engine holding its world's first rank, by host and launch,
@@ -68,7 +68,7 @@ impl Updater {
                 build: true,
                 restore: false,
             }));
-            let mut pending: Vec<(Ticket, usize, bool)> = Vec::new();
+            let mut pending: Vec<(EffectId, usize, bool)> = Vec::new();
             pending.push((ticket, 0, false));
             self.continuation = Some(Continuation::Programs { pending });
         }
@@ -76,11 +76,11 @@ impl Updater {
 
     /// The program effects in flight but `ticket`'s, and the replica `ticket`'s was sent to with
     /// whether it restores; `None` when `ticket` is none of them.
-    pub(super) fn take_pending(pending: &[(Ticket, usize, bool)], ticket: Ticket)
+    pub(super) fn take_pending(pending: &[(EffectId, usize, bool)], ticket: EffectId)
         -> (Option<(usize, bool)>, PendingPrograms)
     {
         let mut found: Option<(usize, bool)> = None;
-        let mut rest: Vec<(Ticket, usize, bool)> = Vec::new();
+        let mut rest: Vec<(EffectId, usize, bool)> = Vec::new();
         let mut i: usize = 0;
         while i < pending.len()
             invariant
@@ -322,7 +322,7 @@ impl Updater {
 
     /// Takes the program update back for `failure`: every replica executing the target's
     /// program is restored to the serving one, beside the program effects `rest` still in flight.
-    pub(super) fn program_roll_back(&mut self, failure: Failure, rest: Vec<(Ticket, usize, bool)>, now_ns: u64)
+    pub(super) fn program_roll_back(&mut self, failure: Failure, rest: Vec<(EffectId, usize, bool)>, now_ns: u64)
         requires
             old(self).wf(),
             old(self).active.is_some(),
@@ -410,7 +410,7 @@ impl Updater {
     /// not take it. The first replica's end builds the update on; another replica's that did
     /// not take the target's program takes the update back; a restore that did not end in the
     /// serving program is reported in the update's failure.
-    pub(super) fn program_done(&mut self, ticket: Ticket, outcome: Outcome, now_ns: u64)
+    pub(super) fn program_done(&mut self, ticket: EffectId, outcome: Outcome, now_ns: u64)
         requires
             old(self).wf(),
         ensures
@@ -479,7 +479,7 @@ impl Updater {
     /// The first replica executes the target's program: the serving epochs' records state it,
     /// and every other replica installs the modules the first built; with none, the update is
     /// committed.
-    pub(super) fn program_built(&mut self, index: usize, rest: Vec<(Ticket, usize, bool)>, now_ns: u64)
+    pub(super) fn program_built(&mut self, index: usize, rest: Vec<(EffectId, usize, bool)>, now_ns: u64)
         requires
             old(self).wf(),
             old(self).active.is_some(),
@@ -572,7 +572,7 @@ impl Updater {
 
     /// The first replica did not take the target's program, for `reason`: no replica executes
     /// it, and the update is abandoned.
-    pub(super) fn program_unbuilt(&mut self, launch: u64, reason: String, rest: Vec<(Ticket, usize, bool)>, now_ns: u64)
+    pub(super) fn program_unbuilt(&mut self, launch: u64, reason: String, rest: Vec<(EffectId, usize, bool)>, now_ns: u64)
         requires
             old(self).wf(),
             old(self).active.is_some(),
@@ -602,7 +602,7 @@ impl Updater {
     pub(super) fn program_installed(
         &mut self,
         index: usize,
-        rest: Vec<(Ticket, usize, bool)>,
+        rest: Vec<(EffectId, usize, bool)>,
         ok: bool,
         launch: u64,
         reason: String,
@@ -672,11 +672,11 @@ impl Updater {
         &mut self,
         index: usize,
         restore: bool,
-        mut pending: Vec<(Ticket, usize, bool)>,
+        mut pending: Vec<(EffectId, usize, bool)>,
         ok: bool,
         launch: u64,
         reason: String,
-    ) -> (res: Vec<(Ticket, usize, bool)>)
+    ) -> (res: Vec<(EffectId, usize, bool)>)
         requires
             old(self).wf(),
             old(self).active.is_some(),

@@ -25,7 +25,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use hlse_core::updater::{EpochStatus as CoreEpochStatus, Node, WHOLE};
+use hlse_core::updater::{EpochRecordState as CoreEpochStatus, Node, WHOLE};
 use proto::admin::{EpochStatus, Failure, FailureKind};
 use proto::process::{self, report};
 use serde_json::Value;

@@ -21,7 +21,7 @@ verus! {
 
 /// Pure abstract epoch record (`Updater.tla` `recs[e]`).
 pub ghost struct SpecEpochRecord {
-    pub status: EpochStatus,
+    pub status: EpochRecordState,
     pub modules: Seq<char>,
     pub previous: Option<Seq<char>>,
     pub generation: Option<u64>,
@@ -705,13 +705,13 @@ pub open spec fn spec_updater_start_recovery(pre: SpecUpdater, post: SpecUpdater
             &&& !post.active.unwrap().back
             &&& post.continuation == SpecContinuation::Restarts
             &&& post.ended == pre.ended
-            &&& post.records[epoch].status == EpochStatus::Preparing
+            &&& post.records[epoch].status == EpochRecordState::Preparing
         }
         ||| {
             &&& post.active.is_none()
             &&& post.continuation == SpecContinuation::None
             &&& post.ended == spec_ended_append(pre.ended, (number, Stage::Abandoned))
-            &&& post.records[epoch].status == EpochStatus::Released
+            &&& post.records[epoch].status == EpochRecordState::Released
         }
     }
 }
@@ -739,7 +739,7 @@ pub open spec fn spec_updater_recovery_done(pre: SpecUpdater, post: SpecUpdater)
                 &&& post.continuation == SpecContinuation::Publications
                 &&& post.ended == pre.ended
                 &&& post.records.contains_key(epoch)
-                &&& post.records[epoch].status == EpochStatus::Serving
+                &&& post.records[epoch].status == EpochRecordState::Serving
             }
             ||| {
                 &&& pre.continuation == SpecContinuation::Restarts
@@ -748,9 +748,9 @@ pub open spec fn spec_updater_recovery_done(pre: SpecUpdater, post: SpecUpdater)
                 &&& post.continuation == SpecContinuation::None
                 &&& post.records.contains_key(epoch)
                 &&& ((post.ended == spec_ended_append(pre.ended, (u.number, Stage::Committed))
-                        && post.records[epoch].status == EpochStatus::Serving)
+                        && post.records[epoch].status == EpochRecordState::Serving)
                     || (post.ended == spec_ended_append(pre.ended, (u.number, Stage::Abandoned))
-                        && post.records[epoch].status == EpochStatus::Released))
+                        && post.records[epoch].status == EpochRecordState::Released))
             }
             ||| {
                 &&& pre.continuation == SpecContinuation::Publications

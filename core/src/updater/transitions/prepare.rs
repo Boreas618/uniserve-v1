@@ -130,7 +130,7 @@ impl Updater {
             let epoch = t.plan.epoch;
             let modules = clone_string(&t.plan.modules);
             let rec = EpochRecord {
-                status: EpochStatus::Preparing,
+                status: EpochRecordState::Preparing,
                 modules,
                 previous: None,
                 generation: None,
@@ -420,7 +420,7 @@ impl Updater {
             self.start_spawn_targets();
             return;
         }
-        let mut pending: Vec<(Ticket, usize)> = Vec::new();
+        let mut pending: Vec<(EffectId, usize)> = Vec::new();
         let mut hi: usize = 0;
         while hi < heads.len()
             invariant
@@ -517,7 +517,7 @@ impl Updater {
 
     /// Handles the end of a [`HoldSanitizer`] (`held: true`) effect in flight before an epoch
     /// update spawns its targets (`Updater.tla` `SanitizerHeldDone`).
-    pub(super) fn sanitizer_held_done(&mut self, ticket: Ticket, outcome: Outcome, now_ns: u64)
+    pub(super) fn sanitizer_held_done(&mut self, ticket: EffectId, outcome: Outcome, now_ns: u64)
         requires
             old(self).wf(),
         ensures
@@ -549,7 +549,7 @@ impl Updater {
             return;
         }
         let mut matched: Option<usize> = None;
-        let mut rest: Vec<(Ticket, usize)> = Vec::new();
+        let mut rest: Vec<(EffectId, usize)> = Vec::new();
         let mut i: usize = 0;
         while i < pending.len()
             invariant

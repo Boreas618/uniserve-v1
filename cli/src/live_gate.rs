@@ -342,7 +342,7 @@ fn field_u64(row: &Value, key: &str) -> Result<u64, String> {
 
 fn rule_summaries() -> [(&'static str, &'static str); 10] {
     use hlse_core::device::Rule;
-    use hlse_core::regions::RegionRule;
+    use hlse_core::regions::RegionError;
     [
         Rule::Completion.explanation(),
         Rule::Order.explanation(),
@@ -353,7 +353,7 @@ fn rule_summaries() -> [(&'static str, &'static str); 10] {
         Rule::Unit.explanation(),
         Rule::ReadOnly.explanation(),
         Rule::Guard.explanation(),
-        RegionRule::State.explanation(),
+        RegionError::State.explanation(),
     ]
 }
 
@@ -362,7 +362,7 @@ fn explain(rule: &str) -> String {
         let (name, statement) = parsed.explanation();
         return format!("{name}: {statement}");
     }
-    if let Some(parsed) = hlse_core::regions::RegionRule::from_name(rule) {
+    if let Some(parsed) = hlse_core::regions::RegionError::from_name(rule) {
         let (name, statement) = parsed.explanation();
         return format!("{name}: {statement}");
     }

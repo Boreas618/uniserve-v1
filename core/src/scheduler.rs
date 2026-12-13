@@ -79,7 +79,7 @@
 //! let mut scheduler = Scheduler::new(1, budget, 2);
 //! scheduler.take(Input::PendingPositions { request: RequestId(1), pending: 1 });
 //! Brand::new(|own| {
-//!     let (group, _) = own.lease(vec![0_u32]).split().remove(0);
+//!     let (group, _) = own.candidates(vec![0_u32]).split().remove(0);
 //!     scheduler.dispatch(|_requests, _groups| vec![(group, Vec::new())]);
 //! });
 //! ```

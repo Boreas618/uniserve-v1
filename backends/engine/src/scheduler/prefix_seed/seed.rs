@@ -19,12 +19,12 @@ use crate::scheduler::handoff::{BlockRanges, ImportPhase, PendingImport, SeedSta
 
 /// One queued target seed owner's `(owner, salt, prompt_prefix, blocks, tables)` input to the
 /// background trie commit planner.
-type SeedSpec = (OwnerId, Vec<u8>, Vec<u32>, usize, Vec<(u8, u32, u32)>);
+type PrefixWarmupEntry = (OwnerId, Vec<u8>, Vec<u32>, usize, Vec<(u8, u32, u32)>);
 
-/// Builds [`SeedSpec`] inputs for a batch of `(owner, home, prefix)` tuples.
+/// Builds [`PrefixWarmupEntry`] inputs for a batch of `(owner, home, prefix)` tuples.
 fn build_seed_specs<'a>(
     owners: impl IntoIterator<Item = (OwnerId, &'a PinnedSharedPrefix)>,
-) -> Vec<SeedSpec> {
+) -> Vec<PrefixWarmupEntry> {
     owners
         .into_iter()
         .map(|(owner, prefix)| {
@@ -44,7 +44,7 @@ fn build_seed_specs<'a>(
 /// Builds target-rooted commits and snapshot anchors for a batch of owners using trie-incremental
 /// hashing ([`hash_prefix_trie`]).
 fn build_target_commit_map(
-    specs: Vec<SeedSpec>,
+    specs: Vec<PrefixWarmupEntry>,
     computation: hlse_core::key::Key,
     block_size: usize,
     decls: &[ContextDecl],

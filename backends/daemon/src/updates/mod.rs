@@ -1903,7 +1903,7 @@ impl Updater {
             epoch,
             engine_config: deployment.engine.clone(),
             previous: None,
-            status: core::EpochStatus::Serving,
+            status: core::EpochRecordState::Serving,
             generation: None,
         };
         self.adopt(vec![(epoch, record)], Vec::new(), Vec::new(), Vec::new());

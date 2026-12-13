@@ -38,7 +38,7 @@ impl Updater {
         self.trial_observing = false;
         let modules = clone_string(&spec.target_modules);
         let rec = EpochRecord {
-            status: EpochStatus::Preparing,
+            status: EpochRecordState::Preparing,
             modules,
             previous: None,
             generation: None,
@@ -90,11 +90,11 @@ impl Updater {
         proof {
             self.lemma_wf_implies_spec_inv();
             assert(self.spec_view().records.contains_key(epoch));
-            assert(self.spec_view().records[epoch].status == EpochStatus::Preparing);
+            assert(self.spec_view().records[epoch].status == EpochRecordState::Preparing);
         }
         let ghost started_view = self.spec_view();
         // Every replica starts at once: the starts are independent of one another.
-        let mut pending: Vec<(Ticket, u64)> = Vec::new();
+        let mut pending: Vec<(EffectId, u64)> = Vec::new();
         let mut i: usize = 0;
         while i < starts.len()
             invariant
@@ -136,7 +136,7 @@ impl Updater {
     /// The start `ticket` of replica `replica`'s engine ended as `outcome` states: an engine that
     /// started is adopted into supervision as serving the recovery's epoch, and one that did not
     /// leaves its replica serving nothing. Once every start ended, the recovery settles.
-    pub(super) fn recovery_restart_done(&mut self, ticket: Ticket, replica: u64, outcome: Outcome, now_ns: u64)
+    pub(super) fn recovery_restart_done(&mut self, ticket: EffectId, replica: u64, outcome: Outcome, now_ns: u64)
         requires
             old(self).wf(),
             old(self).spec_recovering(),
@@ -233,7 +233,7 @@ impl Updater {
                     &&& post.continuation == SpecContinuation::Publications
                     &&& post.ended == old(self).spec_view().ended
                     &&& post.records.contains_key(u.target_epoch)
-                    &&& post.records[u.target_epoch].status == EpochStatus::Serving
+                    &&& post.records[u.target_epoch].status == EpochRecordState::Serving
                 }
                 ||| {
                     &&& post.active.is_none()
@@ -241,9 +241,9 @@ impl Updater {
                     &&& post.continuation == SpecContinuation::None
                     &&& post.records.contains_key(u.target_epoch)
                     &&& ((post.ended == spec_ended_append(old(self).spec_view().ended, (u.number, Stage::Committed))
-                            && post.records[u.target_epoch].status == EpochStatus::Serving)
+                            && post.records[u.target_epoch].status == EpochRecordState::Serving)
                         || (post.ended == spec_ended_append(old(self).spec_view().ended, (u.number, Stage::Abandoned))
-                            && post.records[u.target_epoch].status == EpochStatus::Released))
+                            && post.records[u.target_epoch].status == EpochRecordState::Released))
                 }
             }),
             // With no replica started, the recovery is abandoned.
@@ -253,7 +253,7 @@ impl Updater {
                     &&& final(self).continuation.is_none()
                     &&& !final(self).trial_observing
                     &&& final(self).spec_view().records.contains_key(r.epoch)
-                    &&& final(self).spec_view().records[r.epoch].status == EpochStatus::Released
+                    &&& final(self).spec_view().records[r.epoch].status == EpochRecordState::Released
                     &&& final(self).spec_view().ended == spec_ended_append(
                         old(self).spec_view().ended,
                         (old(self).spec_view().active.unwrap().number, Stage::Abandoned),
@@ -287,7 +287,7 @@ impl Updater {
             }
             self.active = Some(u);
         }
-        let status = if started_any { EpochStatus::Serving } else { EpochStatus::Released };
+        let status = if started_any { EpochRecordState::Serving } else { EpochRecordState::Released };
         let rec = EpochRecord {
             status,
             modules,
@@ -315,7 +315,7 @@ impl Updater {
         let ghost committed_view = self.spec_view();
         // Every host publishes the epoch at once: the publications are independent. The
         // recovery commits as they are asked for, and ends once each ended.
-        let mut pending: Vec<Ticket> = Vec::new();
+        let mut pending: Vec<EffectId> = Vec::new();
         let mut h: usize = 0;
         while h < hosts.len()
             invariant
@@ -349,7 +349,7 @@ impl Updater {
 
     /// The publication `ticket` of the committed recovery's epoch on `host` ended as `outcome`
     /// states: one that failed is reported. Once every publication ended, the recovery ends.
-    pub(super) fn recovery_published(&mut self, ticket: Ticket, host: String, outcome: Outcome, now_ns: u64)
+    pub(super) fn recovery_published(&mut self, ticket: EffectId, host: String, outcome: Outcome, now_ns: u64)
         requires
             old(self).wf(),
             old(self).spec_recovering(),
@@ -386,7 +386,7 @@ impl Updater {
     }
 
     /// Whether `ticket` is a publication of the committed recovery in flight.
-    pub(super) fn publishes(&self, ticket: Ticket) -> bool {
+    pub(super) fn publishes(&self, ticket: EffectId) -> bool {
         match &self.continuation {
             Some(Continuation::Publications { pending }) => {
                 u64_vec_contains(pending.as_slice(), ticket)

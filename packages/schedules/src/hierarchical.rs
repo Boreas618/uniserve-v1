@@ -550,9 +550,11 @@ mod tests {
             let views = (0..6)
                 .map(|id| Request::new(RequestId(id), None))
                 .collect::<Vec<_>>();
-            let divided = divide(brand.lease(views), 2, |request| match request.id().0 % 3 {
-                2 => None,
-                part => Some(part as usize),
+            let divided = divide(brand.candidates(views), 2, |request| {
+                match request.id().0 % 3 {
+                    2 => None,
+                    part => Some(part as usize),
+                }
             });
             divided
                 .into_iter()
@@ -704,8 +706,8 @@ mod tests {
                         group_ids: &[usize]|
          -> Vec<(String, Vec<usize>, Vec<u64>)> {
             Brand::new(|brand| {
-                let reqs = brand.lease(req_views);
-                let groups = brand.lease(
+                let reqs = brand.candidates(req_views);
+                let groups = brand.candidates(
                     group_ids
                         .iter()
                         .map(|&id| Group::new(id, 64, Vec::new()))

@@ -27,7 +27,7 @@ use super::super::replay::{
     BatchLimits, CalibratedPlan, ReplayBatch, ReplayShape, SuiteOutputs, batch_digest,
     candidate_buckets, select_fitting_batch,
 };
-use super::super::{SanitizerSpec, VerifyOutcome};
+use super::super::{SanitizerRunConfig, VerifyOutcome};
 use super::candidate::{
     Build, Candidate, StagedCandidate, build_remodeled_candidates, build_replaced_candidates,
     compare_operators_offline, golden_kernel_entries, judged, release_candidates,
@@ -77,7 +77,7 @@ impl<'a> Session<'a> {
     /// [`CalibratedPlan`] + `PoisonPool` arena, each byte reserved at its exact size.
     pub(super) fn load(
         background: &'a Background,
-        spec: &mut SanitizerSpec,
+        spec: &mut SanitizerRunConfig,
         progress: &Progress,
         peers: &Peers,
     ) -> Result<Self> {
@@ -760,7 +760,7 @@ impl<T, F: FnOnce(Vec<T>)> Drop for TeardownGuard<T, F> {
 /// and what the GPU lacked.
 fn size_and_warm_golden(
     background: &Background,
-    spec: &SanitizerSpec,
+    spec: &SanitizerRunConfig,
     baselines: Vec<u64>,
     loaded: &mut [LoadedRank],
     (shape, page): (&ReplayShape, u32),
@@ -871,7 +871,7 @@ fn size_and_warm_golden(
     Ok((ranks.take(), plan, full_elapsed))
 }
 
-fn prepare_golden_launch(spec: &SanitizerSpec) -> proto::config::EngineArgs {
+fn prepare_golden_launch(spec: &SanitizerRunConfig) -> proto::config::EngineArgs {
     let golden = judged(&spec.golden);
     let mut launch = spec.launch.clone();
     let config = &mut launch.engine_config;
@@ -971,7 +971,7 @@ pub(super) fn replay_step_functions(buckets: &Buckets) -> (Cow<'static, str>, Co
 }
 
 fn build_shape_and_buckets(
-    spec: &SanitizerSpec,
+    spec: &SanitizerRunConfig,
     model_runner: &ModelRunner,
     launch: &proto::config::EngineArgs,
     expert_union: bool,
@@ -1029,7 +1029,7 @@ fn build_shape_and_buckets(
 
 fn load_golden_ranks(
     background: &Background,
-    spec: &mut SanitizerSpec,
+    spec: &mut SanitizerRunConfig,
     launch: &proto::config::EngineArgs,
     compiler: &crate::modules::kernels::Compiler,
     model_runners: Vec<ModelRunner>,

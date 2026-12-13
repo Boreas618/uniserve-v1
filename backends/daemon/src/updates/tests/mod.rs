@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use hlse_core::updater::{EpochStatus as CoreEpochStatus, UpdateConfig};
+use hlse_core::updater::{EpochRecordState as CoreEpochStatus, UpdateConfig};
 use proto::admin::{EpochStatus, Failure, FailureKind, Stage};
 use proto::process::{self, command};
 use proto::report::SchedulerStats;

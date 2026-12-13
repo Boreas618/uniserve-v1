@@ -45,7 +45,7 @@ use crate::graph_lease::capture::{
     RunnerId, WorkerKey,
 };
 use crate::graph_lease::lifecycle::{
-    GraphId, GraphLifecycle, GraphState, LifecycleInput, LifecycleOutput, RangeId, RangeRecord,
+    GraphId, GraphLifecycle, GraphState, LifecycleInput, LifecycleOutput, RangeId, RangeMapping,
     StreamItemKind,
 };
 use crate::ledger::model::{
@@ -53,7 +53,7 @@ use crate::ledger::model::{
 };
 use crate::machine::Machine;
 use crate::regions::{
-    self, PermissionMap, REGIONS, Region, RegionAccess, RegionInput, RegionOutput, RegionRule,
+    self, PermissionMap, REGIONS, Region, RegionAccess, RegionError, RegionInput, RegionOutput,
     RegionState, absent, disjoint, permits, well_formed,
 };
 
@@ -263,7 +263,7 @@ proof fn lemma_retire_granted(
         0 <= k < pm_pre.spec_regions().len() && pm_pre.spec_regions()[k].id == id && {
             let region = pm_pre.spec_regions()[k];
             if !permits(input, region) {
-                PermissionMap::spec_refused(pm_pre, pm_post, RegionRule::State)
+                PermissionMap::spec_refused(pm_pre, pm_post, RegionError::State)
             } else {
                 &&& pm_post.spec_regions() == pm_pre.spec_regions().update(
                     k,
@@ -342,7 +342,7 @@ proof fn lemma_drain_granted(
         0 <= k < pm_pre.spec_regions().len() && pm_pre.spec_regions()[k].id == id && {
             let region = pm_pre.spec_regions()[k];
             if !permits(drain, region) {
-                PermissionMap::spec_refused(pm_pre, pm_mid, RegionRule::State)
+                PermissionMap::spec_refused(pm_pre, pm_mid, RegionError::State)
             } else {
                 &&& pm_mid.spec_regions() == pm_pre.spec_regions().update(
                     k,
@@ -418,7 +418,7 @@ proof fn lemma_unmap_granted(
         0 <= k < pm_mid.spec_regions().len() && pm_mid.spec_regions()[k].id == id && {
             let region = pm_mid.spec_regions()[k];
             if !permits(unmap, region) {
-                PermissionMap::spec_refused(pm_mid, pm_post, RegionRule::State)
+                PermissionMap::spec_refused(pm_mid, pm_post, RegionError::State)
             } else {
                 &&& pm_post.spec_regions() == pm_mid.spec_regions().remove(k)
                 &&& pm_post.spec_next_id() == pm_mid.spec_next_id()
@@ -530,7 +530,7 @@ proof fn lemma_drain_unmap_granted(
 // ---------------------------------------------------------------------------
 
 /// [`RegionState`] corresponding to a mapped [`GraphLifecycle`] range record.
-pub open spec fn lifecycle_range_state(rec: RangeRecord) -> RegionState {
+pub open spec fn lifecycle_range_state(rec: RangeMapping) -> RegionState {
     if rec.owned {
         RegionState::Mapped
     } else {
@@ -539,7 +539,7 @@ pub open spec fn lifecycle_range_state(rec: RangeRecord) -> RegionState {
 }
 
 /// Authoritative [`Region`] record representing mapped range `r` under region identifier `id`.
-pub open spec fn lifecycle_region_for(r: RangeId, id: u64, rec: RangeRecord) -> Region {
+pub open spec fn lifecycle_region_for(r: RangeId, id: u64, rec: RangeMapping) -> Region {
     Region {
         id,
         start: r,
@@ -833,7 +833,7 @@ proof fn lemma_coupled_lifecycle_after_retire(
         lc_post.ranges.dom_spec() =~= lc_pre.ranges.dom_spec(),
         lc_post.ranges.map_view() =~= lc_pre.ranges.map_view().insert(
             range,
-            RangeRecord {
+            RangeMapping {
                 mapped: true,
                 epoch: lc_pre.ranges.map_view()[range].epoch,
                 owned: false,
@@ -936,7 +936,7 @@ proof fn lemma_coupled_lifecycle_after_unmap(
         lc_post.ranges.dom_spec() =~= lc_pre.ranges.dom_spec(),
         lc_post.ranges.map_view() =~= lc_pre.ranges.map_view().insert(
             range,
-            RangeRecord {
+            RangeMapping {
                 mapped: false,
                 epoch: lc_pre.ranges.map_view()[range].epoch,
                 owned: false,
@@ -1291,7 +1291,7 @@ pub(crate) proof fn theorem_lifecycle_step_refines_regions_and_ledger(
 ///
 /// 1. `GraphLifecycle` refuses `ReleaseRange(r)` without changing any range state;
 /// 2. the coupled [`PermissionMap`] holds `ids[r]` in a non-`Drained` state and refuses
-///    `RegionInput::Unmap { region: ids[r] }` with [`RegionRule::State`];
+///    `RegionInput::Unmap { region: ids[r] }` with [`RegionError::State`];
 /// 3. the [`crate::ledger::model`] abstraction grants `Whole` access on `(ids[r], ids[r])`,
 ///    forbids `Free` (`!model::can_free`), and preserves resource `ids[r]` across every ledger step;
 /// 4. under [`regions::abstracts`], the underlying [`DeviceModel`] range is never [`Mapping::Free`].
@@ -1335,7 +1335,7 @@ pub(crate) proof fn theorem_graph_lease_blocks_region_unmap(
             model::step(pm.abstraction(holder), next_view, s)
                 ==> next_view.resources.contains_key(ids[r]),
         PermissionMap::spec_step(pm, pm_post, RegionInput::Unmap { region: ids[r] })
-            ==> PermissionMap::spec_refused(pm, pm_post, RegionRule::State),
+            ==> PermissionMap::spec_refused(pm, pm_post, RegionError::State),
         regions::abstracts(pm, device, dev_range) ==> {
             let x = dev_range(ids[r]);
             x < device.spec_ranges().len() && device.spec_ranges()[x as int].mapping != Mapping::Free
@@ -1416,7 +1416,7 @@ pub(crate) proof fn theorem_retarget_inherits_region_protection(
         model::allowed(pm.abstraction(holder), holder, ids[r], ids[r], LedgerAccess::Whole),
         !model::can_free(pm.abstraction(holder), ids[r]),
         PermissionMap::spec_step(pm, pm_post, RegionInput::Unmap { region: ids[r] })
-            ==> PermissionMap::spec_refused(pm, pm_post, RegionRule::State),
+            ==> PermissionMap::spec_refused(pm, pm_post, RegionError::State),
         regions::abstracts(pm, device, dev_range) ==> {
             let x = dev_range(ids[r]);
             x < device.spec_ranges().len() && device.spec_ranges()[x as int].mapping != Mapping::Free
@@ -2363,7 +2363,7 @@ pub proof fn theorem_capture_complete_drain_for_refines(
 ///
 /// 1. `CaptureCoordinator` has not drained `g` (`!cc.spec_is_drained(g)`);
 /// 2. the coupled [`PermissionMap`] holds `ids[g]` in `Mapped` or `Retiring` (`!= Drained`) and
-///    refuses `RegionInput::Unmap { region: ids[g] }` with [`RegionRule::State`];
+///    refuses `RegionInput::Unmap { region: ids[g] }` with [`RegionError::State`];
 /// 3. the [`crate::ledger::model`] abstraction grants `Whole` access on `(ids[g], ids[g])`,
 ///    forbids `Free` (`!model::can_free`), and preserves resource `ids[g]` across every ledger step;
 /// 4. under [`regions::abstracts`], the underlying [`DeviceModel`] range is never [`Mapping::Free`].
@@ -2402,7 +2402,7 @@ pub(crate) proof fn theorem_capture_lease_blocks_region_unmap(
             model::step(pm.abstraction(holder), next_view, s)
                 ==> next_view.resources.contains_key(ids[g]),
         PermissionMap::spec_step(pm, pm_post, RegionInput::Unmap { region: ids[g] })
-            ==> PermissionMap::spec_refused(pm, pm_post, RegionRule::State),
+            ==> PermissionMap::spec_refused(pm, pm_post, RegionError::State),
         regions::abstracts(pm, device, dev_range) ==> {
             let x = dev_range(ids[g]);
             x < device.spec_ranges().len() && device.spec_ranges()[x as int].mapping != Mapping::Free

@@ -18,7 +18,7 @@ use vstd::prelude::*;
 
 use crate::collections::FifoQueue;
 use crate::machine::Machine;
-use crate::updater::EpochStatus;
+use crate::updater::EpochRecordState;
 
 verus! {
 
@@ -146,7 +146,7 @@ impl Phase {
 pub enum Input {
     /// Start standbys for every `Phase::Absent` domain whose epoch is serving and has room.
     Serve {
-        status: EpochStatus,
+        status: EpochRecordState,
         options: StandbyOptions,
         facts: Vec<(String, StandbyRoom)>,
     },
@@ -905,7 +905,7 @@ impl Standbys {
 
     fn handle_serve(
         &mut self,
-        status: EpochStatus,
+        status: EpochRecordState,
         options: StandbyOptions,
         facts: Vec<(String, StandbyRoom)>,
     )
@@ -921,7 +921,7 @@ impl Standbys {
                 &&& (old(self).nodes@[n].retired ==> final(self).nodes@[n].retired)
             },
     {
-        if !options.enabled || !matches!(status, EpochStatus::Serving) {
+        if !options.enabled || !matches!(status, EpochRecordState::Serving) {
             return;
         }
         let mut domain: usize = 0;
@@ -1732,7 +1732,7 @@ mod tests {
         let spawned = drive(
             &mut s,
             Input::Serve {
-                status: EpochStatus::Serving,
+                status: EpochRecordState::Serving,
                 options: StandbyOptions {
                     enabled: true,
                     storage: StoragePolicy::Auto,
@@ -1842,7 +1842,7 @@ mod tests {
         let _ = drive(
             &mut s,
             Input::Serve {
-                status: EpochStatus::Serving,
+                status: EpochRecordState::Serving,
                 options: StandbyOptions {
                     enabled: true,
                     storage: StoragePolicy::Auto,

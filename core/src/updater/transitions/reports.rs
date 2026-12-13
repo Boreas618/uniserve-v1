@@ -174,7 +174,7 @@ impl Updater {
             let emitted = match records_find(&self.records, epoch) {
                 Some(ridx) => clone_epoch_record(&self.records[ridx].1),
                 None => EpochRecord {
-                    status: EpochStatus::Preparing,
+                    status: EpochRecordState::Preparing,
                     modules: String::new(),
                     previous: None,
                     generation,
@@ -399,7 +399,7 @@ impl Updater {
                             out
                         }
                         None => EpochRecord {
-                            status: EpochStatus::Preparing,
+                            status: EpochRecordState::Preparing,
                             modules: String::new(),
                             previous: None,
                             generation: Some(generation),
@@ -1234,13 +1234,13 @@ impl Updater {
                 let emitted = match records_find(&self.records, epoch) {
                     Some(ridx) => {
                         let mut rec = clone_epoch_record(&self.records[ridx].1);
-                        rec.status = EpochStatus::Serving;
+                        rec.status = EpochRecordState::Serving;
                         let out = clone_epoch_record(&rec);
                         records_insert(&mut self.records, epoch, rec);
                         out
                     }
                     None => EpochRecord {
-                        status: EpochStatus::Serving,
+                        status: EpochRecordState::Serving,
                         modules: String::new(),
                         previous: None,
                         generation,

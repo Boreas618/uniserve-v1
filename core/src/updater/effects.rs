@@ -4,7 +4,7 @@
 use super::types::*;
 
 impl Done {
-    fn of(ticket: Ticket, effect: Effect, outcome: Outcome, now_ns: u64) -> Input {
+    fn of(ticket: EffectId, effect: Effect, outcome: Outcome, now_ns: u64) -> Input {
         Input::Done {
             done: Self {
                 ticket,
@@ -27,7 +27,7 @@ impl Done {
 
     /// A response rebuilt from a recorded trace, which only verification builds replay.
     #[cfg(any(test, feature = "verification"))]
-    pub fn replayed(ticket: Ticket, effect: Effect, outcome: Outcome) -> Self {
+    pub fn replayed(ticket: EffectId, effect: Effect, outcome: Outcome) -> Self {
         Self {
             ticket,
             effect,
@@ -40,10 +40,10 @@ impl Done {
 /// backend that carries them out.
 #[cfg(any(test, feature = "verification"))]
 pub mod replayed {
-    use super::{Claim, Command, EngineCommand, Scope, Spawn, Stop, Ticket};
+    use super::{Claim, Command, EffectId, EngineCommand, Spawn, Stop, WorkerId};
 
     pub fn spawn(
-        ticket: Ticket,
+        ticket: EffectId,
         index: usize,
         host: &str,
         group: &str,
@@ -68,7 +68,7 @@ pub mod replayed {
         }
     }
 
-    pub fn stop(ticket: Ticket, group: &str, launch: u64) -> Stop {
+    pub fn stop(ticket: EffectId, group: &str, launch: u64) -> Stop {
         Stop {
             ticket,
             group: group.to_owned(),
@@ -77,12 +77,12 @@ pub mod replayed {
     }
 
     pub fn claim(
-        ticket: Ticket,
+        ticket: EffectId,
         host: &str,
         epoch: u64,
-        scopes: Vec<Scope>,
+        scopes: Vec<WorkerId>,
         retire: Vec<u64>,
-        release: Vec<Scope>,
+        release: Vec<WorkerId>,
     ) -> Claim {
         Claim {
             ticket,
@@ -252,7 +252,7 @@ impl Claim {
         self.epoch
     }
 
-    pub fn scopes(&self) -> &[Scope] {
+    pub fn scopes(&self) -> &[WorkerId] {
         &self.scopes
     }
 
@@ -260,7 +260,7 @@ impl Claim {
         &self.retire
     }
 
-    pub fn release(&self) -> &[Scope] {
+    pub fn release(&self) -> &[WorkerId] {
         &self.release
     }
 
@@ -414,7 +414,7 @@ impl Revoke {
     }
 
     /// The ticket identifying this revocation effect.
-    pub fn ticket(&self) -> Ticket {
+    pub fn ticket(&self) -> EffectId {
         self.ticket
     }
 
@@ -576,67 +576,67 @@ impl Failure {
 impl Done {
     /// The identity of the effect this reports the end of: 0 for a command's undelivery, which
     /// carries none.
-    pub fn ticket(&self) -> Ticket {
+    pub fn ticket(&self) -> EffectId {
         self.ticket
     }
 }
 
 impl CopySource {
-    pub fn ticket(&self) -> Ticket {
+    pub fn ticket(&self) -> EffectId {
         self.ticket
     }
 }
 
 impl Spawn {
-    pub fn ticket(&self) -> Ticket {
+    pub fn ticket(&self) -> EffectId {
         self.ticket
     }
 }
 
 impl Stop {
-    pub fn ticket(&self) -> Ticket {
+    pub fn ticket(&self) -> EffectId {
         self.ticket
     }
 }
 
 impl Claim {
-    pub fn ticket(&self) -> Ticket {
+    pub fn ticket(&self) -> EffectId {
         self.ticket
     }
 }
 
 impl Publish {
-    pub fn ticket(&self) -> Ticket {
+    pub fn ticket(&self) -> EffectId {
         self.ticket
     }
 }
 
 impl KeepWeights {
-    pub fn ticket(&self) -> Ticket {
+    pub fn ticket(&self) -> EffectId {
         self.ticket
     }
 }
 
 impl Relaunch {
-    pub fn ticket(&self) -> Ticket {
+    pub fn ticket(&self) -> EffectId {
         self.ticket
     }
 }
 
 impl Restart {
-    pub fn ticket(&self) -> Ticket {
+    pub fn ticket(&self) -> EffectId {
         self.ticket
     }
 }
 
 impl Program {
-    pub fn ticket(&self) -> Ticket {
+    pub fn ticket(&self) -> EffectId {
         self.ticket
     }
 }
 
 impl HoldSanitizer {
-    pub fn ticket(&self) -> Ticket {
+    pub fn ticket(&self) -> EffectId {
         self.ticket
     }
 }

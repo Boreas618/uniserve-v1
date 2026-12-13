@@ -15,7 +15,7 @@ use crate::process::control::host::{CancelSignal, EpochContext};
 use crate::storage::client::{RoomMaker, StorageLaunch};
 
 use super::worker::{self, MemberHandle};
-use super::{MemberStart, Role, SanitizerSpec};
+use super::{MemberStart, Role, SanitizerRunConfig};
 
 /// A peer engine's in-process member of its scheduler node's multi-host sanitizer.
 pub(crate) struct SanitizerMember {
@@ -67,17 +67,17 @@ impl SanitizerMember {
         service::lock(&self.launch).engine_config.clone()
     }
 
-    /// Builds the in-memory [`SanitizerSpec`] for `start`, applying the scheduler node's
+    /// Builds the in-memory [`SanitizerRunConfig`] for `start`, applying the scheduler node's
     /// authoritative `start.engine_config` so peer members always match the leader's tuned
     /// `chunked_prefill_size` and sanitizer settings.
-    pub(super) fn build_spec(&self, start: &MemberStart) -> SanitizerSpec {
+    pub(super) fn build_spec(&self, start: &MemberStart) -> SanitizerRunConfig {
         let mut launch = {
             let mut held = service::lock(&self.launch);
             held.engine_config = (*start.engine_config).clone();
             held.clone()
         };
         super::merge_loaded_module_keys(&mut launch);
-        SanitizerSpec {
+        SanitizerRunConfig {
             launch,
             storage: self.storage.clone(),
             golden: (*start.golden).clone(),

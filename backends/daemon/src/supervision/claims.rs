@@ -946,7 +946,7 @@ impl StorageNode {
                         retention.claimed.insert((
                             entry.epoch,
                             entry.claimant,
-                            hlse_core::updater::Scope {
+                            hlse_core::updater::WorkerId {
                                 group: entry.scope.group,
                                 rank: entry.scope.rank,
                             },
@@ -957,7 +957,7 @@ impl StorageNode {
                     if entry.scope.deployment == self.deployment {
                         retention.device_scopes.insert((
                             entry.epoch,
-                            hlse_core::updater::Scope {
+                            hlse_core::updater::WorkerId {
                                 group: entry.scope.group,
                                 rank: entry.scope.rank,
                             },

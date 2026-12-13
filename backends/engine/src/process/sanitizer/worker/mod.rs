@@ -38,7 +38,7 @@ use crate::process::topology::ranks::Meeting;
 
 use super::group::{Leader, Lost, Member, Peers};
 use super::progress::{Progress, Standing};
-use super::{MemberHosts, Role, SanitizerRequest, SanitizerSpec, Succession, VerifyOutcome};
+use super::{MemberHosts, Role, SanitizerRequest, SanitizerRunConfig, Succession, VerifyOutcome};
 
 pub(in crate::process::sanitizer) use self::candidate::judged;
 #[cfg(test)]
@@ -304,7 +304,7 @@ impl Drop for MemberHandle {
 
 /// Resolves the rank [`Meeting`] from `spec.role`, taking ownership of `Role::Leader`'s bound
 /// rendezvous [`TcpListener`] when present.
-pub(super) fn meeting(spec: &mut SanitizerSpec) -> Result<Meeting> {
+pub(super) fn meeting(spec: &mut SanitizerRunConfig) -> Result<Meeting> {
     let timeout = spec.launch.engine_config.worker.join_timeout;
     let scheduler_epoch = || {
         spec.launch
@@ -381,7 +381,7 @@ fn isolated_sanitizer_context(base: EpochContext, cancel: Arc<CancelSignal>) -> 
 /// Spawns an in-process leader/standalone sanitizer worker thread with isolated scopes and
 /// full-chain [`CancelSignal`] wiring.
 pub(super) fn spawn_in_process_leader(
-    spec: SanitizerSpec,
+    spec: SanitizerRunConfig,
     cancel: Arc<CancelSignal>,
 ) -> Result<WorkerHandle> {
     let (req_tx, req_rx) = crossbeam_channel::unbounded::<SanitizerRequest>();
@@ -433,7 +433,7 @@ pub(super) fn spawn_in_process_leader(
 /// Spawns an in-process multi-host peer sanitizer member thread with isolated scopes and
 /// full-chain [`CancelSignal`] wiring.
 pub(super) fn spawn_in_process_member(
-    spec: SanitizerSpec,
+    spec: SanitizerRunConfig,
     instance: u64,
     cancel: Arc<CancelSignal>,
 ) -> Result<MemberHandle> {
@@ -487,7 +487,7 @@ fn next_leader_event(
 }
 
 fn connect_leader_peers(
-    spec: &mut SanitizerSpec,
+    spec: &mut SanitizerRunConfig,
     peer_lost: &Arc<Mutex<Option<String>>>,
     leader_diag: &Arc<Mutex<Option<Arc<Leader>>>>,
     cancel: &Arc<CancelSignal>,
@@ -534,7 +534,7 @@ fn connect_leader_peers(
 
 fn run_leader_loop(
     background: &Background,
-    mut spec: SanitizerSpec,
+    mut spec: SanitizerRunConfig,
     req_rx: Receiver<SanitizerRequest>,
     evt_tx: Sender<WorkerEvent>,
     progress: Arc<Progress>,
@@ -727,7 +727,11 @@ fn run_leader_loop(
     }
 }
 
-fn run_member_loop(background: &Background, mut spec: SanitizerSpec, cancel: Arc<CancelSignal>) {
+fn run_member_loop(
+    background: &Background,
+    mut spec: SanitizerRunConfig,
+    cancel: Arc<CancelSignal>,
+) {
     let progress = Arc::new(Progress::default());
     let timeout = spec.launch.engine_config.worker.join_timeout;
     let host = std::fs::read_to_string("/proc/sys/kernel/hostname")

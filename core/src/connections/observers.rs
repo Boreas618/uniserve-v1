@@ -207,7 +207,7 @@ impl Connections {
     }
 
     /// Current engine generation number.
-    pub fn engine_gen(&self) -> (res: EngineGen)
+    pub fn engine_gen(&self) -> (res: Launch)
         ensures
             res == self.spec_engine_gen(),
     {

@@ -4,9 +4,9 @@
 //! carries out the outputs of the verified [`Connections`] machine, which holds every
 //! connection's state: its unconsumed received bytes, its unwritten response bytes and their
 //! committed offsets. Each effect on a connection flows from a permit only the machine makes: a
-//! take from a backlog from a `Grant`, serving a socket from an `Accepted`, handing bytes to the
+//! take from a backlog from a `AcceptPermit`, serving a socket from an `Accepted`, handing bytes to the
 //! handler from a `Call`, starting a stream from a `Delivered` commit, writing bytes from a
-//! `Write` (whose progress the writer reports by consuming it), closing from a `Close`, and an
+//! `SocketWrite` (whose progress the writer reports by consuming it), closing from a `Close`, and an
 //! exec's handover from a `Handover`. A response the machine refuses therefore has no effect.
 //! Protocol parsing (HTTP/1.1, OpenAI, SQL, Dynamo, OTLP, Prometheus) lives outside the daemon in
 //! wasm packages (`packages/*`); the daemon never parses HTTP or runs package code.
@@ -34,8 +34,8 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use hlse_core::Machine as _;
 use hlse_core::connections::{
-    Call, ConnId, ConnectionError, Connections, ConnectionsCheckpoint, Delivered, EngineGen, Grant,
-    Handover, Input, ListenerId, Output, Write,
+    AcceptPermit, Call, ConnId, ConnectionError, Connections, ConnectionsCheckpoint, Delivered,
+    Handover, Input, Launch, ListenerId, Output, SocketWrite,
 };
 use serde::{Deserialize, Serialize};
 use tokio::net::{TcpStream, UnixStream};
@@ -64,12 +64,12 @@ pub const LOG_TARGETS: &[&str] = &["daemon::connections"];
 /// to the bytes a handler call hands over: the connection, the call's engine generation, and the
 /// connection's unread bytes.
 pub(crate) type ByteConsumer =
-    Arc<dyn Fn(ConnId, EngineGen, &[u8]) -> ByteDecision + Send + Sync + 'static>;
+    Arc<dyn Fn(ConnId, Launch, &[u8]) -> ByteDecision + Send + Sync + 'static>;
 
 /// Asynchronous callback supplied by a byte-stream consumer (such as the daemon's engine
 /// `HandleBytes` bridge) so socket readers await engine RPCs directly without `block_in_place`.
 pub(crate) type AsyncByteConsumer = Arc<
-    dyn Fn(ConnId, EngineGen, Vec<u8>) -> BoxFuture<'static, ByteDecision> + Send + Sync + 'static,
+    dyn Fn(ConnId, Launch, Vec<u8>) -> BoxFuture<'static, ByteDecision> + Send + Sync + 'static,
 >;
 
 /// What starts the response a [`ByteDecision::Stream`] decided, once the machine committed its
@@ -250,12 +250,12 @@ struct LiveConnection {
     /// A duplicate of the socket's descriptor: what the handover passes on, and what this
     /// image's reader and writer start again from when an exec does not happen.
     fd: OwnedFd,
-    /// The writer's queue: each [`Write`] the machine handed, in order.
+    /// The writer's queue: each [`SocketWrite`] the machine handed, in order.
     outbound: mpsc::UnboundedSender<Outbound>,
     /// Stops the connection's reader and writer between two system calls for a handover.
     halt: CancellationToken,
     /// The task that runs the reader and, once it ends, waits for the writer.
-    io: Option<JoinHandle<Vec<Write>>>,
+    io: Option<JoinHandle<Vec<SocketWrite>>>,
     /// The daemon's shutdown, which ends the reader without closing the connection.
     shutdown: CancellationToken,
     /// The unread bytes the last handler call said its frame needs at least
@@ -274,7 +274,7 @@ struct LiveConnection {
 }
 
 enum Outbound {
-    Write(Write),
+    Write(SocketWrite),
     Flush(tokio::sync::oneshot::Sender<()>),
     Close,
 }
@@ -283,26 +283,26 @@ enum Outbound {
 pub(crate) struct ConnectionManager {
     state: Mutex<ManagerState>,
     max_buffer_bytes: AtomicUsize,
-    /// Write-locked by [`ConnectionManager::stop_accepting`] during daemon `exec` while every
+    /// SocketWrite-locked by [`ConnectionManager::stop_accepting`] during daemon `exec` while every
     /// `drive_accept` cycle holds a read lock (`try_read_owned`), ensuring no handler call runs
     /// across the handover and every accepted compute request registers before stream pause.
     accept_gate: Arc<tokio::sync::RwLock<()>>,
     /// The engine generation the machine states alive, `None` while it states no engine alive:
     /// what a response formatted by an engine waits on before it is written under it.
-    engine: watch::Sender<Option<EngineGen>>,
+    engine: watch::Sender<Option<Launch>>,
     /// Protocol-owned wire framing and templates exported by registered `Handler::declare()`
     /// packages (defaults to [`hlse::handler::HostResponses::default`] until a serving engine
     /// reports its compiled declarations).
     host_responses: arc_swap::ArcSwap<hlse::handler::HostResponses>,
 }
 
-/// A take of one connection from a listener's backlog that the machine granted (its [`Grant`]):
+/// A take of one connection from a listener's backlog that the machine granted (its [`AcceptPermit`]):
 /// the accept loop takes a connection only while it holds one, and settles it with the
 /// connection's registration ([`ConnectionManager::register`]) or, dropped unused, with the
 /// grant's `untaken`.
 pub(crate) struct Take {
     manager: Arc<ConnectionManager>,
-    grant: Option<Grant>,
+    grant: Option<AcceptPermit>,
 }
 
 impl Drop for Take {
@@ -345,7 +345,7 @@ pub(crate) struct FrozenConnections {
     handover: Option<Handover>,
     /// The writes the stopped writers had not written, per connection, while the machine holds no
     /// handover: given back to the restarted writers in order.
-    unwritten: BTreeMap<ConnId, Vec<Write>>,
+    unwritten: BTreeMap<ConnId, Vec<SocketWrite>>,
 }
 
 impl Drop for FrozenConnections {
@@ -418,7 +418,7 @@ impl ManagerState {
     }
 
     /// The engine generation the machine states alive.
-    fn engine(&self) -> Option<EngineGen> {
+    fn engine(&self) -> Option<Launch> {
         self.machine
             .engine_alive()
             .then(|| self.machine.engine_gen())
@@ -428,7 +428,7 @@ impl ManagerState {
     /// handler call in flight under it and every response formatted under it, and starts the next
     /// (`RestartEngine`). Every connection keeps its unread bytes, which the next generation's
     /// calls are handed. Returns the next generation.
-    fn restart_engine(&mut self) -> Option<EngineGen> {
+    fn restart_engine(&mut self) -> Option<Launch> {
         if self.machine.engine_alive() {
             let _ = self.step(Input::LoseEngine);
         }
@@ -623,7 +623,7 @@ impl ConnectionManager {
     /// Runs the accept loop on `listener`, registering accepted sockets under `listener_id`, until
     /// `accepting` is cancelled. The loop drives the machine's intake (no connection is taken
     /// outside the exec's handover, `hlse_core::connections`): it takes a connection
-    /// from the listener's backlog only under a take the machine granted (a [`Grant`]), and
+    /// from the listener's backlog only under a take the machine granted (a [`AcceptPermit`]), and
     /// while an exec stops the intake it takes none, so a client that connects meanwhile waits in
     /// the backlog for the next image, which inherits the listener and accepts it.
     pub(crate) async fn serve_on(
@@ -696,7 +696,7 @@ impl ConnectionManager {
     }
 
     /// A take of one connection from `listener`'s backlog, when the machine grants it (its
-    /// [`Grant`]); `None` while an exec stops the intake.
+    /// [`AcceptPermit`]); `None` while an exec stops the intake.
     pub(crate) fn take(self: &Arc<Self>, listener: ListenerId) -> Option<Take> {
         let outputs = service::lock(&self.state).step(Input::Take { listener });
         let grant = outputs.into_iter().find_map(|output| match output {
@@ -824,7 +824,7 @@ impl ConnectionManager {
     pub(crate) fn respond(
         &self,
         id: ConnId,
-        generation: EngineGen,
+        generation: Launch,
         bytes: Vec<u8>,
     ) -> Result<(), ConnectionError> {
         let mut state = service::lock(&self.state);
@@ -860,7 +860,7 @@ impl ConnectionManager {
     /// serves, the live generation's consumer answers by itself; a response formatted then is
     /// refused once the engines' generation starts ([`Self::restart_engine`]), and is formatted
     /// again under it.
-    pub(crate) async fn serving_generation(&self) -> EngineGen {
+    pub(crate) async fn serving_generation(&self) -> Launch {
         let mut engine = self.engine.subscribe();
         loop {
             if let Some(generation) = *engine.borrow_and_update() {
@@ -942,7 +942,7 @@ impl ConnectionManager {
         self: &Arc<Self>,
         fds: &mut service::FdTable,
     ) -> io::Result<(ConnectionsSnapshot, FrozenConnections)> {
-        let stopped: Vec<(ConnId, JoinHandle<Vec<Write>>)> = {
+        let stopped: Vec<(ConnId, JoinHandle<Vec<SocketWrite>>)> = {
             if self.accept_gate.try_read().is_ok() {
                 return Err(io::Error::other(
                     "the connections cannot be checkpointed while handler calls are driven",
@@ -1039,7 +1039,7 @@ impl ConnectionManager {
     fn give_back(
         self: &Arc<Self>,
         handover: Option<Handover>,
-        unwritten: BTreeMap<ConnId, Vec<Write>>,
+        unwritten: BTreeMap<ConnId, Vec<SocketWrite>>,
     ) {
         let mut state = service::lock(&self.state);
         let stopped: Vec<ConnId> = state
@@ -1240,7 +1240,7 @@ impl ConnectionManager {
         queue: mpsc::UnboundedReceiver<Outbound>,
         halt: CancellationToken,
         shutdown: CancellationToken,
-    ) -> Vec<Write> {
+    ) -> Vec<SocketWrite> {
         let writer =
             tokio::spawn(Arc::clone(&self).write_socket(id, socket.clone(), queue, halt.clone()));
         let mut buf = [0_u8; 8192];
@@ -1283,7 +1283,7 @@ impl ConnectionManager {
         }
     }
 
-    /// Writes each [`Write`] the machine hands connection `id`, reporting every system call's
+    /// Writes each [`SocketWrite`] the machine hands connection `id`, reporting every system call's
     /// progress by consuming the write, until the connection closes or a handover halts it
     /// between two system calls. Returns the writes it had not written when halted: the one in
     /// progress with its remaining bytes, then those still queued.
@@ -1293,7 +1293,7 @@ impl ConnectionManager {
         socket: Socket,
         mut queue: mpsc::UnboundedReceiver<Outbound>,
         halt: CancellationToken,
-    ) -> Vec<Write> {
+    ) -> Vec<SocketWrite> {
         loop {
             let next = tokio::select! {
                 biased;
@@ -1594,7 +1594,7 @@ impl ConnectionManager {
         &self,
         state: &mut ManagerState,
         id: ConnId,
-        generation: EngineGen,
+        generation: Launch,
         response: Vec<u8>,
     ) -> bool {
         let outputs = state.step(Input::Respond {
@@ -1628,8 +1628,11 @@ enum Ended {
 }
 
 /// The writes a halted writer had not written: `current`, then every write still queued.
-fn unwritten(current: Option<Write>, mut queue: mpsc::UnboundedReceiver<Outbound>) -> Vec<Write> {
-    let mut writes: Vec<Write> = current.into_iter().collect();
+fn unwritten(
+    current: Option<SocketWrite>,
+    mut queue: mpsc::UnboundedReceiver<Outbound>,
+) -> Vec<SocketWrite> {
+    let mut writes: Vec<SocketWrite> = current.into_iter().collect();
     while let Ok(next) = queue.try_recv() {
         if let Outbound::Write(write) = next {
             writes.push(write);
