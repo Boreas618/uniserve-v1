@@ -4897,32 +4897,16 @@ impl BufferPool {
             };
         }
 
+        let ghost pre_ui = self.read_sets.unheld_imported;
         let removed = self.handoffs.imported_sources.remove(&imp_key);
         let _ = self.handoffs.imported_by_block.remove(&block);
         let imp_region = self.store.region(block);
         let bucket_key = (imp_key.client, imp_region);
-        if let Some(mut bucket) = self.handoffs.imported_by_client_region.remove(&bucket_key) {
-            let mut bi: usize = 0;
-            while bi < bucket.len()
-                invariant
-                    0 <= bi <= bucket@.len(),
-                decreases bucket@.len() - bi,
-            {
-                if bucket[bi] == imp_key {
-                    let last = bucket.len() - 1;
-                    if bi < last {
-                        let tail = bucket[last];
-                        bucket.set(bi, tail);
-                    }
-                    let _ = bucket.pop();
-                    break;
-                }
-                bi = bi + 1;
-            }
-            if bucket.len() > 0 {
-                let _ = self.handoffs.imported_by_client_region.insert(bucket_key, bucket);
-            }
+        proof {
+            reveal(super::read_sets_inv_fields);
+            reveal(super::unheld_imported_sound);
         }
+        self.read_sets.unheld_imported_remove(bucket_key, &imp_key);
         let _ = (client, removed);
         let ghost pre_tk = self.store.trial_keys;
         let key = *self.store.cache.key_at(cidx);
@@ -5093,7 +5077,7 @@ impl BufferPool {
                 Some(block),
             );
 
-            // 5. `imported_sources_wf` and `imported_by_block_wf`.
+            // 5. `imported_sources_wf`, `imported_by_block_wf`, and `unheld_imported_sound`.
             lemma_promote_imported_maps_wf(
                 pre_imp,
                 self.handoffs.imported_sources,
@@ -5105,6 +5089,39 @@ impl BufferPool {
                 self.workload.owners.map_view(),
                 self.topology.sessions.map_view(),
             );
+            assert(super::unheld_imported_sound(
+                self.store.blocks@,
+                self.handoffs.imported_sources,
+                self.read_sets.unheld_imported,
+            )) by {
+                assert forall|k2: ImportSourceKey|
+                    #[trigger] self.handoffs.imported_sources.dom_spec().contains(k2)
+                implies {
+                    let b2 = self.handoffs.imported_sources.map_view()[k2];
+                    ((b2 as int) < self.store.blocks@.len()
+                        && self.store.blocks@[b2 as int].is_some()
+                        && self.store.blocks@[b2 as int].unwrap().refs == 1)
+                        ==> super::unheld_imported_has(
+                            self.read_sets.unheld_imported,
+                            (k2.client, self.store.blocks@[b2 as int].unwrap().region_spec()),
+                            k2,
+                        )
+                } by {
+                    assert(k2 != imp_key);
+                    assert(pre_imp.dom_spec().contains(k2));
+                    let b2 = pre_imp.map_view()[k2];
+                    if (b2 as int) < self.store.blocks@.len()
+                        && self.store.blocks@[b2 as int].is_some()
+                        && self.store.blocks@[b2 as int].unwrap().refs == 1
+                    {
+                        assert(super::unheld_imported_has(
+                            pre_ui,
+                            (k2.client, self.store.blocks@[b2 as int].unwrap().region_spec()),
+                            k2,
+                        ));
+                    }
+                };
+            };
         }
         self.mark_block_unheld(block);
     }

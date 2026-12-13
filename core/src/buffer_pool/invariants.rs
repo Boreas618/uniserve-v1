@@ -4611,8 +4611,9 @@ pub(crate) proof fn lemma_finished_frame_preserves(
 // O(1) read-set refcount index and held-end recheck invariants & helpers
 // =========================================================================
 
-/// Cohesive derived O(1) read-set refcount indices and held-move-end recheck gate owned by
-/// [`BufferPool`]. Not part of [`super::Snapshot`] wire state; rebuilt on restore.
+/// Cohesive derived O(1) read-set refcount indices, held-move-end recheck gate, and unheld
+/// imported-source index owned by [`BufferPool`]. Not part of [`super::Snapshot`] wire state;
+/// rebuilt on restore.
 pub(crate) struct ReadSets {
     /// Page-set refcounts across all live `workload.copies` (`Copy::reads`).
     pub(crate) copy_counts: DenseMap<BlockId, u64>,
@@ -4631,6 +4632,28 @@ pub(crate) struct ReadSets {
     /// `held_ends_sound` guarantees every held end is still in flight and still read, so
     /// `answer_held_ends` returns in O(1).
     pub(crate) held_ends_recheck: bool,
+    /// Secondary index of unheld (`refs == 1`) `handoffs.imported_sources` entries keyed by
+    /// `(client, region)` so per-session shortage reclamation runs in O(1) when all imported
+    /// blocks are held (`refs >= 2`) and O(|unheld entries|) otherwise.
+    pub(crate) unheld_imported: DenseMap<(ClientId, u8), DenseMap<ImportSourceKey, ()>>,
+}
+
+/// Structural well-formedness of [`ReadSets::unheld_imported`].
+pub(crate) open spec fn unheld_imported_map_wf(
+    m: DenseMap<(ClientId, u8), DenseMap<ImportSourceKey, ()>>,
+) -> bool {
+    &&& m.wf()
+    &&& forall|bk: (ClientId, u8)|
+        #[trigger] m.dom_spec().contains(bk) ==> m.map_view()[bk].wf()
+}
+
+/// Membership test for `(bk, k)` in [`ReadSets::unheld_imported`].
+pub(crate) open spec fn unheld_imported_has(
+    m: DenseMap<(ClientId, u8), DenseMap<ImportSourceKey, ()>>,
+    bk: (ClientId, u8),
+    k: ImportSourceKey,
+) -> bool {
+    m.dom_spec().contains(bk) && m.map_view()[bk].dom_spec().contains(k)
 }
 
 impl ReadSets {
@@ -4645,6 +4668,8 @@ impl ReadSets {
             res.held_end_sets.wf(),
             res.held_end_sets.dom_spec() =~= Set::empty(),
             !res.held_ends_recheck,
+            unheld_imported_map_wf(res.unheld_imported),
+            res.unheld_imported.dom_spec() =~= Set::empty(),
     {
         Self {
             copy_counts: DenseMap::new(),
@@ -4653,14 +4678,173 @@ impl ReadSets {
             borrow_overflowed: false,
             held_end_sets: DenseMap::new(),
             held_ends_recheck: false,
+            unheld_imported: DenseMap::new(),
+        }
+    }
+
+    /// Inserts `key` into bucket `bk` of [`Self::unheld_imported`] in O(1).
+    pub(crate) fn unheld_imported_add(&mut self, bk: (ClientId, u8), key: ImportSourceKey)
+        requires
+            unheld_imported_map_wf(old(self).unheld_imported),
+        ensures
+            final(self).copy_counts == old(self).copy_counts,
+            final(self).copy_overflowed == old(self).copy_overflowed,
+            final(self).borrow_counts == old(self).borrow_counts,
+            final(self).borrow_overflowed == old(self).borrow_overflowed,
+            final(self).held_end_sets == old(self).held_end_sets,
+            final(self).held_ends_recheck == old(self).held_ends_recheck,
+            unheld_imported_map_wf(final(self).unheld_imported),
+            unheld_imported_has(final(self).unheld_imported, bk, key),
+            forall|bk2: (ClientId, u8), k2: ImportSourceKey|
+                #[trigger] unheld_imported_has(old(self).unheld_imported, bk2, k2)
+                    ==> unheld_imported_has(final(self).unheld_imported, bk2, k2),
+    {
+        let ghost pre = self.unheld_imported;
+        match self.unheld_imported.find(&bk) {
+            Some(idx) => {
+                let mut inner: DenseMap<ImportSourceKey, ()> = DenseMap::new();
+                self.unheld_imported.swap_val(idx, &mut inner);
+                proof {
+                    assert(pre.dom_spec().contains(bk));
+                    assert(inner == pre.map_view()[bk]);
+                    assert(inner.wf());
+                }
+                let _ = inner.insert(key, ());
+                let ghost inner1 = inner;
+                self.unheld_imported.swap_val(idx, &mut inner);
+                proof {
+                    assert(self.unheld_imported.map_view() =~= pre.map_view().insert(bk, inner1));
+                    assert forall|r: (ClientId, u8)|
+                        #[trigger] self.unheld_imported.dom_spec().contains(r)
+                        implies self.unheld_imported.map_view()[r].wf()
+                    by {
+                        if r != bk {
+                            assert(pre.dom_spec().contains(r));
+                        }
+                    };
+                }
+            }
+            None => {
+                let mut inner: DenseMap<ImportSourceKey, ()> = DenseMap::new();
+                let _ = inner.insert(key, ());
+                let ghost inner1 = inner;
+                let _ = self.unheld_imported.insert(bk, inner);
+                proof {
+                    assert(self.unheld_imported.map_view() =~= pre.map_view().insert(bk, inner1));
+                    assert forall|r: (ClientId, u8)|
+                        #[trigger] self.unheld_imported.dom_spec().contains(r)
+                        implies self.unheld_imported.map_view()[r].wf()
+                    by {
+                        if r != bk {
+                            assert(pre.dom_spec().contains(r));
+                        }
+                    };
+                }
+            }
+        }
+    }
+
+    /// Removes `key` from bucket `bk` of [`Self::unheld_imported`] in O(1), dropping the inner
+    /// bucket when empty.
+    pub(crate) fn unheld_imported_remove(&mut self, bk: (ClientId, u8), key: &ImportSourceKey)
+        requires
+            unheld_imported_map_wf(old(self).unheld_imported),
+        ensures
+            final(self).copy_counts == old(self).copy_counts,
+            final(self).copy_overflowed == old(self).copy_overflowed,
+            final(self).borrow_counts == old(self).borrow_counts,
+            final(self).borrow_overflowed == old(self).borrow_overflowed,
+            final(self).held_end_sets == old(self).held_end_sets,
+            final(self).held_ends_recheck == old(self).held_ends_recheck,
+            unheld_imported_map_wf(final(self).unheld_imported),
+            !unheld_imported_has(final(self).unheld_imported, bk, *key),
+            forall|bk2: (ClientId, u8), k2: ImportSourceKey|
+                (#[trigger] unheld_imported_has(old(self).unheld_imported, bk2, k2)
+                    && (bk2 != bk || k2 != *key))
+                    ==> unheld_imported_has(final(self).unheld_imported, bk2, k2),
+    {
+        let ghost pre = self.unheld_imported;
+        if let Some(idx) = self.unheld_imported.find(&bk) {
+            let mut inner: DenseMap<ImportSourceKey, ()> = DenseMap::new();
+            self.unheld_imported.swap_val(idx, &mut inner);
+            proof {
+                assert(pre.dom_spec().contains(bk));
+                assert(inner == pre.map_view()[bk]);
+                assert(inner.wf());
+            }
+            let _ = inner.remove(key);
+            let ghost inner1 = inner;
+            if !inner.is_empty() {
+                self.unheld_imported.swap_val(idx, &mut inner);
+                proof {
+                    assert(self.unheld_imported.map_view() =~= pre.map_view().insert(bk, inner1));
+                    assert forall|r: (ClientId, u8)|
+                        #[trigger] self.unheld_imported.dom_spec().contains(r)
+                        implies self.unheld_imported.map_view()[r].wf()
+                    by {
+                        if r != bk {
+                            assert(pre.dom_spec().contains(r));
+                        }
+                    };
+                }
+            } else {
+                let _ = self.unheld_imported.remove_at(idx);
+                proof {
+                    assert(self.unheld_imported.map_view() =~= pre.map_view().remove(bk));
+                    assert forall|r: (ClientId, u8)|
+                        #[trigger] self.unheld_imported.dom_spec().contains(r)
+                        implies self.unheld_imported.map_view()[r].wf()
+                    by {
+                        assert(pre.dom_spec().contains(r));
+                    };
+                    assert forall|bk2: (ClientId, u8), k2: ImportSourceKey|
+                        (#[trigger] unheld_imported_has(pre, bk2, k2)
+                            && (bk2 != bk || k2 != *key))
+                        implies unheld_imported_has(self.unheld_imported, bk2, k2)
+                    by {
+                        if bk2 == bk {
+                            assert(pre.map_view()[bk].dom_spec().contains(k2));
+                            assert(inner1.dom_spec().contains(k2));
+                            inner1.lemma_wf_lens();
+                            assert(inner1.keys_spec().len() > 0);
+                            assert(false);
+                        }
+                    };
+                }
+            }
         }
     }
 }
 
+/// Opaque soundness invariant linking [`ReadSets::unheld_imported`] to `handoffs.imported_sources`
+/// and `store.blocks`: every imported block currently at `refs == 1` (unheld by any owner, copy,
+/// borrow, or hold) is recorded in `unheld_imported[(key.client, region)]`.
+#[verifier::opaque]
+pub(crate) open spec fn unheld_imported_sound(
+    blocks: Seq<Option<Block>>,
+    imported_sources: DenseMap<ImportSourceKey, BlockId>,
+    unheld_imported: DenseMap<(ClientId, u8), DenseMap<ImportSourceKey, ()>>,
+) -> bool {
+    &&& unheld_imported_map_wf(unheld_imported)
+    &&& forall|k: ImportSourceKey|
+        #[trigger] imported_sources.dom_spec().contains(k) ==> {
+            let bid = imported_sources.map_view()[k];
+            ((bid as int) < blocks.len()
+                && blocks[bid as int].is_some()
+                && blocks[bid as int].unwrap().refs == 1)
+                ==> unheld_imported_has(
+                    unheld_imported,
+                    (k.client, blocks[bid as int].unwrap().region_spec()),
+                    k,
+                )
+        }
+}
+
 /// Unified opaque invariant tying [`BufferPool::read_sets`] to `store.blocks`, `workload.copies`,
-/// `handoffs.borrows`, `paging.held_ends`, and `paging.ledgers`. Taking raw fields (with zero
-/// `.vals_spec()` / `.map_view()` projections at the `BufferPool::inv()` level) prevents Z3 from
-/// instantiating extra `DenseMap` axioms in unrelated pool methods.
+/// `handoffs.borrows`, `paging.held_ends`, `paging.ledgers`, and `handoffs.imported_sources`.
+/// Taking raw fields (with zero `.vals_spec()` / `.map_view()` projections at the
+/// `BufferPool::inv()` level) prevents Z3 from instantiating extra `DenseMap` axioms in unrelated
+/// pool methods.
 #[verifier::opaque]
 pub(crate) open spec fn read_sets_inv_fields(
     blocks: Vec<Option<Block>>,
@@ -4668,6 +4852,7 @@ pub(crate) open spec fn read_sets_inv_fields(
     borrows: DenseMap<(u64, ClientId, OwnerId), Vec<BlockId>>,
     held_ends: Vec<HeldEnd>,
     ledgers: DenseMap<LedgerId, super::arena::Arenas>,
+    imported_sources: DenseMap<ImportSourceKey, BlockId>,
     read_sets: ReadSets,
 ) -> bool {
     &&& read_sets_sound(
@@ -4688,6 +4873,7 @@ pub(crate) open spec fn read_sets_inv_fields(
         copies.vals_spec(),
         borrows.vals_spec(),
     )
+    &&& unheld_imported_sound(blocks@, imported_sources, read_sets.unheld_imported)
 }
 
 /// Count stored in a read-set refcount index for page set `set` (`0` when absent).
@@ -5026,18 +5212,35 @@ pub(crate) proof fn lemma_read_set_sums_same_blocks(
 }
 
 /// Frame lemma: [`read_sets_inv_fields`] is preserved by any in-place `store.blocks` mutation
-/// that keeps every live block's `paged.map(|p| p.set)` unchanged.
-pub(crate) proof fn lemma_read_sets_inv_blocks_same_set(
+/// that keeps every live block's `paged.map(|p| p.set)` unchanged and preserves
+/// [`unheld_imported_sound`] for `post_read_sets`.
+pub(crate) proof fn lemma_read_sets_inv_blocks_same_set_imp(
     pre_blocks: Vec<Option<Block>>,
     post_blocks: Vec<Option<Block>>,
     copies: DenseMap<(QueueId, RequestId), Vec<Copy>>,
     borrows: DenseMap<(u64, ClientId, OwnerId), Vec<BlockId>>,
     held_ends: Vec<HeldEnd>,
     ledgers: DenseMap<LedgerId, super::arena::Arenas>,
-    read_sets: ReadSets,
+    imported_sources: DenseMap<ImportSourceKey, BlockId>,
+    pre_read_sets: ReadSets,
+    post_read_sets: ReadSets,
 )
     requires
-        read_sets_inv_fields(pre_blocks, copies, borrows, held_ends, ledgers, read_sets),
+        read_sets_inv_fields(
+            pre_blocks,
+            copies,
+            borrows,
+            held_ends,
+            ledgers,
+            imported_sources,
+            pre_read_sets,
+        ),
+        post_read_sets.copy_counts == pre_read_sets.copy_counts,
+        post_read_sets.copy_overflowed == pre_read_sets.copy_overflowed,
+        post_read_sets.borrow_counts == pre_read_sets.borrow_counts,
+        post_read_sets.borrow_overflowed == pre_read_sets.borrow_overflowed,
+        post_read_sets.held_end_sets == pre_read_sets.held_end_sets,
+        post_read_sets.held_ends_recheck == pre_read_sets.held_ends_recheck,
         post_blocks@.len() == pre_blocks@.len(),
         forall|b: int| 0 <= b < pre_blocks@.len() ==> {
             &&& (#[trigger] post_blocks@[b]).is_some() == pre_blocks@[b].is_some()
@@ -5049,8 +5252,17 @@ pub(crate) proof fn lemma_read_sets_inv_blocks_same_set(
                         == pre_blocks@[b].unwrap().paged.unwrap().set)
             })
         },
+        unheld_imported_sound(post_blocks@, imported_sources, post_read_sets.unheld_imported),
     ensures
-        read_sets_inv_fields(post_blocks, copies, borrows, held_ends, ledgers, read_sets),
+        read_sets_inv_fields(
+            post_blocks,
+            copies,
+            borrows,
+            held_ends,
+            ledgers,
+            imported_sources,
+            post_read_sets,
+        ),
 {
     reveal(read_sets_inv_fields);
     reveal(read_sets_sound);
@@ -5075,8 +5287,92 @@ pub(crate) proof fn lemma_read_sets_inv_blocks_same_set(
     };
 }
 
+/// Frame lemma: [`read_sets_inv_fields`] is preserved by any in-place `store.blocks` mutation
+/// that keeps every live block's `paged.map(|p| p.set)`, `refs`, and `region_spec()` unchanged.
+pub(crate) proof fn lemma_read_sets_inv_blocks_same_set(
+    pre_blocks: Vec<Option<Block>>,
+    post_blocks: Vec<Option<Block>>,
+    copies: DenseMap<(QueueId, RequestId), Vec<Copy>>,
+    borrows: DenseMap<(u64, ClientId, OwnerId), Vec<BlockId>>,
+    held_ends: Vec<HeldEnd>,
+    ledgers: DenseMap<LedgerId, super::arena::Arenas>,
+    imported_sources: DenseMap<ImportSourceKey, BlockId>,
+    read_sets: ReadSets,
+)
+    requires
+        read_sets_inv_fields(
+            pre_blocks,
+            copies,
+            borrows,
+            held_ends,
+            ledgers,
+            imported_sources,
+            read_sets,
+        ),
+        post_blocks@.len() == pre_blocks@.len(),
+        forall|b: int| 0 <= b < pre_blocks@.len() ==> {
+            &&& (#[trigger] post_blocks@[b]).is_some() == pre_blocks@[b].is_some()
+            &&& (pre_blocks@[b].is_some() ==> {
+                &&& post_blocks@[b].unwrap().paged.is_some()
+                    == pre_blocks@[b].unwrap().paged.is_some()
+                &&& (pre_blocks@[b].unwrap().paged.is_some() ==>
+                    post_blocks@[b].unwrap().paged.unwrap().set
+                        == pre_blocks@[b].unwrap().paged.unwrap().set)
+                &&& post_blocks@[b].unwrap().refs == pre_blocks@[b].unwrap().refs
+                &&& post_blocks@[b].unwrap().region_spec() == pre_blocks@[b].unwrap().region_spec()
+            })
+        },
+    ensures
+        read_sets_inv_fields(
+            post_blocks,
+            copies,
+            borrows,
+            held_ends,
+            ledgers,
+            imported_sources,
+            read_sets,
+        ),
+{
+    reveal(read_sets_inv_fields);
+    reveal(unheld_imported_sound);
+    assert(unheld_imported_sound(post_blocks@, imported_sources, read_sets.unheld_imported)) by {
+        assert forall|k: ImportSourceKey|
+            #[trigger] imported_sources.dom_spec().contains(k)
+        implies {
+            let bid = imported_sources.map_view()[k];
+            ((bid as int) < post_blocks@.len()
+                && post_blocks@[bid as int].is_some()
+                && post_blocks@[bid as int].unwrap().refs == 1)
+                ==> unheld_imported_has(
+                    read_sets.unheld_imported,
+                    (k.client, post_blocks@[bid as int].unwrap().region_spec()),
+                    k,
+                )
+        } by {
+            let bid = imported_sources.map_view()[k];
+            if (bid as int) < post_blocks@.len() && post_blocks@[bid as int].is_some() {
+                assert(pre_blocks@[bid as int].is_some());
+                assert(post_blocks@[bid as int].unwrap().refs == pre_blocks@[bid as int].unwrap().refs);
+                assert(post_blocks@[bid as int].unwrap().region_spec()
+                    == pre_blocks@[bid as int].unwrap().region_spec());
+            }
+        };
+    };
+    lemma_read_sets_inv_blocks_same_set_imp(
+        pre_blocks,
+        post_blocks,
+        copies,
+        borrows,
+        held_ends,
+        ledgers,
+        imported_sources,
+        read_sets,
+        read_sets,
+    );
+}
+
 /// Frame lemma: [`read_sets_inv_fields`] is preserved when `store.blocks` allocates or reclaims a
-/// single slot `id` that holds zero copy references and zero borrow references (`seq_sum == 0`).
+/// single slot `id` that holds zero copy, borrow, and imported-source references (`seq_sum == 0`).
 pub(crate) proof fn lemma_read_sets_inv_blocks_unreferenced(
     pre_blocks: Vec<Option<Block>>,
     post_blocks: Vec<Option<Block>>,
@@ -5085,22 +5381,42 @@ pub(crate) proof fn lemma_read_sets_inv_blocks_unreferenced(
     borrows: DenseMap<(u64, ClientId, OwnerId), Vec<BlockId>>,
     held_ends: Vec<HeldEnd>,
     ledgers: DenseMap<LedgerId, super::arena::Arenas>,
+    imported_sources: DenseMap<ImportSourceKey, BlockId>,
     read_sets: ReadSets,
 )
     requires
-        read_sets_inv_fields(pre_blocks, copies, borrows, held_ends, ledgers, read_sets),
+        read_sets_inv_fields(
+            pre_blocks,
+            copies,
+            borrows,
+            held_ends,
+            ledgers,
+            imported_sources,
+            read_sets,
+        ),
         forall|b: BlockId| b != id ==> {
             &&& ((b as int) < post_blocks@.len() <==> (b as int) < pre_blocks@.len())
             &&& ((b as int) < pre_blocks@.len() ==> post_blocks@[b as int] == pre_blocks@[b as int])
         },
         seq_sum(copies.vals_spec(), f_copy_list_refs(id)) == 0,
         seq_sum(borrows.vals_spec(), f_vec_bid_refs(id)) == 0,
+        imported_sources.wf(),
+        seq_sum(imported_sources.vals_spec(), f_bid_count(id)) == 0,
     ensures
-        read_sets_inv_fields(post_blocks, copies, borrows, held_ends, ledgers, read_sets),
+        read_sets_inv_fields(
+            post_blocks,
+            copies,
+            borrows,
+            held_ends,
+            ledgers,
+            imported_sources,
+            read_sets,
+        ),
 {
     reveal(read_sets_inv_fields);
     reveal(read_sets_sound);
     reveal(held_ends_sound);
+    reveal(unheld_imported_sound);
     let copies_vals = copies.vals_spec();
     let borrows_vals = borrows.vals_spec();
     assert forall|set: BlockId| {
@@ -5173,6 +5489,176 @@ pub(crate) proof fn lemma_read_sets_inv_blocks_unreferenced(
             f_bid_list_set_count(pre_blocks@, set),
         );
     };
+    imported_sources.lemma_wf_lens();
+    assert forall|k: ImportSourceKey|
+        #[trigger] imported_sources.dom_spec().contains(k)
+    implies {
+        let bid = imported_sources.map_view()[k];
+        ((bid as int) < post_blocks@.len()
+            && post_blocks@[bid as int].is_some()
+            && post_blocks@[bid as int].unwrap().refs == 1)
+            ==> unheld_imported_has(
+                read_sets.unheld_imported,
+                (k.client, post_blocks@[bid as int].unwrap().region_spec()),
+                k,
+            )
+    } by {
+        let bid = imported_sources.map_view()[k];
+        let j = choose|j: int|
+            0 <= j < imported_sources.keys_spec().len() && imported_sources.keys_spec()[j] == k;
+        imported_sources.lemma_map_view_at(j);
+        lemma_seq_sum_at(imported_sources.vals_spec(), j, f_bid_count(id));
+        assert(bid != id);
+    };
+}
+
+/// Extracts [`unheld_imported_map_wf`] from [`read_sets_inv_fields`] without revealing the full
+/// opaque invariant in large callers such as `reclaim_with`.
+pub(crate) proof fn lemma_read_sets_inv_unheld_wf(
+    blocks: Vec<Option<Block>>,
+    copies: DenseMap<(QueueId, RequestId), Vec<Copy>>,
+    borrows: DenseMap<(u64, ClientId, OwnerId), Vec<BlockId>>,
+    held_ends: Vec<HeldEnd>,
+    ledgers: DenseMap<LedgerId, super::arena::Arenas>,
+    imported_sources: DenseMap<ImportSourceKey, BlockId>,
+    read_sets: ReadSets,
+)
+    requires
+        read_sets_inv_fields(
+            blocks,
+            copies,
+            borrows,
+            held_ends,
+            ledgers,
+            imported_sources,
+            read_sets,
+        ),
+    ensures
+        unheld_imported_map_wf(read_sets.unheld_imported),
+{
+    reveal(read_sets_inv_fields);
+    reveal(unheld_imported_sound);
+}
+
+/// Frame lemma for `BufferPool::reclaim_with` (`refs > 1` branch): re-establishes
+/// [`read_sets_inv_fields`] after decrementing `blocks[id].refs` from `refs` to `refs - 1` and
+/// indexing `id` in `read_sets.unheld_imported` when `refs == 2` and `id` is in `imported_by_block`.
+pub(crate) proof fn lemma_read_sets_inv_reclaim_dec(
+    pre_blocks: Vec<Option<Block>>,
+    post_blocks: Vec<Option<Block>>,
+    id: BlockId,
+    refs: u32,
+    copies: DenseMap<(QueueId, RequestId), Vec<Copy>>,
+    borrows: DenseMap<(u64, ClientId, OwnerId), Vec<BlockId>>,
+    held_ends: Vec<HeldEnd>,
+    ledgers: DenseMap<LedgerId, super::arena::Arenas>,
+    imported_sources: DenseMap<ImportSourceKey, BlockId>,
+    imported_by_block: DenseMap<BlockId, ImportSourceKey>,
+    pre_read_sets: ReadSets,
+    post_read_sets: ReadSets,
+)
+    requires
+        read_sets_inv_fields(
+            pre_blocks,
+            copies,
+            borrows,
+            held_ends,
+            ledgers,
+            imported_sources,
+            pre_read_sets,
+        ),
+        imported_by_block_wf(imported_sources.map_view(), imported_by_block),
+        refs > 1,
+        (id as int) < pre_blocks@.len(),
+        pre_blocks@[id as int].is_some(),
+        post_blocks@.len() == pre_blocks@.len(),
+        forall|b: int| 0 <= b < post_blocks@.len() && b != id as int ==>
+            post_blocks@[b] == pre_blocks@[b],
+        post_blocks@[id as int].is_some(),
+        post_blocks@[id as int].unwrap().refs == refs - 1,
+        post_blocks@[id as int].unwrap().paged == pre_blocks@[id as int].unwrap().paged,
+        post_blocks@[id as int].unwrap().runs@ == pre_blocks@[id as int].unwrap().runs@,
+        post_read_sets.copy_counts == pre_read_sets.copy_counts,
+        post_read_sets.copy_overflowed == pre_read_sets.copy_overflowed,
+        post_read_sets.borrow_counts == pre_read_sets.borrow_counts,
+        post_read_sets.borrow_overflowed == pre_read_sets.borrow_overflowed,
+        post_read_sets.held_end_sets == pre_read_sets.held_end_sets,
+        post_read_sets.held_ends_recheck == pre_read_sets.held_ends_recheck,
+        unheld_imported_map_wf(post_read_sets.unheld_imported),
+        forall|bk2: (ClientId, u8), k2: ImportSourceKey|
+            #[trigger] unheld_imported_has(pre_read_sets.unheld_imported, bk2, k2)
+                ==> unheld_imported_has(post_read_sets.unheld_imported, bk2, k2),
+        (refs == 2 && imported_by_block.dom_spec().contains(id)) ==> {
+            let k = imported_by_block.map_view()[id];
+            unheld_imported_has(
+                post_read_sets.unheld_imported,
+                (k.client, post_blocks@[id as int].unwrap().region_spec()),
+                k,
+            )
+        },
+    ensures
+        read_sets_inv_fields(
+            post_blocks,
+            copies,
+            borrows,
+            held_ends,
+            ledgers,
+            imported_sources,
+            post_read_sets,
+        ),
+{
+    reveal(read_sets_inv_fields);
+    reveal(unheld_imported_sound);
+    reveal(imported_by_block_wf);
+    assert(unheld_imported_sound(
+        post_blocks@,
+        imported_sources,
+        post_read_sets.unheld_imported,
+    )) by {
+        assert forall|k2: ImportSourceKey|
+            #[trigger] imported_sources.dom_spec().contains(k2)
+        implies {
+            let b2 = imported_sources.map_view()[k2];
+            ((b2 as int) < post_blocks@.len()
+                && post_blocks@[b2 as int].is_some()
+                && post_blocks@[b2 as int].unwrap().refs == 1)
+                ==> unheld_imported_has(
+                    post_read_sets.unheld_imported,
+                    (k2.client, post_blocks@[b2 as int].unwrap().region_spec()),
+                    k2,
+                )
+        } by {
+            let b2 = imported_sources.map_view()[k2];
+            if (b2 as int) < post_blocks@.len()
+                && post_blocks@[b2 as int].is_some()
+                && post_blocks@[b2 as int].unwrap().refs == 1
+            {
+                if b2 == id {
+                    assert(refs == 2);
+                    assert(imported_by_block.dom_spec().contains(id));
+                    assert(imported_by_block.map_view()[id] == k2);
+                } else {
+                    assert(post_blocks@[b2 as int] == pre_blocks@[b2 as int]);
+                    assert(unheld_imported_has(
+                        pre_read_sets.unheld_imported,
+                        (k2.client, pre_blocks@[b2 as int].unwrap().region_spec()),
+                        k2,
+                    ));
+                }
+            }
+        };
+    };
+    lemma_read_sets_inv_blocks_same_set_imp(
+        pre_blocks,
+        post_blocks,
+        copies,
+        borrows,
+        held_ends,
+        ledgers,
+        imported_sources,
+        pre_read_sets,
+        post_read_sets,
+    );
 }
 
 /// Frame lemma: [`read_sets_inv_fields`] is preserved whenever `ledgers` preserves
@@ -5184,10 +5670,19 @@ pub(crate) proof fn lemma_held_ends_sound_ledgers_preserved(
     held_ends: Vec<HeldEnd>,
     pre_ledgers: DenseMap<LedgerId, super::arena::Arenas>,
     post_ledgers: DenseMap<LedgerId, super::arena::Arenas>,
+    imported_sources: DenseMap<ImportSourceKey, BlockId>,
     read_sets: ReadSets,
 )
     requires
-        read_sets_inv_fields(blocks, copies, borrows, held_ends, pre_ledgers, read_sets),
+        read_sets_inv_fields(
+            blocks,
+            copies,
+            borrows,
+            held_ends,
+            pre_ledgers,
+            imported_sources,
+            read_sets,
+        ),
         forall|q: LedgerId, id: u64|
             pre_ledgers.dom_spec().contains(q)
                 && (#[trigger] pre_ledgers.map_view()[q].spec_flight_set(id)).is_some()
@@ -5195,7 +5690,15 @@ pub(crate) proof fn lemma_held_ends_sound_ledgers_preserved(
                     && post_ledgers.map_view()[q].spec_flight_set(id)
                         == pre_ledgers.map_view()[q].spec_flight_set(id),
     ensures
-        read_sets_inv_fields(blocks, copies, borrows, held_ends, post_ledgers, read_sets),
+        read_sets_inv_fields(
+            blocks,
+            copies,
+            borrows,
+            held_ends,
+            post_ledgers,
+            imported_sources,
+            read_sets,
+        ),
 {
     reveal(read_sets_inv_fields);
     reveal(held_ends_sound);
