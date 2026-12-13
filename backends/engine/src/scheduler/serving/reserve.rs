@@ -35,7 +35,9 @@
 //! or evicts a held block, and what it leaves (a true overload) still falls short and is relieved
 //! by the schedule's `preempt` (`Scheduler::relieve`).
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap};
+use std::hash::Hash;
 use std::time::Instant;
 
 use hlse::allocator::{Fit, Room};
@@ -43,6 +45,7 @@ use hlse_core::serving::Input;
 use storage::Key;
 
 use super::super::Scheduler;
+use super::super::catalogue::FastBuildHasher;
 use super::super::types::Error;
 
 /// A page size as the allocator places it: the arena, the page's bytes and its alignment.
@@ -183,22 +186,70 @@ fn publish_wanted(ro: u32, unplaced: &Places, ro_classes: &[ClassRoom]) -> Place
 /// The candidates, in their order, that relieve `target` beyond what `freed` already counts
 /// ([`Places::relieved_by`]), each counted into `freed` as it is chosen, until `freed` covers
 /// `target`.
-pub(in crate::scheduler) fn choose<T>(
+pub(in crate::scheduler) fn choose<T, P: Borrow<Places>>(
     target: &Places,
     freed: &mut Places,
-    candidates: impl IntoIterator<Item = (T, Places)>,
+    candidates: impl IntoIterator<Item = (T, P)>,
 ) -> Vec<T> {
     let mut chosen = Vec::new();
     for (candidate, held) in candidates {
         if freed.covers(target) {
             break;
         }
-        if freed.relieved_by(&held, target) {
-            freed.add_all(&held, 1);
+        let held = held.borrow();
+        if freed.relieved_by(held, target) {
+            freed.add_all(held, 1);
             chosen.push(candidate);
         }
     }
     chosen
+}
+
+/// Dense swap-remove set providing strict O(1) insert, remove, and arbitrary-element peek with
+/// zero tombstone retention.
+struct IndexedSet<T> {
+    items: Vec<T>,
+    pos: HashMap<T, usize, FastBuildHasher>,
+}
+
+impl<T> Default for IndexedSet<T> {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            pos: HashMap::with_hasher(FastBuildHasher),
+        }
+    }
+}
+
+impl<T: Copy + Eq + Hash> IndexedSet<T> {
+    fn insert(&mut self, item: T) {
+        if self.pos.contains_key(&item) {
+            return;
+        }
+        let idx = self.items.len();
+        self.items.push(item);
+        self.pos.insert(item, idx);
+    }
+
+    fn remove(&mut self, item: &T) {
+        let Some(idx) = self.pos.remove(item) else {
+            return;
+        };
+        let last_idx = self.items.len() - 1;
+        self.items.swap_remove(idx);
+        if idx < last_idx {
+            let moved = self.items[idx];
+            self.pos.insert(moved, idx);
+        }
+    }
+
+    fn last(&self) -> Option<T> {
+        self.items.last().copied()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
 }
 
 /// Evictions the reserve made whose pages the pool has not yet freed, tracked strictly by pool
@@ -210,23 +261,60 @@ pub(in crate::scheduler) fn choose<T>(
 ///   `Completion::Freed` arrives;
 /// - keys kept by the pool (absent from `Completion::Evicted::keys`) are dropped immediately so
 ///   they never hold off later evictions.
+///
+/// Incremental `(group, Size)` totals (`evict_totals`) keep [`Self::returning`] O(|sizes|), and
+/// `(arena, bytes)` reverse indices (`free_by_page`, `evict_by_page`) keep [`Self::arrived`]
+/// O(1) per freed page even under tens of thousands of concurrent evictions and freed pages.
 #[derive(Default)]
 pub(in crate::scheduler) struct Reserve {
-    awaiting_evict: std::collections::HashMap<Key, (usize, Places)>,
+    awaiting_evict: HashMap<Key, (usize, Places), FastBuildHasher>,
+    evict_totals: BTreeMap<(usize, Size), u64>,
+    evict_by_page: HashMap<(u32, u64), IndexedSet<(Key, Size)>, FastBuildHasher>,
     awaiting_free: BTreeMap<(usize, Size), u64>,
+    free_by_page: HashMap<(u32, u64), IndexedSet<(usize, Size)>, FastBuildHasher>,
 }
 
 impl Reserve {
+    fn dec_total(map: &mut BTreeMap<(usize, Size), u64>, key: (usize, Size), delta: u64) -> bool {
+        let Some(count) = map.get_mut(&key) else {
+            return false;
+        };
+        *count = count.saturating_sub(delta);
+        if *count == 0 {
+            map.remove(&key);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn remove_from_index<T: Copy + Eq + Hash>(
+        index: &mut HashMap<(u32, u64), IndexedSet<T>, FastBuildHasher>,
+        page: (u32, u64),
+        item: &T,
+    ) {
+        let empty = if let Some(bucket) = index.get_mut(&page) {
+            bucket.remove(item);
+            bucket.is_empty()
+        } else {
+            false
+        };
+        if empty {
+            index.remove(&page);
+        }
+    }
+
     /// The places of each size evicted on group `index` whose pages the pool has not freed yet.
     pub(in crate::scheduler) fn returning(&self, index: usize) -> Places {
         let mut returning = Places::default();
-        for (group, places) in self.awaiting_evict.values() {
-            if *group == index {
-                returning.add_all(places, 1);
+        let range = (index, (0u32, 0u64, 0u64))..=(index, (u32::MAX, u64::MAX, u64::MAX));
+        for (&(_, size), &pages) in self.evict_totals.range(range.clone()) {
+            if pages > 0 {
+                returning.add(size, pages);
             }
         }
-        for (&(group, size), &pages) in &self.awaiting_free {
-            if group == index && pages > 0 {
+        for (&(_, size), &pages) in self.awaiting_free.range(range) {
+            if pages > 0 {
                 returning.add(size, pages);
             }
         }
@@ -240,6 +328,19 @@ impl Reserve {
         if places.is_empty() {
             return;
         }
+        if self.awaiting_evict.contains_key(&key) {
+            self.kept(&key);
+        }
+        for (&size @ (arena, bytes, _), &pages) in places.iter() {
+            if pages > 0 {
+                let total = self.evict_totals.entry((index, size)).or_insert(0);
+                *total = total.saturating_add(pages);
+                self.evict_by_page
+                    .entry((arena, bytes))
+                    .or_default()
+                    .insert((key, size));
+            }
+        }
         self.awaiting_evict.insert(key, (index, places.clone()));
     }
 
@@ -249,9 +350,16 @@ impl Reserve {
         let Some((index, places)) = self.awaiting_evict.remove(key) else {
             return;
         };
-        for (&size, &pages) in places.iter() {
+        for (&size @ (arena, bytes, _), &pages) in places.iter() {
             if pages > 0 {
-                *self.awaiting_free.entry((index, size)).or_insert(0) += pages;
+                Self::dec_total(&mut self.evict_totals, (index, size), pages);
+                Self::remove_from_index(&mut self.evict_by_page, (arena, bytes), &(*key, size));
+                let entry = self.awaiting_free.entry((index, size)).or_insert(0);
+                *entry = entry.saturating_add(pages);
+                self.free_by_page
+                    .entry((arena, bytes))
+                    .or_default()
+                    .insert((index, size));
             }
         }
     }
@@ -260,45 +368,60 @@ impl Reserve {
     /// the key was re-learned before eviction reached the pool: drops its returning places
     /// immediately so subsequent evictions are never held off.
     pub(in crate::scheduler) fn kept(&mut self, key: &Key) {
-        self.awaiting_evict.remove(key);
-    }
-
-    fn decrement_free(&mut self, arena: u32, bytes: u64) -> bool {
-        if let Some(count) = self
-            .awaiting_free
-            .iter_mut()
-            .find(|((_, (of, page, _)), count)| (*of, *page) == (arena, bytes) && **count > 0)
-            .map(|(_, count)| count)
-        {
-            *count -= 1;
-            true
-        } else {
-            false
+        let Some((index, places)) = self.awaiting_evict.remove(key) else {
+            return;
+        };
+        for (&size @ (arena, bytes, _), &pages) in places.iter() {
+            if pages > 0 {
+                Self::dec_total(&mut self.evict_totals, (index, size), pages);
+                Self::remove_from_index(&mut self.evict_by_page, (arena, bytes), &(*key, size));
+            }
         }
     }
 
-    fn decrement_evict(&mut self, arena: u32, bytes: u64) -> bool {
-        let matching_key = self.awaiting_evict.iter().find_map(|(&key, (_, places))| {
-            places
-                .iter()
-                .find(|&(&(of, page, _), &n)| (of, page) == (arena, bytes) && n > 0)
-                .map(|(&size, _)| (key, size))
-        });
-        let Some((key, size)) = matching_key else {
+    fn decrement_free(&mut self, arena: u32, bytes: u64) -> bool {
+        let Some(free_key) = self
+            .free_by_page
+            .get(&(arena, bytes))
+            .and_then(IndexedSet::last)
+        else {
             return false;
         };
-        let empty = if let Some((_, places)) = self.awaiting_evict.get_mut(&key) {
+        if Self::dec_total(&mut self.awaiting_free, free_key, 1) {
+            Self::remove_from_index(&mut self.free_by_page, (arena, bytes), &free_key);
+        }
+        true
+    }
+
+    fn decrement_evict(&mut self, arena: u32, bytes: u64) -> bool {
+        let Some((key, size)) = self
+            .evict_by_page
+            .get(&(arena, bytes))
+            .and_then(IndexedSet::last)
+        else {
+            return false;
+        };
+        let mut remove_key = false;
+        let mut size_emptied = false;
+        let mut group_idx = None;
+        if let Some((group, places)) = self.awaiting_evict.get_mut(&key) {
+            group_idx = Some(*group);
             if let Some(count) = places.0.get_mut(&size) {
                 *count = count.saturating_sub(1);
                 if *count == 0 {
                     places.0.remove(&size);
+                    size_emptied = true;
                 }
             }
-            places.is_empty()
-        } else {
-            false
-        };
-        if empty {
+            remove_key = places.is_empty();
+        }
+        if let Some(group) = group_idx {
+            Self::dec_total(&mut self.evict_totals, (group, size), 1);
+        }
+        if size_emptied {
+            Self::remove_from_index(&mut self.evict_by_page, (arena, bytes), &(key, size));
+        }
+        if remove_key {
             self.awaiting_evict.remove(&key);
         }
         true
@@ -318,6 +441,9 @@ impl Reserve {
         pages: impl IntoIterator<Item = (u32, u64)>,
         partner: impl Fn(u32) -> Option<u32>,
     ) {
+        if self.awaiting_free.is_empty() && self.awaiting_evict.is_empty() {
+            return;
+        }
         for (arena, bytes) in pages {
             if self.decrement_free(arena, bytes)
                 || partner(arena).is_some_and(|p| self.decrement_free(p, bytes))
@@ -327,7 +453,6 @@ impl Reserve {
                 continue;
             }
         }
-        self.awaiting_free.retain(|_, count| *count > 0);
     }
 }
 
@@ -355,12 +480,12 @@ pub(super) enum EvictOutcome {
     Ignored,
 }
 
-/// A cached block the reserve may evict: its pages per size, whether it is a superseded decode
-/// checkpoint, whether it is an actively shared-prefix branch snapshot, and when it was last
-/// released.
+/// A cached block the reserve may evict: its class index in `classes`, whether it is a superseded
+/// decode checkpoint, whether it is an actively shared-prefix branch snapshot, and when it was
+/// last released.
 struct Candidate {
     block: usize,
-    places: Places,
+    class_idx: usize,
     superseded: bool,
     shared_prefix: bool,
     released: Instant,
@@ -1378,7 +1503,7 @@ impl Scheduler {
         };
 
         let mut candidates: Vec<Candidate> = Vec::new();
-        for class in classes {
+        for (class_idx, class) in classes.iter().enumerate() {
             // Skip scanning `Blocks::unheld` altogether when the verified `unheld_named` index
             // confirms zero unheld named blocks exist for this class on `index`, and clamp
             // `limit` on single-group schedulers so scanning stops at the last unheld block
@@ -1414,7 +1539,7 @@ impl Scheduler {
                     .is_shared_prefix_snapshot(block, holders);
                 candidates.push(Candidate {
                     block,
-                    places: class.places.clone(),
+                    class_idx,
                     superseded: self.blocks.catalogue.is_superseded(block),
                     shared_prefix,
                     released,
@@ -1435,8 +1560,8 @@ impl Scheduler {
             &mut freed,
             candidates.into_iter().map(|candidate| {
                 (
-                    (candidate.block, candidate.places.clone()),
-                    candidate.places,
+                    (candidate.block, candidate.class_idx),
+                    &classes[candidate.class_idx].places,
                 )
             }),
         );
@@ -1471,7 +1596,7 @@ impl Scheduler {
 
         let batch = offered
             .into_iter()
-            .map(|(block, places)| (block, Some(places)))
+            .map(|(block, class_idx)| (block, Some(classes[class_idx].places.clone())))
             .collect();
         let (evicted, demoted) = self.submit_block_evictions(batch, Some(index));
 
@@ -1631,5 +1756,56 @@ mod tests {
         ]);
         let wanted = publish_wanted(RO, &mixed, &ro_classes);
         assert_eq!(wanted, places(&[(LARGE_RO, 2), (SMALL_RO, 3)]));
+    }
+
+    /// Verifies exact receipt accounting and linear scaling when thousands of evictions are
+    /// pending and tens of thousands of unrelated and matching freed pages arrive.
+    #[test]
+    fn reserve_arrived_and_returning_scale_linearly_at_m3_volume() {
+        const RO: u32 = 1;
+        const RO_BLOCK: Size = (RO, 640 * 1024, 4096);
+        const RO_OTHER: Size = (RO, 64 * 1024, 4096);
+        let mut reserve = Reserve::default();
+        let block_places = places(&[(RO_BLOCK, 1)]);
+
+        // Queue 10,000 unconfirmed evictions, overwrite one key, confirm half, keep 1,000.
+        for i in 0..10_000u32 {
+            let mut raw = [0u8; 32];
+            raw[..4].copy_from_slice(&i.to_le_bytes());
+            reserve.evicted(0, Key(raw), &block_places);
+        }
+        // Overwriting an existing awaiting_evict key must not double-count `evict_totals`.
+        reserve.evicted(0, Key([0u8; 32]), &block_places);
+        assert_eq!(reserve.returning(0), places(&[(RO_BLOCK, 10_000)]));
+
+        for i in 0..5_000u32 {
+            let mut raw = [0u8; 32];
+            raw[..4].copy_from_slice(&i.to_le_bytes());
+            reserve.confirm_evicted(&Key(raw));
+        }
+        for i in 5_000..6_000u32 {
+            let mut raw = [0u8; 32];
+            raw[..4].copy_from_slice(&i.to_le_bytes());
+            reserve.kept(&Key(raw));
+        }
+        assert_eq!(reserve.returning(0), places(&[(RO_BLOCK, 9_000)]));
+
+        // 40,000 unrelated freed pages + 7,000 matching freed pages (5,000 from awaiting_free +
+        // 2,000 out-of-order directly from awaiting_evict) leave exactly 2,000 returning.
+        reserve.arrived(
+            (0..40_000)
+                .map(|_| (RO, RO_OTHER.1))
+                .chain((0..7_000).map(|_| (RO, RO_BLOCK.1))),
+            |_| None,
+        );
+        assert_eq!(reserve.returning(0), places(&[(RO_BLOCK, 2_000)]));
+
+        // Drain the final 2,000 pages and verify zero leftover state.
+        reserve.arrived((0..2_000).map(|_| (RO, RO_BLOCK.1)), |_| None);
+        assert!(reserve.returning(0).is_empty());
+        assert!(reserve.awaiting_evict.is_empty());
+        assert!(reserve.awaiting_free.is_empty());
+        assert!(reserve.evict_by_page.is_empty());
+        assert!(reserve.free_by_page.is_empty());
     }
 }

@@ -413,6 +413,14 @@ impl Blocks {
         self.entries.get(&id).is_some_and(|entry| entry.tail)
     }
 
+    /// Whether block `id` is either a superseded decode checkpoint or a published sub-block tail
+    /// (single catalogue lookup).
+    pub(super) fn is_superseded_or_tail(&self, id: usize) -> bool {
+        self.entries
+            .get(&id)
+            .is_some_and(|entry| entry.superseded || entry.tail)
+    }
+
     /// Associates an overwritten snapshot key with the appended-context block key ending at the
     /// same token boundary.
     pub(super) fn anchor_snapshot(&mut self, snapshot: Key, appended: Key) {

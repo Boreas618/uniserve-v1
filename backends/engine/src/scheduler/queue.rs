@@ -46,7 +46,7 @@
 //!   enters none of those positions, which the owner no longer holds: the rest of it is entered
 //!   ([`Pair::map`]).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::fd::{AsRawFd as _, BorrowedFd};
 use std::time::{Duration, Instant};
 
@@ -58,6 +58,8 @@ use hlse_core::serving::{
 use storage::queue::Lane;
 use storage::runtime::{self, Completion, GroupId, OwnerId, Page};
 use storage::{Interest, QueuePair, Signals};
+
+use super::catalogue::FastBuildHasher;
 
 const fn lane_to_order(lane: Lane) -> OrderLane {
     match lane {
@@ -108,6 +110,12 @@ pub(super) struct Pair {
     order: QueueOrder,
     /// Request payloads owned while queued, stamping, fenced, or outstanding, keyed by entry ID.
     payloads: HashMap<u64, runtime::Request>,
+    /// Pure payload lookup index mapping each key present in a `Request::Evict` payload to its
+    /// payload entry ID(s), keeping single-key held-evict cancellation O(1).
+    evict_entries_by_key: HashMap<storage::Key, Vec<u64>, FastBuildHasher>,
+    /// Pure payload lookup index counting `Request::Release` / `Request::Detach` payloads per
+    /// owner in `payloads`, keeping `has_pending_releases_for_owners` O(|owners|).
+    release_entries_by_owner: HashMap<OwnerId, usize, FastBuildHasher>,
     /// Buffered completion payloads awaiting their owner's `Attached` slot, keyed by mapping ID.
     unmapped_payloads: HashMap<u64, (runtime::RequestId, runtime::Request, Completion)>,
     /// Requests queued for each group's stamp, passed to the executor in one call per group
@@ -223,6 +231,8 @@ impl Pair {
             queue,
             order: QueueOrder::new(),
             payloads: HashMap::new(),
+            evict_entries_by_key: HashMap::with_hasher(FastBuildHasher),
+            release_entries_by_owner: HashMap::with_hasher(FastBuildHasher),
             unmapped_payloads: HashMap::new(),
             pending_stamps: Vec::new(),
             pending_freed: Vec::new(),
@@ -295,6 +305,67 @@ impl Pair {
         }
     }
 
+    fn insert_payload(&mut self, entry: u64, request: runtime::Request) {
+        if let Some(prev) = self.payloads.remove(&entry) {
+            self.unindex_payload(entry, &prev);
+        }
+        match &request {
+            runtime::Request::Evict { keys } => {
+                for &key in keys {
+                    self.evict_entries_by_key
+                        .entry(key)
+                        .or_default()
+                        .push(entry);
+                }
+            }
+            runtime::Request::Release { owner, .. } | runtime::Request::Detach { owner, .. } => {
+                *self.release_entries_by_owner.entry(*owner).or_insert(0) += 1;
+            }
+            _ => {}
+        }
+        self.payloads.insert(entry, request);
+    }
+
+    fn unindex_evict_key(&mut self, key: &storage::Key, entry: u64) {
+        let empty = if let Some(entries) = self.evict_entries_by_key.get_mut(key) {
+            entries.retain(|&id| id != entry);
+            entries.is_empty()
+        } else {
+            false
+        };
+        if empty {
+            self.evict_entries_by_key.remove(key);
+        }
+    }
+
+    fn unindex_payload(&mut self, entry: u64, request: &runtime::Request) {
+        match request {
+            runtime::Request::Evict { keys } => {
+                for key in keys {
+                    self.unindex_evict_key(key, entry);
+                }
+            }
+            runtime::Request::Release { owner, .. } | runtime::Request::Detach { owner, .. } => {
+                let empty = if let Some(count) = self.release_entries_by_owner.get_mut(owner) {
+                    *count = count.saturating_sub(1);
+                    *count == 0
+                } else {
+                    false
+                };
+                if empty {
+                    self.release_entries_by_owner.remove(owner);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn remove_payload(&mut self, entry: u64) -> Option<runtime::Request> {
+        let req = self.payloads.remove(&entry)?;
+        self.unindex_payload(entry, &req);
+        Some(req)
+    }
+
     fn handle_give_up_stamp(&mut self, entry: u64, copy: u64, group: u32) {
         let group = GroupId(group as u8);
         let give_up = runtime::Request::Finish {
@@ -302,7 +373,7 @@ impl Pair {
             ok: false,
             after: Vec::new(),
         };
-        self.payloads.insert(entry, give_up.clone());
+        self.insert_payload(entry, give_up.clone());
         self.queue_pending_stamp(group, give_up);
     }
 
@@ -530,7 +601,9 @@ impl Pair {
         self.pending_stamps
             .iter()
             .any(|(_, reqs)| reqs.iter().any(matches_owner))
-            || self.payloads.values().any(matches_owner)
+            || owners
+                .iter()
+                .any(|owner| self.release_entries_by_owner.contains_key(owner))
     }
 
     /// Whether an `Evict` waits to be written, behind releases or in order, or for its response.
@@ -545,6 +618,98 @@ impl Pair {
         self.order.has_held_evicts()
     }
 
+    /// Removes `key` from any unsent `Request::Evict` still held locally in O(1) via the pure
+    /// payload reverse index, dropping records whose key list becomes empty.
+    pub(super) fn cancel_held_evict_key(&mut self, key: &storage::Key) {
+        let Some(entries) = self.evict_entries_by_key.get(key) else {
+            return;
+        };
+        let matched: Vec<u64> = entries
+            .iter()
+            .copied()
+            .filter(|&entry| self.order.is_held_evict_entry(entry))
+            .collect();
+        if matched.is_empty() {
+            return;
+        }
+        let mut dropped = Vec::new();
+        for entry in matched {
+            let empty =
+                if let Some(runtime::Request::Evict { keys }) = self.payloads.get_mut(&entry) {
+                    keys.retain(|k| k != key);
+                    keys.is_empty()
+                } else {
+                    false
+                };
+            self.unindex_evict_key(key, entry);
+            if empty {
+                self.remove_payload(entry);
+                dropped.push(entry);
+            }
+        }
+        if !dropped.is_empty() {
+            self.order.take(OrderInput::CancelHeldEvicts { dropped });
+        }
+    }
+
+    /// Removes all keys in `keys` from unsent `Request::Evict` records still held locally,
+    /// using the smaller of `|keys|` and held evict entries so both small commits and large
+    /// catalogue listings stay linear.
+    pub(super) fn cancel_held_evict_keys<S: std::hash::BuildHasher>(
+        &mut self,
+        keys: &HashSet<storage::Key, S>,
+    ) {
+        if keys.is_empty() || self.evict_entries_by_key.is_empty() {
+            return;
+        }
+        if keys.len() > self.evict_entries_by_key.len() {
+            self.cancel_held_evicts(|key| keys.contains(key));
+            return;
+        }
+        let mut affected: HashSet<u64, FastBuildHasher> = HashSet::with_hasher(FastBuildHasher);
+        for key in keys {
+            if let Some(entries) = self.evict_entries_by_key.get(key) {
+                for &entry in entries {
+                    if self.order.is_held_evict_entry(entry) {
+                        affected.insert(entry);
+                    }
+                }
+            }
+        }
+        if affected.is_empty() {
+            return;
+        }
+        let mut dropped = Vec::new();
+        let mut removed_pairs: Vec<(storage::Key, u64)> = Vec::new();
+        for entry in affected {
+            let empty = if let Some(runtime::Request::Evict { keys: evict_keys }) =
+                self.payloads.get_mut(&entry)
+            {
+                evict_keys.retain(|k| {
+                    if keys.contains(k) {
+                        removed_pairs.push((*k, entry));
+                        false
+                    } else {
+                        true
+                    }
+                });
+                evict_keys.is_empty()
+            } else {
+                false
+            };
+            if empty {
+                self.remove_payload(entry);
+                dropped.push(entry);
+            }
+        }
+        for (key, entry) in removed_pairs {
+            self.unindex_evict_key(&key, entry);
+        }
+        if !dropped.is_empty() {
+            self.order.take(OrderInput::CancelHeldEvicts { dropped });
+        }
+    }
+
     /// Removes keys matching `cancel` from unsent `Request::Evict` records still held locally in
     /// either lane's held queue, behind pending stamps, or behind the cold lane's fence, dropping
     /// records whose key list becomes empty.
@@ -552,20 +717,34 @@ impl Pair {
     /// Called when a catalogue listing or commit re-learns live keys so a stale unsent `Evict`
     /// queued before the listing cannot destroy a block `Serving` now considers live.
     pub(super) fn cancel_held_evicts(&mut self, mut cancel: impl FnMut(&storage::Key) -> bool) {
+        if self.evict_entries_by_key.is_empty() {
+            return;
+        }
         let candidates = self.order.held_evict_entries();
         let mut dropped = Vec::new();
+        let mut removed_pairs: Vec<(storage::Key, u64)> = Vec::new();
         for entry in candidates {
             let empty =
                 if let Some(runtime::Request::Evict { keys }) = self.payloads.get_mut(&entry) {
-                    keys.retain(|key| !cancel(key));
+                    keys.retain(|key| {
+                        if cancel(key) {
+                            removed_pairs.push((*key, entry));
+                            false
+                        } else {
+                            true
+                        }
+                    });
                     keys.is_empty()
                 } else {
                     false
                 };
             if empty {
-                self.payloads.remove(&entry);
+                self.remove_payload(entry);
                 dropped.push(entry);
             }
+        }
+        for (key, entry) in removed_pairs {
+            self.unindex_evict_key(&key, entry);
         }
         if !dropped.is_empty() {
             self.order.take(OrderInput::CancelHeldEvicts { dropped });
@@ -674,7 +853,7 @@ impl Pair {
             match out {
                 OrderOutput::Stored { entry } => {
                     if let Some(req) = payload.take() {
-                        self.payloads.insert(entry, req);
+                        self.insert_payload(entry, req);
                     }
                 }
                 OrderOutput::SendStamp { group, entry } => {
@@ -867,7 +1046,8 @@ impl Pair {
     /// after carrying a move out) is held as it is.
     pub(super) fn stamped(&mut self, requests: Vec<runtime::Request>) {
         let mut items = Vec::with_capacity(requests.len());
-        let mut matched_keys = Vec::new();
+        let mut matched_keys: HashSet<u64, FastBuildHasher> =
+            HashSet::with_capacity_and_hasher(requests.len(), FastBuildHasher);
         let mut unmatched_payloads = VecDeque::new();
 
         for mut request in requests {
@@ -892,7 +1072,7 @@ impl Pair {
                 {
                     after.extend(stamps);
                 }
-                matched_keys.push(cand.key);
+                matched_keys.insert(cand.key);
                 items.push(ReturnedStampItem::Matched { key: cand.key });
             } else {
                 if let Some(after) = stamps_of(&mut request) {
@@ -910,7 +1090,7 @@ impl Pair {
             match out {
                 OrderOutput::Stored { entry } => {
                     if let Some(req) = unmatched_payloads.pop_front() {
-                        self.payloads.insert(entry, req);
+                        self.insert_payload(entry, req);
                     }
                 }
                 OrderOutput::SendStamp { group, entry } => {
@@ -1073,7 +1253,7 @@ impl Pair {
                 response_bytes: bytes as u64,
             });
             if reply {
-                self.payloads.remove(&entry);
+                self.remove_payload(entry);
             } else {
                 owed = owed.saturating_add(bytes);
             }
@@ -1127,7 +1307,7 @@ impl Pair {
         is_multi_grow_item: bool,
     ) -> Result<runtime::Request, Error> {
         let base = if retire_entry {
-            self.payloads.remove(&entry)
+            self.remove_payload(entry)
         } else {
             self.payloads.get(&entry).cloned()
         }
@@ -1221,7 +1401,7 @@ impl Pair {
                     retire_entry,
                 }) => {
                     if retire_entry {
-                        self.payloads.remove(&entry);
+                        self.remove_payload(entry);
                     }
                     continue;
                 }
@@ -1242,7 +1422,9 @@ impl Pair {
                         is_multi_grow_item,
                     )?;
                     self.map(executor, id, &request, &completion, attached, finish_owner);
-                    self.order.take(OrderInput::PruneGivenUp);
+                    if self.order.has_given_up() {
+                        self.order.take(OrderInput::PruneGivenUp);
+                    }
                     return Ok(Some((id, Some(request), completion)));
                 }
                 _ => unreachable!("QueueOrder::Complete always produces an outcome"),
@@ -2918,5 +3100,76 @@ mod tests {
         };
         let resized_bytes = framed(runtime::Completion::Resized { bytes: 1 << 30 });
         assert!(pair.response_bytes(Lane::Cold, &target_req) >= resized_bytes);
+    }
+
+    /// Verifies that O(1) single-key and set-key held-evict cancellation removes keys from
+    /// queued maintenance evictions, drops emptied records cleanly, leaves unrelated/posted
+    /// records intact, and scales linearly with M3-sized maintenance eviction queues.
+    #[test]
+    fn cancel_held_evict_key_is_indexed_and_exact_at_scale() {
+        let (mut pair, mut pool) = test_pair();
+        let make_key = |i: u32| -> storage::Key {
+            let mut raw = [0u8; 32];
+            raw[..4].copy_from_slice(&i.to_le_bytes());
+            storage::Key(raw)
+        };
+
+        // Submit 20,000 maintenance evict keys on Lane::Cold.
+        let total = 20_000u32;
+        let keys: Vec<storage::Key> = (0..total).map(make_key).collect();
+        pair.submit_maintenance_evicts(keys);
+        assert!(pair.has_held_evicts());
+
+        // Cancel 1,000 non-existent keys (fast-path O(1) misses) and 500 live keys.
+        for i in total..total + 1_000 {
+            pair.cancel_held_evict_key(&make_key(i));
+        }
+        for i in 0..500u32 {
+            pair.cancel_held_evict_key(&make_key(i));
+        }
+        // Cancel another 500 keys via the set API.
+        let set_cancel: HashSet<storage::Key> = (500..1_000u32).map(make_key).collect();
+        pair.cancel_held_evict_keys(&set_cancel);
+
+        struct NoopExecutor;
+        impl Executor for NoopExecutor {
+            fn submit(&self, _: crate::batch::ScheduleOutput) {}
+            fn map(&self, _: GroupId, _: Vec<crate::scheduler::Mapping>) {}
+            fn stamp(&self, _: GroupId, _: Vec<runtime::Request>) {}
+        }
+
+        // Post and drain all remaining maintenance evicts; verify exact remaining key count.
+        let exec = NoopExecutor;
+        let mut posted_keys = 0usize;
+        let mut cancelled_seen = false;
+        while pair.has_held_evicts() {
+            pair.post().unwrap();
+            let mut rec = Vec::new();
+            let mut drained = false;
+            while pool.next_request(&mut rec).unwrap() {
+                drained = true;
+                let (id, req) = runtime::Request::decode(&rec).unwrap();
+                if let runtime::Request::Evict { keys } = req {
+                    for k in &keys {
+                        let idx = u32::from_le_bytes(k.0[..4].try_into().unwrap());
+                        if idx < 1_000 {
+                            cancelled_seen = true;
+                        }
+                    }
+                    posted_keys += keys.len();
+                    let mut reply = Vec::new();
+                    runtime::Completion::Evicted { keys: Vec::new() }.encode(id, &mut reply);
+                    pool.complete_on(Lane::Cold, &reply).unwrap();
+                }
+            }
+            while pair.next_completion(&exec).unwrap().is_some() {}
+            assert!(drained, "expected maintenance evicts to drain cleanly");
+        }
+        assert!(!cancelled_seen, "cancelled keys must never be posted");
+        assert_eq!(posted_keys, (total - 1_000) as usize);
+        assert!(
+            pair.evict_entries_by_key.is_empty(),
+            "reverse key index must be completely empty after all evicts settle"
+        );
     }
 }
