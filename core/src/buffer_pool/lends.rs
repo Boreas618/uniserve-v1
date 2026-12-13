@@ -379,6 +379,54 @@ pub(crate) proof fn lemma_transfers_wf_empty(
     reveal(transfers_wf);
 }
 
+/// Number of transfer records in `transfers` currently held by session `client`.
+spec fn count_transfers_to(transfers: Seq<((ClientId, OwnerId), Transfer)>, client: ClientId) -> nat
+    decreases transfers.len(),
+{
+    if transfers.len() == 0 {
+        0
+    } else {
+        count_transfers_to(transfers.drop_last(), client)
+            + if transfers.last().1.to == client { 1nat } else { 0nat }
+    }
+}
+
+proof fn lemma_count_transfers_remove(
+    transfers: Seq<((ClientId, OwnerId), Transfer)>,
+    index: int,
+    client: ClientId,
+)
+    requires
+        0 <= index < transfers.len(),
+    ensures
+        count_transfers_to(transfers.remove(index), client)
+            + (if transfers[index].1.to == client { 1nat } else { 0nat })
+            == count_transfers_to(transfers, client),
+    decreases transfers.len(),
+{
+    if index == transfers.len() - 1 {
+        assert(transfers.remove(index) =~= transfers.drop_last());
+    } else {
+        assert(transfers.remove(index).drop_last() =~= transfers.drop_last().remove(index));
+        assert(transfers.remove(index).last() == transfers.last());
+        lemma_count_transfers_remove(transfers.drop_last(), index, client);
+    }
+}
+
+proof fn lemma_count_transfers_push(
+    transfers: Seq<((ClientId, OwnerId), Transfer)>,
+    record: ((ClientId, OwnerId), Transfer),
+    client: ClientId,
+)
+    ensures
+        count_transfers_to(transfers.push(record), client)
+            == count_transfers_to(transfers, client)
+                + if record.1.to == client { 1nat } else { 0nat },
+{
+    assert(transfers.push(record).drop_last() =~= transfers);
+    assert(transfers.push(record).last() == record);
+}
+
 /// [`transfers_wf`] carries over a change that keeps every borrow and session a record names and
 /// every record.
 pub(crate) proof fn lemma_transfers_wf_frame(
@@ -2394,7 +2442,55 @@ impl BufferPool {
         Some(TransferredLender { epoch, memory: name, classes })
     }
 
-    /// The record of the lend of `lender` transferred to the importing session `client`, if one
+    /// Whether open sessions `a` and `b` belong to the same engine epoch.
+    fn same_session_epoch(&self, a: ClientId, b: ClientId) -> bool
+        requires
+            self.inv(),
+    {
+        if a == b {
+            return self.topology.sessions.contains_key(&a);
+        }
+        match (self.topology.sessions.get(&a), self.topology.sessions.get(&b)) {
+            (Some(ea), Some(eb)) => *ea == *eb,
+            _ => false,
+        }
+    }
+
+    /// Another open session belonging to the same epoch as `client`, if any.
+    fn other_session_of_same_epoch(&self, client: ClientId) -> (res: Option<ClientId>)
+        requires
+            self.inv(),
+        ensures
+            match res {
+                Some(other) => other != client && self.topology.sessions.dom_spec().contains(other),
+                None => true,
+            },
+    {
+        let epoch = match self.topology.sessions.get(&client) {
+            Some(ep) => *ep,
+            None => return None,
+        };
+        let mut i: usize = 0;
+        while i < self.topology.sessions.len()
+            invariant
+                self.inv(),
+                0 <= i <= self.topology.sessions.keys_spec().len(),
+            decreases self.topology.sessions.keys_spec().len() - i,
+        {
+            let other = *self.topology.sessions.key_at(i);
+            if other != client && *self.topology.sessions.val_at(i) == epoch {
+                proof {
+                    self.topology.sessions.lemma_wf_lens();
+                    self.topology.sessions.lemma_map_view_at(i as int);
+                }
+                return Some(other);
+            }
+            i = i + 1;
+        }
+        None
+    }
+
+    /// The record of the lend of `lender` transferred to `client`'s importing epoch, if one
     /// stands and the lender is of this pool.
     fn transfer_of(&self, client: ClientId, lender: &Lender) -> (res: Option<usize>)
         requires
@@ -2415,7 +2511,7 @@ impl BufferPool {
             Some(index) => index,
             None => return None,
         };
-        if self.handoffs.transfers[index].1.to != client {
+        if !self.same_session_epoch(self.handoffs.transfers[index].1.to, client) {
             return None;
         }
         proof {
@@ -2549,10 +2645,10 @@ impl BufferPool {
             Some(index) => &self.handoffs.transfers[index].1,
             None => return None,
         };
-        if transfer.to != to {
+        if !self.same_session_epoch(transfer.to, to) {
             return None;
         }
-        let held = match self.handoffs.borrows.get(&(TRANSFERRED | (to as u64), client, owner)) {
+        let held = match self.handoffs.borrows.get(&(TRANSFERRED | (transfer.to as u64), client, owner)) {
             Some(held) => held,
             None => return None,
         };
@@ -2667,11 +2763,10 @@ impl BufferPool {
             final(self).paging.placing == old(self).paging.placing,
             final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
     {
+        let rehome = self.other_session_of_same_epoch(client);
         let mut taken: Vec<BlockId> = Vec::new();
         proof {
-            assert forall|b: BlockId|
-                #[trigger] held_at(old(self)._ghost_priv@, b) <= held_at(old(self)._ghost_held@, b)
-                && held_at(old(self)._ghost_commit@, b) <= held_at(old(self)._ghost_held@, b)
+            assert forall|b: BlockId| #[trigger] held_at(old(self)._ghost_priv@, b) <= held_at(old(self)._ghost_held@, b)
             by {
                 assert(block_roles_ok_fields(
                     old(self).store.cache.vals_spec(),
@@ -2688,8 +2783,18 @@ impl BufferPool {
             };
             assert forall|b: BlockId| #[trigger] held_at(old(self)._ghost_commit@, b) <= held_at(old(self)._ghost_held@, b)
             by {
-                assert(held_at(old(self)._ghost_priv@, b) <= held_at(old(self)._ghost_held@, b)
-                    && held_at(old(self)._ghost_commit@, b) <= held_at(old(self)._ghost_held@, b));
+                assert(block_roles_ok_fields(
+                    old(self).store.cache.vals_spec(),
+                    old(self).workload.owners.vals_spec(),
+                    old(self).workload.groups.vals_spec(),
+                    old(self).store.holds.vals_spec(),
+                    old(self).workload.copies.vals_spec(),
+                    old(self).handoffs.imported_sources.vals_spec(),
+                    old(self)._ghost_held@,
+                    old(self)._ghost_priv@,
+                    old(self)._ghost_commit@,
+                    b,
+                ));
             };
         }
         loop
@@ -2697,6 +2802,8 @@ impl BufferPool {
                 self.inv(),
                 forall|b: BlockId| #[trigger] held_at(self._ghost_held@, b)
                     == held_at(old(self)._ghost_held@, b) + bid_seq_count(taken@, b),
+                forall|b: BlockId| #[trigger] held_at(old(self)._ghost_priv@, b) <= held_at(old(self)._ghost_held@, b),
+                forall|b: BlockId| #[trigger] held_at(old(self)._ghost_commit@, b) <= held_at(old(self)._ghost_held@, b),
                 self._ghost_priv@ == old(self)._ghost_priv@,
                 self._ghost_commit@ == old(self)._ghost_commit@,
                 self._ghost_closing@ == old(self)._ghost_closing@,
@@ -2712,15 +2819,30 @@ impl BufferPool {
                 self.store.holds == old(self).store.holds,
                 self.paging.placing == old(self).paging.placing,
                 self.handoffs.imported_sources == old(self).handoffs.imported_sources,
+                match rehome {
+                    Some(other) => other != client && self.topology.sessions.dom_spec().contains(other),
+                    None => true,
+                },
             ensures
                 forall|i: int| 0 <= i < self.handoffs.transfers@.len()
                     ==> (#[trigger] self.handoffs.transfers@[i]).1.to != client,
-            decreases self.handoffs.transfers@.len()
+            decreases count_transfers_to(self.handoffs.transfers@, client)
         {
             let index = match self.transfer_to_index(client) {
                 Some(index) => index,
                 None => break,
             };
+            let ghost pre_transfers = self.handoffs.transfers@;
+            proof {
+                lemma_transfers_held(self.handoffs.transfers, self.handoffs.borrows, self.topology.sessions);
+                lemma_transfers_wf_at(
+                    self.handoffs.transfers@,
+                    self.handoffs.borrows.dom_spec(),
+                    self.topology.sessions.dom_spec(),
+                    index as int,
+                );
+                lemma_count_transfers_remove(pre_transfers, index as int, client);
+            }
             let lender = self.handoffs.transfers[index].0;
             let transfer = self.transfers_remove(index);
             let key = (TRANSFERRED | (transfer.to as u64), lender.0, lender.1);
@@ -2728,28 +2850,67 @@ impl BufferPool {
                 // The record went first, and no other record names its lender.
                 lemma_other_lender_key(self.handoffs.transfers@, lender, transfer.to);
             }
-            let ghost before = taken@;
             if let Some(blocks) = self.borrows_remove(key) {
-                let mut k: usize = 0;
-                while k < blocks.len()
-                    invariant
-                        0 <= k <= blocks@.len(),
-                        taken@ == before + blocks@.subrange(0, k as int),
-                    decreases blocks@.len() - k,
-                {
-                    taken.push(blocks[k]);
-                    proof {
-                        assert(blocks@.subrange(0, k + 1) =~= blocks@.subrange(0, k as int).push(blocks@[k as int]));
+                if let Some(other) = rehome {
+                    let new_key = (TRANSFERRED | (other as u64), lender.0, lender.1);
+                    let prev_opt = self.borrows_insert(new_key, blocks);
+                    let ghost before_push = taken@;
+                    if let Some(prev_blocks) = prev_opt {
+                        let mut k: usize = 0;
+                        while k < prev_blocks.len()
+                            invariant
+                                0 <= k <= prev_blocks@.len(),
+                                taken@ == before_push + prev_blocks@.subrange(0, k as int),
+                            decreases prev_blocks@.len() - k,
+                        {
+                            taken.push(prev_blocks[k]);
+                            proof {
+                                assert(prev_blocks@.subrange(0, k + 1) =~= prev_blocks@.subrange(0, k as int).push(prev_blocks@[k as int]));
+                            }
+                            k = k + 1;
+                        }
+                        proof {
+                            assert(prev_blocks@.subrange(0, prev_blocks@.len() as int) =~= prev_blocks@);
+                            assert forall|b: BlockId| #[trigger] held_at(self._ghost_held@, b)
+                                == held_at(old(self)._ghost_held@, b) + bid_seq_count(taken@, b)
+                            by {
+                                lemma_seq_sum_concat(before_push, prev_blocks@, f_bid_count(b));
+                            };
+                        }
                     }
-                    k = k + 1;
-                }
-                proof {
-                    assert(blocks@.subrange(0, blocks@.len() as int) =~= blocks@);
-                    assert forall|b: BlockId| #[trigger] held_at(self._ghost_held@, b)
-                        == held_at(old(self)._ghost_held@, b) + bid_seq_count(taken@, b)
-                    by {
-                        lemma_seq_sum_concat(before, blocks@, f_bid_count(b));
+                    let moved = Transfer {
+                        to: other,
+                        positions: transfer.positions,
+                        lender: transfer.lender,
                     };
+                    let ghost after_remove = self.handoffs.transfers@;
+                    self.transfers_insert(lender, moved);
+                    proof {
+                        lemma_count_transfers_push(after_remove, (lender, moved), client);
+                    }
+                } else {
+                    let ghost before = taken@;
+                    let mut k: usize = 0;
+                    while k < blocks.len()
+                        invariant
+                            0 <= k <= blocks@.len(),
+                            taken@ == before + blocks@.subrange(0, k as int),
+                        decreases blocks@.len() - k,
+                    {
+                        taken.push(blocks[k]);
+                        proof {
+                            assert(blocks@.subrange(0, k + 1) =~= blocks@.subrange(0, k as int).push(blocks@[k as int]));
+                        }
+                        k = k + 1;
+                    }
+                    proof {
+                        assert(blocks@.subrange(0, blocks@.len() as int) =~= blocks@);
+                        assert forall|b: BlockId| #[trigger] held_at(self._ghost_held@, b)
+                            == held_at(old(self)._ghost_held@, b) + bid_seq_count(taken@, b)
+                        by {
+                            lemma_seq_sum_concat(before, blocks@, f_bid_count(b));
+                        };
+                    }
                 }
             }
         }

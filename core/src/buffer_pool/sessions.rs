@@ -5239,6 +5239,27 @@ impl BufferPool {
         None
     }
 
+    /// Every open session of an engine epoch.
+    pub fn sessions_of_epoch(&self, epoch: u64) -> (res: Vec<ClientId>)
+        requires
+            self.inv(),
+    {
+        let mut sessions: Vec<ClientId> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.topology.sessions.len()
+            invariant
+                self.inv(),
+                0 <= i <= self.topology.sessions.keys_spec().len(),
+            decreases self.topology.sessions.keys_spec().len() - i,
+        {
+            if *self.topology.sessions.val_at(i) == epoch {
+                sessions.push(*self.topology.sessions.key_at(i));
+            }
+            i = i + 1;
+        }
+        sessions
+    }
+
     /// The name of the device memory, or of the memory of a main process, numbered `memory`.
     fn memory_name(&self, memory: u8) -> Option<&str>
         requires
