@@ -2614,9 +2614,18 @@ impl Scheduler {
         }
         // The freed places count in the allocator's room from now on, so the page reserve's
         // evictions on their way back count them no more.
+        let dual_pairs: Vec<(u32, u32)> = self
+            .context_arenas()
+            .into_iter()
+            .filter_map(|arena| self.dual_pair(arena))
+            .collect();
         self.blocks
             .reserve
-            .arrived(pages.iter().map(|page| (page.arena, page.bytes)));
+            .arrived(pages.iter().map(|page| (page.arena, page.bytes)), |arena| {
+                dual_pairs.iter().find_map(|&(rw, ro)| {
+                    (arena == rw).then_some(ro).or((arena == ro).then_some(rw))
+                })
+            });
         // A shrinking drain gives back, and each bound shrinks its region toward it, what the
         // freed places leave unheld.
         if !pages.is_empty() && self.control.is_draining() {

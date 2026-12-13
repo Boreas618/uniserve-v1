@@ -2353,3 +2353,432 @@ fn read_only_donor_evicts_and_compacts_tail_to_return_segments_to_writable_half(
     );
     assert_eq!(target.failure(), None);
 }
+
+/// Regression for staggered identical decode streams in a dual-arena pool with an attached host
+/// tier: duplicate block commits while an earlier owner's `kv_rw -> kv_ro` external publish move
+/// is still in flight must never emit `Completion::Repoint` targeting the moving `kv_rw` page or
+/// alias a subsequently allocated writable decode block as read-only.
+#[test]
+fn staggered_identical_decode_requests_with_host_tier_in_dual_arena_all_finish() {
+    let mut harness = Deployment::tokens()
+        .batch(8, 32)
+        .chunk(32)
+        .kv_units(24)
+        .dual_arena(24)
+        .kv_limit(48)
+        .host(256)
+        .build();
+    let rw = harness.region("kv-0");
+    harness.apply(Message::PoolCapacity(rw, 48, 1));
+
+    // Identical generated token stream for all 8 staggered requests (matching concurrent identical
+    // deterministic decode streams that commit duplicate blocks while `kv_rw -> kv_ro` publishes
+    // and host-tier stores interleave).
+    let shared_tokens: Vec<u32> = (100u32..300u32).collect();
+    let mut ids = Vec::new();
+    let submit_one = |harness: &mut Harness, idx: u64| {
+        let req = sharing(idx, 1, 8, 64);
+        harness.sample(req.request_id, &shared_tokens);
+        harness.submit(req)
+    };
+    ids.push(submit_one(&mut harness, 1));
+    harness.run(4);
+    ids.push(submit_one(&mut harness, 2));
+    harness.run(4);
+    ids.push(submit_one(&mut harness, 3));
+    harness.run(2);
+    for idx in 4u64..=8 {
+        ids.push(submit_one(&mut harness, idx));
+    }
+
+    for _ in 0..800 {
+        harness.step();
+        if harness.failure().is_some() || !harness.fake.violations().is_empty() {
+            break;
+        }
+        if ids.iter().all(|&id| harness.terminal(id).is_some()) {
+            break;
+        }
+    }
+    assert_eq!(harness.failure(), None, "summary:\n{}", harness.summary());
+    assert!(
+        harness.fake.violations().is_empty(),
+        "violations: {:?}\nsummary:\n{}",
+        harness.fake.violations(),
+        harness.summary()
+    );
+    for &id in &ids {
+        assert!(
+            harness.finished_with(id, FinishReason::MaxTokens),
+            "request {id:?} did not finish: {:?}\nsummary:\n{}",
+            harness.terminal(id),
+            harness.summary()
+        );
+    }
+}
+
+/// Regression for concurrent host-tier prefix hits exceeding dual-arena device capacity: when an
+/// evicted dual-arena block still resides unpublished in `kv_rw` (recorded in `Reserve` under
+/// `kv_ro`), `Reserve::arrived` must clear the pending eviction via the dual-arena partner so
+/// `BoundMode::Compact` never deadlocks waiting on a phantom `kv_ro` eviction while expanding
+/// `kv_rw` for concurrent host loads.
+#[test]
+fn concurrent_host_hits_beyond_dual_arena_device_cache_all_finish() {
+    let pool_units = 48u32;
+    let seg_units = 4u32;
+    let mut harness = Deployment::tokens()
+        .batch(8, 32)
+        .chunk(32)
+        .kv_units(12)
+        .dual_arena(36)
+        .kv_limit(pool_units)
+        .host(512)
+        .build();
+    let rw = harness.region("kv-0");
+    let ro = harness.region("kv-0-ro");
+    harness.apply(Message::PoolCapacity(rw, pool_units, 1));
+
+    struct ActiveExpand {
+        target: u8,
+        donor: u8,
+        flight_id: engine::scheduler::ExpandFlightId,
+        phase: ExpandPhase,
+    }
+    enum ExpandPhase {
+        WaitingBound(crossbeam_channel::Receiver<engine::scheduler::Bounded>),
+        WaitingDonorResize(crossbeam_channel::Receiver<u32>),
+        DelayMigrate {
+            remaining: usize,
+            freed: u32,
+            new_donor: u32,
+            new_target: u32,
+        },
+        WaitingTargetResize(crossbeam_channel::Receiver<u32>),
+    }
+    struct AsyncExpands {
+        rw: u8,
+        ro: u8,
+        seg_units: u32,
+        rw_mapped: u32,
+        ro_mapped: u32,
+        seen: usize,
+        active: Option<ActiveExpand>,
+        log: Vec<String>,
+    }
+    impl AsyncExpands {
+        fn tick(&mut self, harness: &mut Harness) {
+            if let Some(mut act) = self.active.take() {
+                let mut done = false;
+                let mut next_phase = None;
+                match &act.phase {
+                    ExpandPhase::WaitingBound(rx) => {
+                        if let Ok(got) = rx.try_recv() {
+                            let donor_cur = if act.donor == self.rw {
+                                self.rw_mapped
+                            } else {
+                                self.ro_mapped
+                            };
+                            match got {
+                                engine::scheduler::Bounded::Reached(u) => {
+                                    let kept = u.div_ceil(self.seg_units).max(1) * self.seg_units;
+                                    let freed = donor_cur.saturating_sub(kept);
+                                    let target_cur = if act.target == self.rw {
+                                        self.rw_mapped
+                                    } else {
+                                        self.ro_mapped
+                                    };
+                                    if freed == 0 {
+                                        self.log.push(format!(
+                                            "cancel-bound-0 target={} donor={}",
+                                            act.target, act.donor
+                                        ));
+                                        harness.apply(Message::CancelExpand {
+                                            target: act.target,
+                                            flight_id: act.flight_id,
+                                            free_units: None,
+                                            donor_pinned: true,
+                                        });
+                                        done = true;
+                                    } else {
+                                        next_phase = Some(ExpandPhase::DelayMigrate {
+                                            remaining: 4,
+                                            freed,
+                                            new_donor: kept,
+                                            new_target: target_cur + freed,
+                                        });
+                                    }
+                                }
+                                engine::scheduler::Bounded::Held { reach, .. } => {
+                                    let kept =
+                                        reach.div_ceil(self.seg_units).max(1) * self.seg_units;
+                                    if kept < donor_cur {
+                                        let (tx, rrx) = bounded(1);
+                                        harness.apply(Message::Resize(act.donor, kept, tx));
+                                        next_phase = Some(ExpandPhase::WaitingDonorResize(rrx));
+                                    } else {
+                                        self.log.push(format!(
+                                            "cancel-held target={} donor={} reach={reach}",
+                                            act.target, act.donor
+                                        ));
+                                        harness.apply(Message::CancelExpand {
+                                            target: act.target,
+                                            flight_id: act.flight_id,
+                                            free_units: None,
+                                            donor_pinned: true,
+                                        });
+                                        done = true;
+                                    }
+                                }
+                                other => {
+                                    self.log.push(format!(
+                                        "cancel-other target={} donor={} {other:?}",
+                                        act.target, act.donor
+                                    ));
+                                    harness.apply(Message::CancelExpand {
+                                        target: act.target,
+                                        flight_id: act.flight_id,
+                                        free_units: None,
+                                        donor_pinned: true,
+                                    });
+                                    done = true;
+                                }
+                            }
+                        }
+                    }
+                    ExpandPhase::WaitingDonorResize(rx) => {
+                        if let Ok(u) = rx.try_recv() {
+                            let donor_cur = if act.donor == self.rw {
+                                self.rw_mapped
+                            } else {
+                                self.ro_mapped
+                            };
+                            let kept = u.div_ceil(self.seg_units).max(1) * self.seg_units;
+                            let freed = donor_cur.saturating_sub(kept);
+                            let target_cur = if act.target == self.rw {
+                                self.rw_mapped
+                            } else {
+                                self.ro_mapped
+                            };
+                            if freed == 0 {
+                                self.log.push(format!(
+                                    "cancel-resize-0 target={} donor={} u={u}",
+                                    act.target, act.donor
+                                ));
+                                harness.apply(Message::CancelExpand {
+                                    target: act.target,
+                                    flight_id: act.flight_id,
+                                    free_units: None,
+                                    donor_pinned: true,
+                                });
+                                done = true;
+                            } else {
+                                next_phase = Some(ExpandPhase::DelayMigrate {
+                                    remaining: 4,
+                                    freed,
+                                    new_donor: kept,
+                                    new_target: target_cur + freed,
+                                });
+                            }
+                        }
+                    }
+                    ExpandPhase::DelayMigrate {
+                        remaining,
+                        freed,
+                        new_donor,
+                        new_target,
+                    } => {
+                        if *remaining > 0 {
+                            next_phase = Some(ExpandPhase::DelayMigrate {
+                                remaining: *remaining - 1,
+                                freed: *freed,
+                                new_donor: *new_donor,
+                                new_target: *new_target,
+                            });
+                        } else {
+                            if act.target == self.ro {
+                                self.rw_mapped = *new_donor;
+                                self.ro_mapped = *new_target;
+                            } else {
+                                self.ro_mapped = *new_donor;
+                                self.rw_mapped = *new_target;
+                            }
+                            self.log.push(format!(
+                                "migrate target={} donor={} freed={} rw={} ro={}",
+                                act.target, act.donor, freed, self.rw_mapped, self.ro_mapped
+                            ));
+                            let (tx, rrx) = bounded(1);
+                            harness.apply(Message::Resize(act.target, *new_target, tx));
+                            next_phase = Some(ExpandPhase::WaitingTargetResize(rrx));
+                        }
+                    }
+                    ExpandPhase::WaitingTargetResize(rx) => {
+                        if rx.try_recv().is_ok() {
+                            done = true;
+                        }
+                    }
+                }
+                if let Some(p) = next_phase {
+                    act.phase = p;
+                }
+                if !done {
+                    self.active = Some(act);
+                    return;
+                }
+            }
+
+            let pending: Vec<_> = harness.outputs()[self.seen..]
+                .iter()
+                .filter_map(|out| match out {
+                    Output::ExpandArena {
+                        target,
+                        donor,
+                        units,
+                        flight_id,
+                    } => Some((*target, *donor, *units, *flight_id)),
+                    _ => None,
+                })
+                .collect();
+            self.seen = harness.outputs().len();
+            if let Some((target, donor, units, flight_id)) = pending.into_iter().next() {
+                let donor_cur = if donor == self.rw {
+                    self.rw_mapped
+                } else {
+                    self.ro_mapped
+                };
+                let want_segs = units.div_ceil(self.seg_units).max(1);
+                let cur_segs = donor_cur / self.seg_units;
+                let keep_segs = cur_segs.saturating_sub(want_segs).max(1);
+                let want = keep_segs * self.seg_units;
+                self.log.push(format!(
+                    "start target={target} donor={donor} units={units} want={want} rw={} ro={}",
+                    self.rw_mapped, self.ro_mapped
+                ));
+                if keep_segs >= cur_segs {
+                    harness.apply(Message::CancelExpand {
+                        target,
+                        flight_id,
+                        free_units: None,
+                        donor_pinned: true,
+                    });
+                    return;
+                }
+                let phase = if target == self.rw {
+                    let (tx, rx) = bounded(1);
+                    harness.apply(Message::Bound(
+                        donor,
+                        want,
+                        None,
+                        engine::scheduler::BoundMode::Compact,
+                        tx,
+                    ));
+                    ExpandPhase::WaitingBound(rx)
+                } else {
+                    let (tx, rx) = bounded(1);
+                    harness.apply(Message::Resize(donor, want, tx));
+                    ExpandPhase::WaitingDonorResize(rx)
+                };
+                self.active = Some(ActiveExpand {
+                    target,
+                    donor,
+                    flight_id,
+                    phase,
+                });
+            }
+        }
+    }
+
+    let mut expands = AsyncExpands {
+        rw,
+        ro,
+        seg_units,
+        rw_mapped: 12,
+        ro_mapped: 36,
+        seen: 0,
+        active: None,
+        log: Vec::new(),
+    };
+
+    // Warm 4 disjoint 24-block prompts (each = 50% of total 48-unit dual pool) so all 4 are
+    // stored to the host tier.
+    let prompts: Vec<Vec<u32>> = (0..4u32)
+        .map(|turn| {
+            (0..(24 * BLOCK))
+                .map(|k| 10_000 + turn * 1000 + k)
+                .collect()
+        })
+        .collect();
+    for (idx, prompt) in prompts.iter().enumerate() {
+        let mut req = token(idx as u64 + 1, 1, 1);
+        req.prompt_token_ids = prompt.clone();
+        let id = harness.submit(req);
+        for _ in 0..800 {
+            harness.step();
+            expands.tick(&mut harness);
+            if harness.terminal(id).is_some() {
+                break;
+            }
+        }
+        assert!(
+            harness.finished_with(id, FinishReason::MaxTokens),
+            "warm prompt {idx} failed: {:?}\nlog:\n{}\n{}",
+            harness.terminal(id),
+            expands.log.join("\n"),
+            harness.summary()
+        );
+    }
+    for _ in 0..120 {
+        harness.step();
+        expands.tick(&mut harness);
+    }
+
+    flush(&mut harness);
+
+    let tail: Vec<u32> = (0..(4 * BLOCK)).map(|k| 90_000 + k).collect();
+    let mut ids = Vec::new();
+    for (idx, prompt) in prompts.iter().enumerate() {
+        let mut full = prompt.clone();
+        full.extend_from_slice(&tail);
+        let mut req = token(100 + idx as u64, 1, 1);
+        req.prompt_token_ids = full;
+        ids.push(harness.submit(req));
+    }
+
+    for _ in 0..4000 {
+        harness.step();
+        expands.tick(&mut harness);
+        if ids.iter().all(|&id| harness.terminal(id).is_some()) {
+            break;
+        }
+    }
+    assert_eq!(
+        harness.failure(),
+        None,
+        "log:\n{}\nsummary:\n{}",
+        expands.log.join("\n"),
+        harness.summary()
+    );
+    assert!(
+        harness.fake.violations().is_empty(),
+        "violations: {:?}\nlog:\n{}\nsummary:\n{}",
+        harness.fake.violations(),
+        expands.log.join("\n"),
+        harness.summary()
+    );
+    for &id in &ids {
+        assert!(
+            harness.finished_with(id, FinishReason::MaxTokens),
+            "request {id:?} did not finish (rw={}, ro={}, active={:?}): {:?}\nlog:\n{}\nsummary:\n{}",
+            expands.rw_mapped,
+            expands.ro_mapped,
+            expands.active.as_ref().map(|a| match &a.phase {
+                ExpandPhase::WaitingBound(_) => "WaitingBound",
+                ExpandPhase::WaitingDonorResize(_) => "WaitingDonorResize",
+                ExpandPhase::DelayMigrate { .. } => "DelayMigrate",
+                ExpandPhase::WaitingTargetResize(_) => "WaitingTargetResize",
+            }),
+            harness.terminal(id),
+            expands.log.join("\n"),
+            harness.summary()
+        );
+    }
+}

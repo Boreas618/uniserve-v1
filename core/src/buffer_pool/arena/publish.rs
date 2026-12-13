@@ -1394,12 +1394,28 @@ impl Arenas {
 
     /// O(1) check whether this ledger still tracks any in-flight move or open/pending publish
     /// demand whose source is `page`.
-    pub(crate) fn has_publish_from_page(&self, page: Page) -> bool
+    pub(crate) fn has_publish_from_page(&self, page: Page) -> (yes: bool)
         requires
             self.wf(),
+        ensures
+            !yes ==> !moving_from(self.view(), page),
     {
         let k = page_key(page);
-        self.all_flight_pages.find(&k).is_some() || self.publish_demand_counts.find(&k).is_some()
+        let in_flight = self.all_flight_pages.find(&k).is_some();
+        let in_demand = self.publish_demand_counts.find(&k).is_some();
+        let yes = in_flight || in_demand;
+        proof {
+            if !yes {
+                reveal(spec_flight_index_wf);
+                if moving_from(self.view(), page) {
+                    let j = choose|j: int|
+                        0 <= j < self.flights.vals_spec().len()
+                            && (#[trigger] self.flights.vals_spec()[j]).from == page;
+                    assert(spec_page_key(self.flights.vals_spec()[j].from) == k);
+                }
+            }
+        }
+        yes
     }
 
     /// O(1) check whether any open or queued `Publish` demand on this ledger references `page`,
