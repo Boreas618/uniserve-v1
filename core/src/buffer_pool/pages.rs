@@ -1481,6 +1481,7 @@ impl BufferPool {
             final(self).handoffs.imports == old(self).handoffs.imports,
             final(self).handoffs.borrows == old(self).handoffs.borrows,
             final(self).store.blocks@ == old(self).store.blocks@,
+            final(self).paging.placing.map_view() =~= old(self).paging.placing.map_view().remove(set),
             match res {
                 Some(p) => old(self).paging.placing.dom_spec().contains(set)
                     && old(self).paging.placing.map_view()[set] == p
@@ -2838,22 +2839,42 @@ impl BufferPool {
     }
 
     /// Whether a page set of task `task` is still to be placed.
-    pub(crate) fn waits_placing(&self, task: (QueueId, RequestId)) -> bool
+    pub(crate) fn waits_placing(&self, task: (QueueId, RequestId)) -> (res: bool)
         requires
             self.inv(),
+        ensures
+            res <==> super::task_is_placing(self.paging.placing, task),
     {
+        proof {
+            self.paging.placing.lemma_wf_facts();
+        }
         let mut i: usize = 0;
         while i < self.paging.placing.len()
             invariant
                 self.inv(),
-                0 <= i,
+                0 <= i <= self.paging.placing.vals_spec().len(),
+                forall|k: int|
+                    0 <= k < i ==> !(
+                        (#[trigger] self.paging.placing.vals_spec()[k]).queue == task.0
+                            && self.paging.placing.vals_spec()[k].request == task.1
+                    ),
             decreases self.paging.placing.keys_spec().len() - i,
         {
             let placing = self.paging.placing.val_at(i);
-            if placing.queue == task.0 && placing.request == task.1 {
+            if placing.queue.0 == task.0.0
+                && placing.queue.1 == task.0.1
+                && placing.request.0 == task.1.0
+            {
+                proof {
+                    assert(self.paging.placing.vals_spec()[i as int].queue == task.0);
+                    assert(self.paging.placing.vals_spec()[i as int].request == task.1);
+                }
                 return true;
             }
             i = i + 1;
+        }
+        proof {
+            self.paging.placing.lemma_wf_facts();
         }
         false
     }
@@ -5506,6 +5527,7 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).topology.sessions == old(self).topology.sessions,
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
             final(self).store.cache == old(self).store.cache,
@@ -6214,6 +6236,8 @@ impl BufferPool {
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             super::regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
+            final(self).topology.sessions == old(self).topology.sessions,
+            super::reclaim_frame(*old(self), *final(self)),
     {
         let regions = self.dual_mutable_regions_for_client(client);
         let mut r: usize = 0;
@@ -6227,6 +6251,8 @@ impl BufferPool {
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
                 super::regions_units_le(old(self).topology.regions@, self.topology.regions@),
+                self.topology.sessions == old(self).topology.sessions,
+                super::reclaim_frame(*old(self), *self),
                 0 <= r <= regions@.len(),
             decreases regions@.len() - r,
         {
@@ -6441,6 +6467,7 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).topology.sessions == old(self).topology.sessions,
             super::regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
             super::reclaim_frame(*old(self), *final(self)),
     {
@@ -6884,6 +6911,7 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).topology.sessions == old(self).topology.sessions,
             super::reclaim_frame(*old(self), *final(self)),
     {
         let ghost pre_gh = self._ghost_held@;
@@ -6914,6 +6942,7 @@ impl BufferPool {
                 super::reclaim_frame(*old(self), *self),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
+                self.topology.sessions == old(self).topology.sessions,
                 0 <= i <= lists@.len(),
                 pre_gh == old(self)._ghost_held@,
                 pre_gp == old(self)._ghost_priv@,
@@ -6940,6 +6969,7 @@ impl BufferPool {
                     super::reclaim_frame(*old(self), *self),
                     self.workload.now == old(self).workload.now,
                     self.topology.regions@.len() == old(self).topology.regions@.len(),
+                    self.topology.sessions == old(self).topology.sessions,
                     0 <= i < lists@.len(),
                     0 <= k <= lists@[i as int]@.len(),
                     pre_gh == old(self)._ghost_held@,
@@ -7698,6 +7728,8 @@ impl BufferPool {
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             super::regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
             final(self).workload.groups == old(self).workload.groups,
+            final(self).topology.sessions == old(self).topology.sessions,
+            super::reclaim_frame(*old(self), *final(self)),
             final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
             forall|t: (QueueId, RequestId)| #[trigger] final(self).workload.copies.dom_spec().contains(t) ==> (
                 old(self).workload.copies.dom_spec().contains(t)
@@ -7730,6 +7762,8 @@ impl BufferPool {
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
                 super::regions_units_le(old(self).topology.regions@, self.topology.regions@),
                 self.workload.groups == old(self).workload.groups,
+                self.topology.sessions == old(self).topology.sessions,
+                super::reclaim_frame(*old(self), *self),
                 self.workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
                 forall|t: (QueueId, RequestId)| #[trigger] self.workload.copies.dom_spec().contains(t) ==> (
                     old(self).workload.copies.dom_spec().contains(t)
@@ -7738,8 +7772,13 @@ impl BufferPool {
                 0 <= k <= queues@.len(),
             decreases queues@.len() - k,
         {
+            let ghost before_step = *self;
             let effects = self.ledger_take(queues[k], arena::Input::Advance { client, group, completed });
             self.apply(effects);
+            proof {
+                assert(super::reclaim_frame(*old(self), *self));
+                let _ = before_step;
+            }
             k = k + 1;
         }
         self.retire_ledgers(None);
@@ -8010,6 +8049,10 @@ impl BufferPool {
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
             final(self).workload.copies == old(self).workload.copies,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).paging.placing == old(self).paging.placing,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).store.blocks@ == old(self).store.blocks@,
     {
         // The closing session's queue pairs name no page set any more: every ledger hears it
         // first, and states the sets only they fixed movable again to its lessee's allocator.
@@ -8038,6 +8081,10 @@ impl BufferPool {
                     self.workload.groups == old(self).workload.groups,
                     self.workload.owners == old(self).workload.owners,
                     self.workload.copies == old(self).workload.copies,
+                    self.topology.sessions == old(self).topology.sessions,
+                    self.paging.placing == old(self).paging.placing,
+                    self.handoffs.borrows == old(self).handoffs.borrows,
+                    self.store.blocks@ == old(self).store.blocks@,
                     0 <= e <= every@.len(),
                 decreases every@.len() - e,
             {
@@ -8060,6 +8107,10 @@ impl BufferPool {
                 self.workload.groups == old(self).workload.groups,
                 self.workload.owners == old(self).workload.owners,
                 self.workload.copies == old(self).workload.copies,
+                self.topology.sessions == old(self).topology.sessions,
+                self.paging.placing == old(self).paging.placing,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                self.store.blocks@ == old(self).store.blocks@,
                 0 <= q,
             decreases self.paging.ledgers.keys_spec().len() - q,
         {
@@ -8090,6 +8141,10 @@ impl BufferPool {
                 self.workload.groups == old(self).workload.groups,
                 self.workload.owners == old(self).workload.owners,
                 self.workload.copies == old(self).workload.copies,
+                self.topology.sessions == old(self).topology.sessions,
+                self.paging.placing == old(self).paging.placing,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                self.store.blocks@ == old(self).store.blocks@,
                 0 <= r <= queues@.len(),
             decreases queues@.len() - r,
         {

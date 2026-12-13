@@ -635,6 +635,8 @@ impl BufferPool {
             },
             super::borrows_preserved(*old(self), *final(self)),
             super::live_copies_preserved(*old(self), *final(self)),
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).paging.placing == old(self).paging.placing,
     {
         let (queue, request, owner, class, at, block_id, from, to) = match work {
             Deferred::Replicate {
@@ -852,6 +854,7 @@ impl BufferPool {
                 self.workload.copies == old(self).workload.copies,
                 self.handoffs.borrows == old(self).handoffs.borrows,
                 self.paging.placing == old(self).paging.placing,
+                self.topology.sessions == old(self).topology.sessions,
                 self.store.blocks@.len() == old(self).store.blocks@.len(),
                 forall|b: int| 0 <= b < old(self).store.blocks@.len() ==> {
                     &&& self.store.blocks@[b].is_some() == old(self).store.blocks@[b].is_some()

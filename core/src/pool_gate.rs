@@ -193,6 +193,16 @@ fn lane_is_hot(lane: QueueLane) -> (res: bool)
     }
 }
 
+/// Specification predicate: `v` contains a restored queue entry for `q`.
+pub open spec fn restore_has_queue(v: Seq<QueueRestore>, q: QueueId) -> bool {
+    exists|i: int| 0 <= i < v.len() && (#[trigger] v[i]).queue == q
+}
+
+/// Specification predicate: `v` contains `(q, qid)`.
+pub open spec fn displaced_list_has(v: Seq<(QueueId, u64)>, q: QueueId, qid: u64) -> bool {
+    exists|i: int| 0 <= i < v.len() && (#[trigger] v[i]) == (q, qid)
+}
+
 /// Specification predicate: no duplicate `pool_id` and every entry has `remaining >= 1`.
 pub open spec fn in_flight_wf(v: Seq<InFlightRecord>) -> bool {
     &&& forall|i: int| 0 <= i < v.len() ==> (#[trigger] v[i]).remaining >= 1
@@ -214,10 +224,19 @@ impl QueueGate {
         &&& self.deferred_hot.wf()
     }
 
+    spec fn has_in_flight_spec(&self, pool_id: u64) -> bool {
+        exists|i: int| 0 <= i < self.in_flight@.len() && (#[trigger] self.in_flight@[i]).pool_id == pool_id
+    }
+
     fn new(queue: QueueId) -> (res: Self)
         ensures
             res.wf(),
             res.queue == queue,
+            res.last_hot == 0,
+            res.last_cold == 0,
+            res.next_pool_id == 1,
+            res.in_flight@.len() == 0,
+            res.deferred_hot.view().len() == 0,
     {
         Self {
             queue,
@@ -343,6 +362,7 @@ impl QueueGate {
             final(self).next_pool_id == old(self).next_pool_id,
             final(self).active_copies@ == old(self).active_copies@,
             final(self).deferred_hot.view() == old(self).deferred_hot.view(),
+            final(self).has_in_flight_spec(record.pool_id),
     {
         let mut i: usize = 0;
         while i < self.in_flight.len()
@@ -355,11 +375,18 @@ impl QueueGate {
         {
             if self.in_flight[i].pool_id == record.pool_id {
                 self.in_flight.set(i, record);
+                proof {
+                    assert(self.in_flight@[i as int].pool_id == record.pool_id);
+                }
                 return;
             }
             i = i + 1;
         }
+        let ghost prev_len = self.in_flight@.len();
         self.in_flight.push(record);
+        proof {
+            assert(self.in_flight@[prev_len as int].pool_id == record.pool_id);
+        }
     }
 
     fn remove_in_flight(&mut self, pool_id: u64) -> (res: Option<InFlightRecord>)
@@ -373,16 +400,33 @@ impl QueueGate {
             final(self).next_pool_id == old(self).next_pool_id,
             final(self).active_copies@ == old(self).active_copies@,
             final(self).deferred_hot.view() == old(self).deferred_hot.view(),
+            !final(self).has_in_flight_spec(pool_id),
     {
         let mut i: usize = 0;
         while i < self.in_flight.len()
             invariant
                 self.wf(),
                 0 <= i <= self.in_flight@.len(),
+                forall|k: int| 0 <= k < i ==> (#[trigger] self.in_flight@[k]).pool_id != pool_id,
             decreases self.in_flight@.len() - i,
         {
             if self.in_flight[i].pool_id == pool_id {
+                let ghost prev = self.in_flight@;
                 let removed = self.in_flight.remove(i);
+                proof {
+                    assert(!self.has_in_flight_spec(pool_id)) by {
+                        if self.has_in_flight_spec(pool_id) {
+                            let j = choose|j: int|
+                                0 <= j < self.in_flight@.len()
+                                    && (#[trigger] self.in_flight@[j]).pool_id == pool_id;
+                            if j < i as int {
+                                assert(prev[j].pool_id == pool_id);
+                            } else {
+                                assert(prev[j + 1].pool_id == pool_id);
+                            }
+                        }
+                    };
+                }
                 return Some(removed);
             }
             i = i + 1;
@@ -505,6 +549,105 @@ impl PoolGate {
                 && (#[trigger] self.open_questions@[i]).queue == queue
                 && (self.open_questions@[i].arena.is_none()
                     || self.open_questions@[i].arena == Some(arena))
+    }
+
+    /// Pending output queue view.
+    pub closed spec fn out_view_spec(&self) -> Seq<PoolGateOutput> {
+        self.out.view()
+    }
+
+    /// Whether `queue` is currently registered in `PoolGate`.
+    pub closed spec fn has_queue_spec(&self, queue: QueueId) -> bool {
+        exists|i: int| 0 <= i < self.queues@.len() && (#[trigger] self.queues@[i]).queue == queue
+    }
+
+    spec fn queue_idx_spec(&self, queue: QueueId) -> int {
+        choose|i: int| 0 <= i < self.queues@.len() && (#[trigger] self.queues@[i]).queue == queue
+    }
+
+    /// Last accepted hot-lane wire request ID on `queue` (`0` if `queue` is absent).
+    pub closed spec fn queue_last_hot_spec(&self, queue: QueueId) -> u64 {
+        if self.has_queue_spec(queue) {
+            self.queues@[self.queue_idx_spec(queue)].last_hot
+        } else {
+            0
+        }
+    }
+
+    /// Last accepted cold-lane wire request ID on `queue` (`0` if `queue` is absent).
+    pub closed spec fn queue_last_cold_spec(&self, queue: QueueId) -> u64 {
+        if self.has_queue_spec(queue) {
+            self.queues@[self.queue_idx_spec(queue)].last_cold
+        } else {
+            0
+        }
+    }
+
+    /// Next internal `pool_id` counter on `queue` (`0` if `queue` is absent).
+    pub closed spec fn queue_next_pool_id_spec(&self, queue: QueueId) -> u64 {
+        if self.has_queue_spec(queue) {
+            self.queues@[self.queue_idx_spec(queue)].next_pool_id
+        } else {
+            0
+        }
+    }
+
+    /// Number of deferred hot-lane requests buffered on `queue` (`0` if `queue` is absent).
+    pub closed spec fn queue_deferred_len_spec(&self, queue: QueueId) -> nat {
+        if self.has_queue_spec(queue) {
+            self.queues@[self.queue_idx_spec(queue)].deferred_hot.view().len()
+        } else {
+            0
+        }
+    }
+
+    /// Whether `pool_id` is currently tracked as in-flight on `queue`.
+    pub closed spec fn queue_in_flight_contains_spec(&self, queue: QueueId, pool_id: u64) -> bool {
+        self.has_queue_spec(queue)
+            && self.queues@[self.queue_idx_spec(queue)].has_in_flight_spec(pool_id)
+    }
+
+    /// Whether `(queue, question)` is currently tracked as a live open allocator upcall.
+    pub closed spec fn has_open_question_spec(&self, queue: QueueId, question: u64) -> bool {
+        exists|i: int|
+            0 <= i < self.open_questions@.len()
+                && (#[trigger] self.open_questions@[i]).queue == queue
+                && self.open_questions@[i].question == question
+    }
+
+    /// Whether `(queue, question)` is currently tracked as a lease-displaced allocator upcall.
+    pub closed spec fn has_displaced_question_spec(&self, queue: QueueId, question: u64) -> bool {
+        exists|i: int|
+            0 <= i < self.displaced_questions@.len()
+                && (#[trigger] self.displaced_questions@[i]).0 == queue
+                && self.displaced_questions@[i].1 == question
+    }
+
+    proof fn lemma_same_views(a: Self, b: Self)
+        ensures
+            a.queues@ == b.queues@ ==> (
+                forall|q: QueueId| a.has_queue_spec(q) <==> b.has_queue_spec(q)
+            ) && (
+                forall|q: QueueId| a.queue_last_hot_spec(q) == b.queue_last_hot_spec(q)
+            ) && (
+                forall|q: QueueId| a.queue_last_cold_spec(q) == b.queue_last_cold_spec(q)
+            ) && (
+                forall|q: QueueId| a.queue_next_pool_id_spec(q) == b.queue_next_pool_id_spec(q)
+            ) && (
+                forall|q: QueueId| a.queue_deferred_len_spec(q) == b.queue_deferred_len_spec(q)
+            ) && (
+                forall|q: QueueId, p: u64|
+                    a.queue_in_flight_contains_spec(q, p) <==> b.queue_in_flight_contains_spec(q, p)
+            ),
+            a.open_questions@ == b.open_questions@ ==> (
+                forall|q: QueueId, qid: u64|
+                    a.has_open_question_spec(q, qid) <==> b.has_open_question_spec(q, qid)
+            ),
+            a.displaced_questions@ == b.displaced_questions@ ==> (
+                forall|q: QueueId, qid: u64|
+                    a.has_displaced_question_spec(q, qid) <==> b.has_displaced_question_spec(q, qid)
+            ),
+    {
     }
 
     /// Whether `queue` currently has an unanswered allocator upcall covering `arena`.
@@ -701,6 +844,12 @@ impl PoolGate {
             final(self).queues@ == old(self).queues@,
             final(self).open_questions@ == old(self).open_questions@,
             final(self).out.view() == old(self).out.view(),
+            removed <==> old(self).has_displaced_question_spec(queue, question),
+            forall|q: QueueId, qid: u64|
+                #[trigger] final(self).has_displaced_question_spec(q, qid) <==> (
+                    old(self).has_displaced_question_spec(q, qid)
+                        && !(q == queue && qid == question)
+                ),
             forall|k: int|
                 0 <= k < final(self).displaced_questions@.len()
                     ==> !(final(self).displaced_questions@[k].0 == queue
@@ -710,16 +859,47 @@ impl PoolGate {
         while i < self.displaced_questions.len()
             invariant
                 self.inv(),
+                self.displaced_questions@ == old(self).displaced_questions@,
                 0 <= i <= self.displaced_questions@.len(),
                 forall|k: int|
-                    0 <= k < i ==> !(self.displaced_questions@[k].0 == queue
+                    0 <= k < i ==> !((#[trigger] self.displaced_questions@[k]).0 == queue
                         && self.displaced_questions@[k].1 == question),
             decreases self.displaced_questions@.len() - i,
         {
             if queue_id_eq(self.displaced_questions[i].0, queue)
                 && self.displaced_questions[i].1 == question
             {
+                let ghost prev = self.displaced_questions@;
                 self.displaced_questions.remove(i);
+                proof {
+                    assert(prev[i as int].0 == queue && prev[i as int].1 == question);
+                    assert forall|q: QueueId, qid: u64|
+                        #[trigger] self.has_displaced_question_spec(q, qid) <==> (
+                            old(self).has_displaced_question_spec(q, qid)
+                                && !(q == queue && qid == question)
+                        ) by {
+                        if self.has_displaced_question_spec(q, qid) {
+                            let j = choose|j: int|
+                                0 <= j < self.displaced_questions@.len()
+                                    && (#[trigger] self.displaced_questions@[j]).0 == q
+                                    && self.displaced_questions@[j].1 == qid;
+                            let orig = if j < i as int { j } else { j + 1 };
+                            assert(prev[orig].0 == q && prev[orig].1 == qid);
+                            assert(orig != i as int);
+                        }
+                        if old(self).has_displaced_question_spec(q, qid)
+                            && !(q == queue && qid == question)
+                        {
+                            let j = choose|j: int|
+                                0 <= j < prev.len() && (#[trigger] prev[j]).0 == q
+                                    && prev[j].1 == qid;
+                            assert(j != i as int);
+                            let idx = if j < i as int { j } else { j - 1 };
+                            assert(self.displaced_questions@[idx].0 == q
+                                && self.displaced_questions@[idx].1 == qid);
+                        }
+                    };
+                }
                 return true;
             }
             i = i + 1;
@@ -735,20 +915,32 @@ impl PoolGate {
             final(self).queues@ == old(self).queues@,
             final(self).open_questions@ == old(self).open_questions@,
             final(self).out.view() == old(self).out.view(),
+            forall|q: QueueId, qid: u64|
+                #[trigger] final(self).has_displaced_question_spec(q, qid) <==> (
+                    old(self).has_displaced_question_spec(q, qid)
+                        || (q == queue && qid == question
+                            && !old(self).has_open_question_spec(queue, question))
+                ),
     {
         let mut oi: usize = 0;
         while oi < self.open_questions.len()
             invariant
                 self.inv(),
+                self.open_questions@ == old(self).open_questions@,
+                self.displaced_questions@ == old(self).displaced_questions@,
                 0 <= oi <= self.open_questions@.len(),
                 forall|k: int|
-                    0 <= k < oi ==> !(self.open_questions@[k].queue == queue
+                    0 <= k < oi ==> !((#[trigger] self.open_questions@[k]).queue == queue
                         && self.open_questions@[k].question == question),
             decreases self.open_questions@.len() - oi,
         {
             if queue_id_eq(self.open_questions[oi].queue, queue)
                 && self.open_questions[oi].question == question
             {
+                proof {
+                    assert(old(self).open_questions@[oi as int].queue == queue
+                        && old(self).open_questions@[oi as int].question == question);
+                }
                 return;
             }
             oi = oi + 1;
@@ -758,23 +950,58 @@ impl PoolGate {
         while di < self.displaced_questions.len()
             invariant
                 self.inv(),
+                self.open_questions@ == old(self).open_questions@,
+                self.displaced_questions@ == old(self).displaced_questions@,
                 0 <= di <= self.displaced_questions@.len(),
+                !old(self).has_open_question_spec(queue, question),
                 forall|k: int|
-                    0 <= k < self.open_questions@.len() ==> !(self.open_questions@[k].queue
+                    0 <= k < self.open_questions@.len() ==> !((#[trigger] self.open_questions@[k]).queue
                         == queue && self.open_questions@[k].question == question),
                 forall|k: int|
-                    0 <= k < di ==> !(self.displaced_questions@[k].0 == queue
+                    0 <= k < di ==> !((#[trigger] self.displaced_questions@[k]).0 == queue
                         && self.displaced_questions@[k].1 == question),
             decreases self.displaced_questions@.len() - di,
         {
             if queue_id_eq(self.displaced_questions[di].0, queue)
                 && self.displaced_questions[di].1 == question
             {
+                proof {
+                    assert(old(self).displaced_questions@[di as int].0 == queue
+                        && old(self).displaced_questions@[di as int].1 == question);
+                }
                 return;
             }
             di = di + 1;
         }
+        let ghost prev = self.displaced_questions@;
         self.displaced_questions.push((queue, question));
+        proof {
+            assert forall|q: QueueId, qid: u64|
+                #[trigger] self.has_displaced_question_spec(q, qid) <==> (
+                    old(self).has_displaced_question_spec(q, qid)
+                        || (q == queue && qid == question
+                            && !old(self).has_open_question_spec(queue, question))
+                ) by {
+                if self.has_displaced_question_spec(q, qid) {
+                    let j = choose|j: int|
+                        0 <= j < self.displaced_questions@.len()
+                            && (#[trigger] self.displaced_questions@[j]).0 == q
+                            && self.displaced_questions@[j].1 == qid;
+                    if j < prev.len() {
+                        assert(prev[j].0 == q && prev[j].1 == qid);
+                    }
+                }
+                if old(self).has_displaced_question_spec(q, qid) {
+                    let j = choose|j: int|
+                        0 <= j < prev.len() && (#[trigger] prev[j]).0 == q && prev[j].1 == qid;
+                    assert(self.displaced_questions@[j].0 == q
+                        && self.displaced_questions@[j].1 == qid);
+                } else if q == queue && qid == question {
+                    assert(self.displaced_questions@[prev.len() as int].0 == q
+                        && self.displaced_questions@[prev.len() as int].1 == qid);
+                }
+            };
+        }
     }
 
     fn upsert_open_question(&mut self, queue: QueueId, question: u64, arena: Option<u32>)
@@ -784,13 +1011,30 @@ impl PoolGate {
             final(self).inv(),
             final(self).queues@ == old(self).queues@,
             final(self).out.view() == old(self).out.view(),
+            forall|q: QueueId, qid: u64|
+                #[trigger] final(self).has_open_question_spec(q, qid) <==> (
+                    old(self).has_open_question_spec(q, qid) || (q == queue && qid == question)
+                ),
+            forall|q: QueueId, qid: u64|
+                #[trigger] final(self).has_displaced_question_spec(q, qid) <==> (
+                    old(self).has_displaced_question_spec(q, qid)
+                        && !(q == queue && qid == question)
+                ),
     {
         let _ = self.remove_displaced(queue, question);
+        let ghost after_rm_disp = *self;
         let mut i: usize = 0;
         while i < self.open_questions.len()
             invariant
                 self.inv(),
                 self.queues@ == old(self).queues@,
+                self.open_questions@ == old(self).open_questions@,
+                self.displaced_questions@ == after_rm_disp.displaced_questions@,
+                forall|q: QueueId, qid: u64|
+                    #[trigger] after_rm_disp.has_displaced_question_spec(q, qid) <==> (
+                        old(self).has_displaced_question_spec(q, qid)
+                            && !(q == queue && qid == question)
+                    ),
                 self.out.view() == old(self).out.view(),
                 0 <= i <= self.open_questions@.len(),
                 forall|k: int|
@@ -798,28 +1042,85 @@ impl PoolGate {
                         ==> !(self.displaced_questions@[k].0 == queue
                             && self.displaced_questions@[k].1 == question),
                 forall|k: int|
-                    0 <= k < i ==> !(self.open_questions@[k].queue == queue
+                    0 <= k < i ==> !((#[trigger] self.open_questions@[k]).queue == queue
                         && self.open_questions@[k].question == question),
             decreases self.open_questions@.len() - i,
         {
             if queue_id_eq(self.open_questions[i].queue, queue)
                 && self.open_questions[i].question == question
             {
+                let ghost prev = self.open_questions@;
                 let entry = OpenQuestion {
                     queue,
                     question,
                     arena,
                 };
                 self.open_questions.set(i, entry);
+                proof {
+                    Self::lemma_same_views(after_rm_disp, *self);
+                    assert forall|q: QueueId, qid: u64|
+                        #[trigger] self.has_open_question_spec(q, qid) <==> (
+                            old(self).has_open_question_spec(q, qid)
+                                || (q == queue && qid == question)
+                        ) by {
+                        if self.has_open_question_spec(q, qid) {
+                            let j = choose|j: int|
+                                0 <= j < self.open_questions@.len()
+                                    && (#[trigger] self.open_questions@[j]).queue == q
+                                    && self.open_questions@[j].question == qid;
+                            if j != i as int {
+                                assert(prev[j].queue == q && prev[j].question == qid);
+                            }
+                        }
+                        if old(self).has_open_question_spec(q, qid) {
+                            let j = choose|j: int|
+                                0 <= j < prev.len() && (#[trigger] prev[j]).queue == q
+                                    && prev[j].question == qid;
+                            assert(self.open_questions@[j].queue == q
+                                && self.open_questions@[j].question == qid);
+                        } else if q == queue && qid == question {
+                            assert(self.open_questions@[i as int].queue == q
+                                && self.open_questions@[i as int].question == qid);
+                        }
+                    };
+                }
                 return;
             }
             i = i + 1;
         }
+        let ghost prev = self.open_questions@;
         self.open_questions.push(OpenQuestion {
             queue,
             question,
             arena,
         });
+        proof {
+            Self::lemma_same_views(after_rm_disp, *self);
+            assert forall|q: QueueId, qid: u64|
+                #[trigger] self.has_open_question_spec(q, qid) <==> (
+                    old(self).has_open_question_spec(q, qid) || (q == queue && qid == question)
+                ) by {
+                if self.has_open_question_spec(q, qid) {
+                    let j = choose|j: int|
+                        0 <= j < self.open_questions@.len()
+                            && (#[trigger] self.open_questions@[j]).queue == q
+                            && self.open_questions@[j].question == qid;
+                    if j < prev.len() {
+                        assert(prev[j].queue == q && prev[j].question == qid);
+                    }
+                }
+                if old(self).has_open_question_spec(q, qid) {
+                    let j = choose|j: int|
+                        0 <= j < prev.len() && (#[trigger] prev[j]).queue == q
+                            && prev[j].question == qid;
+                    assert(self.open_questions@[j].queue == q
+                        && self.open_questions@[j].question == qid);
+                } else if q == queue && qid == question {
+                    assert(self.open_questions@[prev.len() as int].queue == q
+                        && self.open_questions@[prev.len() as int].question == qid);
+                }
+            };
+        }
     }
 
     fn remove_open_question(&mut self, queue: QueueId, question: u64) -> (removed: bool)
@@ -830,18 +1131,57 @@ impl PoolGate {
             final(self).queues@ == old(self).queues@,
             final(self).displaced_questions@ == old(self).displaced_questions@,
             final(self).out.view() == old(self).out.view(),
+            removed <==> old(self).has_open_question_spec(queue, question),
+            forall|q: QueueId, qid: u64|
+                #[trigger] final(self).has_open_question_spec(q, qid) <==> (
+                    old(self).has_open_question_spec(q, qid) && !(q == queue && qid == question)
+                ),
     {
         let mut i: usize = 0;
         while i < self.open_questions.len()
             invariant
                 self.inv(),
+                self.open_questions@ == old(self).open_questions@,
                 0 <= i <= self.open_questions@.len(),
+                forall|k: int|
+                    0 <= k < i ==> !((#[trigger] self.open_questions@[k]).queue == queue
+                        && self.open_questions@[k].question == question),
             decreases self.open_questions@.len() - i,
         {
             if queue_id_eq(self.open_questions[i].queue, queue)
                 && self.open_questions[i].question == question
             {
+                let ghost prev = self.open_questions@;
                 self.open_questions.remove(i);
+                proof {
+                    assert(prev[i as int].queue == queue && prev[i as int].question == question);
+                    assert forall|q: QueueId, qid: u64|
+                        #[trigger] self.has_open_question_spec(q, qid) <==> (
+                            old(self).has_open_question_spec(q, qid)
+                                && !(q == queue && qid == question)
+                        ) by {
+                        if self.has_open_question_spec(q, qid) {
+                            let j = choose|j: int|
+                                0 <= j < self.open_questions@.len()
+                                    && (#[trigger] self.open_questions@[j]).queue == q
+                                    && self.open_questions@[j].question == qid;
+                            let orig = if j < i as int { j } else { j + 1 };
+                            assert(prev[orig].queue == q && prev[orig].question == qid);
+                            assert(orig != i as int);
+                        }
+                        if old(self).has_open_question_spec(q, qid)
+                            && !(q == queue && qid == question)
+                        {
+                            let j = choose|j: int|
+                                0 <= j < prev.len() && (#[trigger] prev[j]).queue == q
+                                    && prev[j].question == qid;
+                            assert(j != i as int);
+                            let idx = if j < i as int { j } else { j - 1 };
+                            assert(self.open_questions@[idx].queue == q
+                                && self.open_questions@[idx].question == qid);
+                        }
+                    };
+                }
                 return true;
             }
             i = i + 1;
@@ -865,6 +1205,32 @@ impl PoolGate {
             final(self).inv(),
             final(self).open_questions@ == old(self).open_questions@,
             final(self).displaced_questions@ == old(self).displaced_questions@,
+            final(self).queues@.len() == old(self).queues@.len(),
+            forall|k: int|
+                0 <= k < final(self).queues@.len() && k != idx as int
+                    ==> final(self).queues@[k] == old(self).queues@[k],
+            final(self).queues@[idx as int].queue == queue,
+            final(self).queues@[idx as int].last_hot == old(self).queues@[idx as int].last_hot,
+            final(self).queues@[idx as int].last_cold == old(self).queues@[idx as int].last_cold,
+            final(self).queues@[idx as int].deferred_hot.view()
+                == old(self).queues@[idx as int].deferred_hot.view(),
+            forall|q: QueueId| final(self).has_queue_spec(q) <==> old(self).has_queue_spec(q),
+            final(self).out.view().len() == old(self).out.view().len() + 1,
+            match final(self).out.view().last() {
+                PoolGateOutput::Admit {
+                    queue: oq,
+                    lane: ol,
+                    engine_id: oe,
+                    pool_id,
+                    ..
+                } => oq == queue
+                    && ol == lane
+                    && oe == engine_id
+                    && pool_id.0 >= engine_id.0
+                    && pool_id.0 >= old(self).queues@[idx as int].next_pool_id
+                    && final(self).queue_in_flight_contains_spec(queue, pool_id.0),
+                _ => false,
+            },
     {
         let mut q = self.queues.remove(idx);
         proof {
@@ -930,6 +1296,24 @@ impl PoolGate {
             pool_id,
             request: translated,
         });
+        proof {
+            assert(self.queues@[idx as int].queue == queue);
+            assert(self.has_queue_spec(queue));
+            assert(self.queue_idx_spec(queue) == idx as int);
+            assert forall|q0: QueueId| self.has_queue_spec(q0) <==> old(self).has_queue_spec(q0) by {
+                if self.has_queue_spec(q0) {
+                    let j = choose|j: int|
+                        0 <= j < self.queues@.len() && (#[trigger] self.queues@[j]).queue == q0;
+                    assert(old(self).queues@[j].queue == q0);
+                }
+                if old(self).has_queue_spec(q0) {
+                    let j = choose|j: int|
+                        0 <= j < old(self).queues@.len()
+                            && (#[trigger] old(self).queues@[j]).queue == q0;
+                    assert(self.queues@[j].queue == q0);
+                }
+            };
+        }
     }
 
     fn build_restored_queue(snap: QueueRestore) -> (res: QueueGate)
@@ -1009,23 +1393,75 @@ impl PoolGate {
             final(self).open_questions@ == old(self).open_questions@,
             final(self).displaced_questions@ == old(self).displaced_questions@,
             final(self).out.view() == old(self).out.view(),
+            forall|q: QueueId|
+                #[trigger] final(self).has_queue_spec(q) <==> (
+                    old(self).has_queue_spec(q) || q == gate.queue
+                ),
     {
+        let ghost gq = gate.queue;
         let mut i: usize = 0;
         while i < self.queues.len()
             invariant
                 self.inv(),
+                self.queues@ == old(self).queues@,
                 gate.wf(),
+                gate.queue == gq,
                 0 <= i <= self.queues@.len(),
-                forall|k: int| 0 <= k < i ==> self.queues@[k].queue != gate.queue,
+                forall|k: int| 0 <= k < i ==> (#[trigger] self.queues@[k]).queue != gate.queue,
             decreases self.queues@.len() - i,
         {
             if queue_id_eq(self.queues[i].queue, gate.queue) {
+                let ghost prev = self.queues@;
                 self.queues.set(i, gate);
+                proof {
+                    assert forall|q: QueueId|
+                        #[trigger] self.has_queue_spec(q) <==> (
+                            old(self).has_queue_spec(q) || q == gq
+                        ) by {
+                        if self.has_queue_spec(q) {
+                            let j = choose|j: int|
+                                0 <= j < self.queues@.len()
+                                    && (#[trigger] self.queues@[j]).queue == q;
+                            if j != i as int {
+                                assert(prev[j].queue == q);
+                            }
+                        }
+                        if old(self).has_queue_spec(q) {
+                            let j = choose|j: int|
+                                0 <= j < prev.len() && (#[trigger] prev[j]).queue == q;
+                            assert(self.queues@[j].queue == q);
+                        } else if q == gq {
+                            assert(self.queues@[i as int].queue == q);
+                        }
+                    };
+                }
                 return;
             }
             i = i + 1;
         }
+        let ghost prev = self.queues@;
         self.queues.push(gate);
+        proof {
+            assert forall|q: QueueId|
+                #[trigger] self.has_queue_spec(q) <==> (
+                    old(self).has_queue_spec(q) || q == gq
+                ) by {
+                if self.has_queue_spec(q) {
+                    let j = choose|j: int|
+                        0 <= j < self.queues@.len() && (#[trigger] self.queues@[j]).queue == q;
+                    if j < prev.len() {
+                        assert(prev[j].queue == q);
+                    }
+                }
+                if old(self).has_queue_spec(q) {
+                    let j = choose|j: int|
+                        0 <= j < prev.len() && (#[trigger] prev[j]).queue == q;
+                    assert(self.queues@[j].queue == q);
+                } else if q == gq {
+                    assert(self.queues@[prev.len() as int].queue == q);
+                }
+            };
+        }
     }
 
     fn close_session(&mut self, client: ClientId)
@@ -1033,47 +1469,176 @@ impl PoolGate {
             old(self).inv(),
         ensures
             final(self).inv(),
+            forall|q: QueueId|
+                #[trigger] final(self).has_queue_spec(q) <==> (
+                    old(self).has_queue_spec(q) && q.0 != client
+                ),
+            forall|q: QueueId, qid: u64|
+                #[trigger] final(self).has_open_question_spec(q, qid) <==> (
+                    old(self).has_open_question_spec(q, qid) && q.0 != client
+                ),
+            forall|q: QueueId, qid: u64|
+                #[trigger] final(self).has_displaced_question_spec(q, qid) <==> (
+                    old(self).has_displaced_question_spec(q, qid) && q.0 != client
+                ),
+            final(self).out.view() == old(self).out.view(),
     {
         let mut qi: usize = 0;
         while qi < self.queues.len()
             invariant
                 self.inv(),
                 0 <= qi <= self.queues@.len(),
+                self.open_questions@ == old(self).open_questions@,
+                self.displaced_questions@ == old(self).displaced_questions@,
+                self.out.view() == old(self).out.view(),
+                forall|k: int| 0 <= k < qi ==> (#[trigger] self.queues@[k]).queue.0 != client,
+                forall|q: QueueId|
+                    q.0 != client ==> (
+                        #[trigger] self.has_queue_spec(q) <==> old(self).has_queue_spec(q)
+                    ),
             decreases self.queues@.len() - qi,
         {
             if self.queues[qi].queue.0 == client {
+                let ghost prev = self.queues@;
+                let ghost before = *self;
                 self.queues.remove(qi);
+                proof {
+                    assert forall|q: QueueId|
+                        q.0 != client implies (
+                            #[trigger] self.has_queue_spec(q) <==> old(self).has_queue_spec(q)
+                        ) by {
+                        assert(before.has_queue_spec(q) <==> old(self).has_queue_spec(q));
+                        if self.has_queue_spec(q) {
+                            let j = choose|j: int|
+                                0 <= j < self.queues@.len()
+                                    && (#[trigger] self.queues@[j]).queue == q;
+                            let orig = if j < qi as int { j } else { j + 1 };
+                            assert(prev[orig].queue == q);
+                        }
+                        if before.has_queue_spec(q) {
+                            let j = choose|j: int|
+                                0 <= j < prev.len() && (#[trigger] prev[j]).queue == q;
+                            assert(j != qi as int);
+                            let idx = if j < qi as int { j } else { j - 1 };
+                            assert(self.queues@[idx].queue == q);
+                        }
+                    };
+                }
             } else {
                 qi = qi + 1;
             }
         }
+        let ghost after_q = *self;
 
         let mut oi: usize = 0;
         while oi < self.open_questions.len()
             invariant
                 self.inv(),
                 0 <= oi <= self.open_questions@.len(),
+                self.queues@ == after_q.queues@,
+                self.displaced_questions@ == old(self).displaced_questions@,
+                self.out.view() == old(self).out.view(),
+                forall|k: int|
+                    0 <= k < oi ==> (#[trigger] self.open_questions@[k]).queue.0 != client,
+                forall|q: QueueId, qid: u64|
+                    q.0 != client ==> (
+                        #[trigger] self.has_open_question_spec(q, qid)
+                            <==> old(self).has_open_question_spec(q, qid)
+                    ),
             decreases self.open_questions@.len() - oi,
         {
             if self.open_questions[oi].queue.0 == client {
+                let ghost prev = self.open_questions@;
+                let ghost before = *self;
                 self.open_questions.remove(oi);
+                proof {
+                    assert forall|q: QueueId, qid: u64|
+                        q.0 != client implies (
+                            #[trigger] self.has_open_question_spec(q, qid)
+                                <==> old(self).has_open_question_spec(q, qid)
+                        ) by {
+                        assert(before.has_open_question_spec(q, qid)
+                            <==> old(self).has_open_question_spec(q, qid));
+                        if self.has_open_question_spec(q, qid) {
+                            let j = choose|j: int|
+                                0 <= j < self.open_questions@.len()
+                                    && (#[trigger] self.open_questions@[j]).queue == q
+                                    && self.open_questions@[j].question == qid;
+                            let orig = if j < oi as int { j } else { j + 1 };
+                            assert(prev[orig].queue == q && prev[orig].question == qid);
+                        }
+                        if before.has_open_question_spec(q, qid) {
+                            let j = choose|j: int|
+                                0 <= j < prev.len() && (#[trigger] prev[j]).queue == q
+                                    && prev[j].question == qid;
+                            assert(j != oi as int);
+                            let idx = if j < oi as int { j } else { j - 1 };
+                            assert(self.open_questions@[idx].queue == q
+                                && self.open_questions@[idx].question == qid);
+                        }
+                    };
+                }
             } else {
                 oi = oi + 1;
             }
         }
+        let ghost after_o = *self;
 
         let mut di: usize = 0;
         while di < self.displaced_questions.len()
             invariant
                 self.inv(),
                 0 <= di <= self.displaced_questions@.len(),
+                self.queues@ == after_q.queues@,
+                self.open_questions@ == after_o.open_questions@,
+                self.out.view() == old(self).out.view(),
+                forall|k: int|
+                    0 <= k < di ==> (#[trigger] self.displaced_questions@[k]).0.0 != client,
+                forall|q: QueueId, qid: u64|
+                    q.0 != client ==> (
+                        #[trigger] self.has_displaced_question_spec(q, qid)
+                            <==> old(self).has_displaced_question_spec(q, qid)
+                    ),
             decreases self.displaced_questions@.len() - di,
         {
             if self.displaced_questions[di].0.0 == client {
+                let ghost prev = self.displaced_questions@;
+                let ghost before = *self;
                 self.displaced_questions.remove(di);
+                proof {
+                    assert forall|q: QueueId, qid: u64|
+                        q.0 != client implies (
+                            #[trigger] self.has_displaced_question_spec(q, qid)
+                                <==> old(self).has_displaced_question_spec(q, qid)
+                        ) by {
+                        assert(before.has_displaced_question_spec(q, qid)
+                            <==> old(self).has_displaced_question_spec(q, qid));
+                        if self.has_displaced_question_spec(q, qid) {
+                            let j = choose|j: int|
+                                0 <= j < self.displaced_questions@.len()
+                                    && (#[trigger] self.displaced_questions@[j]).0 == q
+                                    && self.displaced_questions@[j].1 == qid;
+                            let orig = if j < di as int { j } else { j + 1 };
+                            assert(prev[orig].0 == q && prev[orig].1 == qid);
+                        }
+                        if before.has_displaced_question_spec(q, qid) {
+                            let j = choose|j: int|
+                                0 <= j < prev.len() && (#[trigger] prev[j]).0 == q
+                                    && prev[j].1 == qid;
+                            assert(j != di as int);
+                            let idx = if j < di as int { j } else { j - 1 };
+                            assert(self.displaced_questions@[idx].0 == q
+                                && self.displaced_questions@[idx].1 == qid);
+                        }
+                    };
+                }
             } else {
                 di = di + 1;
             }
+        }
+        proof {
+            Self::lemma_same_views(after_q, *self);
+            Self::lemma_same_views(after_o, *self);
         }
     }
 
@@ -1088,22 +1653,84 @@ impl PoolGate {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).open_questions@ == old(self).open_questions@,
+            final(self).displaced_questions@ == old(self).displaced_questions@,
+            forall|q: QueueId| final(self).has_queue_spec(q) <==> old(self).has_queue_spec(q),
+            !old(self).has_queue_spec(queue) ==> final(self).out.view() == old(self).out.view(),
+            old(self).has_queue_spec(queue) ==> {
+                let last = match lane {
+                    QueueLane::Hot => old(self).queue_last_hot_spec(queue),
+                    QueueLane::Cold => old(self).queue_last_cold_spec(queue),
+                };
+                if engine_id.0 == 0 || engine_id.0 <= last {
+                    final(self).queue_last_hot_spec(queue) == old(self).queue_last_hot_spec(queue)
+                        && final(self).queue_last_cold_spec(queue)
+                            == old(self).queue_last_cold_spec(queue)
+                        && final(self).out.view() == old(self).out.view().push(
+                            PoolGateOutput::Refuse {
+                                queue,
+                                lane,
+                                engine_id,
+                            },
+                        )
+                } else {
+                    (match lane {
+                        QueueLane::Hot => final(self).queue_last_hot_spec(queue) == engine_id.0
+                            && final(self).queue_last_cold_spec(queue)
+                                == old(self).queue_last_cold_spec(queue),
+                        QueueLane::Cold => final(self).queue_last_cold_spec(queue) == engine_id.0
+                            && final(self).queue_last_hot_spec(queue)
+                                == old(self).queue_last_hot_spec(queue),
+                    })
+                        && ((lane == QueueLane::Hot
+                            && final(self).queue_deferred_len_spec(queue)
+                                == old(self).queue_deferred_len_spec(queue) + 1
+                            && final(self).out.view() == old(self).out.view())
+                            || (final(self).out.view().len() == old(self).out.view().len() + 1
+                                && match final(self).out.view().last() {
+                                    PoolGateOutput::Admit {
+                                        queue: oq,
+                                        lane: ol,
+                                        engine_id: oe,
+                                        pool_id,
+                                        ..
+                                    } => oq == queue
+                                        && ol == lane
+                                        && oe == engine_id
+                                        && pool_id.0 >= engine_id.0
+                                        && pool_id.0 >= old(self).queue_next_pool_id_spec(queue)
+                                        && final(self).queue_in_flight_contains_spec(
+                                            queue,
+                                            pool_id.0,
+                                        ),
+                                    _ => false,
+                                }))
+                }
+            },
     {
         let idx = match self.find_queue(queue) {
             Some(i) => i,
             None => return,
         };
+        proof {
+            assert(self.has_queue_spec(queue));
+            assert(self.queue_idx_spec(queue) == idx as int);
+        }
         let last = if lane_is_hot(lane) {
             self.queues[idx].last_hot
         } else {
             self.queues[idx].last_cold
         };
         if engine_id.0 == 0 || engine_id.0 <= last {
+            let ghost before = *self;
             self.out.push_back(PoolGateOutput::Refuse {
                 queue,
                 lane,
                 engine_id,
             });
+            proof {
+                Self::lemma_same_views(before, *self);
+            }
             return;
         }
 
@@ -1130,10 +1757,47 @@ impl PoolGate {
         if defer_hot {
             q.deferred_hot.push_back((engine_id, request));
             self.queues.insert(idx, q);
+            proof {
+                assert(self.queues@[idx as int].queue == queue);
+                assert(self.has_queue_spec(queue));
+                assert(self.queue_idx_spec(queue) == idx as int);
+                assert forall|q0: QueueId| self.has_queue_spec(q0) <==> old(self).has_queue_spec(q0) by {
+                    if self.has_queue_spec(q0) {
+                        let j = choose|j: int|
+                            0 <= j < self.queues@.len()
+                                && (#[trigger] self.queues@[j]).queue == q0;
+                        assert(old(self).queues@[j].queue == q0);
+                    }
+                    if old(self).has_queue_spec(q0) {
+                        let j = choose|j: int|
+                            0 <= j < old(self).queues@.len()
+                                && (#[trigger] old(self).queues@[j]).queue == q0;
+                        assert(self.queues@[j].queue == q0);
+                    }
+                };
+            }
             return;
         }
         self.queues.insert(idx, q);
         self.admit_on(idx, queue, lane, engine_id, request);
+        proof {
+            assert(self.queues@[idx as int].queue == queue);
+            assert(self.has_queue_spec(queue));
+            assert(self.queue_idx_spec(queue) == idx as int);
+            assert forall|q0: QueueId| self.has_queue_spec(q0) <==> old(self).has_queue_spec(q0) by {
+                if self.has_queue_spec(q0) {
+                    let j = choose|j: int|
+                        0 <= j < self.queues@.len() && (#[trigger] self.queues@[j]).queue == q0;
+                    assert(old(self).queues@[j].queue == q0);
+                }
+                if old(self).has_queue_spec(q0) {
+                    let j = choose|j: int|
+                        0 <= j < old(self).queues@.len()
+                            && (#[trigger] old(self).queues@[j]).queue == q0;
+                    assert(self.queues@[j].queue == q0);
+                }
+            };
+        }
     }
 
     fn release_deferred(&mut self, queue: QueueId, import: bool)
@@ -1141,6 +1805,26 @@ impl PoolGate {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).open_questions@ == old(self).open_questions@,
+            final(self).displaced_questions@ == old(self).displaced_questions@,
+            forall|q: QueueId| final(self).has_queue_spec(q) <==> old(self).has_queue_spec(q),
+            (final(self).out.view() == old(self).out.view()
+                && final(self).queue_deferred_len_spec(queue)
+                    == old(self).queue_deferred_len_spec(queue))
+                || (old(self).queue_deferred_len_spec(queue) > 0
+                    && final(self).queue_deferred_len_spec(queue) + 1
+                        == old(self).queue_deferred_len_spec(queue)
+                    && final(self).out.view().len() == old(self).out.view().len() + 1
+                    && match final(self).out.view().last() {
+                        PoolGateOutput::Admit {
+                            queue: oq,
+                            lane: QueueLane::Hot,
+                            pool_id,
+                            ..
+                        } => oq == queue
+                            && final(self).queue_in_flight_contains_spec(queue, pool_id.0),
+                        _ => false,
+                    }),
     {
         let kind = self.ready_deferred_kind(queue);
         let matches_kind = match kind {
@@ -1154,11 +1838,56 @@ impl PoolGate {
             Some(i) => i,
             None => return,
         };
+        proof {
+            assert(self.has_queue_spec(queue));
+            assert(self.queue_idx_spec(queue) == idx as int);
+        }
         let mut q = self.queues.remove(idx);
         let popped = q.deferred_hot.pop_front();
         self.queues.insert(idx, q);
         if let Some((engine_id, request)) = popped {
             self.admit_on(idx, queue, QueueLane::Hot, engine_id, request);
+            proof {
+                assert(self.queues@[idx as int].queue == queue);
+                assert(self.has_queue_spec(queue));
+                assert(self.queue_idx_spec(queue) == idx as int);
+                assert forall|q0: QueueId| self.has_queue_spec(q0) <==> old(self).has_queue_spec(q0) by {
+                    if self.has_queue_spec(q0) {
+                        let j = choose|j: int|
+                            0 <= j < self.queues@.len()
+                                && (#[trigger] self.queues@[j]).queue == q0;
+                        assert(old(self).queues@[j].queue == q0);
+                    }
+                    if old(self).has_queue_spec(q0) {
+                        let j = choose|j: int|
+                            0 <= j < old(self).queues@.len()
+                                && (#[trigger] old(self).queues@[j]).queue == q0;
+                        assert(self.queues@[j].queue == q0);
+                    }
+                };
+            }
+        } else {
+            proof {
+                assert(self.queues@[idx as int].queue == queue);
+                assert(self.has_queue_spec(queue));
+                assert(self.queue_idx_spec(queue) == idx as int);
+                assert(self.queues@[idx as int].deferred_hot.view().len()
+                    == old(self).queues@[idx as int].deferred_hot.view().len());
+                assert forall|q0: QueueId| self.has_queue_spec(q0) <==> old(self).has_queue_spec(q0) by {
+                    if self.has_queue_spec(q0) {
+                        let j = choose|j: int|
+                            0 <= j < self.queues@.len()
+                                && (#[trigger] self.queues@[j]).queue == q0;
+                        assert(old(self).queues@[j].queue == q0);
+                    }
+                    if old(self).has_queue_spec(q0) {
+                        let j = choose|j: int|
+                            0 <= j < old(self).queues@.len()
+                                && (#[trigger] old(self).queues@[j]).queue == q0;
+                        assert(self.queues@[j].queue == q0);
+                    }
+                };
+            }
         }
     }
 
@@ -1175,25 +1904,51 @@ impl PoolGate {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).open_questions@ == old(self).open_questions@,
+            final(self).displaced_questions@ == old(self).displaced_questions@,
+            forall|q: QueueId| final(self).has_queue_spec(q) <==> old(self).has_queue_spec(q),
+            final(self).out.view().len() == old(self).out.view().len() + 1,
+            match final(self).out.view().last() {
+                PoolGateOutput::Deliver {
+                    queue: oq,
+                    lane,
+                    wire_id,
+                    finished,
+                } => oq == queue
+                    && (pool_id.0 == 0 ==> (lane == QueueLane::Hot && wire_id == pool_id
+                        && !finished))
+                    && ((finished && pool_id.0 != 0)
+                        ==> !final(self).queue_in_flight_contains_spec(queue, pool_id.0))
+                    && ((is_refused && pool_id.0 != 0) ==> finished),
+                _ => false,
+            },
     {
         if pool_id.0 == 0 {
+            let ghost before = *self;
             self.out.push_back(PoolGateOutput::Deliver {
                 queue,
                 lane: QueueLane::Hot,
                 wire_id: pool_id,
                 finished: false,
             });
+            proof {
+                Self::lemma_same_views(before, *self);
+            }
             return;
         }
         let idx = match self.find_queue(queue) {
             Some(i) => i,
             None => {
+                let ghost before = *self;
                 self.out.push_back(PoolGateOutput::Deliver {
                     queue,
                     lane: default_lane,
                     wire_id: pool_id,
                     finished: true,
                 });
+                proof {
+                    Self::lemma_same_views(before, *self);
+                }
                 return;
             }
         };
@@ -1201,20 +1956,20 @@ impl PoolGate {
         let mut q = self.queues.remove(idx);
         let mut found: Option<usize> = None;
         let mut k: usize = 0;
-        while k < q.in_flight.len()
+        while k < q.in_flight.len() && found.is_none()
             invariant
                 q.wf(),
                 0 <= k <= q.in_flight@.len(),
                 match found {
                     Some(pos) => (pos as int) < q.in_flight@.len()
                         && q.in_flight@[pos as int].pool_id == pool_id.0,
-                    None => true,
+                    None => forall|m: int|
+                        0 <= m < k ==> (#[trigger] q.in_flight@[m]).pool_id != pool_id.0,
                 },
             decreases q.in_flight@.len() - k,
         {
             if q.in_flight[k].pool_id == pool_id.0 {
                 found = Some(k);
-                break;
             }
             k = k + 1;
         }
@@ -1224,7 +1979,20 @@ impl PoolGate {
                 let entry = q.in_flight[pos];
                 let terminal = is_refused || (!is_intermediate_follow && entry.remaining <= 1);
                 let finished = if terminal {
+                    let ghost prev_inf = q.in_flight@;
                     let done = q.in_flight.remove(pos);
+                    proof {
+                        assert(!q.has_in_flight_spec(pool_id.0)) by {
+                            if q.has_in_flight_spec(pool_id.0) {
+                                let j = choose|j: int|
+                                    0 <= j < q.in_flight@.len()
+                                        && (#[trigger] q.in_flight@[j]).pool_id == pool_id.0;
+                                let orig = if j < pos as int { j } else { j + 1 };
+                                assert(prev_inf[orig].pool_id == pool_id.0);
+                                assert(orig != pos as int);
+                            }
+                        };
+                    }
                     if is_copy {
                         q.upsert_active_copy(done.engine_id.0, pool_id.0);
                     } else if !is_refused {
@@ -1254,8 +2022,30 @@ impl PoolGate {
                     wire_id: entry.engine_id,
                     finished,
                 });
+                proof {
+                    assert(self.queues@[idx as int].queue == queue);
+                    assert(self.has_queue_spec(queue));
+                    assert(self.queue_idx_spec(queue) == idx as int);
+                    assert forall|q0: QueueId| self.has_queue_spec(q0) <==> old(self).has_queue_spec(q0) by {
+                        if self.has_queue_spec(q0) {
+                            let j = choose|j: int|
+                                0 <= j < self.queues@.len()
+                                    && (#[trigger] self.queues@[j]).queue == q0;
+                            assert(old(self).queues@[j].queue == q0);
+                        }
+                        if old(self).has_queue_spec(q0) {
+                            let j = choose|j: int|
+                                0 <= j < old(self).queues@.len()
+                                    && (#[trigger] old(self).queues@[j]).queue == q0;
+                            assert(self.queues@[j].queue == q0);
+                        }
+                    };
+                }
             }
             None => {
+                proof {
+                    assert(!q.has_in_flight_spec(pool_id.0));
+                }
                 self.queues.insert(idx, q);
                 self.out.push_back(PoolGateOutput::Deliver {
                     queue,
@@ -1263,6 +2053,25 @@ impl PoolGate {
                     wire_id: pool_id,
                     finished: true,
                 });
+                proof {
+                    assert(self.queues@[idx as int].queue == queue);
+                    assert(self.has_queue_spec(queue));
+                    assert(self.queue_idx_spec(queue) == idx as int);
+                    assert forall|q0: QueueId| self.has_queue_spec(q0) <==> old(self).has_queue_spec(q0) by {
+                        if self.has_queue_spec(q0) {
+                            let j = choose|j: int|
+                                0 <= j < self.queues@.len()
+                                    && (#[trigger] self.queues@[j]).queue == q0;
+                            assert(old(self).queues@[j].queue == q0);
+                        }
+                        if old(self).has_queue_spec(q0) {
+                            let j = choose|j: int|
+                                0 <= j < old(self).queues@.len()
+                                    && (#[trigger] old(self).queues@[j]).queue == q0;
+                            assert(self.queues@[j].queue == q0);
+                        }
+                    };
+                }
             }
         }
     }
@@ -1272,12 +2081,45 @@ impl PoolGate {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).queues@ == old(self).queues@,
+            forall|q: QueueId| q != new_lessee ==> !final(self).has_open_question_for_spec(q, arena),
+            forall|q: QueueId, qid: u64|
+                (old(self).has_open_question_spec(q, qid)
+                    && !final(self).has_open_question_spec(q, qid))
+                    ==> final(self).has_displaced_question_spec(q, qid),
+            final(self).out.view().len() >= old(self).out.view().len(),
+            final(self).out.view().subrange(0, old(self).out.view().len() as int)
+                == old(self).out.view(),
+            forall|idx: int|
+                old(self).out.view().len() <= idx < final(self).out.view().len() ==> match #[trigger] final(self).out.view()[idx] {
+                    PoolGateOutput::DropQuestionToken { queue, .. } => queue != new_lessee,
+                    _ => false,
+                },
     {
+        let ghost out_before = old(self).out.view();
         let mut i: usize = 0;
         while i < self.open_questions.len()
             invariant
                 self.inv(),
+                self.queues@ == old(self).queues@,
                 0 <= i <= self.open_questions@.len(),
+                forall|k: int|
+                    0 <= k < i ==> {
+                        let e = #[trigger] self.open_questions@[k];
+                        e.queue == new_lessee
+                            || !(e.arena.is_none() || e.arena == Some(arena))
+                    },
+                forall|q: QueueId, qid: u64|
+                    (old(self).has_open_question_spec(q, qid)
+                        && !self.has_open_question_spec(q, qid))
+                        ==> self.has_displaced_question_spec(q, qid),
+                self.out.view().len() >= out_before.len(),
+                self.out.view().subrange(0, out_before.len() as int) == out_before,
+                forall|idx: int|
+                    out_before.len() <= idx < self.out.view().len() ==> match #[trigger] self.out.view()[idx] {
+                        PoolGateOutput::DropQuestionToken { queue, .. } => queue != new_lessee,
+                        _ => false,
+                    },
             decreases self.open_questions@.len() - i,
         {
             let q = self.open_questions[i];
@@ -1286,12 +2128,68 @@ impl PoolGate {
                 Some(a) => a == arena,
             };
             if !queue_id_eq(q.queue, new_lessee) && matches_arena {
+                let ghost before = *self;
+                let ghost prev_open = self.open_questions@;
+                let ghost prev_out = self.out.view();
                 let removed = self.open_questions.remove(i);
+                let ghost after_rm = *self;
+                proof {
+                    assert(!after_rm.has_open_question_spec(removed.queue, removed.question)) by {
+                        if after_rm.has_open_question_spec(removed.queue, removed.question) {
+                            let j = choose|j: int|
+                                0 <= j < after_rm.open_questions@.len()
+                                    && (#[trigger] after_rm.open_questions@[j]).queue
+                                        == removed.queue
+                                    && after_rm.open_questions@[j].question == removed.question;
+                            let orig = if j < i as int { j } else { j + 1 };
+                            assert(prev_open[orig].queue == removed.queue
+                                && prev_open[orig].question == removed.question);
+                            assert(orig != i as int);
+                        }
+                    };
+                }
                 self.insert_displaced_if_not_open(removed.queue, removed.question);
+                let ghost after_ins = *self;
                 self.out.push_back(PoolGateOutput::DropQuestionToken {
                     queue: removed.queue,
                     question: removed.question,
                 });
+                proof {
+                    Self::lemma_same_views(before, after_rm);
+                    Self::lemma_same_views(after_ins, *self);
+                    assert(self.out.view().subrange(0, out_before.len() as int) =~= out_before);
+                    assert forall|idx: int|
+                        out_before.len() <= idx < self.out.view().len() implies match #[trigger] self.out.view()[idx] {
+                            PoolGateOutput::DropQuestionToken { queue, .. } => queue != new_lessee,
+                            _ => false,
+                        } by {
+                        if idx < prev_out.len() {
+                            assert(self.out.view()[idx] == prev_out[idx]);
+                        }
+                    };
+                    assert forall|qq: QueueId, qid: u64|
+                        (old(self).has_open_question_spec(qq, qid)
+                            && !self.has_open_question_spec(qq, qid))
+                            implies self.has_displaced_question_spec(qq, qid) by {
+                        if qq == removed.queue && qid == removed.question {
+                            assert(after_ins.has_displaced_question_spec(qq, qid));
+                        } else if before.has_open_question_spec(qq, qid) {
+                            let j = choose|j: int|
+                                0 <= j < prev_open.len()
+                                    && (#[trigger] prev_open[j]).queue == qq
+                                    && prev_open[j].question == qid;
+                            assert(j != i as int);
+                            let idx = if j < i as int { j } else { j - 1 };
+                            assert(self.open_questions@[idx].queue == qq
+                                && self.open_questions@[idx].question == qid);
+                            assert(self.has_open_question_spec(qq, qid));
+                        } else {
+                            assert(before.has_displaced_question_spec(qq, qid));
+                            assert(after_rm.has_displaced_question_spec(qq, qid));
+                            assert(after_ins.has_displaced_question_spec(qq, qid));
+                        }
+                    };
+                }
             } else {
                 i = i + 1;
             }
@@ -1303,38 +2201,386 @@ impl PoolGate {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).open_questions@ == old(self).open_questions@,
+            final(self).out.view() == old(self).out.view(),
+            forall|q: QueueId|
+                #[trigger] final(self).has_queue_spec(q) <==> restore_has_queue(queues@, q),
+            forall|q: QueueId, qid: u64|
+                #[trigger] final(self).has_displaced_question_spec(q, qid) <==> (
+                    old(self).has_displaced_question_spec(q, qid)
+                        || (!old(self).has_open_question_spec(q, qid)
+                            && displaced_list_has(displaced@, q, qid))
+                ),
     {
+        let ghost orig_queues = queues@;
         self.queues = Vec::new();
         let mut src = queues;
         let mut rev: Vec<QueueRestore> = Vec::new();
         while src.len() > 0
+            invariant
+                forall|q: QueueId|
+                    #[trigger] restore_has_queue(orig_queues, q)
+                        <==> (restore_has_queue(src@, q) || restore_has_queue(rev@, q)),
             decreases src@.len(),
         {
+            let ghost prev_src = src@;
+            let ghost prev_rev = rev@;
             if let Some(item) = src.pop() {
+                let ghost item_q = item.queue;
                 rev.push(item);
+                proof {
+                    assert forall|q: QueueId|
+                        #[trigger] restore_has_queue(orig_queues, q)
+                            <==> (restore_has_queue(src@, q) || restore_has_queue(rev@, q)) by {
+                        assert((restore_has_queue(src@, q) || restore_has_queue(rev@, q))
+                            <==> (restore_has_queue(prev_src, q) || restore_has_queue(prev_rev, q)))
+                        by {
+                            if restore_has_queue(src@, q) {
+                                let i = choose|i: int|
+                                    0 <= i < src@.len() && (#[trigger] src@[i]).queue == q;
+                                assert(prev_src[i].queue == q);
+                            }
+                            if restore_has_queue(rev@, q) {
+                                let i = choose|i: int|
+                                    0 <= i < rev@.len() && (#[trigger] rev@[i]).queue == q;
+                                if i < prev_rev.len() {
+                                    assert(prev_rev[i].queue == q);
+                                } else {
+                                    assert(q == item_q);
+                                    assert(prev_src[prev_src.len() - 1].queue == q);
+                                }
+                            }
+                            if restore_has_queue(prev_src, q) {
+                                let i = choose|i: int|
+                                    0 <= i < prev_src.len() && (#[trigger] prev_src[i]).queue == q;
+                                if i < src@.len() {
+                                    assert(src@[i].queue == q);
+                                } else {
+                                    assert(rev@[prev_rev.len() as int].queue == q);
+                                }
+                            }
+                            if restore_has_queue(prev_rev, q) {
+                                let i = choose|i: int|
+                                    0 <= i < prev_rev.len() && (#[trigger] prev_rev[i]).queue == q;
+                                assert(rev@[i].queue == q);
+                            }
+                        };
+                    };
+                }
             }
         }
         while rev.len() > 0
             invariant
                 self.inv(),
+                self.open_questions@ == old(self).open_questions@,
+                self.displaced_questions@ == old(self).displaced_questions@,
+                self.out.view() == old(self).out.view(),
+                forall|q: QueueId|
+                    #[trigger] restore_has_queue(orig_queues, q)
+                        <==> (self.has_queue_spec(q) || restore_has_queue(rev@, q)),
             decreases rev@.len(),
         {
+            let ghost prev_rev = rev@;
+            let ghost before = *self;
             if let Some(item) = rev.pop() {
+                let ghost item_q = item.queue;
                 let q = Self::build_restored_queue(item);
                 self.upsert_queue(q);
+                proof {
+                    assert forall|q0: QueueId|
+                        #[trigger] restore_has_queue(orig_queues, q0)
+                            <==> (self.has_queue_spec(q0) || restore_has_queue(rev@, q0)) by {
+                        assert((self.has_queue_spec(q0) || restore_has_queue(rev@, q0))
+                            <==> (before.has_queue_spec(q0) || restore_has_queue(prev_rev, q0))) by {
+                            if restore_has_queue(rev@, q0) {
+                                let i = choose|i: int|
+                                    0 <= i < rev@.len() && (#[trigger] rev@[i]).queue == q0;
+                                assert(prev_rev[i].queue == q0);
+                            }
+                            if q0 == item_q {
+                                assert(prev_rev[prev_rev.len() - 1].queue == q0);
+                            }
+                            if restore_has_queue(prev_rev, q0) {
+                                let i = choose|i: int|
+                                    0 <= i < prev_rev.len()
+                                        && (#[trigger] prev_rev[i]).queue == q0;
+                                if i < rev@.len() {
+                                    assert(rev@[i].queue == q0);
+                                } else {
+                                    assert(q0 == item_q);
+                                }
+                            }
+                        };
+                    };
+                }
             }
         }
 
+        let ghost after_q = *self;
+        proof {
+            Self::lemma_same_views(*old(self), after_q);
+        }
         let mut j: usize = 0;
         while j < displaced.len()
             invariant
                 self.inv(),
+                self.queues@ == after_q.queues@,
+                self.open_questions@ == old(self).open_questions@,
+                self.out.view() == old(self).out.view(),
                 0 <= j <= displaced@.len(),
+                forall|q: QueueId, qid: u64|
+                    #[trigger] self.has_displaced_question_spec(q, qid) <==> (
+                        old(self).has_displaced_question_spec(q, qid)
+                            || (!old(self).has_open_question_spec(q, qid)
+                                && displaced_list_has(displaced@.subrange(0, j as int), q, qid))
+                    ),
             decreases displaced@.len() - j,
         {
+            let ghost before = *self;
             let (q, qid) = displaced[j];
             self.insert_displaced_if_not_open(q, qid);
             j = j + 1;
+            proof {
+                Self::lemma_same_views(*old(self), before);
+                assert forall|q0: QueueId, qid0: u64|
+                    #[trigger] self.has_displaced_question_spec(q0, qid0) <==> (
+                        old(self).has_displaced_question_spec(q0, qid0)
+                            || (!old(self).has_open_question_spec(q0, qid0)
+                                && displaced_list_has(displaced@.subrange(0, j as int), q0, qid0))
+                    ) by {
+                    assert(before.has_displaced_question_spec(q0, qid0) <==> (
+                        old(self).has_displaced_question_spec(q0, qid0)
+                            || (!old(self).has_open_question_spec(q0, qid0)
+                                && displaced_list_has(
+                                    displaced@.subrange(0, (j - 1) as int),
+                                    q0,
+                                    qid0,
+                                ))
+                    ));
+                    assert(displaced_list_has(displaced@.subrange(0, j as int), q0, qid0)
+                        <==> (displaced_list_has(
+                            displaced@.subrange(0, (j - 1) as int),
+                            q0,
+                            qid0,
+                        ) || (q0 == q && qid0 == qid))) by {
+                        if displaced_list_has(displaced@.subrange(0, j as int), q0, qid0) {
+                            let i = choose|i: int|
+                                0 <= i < j && (#[trigger] displaced@.subrange(0, j as int)[i])
+                                    == (q0, qid0);
+                            if i < j - 1 {
+                                assert(displaced@.subrange(0, (j - 1) as int)[i] == (q0, qid0));
+                            }
+                        }
+                        if displaced_list_has(displaced@.subrange(0, (j - 1) as int), q0, qid0) {
+                            let i = choose|i: int|
+                                0 <= i < j - 1
+                                    && (#[trigger] displaced@.subrange(0, (j - 1) as int)[i])
+                                        == (q0, qid0);
+                            assert(displaced@.subrange(0, j as int)[i] == (q0, qid0));
+                        } else if q0 == q && qid0 == qid {
+                            assert(displaced@.subrange(0, j as int)[(j - 1) as int] == (q0, qid0));
+                        }
+                    };
+                };
+            }
+        }
+        proof {
+            assert(displaced@.subrange(0, displaced@.len() as int) =~= displaced@);
+            Self::lemma_same_views(after_q, *self);
+        }
+    }
+    fn open_queue(&mut self, queue: QueueId)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            forall|q: QueueId|
+                #[trigger] final(self).has_queue_spec(q) <==> (
+                    old(self).has_queue_spec(q) || q == queue
+                ),
+            forall|q: QueueId, qid: u64|
+                #[trigger] final(self).has_open_question_spec(q, qid)
+                    <==> old(self).has_open_question_spec(q, qid),
+            forall|q: QueueId, qid: u64|
+                #[trigger] final(self).has_displaced_question_spec(q, qid)
+                    <==> old(self).has_displaced_question_spec(q, qid),
+            final(self).out_view_spec() == old(self).out_view_spec(),
+    {
+        let ghost pre = *self;
+        if self.find_queue(queue).is_none() {
+            let ghost prev = self.queues@;
+            self.queues.push(QueueGate::new(queue));
+            proof {
+                Self::lemma_same_views(pre, *self);
+                assert forall|q: QueueId|
+                    self.has_queue_spec(q) <==> (pre.has_queue_spec(q) || q == queue) by {
+                    if self.has_queue_spec(q) {
+                        let j = choose|j: int|
+                            0 <= j < self.queues@.len()
+                                && (#[trigger] self.queues@[j]).queue == q;
+                        if j < prev.len() {
+                            assert(prev[j].queue == q);
+                        }
+                    }
+                    if pre.has_queue_spec(q) {
+                        let j = choose|j: int|
+                            0 <= j < prev.len() && (#[trigger] prev[j]).queue == q;
+                        assert(self.queues@[j].queue == q);
+                    } else if q == queue {
+                        assert(self.queues@[prev.len() as int].queue == q);
+                    }
+                };
+            }
+        } else {
+            proof {
+                assert(pre.has_queue_spec(queue));
+                Self::lemma_same_views(pre, *self);
+            }
+        }
+    }
+
+    fn clear_empty_grow(&mut self, queue: QueueId, pool_id: RequestId)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            forall|q: QueueId|
+                #[trigger] final(self).has_queue_spec(q) <==> old(self).has_queue_spec(q),
+            !final(self).queue_in_flight_contains_spec(queue, pool_id.0),
+            forall|q: QueueId, qid: u64|
+                #[trigger] final(self).has_open_question_spec(q, qid)
+                    <==> old(self).has_open_question_spec(q, qid),
+            forall|q: QueueId, qid: u64|
+                #[trigger] final(self).has_displaced_question_spec(q, qid)
+                    <==> old(self).has_displaced_question_spec(q, qid),
+            final(self).out_view_spec() == old(self).out_view_spec(),
+    {
+        let ghost pre = *self;
+        if let Some(idx) = self.find_queue(queue) {
+            let mut q = self.queues.remove(idx);
+            let _ = q.remove_in_flight(pool_id.0);
+            self.queues.insert(idx, q);
+            proof {
+                Self::lemma_same_views(pre, *self);
+                assert(self.queues@[idx as int].queue == queue);
+                assert(self.has_queue_spec(queue));
+                assert(self.queue_idx_spec(queue) == idx as int);
+                assert(!self.queue_in_flight_contains_spec(queue, pool_id.0));
+                assert forall|q0: QueueId| self.has_queue_spec(q0) <==> pre.has_queue_spec(q0) by {
+                    if self.has_queue_spec(q0) {
+                        let j = choose|j: int|
+                            0 <= j < self.queues@.len()
+                                && (#[trigger] self.queues@[j]).queue == q0;
+                        assert(pre.queues@[j].queue == q0);
+                    }
+                    if pre.has_queue_spec(q0) {
+                        let j = choose|j: int|
+                            0 <= j < pre.queues@.len()
+                                && (#[trigger] pre.queues@[j]).queue == q0;
+                        assert(self.queues@[j].queue == q0);
+                    }
+                };
+            }
+        } else {
+            proof {
+                assert(!self.has_queue_spec(queue));
+                assert(!self.queue_in_flight_contains_spec(queue, pool_id.0));
+                Self::lemma_same_views(pre, *self);
+            }
+        }
+    }
+
+    fn resolve_question(&mut self, queue: QueueId, question: u64)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            forall|q: QueueId|
+                #[trigger] final(self).has_queue_spec(q) <==> old(self).has_queue_spec(q),
+            forall|q: QueueId, qid: u64|
+                #[trigger] final(self).has_open_question_spec(q, qid)
+                    <==> (old(self).has_open_question_spec(q, qid)
+                        && !(q == queue && qid == question)),
+            forall|q: QueueId, qid: u64|
+                #[trigger] final(self).has_displaced_question_spec(q, qid)
+                    <==> (old(self).has_displaced_question_spec(q, qid)
+                        && !(q == queue && qid == question)),
+            final(self).out_view_spec() == old(self).out_view_spec().push(
+                PoolGateOutput::QuestionResolved {
+                    outcome: if old(self).has_open_question_spec(queue, question) {
+                        QuestionOutcome::Live
+                    } else if old(self).has_displaced_question_spec(queue, question) {
+                        QuestionOutcome::Displaced
+                    } else {
+                        QuestionOutcome::Unknown
+                    },
+                },
+            ),
+    {
+        let ghost pre = *self;
+        let removed_open = self.remove_open_question(queue, question);
+        let ghost after_open = *self;
+        let outcome = if removed_open {
+            proof {
+                Self::lemma_same_views(pre, after_open);
+                assert(!pre.has_displaced_question_spec(queue, question)) by {
+                    if pre.has_displaced_question_spec(queue, question) {
+                        let i = choose|i: int|
+                            0 <= i < pre.open_questions@.len()
+                                && (#[trigger] pre.open_questions@[i]).queue == queue
+                                && pre.open_questions@[i].question == question;
+                        let j = choose|j: int|
+                            0 <= j < pre.displaced_questions@.len()
+                                && (#[trigger] pre.displaced_questions@[j]).0 == queue
+                                && pre.displaced_questions@[j].1 == question;
+                        assert(pre.open_questions@[i].queue
+                            == pre.displaced_questions@[j].0);
+                        assert(pre.open_questions@[i].question
+                            == pre.displaced_questions@[j].1);
+                    }
+                };
+            }
+            QuestionOutcome::Live
+        } else {
+            proof {
+                Self::lemma_same_views(pre, after_open);
+            }
+            if self.remove_displaced(queue, question) {
+                proof {
+                    Self::lemma_same_views(after_open, *self);
+                }
+                QuestionOutcome::Displaced
+            } else {
+                proof {
+                    Self::lemma_same_views(after_open, *self);
+                }
+                QuestionOutcome::Unknown
+            }
+        };
+        let ghost before_out = *self;
+        self.out
+            .push_back(PoolGateOutput::QuestionResolved { outcome });
+        proof {
+            Self::lemma_same_views(before_out, *self);
+        }
+    }
+
+    fn reset_questions(&mut self)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            forall|q: QueueId|
+                #[trigger] final(self).has_queue_spec(q) <==> old(self).has_queue_spec(q),
+            forall|q: QueueId, qid: u64| !final(self).has_open_question_spec(q, qid),
+            forall|q: QueueId, qid: u64| !final(self).has_displaced_question_spec(q, qid),
+            final(self).out_view_spec() == old(self).out_view_spec(),
+    {
+        let ghost pre = *self;
+        self.open_questions = Vec::new();
+        self.displaced_questions = Vec::new();
+        proof {
+            Self::lemma_same_views(pre, *self);
         }
     }
 }
@@ -1347,16 +2593,231 @@ impl Machine for PoolGate {
         self.inv_spec()
     }
 
-    open spec fn spec_step(pre: Self, post: Self, _input: Self::Input) -> bool {
-        pre.inv() && post.inv()
+    open spec fn spec_step(pre: Self, post: Self, input: Self::Input) -> bool {
+        &&& pre.inv()
+        &&& post.inv()
+        &&& match input {
+            PoolGateInput::OpenQueue { queue } => {
+                &&& forall|q: QueueId|
+                    post.has_queue_spec(q) <==> (pre.has_queue_spec(q) || q == queue)
+                &&& forall|q: QueueId, qid: u64|
+                    post.has_open_question_spec(q, qid) <==> pre.has_open_question_spec(q, qid)
+                &&& forall|q: QueueId, qid: u64|
+                    post.has_displaced_question_spec(q, qid)
+                        <==> pre.has_displaced_question_spec(q, qid)
+                &&& post.out_view_spec() == pre.out_view_spec()
+            }
+            PoolGateInput::CloseSession { client } => {
+                &&& forall|q: QueueId|
+                    post.has_queue_spec(q) <==> (pre.has_queue_spec(q) && q.0 != client)
+                &&& forall|q: QueueId, qid: u64|
+                    post.has_open_question_spec(q, qid)
+                        <==> (pre.has_open_question_spec(q, qid) && q.0 != client)
+                &&& forall|q: QueueId, qid: u64|
+                    post.has_displaced_question_spec(q, qid)
+                        <==> (pre.has_displaced_question_spec(q, qid) && q.0 != client)
+                &&& post.out_view_spec() == pre.out_view_spec()
+            }
+            PoolGateInput::Submit {
+                queue,
+                lane,
+                engine_id,
+                ..
+            } => {
+                &&& forall|q: QueueId| post.has_queue_spec(q) <==> pre.has_queue_spec(q)
+                &&& forall|q: QueueId, qid: u64|
+                    post.has_open_question_spec(q, qid) <==> pre.has_open_question_spec(q, qid)
+                &&& forall|q: QueueId, qid: u64|
+                    post.has_displaced_question_spec(q, qid)
+                        <==> pre.has_displaced_question_spec(q, qid)
+                &&& (!pre.has_queue_spec(queue) ==> post.out_view_spec() == pre.out_view_spec())
+                &&& (pre.has_queue_spec(queue) ==> {
+                    let last = match lane {
+                        QueueLane::Hot => pre.queue_last_hot_spec(queue),
+                        QueueLane::Cold => pre.queue_last_cold_spec(queue),
+                    };
+                    if engine_id.0 == 0 || engine_id.0 <= last {
+                        post.queue_last_hot_spec(queue) == pre.queue_last_hot_spec(queue)
+                            && post.queue_last_cold_spec(queue) == pre.queue_last_cold_spec(queue)
+                            && post.out_view_spec() == pre.out_view_spec().push(
+                                PoolGateOutput::Refuse {
+                                    queue,
+                                    lane,
+                                    engine_id,
+                                },
+                            )
+                    } else {
+                        (match lane {
+                            QueueLane::Hot => post.queue_last_hot_spec(queue) == engine_id.0
+                                && post.queue_last_cold_spec(queue)
+                                    == pre.queue_last_cold_spec(queue),
+                            QueueLane::Cold => post.queue_last_cold_spec(queue) == engine_id.0
+                                && post.queue_last_hot_spec(queue)
+                                    == pre.queue_last_hot_spec(queue),
+                        })
+                            && ((lane == QueueLane::Hot
+                                && post.queue_deferred_len_spec(queue)
+                                    == pre.queue_deferred_len_spec(queue) + 1
+                                && post.out_view_spec() == pre.out_view_spec())
+                                || (post.out_view_spec().len() == pre.out_view_spec().len() + 1
+                                    && match post.out_view_spec().last() {
+                                        PoolGateOutput::Admit {
+                                            queue: oq,
+                                            lane: ol,
+                                            engine_id: oe,
+                                            pool_id,
+                                            ..
+                                        } => oq == queue
+                                            && ol == lane
+                                            && oe == engine_id
+                                            && pool_id.0 >= engine_id.0
+                                            && pool_id.0 >= pre.queue_next_pool_id_spec(queue)
+                                            && post.queue_in_flight_contains_spec(queue, pool_id.0),
+                                        _ => false,
+                                    }))
+                    }
+                })
+            }
+            PoolGateInput::ReleaseDeferred { queue, .. } => {
+                &&& forall|q: QueueId| post.has_queue_spec(q) <==> pre.has_queue_spec(q)
+                &&& forall|q: QueueId, qid: u64|
+                    post.has_open_question_spec(q, qid) <==> pre.has_open_question_spec(q, qid)
+                &&& forall|q: QueueId, qid: u64|
+                    post.has_displaced_question_spec(q, qid)
+                        <==> pre.has_displaced_question_spec(q, qid)
+                &&& ((post.out_view_spec() == pre.out_view_spec()
+                    && post.queue_deferred_len_spec(queue) == pre.queue_deferred_len_spec(queue))
+                    || (pre.queue_deferred_len_spec(queue) > 0
+                        && post.queue_deferred_len_spec(queue) + 1
+                            == pre.queue_deferred_len_spec(queue)
+                        && post.out_view_spec().len() == pre.out_view_spec().len() + 1
+                        && match post.out_view_spec().last() {
+                            PoolGateOutput::Admit {
+                                queue: oq,
+                                lane: QueueLane::Hot,
+                                pool_id,
+                                ..
+                            } => oq == queue
+                                && post.queue_in_flight_contains_spec(queue, pool_id.0),
+                            _ => false,
+                        }))
+            }
+            PoolGateInput::Complete {
+                queue,
+                pool_id,
+                is_refused,
+                ..
+            } => {
+                &&& forall|q: QueueId| post.has_queue_spec(q) <==> pre.has_queue_spec(q)
+                &&& forall|q: QueueId, qid: u64|
+                    post.has_open_question_spec(q, qid) <==> pre.has_open_question_spec(q, qid)
+                &&& forall|q: QueueId, qid: u64|
+                    post.has_displaced_question_spec(q, qid)
+                        <==> pre.has_displaced_question_spec(q, qid)
+                &&& post.out_view_spec().len() == pre.out_view_spec().len() + 1
+                &&& match post.out_view_spec().last() {
+                    PoolGateOutput::Deliver {
+                        queue: oq,
+                        lane,
+                        wire_id,
+                        finished,
+                    } => oq == queue
+                        && (pool_id.0 == 0 ==> (lane == QueueLane::Hot && wire_id == pool_id
+                            && !finished))
+                        && ((finished && pool_id.0 != 0)
+                            ==> !post.queue_in_flight_contains_spec(queue, pool_id.0))
+                        && ((is_refused && pool_id.0 != 0) ==> finished),
+                    _ => false,
+                }
+            }
+            PoolGateInput::ClearEmptyGrow { queue, pool_id } => {
+                &&& forall|q: QueueId| post.has_queue_spec(q) <==> pre.has_queue_spec(q)
+                &&& !post.queue_in_flight_contains_spec(queue, pool_id.0)
+                &&& forall|q: QueueId, qid: u64|
+                    post.has_open_question_spec(q, qid) <==> pre.has_open_question_spec(q, qid)
+                &&& forall|q: QueueId, qid: u64|
+                    post.has_displaced_question_spec(q, qid)
+                        <==> pre.has_displaced_question_spec(q, qid)
+                &&& post.out_view_spec() == pre.out_view_spec()
+            }
+            PoolGateInput::OpenQuestion {
+                queue,
+                question,
+                ..
+            } => {
+                &&& forall|q: QueueId| post.has_queue_spec(q) <==> pre.has_queue_spec(q)
+                &&& forall|q: QueueId, qid: u64|
+                    post.has_open_question_spec(q, qid) <==> (pre.has_open_question_spec(q, qid)
+                        || (q == queue && qid == question))
+                &&& forall|q: QueueId, qid: u64|
+                    post.has_displaced_question_spec(q, qid)
+                        <==> (pre.has_displaced_question_spec(q, qid)
+                            && !(q == queue && qid == question))
+                &&& post.out_view_spec() == pre.out_view_spec()
+            }
+            PoolGateInput::DisplaceQuestions { new_lessee, arena } => {
+                &&& forall|q: QueueId| post.has_queue_spec(q) <==> pre.has_queue_spec(q)
+                &&& forall|q: QueueId|
+                    q != new_lessee ==> !post.has_open_question_for_spec(q, arena)
+                &&& forall|q: QueueId, qid: u64|
+                    (pre.has_open_question_spec(q, qid) && !post.has_open_question_spec(q, qid))
+                        ==> post.has_displaced_question_spec(q, qid)
+                &&& post.out_view_spec().len() >= pre.out_view_spec().len()
+                &&& post.out_view_spec().subrange(0, pre.out_view_spec().len() as int)
+                    == pre.out_view_spec()
+                &&& forall|idx: int|
+                    pre.out_view_spec().len() <= idx < post.out_view_spec().len() ==> match #[trigger] post.out_view_spec()[idx] {
+                        PoolGateOutput::DropQuestionToken { queue, .. } => queue != new_lessee,
+                        _ => false,
+                    }
+            }
+            PoolGateInput::ResolveQuestion { queue, question } => {
+                let expected = if pre.has_open_question_spec(queue, question) {
+                    QuestionOutcome::Live
+                } else if pre.has_displaced_question_spec(queue, question) {
+                    QuestionOutcome::Displaced
+                } else {
+                    QuestionOutcome::Unknown
+                };
+                &&& forall|q: QueueId| post.has_queue_spec(q) <==> pre.has_queue_spec(q)
+                &&& forall|q: QueueId, qid: u64|
+                    post.has_open_question_spec(q, qid) <==> (pre.has_open_question_spec(q, qid)
+                        && !(q == queue && qid == question))
+                &&& forall|q: QueueId, qid: u64|
+                    post.has_displaced_question_spec(q, qid)
+                        <==> (pre.has_displaced_question_spec(q, qid)
+                            && !(q == queue && qid == question))
+                &&& post.out_view_spec() == pre.out_view_spec().push(
+                    PoolGateOutput::QuestionResolved { outcome: expected },
+                )
+            }
+            PoolGateInput::ResetQuestions => {
+                &&& forall|q: QueueId| post.has_queue_spec(q) <==> pre.has_queue_spec(q)
+                &&& forall|q: QueueId, qid: u64| !post.has_open_question_spec(q, qid)
+                &&& forall|q: QueueId, qid: u64| !post.has_displaced_question_spec(q, qid)
+                &&& post.out_view_spec() == pre.out_view_spec()
+            }
+            PoolGateInput::RestoreQueues { queues, displaced } => {
+                &&& forall|q: QueueId|
+                    post.has_queue_spec(q) <==> restore_has_queue(queues@, q)
+                &&& forall|q: QueueId, qid: u64|
+                    post.has_open_question_spec(q, qid) <==> pre.has_open_question_spec(q, qid)
+                &&& forall|q: QueueId, qid: u64|
+                    post.has_displaced_question_spec(q, qid) <==> (
+                        pre.has_displaced_question_spec(q, qid)
+                            || (!pre.has_open_question_spec(q, qid)
+                                && displaced_list_has(displaced@, q, qid))
+                    )
+                &&& post.out_view_spec() == pre.out_view_spec()
+            }
+        }
     }
 
     fn take(&mut self, input: Self::Input) {
+        let ghost pre = *self;
         match input {
             PoolGateInput::OpenQueue { queue } => {
-                if self.find_queue(queue).is_none() {
-                    self.queues.push(QueueGate::new(queue));
-                }
+                self.open_queue(queue);
             }
             PoolGateInput::CloseSession { client } => {
                 self.close_session(client);
@@ -1368,9 +2829,15 @@ impl Machine for PoolGate {
                 request,
             } => {
                 self.submit_request(queue, lane, engine_id, request);
+                proof {
+                    Self::lemma_same_views(pre, *self);
+                }
             }
             PoolGateInput::ReleaseDeferred { queue, import } => {
                 self.release_deferred(queue, import);
+                proof {
+                    Self::lemma_same_views(pre, *self);
+                }
             }
             PoolGateInput::Complete {
                 queue,
@@ -1388,13 +2855,12 @@ impl Machine for PoolGate {
                     is_copy,
                     default_lane,
                 );
+                proof {
+                    Self::lemma_same_views(pre, *self);
+                }
             }
             PoolGateInput::ClearEmptyGrow { queue, pool_id } => {
-                if let Some(idx) = self.find_queue(queue) {
-                    let mut q = self.queues.remove(idx);
-                    let _ = q.remove_in_flight(pool_id.0);
-                    self.queues.insert(idx, q);
-                }
+                self.clear_empty_grow(queue, pool_id);
             }
             PoolGateInput::OpenQuestion {
                 queue,
@@ -1402,27 +2868,27 @@ impl Machine for PoolGate {
                 arena,
             } => {
                 self.upsert_open_question(queue, question, arena);
+                proof {
+                    Self::lemma_same_views(pre, *self);
+                }
             }
             PoolGateInput::DisplaceQuestions { new_lessee, arena } => {
                 self.displace_questions(new_lessee, arena);
+                proof {
+                    Self::lemma_same_views(pre, *self);
+                }
             }
             PoolGateInput::ResolveQuestion { queue, question } => {
-                let outcome = if self.remove_open_question(queue, question) {
-                    QuestionOutcome::Live
-                } else if self.remove_displaced(queue, question) {
-                    QuestionOutcome::Displaced
-                } else {
-                    QuestionOutcome::Unknown
-                };
-                self.out
-                    .push_back(PoolGateOutput::QuestionResolved { outcome });
+                self.resolve_question(queue, question);
             }
             PoolGateInput::ResetQuestions => {
-                self.open_questions = Vec::new();
-                self.displaced_questions = Vec::new();
+                self.reset_questions();
             }
             PoolGateInput::RestoreQueues { queues, displaced } => {
                 self.restore_queues(queues, displaced);
+                proof {
+                    Self::lemma_same_views(pre, *self);
+                }
             }
         }
     }
