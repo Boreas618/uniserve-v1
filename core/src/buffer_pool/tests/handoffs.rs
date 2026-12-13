@@ -6826,3 +6826,746 @@ fn held_move_ends_and_ticks_stay_o1_under_thousands_of_concurrent_copies() {
         assert!(all_freed.contains(old));
     }
 }
+
+/// Verifies that the O(1) `unheld_imported` index tracks the complete lifecycle of cross-session
+/// imported blocks: held imports (`refs >= 2`) are untouched on `Shortage`, detaching drops a
+/// block from `2 -> 1` into `unheld_imported`, re-retaining via cross-session deduplication
+/// (`1 -> 2`) removes it again, `snapshot -> from_snapshot` rebuilds the exact unheld set, and a
+/// subsequent `Shortage` reclaims only the unheld block without disturbing held ones.
+#[test]
+fn unheld_imported_index_tracks_retain_release_and_snapshot_roundtrip() {
+    use crate::buffer_pool::ClientId;
+    use crate::storage::{Group, Open, Region as OpenRegion, TransportCode, VERSIONS};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let mut pool = BufferPool::new((1_000_000, 1_000_000));
+    let open_session = |tag: &str, epoch: u64, pages: u32, enc: [u8; 32]| Open {
+        oldest: VERSIONS.oldest(),
+        newest: Some(VERSIONS.newest()),
+        epoch,
+        trial: false,
+        regions: vec![
+            OpenRegion {
+                name: format!("kv-{tag}"),
+                tier: Medium::Device,
+                space: format!("dev-{tag}"),
+                unit_bytes: PAGE,
+                part_bytes: PAGE,
+                reserved: 0,
+                units: pages + 1,
+                limit: pages + 1,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            OpenRegion {
+                name: format!("slots-{tag}"),
+                tier: Medium::Device,
+                space: format!("slot-{tag}"),
+                unit_bytes: 8,
+                part_bytes: 8,
+                reserved: 1,
+                units: 16,
+                limit: 17,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+        ],
+        classes: vec![Class {
+            units: 1,
+            host: None,
+            tensors: [0u8; 32],
+            encoding: enc,
+            context: Some(Context::Appended { positions: 64 }),
+            pages: vec![(PAGE, PAGE)],
+        }],
+        trajectory: 0,
+        groups: vec![Group {
+            id: GroupId(0),
+            memory: format!("gpu-{tag}"),
+            slots: 1,
+            regions: vec![vec![0]],
+            receives: Vec::new(),
+            parts: vec![vec![("host".to_owned(), 0)]],
+        }],
+        schedulers: vec![vec![GroupId(0)]],
+    };
+
+    let n1 = pool
+        .admit(1, &open_session("src", 1, 4, [1u8; 32]))
+        .expect("admit src");
+    let n2 = pool
+        .admit(2, &open_session("dst", 2, 3, [2u8; 32]))
+        .expect("admit dst");
+    let (kv1, kv2) = (u32::from(n1[0].0), u32::from(n2[0].0));
+
+    let mut free: BTreeMap<u32, BTreeSet<u64>> = BTreeMap::new();
+    free.insert(kv1, (1..=4u64).map(|p| p * PAGE).collect());
+    free.insert(kv2, (1..=3u64).map(|p| p * PAGE).collect());
+
+    let answer =
+        |pool: &mut BufferPool,
+         free: &mut BTreeMap<u32, BTreeSet<u64>>,
+         freed_out: &mut Vec<((ClientId, u16), Vec<crate::storage::Page>)>| {
+            while let Some(out) = pool.next_asked() {
+                match out {
+                    PoolOutput::Allocate(alloc) => {
+                        let mut offsets = Vec::with_capacity(alloc.demands().len());
+                        let mut all_ok = true;
+                        for (_, d) in alloc.demands() {
+                            if let Some(off) = free.get_mut(&d.arena).and_then(|s| s.pop_first()) {
+                                offsets.push((d.arena, off));
+                            } else {
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                        let reply = if all_ok {
+                            offsets.into_iter().map(|(_, o)| Some(o)).collect()
+                        } else {
+                            for (a, o) in offsets {
+                                free.entry(a).or_default().insert(o);
+                            }
+                            vec![None; alloc.demands().len()]
+                        };
+                        crate::machine::Machine::take(pool, alloc.answer(reply));
+                    }
+                    PoolOutput::Migrate(m) => {
+                        crate::machine::Machine::take(pool, m.answer(Vec::new()));
+                    }
+                    PoolOutput::Move(mv) => {
+                        crate::machine::Machine::take(pool, mv.finished(true, Vec::new()));
+                    }
+                    PoolOutput::Freed { queue, pages } => {
+                        for p in &pages {
+                            free.entry(p.arena).or_default().insert(p.offset);
+                        }
+                        freed_out.push((queue, pages));
+                    }
+                    _ => {}
+                }
+            }
+        };
+
+    let q1 = (1u32, 0u16);
+    let q2 = (2u32, 0u16);
+    let mut seq = 0u64;
+    let ask = |pool: &mut BufferPool,
+               free: &mut BTreeMap<u32, BTreeSet<u64>>,
+               seq: &mut u64,
+               q: (ClientId, u16),
+               req: Request| {
+        *seq += 1;
+        let rid = RequestId(*seq);
+        pool.take(q, rid, req);
+        let mut freed_out = Vec::new();
+        answer(pool, free, &mut freed_out);
+        let mut out = Vec::new();
+        while let Some((cq, crid, comp)) = pool.next_completion() {
+            out.push((cq, crid, comp));
+        }
+        (rid, out, freed_out)
+    };
+
+    // Session 1 commits and lends 3 blocks (positions 0, 1, 2).
+    let _ = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q1,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    let _ = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q1,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, 192)])],
+        },
+    );
+    for at in 0..3u32 {
+        let _ = ask(
+            &mut pool,
+            &mut free,
+            &mut seq,
+            q1,
+            Request::Commit {
+                owner: OwnerId(1),
+                class: 0,
+                at,
+                key: key(80 + at as u8),
+                tokens: 64,
+                after: Vec::new(),
+            },
+        );
+    }
+    let _ = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q1,
+        Request::Lend {
+            owner: OwnerId(1),
+            lease: 100_000,
+            after: Vec::new(),
+        },
+    );
+
+    // Session 2 owner 10 imports all 3 blocks (fills 3/3 pages of kv2; all refs == 2).
+    let _ = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q2,
+        Request::Attach {
+            owner: OwnerId(10),
+            group: GroupId(0),
+        },
+    );
+    let (imp10, _, _) = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q2,
+        Request::Import {
+            owner: OwnerId(10),
+            tables: vec![(0, 0, 3)],
+            lender: Lender {
+                endpoint: None,
+                session: 1,
+                owner: OwnerId(1),
+            },
+            follow: false,
+            transport: TransportCode(0),
+            trace: 0,
+        },
+    );
+    assert_eq!(pool.next_started(), Some((q2, imp10)));
+    pool.ended((q2, imp10), true);
+    let mut ignored = Vec::new();
+    answer(&mut pool, &mut free, &mut ignored);
+    while pool.next_completion().is_some() {}
+    assert!(free[&kv2].is_empty(), "all 3 pages of kv2 should be held");
+
+    // Owner 11 deduplicates position 0 (refs rises 2 -> 3, zero new pages needed).
+    let _ = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q2,
+        Request::Attach {
+            owner: OwnerId(11),
+            group: GroupId(0),
+        },
+    );
+    let (_, comps11, _) = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q2,
+        Request::Import {
+            owner: OwnerId(11),
+            tables: vec![(0, 0, 1)],
+            lender: Lender {
+                endpoint: None,
+                session: 1,
+                owner: OwnerId(1),
+            },
+            follow: false,
+            transport: TransportCode(0),
+            trace: 0,
+        },
+    );
+    assert!(
+        comps11
+            .iter()
+            .any(|(_, _, c)| matches!(c, Completion::Imported { .. })),
+        "dedup hit for pos 0 should complete immediately: {comps11:?}"
+    );
+    // Zero-page same-host dedup import returns owner 1's standing lend; attach owner 2 pinning
+    // the exact same 3 cached blocks (`key(80..83)`) and lend it so owner 13 can later re-retain
+    // pos 1 via cross-session deduplication.
+    let _ = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q1,
+        Request::Attach {
+            owner: OwnerId(2),
+            group: GroupId(0),
+        },
+    );
+    let (_, pin2, _) = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q1,
+        Request::Pin {
+            owner: OwnerId(2),
+            class: 0,
+            at: 0,
+            keys: vec![key(80), key(81), key(82)],
+        },
+    );
+    assert!(
+        pin2.iter()
+            .any(|(_, _, c)| matches!(c, Completion::Pinned { .. })),
+        "owner 2 should pin the exact same 3 cached blocks: {pin2:?}"
+    );
+    let _ = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q1,
+        Request::Lend {
+            owner: OwnerId(2),
+            lease: 100_000,
+            after: Vec::new(),
+        },
+    );
+
+    // Shortage while all 3 blocks are held: zero pages may be freed.
+    let _ = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q2,
+        Request::Attach {
+            owner: OwnerId(12),
+            group: GroupId(0),
+        },
+    );
+    let (_, comps_short0, freed_short0) = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q2,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(12), vec![(0, 64)])],
+        },
+    );
+    assert!(
+        comps_short0
+            .iter()
+            .any(|(_, _, c)| matches!(c, Completion::Shortage { .. })),
+        "expected Shortage while all 3 imported blocks are held"
+    );
+    assert!(
+        freed_short0.is_empty() && free[&kv2].is_empty(),
+        "no held imported block may be evicted"
+    );
+
+    // Detach owner 10: pos 0 stays held by owner 11 (refs 3 -> 2); pos 1 & 2 drop to refs == 1.
+    let _ = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q2,
+        Request::Detach {
+            owner: OwnerId(10),
+            after: Vec::new(),
+        },
+    );
+    assert!(
+        free[&kv2].is_empty(),
+        "imported_sources keeps unheld blocks until shortage"
+    );
+
+    // Re-retain pos 1 via owner 13 (refs rises 1 -> 2, leaving unheld_imported).
+    let _ = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q2,
+        Request::Attach {
+            owner: OwnerId(13),
+            group: GroupId(0),
+        },
+    );
+    let (_, comps13, _) = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q2,
+        Request::Import {
+            owner: OwnerId(13),
+            tables: vec![(0, 1, 1)],
+            lender: Lender {
+                endpoint: None,
+                session: 1,
+                owner: OwnerId(2),
+            },
+            follow: false,
+            transport: TransportCode(0),
+            trace: 0,
+        },
+    );
+    assert!(
+        comps13
+            .iter()
+            .any(|(_, _, c)| matches!(c, Completion::Imported { .. })),
+        "dedup hit for pos 1 should re-retain block without allocating: comps13={comps13:?}"
+    );
+
+    // Roundtrip snapshot -> from_snapshot to verify rebuild_read_sets restores unheld_imported.
+    let snap = pool.snapshot().expect("snapshot");
+    pool = BufferPool::from_snapshot(snap).expect("from_snapshot");
+
+    // Trigger Shortage: ONLY pos 2 (refs == 1) may be freed (delivered atomically inside
+    // `Completion::Shortage { rollback_pages }`); pos 0 (owner 11) and pos 1 (owner 13) stay held.
+    let (_, comps_short1, freed_short1) = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q2,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 2,
+            items: vec![(OwnerId(12), vec![(0, 64)])],
+        },
+    );
+    let rollback_count: usize = comps_short1
+        .iter()
+        .filter_map(|(_, _, c)| match c {
+            Completion::Shortage { rollback_pages, .. } => Some(rollback_pages.len()),
+            _ => None,
+        })
+        .sum();
+    let extra_freed: usize = freed_short1.iter().map(|(_, ps)| ps.len()).sum();
+    assert_eq!(
+        rollback_count + extra_freed,
+        1,
+        "exactly the one unheld imported block (pos 2) must be reclaimed after restore: comps={comps_short1:?} freed={freed_short1:?}"
+    );
+    assert_eq!(
+        pool.imported_sources_for(2),
+        2,
+        "held pos 0 and re-retained pos 1 must remain in imported_sources"
+    );
+}
+
+/// Regression test for `#832`/`#833`: repeated `Shortage` notifications while thousands of
+/// cross-session imported blocks are held (`refs >= 2`) must remain O(1) per shortage (zero scan
+/// of held `imported_sources` entries), and releasing a subset must immediately make only those
+/// blocks reclaimable on the next shortage.
+#[test]
+fn shortage_stays_o1_with_thousands_of_held_imported_blocks() {
+    use crate::buffer_pool::ClientId;
+    use crate::storage::{Group, Open, Region as OpenRegion, TransportCode, VERSIONS};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    const HELD_BLOCKS: u32 = 1_000;
+    const RELEASED_BLOCKS: u32 = 10;
+    const SHORTAGES: usize = 2_000;
+
+    let mut pool = BufferPool::new((1_000_000, 1_000_000));
+    let open_session = |tag: &str, epoch: u64, pages: u32, enc: [u8; 32]| Open {
+        oldest: VERSIONS.oldest(),
+        newest: Some(VERSIONS.newest()),
+        epoch,
+        trial: false,
+        regions: vec![
+            OpenRegion {
+                name: format!("kv-{tag}"),
+                tier: Medium::Device,
+                space: format!("dev-{tag}"),
+                unit_bytes: PAGE,
+                part_bytes: PAGE,
+                reserved: 0,
+                units: pages + 1,
+                limit: pages + 1,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            OpenRegion {
+                name: format!("slots-{tag}"),
+                tier: Medium::Device,
+                space: format!("slot-{tag}"),
+                unit_bytes: 8,
+                part_bytes: 8,
+                reserved: 1,
+                units: 16,
+                limit: 17,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+        ],
+        classes: vec![Class {
+            units: 1,
+            host: None,
+            tensors: [0u8; 32],
+            encoding: enc,
+            context: Some(Context::Appended { positions: 64 }),
+            pages: vec![(PAGE, PAGE)],
+        }],
+        trajectory: 0,
+        groups: vec![Group {
+            id: GroupId(0),
+            memory: format!("gpu-{tag}"),
+            slots: 1,
+            regions: vec![vec![0]],
+            receives: Vec::new(),
+            parts: vec![vec![("host".to_owned(), 0)]],
+        }],
+        schedulers: vec![vec![GroupId(0)]],
+    };
+
+    let n1 = pool
+        .admit(1, &open_session("src", 1, HELD_BLOCKS + 1, [1u8; 32]))
+        .expect("admit src");
+    let n2 = pool
+        .admit(2, &open_session("dst", 2, HELD_BLOCKS, [2u8; 32]))
+        .expect("admit dst");
+    let (kv1, kv2) = (u32::from(n1[0].0), u32::from(n2[0].0));
+
+    let mut free: BTreeMap<u32, BTreeSet<u64>> = BTreeMap::new();
+    free.insert(
+        kv1,
+        (1..=u64::from(HELD_BLOCKS + 1)).map(|p| p * PAGE).collect(),
+    );
+    free.insert(
+        kv2,
+        (1..=u64::from(HELD_BLOCKS)).map(|p| p * PAGE).collect(),
+    );
+
+    let answer =
+        |pool: &mut BufferPool,
+         free: &mut BTreeMap<u32, BTreeSet<u64>>,
+         freed_out: &mut Vec<((ClientId, u16), Vec<crate::storage::Page>)>| {
+            while let Some(out) = pool.next_asked() {
+                match out {
+                    PoolOutput::Allocate(alloc) => {
+                        let mut offsets = Vec::with_capacity(alloc.demands().len());
+                        let mut all_ok = true;
+                        for (_, d) in alloc.demands() {
+                            if let Some(off) = free.get_mut(&d.arena).and_then(|s| s.pop_first()) {
+                                offsets.push((d.arena, off));
+                            } else {
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                        let reply = if all_ok {
+                            offsets.into_iter().map(|(_, o)| Some(o)).collect()
+                        } else {
+                            for (a, o) in offsets {
+                                free.entry(a).or_default().insert(o);
+                            }
+                            vec![None; alloc.demands().len()]
+                        };
+                        crate::machine::Machine::take(pool, alloc.answer(reply));
+                    }
+                    PoolOutput::Migrate(m) => {
+                        crate::machine::Machine::take(pool, m.answer(Vec::new()));
+                    }
+                    PoolOutput::Move(mv) => {
+                        crate::machine::Machine::take(pool, mv.finished(true, Vec::new()));
+                    }
+                    PoolOutput::Freed { queue, pages } => {
+                        for p in &pages {
+                            free.entry(p.arena).or_default().insert(p.offset);
+                        }
+                        freed_out.push((queue, pages));
+                    }
+                    _ => {}
+                }
+            }
+        };
+
+    let q1 = (1u32, 0u16);
+    let q2 = (2u32, 0u16);
+    let mut seq = 0u64;
+    let ask = |pool: &mut BufferPool,
+               free: &mut BTreeMap<u32, BTreeSet<u64>>,
+               seq: &mut u64,
+               q: (ClientId, u16),
+               req: Request| {
+        *seq += 1;
+        let rid = RequestId(*seq);
+        pool.take(q, rid, req);
+        let mut freed_out = Vec::new();
+        answer(pool, free, &mut freed_out);
+        let mut out = Vec::new();
+        while let Some((cq, crid, comp)) = pool.next_completion() {
+            out.push((cq, crid, comp));
+        }
+        (rid, out, freed_out)
+    };
+
+    // Session 1 commits and lends 1,000 blocks.
+    let _ = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q1,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    let _ = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q1,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, HELD_BLOCKS * 64)])],
+        },
+    );
+    for at in 0..HELD_BLOCKS {
+        let mut kbytes = [0u8; 32];
+        kbytes[..4].copy_from_slice(&at.to_le_bytes());
+        let _ = ask(
+            &mut pool,
+            &mut free,
+            &mut seq,
+            q1,
+            Request::Commit {
+                owner: OwnerId(1),
+                class: 0,
+                at,
+                key: crate::key::Key(kbytes),
+                tokens: 64,
+                after: Vec::new(),
+            },
+        );
+    }
+    let _ = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q1,
+        Request::Lend {
+            owner: OwnerId(1),
+            lease: 1_000_000,
+            after: Vec::new(),
+        },
+    );
+
+    // Session 2 imports RELEASED_BLOCKS into owner 10 and the remaining 990 blocks into owner 11.
+    for (owner_id, start, count) in [
+        (10u64, 0u32, RELEASED_BLOCKS),
+        (11u64, RELEASED_BLOCKS, HELD_BLOCKS - RELEASED_BLOCKS),
+    ] {
+        let _ = ask(
+            &mut pool,
+            &mut free,
+            &mut seq,
+            q2,
+            Request::Attach {
+                owner: OwnerId(owner_id),
+                group: GroupId(0),
+            },
+        );
+        let (imp_id, _, _) = ask(
+            &mut pool,
+            &mut free,
+            &mut seq,
+            q2,
+            Request::Import {
+                owner: OwnerId(owner_id),
+                tables: vec![(0, start, count)],
+                lender: Lender {
+                    endpoint: None,
+                    session: 1,
+                    owner: OwnerId(1),
+                },
+                follow: false,
+                transport: TransportCode(0),
+                trace: 0,
+            },
+        );
+        assert_eq!(pool.next_started(), Some((q2, imp_id)));
+        pool.ended((q2, imp_id), true);
+        let mut ignored = Vec::new();
+        answer(&mut pool, &mut free, &mut ignored);
+        while pool.next_completion().is_some() {}
+    }
+    assert!(
+        free[&kv2].is_empty(),
+        "all {HELD_BLOCKS} pages of kv2 should be held"
+    );
+
+    // Fire 2,000 Shortages while all 1,000 imported blocks are held (refs == 2):
+    // every Shortage hits evict_client_imported_in_region in O(1) and frees 0 pages.
+    let _ = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q2,
+        Request::Attach {
+            owner: OwnerId(12),
+            group: GroupId(0),
+        },
+    );
+    for s in 0..SHORTAGES {
+        let (_, comps, freed) = ask(
+            &mut pool,
+            &mut free,
+            &mut seq,
+            q2,
+            Request::Grow {
+                group: GroupId(0),
+                stamp: s as u64 + 1,
+                items: vec![(OwnerId(12), vec![(0, 64)])],
+            },
+        );
+        assert!(
+            comps
+                .iter()
+                .any(|(_, _, c)| matches!(c, Completion::Shortage { .. }))
+        );
+        assert!(freed.is_empty());
+    }
+
+    // Detach owner 10 (dropping its 10 imported blocks from refs 2 -> 1); the next Shortage must
+    // reclaim all 10 unheld pages while keeping the remaining 990 held blocks untouched.
+    let _ = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q2,
+        Request::Detach {
+            owner: OwnerId(10),
+            after: Vec::new(),
+        },
+    );
+    let (_, comps, freed) = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q2,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: SHORTAGES as u64 + 2,
+            items: vec![(OwnerId(12), vec![(0, 64)])],
+        },
+    );
+    let rollback_count: usize = comps
+        .iter()
+        .filter_map(|(_, _, c)| match c {
+            Completion::Shortage { rollback_pages, .. } => Some(rollback_pages.len()),
+            _ => None,
+        })
+        .sum();
+    let extra_freed: usize = freed.iter().map(|(_, ps)| ps.len()).sum();
+    assert_eq!(
+        rollback_count + extra_freed,
+        RELEASED_BLOCKS as usize,
+        "all {RELEASED_BLOCKS} unheld imported blocks must be reclaimed on shortage: comps={comps:?}"
+    );
+    assert_eq!(
+        pool.imported_sources_for(2),
+        (HELD_BLOCKS - RELEASED_BLOCKS) as usize,
+        "remaining held imported blocks must stay intact"
+    );
+}

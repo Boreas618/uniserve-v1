@@ -2705,30 +2705,6 @@ impl BufferPool {
         let imports = pairs_into_map(raw_imports);
         let imported_sources = pairs_into_map(raw_imported_sources);
         let imported_by_block = build_imported_by_block(&imported_sources)?;
-        let mut imported_by_client_region: DenseMap<(ClientId, u8), Vec<ImportSourceKey>> = DenseMap::new();
-        let mut ic_i: usize = 0;
-        while ic_i < imported_sources.len()
-            invariant
-                imported_sources.wf(),
-                imported_by_client_region.wf(),
-                0 <= ic_i <= imported_sources.keys_spec().len(),
-            decreases imported_sources.keys_spec().len() - ic_i,
-        {
-            let ik = *imported_sources.key_at(ic_i);
-            let ibid = *imported_sources.val_at(ic_i);
-            if ibid < blocks.len() {
-                if let Some(b) = &blocks[ibid] {
-                    let bkey = (ik.client, b.region());
-                    let mut list = match imported_by_client_region.remove(&bkey) {
-                        Some(v) => v,
-                        None => Vec::new(),
-                    };
-                    list.push(ik);
-                    let _ = imported_by_client_region.insert(bkey, list);
-                }
-            }
-            ic_i = ic_i + 1;
-        }
         let borrows = pairs_into_map(raw_borrows);
         let follows = pairs_into_map(raw_follows);
         let peer_follows = pairs_into_map(raw_peer_follows);
@@ -2909,7 +2885,6 @@ impl BufferPool {
                 imports,
                 imported_sources,
                 imported_by_block,
-                imported_by_client_region,
                 borrows,
                 follows,
                 peer_follows,
@@ -3109,20 +3084,83 @@ impl BufferPool {
             bi = bi + 1;
         }
 
-        self.read_sets = super::ReadSets {
+        let mut read_sets = super::ReadSets {
             copy_counts: copy_read_sets,
             copy_overflowed,
             borrow_counts: borrow_read_sets,
             borrow_overflowed,
             held_end_sets: DenseMap::new(),
             held_ends_recheck: self.paging.held_ends.len() > 0,
+            unheld_imported: DenseMap::new(),
         };
+        proof {
+            self.handoffs.imported_sources.lemma_wf_lens();
+        }
+        let in_len = self.handoffs.imported_sources.len();
+        let mut ii: usize = 0;
+        while ii < in_len
+            invariant
+                self.handoffs.imported_sources.wf(),
+                in_len == self.handoffs.imported_sources.keys_spec().len(),
+                in_len == self.handoffs.imported_sources.vals_spec().len(),
+                0 <= ii <= in_len,
+                read_sets.copy_counts == copy_read_sets,
+                read_sets.copy_overflowed == copy_overflowed,
+                read_sets.borrow_counts == borrow_read_sets,
+                read_sets.borrow_overflowed == borrow_overflowed,
+                read_sets.held_end_sets.wf(),
+                read_sets.held_end_sets.dom_spec() =~= Set::empty(),
+                read_sets.held_ends_recheck == (self.paging.held_ends@.len() > 0),
+                super::unheld_imported_map_wf(read_sets.unheld_imported),
+                forall|j: int| 0 <= j < ii ==> {
+                    let k = #[trigger] self.handoffs.imported_sources.keys_spec()[j];
+                    let bid = self.handoffs.imported_sources.vals_spec()[j];
+                    ((bid as int) < self.store.blocks@.len()
+                        && self.store.blocks@[bid as int].is_some()
+                        && self.store.blocks@[bid as int].unwrap().refs == 1)
+                        ==> super::unheld_imported_has(
+                            read_sets.unheld_imported,
+                            (k.client, self.store.blocks@[bid as int].unwrap().region_spec()),
+                            k,
+                        )
+                },
+            decreases in_len - ii,
+        {
+            let ik = *self.handoffs.imported_sources.key_at(ii);
+            let ibid = *self.handoffs.imported_sources.val_at(ii);
+            if self.store.refs(ibid) == 1 {
+                let reg = self.store.region(ibid);
+                read_sets.unheld_imported_add((ik.client, reg), ik);
+            }
+            ii = ii + 1;
+        }
+        self.read_sets = read_sets;
         proof {
             assert(self.workload.copies.vals_spec().subrange(0, cn as int) =~= self.workload.copies.vals_spec());
             assert(self.handoffs.borrows.vals_spec().subrange(0, bn as int) =~= self.handoffs.borrows.vals_spec());
             reveal(super::read_sets_inv_fields);
             reveal(super::read_sets_sound);
             reveal(super::held_ends_sound);
+            reveal(super::unheld_imported_sound);
+            assert forall|k: ImportSourceKey|
+                #[trigger] self.handoffs.imported_sources.dom_spec().contains(k)
+            implies {
+                let bid = self.handoffs.imported_sources.map_view()[k];
+                ((bid as int) < self.store.blocks@.len()
+                    && self.store.blocks@[bid as int].is_some()
+                    && self.store.blocks@[bid as int].unwrap().refs == 1)
+                    ==> super::unheld_imported_has(
+                        self.read_sets.unheld_imported,
+                        (k.client, self.store.blocks@[bid as int].unwrap().region_spec()),
+                        k,
+                    )
+            } by {
+                let j = choose|j: int|
+                    0 <= j < in_len && self.handoffs.imported_sources.keys_spec()[j] == k;
+                self.handoffs.imported_sources.lemma_map_view_at(j);
+                assert(self.handoffs.imported_sources.vals_spec()[j]
+                    == self.handoffs.imported_sources.map_view()[k]);
+            };
             lemma_same_state(*old(self), *self);
         }
     }
