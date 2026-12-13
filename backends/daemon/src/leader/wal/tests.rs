@@ -1361,7 +1361,7 @@ async fn a_request_taken_over_without_its_record_fails_on_a_migratable_end() {
     let stream = client.take_over(RequestId(5), 0).unwrap();
     let migrator = Migrator::new(Arc::new(AdmissionGate::new()), 0, None);
     let mut events = migrator
-        .take_over(Some(stream), 0, None, &Continuity::default())
+        .take_over(Some(stream), 0, None, &RequestCheckpoint::default())
         .unwrap();
     assert!(matches!(events.recv().await, Some(Event::Error { .. })));
 }
@@ -1454,7 +1454,7 @@ async fn a_request_taken_over_with_its_record_migrates_from_it() {
             Some(stream),
             1,
             Some(Request::Generation(Box::new(record))),
-            &Continuity::default(),
+            &RequestCheckpoint::default(),
         )
         .unwrap();
     let (next, next_engine) = scripted_client(2, |_| vec![finished(2)]);
@@ -1766,7 +1766,7 @@ async fn a_takeover_on_a_replica_not_served_asks_no_other_engine() {
         RequestId(1),
         0,
         None,
-        &crate::leader::wal::Continuity::default(),
+        &crate::leader::wal::RequestCheckpoint::default(),
     );
     let Err(error) = refused else {
         panic!("a takeover on replica 1 of one replica went on");
@@ -2080,7 +2080,7 @@ async fn wal_terminates_stream_after_untrusted_trial_token_and_records_replay() 
 }
 
 /// `RecoveryCursor` (last emitted epoch and untrusted trial epoch) crosses a daemon `exec` inside
-/// `Continuity`: dropping the old handed-over stream does not evict the taken-over WAL entry, and
+/// `RequestCheckpoint`: dropping the old handed-over stream does not evict the taken-over WAL entry, and
 /// untrusted rollback after the upgrade still terminates a stream that emitted a trial token
 /// before the upgrade.
 #[tokio::test]

@@ -18,7 +18,7 @@ use proto::request::Event;
 use serde::{Deserialize, Serialize};
 
 use crate::leader::replica::Replica;
-use crate::leader::wal::{Continuity, RequestEvents, Step};
+use crate::leader::wal::{RequestCheckpoint, RequestEvents, Step};
 use crate::observation::record;
 
 /// The engine streams of one response, in choice order.
@@ -54,7 +54,7 @@ pub(crate) struct ChoiceSnapshot {
     pub(crate) ended: bool,
     /// What the choice's events carry across the exec beside its stream and record.
     #[serde(default)]
-    pub(crate) continuity: Continuity,
+    pub(crate) continuity: RequestCheckpoint,
 }
 
 impl ChoiceSnapshot {
@@ -77,10 +77,10 @@ impl ChoiceSnapshot {
             consumed: 0,
             record: Some(record),
             ended: false,
-            continuity: Continuity {
+            continuity: RequestCheckpoint {
                 migratable: Some(prost::Message::encode_to_vec(&drain)),
                 scheduled: Some(false),
-                ..Continuity::default()
+                ..RequestCheckpoint::default()
             },
         }
     }

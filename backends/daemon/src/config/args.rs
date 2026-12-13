@@ -14,9 +14,9 @@ use super::Config;
 /// The configuration paths a package's options state: every table and option it names,
 /// rather than leaves at its default.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Stated(BTreeSet<String>);
+pub struct ExplicitKeys(BTreeSet<String>);
 
-impl Stated {
+impl ExplicitKeys {
     /// Collects the paths of every key of `tree`, tables and options alike.
     fn of(tree: &Table) -> Self {
         fn collect(table: &Table, prefix: &str, paths: &mut BTreeSet<String>) {
@@ -43,7 +43,7 @@ impl Stated {
         self.0.iter().cloned().collect()
     }
 
-    /// The statement of `paths`, as [`Stated::paths`] gave them.
+    /// The statement of `paths`, as [`ExplicitKeys::paths`] gave them.
     pub fn from_paths(paths: Vec<String>) -> Self {
         Self(paths.into_iter().collect())
     }
@@ -76,7 +76,7 @@ fn invalid_option(path: &str, cause: toml::de::Error) -> anyhow::Error {
 ///
 /// Fails when `text` is not TOML, or names an unknown option or a value its option does not
 /// take; the message names the option's path.
-pub fn parse(text: &str) -> anyhow::Result<(Config, Stated)> {
+pub fn parse(text: &str) -> anyhow::Result<(Config, ExplicitKeys)> {
     let tree = text.parse::<Table>().context("parsing the options")?;
     parse_table(tree)
 }
@@ -95,8 +95,8 @@ const REMOVED_OPTIONS: [(&str, &str); 1] = [(
 ///
 /// Fails when `tree` names an unknown or a removed option ([`REMOVED_OPTIONS`]) or a value its
 /// option does not take; the message names the option's path.
-pub fn parse_table(tree: Table) -> anyhow::Result<(Config, Stated)> {
-    let stated = Stated::of(&tree);
+pub fn parse_table(tree: Table) -> anyhow::Result<(Config, ExplicitKeys)> {
+    let stated = ExplicitKeys::of(&tree);
     if let Some((path, instead)) = REMOVED_OPTIONS
         .iter()
         .find(|(path, _)| stated.contains(path))
@@ -128,7 +128,7 @@ pub fn parse_printed(text: &str) -> anyhow::Result<Config> {
 
 /// The configuration as a package's table of options: its non-default options, which read back
 /// as the same configuration. Defaults stay unstated, so the options of another model family and
-/// of another rank layout are not read as stated ([`Stated`]).
+/// of another rank layout are not read as stated ([`ExplicitKeys`]).
 ///
 /// # Errors
 ///

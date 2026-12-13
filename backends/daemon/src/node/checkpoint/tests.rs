@@ -281,7 +281,7 @@ fn format_v8_rejects_v7_switchover_and_missing_previous_build() {
 
 #[test]
 fn stream_snapshot_roundtrips_single_and_multi_choice_uniformly() {
-    use crate::leader::wal::{Continuity, RecoveryCursor};
+    use crate::leader::wal::{RecoveryCursor, RequestCheckpoint};
     use crate::node::choices::ChoiceSnapshot;
 
     let single = StreamSnapshot {
@@ -297,14 +297,14 @@ fn stream_snapshot_roundtrips_single_and_multi_choice_uniformly() {
             consumed: 5,
             record: Some(b"rec-0".to_vec()),
             ended: false,
-            continuity: Continuity {
+            continuity: RequestCheckpoint {
                 scheduled: Some(true),
                 recovery: Some(RecoveryCursor {
                     highest_emitted_epoch: Some(2),
                     untrusted_epoch: Some(2),
                     terminated_reason: None,
                 }),
-                ..Continuity::default()
+                ..RequestCheckpoint::default()
             },
         }],
     };
@@ -347,9 +347,9 @@ fn stream_snapshot_roundtrips_single_and_multi_choice_uniformly() {
                 consumed: 12,
                 record: Some(b"rec-1".to_vec()),
                 ended: false,
-                continuity: Continuity {
+                continuity: RequestCheckpoint {
                     counted: 1,
-                    ..Continuity::default()
+                    ..RequestCheckpoint::default()
                 },
             },
         ],

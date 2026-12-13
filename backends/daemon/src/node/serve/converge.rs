@@ -453,14 +453,14 @@ impl Node {
         };
 
         match outcome {
-            crate::supervision::SwitchoverOutcome::Refused(reason) => {
+            crate::supervision::SwitchoverDecision::Refused(reason) => {
                 // `Leadership.tla::Resume`: target confirmed it did not take `number`.
                 let revisions = Arc::clone(&self.revisions);
                 let _ = revised(move || revisions.clear_switching()).await;
                 drop(guards);
                 rollback(reason).await
             }
-            crate::supervision::SwitchoverOutcome::Taken {
+            crate::supervision::SwitchoverDecision::Taken {
                 requests,
                 process,
                 join,

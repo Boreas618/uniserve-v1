@@ -23,7 +23,7 @@ use super::standby::{
     Action, Input as StandbyInput, RunningProcess, StandbyOptions, StandbyRoom, Standbys, Storage,
     drive as drive_standbys, rooms, storage_policy,
 };
-use super::wal::{Continuity, Migrator, Next, RequestEvents, Router, Wal};
+use super::wal::{Migrator, Next, RequestCheckpoint, RequestEvents, Router, Wal};
 use crate::config::Config;
 use crate::engine::client::{
     EngineClient, EngineOp, EngineReply, EngineState, Program, StateSeeds, SubmitError,
@@ -1075,7 +1075,7 @@ impl Replica {
         engine_request: proto::request::RequestId,
         consumed: u64,
         record: Option<Request>,
-        continuity: &Continuity,
+        continuity: &RequestCheckpoint,
     ) -> Result<RequestEvents, SubmitError> {
         if let Some(Request::Generation(ref generation)) = record
             && generation.sampling.requires_sampled_step()

@@ -30,7 +30,7 @@ pub(crate) use supervisor::{PreviousImage, STOP_BOUND};
 
 pub(crate) use service::{
     IncomingSwitchover, LeaseRenewer, Local, MemberExecReport, MemberState, Negotiated,
-    ServiceSnapshot, SwitchoverOutcome, SwitchoverTarget,
+    ServiceSnapshot, SwitchoverDecision, SwitchoverTarget,
 };
 
 /// How a member daemon's service ended: stopped cleanly, received a planned leader switchover,
@@ -910,7 +910,7 @@ impl Daemon {
         target: &str,
         revision: u64,
         state: Vec<u8>,
-    ) -> anyhow::Result<SwitchoverOutcome> {
+    ) -> anyhow::Result<SwitchoverDecision> {
         let switchover = self
             .switchover
             .as_ref()
@@ -1504,10 +1504,10 @@ pub(super) fn join_endpoint(
         .and_then(|revs| revs.switchover_answer().ok().flatten());
     let (handover_revision, handover_taken, handover_refused) = match answer {
         Some(answer) => match answer.outcome {
-            crate::package::revision::SwitchoverOutcome::Taken => {
+            crate::package::revision::SwitchoverDecision::Taken => {
                 (answer.revision, true, String::new())
             }
-            crate::package::revision::SwitchoverOutcome::Refused { reason } => {
+            crate::package::revision::SwitchoverDecision::Refused { reason } => {
                 (answer.revision, false, reason)
             }
         },

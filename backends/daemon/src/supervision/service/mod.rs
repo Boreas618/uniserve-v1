@@ -690,13 +690,13 @@ impl Joins {
                         .and_then(|revs| revs.switchover_answer().ok().flatten());
                     match answer {
                         Some(answer) if answer.revision == query.revision => match answer.outcome {
-                            crate::package::revision::SwitchoverOutcome::Taken => HandoverStatus {
+                            crate::package::revision::SwitchoverDecision::Taken => HandoverStatus {
                                 revision: query.revision,
                                 known: true,
                                 taken: true,
                                 refused: String::new(),
                             },
-                            crate::package::revision::SwitchoverOutcome::Refused { reason } => {
+                            crate::package::revision::SwitchoverDecision::Refused { reason } => {
                                 HandoverStatus {
                                     revision: query.revision,
                                     known: true,
@@ -1054,7 +1054,7 @@ pub(crate) struct SwitchoverTarget {
 
 /// Decisive outcome received from the target member for a planned leader switchover.
 #[derive(Debug, Clone)]
-pub(crate) enum SwitchoverOutcome {
+pub(crate) enum SwitchoverDecision {
     Taken {
         requests: String,
         process: String,
@@ -1084,7 +1084,7 @@ pub(crate) enum SwitchoverOp {
         target: String,
         revision: u64,
         state: Vec<u8>,
-        reply: Sender<SwitchoverOutcome>,
+        reply: Sender<SwitchoverDecision>,
     },
     Finish {
         target: String,
@@ -1272,7 +1272,7 @@ enum ActiveSwitchover {
     AwaitingReply {
         target: String,
         revision: u64,
-        reply: Sender<SwitchoverOutcome>,
+        reply: Sender<SwitchoverDecision>,
     },
     Taken {
         target: String,
