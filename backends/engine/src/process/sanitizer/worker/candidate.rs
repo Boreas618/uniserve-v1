@@ -93,9 +93,9 @@ pub(super) struct Candidate {
     pub(super) pool: Option<CandidatePool>,
     pub(super) opens: u64,
     /// The page-locked staging one step of the replacement runner carves, reserved for as long
-    /// as the candidate lives ([`super::rank::reserve_staging`]); `None` for a candidate
-    /// that steps on its rank's own runner, whose staging the rank holds.
-    pub(super) _staging: Option<platform::PinnedReservation>,
+    /// as the candidate lives ([`super::rank::reserve_staging`]) and entered around each step;
+    /// `None` for a candidate that steps on its rank's own runner, whose staging the rank holds.
+    pub(super) staging: Option<Arc<platform::PinnedReservation>>,
 }
 
 /// Collects canonical sorted kernel descriptor entries (`operator|entry` plus `module:<key>`)
@@ -228,7 +228,7 @@ pub(super) fn build_replaced_candidates(
                             replacement: None,
                             pool: None,
                             opens: 0,
-                            _staging: None,
+                            staging: None,
                         })
                     },
                 )
@@ -566,12 +566,13 @@ fn remodel_rank(
     let (range, region) = match fits {
         true => (None, None),
         false => {
-            let region = Storage::linear(background, rank.device, region_bytes).map_err(|error| {
-                if let Some(base) = prior_outside {
-                    let _ = reserve_outside(client, rank.device, base);
-                }
-                Failure::poisoned(format!("allocating candidate activation region: {error}"))
-            })?;
+            let region =
+                Storage::linear(background, rank.device, region_bytes).map_err(|error| {
+                    if let Some(base) = prior_outside {
+                        let _ = reserve_outside(client, rank.device, base);
+                    }
+                    Failure::poisoned(format!("allocating candidate activation region: {error}"))
+                })?;
             (Some(region.lease()), Some((region, region_bytes)))
         }
     };
@@ -712,7 +713,7 @@ fn remodel_rank(
         replacement: Some((opened.model, Arc::new(Mutex::new(*runner)), region, order)),
         pool,
         opens: opened.opens,
-        _staging: staging,
+        staging,
     })
 }
 
@@ -1238,7 +1239,13 @@ fn compare_rank_offline(
             .collect();
         service::lock(&rank.cache).poison_arena(&rank.stream, POISON_WORD, &active_runs)?;
         reset_region(&rank.region, &rank.stream)?;
-        service::lock(&rank.runner).start_probe_slots(&plan.steps[0].columns, slots)?;
+        {
+            let _staging = rank
+                .staging
+                .as_deref()
+                .map(platform::PinnedReservation::enter);
+            service::lock(&rank.runner).start_probe_slots(&plan.steps[0].columns, slots)?;
+        }
 
         // Transfer guard responsibility to `run_offline_step_sequence` right after setup succeeds.
         alloc_guard.finish();
@@ -1255,6 +1262,10 @@ fn compare_rank_offline(
                     earlier.label
                 ));
                 let bucket = &plan.buckets[earlier.bucket];
+                let step_staging = rank.staging.clone();
+                let _staging = step_staging
+                    .as_deref()
+                    .map(platform::PinnedReservation::enter);
                 let prep = {
                     let mut runner = service::lock(&rank.runner);
                     if !earlier.force_before.is_empty() {
@@ -1277,6 +1288,7 @@ fn compare_rank_offline(
                 let runner_arc = Arc::clone(&rank.runner);
                 let watch = Arc::clone(&rank.watch);
                 let bucket_owned = bucket.clone();
+                let launch_staging = step_staging.clone();
                 let launch_result = sync
                     .dispatch_step(
                         rank.device,
@@ -1284,6 +1296,9 @@ fn compare_rank_offline(
                         GroupMode::Eager,
                         peers,
                         move || {
+                            let _staging = launch_staging
+                                .as_deref()
+                                .map(platform::PinnedReservation::enter);
                             let runner = service::lock(&runner_arc);
                             Forward::graphs(&*runner).execute_shadow_eager_body(
                                 &*runner,
@@ -1311,15 +1326,24 @@ fn compare_rank_offline(
                 rank.watch
                     .step(format!("diagnostic step {step} ({})", target.label));
                 service::lock(&rank.runner).prepare_shadow_exchange(bucket)?;
-                let runner_arc = match candidate.replacement.as_ref() {
+                let (runner_arc, step_staging) = match candidate.replacement.as_ref() {
                     Some((_, runner, region, _)) => {
                         if let Some((region, _)) = region {
                             reset_region(region, &rank.stream)?;
                         }
-                        Arc::clone(runner)
+                        (
+                            Arc::clone(runner),
+                            candidate.staging.clone().or_else(|| rank.staging.clone()),
+                        )
                     }
-                    None => Arc::clone(&rank.runner),
+                    None => (Arc::clone(&rank.runner), rank.staging.clone()),
                 };
+                let _step_staging = step_staging
+                    .as_deref()
+                    .map(platform::PinnedReservation::enter);
+                let _cmp_staging = comparison_staging
+                    .as_deref()
+                    .map(platform::PinnedReservation::enter);
                 ops::comparison::lock(&comparison).begin(
                     candidate.changed.clone(),
                     Arc::clone(&rank.kernels),
@@ -1346,6 +1370,8 @@ fn compare_rank_offline(
                 let runner_launch = Arc::clone(&runner_arc);
                 let bucket_owned = bucket.clone();
                 let comparison_launch = Arc::clone(&comparison);
+                let launch_step_staging = step_staging.clone();
+                let launch_cmp_staging = comparison_staging.clone();
                 let launch_result = sync
                     .dispatch_step(
                         rank.device,
@@ -1353,6 +1379,12 @@ fn compare_rank_offline(
                         GroupMode::Eager,
                         peers,
                         move || {
+                            let _step_staging = launch_step_staging
+                                .as_deref()
+                                .map(platform::PinnedReservation::enter);
+                            let _cmp_staging = launch_cmp_staging
+                                .as_deref()
+                                .map(platform::PinnedReservation::enter);
                             let runner = service::lock(&runner_launch);
                             Forward::graphs(&*runner).execute_shadow_diagnostic_body(
                                 &*runner,
@@ -1380,15 +1412,21 @@ fn compare_rank_offline(
                 rank.watch
                     .step(format!("diagnostic step {step} ({})", target.label));
                 service::lock(&rank.runner).prepare_shadow_exchange(bucket)?;
-                let runner_arc = match candidate.replacement.as_ref() {
+                let (runner_arc, step_staging) = match candidate.replacement.as_ref() {
                     Some((_, runner, region, _)) => {
                         if let Some((region, _)) = region {
                             reset_region(region, &rank.stream)?;
                         }
-                        Arc::clone(runner)
+                        (
+                            Arc::clone(runner),
+                            candidate.staging.clone().or_else(|| rank.staging.clone()),
+                        )
                     }
-                    None => Arc::clone(&rank.runner),
+                    None => (Arc::clone(&rank.runner), rank.staging.clone()),
                 };
+                let _step_staging = step_staging
+                    .as_deref()
+                    .map(platform::PinnedReservation::enter);
                 let prep = {
                     let runner = service::lock(&runner_arc);
                     if !target.force_before.is_empty() {
@@ -1410,6 +1448,7 @@ fn compare_rank_offline(
                 let runner_launch = Arc::clone(&runner_arc);
                 let watch = Arc::clone(&rank.watch);
                 let bucket_owned = bucket.clone();
+                let launch_step_staging = step_staging.clone();
                 let launch_result = sync
                     .dispatch_step(
                         rank.device,
@@ -1417,6 +1456,9 @@ fn compare_rank_offline(
                         GroupMode::Eager,
                         peers,
                         move || {
+                            let _step_staging = launch_step_staging
+                                .as_deref()
+                                .map(platform::PinnedReservation::enter);
                             let runner = service::lock(&runner_launch);
                             Forward::graphs(&*runner).execute_shadow_eager_body(
                                 &*runner,
