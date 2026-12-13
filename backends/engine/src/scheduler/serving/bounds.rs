@@ -354,7 +354,7 @@ impl Scheduler {
             while pending.cursor < pending.blocks.len() {
                 if let Some(limit) = deadline {
                     let now = Instant::now();
-                    if now >= limit || should_yield() || self.pair.signals() != self.seen {
+                    if now >= limit || should_yield() {
                         yielded = true;
                         break;
                     }

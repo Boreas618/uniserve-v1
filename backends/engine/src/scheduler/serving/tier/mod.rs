@@ -1405,8 +1405,8 @@ impl Scheduler {
 
     /// Advances deferred background maintenance strictly after online batch dispatch and ring
     /// posting, bounded by [`Self::background_deadline`] and yielding immediately when
-    /// `should_yield()` reports an inbox message or a new buffer-pool completion signal arrives.
-    /// Returns `true` if any work emitted new queue-pair requests requiring `flush` + `post`.
+    /// `should_yield()` reports an inbox message. Returns `true` if any work emitted new
+    /// queue-pair requests requiring `flush` + `post`.
     pub(in crate::scheduler) fn advance_background(
         &mut self,
         step_start: Instant,
@@ -1417,7 +1417,7 @@ impl Scheduler {
         }
         let deadline = self.background_deadline(step_start);
         if let Some(limit) = deadline
-            && (Instant::now() >= limit || should_yield() || self.pair.signals() != self.seen)
+            && (Instant::now() >= limit || should_yield())
         {
             return false;
         }
@@ -1428,14 +1428,12 @@ impl Scheduler {
         if !self.tier.pending_listings.is_empty()
             && deadline.is_none_or(|limit| Instant::now() < limit)
             && !should_yield()
-            && self.pair.signals() == self.seen
         {
             posted_work |= self.advance_pending_listings(deadline, should_yield);
         }
         if self.has_ready_demote_unheld()
             && deadline.is_none_or(|limit| Instant::now() < limit)
             && !should_yield()
-            && self.pair.signals() == self.seen
         {
             posted_work |= self.advance_demote_unheld(deadline, should_yield);
         }
@@ -1503,7 +1501,7 @@ impl Scheduler {
             while pending.group < group_count {
                 if let Some(limit) = deadline {
                     let now = Instant::now();
-                    if now >= limit || should_yield() || self.pair.signals() != self.seen {
+                    if now >= limit || should_yield() {
                         yielded = true;
                         break;
                     }
