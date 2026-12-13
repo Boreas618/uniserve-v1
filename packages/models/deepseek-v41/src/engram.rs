@@ -25,7 +25,7 @@ use crate::config::{Config, EngramConfig};
 use crate::kernels::{
     ENGRAM_FUSED_WKV_MAX_ROWS, ENGRAM_MAX_LAYERS, ENGRAM_PREFETCH_MAX_ROWS,
     ENGRAM_SHARDED_MAX_ROWS, EngramGate, EngramGateArgs, EngramHash, EngramHashArgs, EngramLookup,
-    EngramLookupArgs, EngramLookupSource, EngramWkvPublishArgs, engram_mailbox,
+    EngramLookupArgs, EngramLookupSource, EngramStoreArgs, engram_buffer,
     launch_engram_collect_gate, launch_engram_publish_bf16, launch_engram_wkv_publish,
     start_engram_hash_lookup, start_engram_wkv_publish,
 };
@@ -356,7 +356,7 @@ impl EngramPlan {
                 return Ok(None);
             }
         }
-        let Some(mailbox) = engram_mailbox(Axis::Tensor, layers.len(), wkv_out)? else {
+        let Some(mailbox) = engram_buffer(Axis::Tensor, layers.len(), wkv_out)? else {
             return Ok(None);
         };
         let hashes = hashing.hashes(tokens);
@@ -422,7 +422,7 @@ impl EngramPlan {
             .wkv_quarter_parts()
             .ok_or_else(|| Error::new("EngramPlan missing FP8 wkv_quarter"))?;
         self.published_mask |= 1u8 << order;
-        start_engram_wkv_publish(EngramWkvPublishArgs {
+        start_engram_wkv_publish(EngramStoreArgs {
             lookup_all: &self.lookup_all,
             lookup_row_offset: order * self.tokens,
             tokens: self.tokens,
@@ -448,7 +448,7 @@ impl EngramPlan {
             let (w_quarter, w_scale_quarter) = engram
                 .wkv_quarter_parts()
                 .ok_or_else(|| Error::new("EngramPlan missing FP8 wkv_quarter"))?;
-            return launch_engram_wkv_publish(EngramWkvPublishArgs {
+            return launch_engram_wkv_publish(EngramStoreArgs {
                 lookup_all: &self.lookup_all,
                 lookup_row_offset: order * self.tokens,
                 tokens: self.tokens,

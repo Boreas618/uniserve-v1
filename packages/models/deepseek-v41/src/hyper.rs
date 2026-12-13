@@ -63,7 +63,7 @@ impl Connection {
 
 /// A connection's weights for a token's streams: `pre`, `post` and `comb`, FP32 `[tokens, (2 +
 /// hc) · hc]`.
-pub struct Spread {
+pub struct HcMixes {
     weights: Tensor,
     partial: Option<Tensor>,
 }
@@ -185,7 +185,7 @@ impl Streams {
     /// On Blackwell, a decode's few rows compute the mix and Sinkhorn kernels beside the forward:
     /// the spread returned holds their buffers, and [`Streams::start_spread`] starts them. Every
     /// other shape computes them in place.
-    pub fn spread(&self, connection: &Connection, h: &Tensor) -> Result<Spread> {
+    pub fn spread(&self, connection: &Connection, h: &Tensor) -> Result<HcMixes> {
         let mut weights = Tensor::temporary(&[h.len(), connection.weight.len()], DType::F32);
         let width = connection.weight.width();
         let mixes = connection.weight.len();
@@ -193,7 +193,7 @@ impl Streams {
             let padded = mixes.next_power_of_two().max(16) + 1;
             let (runs, _) = narrow_spread_split(h.len(), width)?;
             let partial = Tensor::temporary(&[runs, h.len(), padded], DType::F32);
-            return Ok(Spread {
+            return Ok(HcMixes {
                 weights,
                 partial: Some(partial),
             });
@@ -209,7 +209,7 @@ impl Streams {
             eps: self.config.eps,
             out: &mut weights,
         })?;
-        Ok(Spread {
+        Ok(HcMixes {
             weights,
             partial: None,
         })
@@ -223,7 +223,7 @@ impl Streams {
         &self,
         connection: &'a Connection,
         h: &'a Tensor,
-        spread: &'a mut Spread,
+        spread: &'a mut HcMixes,
     ) -> Result<Option<Started<'a>>> {
         let Some(partial) = spread.partial.as_mut() else {
             return Ok(None);
@@ -244,7 +244,7 @@ impl Streams {
 
     /// A sublayer's input from the streams `h` `[tokens, hc, hidden]`, weighted by `pre`'s
     /// `pre`, or the first stream for none: `[tokens, hidden]` BF16.
-    pub fn read(&self, h: &Tensor, pre: Option<&Spread>) -> Result<Tensor> {
+    pub fn read(&self, h: &Tensor, pre: Option<&HcMixes>) -> Result<Tensor> {
         let mut x = Tensor::temporary(&[h.len(), h.width()], h.dtype());
 
         call::<HcReduce>(HcReduceArgs {
@@ -264,7 +264,7 @@ impl Streams {
     pub fn read_norm_quant_opts(
         &self,
         h: &Tensor,
-        pre: Option<&Spread>,
+        pre: Option<&HcMixes>,
         norm: &RmsNorm,
         skip_x_out: bool,
         swizzle_scales: bool,
@@ -307,7 +307,7 @@ impl Streams {
     /// The streams after a sublayer whose output is `f` `[tokens, hidden]`, from the streams `h`
     /// it read and the spread its connection computed from them. Accepts either BF16 or FP32 `f`
     /// (fusing `cast(F32 -> BF16) + hc_post` when `f` is FP32 from `all_reduce`).
-    pub fn write(&self, f: &Tensor, h: &Tensor, spread: &Spread) -> Result<Tensor> {
+    pub fn write(&self, f: &Tensor, h: &Tensor, spread: &HcMixes) -> Result<Tensor> {
         let mut out = h.like();
 
         call::<HcPost>(HcPostArgs {
@@ -329,7 +329,7 @@ impl Streams {
         &self,
         f: &Tensor,
         h: &Tensor,
-        spread: &Spread,
+        spread: &HcMixes,
         norm: &RmsNorm,
         skip_x_out: bool,
         swizzle_scales: bool,
@@ -401,7 +401,7 @@ impl Streams {
         &self,
         f: Partial,
         h: &Tensor,
-        spread: &Spread,
+        spread: &HcMixes,
         norm: &RmsNorm,
         skip_x_out: bool,
         swizzle_scales: bool,
@@ -479,7 +479,7 @@ impl Streams {
         &self,
         f: Partial,
         h: &Tensor,
-        spread: &Spread,
+        spread: &HcMixes,
         reduces: bool,
     ) -> Result<Tensor> {
         if !reduces {
@@ -524,7 +524,7 @@ impl Streams {
         &self,
         f: Partial,
         h: &Tensor,
-        spread: &Spread,
+        spread: &HcMixes,
         norm: &RmsNorm,
         reduces: bool,
     ) -> Result<Tensor> {

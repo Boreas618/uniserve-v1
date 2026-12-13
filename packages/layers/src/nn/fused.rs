@@ -6,21 +6,21 @@ use hlse::mesh::Axis;
 
 /// Descriptor of a named multicast symmetric buffer of a fused all-reduce collective.
 #[derive(Clone, Copy)]
-pub struct SymmetricStaging {
+pub struct SymmetricBufferConfig {
     pub name: &'static str,
     pub region_bytes: usize,
     pub local_bytes: usize,
 }
 
 /// Symmetric staging descriptor for [`crate::ops::AllReduceGatedResidualNorm`].
-pub const AR_GRN_STAGING: SymmetricStaging = SymmetricStaging {
+pub const AR_GRN_STAGING: SymmetricBufferConfig = SymmetricBufferConfig {
     name: "builtin-kernels/all_reduce_gated_residual_norm",
     region_bytes: 40 * 1024 * 1024 + 384,
     local_bytes: 768,
 };
 
 /// 3-ring BT two-shot symmetric descriptor for [`crate::ops::AllReduceGatedResidualNorm`].
-pub const AR_GRN_BT_STAGING: SymmetricStaging = SymmetricStaging {
+pub const AR_GRN_BT_STAGING: SymmetricBufferConfig = SymmetricBufferConfig {
     name: "builtin-kernels/all_reduce_gated_residual_norm_bt",
     region_bytes: 108 * 1024 * 1024,
     local_bytes: 256,

@@ -1,5 +1,5 @@
 //! A projection's weight in the representation its checkpoint stores it in ([`Weight`]), the
-//! entries of it one rank reads ([`Share`]), and the product each representation computes.
+//! entries of it one rank reads ([`ProjectionShard`]), and the product each representation computes.
 //!
 //! The representation is decided once, at load, from the module's [`Scheme`]
 //! ([`Quantization::scheme`]): a dense matrix, or an encoded one whose fields are read as plain
@@ -23,12 +23,12 @@ use crate::quantization::{Quantization, Scheme};
 /// The entries of a projection's `[output, input]` matrix one rank reads: runs of its rows (the
 /// output features), in order, and one run of its columns (the contraction).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Share {
+pub struct ProjectionShard {
     pub rows: Vec<Range<usize>>,
     pub columns: Range<usize>,
 }
 
-impl Share {
+impl ProjectionShard {
     /// The share `parallel` gives one rank of a matrix of `output` rows and `input` columns: a
     /// block of its rows (`Column`), a block of its columns (`Row`), or the whole matrix.
     pub fn of(parallel: Parallel, (output, input): (usize, usize)) -> Self {
@@ -148,7 +148,7 @@ impl Weight {
     /// # Errors
     ///
     /// The load's.
-    pub fn transposed(position: &Weights<'_>, share: &Share) -> Result<Self> {
+    pub fn transposed(position: &Weights<'_>, share: &ProjectionShard) -> Result<Self> {
         let columns = std::slice::from_ref(&share.columns);
         let selection = [(0, columns), (1, &share.rows[..])];
         let shape = [share.columns.len(), share.row_count()];
@@ -164,7 +164,11 @@ impl Weight {
     /// # Errors
     ///
     /// A share of an encoded matrix that is not whole blocks of its encoding, or the load's.
-    pub fn load(module: &Weights<'_>, quantization: &Quantization, share: &Share) -> Result<Self> {
+    pub fn load(
+        module: &Weights<'_>,
+        quantization: &Quantization,
+        share: &ProjectionShard,
+    ) -> Result<Self> {
         let path = module.path();
         let refuse = |problem: String| Error::new(format!("the projection `{path}`: {problem}"));
         let whole = |columns: usize| -> Result<()> {
@@ -367,7 +371,7 @@ impl Weight {
     }
 }
 
-impl Share {
+impl ProjectionShard {
     /// The share of a matrix that stores `per` columns of this one in each of its columns, the
     /// same rows: a packed NVFP4 matrix's bytes (two codes a byte) or its block scales (one a
     /// sixteen-element block). The caller holds the columns to whole units.
