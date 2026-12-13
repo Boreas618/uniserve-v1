@@ -63,14 +63,14 @@ const FOLD_COL_TILES: usize = RLIN_K / FOLD_COL_TILE;
 /// `hlse_oproj_rlin_publish_bf16` grid (N=8 rows/CTA, `tokens <= 16`): `out_proj` + `router+sg`
 /// + all ranks' `shared_gu` (`256 + 33 + 4 * 32 = 417` CTAs).
 const PUBLISH_N8_MAX_TOKENS: usize = 16;
-const PUBLISH_N8_CTAS: usize = OUT_UINT4 + ROUTER_UINT4 + (NRANKS as usize) * SHARED_GU_UINT4;
+const PUBLISH_N8_CTAS: usize = OUT_UINT4 + ROUTER_GROUPS + (NRANKS as usize) * SHARED_GU_GROUPS;
 
 /// `hlse_oproj_rlin_publish_{32,64}_bf16` grid (N=16 rows/CTA, matching `kRouterN16Ctas`,
 /// `kSharedN16Ctas`, and `OUT_UINT4 / 2` in `route_lin.cu`: `17 + 64 + 128 = 209` CTAs).
 const PUBLISH_N16_SINGLE_MAX_TOKENS: usize = 32;
 const PUBLISH_N16_PASS_TOKENS: usize = 64;
-const ROUTER_N16_CTAS: usize = ROUTER_UINT4.div_ceil(2);
-const SHARED_N16_CTAS: usize = (NRANKS as usize) * (SHARED_GU_UINT4 / 2);
+const ROUTER_N16_CTAS: usize = ROUTER_GROUPS.div_ceil(2);
+const SHARED_N16_CTAS: usize = (NRANKS as usize) * (SHARED_GU_GROUPS / 2);
 const OUT_N16_CTAS: usize = OUT_UINT4 / 2;
 const PUBLISH_N16_CTAS: usize = ROUTER_N16_CTAS + SHARED_N16_CTAS + OUT_N16_CTAS;
 
@@ -78,28 +78,35 @@ const PUBLISH_N16_CTAS: usize = ROUTER_N16_CTAS + SHARED_N16_CTAS + OUT_N16_CTAS
 /// three drafts (four tokens a row) over 32 rows.
 pub(crate) const MAX_TOKENS: usize = 128;
 
-/// Dedicated symmetric Lamport buffer name (strictly isolated from `all_reduce_add_rms_norm`).
-const SYMMETRIC_NAME: &str = "qwen36/route_lin_ar_norm_t128";
+/// Dedicated symmetric Lamport buffer name (strictly isolated from `all_reduce_add_rms_norm` and
+/// sized for FP32 `rlin` partials).
+const SYMMETRIC_NAME: &str = "qwen36/route_lin_ar_norm_f32_t128";
 /// Ring slot count for the zero-barrier Lamport protocol (`route_lin.cu`).
 const RING_SLOTS: usize = 3;
 const UINT4_BYTES: usize = 16;
 const BF16_PER_UINT4: usize = UINT4_BYTES / 2;
+const F32_PER_UINT4: usize = UINT4_BYTES / 4;
 /// `out_proj` BF16 elements per token (`HIDDEN / 8 = 256` uint4).
 const OUT_UINT4: usize = HIDDEN / BF16_PER_UINT4;
-/// Router logits + padded shared-expert gate per token (`(EXPERTS + GATE_STRIDE) / 8 = 33` uint4).
-const ROUTER_UINT4: usize = (EXPERTS + GATE_STRIDE) / BF16_PER_UINT4;
-/// One rank's local `[shared_gate | shared_up]` per token (`2 * LOCAL_SHARED / 8 = 32` uint4).
-const SHARED_GU_UINT4: usize = (2 * LOCAL_SHARED) / BF16_PER_UINT4;
+/// Router + padded shared-expert gate 8-column CTA groups (`(EXPERTS + GATE_STRIDE) / 8 = 33`).
+const ROUTER_GROUPS: usize = (EXPERTS + GATE_STRIDE) / BF16_PER_UINT4;
+/// One rank's local `[shared_gate | shared_up]` 8-column CTA groups (`2 * LOCAL_SHARED / 8 = 32`).
+const SHARED_GU_GROUPS: usize = (2 * LOCAL_SHARED) / BF16_PER_UINT4;
+/// Router logits + padded shared-expert gate FP32 payload per token (`264 / 4 = 66` uint4).
+const ROUTER_F32_UINT4: usize = (EXPERTS + GATE_STRIDE) / F32_PER_UINT4;
+/// One rank's local `[shared_gate | shared_up]` FP32 payload per token (`256 / 4 = 64` uint4).
+const SHARED_GU_F32_UINT4: usize = (2 * LOCAL_SHARED) / F32_PER_UINT4;
 /// Per-token uint4 stride inside one rank lane, rounded up to an even count for 256-bit
-/// (`v4.u64`) clear stores (`256 + 33 + 32 = 321` -> `322` uint4).
-const TOKEN_UINT4: usize = (OUT_UINT4 + ROUTER_UINT4 + SHARED_GU_UINT4).next_multiple_of(2);
-/// Per-rank lane extent in uint4 (`MAX_TOKENS * TOKEN_UINT4 = 41216`).
+/// (`v4.u64`) clear stores (`256 + 66 + 64 = 386` uint4).
+const TOKEN_UINT4: usize = (OUT_UINT4 + ROUTER_F32_UINT4 + SHARED_GU_F32_UINT4).next_multiple_of(2);
+/// Per-rank lane extent in uint4 (`MAX_TOKENS * TOKEN_UINT4 = 49408`).
 const LANE_UINT4: usize = MAX_TOKENS * TOKEN_UINT4;
 /// Total symmetric region bytes: `RING_SLOTS * NRANKS * LANE_UINT4 * UINT4_BYTES`.
 const SYMMETRIC_BYTES: usize = RING_SLOTS * (NRANKS as usize) * LANE_UINT4 * UINT4_BYTES;
 /// `lstate[0]` = seq, `lstate[1]` = arrive, `lstate[2..4]` = `slot_clear_tokens[3]`.
 const SYMMETRIC_LOCAL_BYTES: usize = 256;
-/// Pre-filled `-0.0bf16` sentinel (`0x8000` in every 16-bit halfword) -> zero init barrier needed.
+/// Pre-filled sentinel (`0x8000` in every 16-bit BF16 halfword and `0x8000_8000` in every 32-bit
+/// FP32 word) -> zero init barrier needed.
 const SENTINEL_FILL: collective::Fill = collective::Fill::Bits32(0x8000_8000);
 
 const ROUTE_LIN_SOURCE: Source = Source::Cuda {
@@ -392,10 +399,14 @@ mod tests {
         assert_eq!(RLIN_ROWS, 1288);
         assert_eq!(COMBINED_COLS, 520);
         assert_eq!(OUT_UINT4, 256);
-        assert_eq!(ROUTER_UINT4, 33);
-        assert_eq!(SHARED_GU_UINT4, 32);
-        assert_eq!(TOKEN_UINT4, 322);
-        assert_eq!(LANE_UINT4, 41_216);
-        assert_eq!(SYMMETRIC_BYTES, 3 * 4 * 41_216 * 16);
+        assert_eq!(ROUTER_GROUPS, 33);
+        assert_eq!(SHARED_GU_GROUPS, 32);
+        assert_eq!(ROUTER_F32_UINT4, 66);
+        assert_eq!(SHARED_GU_F32_UINT4, 64);
+        assert_eq!(PUBLISH_N8_CTAS, 417);
+        assert_eq!(PUBLISH_N16_CTAS, 209);
+        assert_eq!(TOKEN_UINT4, 386);
+        assert_eq!(LANE_UINT4, 49_408);
+        assert_eq!(SYMMETRIC_BYTES, 3 * 4 * 49_408 * 16);
     }
 }
