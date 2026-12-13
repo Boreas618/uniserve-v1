@@ -144,7 +144,6 @@ pub(super) fn is_high_priority(request: &Request) -> bool {
         | Request::Withdraw { .. }
         | Request::Segments { .. }
         | Request::Retain { .. }
-        | Request::Unretain { .. }
         | Request::Release { .. }
         | Request::Promote { .. }
         | Request::Quota { .. }
@@ -187,6 +186,7 @@ pub(super) fn is_high_priority(request: &Request) -> bool {
         | Request::Restore { .. }
         | Request::Derive { .. }
         | Request::KeepWeights { .. }
+        | Request::Unretain { .. }
         | Request::Unclaim { .. }
         | Request::Program { .. }
         | Request::ProgramRecords

@@ -245,13 +245,27 @@ impl Server {
         }
     }
 
+    /// Whether latency-critical handoff imports are actively planning on the [`Planner`] pool or
+    /// executing delegated `Event::LocalCopy` transfers on a local engine. Both complete
+    /// unconditionally via pool notices or high-priority `Request::LocalCopyDone`, never waiting
+    /// on low-priority cleanup/listing RPCs.
+    fn has_active_local_imports(&self) -> bool {
+        !self.transfers.in_flight.local_copies.is_empty() || self.sessions.has_active_import_plans()
+    }
+
     /// Respond to waiting requests with strict two-lane priority: drain every ready high-priority
     /// request across all clients first, then advance one ready low-priority request in
     /// round-robin order so newly arriving high-priority frames and pool notices preempt remaining
-    /// low-priority traffic on the next `poll(2)`. Returns `true` when unblocked low-priority work
-    /// remains queued.
+    /// low-priority traffic on the next `poll(2)`. Defers low-priority bulk cleanups/listings
+    /// (`Unretain`, `List`, etc.) while active handoff import plans or delegated `LocalCopy`
+    /// bursts are in flight so retiring-epoch weight unretention never blocks switchover transfers.
+    /// Returns `true` when unblocked low-priority work remains queued and ready to run now.
     pub(super) fn serve_queues(&mut self) -> bool {
         self.serve_high_queues();
+
+        if self.has_active_local_imports() {
+            return false;
+        }
 
         let ids: Vec<ClientId> = self.connections.clients.keys().copied().collect();
         if ids.is_empty() {
