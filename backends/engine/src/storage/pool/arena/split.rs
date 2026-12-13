@@ -1102,26 +1102,73 @@ pub(crate) fn dual_rw_working_segments(
         .min(ceiling)
 }
 
+/// Conserved dual-arena segment budget `(ro_target, rw_target)` with `ro_target + rw_target == total`.
+///
+/// Single authoritative budgeting law shared by `open_rank` (`initial_dual_targets`), `Arena::open`
+/// (`dual_ro_create_cap`, `DualShell` init), `DualShell::table_targets`, and
+/// `Arena::plan_premap_initial_buffers`:
+/// - `min_rw` is the non-negotiable `MutableArena` floor (e.g. `least` segments at open time, or
+///   `rw_owned` in a live [`DualPool`]), clamped to `total`.
+/// - `ro_floor` is the live/shared `ImmutableArena` prefix to preserve (e.g. `existing_ro` at open
+///   time, or `ro_owned` in a live [`DualPool`]), protected up to `total - min_rw` so shared
+///   predecessor segments are never crushed by a speculative working-set hint.
+/// - `desired_rw` (e.g. `warm_rw` or `warm_rw.max(rw_demand)`) takes up to the remaining mutable
+///   headroom `min(total - protected_ro, max_dual_rw_segments(total)).max(min_rw)` (at least `1`
+///   whenever `rw_cap > 0`), and all leftover physical segments go to `ImmutableArena`.
+pub(crate) const fn dual_segment_budget(
+    total: u32,
+    ro_floor: u32,
+    min_rw: u32,
+    desired_rw: u32,
+) -> (u32, u32) {
+    if total == 0 {
+        return (0, 0);
+    }
+    let min_rw = if min_rw < total { min_rw } else { total };
+    let max_ro = total.saturating_sub(min_rw);
+    let protected_ro = if ro_floor < max_ro { ro_floor } else { max_ro };
+    let rw_room = total.saturating_sub(protected_ro);
+    let max_rw_limit = max_dual_rw_segments(total);
+    let rw_bounded = if rw_room < max_rw_limit {
+        rw_room
+    } else {
+        max_rw_limit
+    };
+    let rw_cap = if rw_bounded > min_rw {
+        rw_bounded
+    } else {
+        min_rw
+    };
+    let rw_floor = if rw_cap > 0 && min_rw == 0 { 1 } else { min_rw };
+    let rw_wanted = if desired_rw > rw_floor {
+        desired_rw
+    } else {
+        rw_floor
+    };
+    let rw_target = if rw_wanted < rw_cap {
+        rw_wanted
+    } else {
+        rw_cap
+    };
+    (total.saturating_sub(rw_target), rw_target)
+}
+
 /// Computes the maximum number of leading `ImmutableArena` (`column = 0`) segments `Arena::open`
 /// may map during initial split, preserving exact physical budget room (`count - rw_n`) for
-/// `MutableArena` (`initial_rw_segments`) even when `defer_shared_prefix` is `None` (e.g.
-/// same-epoch rollback over a near-full `ro_table`).
+/// `MutableArena` (`initial_rw_segments`) when explicit, or conserving all `existing_ro` shared
+/// predecessor segments via [`dual_segment_budget`] when `initial_rw_segments` is `None`.
 pub(super) fn dual_ro_create_cap(
     protection: ArenaProtection,
     count: u32,
     requested_total: u32,
+    existing_ro: u32,
 ) -> u32 {
     match (protection.mode, protection.initial_rw_segments) {
         (WriteProtection::Always, Some(rw_n)) => count.saturating_sub(rw_n),
         (WriteProtection::Always, None) => {
-            let rw_cap = protection
-                .rw_warm_segments
-                .map(|warm| {
-                    warm.min(max_dual_rw_segments(requested_total))
-                        .max(u32::from(requested_total > 0))
-                })
-                .unwrap_or_else(|| u32::from(requested_total > 0));
-            requested_total.saturating_sub(rw_cap)
+            let min_rw = u32::from(requested_total > 0);
+            let desired_rw = protection.rw_warm_segments.unwrap_or(min_rw);
+            dual_segment_budget(requested_total, existing_ro, min_rw, desired_rw).0
         }
         (WriteProtection::Off, _) => count,
     }
@@ -1145,7 +1192,8 @@ pub(super) fn split(
         .sum();
 
     let requested_total = parts.iter().filter(|p| p.create).count() as u32;
-    let ro_create_cap = dual_ro_create_cap(protection, count as u32, requested_total);
+    let existing_ro = parts.iter().filter(|p| p.existing).count() as u32;
+    let ro_create_cap = dual_ro_create_cap(protection, count as u32, requested_total, existing_ro);
 
     let mut segment_parts: Vec<SegmentPart> = Vec::new();
     let rw_start_index;
@@ -1264,12 +1312,11 @@ pub(super) fn split(
     // segments, so the predecessor frees the full exact deficit from unshared tail segments before
     // any segment enters `epochs = [predecessor, successor]`.
     {
-        let existing_ro = parts.iter().filter(|p| p.existing).count() as u32;
         let rw_bytes: u64 = if protection.mode == WriteProtection::Always {
             let planned_rw = match protection.initial_rw_segments {
                 Some(rw_n) => rw_n.min(count as u32) as usize,
                 None => {
-                    let planned_ro = existing_ro.max(ro_create_cap.min(requested_total));
+                    let planned_ro = ro_create_cap.min(requested_total);
                     requested_total.saturating_sub(planned_ro) as usize
                 }
             };
@@ -1397,13 +1444,8 @@ pub(super) fn split(
     let all_ro_segments: Vec<CacheSegment> = parts.iter().map(|part| part.segment).collect();
     let dual = if let Some(ro_held) = dual_ro_held {
         let total_segs = count as u32;
-        let rw_warm_segments = protection
-            .rw_warm_segments
-            .map(|warm| {
-                warm.max(u32::from(total_segs > 0))
-                    .min(max_dual_rw_segments(total_segs))
-            })
-            .unwrap_or_else(|| u32::from(total_segs > 0));
+        let (_, rw_warm_segments) =
+            dual_segment_budget(total_segs, 0, 0, protection.rw_warm_segments.unwrap_or(0));
         let mut shell = DualShell {
             pool: DualPool::new(count),
             mut_va_start: region_bytes + guard_bytes,

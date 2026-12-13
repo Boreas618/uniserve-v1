@@ -1321,22 +1321,23 @@ fn dual_rw_working_segments_sizes_hybrid_and_transformer_without_50_percent_hoar
     );
 }
 
-/// Regression: when `initial_rw_segments = Some(rw_n)` is supplied (including same-epoch rollback
-/// where `defer_shared_prefix = None` and `ro_table` holds `525` of `533` segments), `split` must
-/// cap initial `ImmutableArena` mappings at `count - rw_n` (`516`) so `MutableArena` never has
-/// its pre-reclaimed working set (`17`) silently truncated.
+/// Verifies `dual_ro_create_cap` and the single authoritative `dual_segment_budget` law across
+/// explicit `initial_rw_segments` (`open_rank`) and implicit `None` (`KvStorage::open`) paths:
+/// - explicit `Some(rw_n)` reserves `count - rw_n` for `ImmutableArena`;
+/// - implicit `None` preserves all `existing_ro` shared predecessor segments that fit beside
+///   `min_rw = 1` instead of letting `rw_warm_segments` crush `existing_ro`.
 #[test]
 fn dual_ro_create_cap_reserves_initial_rw_budget_on_same_epoch_rollback() {
-    use super::split::dual_ro_create_cap;
+    use super::split::{dual_ro_create_cap, dual_segment_budget};
     use proto::config::WriteProtection;
 
     let rollback = ArenaProtection {
         mode: WriteProtection::Always,
-        initial_rw_segments: Some(17),
+        initial_rw_segments: Some(8),
         rw_warm_segments: Some(17),
         defer_shared_prefix: None,
     };
-    assert_eq!(dual_ro_create_cap(rollback, 533, 525), 516);
+    assert_eq!(dual_ro_create_cap(rollback, 533, 525, 525), 525);
 
     let standby = ArenaProtection {
         mode: WriteProtection::Always,
@@ -1344,7 +1345,7 @@ fn dual_ro_create_cap_reserves_initial_rw_budget_on_same_epoch_rollback() {
         rw_warm_segments: Some(17),
         defer_shared_prefix: None,
     };
-    assert_eq!(dual_ro_create_cap(standby, 533, 525), 533);
+    assert_eq!(dual_ro_create_cap(standby, 533, 525, 525), 533);
 
     let tiny = ArenaProtection {
         mode: WriteProtection::Always,
@@ -1352,7 +1353,7 @@ fn dual_ro_create_cap_reserves_initial_rw_budget_on_same_epoch_rollback() {
         rw_warm_segments: Some(1),
         defer_shared_prefix: None,
     };
-    assert_eq!(dual_ro_create_cap(tiny, 1, 1), 0);
+    assert_eq!(dual_ro_create_cap(tiny, 1, 1, 0), 0);
 
     let implicit_warm = ArenaProtection {
         mode: WriteProtection::Always,
@@ -1360,7 +1361,20 @@ fn dual_ro_create_cap_reserves_initial_rw_budget_on_same_epoch_rollback() {
         rw_warm_segments: Some(17),
         defer_shared_prefix: None,
     };
-    assert_eq!(dual_ro_create_cap(implicit_warm, 533, 63), 46);
+    assert_eq!(dual_ro_create_cap(implicit_warm, 533, 63, 0), 46);
+
+    // Implicit `KvStorage::open` (`initial_rw_segments = None`) over a tight 3 GiB arena
+    // (`count = 12, rw_warm_segments = 11`) with `existing_ro = 5` preserves all 5 shared
+    // predecessor segments (`ro_create_cap = 5`, leaving 7 segments for `MutableArena`),
+    // matching `open_rank::initial_dual_targets` and `DualShell::table_targets`.
+    let implicit_tight_shared = ArenaProtection {
+        mode: WriteProtection::Always,
+        initial_rw_segments: None,
+        rw_warm_segments: Some(11),
+        defer_shared_prefix: None,
+    };
+    assert_eq!(dual_ro_create_cap(implicit_tight_shared, 12, 12, 5), 5);
+    assert_eq!(dual_ro_create_cap(implicit_tight_shared, 12, 12, 12), 11);
 
     let linear = ArenaProtection {
         mode: WriteProtection::Off,
@@ -1368,7 +1382,19 @@ fn dual_ro_create_cap_reserves_initial_rw_budget_on_same_epoch_rollback() {
         rw_warm_segments: None,
         defer_shared_prefix: None,
     };
-    assert_eq!(dual_ro_create_cap(linear, 533, 525), 533);
+    assert_eq!(dual_ro_create_cap(linear, 533, 525, 525), 533);
+
+    // Exhaustive invariants of the single authoritative `dual_segment_budget` law.
+    assert_eq!(dual_segment_budget(0, 0, 0, 10), (0, 0));
+    assert_eq!(dual_segment_budget(1, 0, 1, 1), (0, 1));
+    assert_eq!(dual_segment_budget(1, 1, 0, 1), (1, 0));
+    assert_eq!(dual_segment_budget(12, 5, 1, 11), (5, 7));
+    assert_eq!(dual_segment_budget(12, 12, 1, 11), (11, 1));
+    assert_eq!(dual_segment_budget(12, 12, 0, 11), (12, 0));
+    assert_eq!(dual_segment_budget(12, 10, 4, 11), (8, 4));
+    assert_eq!(dual_segment_budget(10, 0, 10, 1), (0, 10));
+    assert_eq!(dual_segment_budget(511, 1, 5, 17), (494, 17));
+    assert_eq!(dual_segment_budget(511, 1, 5, 40), (471, 40));
 }
 
 /// Verifies `#2115` (`max_dual_rw_segments`): dual-arena RW capacity reserves only the 1 padding
