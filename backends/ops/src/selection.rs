@@ -39,6 +39,7 @@
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use crate::abi::{self, MESSAGE};
@@ -102,12 +103,21 @@ struct Roots {
 /// test) keeps its choices in memory alone.
 static ROOTS: OnceLock<Roots> = OnceLock::new();
 
-/// Choices by module key and problem bytes.
-type Chosen = HashMap<(String, Vec<u8>), Vec<u8>>;
+/// Choices by `(module key, on-disk problem filename)`.
+type Chosen = HashMap<(String, String), Vec<u8>>;
 
 /// The choices this process read or recorded. Never held across disk I/O so concurrent callers
 /// never serialize behind filesystem reads or `sync_all`.
 static CHOSEN: Mutex<Option<Chosen>> = Mutex::new(None);
+
+/// Active quiescent-window scopes that forbid synchronous filesystem I/O during [`find`] and
+/// [`agree`]. While non-zero, misses stay in memory and new proposals queue in [`PENDING_PUBLISH`]
+/// for off-window persistence via [`flush_deferred_publishes`].
+static DEFER_DISK_IO: AtomicUsize = AtomicUsize::new(0);
+
+/// Proposals recorded while [`DEFER_DISK_IO`] was non-zero, keyed by `(module, problem_name)` so
+/// duplicate proposals across sibling ranks coalesce before off-window persistence.
+static PENDING_PUBLISH: Mutex<Option<Chosen>> = Mutex::new(None);
 
 /// Process-lifetime module selection tables keyed by module name alongside their heap-pinned
 /// C-string key (so `Table::handle` stays valid without `Box::leak`).
@@ -116,6 +126,36 @@ type ModuleTables = HashMap<String, (Box<CStr>, Box<Table>)>;
 /// The table handed to the modules of each key: made once per key and kept for the process's
 /// life, so a module may hold the pointer across every load of its library.
 static TABLES: Mutex<Option<ModuleTables>> = Mutex::new(None);
+
+/// RAII guard returned by [`defer_disk_io`] that keeps [`find`] and [`agree`] strictly in-memory
+/// until dropped (for example across a cluster-wide quiescent serving window).
+pub struct DeferredDiskIo {
+    _private: (),
+}
+
+impl Drop for DeferredDiskIo {
+    fn drop(&mut self) {
+        DEFER_DISK_IO.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Defers all kernel-selection filesystem I/O (`read_selection` / `publish_selection`) for the
+/// lifetime of the returned guard.
+///
+/// While active, [`find`] serves only from in-memory [`CHOSEN`] and [`agree`] records new
+/// proposals into [`CHOSEN`] + an in-memory flush queue so parked serving workers never stall
+/// behind shared-filesystem metadata locks or `fsync`. Call [`preload_bound_modules`] before
+/// entering the guard and [`flush_deferred_publishes`] after dropping it.
+#[must_use]
+pub fn defer_disk_io() -> DeferredDiskIo {
+    DEFER_DISK_IO.fetch_add(1, Ordering::AcqRel);
+    DeferredDiskIo { _private: () }
+}
+
+/// Whether synchronous selection disk I/O is currently deferred by an active [`DeferredDiskIo`].
+fn disk_io_deferred() -> bool {
+    DEFER_DISK_IO.load(Ordering::Acquire) > 0
+}
 
 /// Sets the roots choices are read from and recorded in, `builder::Cache::selection_roots`: the
 /// engine's start sets them before it loads a module. A process sets them once; a later call
@@ -174,11 +214,15 @@ pub fn roots() -> Option<(&'static [PathBuf], &'static Path)> {
 /// and cannot be read.
 pub fn find(module: &str, problem: &[u8]) -> Result<Option<Vec<u8>>> {
     validate_module(module)?;
-    let key = (module.to_owned(), problem.to_vec());
+    let name = problem_name(problem);
+    let key = (module.to_owned(), name);
     if let Some(choice) = cached(&key) {
         return Ok(Some(choice));
     }
-    let Some(found) = read_from_roots(module, problem)? else {
+    if disk_io_deferred() {
+        return Ok(None);
+    }
+    let Some(found) = read_from_roots_by_name(module, &key.1)? else {
         return Ok(None);
     };
     Ok(Some(insert_or_get(key, found)))
@@ -193,19 +237,70 @@ pub fn find(module: &str, problem: &[u8]) -> Result<Option<Vec<u8>>> {
 /// cannot be recorded or read.
 pub fn agree(module: &str, problem: &[u8], proposal: &[u8]) -> Result<Vec<u8>> {
     validate_module(module)?;
-    let key = (module.to_owned(), problem.to_vec());
+    let name = problem_name(problem);
+    let key = (module.to_owned(), name);
     if let Some(choice) = cached(&key) {
         return Ok(choice);
     }
-    if let Some(found) = read_from_roots(module, problem)? {
+    if disk_io_deferred() {
+        let chosen = insert_or_get(key.clone(), proposal.to_vec());
+        if ROOTS.get().is_some() {
+            queue_deferred_publish(key, chosen.clone());
+        }
+        return Ok(chosen);
+    }
+    if let Some(found) = read_from_roots_by_name(module, &key.1)? {
         return Ok(insert_or_get(key, found));
     }
 
     let choice = match ROOTS.get() {
-        Some(roots) => publish(&roots.writable, module, problem, proposal)?,
+        Some(roots) => publish_by_name(&roots.writable, module, &key.1, proposal)?,
         None => proposal.to_vec(),
     };
     Ok(insert_or_get(key, choice))
+}
+
+/// Preloads already-published selection files for every currently bound selecting module from the
+/// configured selection roots into in-memory [`CHOSEN`], skipping keys already cached.
+///
+/// Call this strictly outside any quiescent serving window so [`defer_disk_io`] windows see warm
+/// selections from peer hosts or earlier epochs without touching the filesystem.
+///
+/// # Errors
+///
+/// [`Error::Metadata`] when an existing selection directory or file cannot be read.
+pub fn preload_bound_modules() -> Result<()> {
+    let Some(roots) = ROOTS.get() else {
+        return Ok(());
+    };
+    let modules: Vec<String> = {
+        let tables = TABLES.lock().unwrap_or_else(PoisonError::into_inner);
+        tables
+            .as_ref()
+            .map(|map| map.keys().cloned().collect())
+            .unwrap_or_default()
+    };
+    preload_modules_from_roots(&modules, &roots.read_only, &roots.writable)
+}
+
+/// Drains proposals queued while [`defer_disk_io`] was active and, when `persist_to_disk` is true,
+/// publishes any not-yet-recorded entries to the configured writable selection root off-window.
+///
+/// When multiple hosts share the same writable root, only the leader passes `persist_to_disk =
+/// true` while peers pass `false` to drain the queue without cross-host directory lock contention.
+///
+/// # Errors
+///
+/// [`Error::Metadata`] when a deferred selection cannot be read or published.
+pub fn flush_deferred_publishes(persist_to_disk: bool) -> Result<()> {
+    let pending = drain_deferred_publishes();
+    if !persist_to_disk || pending.is_empty() {
+        return Ok(());
+    }
+    let Some(roots) = ROOTS.get() else {
+        return Ok(());
+    };
+    flush_entries_to_roots(pending, &roots.read_only, &roots.writable)
 }
 
 /// Hands `image`, the native module published in `directory`, the table of its key (the
@@ -272,27 +367,93 @@ fn table(module: &str) -> Result<&'static Table> {
 }
 
 /// Looks up `key` in the in-memory selection cache without performing disk I/O.
-fn cached(key: &(String, Vec<u8>)) -> Option<Vec<u8>> {
+fn cached(key: &(String, String)) -> Option<Vec<u8>> {
     let chosen = CHOSEN.lock().unwrap_or_else(PoisonError::into_inner);
     chosen.as_ref().and_then(|map| map.get(key).cloned())
 }
 
 /// Inserts `value` for `key` if absent and returns the winning entry.
-fn insert_or_get(key: (String, Vec<u8>), value: Vec<u8>) -> Vec<u8> {
+fn insert_or_get(key: (String, String), value: Vec<u8>) -> Vec<u8> {
     let mut chosen = CHOSEN.lock().unwrap_or_else(PoisonError::into_inner);
     let chosen = chosen.get_or_insert_with(HashMap::new);
     chosen.entry(key).or_insert(value).clone()
 }
 
-/// Reads the first recorded choice for `(module, problem)` from the configured roots without
+/// Replaces `key` in the in-memory selection cache with a cluster-agreed on-disk winner.
+fn overwrite_cached(key: (String, String), value: Vec<u8>) {
+    let mut chosen = CHOSEN.lock().unwrap_or_else(PoisonError::into_inner);
+    let chosen = chosen.get_or_insert_with(HashMap::new);
+    chosen.insert(key, value);
+}
+
+/// Queues a deferred `(module, problem_name) -> proposal` write for off-window persistence.
+fn queue_deferred_publish(key: (String, String), proposal: Vec<u8>) {
+    let mut pending = PENDING_PUBLISH
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let pending = pending.get_or_insert_with(HashMap::new);
+    pending.entry(key).or_insert(proposal);
+}
+
+/// Drains all queued deferred publishes without holding [`PENDING_PUBLISH`] across disk I/O.
+fn drain_deferred_publishes() -> Vec<((String, String), Vec<u8>)> {
+    let mut pending = PENDING_PUBLISH
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    pending
+        .as_mut()
+        .map(|map| map.drain().collect())
+        .unwrap_or_default()
+}
+
+/// Reads the first recorded choice for `(module, name)` from the configured roots without
 /// holding [`CHOSEN`].
-fn read_from_roots(module: &str, problem: &[u8]) -> Result<Option<Vec<u8>>> {
+fn read_from_roots_by_name(module: &str, name: &str) -> Result<Option<Vec<u8>>> {
     let Some(roots) = ROOTS.get() else {
         return Ok(None);
     };
-    let name = problem_name(problem);
-    builder::Cache::read_selection(&roots.read_only, &roots.writable, module, &name)
+    builder::Cache::read_selection(&roots.read_only, &roots.writable, module, name)
         .map_err(|error| Error::Metadata(format!("kernel selection {error}")))
+}
+
+/// Scans `read_only` and `writable` for already-published selection files of `modules` and loads
+/// any entries absent from [`CHOSEN`].
+fn preload_modules_from_roots(
+    modules: &[String],
+    read_only: &[PathBuf],
+    writable: &Path,
+) -> Result<()> {
+    for module in modules {
+        validate_module(module)?;
+        let loaded = builder::Cache::read_module_selections(read_only, writable, module, |name| {
+            cached(&(module.clone(), name.to_owned())).is_some()
+        })
+        .map_err(|error| Error::Metadata(format!("kernel selection {error}")))?;
+        for (name, bytes) in loaded {
+            let _ = insert_or_get((module.clone(), name), bytes);
+        }
+    }
+    Ok(())
+}
+
+/// Publishes deferred `(module, name) -> proposal` entries to `writable` when not already recorded
+/// in `read_only` or `writable`, reconciling [`CHOSEN`] with the cluster-agreed winner.
+fn flush_entries_to_roots(
+    entries: Vec<((String, String), Vec<u8>)>,
+    read_only: &[PathBuf],
+    writable: &Path,
+) -> Result<()> {
+    for ((module, name), proposal) in entries {
+        if let Some(existing) = builder::Cache::read_selection(read_only, writable, &module, &name)
+            .map_err(|error| Error::Metadata(format!("kernel selection {error}")))?
+        {
+            overwrite_cached((module, name), existing);
+            continue;
+        }
+        let winner = publish_by_name(writable, &module, &name, &proposal)?;
+        overwrite_cached((module, name), winner);
+    }
+    Ok(())
 }
 
 /// Ensures `module` is a single safe directory component (no path separators or traversal).
@@ -329,13 +490,12 @@ fn problem_name(problem: &[u8]) -> String {
     }
 }
 
-/// Records `proposal` as the choice of `problem` in `root` unless a file there records one, and
+/// Records `proposal` as the choice of `name` in `root` unless a file there records one, and
 /// returns the recorded choice. The proposal is written whole into a file of this process and
 /// linked into place, which fails when another process linked first: the file linked first is
 /// the choice, and no reader finds a partial one.
-fn publish(root: &Path, module: &str, problem: &[u8], proposal: &[u8]) -> Result<Vec<u8>> {
-    let name = problem_name(problem);
-    builder::Cache::publish_selection(root, module, &name, proposal)
+fn publish_by_name(root: &Path, module: &str, name: &str, proposal: &[u8]) -> Result<Vec<u8>> {
+    builder::Cache::publish_selection(root, module, name, proposal)
         .map_err(|error| Error::Metadata(format!("kernel selection {error}")))
 }
 
@@ -686,5 +846,67 @@ mod tests {
         };
         assert_eq!(status, -1);
         assert!(abi::message(&error).is_some_and(|msg| msg.contains("holds 4 bytes")));
+    }
+
+    #[test]
+    fn deferred_disk_io_defers_reads_and_publishes_until_off_window_flush() {
+        let dir = std::env::temp_dir().join(format!(
+            "hlse-ops-selection-deferred-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ro = dir.join("ro");
+        let rw = dir.join("rw");
+        builder::Cache::prepare_selection_root(&ro).unwrap();
+        builder::Cache::prepare_selection_root(&rw).unwrap();
+
+        let module = "deferred-disk-io-module";
+        let pre_problem = b"already-on-disk";
+        let pre_name = problem_name(pre_problem);
+        builder::Cache::publish_selection(&rw, module, &pre_name, b"peer-winner").unwrap();
+
+        // Off-window preload pulls existing on-disk entries into `CHOSEN`.
+        preload_modules_from_roots(&[module.to_owned()], std::slice::from_ref(&ro), &rw).unwrap();
+
+        // Inside `defer_disk_io()`, preloaded entries hit in memory and unseen proposals stay
+        // strictly in memory without touching `rw`.
+        let new_problem = b"brand-new-in-window";
+        let new_name = problem_name(new_problem);
+        {
+            let _guard = defer_disk_io();
+            assert!(disk_io_deferred());
+            assert_eq!(
+                find(module, pre_problem).unwrap(),
+                Some(b"peer-winner".to_vec())
+            );
+            assert_eq!(find(module, new_problem).unwrap(), None);
+            assert_eq!(
+                agree(module, new_problem, b"local-fast").unwrap(),
+                b"local-fast"
+            );
+            assert_eq!(
+                agree(module, new_problem, b"local-slow").unwrap(),
+                b"local-fast"
+            );
+            assert!(
+                builder::Cache::read_selection(&[], &rw, module, &new_name)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(!disk_io_deferred());
+
+        // Off-window flush persists queued entries and skips anything already on disk.
+        let flushed = vec![(
+            (module.to_owned(), new_name.clone()),
+            b"local-fast".to_vec(),
+        )];
+        flush_entries_to_roots(flushed, std::slice::from_ref(&ro), &rw).unwrap();
+        assert_eq!(
+            builder::Cache::read_selection(&[ro], &rw, module, &new_name).unwrap(),
+            Some(b"local-fast".to_vec())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

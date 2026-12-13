@@ -1080,7 +1080,10 @@ pub(super) fn with_quiescent_serving_devices<T>(
             } else if let Err(reason) = leader_status {
                 bail!("sanitizer quiescent collective lease failed: {reason}");
             }
-            let outcome = work();
+            let outcome = {
+                let _defer_selection_io = ops::selection::defer_disk_io();
+                work()
+            };
             if peers.spans_hosts() {
                 let _ = peers.agree(true, |parts| parts.into_iter().all(|ok| ok));
             }
@@ -1244,7 +1247,10 @@ pub(super) fn with_quiescent_serving_devices<T>(
                 bail!("quiescing serving streams before sanitizer host op failed: {reason}");
             }
 
-            let outcome = work();
+            let outcome = {
+                let _defer_selection_io = ops::selection::defer_disk_io();
+                work()
+            };
             // Keep all hosts' serving workers parked until every host finishes its host/driver
             // work so no peer resumes and launches a cross-host collective behind another host's
             // active `cuLibraryLoadData` or `hlse_plan`.
@@ -1327,25 +1333,28 @@ fn capture_shadow_buckets(
 
     // Phase 1: plan every uncached bucket across all local ranks before any rank opens a stream
     // capture. Kernel `hlse_plan` entries can trigger lazy driver module loads (e.g. cuBLASLt /
-    // trtllm-gen) and calibration GPU runs on `cuda.stream`, so planning runs inside a
-    // cluster-wide quiescent serving window (`with_quiescent_serving_devices`) while initial
-    // `PlanningRegion` allocation and any `kNeedScratch` growth happen strictly off-window so
-    // parked serving workers never block Storage Server reclaim.
+    // trtllm-gen) and calibration GPU runs on `cuda.stream`, so each uncached bucket plans inside
+    // its own per-bucket quiescent serving micro-window (`with_quiescent_serving_devices`, which
+    // defers all kernel-selection filesystem I/O). Initial `PlanningRegion` allocation, preloading
+    // existing on-disk selections, any `kNeedScratch` growth, and flushing newly recorded
+    // selections all happen strictly off-window so parked serving workers never stall behind
+    // shared-filesystem metadata locks or Storage Server reclaim.
     let local_devices: Vec<DeviceId> = ranks.iter().map(|rank| rank.device).collect();
     let mut cached_per_rank: Vec<BTreeSet<usize>> = Vec::with_capacity(targets.len());
-    let mut pending_per_rank: Vec<Vec<usize>> = Vec::with_capacity(targets.len());
+    let mut pending_per_rank: Vec<std::collections::VecDeque<usize>> =
+        Vec::with_capacity(targets.len());
     let mut regions_per_rank = Vec::with_capacity(targets.len());
     for (runner_arc, kernels) in &targets {
         let runner = service::lock(runner_arc);
         let graphs = Forward::graphs(&*runner);
         let mut cached = BTreeSet::new();
-        let mut pending = Vec::new();
+        let mut pending = std::collections::VecDeque::new();
         for &bucket_idx in &wanted {
             let bucket = &plan.buckets[bucket_idx];
             if graphs.has_shadow_graph(bucket, kernels.number()) {
                 cached.insert(bucket_idx);
             } else {
-                pending.push(bucket_idx);
+                pending.push_back(bucket_idx);
             }
         }
         let region = if pending.is_empty() {
@@ -1361,45 +1370,64 @@ fn capture_shadow_buckets(
     }
 
     let mut planned_buckets_per_rank: Vec<Vec<usize>> = vec![Vec::new(); targets.len()];
-    loop {
-        let local_needs_plan = pending_per_rank.iter().any(|pending| !pending.is_empty());
-        let any_needs_plan = peers
-            .agree(local_needs_plan, |parts| parts.into_iter().any(|need| need))
-            .map_err(|failure| anyhow!(failure.reason))?;
-        if !any_needs_plan {
-            break;
-        }
-        peers
-            .check_cancelled()
-            .map_err(|failure| anyhow!(failure.reason))?;
+    let local_initial_needs_plan = pending_per_rank.iter().any(|pending| !pending.is_empty());
+    let any_initial_needs_plan = peers
+        .agree(local_initial_needs_plan, |parts| {
+            parts.into_iter().any(|need| need)
+        })
+        .map_err(|failure| anyhow!(failure.reason))?;
+    if local_initial_needs_plan && let Err(error) = ops::selection::preload_bound_modules() {
+        tracing::warn!(
+            %error,
+            "preloading kernel selections before sanitizer planning failed; continuing in memory"
+        );
+    }
 
-        let round = with_quiescent_serving_devices(&local_devices, peers, || {
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = targets
-                    .iter()
-                    .zip(&pending_per_rank)
-                    .zip(&regions_per_rank)
-                    .enumerate()
-                    .map(|(index, (((runner_arc, kernels), pending), region))| {
-                        let runner_arc = Arc::clone(runner_arc);
-                        let kernels = Arc::clone(kernels);
-                        let pending = pending.clone();
-                        let region = region.clone();
-                        let cancel = Arc::clone(cancel);
-                        spawn_rank(background, scope, index, move |background| {
-                            let runner = service::lock(&runner_arc);
-                            let graphs = Forward::graphs(&*runner);
-                            let mut planned = Vec::new();
-                            let mut retry = Vec::new();
-                            let mut grow_to = 0_u64;
-                            for bucket_idx in pending {
+    if any_initial_needs_plan {
+        loop {
+            let local_needs_plan = pending_per_rank.iter().any(|pending| !pending.is_empty());
+            let any_needs_plan = peers
+                .agree(local_needs_plan, |parts| parts.into_iter().any(|need| need))
+                .map_err(|failure| anyhow!(failure.reason))?;
+            if !any_needs_plan {
+                break;
+            }
+            peers
+                .check_cancelled()
+                .map_err(|failure| anyhow!(failure.reason))?;
+
+            // Pop at most one uncached bucket per rank per quiescent micro-window so live serving
+            // resumes between buckets instead of waiting for an entire phase's bucket list.
+            let next_per_rank: Vec<Option<usize>> = pending_per_rank
+                .iter_mut()
+                .map(std::collections::VecDeque::pop_front)
+                .collect();
+
+            let round = with_quiescent_serving_devices(&local_devices, peers, || {
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = targets
+                        .iter()
+                        .zip(&next_per_rank)
+                        .zip(&regions_per_rank)
+                        .enumerate()
+                        .map(|(index, (((runner_arc, kernels), next_bucket), region))| {
+                            let runner_arc = Arc::clone(runner_arc);
+                            let kernels = Arc::clone(kernels);
+                            let next_bucket = *next_bucket;
+                            let region = region.clone();
+                            let cancel = Arc::clone(cancel);
+                            spawn_rank(background, scope, index, move |background| {
+                                let Some(bucket_idx) = next_bucket else {
+                                    return (None, None, 0_u64);
+                                };
                                 if cancel.is_cancelled() {
-                                    break;
+                                    return (None, None, 0_u64);
                                 }
+                                let runner = service::lock(&runner_arc);
+                                let graphs = Forward::graphs(&*runner);
                                 let bucket = &plan.buckets[bucket_idx];
                                 let Some(region) = region.as_ref() else {
-                                    planned.push(bucket_idx);
-                                    continue;
+                                    return (Some(bucket_idx), None, 0_u64);
                                 };
                                 match graphs.plan_shadow_bucket_once(
                                     background,
@@ -1409,11 +1437,8 @@ fn capture_shadow_buckets(
                                     region,
                                     || runner.shadow_forward(bucket).map(drop),
                                 ) {
-                                    Ok(Ok(_)) => planned.push(bucket_idx),
-                                    Ok(Err(wanted_bytes)) => {
-                                        grow_to = grow_to.max(wanted_bytes);
-                                        retry.push(bucket_idx);
-                                    }
+                                    Ok(Ok(_)) => (Some(bucket_idx), None, 0_u64),
+                                    Ok(Err(wanted_bytes)) => (None, Some(bucket_idx), wanted_bytes),
                                     Err(error) => {
                                         tracing::info!(
                                             rank = index,
@@ -1423,48 +1448,75 @@ fn capture_shadow_buckets(
                                             "sanitizer bucket graph planning skipped; using eager \
                                              replay"
                                         );
+                                        (None, None, 0_u64)
                                     }
                                 }
-                            }
-                            (planned, retry, grow_to)
+                            })
                         })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, spawned)| {
-                        let handle = spawned.with_context(|| {
-                            format!("starting sanitizer rank {index}'s plan thread")
-                        })?;
-                        handle
-                            .join()
-                            .map_err(|_| anyhow!("a sanitizer rank's graph planning panicked"))
-                    })
-                    .collect::<Result<Vec<_>>>()
-            })
-        })?;
+                        .collect();
+                    handles
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, spawned)| {
+                            let handle = spawned.with_context(|| {
+                                format!("starting sanitizer rank {index}'s plan thread")
+                            })?;
+                            handle
+                                .join()
+                                .map_err(|_| anyhow!("a sanitizer rank's graph planning panicked"))
+                        })
+                        .collect::<Result<Vec<_>>>()
+                })
+            })?;
 
-        for (index, (planned, retry, grow_to)) in round.into_iter().enumerate() {
-            planned_buckets_per_rank[index].extend(planned);
-            if grow_to > 0
-                && let Some(region) = regions_per_rank[index].as_ref()
-            {
-                if let Err(error) = region.grow_to(background, grow_to) {
-                    tracing::info!(
-                        rank = index,
-                        wanted = grow_to,
-                        %error,
-                        "growing sanitizer planning region failed; using eager replay for \
-                         remaining buckets"
-                    );
-                    pending_per_rank[index].clear();
-                } else {
-                    pending_per_rank[index] = retry;
+            for (index, (planned, retry, grow_to)) in round.into_iter().enumerate() {
+                if let Some(bucket_idx) = planned {
+                    planned_buckets_per_rank[index].push(bucket_idx);
                 }
-            } else {
-                pending_per_rank[index].clear();
+                if let Some(bucket_idx) = retry
+                    && grow_to > 0
+                    && let Some(region) = regions_per_rank[index].as_ref()
+                {
+                    if let Err(error) = region.grow_to(background, grow_to) {
+                        tracing::info!(
+                            rank = index,
+                            wanted = grow_to,
+                            %error,
+                            "growing sanitizer planning region failed; using eager replay for \
+                             remaining buckets"
+                        );
+                        pending_per_rank[index].clear();
+                    } else {
+                        pending_per_rank[index].push_front(bucket_idx);
+                    }
+                }
             }
+        }
+
+        // Persist newly selected algorithms strictly off-window after serving has resumed. When
+        // all hosts share one writable selection root, only the leader writes so sibling hosts do
+        // not fight over shared-filesystem directory locks (`flock` / `sync_dir`).
+        let local_writable =
+            ops::selection::roots().map(|(_, writable)| writable.display().to_string());
+        let shared_writable = peers
+            .agree(local_writable, |roots| {
+                roots
+                    .first()
+                    .and_then(|first| first.as_ref())
+                    .is_some_and(|first| {
+                        roots
+                            .iter()
+                            .all(|root| root.as_deref() == Some(first.as_str()))
+                    })
+            })
+            .map_err(|failure| anyhow!(failure.reason))?;
+        let persist_selections = !shared_writable || peers.as_member().is_none();
+        if let Err(error) = ops::selection::flush_deferred_publishes(persist_selections) {
+            tracing::warn!(
+                %error,
+                "flushing deferred sanitizer kernel selections failed; continuing with in-memory \
+                 choices"
+            );
         }
     }
 
