@@ -5399,3 +5399,71 @@ fn a_target_replays_under_the_speculative_decoding_its_reference_states() {
         }
     }
 }
+
+#[test]
+fn single_request_calibration_adds_real_causal_prefix_batch_without_synthetic_tokens() {
+    use super::replay::distinct_content_rows;
+
+    let shape = test_shape(8);
+    let page = 16;
+    // A single 34-token prefill request with 4 real follow-up decode tokens (matching the
+    // low-load single-request serving case).
+    let prompt: Vec<u32> = (0..34_u32).map(|i| (i % 15) + 1).collect();
+    let followup = vec![2, 5, 9, 13];
+    let single_batch = ReplayBatch {
+        seq: 0,
+        rows: vec![sample_row(7, &[], &prompt, &followup, ReplayKind::Prefill)],
+    };
+    let pinned = CalibratedPlan::build(&single_batch, &shape, page).expect("pinned plan");
+    assert_eq!(pinned.real_rows(), 1);
+    assert_eq!(pinned.batch.rows.len(), 4);
+    assert_eq!(distinct_content_rows(&pinned.batch), 1);
+
+    // `candidate_buckets` pre-profiles every bucket used by both `pinned` and the causal-prefix
+    // calibration batch.
+    let (profiled, _) =
+        candidate_buckets(std::slice::from_ref(&single_batch), &shape, page).expect("buckets");
+
+    let further = calibration_batches(&[single_batch], &pinned, &shape, page, 8192, |plan| {
+        plan.all_buckets.iter().all(|b| profiled.contains(b))
+    });
+    assert_eq!(
+        further.len(),
+        1,
+        "low-diversity single-request session must append one real causal-prefix calibration batch"
+    );
+    let causal = &further[0];
+    assert_eq!(causal.batch.rows.len(), 4);
+    assert_eq!(
+        distinct_content_rows(&causal.batch),
+        4,
+        "causal-prefix calibration batch must supply 4 distinct real content rows"
+    );
+    // Real-request reporting stays honest: all 4 rows came from the 1 real request.
+    assert_eq!(causal.real_rows(), 1);
+
+    // Every token in every derived row is a contiguous causal prefix of the real served stream.
+    let full_stream: Vec<u32> = prompt.iter().chain(&followup).copied().collect();
+    for row in &causal.batch.rows {
+        assert_eq!(row.request_id, 7);
+        let row_stream: Vec<u32> = row
+            .prefix_tokens
+            .iter()
+            .chain(&row.step_tokens)
+            .chain(&row.followup_tokens)
+            .copied()
+            .collect();
+        assert!(
+            full_stream.starts_with(&row_stream),
+            "derived row tokens {row_stream:?} must be an exact causal prefix of real traffic"
+        );
+    }
+    let mut lengths: Vec<usize> = causal
+        .batch
+        .rows
+        .iter()
+        .map(|row| row.prefix_tokens.len() + row.step_tokens.len())
+        .collect();
+    lengths.sort_unstable();
+    assert_eq!(lengths, vec![8, 17, 25, 34]);
+}
