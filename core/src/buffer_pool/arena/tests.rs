@@ -2114,6 +2114,96 @@ fn repoint_flight_retires_source_without_moving_destination_and_roundtrips_snaps
 }
 
 #[test]
+fn queued_same_arena_step_demands_coalesce_into_one_upcall_while_preserving_cross_arena_split() {
+    const PAGE_BYTES: u64 = 4096;
+    let mut arenas = Arenas::new(
+        OWNER,
+        &vec![
+            (DEVICE, Medium::Device, 64 * PAGE_BYTES),
+            (HOST, Medium::Host, 64 * PAGE_BYTES),
+        ],
+    )
+    .expect("two arenas under distinct numbers");
+
+    // First Step opens an Allocate question on DEVICE while the remaining steps queue in `pending`.
+    arenas.take(Input::Step {
+        stamp: stamp(1),
+        queue: OWNER,
+        demands: vec![demand(1, DEVICE, PAGE_BYTES, PAGE_BYTES)],
+    });
+    let q1 = match drain(&mut arenas).into_iter().next() {
+        Some(Output::Allocate(q)) => q,
+        other => panic!("expected opening Allocate question, got {other:?}"),
+    };
+    assert_eq!(q1.demands().len(), 1);
+
+    // Three queued Steps targeting DEVICE with distinct BlockIds coalesce into one pending batch;
+    // a subsequent Step targeting HOST starts a separate batch so each Upcall keeps a unique arena.
+    arenas.take(Input::Step {
+        stamp: stamp(2),
+        queue: OWNER,
+        demands: vec![demand(2, DEVICE, PAGE_BYTES, PAGE_BYTES)],
+    });
+    arenas.take(Input::Step {
+        stamp: stamp(3),
+        queue: OWNER,
+        demands: vec![demand(3, DEVICE, PAGE_BYTES, PAGE_BYTES)],
+    });
+    arenas.take(Input::Step {
+        stamp: stamp(4),
+        queue: OWNER,
+        demands: vec![demand(4, DEVICE, PAGE_BYTES, PAGE_BYTES)],
+    });
+    arenas.take(Input::Step {
+        stamp: stamp(5),
+        queue: OWNER,
+        demands: vec![demand(5, HOST, PAGE_BYTES, PAGE_BYTES)],
+    });
+    assert!(drain(&mut arenas).is_empty());
+
+    // Answering q1 emits one coalesced DEVICE Allocate covering blocks 2, 3, and 4 together.
+    arenas.take(q1.answer_ledger(vec![Some(0)]));
+    let outs1 = drain(&mut arenas);
+    let q2 = outs1
+        .into_iter()
+        .find_map(|o| match o {
+            Output::Allocate(q) => Some(q),
+            _ => None,
+        })
+        .expect("expected coalesced DEVICE Allocate");
+    let q2_blocks: Vec<BlockId> = q2.demands().iter().map(|(b, _)| *b).collect();
+    assert_eq!(q2_blocks, vec![2, 3, 4]);
+    assert!(q2.demands().iter().all(|(_, d)| d.arena == DEVICE));
+
+    // Answering q2 places blocks 2, 3, and 4 independently and advances to the HOST Allocate.
+    arenas.take(q2.answer_ledger(vec![
+        Some(PAGE_BYTES),
+        Some(2 * PAGE_BYTES),
+        Some(3 * PAGE_BYTES),
+    ]));
+    let outs2 = drain(&mut arenas);
+    let placed_blocks: Vec<BlockId> = outs2
+        .iter()
+        .filter_map(|o| match o {
+            Output::Place(p) => Some(p.block()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(placed_blocks, vec![2, 3, 4]);
+    let q3 = outs2
+        .into_iter()
+        .find_map(|o| match o {
+            Output::Allocate(q) => Some(q),
+            _ => None,
+        })
+        .expect("expected separate HOST Allocate");
+    assert_eq!(q3.demands().len(), 1);
+    assert_eq!(q3.demands()[0].0, 5);
+    assert_eq!(q3.demands()[0].1.arena, HOST);
+    assert_apart(&arenas);
+}
+
+#[test]
 fn write_pin_blocks_compaction_composes_with_publish_pin_and_refcounts() {
     const MIB: u64 = 1 << 20;
     let mut rw = Arenas::new(OWNER, &vec![(DEVICE, Medium::Device, 8 * MIB)]).expect("rw ledger");

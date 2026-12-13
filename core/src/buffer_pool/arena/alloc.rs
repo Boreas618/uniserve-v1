@@ -603,6 +603,69 @@ pub(super) proof fn lemma_answered_done(
 
 
 impl Arenas {
+    /// Returns the single arena index targeted by every demand in `demands`, or `None` when
+    /// `demands` is empty or spans multiple arenas.
+    fn single_demand_arena(demands: &Vec<(BlockId, Demand)>) -> (res: Option<u32>) {
+        if demands.len() == 0 {
+            return None;
+        }
+        let arena = demands[0].1.arena;
+        let mut i: usize = 1;
+        while i < demands.len()
+            invariant
+                1 <= i <= demands@.len(),
+            decreases demands@.len() - i,
+        {
+            if demands[i].1.arena != arena {
+                return None;
+            }
+            i = i + 1;
+        }
+        Some(arena)
+    }
+
+    /// Appends `demands` onto `pending`, coalescing with the tail queued batch whenever both
+    /// target the exact same single arena and have distinct boundary `BlockId`s. Coalescing keeps
+    /// each `Upcall`'s single-arena tag intact and preserves per-`BlockId` runs in `take_answer`
+    /// while collapsing bursts of concurrent `Import` / `Grow` allocations into one round-trip.
+    fn enqueue_pending_step(
+        pending: &mut crate::collections::FifoQueue<Vec<(BlockId, Demand)>>,
+        demands: Vec<(BlockId, Demand)>,
+    )
+        requires
+            old(pending).wf(),
+            demands@.len() > 0,
+        ensures
+            final(pending).wf(),
+            final(pending).view().len() > 0,
+    {
+        let arena = Self::single_demand_arena(&demands);
+        if let Some(a) = arena {
+            if let Some(mut prev) = pending.pop_back() {
+                let prev_len = prev.len();
+                let same_arena = prev_len > 0 && match Self::single_demand_arena(&prev) {
+                    Some(pa) => pa == a,
+                    None => false,
+                };
+                if same_arena && prev[prev_len - 1].0 != demands[0].0 {
+                    let mut k: usize = 0;
+                    while k < demands.len()
+                        invariant
+                            0 <= k <= demands@.len(),
+                        decreases demands@.len() - k,
+                    {
+                        prev.push(demands[k]);
+                        k = k + 1;
+                    }
+                    pending.push_back(prev);
+                    return;
+                }
+                pending.push_back(prev);
+            }
+        }
+        pending.push_back(demands);
+    }
+
     /// Asks `migrate(unplaced)` under the next number, to ask `allocate(retry)` again once its
     /// moves are done, and reports `retry` short once numbers ran out.
     pub(super) fn ask_migrate(&mut self, unplaced: Vec<(BlockId, Demand)>, retry: Vec<(BlockId, Demand)>)
@@ -1125,7 +1188,7 @@ impl Arenas {
             if idle {
                 self.ask(demands, false);
             } else {
-                self.pending.push_back(demands);
+                Self::enqueue_pending_step(&mut self.pending, demands);
             }
         }
         proof {
