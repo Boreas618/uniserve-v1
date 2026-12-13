@@ -110,6 +110,7 @@ mod ops;
 mod procs;
 mod queries;
 mod reclaim;
+mod reclaim_control;
 #[cfg(verus_keep_ghost)]
 pub mod refinement;
 mod retention;
@@ -144,6 +145,7 @@ pub use reclaim::{
     OverrunEntry, PendingEntry, PendingId, ReclaimDemand, ReclaimImage, ReclaimInput,
     ReclaimOutput, ReclaimQueue, ReclaimRefusal, WindowOwner,
 };
+pub use reclaim_control::{ReclaimCoordinator, ReclaimCoordinatorImage, ReclaimEvent, ReclaimStep};
 #[cfg(verus_keep_ghost)]
 pub use spec::*;
 pub use types::*;
