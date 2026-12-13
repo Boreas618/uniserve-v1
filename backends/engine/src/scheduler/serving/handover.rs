@@ -389,9 +389,11 @@ impl Scheduler {
                 mappers.entry(block).or_default().push((key, false));
             }
         }
-        for lent in self.handoff.lent_requests.values() {
-            for &block in lent.shared.keys() {
-                mappers.entry(block).or_default().push((lent.key, true));
+        for (&owner, meta) in &self.handoff.lent_meta {
+            if let Some(key) = self.handoff.handover.lent_key(owner.0) {
+                for &block in meta.shared.keys() {
+                    mappers.entry(block).or_default().push((key, true));
+                }
             }
         }
         let cached: HashMap<u64, Key> = blocks
@@ -407,8 +409,8 @@ impl Scheduler {
                 Some(owner) => {
                     if let Some(key) = running.get(&owner).and_then(|&id| self.request_key(id)) {
                         segment.holders.push((key, false));
-                    } else if let Some(lent) = self.handoff.lent_requests.get(&owner) {
-                        segment.holders.push((lent.key, true));
+                    } else if let Some(key) = self.handoff.handover.lent_key(owner.0) {
+                        segment.holders.push((key, true));
                     } else {
                         segment.foreign = true;
                         foreign.insert(owner);

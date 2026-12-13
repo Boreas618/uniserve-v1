@@ -4440,8 +4440,24 @@ impl BufferPool {
                     ==> self.topology.sessions.dom_spec().contains((#[trigger] self.handoffs.transfers@[j]).1.to),
                 forall|j: int, k: int| 0 <= j < i && 0 <= k < n && j != k
                     ==> (#[trigger] self.handoffs.transfers@[j]).0 != (#[trigger] self.handoffs.transfers@[k]).0,
+                forall|j: int| 0 <= j < i
+                    ==> super::lends::transfer_classes_wf(#[trigger] self.handoffs.transfers@[j].1),
             decreases n - i,
         {
+            // Every class the record states covers at least one position per block.
+            let classes = &self.handoffs.transfers[i].1.lender.classes;
+            let mut c: usize = 0;
+            while c < classes.len()
+                invariant
+                    0 <= c <= classes@.len(),
+                    forall|d: int| 0 <= d < c ==> (#[trigger] classes@[d]).0 >= 1,
+                decreases classes@.len() - c,
+            {
+                if classes[c].0 == 0 {
+                    return Err("a transfer record states a class of blocks that cover no position".to_owned());
+                }
+                c = c + 1;
+            }
             let lender = self.handoffs.transfers[i].0;
             let to = self.handoffs.transfers[i].1.to;
             let key = (super::lends::TRANSFERRED | (to as u64), lender.0, lender.1);

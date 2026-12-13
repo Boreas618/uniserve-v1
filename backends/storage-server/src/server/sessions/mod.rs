@@ -363,6 +363,24 @@ pub(in crate::server) struct SessionsState {
     pub(in crate::server) rolled: BTreeSet<(String, u64)>,
     /// Lender-side borrows opened via `Request::Follow` rather than `Request::Borrow`.
     pub(in crate::server) peer_follow_borrows: BTreeSet<(ClientId, String, u32, u64)>,
+    /// Per lend transferred to the session that imports it, by its deployment, lending session
+    /// and owner ([`Sessions::transfer_host_lends`]): its importing session and the lender's
+    /// ranks of each host region its blocks lie in, as the lender's epoch described their pages
+    /// at the transfer. The import of a transferred lend reads them, the lender's epoch having
+    /// retired; the record ends with the transfer, when the importer gives the lend back or its
+    /// session closes. A record stands only while its transfer does, which no image of a format
+    /// before transfers states, so a predecessor's format leaves the table out.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(in crate::server) transferred: BTreeMap<(String, PoolSession, u64), TransferredLend>,
+}
+
+/// A lend transferred to the session that imports it, as its import reads it once the lender's
+/// epoch retired: the importing session, and per host region the lent blocks lie in, the
+/// lender's ranks of that region by part ([`arena::host_rank`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(in crate::server) struct TransferredLend {
+    pub(in crate::server) importer: PoolSession,
+    pub(in crate::server) regions: BTreeMap<String, BTreeMap<u32, placement::Rank>>,
 }
 
 impl Default for SessionsState {
@@ -376,6 +394,7 @@ impl Default for SessionsState {
             quarantined: BTreeMap::new(),
             rolled: BTreeSet::new(),
             peer_follow_borrows: BTreeSet::new(),
+            transferred: BTreeMap::new(),
         }
     }
 }
@@ -733,18 +752,79 @@ impl Sessions {
     /// as a whole and that nothing reads yet ([`polling::Pools::transfer_host_lends`]): the
     /// importing epoch holds those blocks from now on, and `from` no longer waits for the lends
     /// to end. Returns how many lends were transferred.
+    ///
+    /// Each transferred lend's import reads its blocks after epoch `from` retired, so what
+    /// describes their pages is recorded now, while the epoch's places stand: the lender's ranks
+    /// of each host region the blocks lie in ([`Self::host_lender_ranks`]), kept with the
+    /// transfer ([`SessionsState::transferred`]).
     pub(super) fn transfer_host_lends(&mut self, deployment: &str, from: u64, to: u64) -> usize {
         let named = deployment.to_owned();
-        match self
+        let moved = match self
             .thread
             .call(move |pools| pools.transfer_host_lends(&named, from, to))
         {
             Ok(moved) => moved,
             Err(error) => {
                 tracing::error!(%error, "the buffer pools' thread transferred no lend");
-                0
+                return 0;
+            }
+        };
+        self.record_transferred(deployment, from, &moved);
+        moved.len()
+    }
+
+    /// Records, for each lend of epoch `from` of `deployment` transferred to the session that
+    /// imports it (`moved`), what its import reads once `from` retired
+    /// ([`SessionsState::transferred`]): the lender's ranks of each host region its blocks lie in,
+    /// as `from` describes their pages now.
+    fn record_transferred(&mut self, deployment: &str, from: u64, moved: &[polling::Transferred]) {
+        for lend in moved {
+            let key = (deployment.to_owned(), lend.lender, lend.owner.0);
+            match self.transferred_layout(deployment, from, lend) {
+                Ok(regions) => {
+                    let record = TransferredLend {
+                        importer: lend.importer,
+                        regions,
+                    };
+                    self.persistent.transferred.insert(key, record);
+                }
+                // The lend stands transferred, and its import is refused with this reason: the
+                // request it hands over computes again in the importing epoch.
+                Err(reason) => tracing::error!(
+                    deployment,
+                    session = lend.lender,
+                    owner = lend.owner.0,
+                    %reason,
+                    "a transferred lend's pages are described by no rank of its lender's epoch"
+                ),
             }
         }
+    }
+
+    /// The lender's ranks of each host region the blocks of the transferred lend `lend` lie in,
+    /// its epoch `epoch` describing their pages in the memory its group addresses.
+    fn transferred_layout(
+        &self,
+        deployment: &str,
+        epoch: u64,
+        lend: &polling::Transferred,
+    ) -> std::result::Result<BTreeMap<String, BTreeMap<u32, placement::Rank>>, String> {
+        let memory = lend
+            .memory
+            .as_deref()
+            .ok_or_else(|| "the lend named no memory before its transfer".to_owned())?;
+        let mut classes: BTreeMap<&str, BTreeSet<u8>> = BTreeMap::new();
+        for (region, class) in &lend.hosted {
+            classes.entry(region.as_str()).or_default().insert(*class);
+        }
+        classes
+            .into_iter()
+            .map(|(region, classes)| {
+                let ranks =
+                    self.host_lender_ranks(deployment, (epoch, memory), region, &classes)?;
+                Ok((region.to_owned(), ranks))
+            })
+            .collect()
     }
 
     /// Withdraws from `deployment`'s pool every table entry that is held by nothing live
@@ -1034,15 +1114,22 @@ impl Sessions {
         } = self;
         let quarantined: BTreeSet<(String, PoolTask)> =
             persistent.quarantined.keys().cloned().collect();
-        let Some((pools, descriptors)) =
-            thread.call(move |pools| pools.boundary(&quarantined))??
+        let transferred: Vec<(String, PoolSession, u64)> =
+            persistent.transferred.keys().cloned().collect();
+        let Some(((pools, descriptors), standing)) =
+            thread.call(move |pools| pools.boundary(&quarantined, &transferred))??
         else {
             return Ok(None);
         };
         let queue_fds = descriptors.into_iter().map(|fd| fds.push(fd)).collect();
+        let mut state = persistent.clone();
+        // A transferred lend that ended on the pool thread (zero-page or deduplicated import)
+        // stands no more: drop its layout record so the carried table stays empty when no
+        // transfer stands.
+        state.transferred.retain(|key, _| standing.contains(key));
         Ok(Some(SessionsBoundary {
             pools: (pools, queue_fds),
-            state: persistent.clone(),
+            state,
             secrets: secrets.all(),
         }))
     }
@@ -1836,6 +1923,10 @@ impl Sessions {
                 self.persistent.unnamed_host_regions.push(held);
             }
         }
+        // The lends transferred to the closing session end with it.
+        self.persistent
+            .transferred
+            .retain(|(of, ..), lend| of != &engine.0 || lend.importer != pool);
         let rolled = self.epoch_ends(engine);
         let (named, epoch, _) = engine.clone();
         let closed = self.thread.call(move |pools| {
@@ -2635,6 +2726,13 @@ impl Sessions {
         {
             state.stop();
         }
+        // A transferred lend ends with its import, given back as any lend of this host is: its
+        // record goes with it.
+        if let Some((session, owner)) = lend {
+            self.persistent
+                .transferred
+                .remove(&(deployment.clone(), session, owner.0));
+        }
         self.thread.send(move |pools| {
             pools.ended(&deployment, task, ok);
             // An import's lend of this host ends once the pool took the task's end.
@@ -2757,6 +2855,9 @@ impl Sessions {
             "a buffer pool task is quarantined: another host may still copy it, so its blocks stay held until peer stop proof"
         );
         if let Some((session, owner)) = running.lend {
+            self.persistent
+                .transferred
+                .remove(&(deployment.clone(), session, owner.0));
             let named = deployment.clone();
             self.thread
                 .send(move |pools| pools.give_back(&named, session, owner));

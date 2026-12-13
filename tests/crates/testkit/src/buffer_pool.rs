@@ -40,7 +40,7 @@ use storage::queue::Lane;
 use storage::runtime::{self, Cause, Completion, GroupId, Open, Opened, Registers, Request};
 use storage::{Key, QueuePair, ServerSettings};
 use storage_server::buffer_pool::{
-    self, Allocate, BufferPool, ClientId, Input, Migrate, Move, Output, QueueId,
+    self, Allocate, BufferPool, ClientId, Input, Machine, Migrate, Move, Output, QueueId,
 };
 
 use crate::executor::FakeExecutor;
@@ -492,7 +492,7 @@ impl InProcessPool {
         if let Some(work) = self.pool.import_work(task)
             && work.lender.endpoint.is_none()
         {
-            self.pool.give_back(work.lender.session, work.lender.owner);
+            self.give_back(work.lender.session, work.lender.owner);
         }
         if ok {
             // A transfer's copies name no key; a prefetch's read nothing; a put's read its block.
@@ -700,7 +700,8 @@ impl InProcessPool {
     /// returns it, as another host's server does once its import ended
     /// (`StorageClient::give_back`). Returns whether such a lend stood.
     pub fn give_back(&mut self, session: ClientId, owner: runtime::OwnerId) -> bool {
-        self.pool.give_back(session, owner)
+        Machine::take(&mut self.pool, Input::GiveBack { client: session, owner });
+        matches!(self.pool.next_response(), Some(Output::Changed(true)))
     }
 
     /// Every completion written into a completion queue, in the order written.
