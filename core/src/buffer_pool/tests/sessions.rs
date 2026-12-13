@@ -6298,7 +6298,12 @@ fn dual_arena_same_layout_owners_partitions_published_ro_from_private_rw() {
     };
 
     let mut pool = BufferPool::new((1000, 1000));
-    let (layout1, ro_idx) = make_layout(1, 32);
+    // Epoch 1 opens at v24 (pre-repoint) so pos 3 exercises R4 private committed duplicate
+    // retention in `kv_rw_1` alongside unpublished pos 1 (v25 zero-copy repoint is covered by
+    // `dual_arena_duplicate_commit_repoints_zero_copy_to_kv_ro_and_preserves_v24_and_moving_fallbacks`).
+    let (mut layout1, ro_idx) = make_layout(1, 32);
+    layout1.oldest = 24;
+    layout1.newest = Some(24);
     let opened1 = pool.admit(EPOCH1, &layout1).expect("epoch 1 admits");
     let rw1 = opened1[0].0;
     let ro = opened1[usize::from(ro_idx)].0;
@@ -6919,8 +6924,8 @@ fn dual_arena_per_page_publish_pin_keeps_sibling_class_movable_and_restores_v17_
     const STATE: u8 = 2;
     assert_eq!(
         crate::buffer_pool::FORMATS,
-        crate::storage::Versions::new(21, 27),
-        "snapshot formats must be v21 through v27 (closed admissions)"
+        crate::storage::Versions::new(21, 28),
+        "snapshot formats must be v21 through v28 (zero-copy repoint)"
     );
 
     let mut layout = paged_layout(vec![stated(
@@ -8842,6 +8847,971 @@ fn dual_arena_publish_refusal_drains_queued_publishes_and_unpins_rw_without_upca
     for m in moves {
         crate::machine::Machine::take(&mut pool, m.finished(true, vec![]));
         while pool.next_asked().is_some() {}
+    }
+    pool.check().unwrap();
+}
+
+/// Verifies zero-copy `Completion::Repoint` on `Duplicate` commits for v25 sessions:
+/// 1. Committing an already-published `kv_ro` key on a v25 session switches the owner's table
+///    position to `Held::Shared(existing)` in `kv_ro`, emits `Completion::Repoint` + `Fixed`
+///    without allocating in `kv_ro`, and frees the `kv_rw` source page after `Finished` + `Advance`.
+/// 2. Snapshot format 28 preserves in-flight repoints and `repoint_sessions` across resume, while
+///    `Snapshot::express(27)` refuses while a repoint is live and succeeds once it drains.
+/// 3. If the session negotiated v24, `Commit` falls back cleanly to R4 private duplicate
+///    retention without emitting `Repoint`.
+#[test]
+fn dual_arena_duplicate_commit_repoints_zero_copy_to_kv_ro_and_preserves_v24_fallback() {
+    const EPOCH1: u32 = 1;
+    const EPOCH2: u32 = 2;
+    const EPOCH3: u32 = 3;
+
+    let make_layout = |epoch: u64| {
+        let mut layout = paged_layout(vec![stated(0, "process a", 1, vec![vec![0], vec![3]])]);
+        layout.epoch = epoch;
+        layout.regions[1].name = format!("rows-a-{epoch}");
+        layout.regions[1].space = format!("rows-a-{epoch}");
+        layout.regions[1].units = 2;
+        layout.regions[1].limit = 4;
+        layout.regions[0].name = format!("kv-rw-{epoch}");
+        layout.regions[0].space = format!("dev-rw-{epoch}");
+        layout.regions[0].reserved = 0;
+        layout.regions[0].units = 0;
+        layout.regions[0].limit = 16;
+        let mut ro = layout.regions[0].clone();
+        ro.name = "kv-ro".into();
+        ro.space = "kv-ro".into();
+        ro.reserved = 0;
+        ro.units = 0;
+        ro.limit = 16;
+        let ro_idx = layout.regions.len() as u8;
+        layout.regions.push(ro);
+        layout.groups[0].regions[0].push(ro_idx);
+        (layout, ro_idx)
+    };
+
+    let mut pool = BufferPool::new((1000, 1000));
+    let (layout1, ro_idx) = make_layout(1);
+    let opened1 = pool.admit(EPOCH1, &layout1).expect("epoch 1 admits");
+    let rw1 = opened1[0].0;
+    let ro = opened1[usize::from(ro_idx)].0;
+    pool.grant_segments(
+        ro,
+        0,
+        &[(
+            Segment {
+                epoch: 1,
+                ordinal: 0,
+            },
+            4,
+        )],
+        Some(1),
+    )
+    .expect("grant 4 ro pages");
+
+    let q1 = (EPOCH1, 0);
+    let q2 = (EPOCH2, 0);
+    let q3 = (EPOCH3, 0);
+    let mut next_id = 1u64;
+    let mut rid = || {
+        let id = RequestId(next_id);
+        next_id += 1;
+        id
+    };
+
+    let r = rid();
+    pool.take(
+        q1,
+        r,
+        Request::SetTarget {
+            arena: u32::from(rw1),
+            bytes: 8 * PAGE,
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q1, r, Completion::Resized { bytes: 8 * PAGE }))
+    );
+    let r = rid();
+    pool.take(
+        q1,
+        r,
+        Request::SetTarget {
+            arena: u32::from(ro),
+            bytes: 4 * PAGE,
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q1, r, Completion::Resized { bytes: 4 * PAGE }))
+    );
+
+    // Epoch 1 publishes `key(10)` into `kv_ro@0` and `key(11)` into `kv_ro@PAGE`.
+    let r = rid();
+    pool.take(
+        q1,
+        r,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    let _ = pool.next_completion();
+    let r = rid();
+    pool.take(
+        q1,
+        r,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, 2)])],
+        },
+    );
+    let alloc1 = next_allocate(&mut pool).expect("epoch 1 grow");
+    crate::machine::Machine::take(&mut pool, alloc1.answer(vec![Some(0), Some(PAGE)]));
+    let _ = pool.next_completion();
+    for (pos, k, ro_off) in [(0u32, key(10), 0u64), (1u32, key(11), PAGE)] {
+        let r = rid();
+        pool.take(
+            q1,
+            r,
+            Request::Commit {
+                owner: OwnerId(1),
+                class: 0,
+                at: pos,
+                key: k,
+                tokens: 1,
+                after: vec![],
+            },
+        );
+        assert_eq!(pool.next_completion(), Some((q1, r, Completion::Committed)));
+        let pub_q = next_allocate(&mut pool).expect("publish to kv_ro");
+        crate::machine::Machine::take(&mut pool, pub_q.answer(vec![Some(ro_off)]));
+        let Some(Output::Move(mv)) = pool.next_asked() else {
+            panic!("expected publish move");
+        };
+        crate::machine::Machine::take(&mut pool, mv.finished(true, vec![]));
+        while pool.next_asked().is_some() {}
+    }
+
+    // Epoch 2 (v25) opens same layout, takes `Lease(ro)`, grows 2 private blocks in `kv_rw_2`,
+    // and commits `key(10)` (already in `kv_ro@0`).
+    let (layout2, _) = make_layout(2);
+    let opened2 = pool.admit(EPOCH2, &layout2).expect("epoch 2 admits");
+    let rw2 = opened2[0].0;
+    let r = rid();
+    pool.take(
+        q2,
+        r,
+        Request::Lease {
+            arena: u32::from(ro),
+        },
+    );
+    assert_eq!(pool.next_completion(), Some((q2, r, Completion::Done)));
+    while pool.next_asked().is_some() {}
+    let r = rid();
+    pool.take(
+        q2,
+        r,
+        Request::SetTarget {
+            arena: u32::from(rw2),
+            bytes: 8 * PAGE,
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q2, r, Completion::Resized { bytes: 8 * PAGE }))
+    );
+    let r = rid();
+    pool.take(
+        q2,
+        r,
+        Request::Attach {
+            owner: OwnerId(2),
+            group: GroupId(0),
+        },
+    );
+    let _ = pool.next_completion();
+    let r = rid();
+    pool.take(
+        q2,
+        r,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(2), vec![(0, 2)])],
+        },
+    );
+    let alloc2 = next_allocate(&mut pool).expect("epoch 2 grow");
+    crate::machine::Machine::take(&mut pool, alloc2.answer(vec![Some(0), Some(PAGE)]));
+    let _ = pool.next_completion();
+
+    // Commit pos 0 with already-published `key(10)`: must emit `Duplicate` + zero-copy `Repoint`
+    // (`kv_rw_2@0 -> kv_ro@0`) without requesting any `kv_ro` allocation!
+    let r = rid();
+    pool.take(
+        q2,
+        r,
+        Request::Commit {
+            owner: OwnerId(2),
+            class: 0,
+            at: 0,
+            key: key(10),
+            tokens: 1,
+            after: vec![],
+        },
+    );
+    assert_eq!(pool.next_completion(), Some((q2, r, Completion::Duplicate)));
+    let mut repoint_mv = None;
+    let mut fixed_seen = false;
+    while let Some(out) = pool.next_asked() {
+        match out {
+            Output::Move(mv) => {
+                assert!(mv.is_repoint(), "expected zero-copy repoint move");
+                assert_eq!(
+                    mv.page(),
+                    Page {
+                        arena: u32::from(rw2),
+                        offset: 0,
+                        bytes: PAGE,
+                    }
+                );
+                assert_eq!(
+                    mv.to(),
+                    Location::Page(Page {
+                        arena: u32::from(ro),
+                        offset: 0,
+                        bytes: PAGE,
+                    })
+                );
+                assert!(matches!(mv.stated(), Completion::Repoint { .. }));
+                repoint_mv = Some(mv);
+            }
+            Output::Fixed {
+                pages, fixed: true, ..
+            } => {
+                assert_eq!(pages.len(), 1);
+                assert_eq!(pages[0].arena, u32::from(rw2));
+                assert_eq!(pages[0].offset, 0);
+                fixed_seen = true;
+            }
+            Output::Allocate(_) => panic!("zero-copy repoint must not allocate in kv_ro"),
+            _ => {}
+        }
+    }
+    let repoint_mv = repoint_mv.expect("must emit zero-copy Repoint move");
+    assert!(
+        fixed_seen,
+        "must fix source rw2 page while repoint is in flight"
+    );
+    pool.check().unwrap();
+
+    // Format 27 express refuses while repoint is live; format 28 snapshot + resume preserves it!
+    let snap = pool.snapshot().expect("snapshot with live repoint");
+    assert!(
+        snap.clone().express(27).is_err(),
+        "format 27 must refuse snapshot with active repoint flight"
+    );
+    let (mut pool, outstanding) = BufferPool::resume(snap).expect("resume format 28 snapshot");
+    pool.check().unwrap();
+    let resumed_mv = outstanding
+        .into_iter()
+        .find_map(|o| match o {
+            Output::Move(m) if m.id() == repoint_mv.id() => Some(m),
+            _ => None,
+        })
+        .expect("resumed pool must re-expose active repoint flight");
+    assert!(resumed_mv.is_repoint());
+    assert!(matches!(resumed_mv.stated(), Completion::Repoint { .. }));
+
+    // Complete repoint with reader stamp `(0, 2)` and advance -> `kv_rw_2@0` frees cleanly!
+    crate::machine::Machine::take(&mut pool, resumed_mv.finished(true, vec![(GroupId(0), 2)]));
+    while pool.next_asked().is_some() {}
+    pool.advance(EPOCH2, GroupId(0), 2);
+    let mut freed_rw2_0 = false;
+    while let Some(out) = pool.next_asked() {
+        if let Output::Freed { pages, .. } = out {
+            if pages
+                .iter()
+                .any(|p| p.arena == u32::from(rw2) && p.offset == 0)
+            {
+                freed_rw2_0 = true;
+            }
+        }
+    }
+    assert!(
+        freed_rw2_0,
+        "old rw2@0 page must free once repoint readers finish"
+    );
+    // Now that no repoint flight is active, `express(27)` succeeds cleanly.
+    let mut drained_snap = pool.snapshot().expect("snapshot after repoint drain");
+    drained_snap
+        .express(27)
+        .expect("format 27 must accept snapshot once repoint flights drained");
+
+    // Epoch 3 (v24) opens same layout and commits duplicate `key(10)` -> must fall back to R4
+    // private duplicate without emitting `Repoint` or allocating in `kv_ro`.
+    let (mut layout3, _) = make_layout(3);
+    layout3.oldest = 24;
+    layout3.newest = Some(24);
+    let opened3 = pool.admit(EPOCH3, &layout3).expect("epoch 3 (v24) admits");
+    let rw3 = opened3[0].0;
+    let r = rid();
+    pool.take(
+        q3,
+        r,
+        Request::SetTarget {
+            arena: u32::from(rw3),
+            bytes: 8 * PAGE,
+        },
+    );
+    let _ = pool.next_completion();
+    let r = rid();
+    pool.take(
+        q3,
+        r,
+        Request::Attach {
+            owner: OwnerId(3),
+            group: GroupId(0),
+        },
+    );
+    let _ = pool.next_completion();
+    let r = rid();
+    pool.take(
+        q3,
+        r,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(3), vec![(0, 1)])],
+        },
+    );
+    let alloc3 = next_allocate(&mut pool).expect("epoch 3 grow");
+    crate::machine::Machine::take(&mut pool, alloc3.answer(vec![Some(0)]));
+    let _ = pool.next_completion();
+    let r = rid();
+    pool.take(
+        q3,
+        r,
+        Request::Commit {
+            owner: OwnerId(3),
+            class: 0,
+            at: 0,
+            key: key(10),
+            tokens: 1,
+            after: vec![],
+        },
+    );
+    assert_eq!(pool.next_completion(), Some((q3, r, Completion::Duplicate)));
+    while let Some(out) = pool.next_asked() {
+        assert!(
+            !matches!(out, Output::Move(_) | Output::Allocate(_)),
+            "v24 session must fall back to R4 without emitting Repoint or kv_ro Allocate: {out:?}"
+        );
+    }
+    pool.check().unwrap();
+}
+
+/// Regression for `#597` (`test_an_unrecoverable_gpu_fails_over_to_a_free_healthy_gpu`):
+/// When GPU 0 publishes a block from its epoch-private `kv_rw_0` (`region = r`) into `kv_ro_0`
+/// and GPU 0's session closes while `kv_ro_0` still holds the published block, failing over to
+/// GPU 1 opens a new `kv_rw_1` (which may reuse closed region slot `r`) paired with a distinct
+/// `kv_ro_1`:
+/// 1. Publishing from `kv_rw_0 -> kv_ro_0` rehomes `paged.arena` to `kv_ro_0`, so GPU 1's first
+///    commit of the same key on reused region `r` does not collide with GPU 0's `kv_ro_0` block
+///    and commits + publishes cleanly into GPU 1's `kv_ro_1`.
+/// 2. GPU 1's subsequent duplicate commit of that key emits `Completion::Repoint` strictly
+///    targeting GPU 1's `kv_ro_1` (never GPU 0's unmapped `kv_ro_0`) and frees the `kv_rw_1` page
+///    cleanly once `Request::Moved { ok: true }` lands.
+#[test]
+fn gpu_failover_reused_rw_region_rehomes_published_ro_and_never_repoints_foreign_gpu() {
+    const GPU0_EPOCH: u32 = 1;
+    const GPU1_EPOCH: u32 = 2;
+
+    let make_gpu_layout = |gpu: u64, epoch: u64| {
+        let mut layout = paged_layout(vec![stated(0, "process a", 1, vec![vec![0], vec![3]])]);
+        layout.epoch = epoch;
+        layout.regions[1].name = format!("rows-gpu{gpu}-{epoch}");
+        layout.regions[1].space = format!("rows-gpu{gpu}-{epoch}");
+        layout.regions[1].units = 2;
+        layout.regions[1].limit = 4;
+        layout.regions[0].name = format!("kv-rw-gpu{gpu}-{epoch}");
+        layout.regions[0].space = format!("dev-rw-gpu{gpu}-{epoch}");
+        layout.regions[0].reserved = 0;
+        layout.regions[0].units = 0;
+        layout.regions[0].limit = 16;
+        let mut ro = layout.regions[0].clone();
+        ro.name = format!("kv-ro-gpu{gpu}");
+        ro.space = format!("kv-ro-gpu{gpu}");
+        ro.reserved = 0;
+        ro.units = 0;
+        ro.limit = 16;
+        let ro_idx = layout.regions.len() as u8;
+        layout.regions.push(ro);
+        layout.groups[0].regions[0].push(ro_idx);
+        (layout, ro_idx)
+    };
+
+    let mut pool = BufferPool::new((1000, 1000));
+    let mut next_id = 1u64;
+    let mut rid = || {
+        let id = RequestId(next_id);
+        next_id += 1;
+        id
+    };
+
+    // 1. Engine 1 opens on GPU 0, commits key(1) in `rw_gpu0`, publishes it into `ro_gpu0`, then
+    //    dies (session close) while `ro_gpu0` stays open holding key(1).
+    let (layout0, ro_idx) = make_gpu_layout(0, 1);
+    let opened0 = pool.admit(GPU0_EPOCH, &layout0).expect("gpu0 admits");
+    let rw_gpu0 = opened0[0].0;
+    let ro_gpu0 = opened0[usize::from(ro_idx)].0;
+    pool.grant_segments(
+        ro_gpu0,
+        0,
+        &[(
+            Segment {
+                epoch: 1,
+                ordinal: 0,
+            },
+            4,
+        )],
+        Some(1),
+    )
+    .expect("grant gpu0 ro");
+    let q0 = (GPU0_EPOCH, 0);
+    for (arena, bytes) in [(rw_gpu0, 4 * PAGE), (ro_gpu0, 4 * PAGE)] {
+        let r = rid();
+        pool.take(
+            q0,
+            r,
+            Request::SetTarget {
+                arena: u32::from(arena),
+                bytes,
+            },
+        );
+        assert_eq!(
+            pool.next_completion(),
+            Some((q0, r, Completion::Resized { bytes }))
+        );
+    }
+    let r = rid();
+    pool.take(
+        q0,
+        r,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    let _ = pool.next_completion();
+    let r = rid();
+    pool.take(
+        q0,
+        r,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, 1)])],
+        },
+    );
+    let alloc0 = next_allocate(&mut pool).expect("gpu0 grow");
+    crate::machine::Machine::take(&mut pool, alloc0.answer(vec![Some(0)]));
+    let _ = pool.next_completion();
+    let r = rid();
+    pool.take(
+        q0,
+        r,
+        Request::Commit {
+            owner: OwnerId(1),
+            class: 0,
+            at: 0,
+            key: key(1),
+            tokens: 1,
+            after: vec![],
+        },
+    );
+    assert_eq!(pool.next_completion(), Some((q0, r, Completion::Committed)));
+    let pub0 = next_allocate(&mut pool).expect("gpu0 publish to ro_gpu0");
+    crate::machine::Machine::take(&mut pool, pub0.answer(vec![Some(0)]));
+    let Some(Output::Move(mv0)) = pool.next_asked() else {
+        panic!("expected gpu0 publish move");
+    };
+    crate::machine::Machine::take(&mut pool, mv0.finished(true, vec![]));
+    while pool.next_asked().is_some() {}
+
+    // Engine 1 dies on GPU 0 -> its `rw_gpu0` closes; `ro_gpu0` remains open with published key(1).
+    pool.end(GPU0_EPOCH);
+    while pool.next_asked().is_some() {}
+    pool.check().unwrap();
+    assert!(
+        pool.region_reusable(usize::from(rw_gpu0)),
+        "rehomed published block must leave closed rw_gpu0 reusable with zero stale region refs"
+    );
+
+    // 2. Engine 2 fails over to GPU 1 (`rw_gpu1` reuses `rw_gpu0`'s region slot, paired with a
+    //    distinct `ro_gpu1`).
+    let (layout1, ro_idx1) = make_gpu_layout(1, 2);
+    let opened1 = pool.admit(GPU1_EPOCH, &layout1).expect("gpu1 admits");
+    let rw_gpu1 = opened1[0].0;
+    let ro_gpu1 = opened1[usize::from(ro_idx1)].0;
+    assert_eq!(rw_gpu1, rw_gpu0, "closed rw_gpu0 slot is reused by rw_gpu1");
+    assert_ne!(ro_gpu1, ro_gpu0, "gpu1 has its own distinct kv_ro arena");
+    pool.grant_segments(
+        ro_gpu1,
+        0,
+        &[(
+            Segment {
+                epoch: 2,
+                ordinal: 0,
+            },
+            4,
+        )],
+        Some(2),
+    )
+    .expect("grant gpu1 ro");
+    let q1 = (GPU1_EPOCH, 0);
+    for (arena, bytes) in [(rw_gpu1, 4 * PAGE), (ro_gpu1, 4 * PAGE)] {
+        let r = rid();
+        pool.take(
+            q1,
+            r,
+            Request::SetTarget {
+                arena: u32::from(arena),
+                bytes,
+            },
+        );
+        assert_eq!(
+            pool.next_completion(),
+            Some((q1, r, Completion::Resized { bytes }))
+        );
+    }
+
+    // First request on GPU 1 commits key(1): must NOT collide with GPU 0's `ro_gpu0` copy!
+    let r = rid();
+    pool.take(
+        q1,
+        r,
+        Request::Attach {
+            owner: OwnerId(2),
+            group: GroupId(0),
+        },
+    );
+    let _ = pool.next_completion();
+    let r = rid();
+    pool.take(
+        q1,
+        r,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(2), vec![(0, 1)])],
+        },
+    );
+    let alloc1 = next_allocate(&mut pool).expect("gpu1 req1 grow");
+    crate::machine::Machine::take(&mut pool, alloc1.answer(vec![Some(0)]));
+    let _ = pool.next_completion();
+    let r = rid();
+    pool.take(
+        q1,
+        r,
+        Request::Commit {
+            owner: OwnerId(2),
+            class: 0,
+            at: 0,
+            key: key(1),
+            tokens: 1,
+            after: vec![],
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q1, r, Completion::Committed)),
+        "gpu1 first commit of key(1) must commit on gpu1 rather than colliding with dead gpu0"
+    );
+    let pub1 = next_allocate(&mut pool).expect("gpu1 publish key(1) to ro_gpu1");
+    crate::machine::Machine::take(&mut pool, pub1.answer(vec![Some(PAGE)]));
+    let Some(Output::Move(mv1)) = pool.next_asked() else {
+        panic!("expected gpu1 publish move");
+    };
+    assert_eq!(
+        mv1.to(),
+        Location::Page(Page {
+            arena: u32::from(ro_gpu1),
+            offset: PAGE,
+            bytes: PAGE,
+        })
+    );
+    crate::machine::Machine::take(&mut pool, mv1.finished(true, vec![(GroupId(0), 1)]));
+    while let Some(out) = pool.next_asked() {
+        if let Output::Migrate(m) = out {
+            crate::machine::Machine::take(&mut pool, m.answer(vec![]));
+        }
+    }
+    pool.advance(GPU1_EPOCH, GroupId(0), 1);
+    while let Some(out) = pool.next_asked() {
+        if let Output::Migrate(m) = out {
+            crate::machine::Machine::take(&mut pool, m.answer(vec![]));
+        }
+    }
+
+    // Second request on GPU 1 commits duplicate key(1): must repoint zero-copy to `ro_gpu1@PAGE`,
+    // NEVER to foreign GPU 0's `ro_gpu0@0`!
+    let r = rid();
+    pool.take(
+        q1,
+        r,
+        Request::Attach {
+            owner: OwnerId(3),
+            group: GroupId(0),
+        },
+    );
+    let att3 = pool.next_completion();
+    assert!(
+        matches!(att3, Some((q, req, Completion::Attached { .. })) if q == q1 && req == r),
+        "gpu1 req2 attach must succeed: {att3:?}"
+    );
+    let r = rid();
+    pool.take(
+        q1,
+        r,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 2,
+            items: vec![(OwnerId(3), vec![(0, 1)])],
+        },
+    );
+    let alloc2 = next_allocate(&mut pool).unwrap_or_else(|| {
+        panic!(
+            "gpu1 req2 grow failed; completion={:?} outstanding={:?}",
+            pool.next_completion(),
+            pool.outstanding()
+        )
+    });
+    crate::machine::Machine::take(&mut pool, alloc2.answer(vec![Some(0)]));
+    let _ = pool.next_completion();
+    let r = rid();
+    pool.take(
+        q1,
+        r,
+        Request::Commit {
+            owner: OwnerId(3),
+            class: 0,
+            at: 0,
+            key: key(1),
+            tokens: 1,
+            after: vec![],
+        },
+    );
+    assert_eq!(pool.next_completion(), Some((q1, r, Completion::Duplicate)));
+    let mut repoint_mv = None;
+    while let Some(out) = pool.next_asked() {
+        if let Output::Move(mv) = out {
+            assert!(mv.is_repoint());
+            assert_eq!(
+                mv.page(),
+                Page {
+                    arena: u32::from(rw_gpu1),
+                    offset: 0,
+                    bytes: PAGE,
+                }
+            );
+            assert_eq!(
+                mv.to(),
+                Location::Page(Page {
+                    arena: u32::from(ro_gpu1),
+                    offset: PAGE,
+                    bytes: PAGE,
+                }),
+                "repoint target must reside in gpu1's ro_gpu1, never foreign gpu0's ro_gpu0"
+            );
+            repoint_mv = Some(mv);
+        }
+    }
+    let repoint_mv = repoint_mv.expect("must emit repoint to ro_gpu1");
+    crate::machine::Machine::take(&mut pool, repoint_mv.finished(true, vec![(GroupId(0), 3)]));
+    while pool.next_asked().is_some() {}
+    pool.advance(GPU1_EPOCH, GroupId(0), 3);
+    let mut freed = false;
+    while let Some(out) = pool.next_asked() {
+        if let Output::Freed { pages, .. } = out {
+            if pages
+                .iter()
+                .any(|p| p.arena == u32::from(rw_gpu1) && p.offset == 0)
+            {
+                freed = true;
+            }
+        }
+    }
+    assert!(
+        freed,
+        "source rw_gpu1@0 page must free after ok=true repoint"
+    );
+    pool.check().unwrap();
+}
+
+/// Zero-copy `Completion::Repoint` must respect `block_within_client_mapped`: if Epoch 2 grew
+/// segmented `kv_ro` past Epoch 1's mapped extent and published a key in the tail segment,
+/// Epoch 1 committing a duplicate of that key must NOT emit a `Repoint` targeting an unmapped
+/// `kv_ro` offset (must fall back cleanly to R4).
+#[test]
+fn dual_arena_duplicate_commit_never_repoints_past_client_mapped_extent() {
+    const EPOCH1: u32 = 1;
+    const EPOCH2: u32 = 2;
+
+    let make_layout = |epoch: u64| {
+        let mut layout = paged_layout(vec![stated(0, "process a", 1, vec![vec![0], vec![3]])]);
+        layout.epoch = epoch;
+        layout.regions[1].name = format!("rows-a-{epoch}");
+        layout.regions[1].space = format!("rows-a-{epoch}");
+        layout.regions[1].units = 2;
+        layout.regions[1].limit = 4;
+        layout.regions[0].name = format!("kv-rw-{epoch}");
+        layout.regions[0].space = format!("dev-rw-{epoch}");
+        layout.regions[0].reserved = 0;
+        layout.regions[0].units = 0;
+        layout.regions[0].limit = 16;
+        let mut ro = layout.regions[0].clone();
+        ro.name = "kv-ro".into();
+        ro.space = "kv-ro".into();
+        ro.reserved = 0;
+        ro.units = 0;
+        ro.limit = 16;
+        let ro_idx = layout.regions.len() as u8;
+        layout.regions.push(ro);
+        layout.groups[0].regions[0].push(ro_idx);
+        (layout, ro_idx)
+    };
+
+    let mut pool = BufferPool::new((1000, 1000));
+    let mut next_id = 1u64;
+    let mut rid = || {
+        let id = RequestId(next_id);
+        next_id += 1;
+        id
+    };
+
+    // Epoch 1 opens and maps only 1 unit (`[0, PAGE)`) of segmented `kv_ro`.
+    let (layout1, ro_idx) = make_layout(1);
+    let opened1 = pool.admit(EPOCH1, &layout1).expect("epoch 1 admits");
+    let rw1 = opened1[0].0;
+    let ro = opened1[usize::from(ro_idx)].0;
+    pool.grant_segments(
+        ro,
+        0,
+        &[(
+            Segment {
+                epoch: 1,
+                ordinal: 0,
+            },
+            1,
+        )],
+        Some(1),
+    )
+    .expect("grant 1 ro unit to epoch 1");
+    let q1 = (EPOCH1, 0);
+    let q2 = (EPOCH2, 0);
+    for (arena, bytes) in [(rw1, 4 * PAGE), (ro, PAGE)] {
+        let r = rid();
+        pool.take(
+            q1,
+            r,
+            Request::SetTarget {
+                arena: u32::from(arena),
+                bytes,
+            },
+        );
+        assert_eq!(
+            pool.next_completion(),
+            Some((q1, r, Completion::Resized { bytes }))
+        );
+    }
+    // Epoch 1 closes admission while idle so Epoch 2 can grow `kv_ro` past Epoch 1's 1-unit
+    // mapped extent, then reopens admission (or commits an already-attached owner) below.
+    let r = rid();
+    pool.take(
+        q1,
+        r,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    let _ = pool.next_completion();
+    let r = rid();
+    pool.take(
+        q1,
+        r,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, 1)])],
+        },
+    );
+    let alloc1 = next_allocate(&mut pool).expect("epoch 1 grow");
+    crate::machine::Machine::take(&mut pool, alloc1.answer(vec![Some(0)]));
+    let _ = pool.next_completion();
+
+    // Epoch 2 opens, takes `Lease(ro)`, maps a second segment (`[PAGE, 2*PAGE)`), and publishes
+    // `key(99)` at offset `PAGE` (strictly past Epoch 1's 1-unit mapped extent).
+    let (layout2, _) = make_layout(2);
+    let opened2 = pool.admit(EPOCH2, &layout2).expect("epoch 2 admits");
+    let rw2 = opened2[0].0;
+    pool.grant_segments(
+        ro,
+        1,
+        &[(
+            Segment {
+                epoch: 2,
+                ordinal: 1,
+            },
+            1,
+        )],
+        Some(2),
+    )
+    .expect("grant 2nd ro unit");
+    // Lift Epoch 2's peer cap on `ro` by draining Epoch 1's admission while keeping Owner 1
+    // alive? No — Epoch 2 can only grow past Epoch 1's mapped extent once Epoch 1 has no unlent
+    // owners; attach Owner 1 on Epoch 1 AFTER Epoch 2 grows `ro`!
+    let r = rid();
+    pool.take(
+        q1,
+        r,
+        Request::Detach {
+            owner: OwnerId(1),
+            after: vec![],
+        },
+    );
+    let _ = pool.next_completion();
+    let r = rid();
+    pool.take(q1, r, Request::Admission { open: false });
+    assert_eq!(pool.next_completion(), Some((q1, r, Completion::Done)));
+    let r = rid();
+    pool.take(
+        q2,
+        r,
+        Request::Lease {
+            arena: u32::from(ro),
+        },
+    );
+    assert_eq!(pool.next_completion(), Some((q2, r, Completion::Done)));
+    while pool.next_asked().is_some() {}
+    for (arena, bytes) in [(rw2, 4 * PAGE), (ro, 2 * PAGE)] {
+        let r = rid();
+        pool.take(
+            q2,
+            r,
+            Request::SetTarget {
+                arena: u32::from(arena),
+                bytes,
+            },
+        );
+        assert_eq!(
+            pool.next_completion(),
+            Some((q2, r, Completion::Resized { bytes }))
+        );
+    }
+    let r = rid();
+    pool.take(
+        q2,
+        r,
+        Request::Attach {
+            owner: OwnerId(2),
+            group: GroupId(0),
+        },
+    );
+    let _ = pool.next_completion();
+    let r = rid();
+    pool.take(
+        q2,
+        r,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(2), vec![(0, 1)])],
+        },
+    );
+    let alloc2 = next_allocate(&mut pool).expect("epoch 2 grow");
+    crate::machine::Machine::take(&mut pool, alloc2.answer(vec![Some(0)]));
+    let _ = pool.next_completion();
+    let r = rid();
+    pool.take(
+        q2,
+        r,
+        Request::Commit {
+            owner: OwnerId(2),
+            class: 0,
+            at: 0,
+            key: key(99),
+            tokens: 1,
+            after: vec![],
+        },
+    );
+    assert_eq!(pool.next_completion(), Some((q2, r, Completion::Committed)));
+    let pub2 = next_allocate(&mut pool).expect("epoch 2 publish key(99) at tail PAGE");
+    crate::machine::Machine::take(&mut pool, pub2.answer(vec![Some(PAGE)]));
+    let Some(Output::Move(mv2)) = pool.next_asked() else {
+        panic!("expected publish move");
+    };
+    crate::machine::Machine::take(&mut pool, mv2.finished(true, vec![]));
+    while pool.next_asked().is_some() {}
+
+    // Epoch 1 re-opens admission (still mapped only up to 1 unit `[0, PAGE)` of `kv_ro`) and
+    // commits duplicate `key(99)`: `kv_ro@PAGE` is past Epoch 1's mapped extent (`1`),
+    // so Epoch 1 MUST NOT receive `Completion::Repoint` targeting `kv_ro@PAGE` (falls back to R4).
+    let r = rid();
+    pool.take(q1, r, Request::Admission { open: true });
+    assert_eq!(pool.next_completion(), Some((q1, r, Completion::Done)));
+    let r = rid();
+    pool.take(
+        q1,
+        r,
+        Request::Attach {
+            owner: OwnerId(3),
+            group: GroupId(0),
+        },
+    );
+    let att1 = pool.next_completion();
+    assert!(
+        matches!(att1, Some((q, req, Completion::Attached { .. })) if q == q1 && req == r),
+        "epoch 1 owner 3 attach must succeed: {att1:?}"
+    );
+    let r = rid();
+    pool.take(
+        q1,
+        r,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 2,
+            items: vec![(OwnerId(3), vec![(0, 1)])],
+        },
+    );
+    let alloc1 = next_allocate(&mut pool).unwrap_or_else(|| {
+        panic!(
+            "epoch 1 grow failed; completion={:?}",
+            pool.next_completion()
+        )
+    });
+    crate::machine::Machine::take(&mut pool, alloc1.answer(vec![Some(PAGE)]));
+    let _ = pool.next_completion();
+    let r = rid();
+    pool.take(
+        q1,
+        r,
+        Request::Commit {
+            owner: OwnerId(3),
+            class: 0,
+            at: 0,
+            key: key(99),
+            tokens: 1,
+            after: vec![],
+        },
+    );
+    assert_eq!(pool.next_completion(), Some((q1, r, Completion::Duplicate)));
+    while let Some(out) = pool.next_asked() {
+        assert!(
+            !matches!(out, Output::Move(_) | Output::Freed { .. }),
+            "epoch 1 must not receive Repoint/Freed targeting unmapped kv_ro@PAGE: {out:?}"
+        );
     }
     pool.check().unwrap();
 }

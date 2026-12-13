@@ -1880,6 +1880,176 @@ pub(crate) proof fn lemma_blocks_meta_preserves_roles_inv(
     };
 }
 
+/// Preserves block-dependent role invariants when at most one live block (`target_bid`) updates
+/// its `region_spec` (for example, rehoming a published block's `paged.arena` from `kv_rw` to
+/// `kv_ro` once all of its pages have moved) and no sibling copy in the same cache entry shares
+/// the new region.
+pub(crate) proof fn lemma_blocks_rehome_preserves_roles_inv(
+    old_blocks: Seq<Option<Block>>,
+    new_blocks: Seq<Option<Block>>,
+    cache: Seq<Entry>,
+    owners_vals: Seq<Owner>,
+    owners_map: Map<(ClientId, OwnerId), Owner>,
+    groups: Seq<Group>,
+    copies: Seq<Vec<Copy>>,
+    target_bid: BlockId,
+)
+    requires
+        cache_entries_wf(cache, old_blocks),
+        deferred_commits_wf(groups, owners_vals, owners_map, old_blocks),
+        owners_priv_valid_wf(owners_vals, old_blocks),
+        copies_valid_mem_wf(copies, old_blocks),
+        new_blocks.len() == old_blocks.len(),
+        forall|bid: int| 0 <= bid < old_blocks.len() && old_blocks[bid].is_some() ==> {
+            &&& new_blocks[bid].is_some()
+            &&& (old_blocks[bid].unwrap().valid.nonempty_spec()
+                ==> new_blocks[bid].unwrap().valid.nonempty_spec())
+            &&& (old_blocks[bid].unwrap().has_storage_spec()
+                ==> new_blocks[bid].unwrap().has_storage_spec())
+            &&& (bid != target_bid as int ==> new_blocks[bid] == old_blocks[bid])
+        },
+        forall|ci: int, d1: int, d2: int|
+            #![trigger cache[ci].device@[d1], cache[ci].device@[d2]]
+            0 <= ci < cache.len()
+                && 0 <= d1 < cache[ci].device@.len()
+                && 0 <= d2 < cache[ci].device@.len()
+                && d1 != d2
+                && cache[ci].device@[d1].0 == target_bid
+            ==> {
+                let other = cache[ci].device@[d2].0;
+                (other as int) < new_blocks.len()
+                    && new_blocks[other as int].is_some()
+                    && (target_bid as int) < new_blocks.len()
+                    && new_blocks[target_bid as int].is_some()
+                    && new_blocks[other as int].unwrap().region_spec()
+                        != new_blocks[target_bid as int].unwrap().region_spec()
+            },
+    ensures
+        cache_entries_wf(cache, new_blocks),
+        deferred_commits_wf(groups, owners_vals, owners_map, new_blocks),
+        owners_priv_valid_wf(owners_vals, new_blocks),
+        copies_valid_mem_wf(copies, new_blocks),
+{
+    assert(cache_entries_wf(cache, new_blocks)) by {
+        assert forall|ci: int| 0 <= ci < cache.len() implies {
+            let dev = (#[trigger] cache[ci]).device@;
+            &&& forall|d: int| 0 <= d < dev.len() ==> {
+                let bid = (#[trigger] dev[d]).0;
+                (bid as int) < new_blocks.len()
+                    && new_blocks[bid as int].is_some()
+                    && new_blocks[bid as int].unwrap().valid.nonempty_spec()
+                    && new_blocks[bid as int].unwrap().has_storage_spec()
+            }
+            &&& forall|d1: int, d2: int|
+                #![trigger dev[d1], dev[d2]]
+                0 <= d1 < d2 < dev.len() ==> {
+                    let b1 = dev[d1].0;
+                    let b2 = dev[d2].0;
+                    new_blocks[b1 as int].unwrap().region_spec()
+                        != new_blocks[b2 as int].unwrap().region_spec()
+                }
+        } by {
+            let dev = cache[ci].device@;
+            assert forall|d: int| 0 <= d < dev.len() implies {
+                let bid = (#[trigger] dev[d]).0;
+                (bid as int) < new_blocks.len()
+                    && new_blocks[bid as int].is_some()
+                    && new_blocks[bid as int].unwrap().valid.nonempty_spec()
+                    && new_blocks[bid as int].unwrap().has_storage_spec()
+            } by {
+                let bid = dev[d].0;
+                assert((bid as int) < old_blocks.len() && old_blocks[bid as int].is_some());
+            };
+            assert forall|d1: int, d2: int|
+                #![trigger dev[d1], dev[d2]]
+                0 <= d1 < d2 < dev.len() implies {
+                    let b1 = dev[d1].0;
+                    let b2 = dev[d2].0;
+                    new_blocks[b1 as int].unwrap().region_spec()
+                        != new_blocks[b2 as int].unwrap().region_spec()
+                }
+            by {
+                let b1 = dev[d1].0;
+                let b2 = dev[d2].0;
+                assert((b1 as int) < old_blocks.len() && old_blocks[b1 as int].is_some());
+                assert((b2 as int) < old_blocks.len() && old_blocks[b2 as int].is_some());
+                if b1 == target_bid {
+                    assert(new_blocks[b2 as int].unwrap().region_spec()
+                        != new_blocks[b1 as int].unwrap().region_spec());
+                } else if b2 == target_bid {
+                    assert(new_blocks[b1 as int].unwrap().region_spec()
+                        != new_blocks[b2 as int].unwrap().region_spec());
+                } else {
+                    assert(old_blocks[b1 as int].unwrap().region_spec()
+                        != old_blocks[b2 as int].unwrap().region_spec());
+                }
+            };
+        };
+    };
+    assert(deferred_commits_wf(groups, owners_vals, owners_map, new_blocks)) by {
+        assert forall|gi: int, di: int|
+            0 <= gi < groups.len() && 0 <= di < (#[trigger] groups[gi]).deferred@.len()
+        implies deferred_item_wf(owners_vals, owners_map, new_blocks, (#[trigger] groups[gi].deferred@[di]).1)
+        by {
+            assert(deferred_item_wf(owners_vals, owners_map, old_blocks, groups[gi].deferred@[di].1));
+        };
+    };
+    assert(owners_priv_valid_wf(owners_vals, new_blocks)) by {
+        assert forall|oi: int, cls: int, j: int|
+            0 <= oi < owners_vals.len()
+                && 0 <= cls < (#[trigger] owners_vals[oi]).tables@.len()
+                && 0 <= j < (#[trigger] owners_vals[oi].tables@[cls])@.len()
+        implies match (#[trigger] owners_vals[oi].tables@[cls]@[j]).1 {
+            Held::Private(bid) => (bid as int) < new_blocks.len()
+                && new_blocks[bid as int].is_some()
+                && new_blocks[bid as int].unwrap().valid.nonempty_spec(),
+            Held::Shared(_) => true,
+        } by {
+            match owners_vals[oi].tables@[cls]@[j].1 {
+                Held::Private(bid) => {
+                    assert((bid as int) < old_blocks.len() && old_blocks[bid as int].is_some());
+                }
+                Held::Shared(_) => {}
+            }
+        };
+    };
+    assert(copies_valid_mem_wf(copies, new_blocks)) by {
+        assert forall|ti: int, ci: int|
+            0 <= ti < copies.len() && 0 <= ci < (#[trigger] copies[ti])@.len()
+        implies {
+            let cp = (#[trigger] copies[ti]@[ci]);
+            match cp.to {
+                Target::Owner { key, .. } => {
+                    &&& cp.memory.0 != 0
+                    &&& (key.is_some() && !cp.fill ==> (cp.write as int) < new_blocks.len()
+                        && new_blocks[cp.write as int].is_some()
+                        && new_blocks[cp.write as int].unwrap().has_storage_spec())
+                }
+                Target::Import { .. } => {
+                    &&& (cp.write as int) < new_blocks.len()
+                    &&& new_blocks[cp.write as int].is_some()
+                    &&& new_blocks[cp.write as int].unwrap().valid.nonempty_spec()
+                    &&& new_blocks[cp.write as int].unwrap().has_storage_spec()
+                }
+                _ => true,
+            }
+        } by {
+            let cp = copies[ti]@[ci];
+            match cp.to {
+                Target::Owner { key, .. } => {
+                    if key.is_some() && !cp.fill {
+                        assert((cp.write as int) < old_blocks.len() && old_blocks[cp.write as int].is_some());
+                    }
+                }
+                Target::Import { .. } => {
+                    assert((cp.write as int) < old_blocks.len() && old_blocks[cp.write as int].is_some());
+                }
+                _ => {}
+            }
+        };
+    };
+}
+
 /// Clearing a block slot `id` whose 8-table `principal_refs` is 0 preserves all block-dependent
 /// role invariants.
 pub(crate) proof fn lemma_reclaim_last_preserves_roles_inv(

@@ -534,6 +534,12 @@ mod tests {
                 to: Location::Page(page(0, 9)),
                 after: vec![(GroupId(0), 5)],
             },
+            Completion::Repoint {
+                id: 3,
+                page: page(0, 4),
+                to: page(1, 2),
+                after: vec![(GroupId(0), 6)],
+            },
             Completion::Freed {
                 pages: vec![page(0, 3)],
             },

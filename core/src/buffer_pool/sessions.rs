@@ -2286,6 +2286,30 @@ impl BufferPool {
     /// Whether region slot `idx` is closed, holds zero units, has no pending bounded close
     /// eviction, and is no longer referenced by any arena ledger, so its region number may be
     /// safely reassigned to a newly opened region.
+    /// Whether any live block in `self.store.blocks` currently reports `region` as its owning
+    /// region (`block.region() == region`). Prevents reusing a closed region index while a live
+    /// block published elsewhere still carries that index as its `region()`.
+    fn has_live_block_in_region(&self, region: u8) -> bool
+        requires
+            self.inv(),
+    {
+        let mut bi: usize = 0;
+        while bi < self.store.blocks.len()
+            invariant
+                self.inv(),
+                0 <= bi <= self.store.blocks@.len(),
+            decreases self.store.blocks@.len() - bi,
+        {
+            if let Some(b) = &self.store.blocks[bi] {
+                if b.region() == region {
+                    return true;
+                }
+            }
+            bi = bi + 1;
+        }
+        false
+    }
+
     pub(crate) fn region_reusable(&self, idx: usize) -> (res: bool)
         requires
             self.inv(),
@@ -2299,6 +2323,7 @@ impl BufferPool {
             && self.topology.regions[idx].units() == 0
             && !self.has_pending_close_region(idx as u8)
             && self.arena_ledger(idx as u8).is_none()
+            && !self.has_live_block_in_region(idx as u8)
     }
 
     /// Closes a region that no session names any more: its copies leave
@@ -3459,6 +3484,13 @@ impl BufferPool {
             gi = gi + 1;
         }
         self.open(client, open.epoch, open.trial, (classes, open.trajectory), groups);
+        let peer_newest = match open.newest {
+            Some(n) => n,
+            None => open.oldest,
+        };
+        if open.oldest <= peer_newest && peer_newest >= crate::storage::REPOINT {
+            self.topology.enable_repoint(client);
+        }
         self.open_ledgers(client, open, numbers.as_slice());
 
         let ghost pre_mapped_regions = self.topology.regions@;
@@ -6594,6 +6626,7 @@ impl BufferPool {
         self.sessions_remove(client);
         self.mapped_remove_client(client);
         self.topology.open_admission(client);
+        self.topology.disable_repoint(client);
         self.notify_cap_lifted(&caps_before);
         if sync_evict {
             self.evict_dual_mutable_for_client(client);

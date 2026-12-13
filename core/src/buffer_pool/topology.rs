@@ -99,6 +99,10 @@ pub(crate) struct Topology {
     /// attaches no owner until it opens its admission again, so once it holds no owner it has not
     /// lent it runs no step. A pool holds a few sessions, so a list serves.
     pub(crate) admission_closed: Vec<ClientId>,
+    /// The open sessions whose negotiated runtime protocol version supports zero-copy
+    /// `Completion::Repoint` (`>= crate::storage::REPOINT`). Sessions absent from this list fall
+    /// back to R4 private duplicate retention on `Duplicate` commits.
+    pub(crate) repoint_sessions: Vec<ClientId>,
 }
 
 impl Topology {
@@ -133,6 +137,7 @@ impl Topology {
             res.sessions.vals_spec() =~= Seq::empty(),
             res.trial.dom_spec() =~= Set::empty(),
             res.admission_closed@ == Seq::<ClientId>::empty(),
+            res.repoint_sessions@ == Seq::<ClientId>::empty(),
     {
         proof {
             reveal(spaces_numbered);
@@ -150,6 +155,7 @@ impl Topology {
             trial: DenseMap::new(),
             issued: 0,
             admission_closed: Vec::new(),
+            repoint_sessions: Vec::new(),
         }
     }
 
@@ -194,6 +200,7 @@ impl Topology {
             final(self).sessions == old(self).sessions,
             final(self).trial == old(self).trial,
             final(self).issued == old(self).issued,
+            final(self).repoint_sessions == old(self).repoint_sessions,
     {
         if !self.admission_closed_contains(client) {
             proof {
@@ -221,6 +228,7 @@ impl Topology {
             final(self).sessions == old(self).sessions,
             final(self).trial == old(self).trial,
             final(self).issued == old(self).issued,
+            final(self).repoint_sessions == old(self).repoint_sessions,
     {
         let mut kept: Vec<ClientId> = Vec::new();
         let mut i: usize = 0;
@@ -248,6 +256,105 @@ impl Topology {
                 =~= self.admission_closed@);
         }
         self.admission_closed = kept;
+    }
+
+    /// Whether session `client` negotiated zero-copy `Completion::Repoint` support.
+    pub(crate) fn repoint_supported(&self, client: ClientId) -> (res: bool)
+        ensures
+            res == self.repoint_sessions@.contains(client),
+    {
+        let mut i: usize = 0;
+        while i < self.repoint_sessions.len()
+            invariant
+                0 <= i <= self.repoint_sessions@.len(),
+                forall|j: int| 0 <= j < i ==> self.repoint_sessions@[j] != client,
+            decreases self.repoint_sessions@.len() - i,
+        {
+            if self.repoint_sessions[i] == client {
+                proof {
+                    assert(self.repoint_sessions@[i as int] == client);
+                }
+                return true;
+            }
+            i = i + 1;
+        }
+        false
+    }
+
+    /// Marks session `client` as supporting zero-copy `Completion::Repoint`.
+    pub(crate) fn enable_repoint(&mut self, client: ClientId)
+        ensures
+            final(self).repoint_sessions@.contains(client),
+            forall|other: ClientId| other != client ==>
+                (final(self).repoint_sessions@.contains(other)
+                    == old(self).repoint_sessions@.contains(other)),
+            final(self).regions == old(self).regions,
+            final(self).spaces == old(self).spaces,
+            final(self).memories == old(self).memories,
+            final(self).quota == old(self).quota,
+            final(self).segments == old(self).segments,
+            final(self).dual_borrowed == old(self).dual_borrowed,
+            final(self).mapped == old(self).mapped,
+            final(self).classes == old(self).classes,
+            final(self).sessions == old(self).sessions,
+            final(self).trial == old(self).trial,
+            final(self).issued == old(self).issued,
+            final(self).admission_closed == old(self).admission_closed,
+    {
+        if !self.repoint_supported(client) {
+            proof {
+                lemma_push_contains_exactly(self.repoint_sessions@, client);
+            }
+            self.repoint_sessions.push(client);
+        }
+    }
+
+    /// Removes session `client` from `repoint_sessions` on session close.
+    pub(crate) fn disable_repoint(&mut self, client: ClientId)
+        ensures
+            !final(self).repoint_sessions@.contains(client),
+            forall|other: ClientId| other != client ==>
+                (final(self).repoint_sessions@.contains(other)
+                    == old(self).repoint_sessions@.contains(other)),
+            final(self).regions == old(self).regions,
+            final(self).spaces == old(self).spaces,
+            final(self).memories == old(self).memories,
+            final(self).quota == old(self).quota,
+            final(self).segments == old(self).segments,
+            final(self).dual_borrowed == old(self).dual_borrowed,
+            final(self).mapped == old(self).mapped,
+            final(self).classes == old(self).classes,
+            final(self).sessions == old(self).sessions,
+            final(self).trial == old(self).trial,
+            final(self).issued == old(self).issued,
+            final(self).admission_closed == old(self).admission_closed,
+    {
+        let mut kept: Vec<ClientId> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.repoint_sessions.len()
+            invariant
+                0 <= i <= self.repoint_sessions@.len(),
+                forall|c: ClientId| kept@.contains(c) <==>
+                    (c != client && self.repoint_sessions@.subrange(0, i as int).contains(c)),
+            decreases self.repoint_sessions@.len() - i,
+        {
+            let c = self.repoint_sessions[i];
+            proof {
+                assert(self.repoint_sessions@.subrange(0, i as int + 1)
+                    =~= self.repoint_sessions@.subrange(0, i as int).push(c));
+                lemma_push_contains_exactly(self.repoint_sessions@.subrange(0, i as int), c);
+                lemma_push_contains_exactly(kept@, c);
+            }
+            if c != client {
+                kept.push(c);
+            }
+            i = i + 1;
+        }
+        proof {
+            assert(self.repoint_sessions@.subrange(0, self.repoint_sessions@.len() as int)
+                =~= self.repoint_sessions@);
+        }
+        self.repoint_sessions = kept;
     }
 
     pub(crate) fn classes_find(&self, client: ClientId) -> (res: Option<usize>)
