@@ -239,6 +239,34 @@ pub enum CaptureInput {
         bucket: BucketId,
         permanent: bool,
     },
+    /// Marks `(generation, runner, bucket)` ready in readiness tracking.
+    MarkReady {
+        generation: GenId,
+        runner: RunnerId,
+        bucket: BucketId,
+    },
+    /// Configures whether completed cold captures stay stashed for multi-rank
+    /// `StageCold -> Activate` consensus (`true`) or enqueue direct installation (`false`).
+    SetStagedColdInstall { staged: bool },
+    /// Records a deterministic cold-capture admission/enqueue failure tombstone for
+    /// `(generation, runner, bucket)`.
+    FailCold {
+        generation: GenId,
+        runner: RunnerId,
+        bucket: BucketId,
+    },
+    /// Executes a specific pending `Renew(runner, generation)` immediately, updating
+    /// `default_instances[runner]`.
+    RunRenewFor { runner: RunnerId, generation: GenId },
+    /// Starts a specific queued background `Work` for `generation` when no `active_work` is
+    /// running and no high-priority `Renew` is pending.
+    StartBgWorkFor { generation: GenId },
+    /// Completes a specific pending `DrainGeneration(generation)` once zero capture-thread leases
+    /// of `generation` remain held.
+    CompleteDrainFor { generation: GenId },
+    /// Completes the next ready pending `DrainGeneration` whose capture-thread leases are zero,
+    /// emitting `CaptureOutput::Drained(Some(generation))` or `CaptureOutput::Drained(None)`.
+    CompleteNextDrain,
     /// Permanently shut down the coordinator, clearing all background and cold stashes.
     Shutdown,
 }
@@ -255,68 +283,72 @@ pub enum CaptureOutput {
     ColdAdmitted(Option<u64>),
     ColdFinished(ColdFinishDecision),
     ColdInstall(ColdInstallDecision),
+    /// Result of [`CaptureInput::FailCold`]: whether the key was already `InFlight`.
+    ColdFailed(bool),
+    /// Result of [`CaptureInput::CompleteNextDrain`]: drained generation if any was ready.
+    Drained(Option<GenId>),
 }
 
 /// Authoritative capture-thread coordination and lease-drain state machine.
 #[derive(Debug, PartialEq, Eq)]
 pub struct CaptureCoordinator {
     /// Generation of the background `Work` currently running on the capture thread.
-    pub active_work: Option<GenId>,
+    pub(crate) active_work: Option<GenId>,
     /// Generation of the asynchronous cold capture currently executing on the capture thread.
-    pub active_cold: Option<GenId>,
+    pub(crate) active_cold: Option<GenId>,
     /// Queued background `Work` generations waiting behind `active_work`.
-    pub queued_work: FifoQueue<GenId>,
+    pub(crate) queued_work: FifoQueue<GenId>,
     /// Default capture/planning pair generation held per runner.
-    pub default_instances: DenseMap<RunnerId, GenId>,
+    pub(crate) default_instances: DenseMap<RunnerId, GenId>,
     /// Completed background captures waiting in the stash: `(gen, key) -> has_graph`.
-    pub stash: DenseMap<(GenId, WorkerKey), bool>,
+    pub(crate) stash: DenseMap<(GenId, WorkerKey), bool>,
     /// Formal lifecycle state of every asynchronous cold bucket (`InFlight`, `Stashed`, `Failed`).
-    pub cold_state: DenseMap<(GenId, WorkerKey), ColdState>,
+    pub(crate) cold_state: DenseMap<(GenId, WorkerKey), ColdState>,
     /// Keys already captured (background or on-demand) for a generation.
-    pub completed: DenseMap<(GenId, WorkerKey), bool>,
+    pub(crate) completed: DenseMap<(GenId, WorkerKey), bool>,
     /// Generations whose background work and stash have been cancelled.
-    pub bg_cancelled: DenseMap<GenId, bool>,
+    pub(crate) bg_cancelled: DenseMap<GenId, bool>,
     /// Lower bound on generations permitted to run background captures (raised by
     /// `cancel_background_older_than(next)`).
-    pub min_bg_gen: GenId,
+    pub(crate) min_bg_gen: GenId,
     /// Permanent minimum generation eligible for asynchronous cold capture, advanced monotonically
     /// by `commit_cold(generation)` on commit.
-    pub committed_gen: GenId,
+    pub(crate) committed_gen: GenId,
     /// Monotonic per-admission cold capture token incremented by `try_start_cold` and stored in
     /// `ColdState::InFlight { epoch }`. Cancellation, commit, drain, and shutdown invalidate only
     /// the exact in-flight entries they purge without disturbing live serving captures on newer
     /// generations.
-    pub cold_epoch: u64,
+    pub(crate) cold_epoch: u64,
     /// Whether completed cold captures stay stashed for multi-rank `StageCold -> Activate`
     /// consensus (`true`) or enqueue direct single-rank `DirectInstall` (`false`).
-    pub staged_cold_install: bool,
+    pub(crate) staged_cold_install: bool,
     /// Set by [`Self::shutdown`] so late cold admissions and waiters cancel immediately.
-    pub shut_down: bool,
+    pub(crate) shut_down: bool,
     /// Lower bound below which every non-zero generation (`1 <= g < drained_below`) is retired,
     /// background-cancelled, and confirmed completely drained of capture-thread leases.
-    pub drained_below: GenId,
+    pub(crate) drained_below: GenId,
     /// Generations `>= drained_below` (or `0`) completely retired/rolled back (no `CaptureNow`,
     /// `Renew`, or `Work` permitted).
-    pub retired: DenseMap<GenId, bool>,
+    pub(crate) retired: DenseMap<GenId, bool>,
     /// Pending `DrainGeneration(g)` waiters.
-    pub pending_drains: Vec<GenId>,
+    pub(crate) pending_drains: Vec<GenId>,
     /// Generations `>= drained_below` (or `0`) confirmed completely drained (zero capture-thread
     /// leases held). Compacted monotonically into `drained_below`.
-    pub drained: DenseMap<GenId, bool>,
+    pub(crate) drained: DenseMap<GenId, bool>,
     /// High-priority `Renew` requests that preempt background cold captures.
-    pub renew_pending: FifoQueue<(RunnerId, GenId)>,
+    pub(crate) renew_pending: FifoQueue<(RunnerId, GenId)>,
     /// Readiness bucket order per generation.
-    pub readiness_order: DenseMap<GenId, Vec<WorkerKey>>,
+    pub(crate) readiness_order: DenseMap<GenId, Vec<WorkerKey>>,
     /// Count of leading buckets with no serving graph per generation.
-    pub readiness_fresh: DenseMap<GenId, usize>,
+    pub(crate) readiness_fresh: DenseMap<GenId, usize>,
     /// Count of leading hot foreground buckets gating `Prepared` and initial `Switch`.
-    pub readiness_foreground: DenseMap<GenId, usize>,
+    pub(crate) readiness_foreground: DenseMap<GenId, usize>,
     /// Installed/ready `(gen, key)` entries.
-    pub readiness_ready: DenseMap<(GenId, WorkerKey), bool>,
+    pub(crate) readiness_ready: DenseMap<(GenId, WorkerKey), bool>,
     /// Failed generations in readiness tracking.
-    pub readiness_failed: DenseMap<GenId, bool>,
+    pub(crate) readiness_failed: DenseMap<GenId, bool>,
     /// FIFO output queue for [`Machine::next`].
-    pub outputs: FifoQueue<CaptureOutput>,
+    pub(crate) outputs: FifoQueue<CaptureOutput>,
 }
 
 impl CaptureCoordinator {
@@ -523,8 +555,83 @@ impl CaptureCoordinator {
         }
     }
 
+    /// Active background `Work` generation, if any.
+    pub fn active_work(&self) -> Option<GenId> {
+        self.active_work
+    }
+
+    /// Active asynchronous cold capture generation, if any.
+    pub fn active_cold(&self) -> Option<GenId> {
+        self.active_cold
+    }
+
+    /// Read-only view of queued background `Work` generations.
+    pub fn queued_work(&self) -> &FifoQueue<GenId> {
+        &self.queued_work
+    }
+
+    /// Read-only view of default capture/planning instance generations per runner.
+    pub fn default_instances(&self) -> &DenseMap<RunnerId, GenId> {
+        &self.default_instances
+    }
+
+    /// Read-only view of stashed completed background captures.
+    pub fn stash(&self) -> &DenseMap<(GenId, WorkerKey), bool> {
+        &self.stash
+    }
+
+    /// Read-only view of asynchronous cold capture states.
+    pub fn cold_state(&self) -> &DenseMap<(GenId, WorkerKey), ColdState> {
+        &self.cold_state
+    }
+
+    /// Permanent minimum generation eligible for asynchronous cold capture.
+    pub fn committed_gen(&self) -> GenId {
+        self.committed_gen
+    }
+
+    /// Whether the coordinator has been permanently shut down.
+    pub fn is_shut_down(&self) -> bool {
+        self.shut_down
+    }
+
+    /// Read-only view of pending `DrainGeneration` waiters.
+    pub fn pending_drains(&self) -> &Vec<GenId> {
+        &self.pending_drains
+    }
+
+    /// Read-only view of pending high-priority `Renew` entries.
+    pub fn renew_pending(&self) -> &FifoQueue<(RunnerId, GenId)> {
+        &self.renew_pending
+    }
+
+    /// Read-only view of per-generation readiness bucket orders.
+    pub fn readiness_order(&self) -> &DenseMap<GenId, Vec<WorkerKey>> {
+        &self.readiness_order
+    }
+
+    /// Read-only view of per-generation leading fresh bucket counts.
+    pub fn readiness_fresh(&self) -> &DenseMap<GenId, usize> {
+        &self.readiness_fresh
+    }
+
+    /// Read-only view of per-generation leading foreground bucket counts.
+    pub fn readiness_foreground(&self) -> &DenseMap<GenId, usize> {
+        &self.readiness_foreground
+    }
+
+    /// Read-only view of installed/ready `(generation, key)` entries.
+    pub fn readiness_ready(&self) -> &DenseMap<(GenId, WorkerKey), bool> {
+        &self.readiness_ready
+    }
+
+    /// Read-only view of failed generations in readiness tracking.
+    pub fn readiness_failed(&self) -> &DenseMap<GenId, bool> {
+        &self.readiness_failed
+    }
+
     /// Registers an initial default capture/planning instance for `runner` under `generation`.
-    pub fn register_instance(&mut self, runner: RunnerId, generation: GenId) -> (ok: bool)
+    pub(crate) fn register_instance(&mut self, runner: RunnerId, generation: GenId) -> (ok: bool)
         requires
             old(self).inv(),
         ensures
@@ -546,7 +653,7 @@ impl CaptureCoordinator {
     }
 
     /// Begins readiness tracking for `generation`.
-    pub fn begin_readiness(
+    pub(crate) fn begin_readiness(
         &mut self,
         generation: GenId,
         order: Vec<WorkerKey>,
@@ -581,7 +688,7 @@ impl CaptureCoordinator {
     }
 
     /// Marks `generation` failed in readiness tracking.
-    pub fn fail_readiness(&mut self, generation: GenId)
+    pub(crate) fn fail_readiness(&mut self, generation: GenId)
         requires
             old(self).inv(),
         ensures
@@ -596,7 +703,7 @@ impl CaptureCoordinator {
     }
 
     /// Forgets readiness tracking metadata for `generation` (after commit).
-    pub fn forget_readiness(&mut self, generation: GenId)
+    pub(crate) fn forget_readiness(&mut self, generation: GenId)
         requires
             old(self).inv(),
         ensures
@@ -616,11 +723,15 @@ impl CaptureCoordinator {
     }
 
     /// Marks `key` ready for `generation`.
-    pub fn mark_ready(&mut self, generation: GenId, key: WorkerKey)
+    pub(crate) fn mark_ready(&mut self, generation: GenId, key: WorkerKey)
         requires
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).outputs == old(self).outputs,
+            final(self).drained_below == old(self).drained_below,
+            final(self).retired == old(self).retired,
+            final(self).drained == old(self).drained,
             final(self).readiness_ready.dom_spec().contains((generation, key)),
     {
         let _ = self.readiness_ready.insert((generation, key), true);
@@ -628,7 +739,7 @@ impl CaptureCoordinator {
 
     /// Removes `(generation, key)` from `readiness_ready` after LRU or unused eviction so
     /// [`Self::query_cold_status`] and `is_ready` immediately treat the bucket as uncaptured.
-    pub fn evict_ready(&mut self, generation: GenId, key: WorkerKey)
+    pub(crate) fn evict_ready(&mut self, generation: GenId, key: WorkerKey)
         requires
             old(self).inv(),
         ensures
@@ -644,14 +755,23 @@ impl CaptureCoordinator {
 
     /// Configures whether completed cold captures stay stashed for multi-rank
     /// `StageCold -> Activate` consensus (`true`) or enqueue direct installation (`false`).
-    pub fn set_staged_cold_install(&mut self, staged: bool)
+    pub(crate) fn set_staged_cold_install(&mut self, staged: bool)
         requires
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).outputs == old(self).outputs,
+            final(self).drained_below == old(self).drained_below,
+            final(self).retired == old(self).retired,
+            final(self).drained == old(self).drained,
             final(self).staged_cold_install == staged,
     {
         self.staged_cold_install = staged;
+    }
+
+    /// Spec predicate: whether `generation` has failed readiness.
+    pub open(in crate::graph_lease) spec fn spec_is_failed(&self, generation: GenId) -> bool {
+        self.readiness_failed.dom_spec().contains(generation)
     }
 
     /// Whether `generation` has failed readiness.
@@ -659,7 +779,7 @@ impl CaptureCoordinator {
         requires
             self.inv(),
         ensures
-            res <==> self.readiness_failed.dom_spec().contains(generation),
+            res <==> self.spec_is_failed(generation),
     {
         self.readiness_failed.contains_key(&generation)
     }
@@ -698,6 +818,19 @@ impl CaptureCoordinator {
         self.shut_down || generation < self.committed_gen || self.is_retired(generation)
     }
 
+    /// Spec predicate: whether an in-flight cold job is cancelled, superseded, or blocked.
+    pub open(in crate::graph_lease) spec fn spec_is_cold_job_cancelled(
+        &self,
+        generation: GenId,
+        epoch: u64,
+        key: WorkerKey,
+    ) -> bool {
+        self.spec_is_cold_blocked(generation)
+            || !(self.cold_state.dom_spec().contains((generation, key))
+                && self.cold_state.map_view()[(generation, key)]
+                    == ColdState::InFlight { epoch })
+    }
+
     /// Whether an in-flight cold job admitted under `epoch` for `(generation, key)` is now
     /// cancelled, superseded, or blocked. Checking the per-key `InFlight { epoch }` entry ensures
     /// cancelling or retiring an older generation never falsely cancels an unrelated generation's
@@ -711,10 +844,7 @@ impl CaptureCoordinator {
         requires
             self.inv(),
         ensures
-            res <==> (self.spec_is_cold_blocked(generation)
-                || !(self.cold_state.dom_spec().contains((generation, key))
-                    && self.cold_state.map_view()[(generation, key)]
-                        == ColdState::InFlight { epoch })),
+            res <==> self.spec_is_cold_job_cancelled(generation, epoch, key),
     {
         if self.is_cold_blocked(generation) {
             return true;
@@ -729,7 +859,7 @@ impl CaptureCoordinator {
     /// (called when `Prepare(below)` starts) without pausing new cold captures on the live serving
     /// generation. Deterministic `Failed` tombstones on `< below` are preserved to prevent retry
     /// thrashing.
-    pub fn cancel_in_flight_cold(&mut self, below: GenId)
+    pub(crate) fn cancel_in_flight_cold(&mut self, below: GenId)
         requires
             old(self).inv(),
         ensures
@@ -751,7 +881,7 @@ impl CaptureCoordinator {
     /// Permanently advances `committed_gen` to at least `generation` on `Commit`, purging all cold
     /// state strictly older than `committed_gen` without disturbing live in-flight captures on
     /// `>= committed_gen`.
-    pub fn commit_cold(&mut self, generation: GenId)
+    pub(crate) fn commit_cold(&mut self, generation: GenId)
         requires
             old(self).inv(),
         ensures
@@ -776,7 +906,7 @@ impl CaptureCoordinator {
     /// Atomically admits `(generation, key)` for asynchronous cold capture if not blocked,
     /// already tracked in `cold_state` (`InFlight`/`Stashed`/`Failed`), or already stashed in
     /// background `stash`, assigning a fresh per-admission monotonic token.
-    pub fn try_start_cold(&mut self, generation: GenId, key: WorkerKey) -> (epoch: Option<u64>)
+    pub(crate) fn try_start_cold(&mut self, generation: GenId, key: WorkerKey) -> (epoch: Option<u64>)
         requires
             old(self).inv(),
         ensures
@@ -817,9 +947,9 @@ impl CaptureCoordinator {
     }
 
     /// Marks `generation` actively executing a cold capture on the capture thread, blocking
-    /// `flush_drains` / `dispatch_next(CompleteDrain)` from draining `generation` until
+    /// `complete_next_drain` / `dispatch_next(CompleteDrain)` from draining `generation` until
     /// [`Self::finish_active_cold`] runs after its CUDA instances drop.
-    pub fn begin_active_cold(&mut self, generation: GenId) -> (ok: bool)
+    pub(crate) fn begin_active_cold(&mut self, generation: GenId) -> (ok: bool)
         requires
             old(self).inv(),
         ensures
@@ -840,7 +970,7 @@ impl CaptureCoordinator {
     }
 
     /// Marks the active cold capture finished and dropped on the capture thread.
-    pub fn finish_active_cold(&mut self)
+    pub(crate) fn finish_active_cold(&mut self)
         requires
             old(self).inv(),
         ensures
@@ -861,7 +991,7 @@ impl CaptureCoordinator {
     ///   batch retries cleanly.
     /// - `PermanentFailure`: records `ColdState::Failed` to stop retry thrashing.
     /// - `Cancelled`: clears `InFlight` (and any same-epoch `Stashed`) without stashing.
-    pub fn finish_cold(
+    pub(crate) fn finish_cold(
         &mut self,
         generation: GenId,
         epoch: u64,
@@ -927,7 +1057,7 @@ impl CaptureCoordinator {
 
     /// Records a deterministic cold-capture admission/enqueue failure tombstone for
     /// `(generation, key)`, returning whether the key was already `InFlight`.
-    pub fn fail_cold(&mut self, generation: GenId, key: WorkerKey) -> (was_in_flight: bool)
+    pub(crate) fn fail_cold(&mut self, generation: GenId, key: WorkerKey) -> (was_in_flight: bool)
         requires
             old(self).inv(),
         ensures
@@ -948,7 +1078,7 @@ impl CaptureCoordinator {
     }
 
     /// Pops a stashed cold graph from `cold_state` for worker installation or Phase-1 staging.
-    pub fn take_cold_for_install(
+    pub(crate) fn take_cold_for_install(
         &mut self,
         generation: GenId,
         key: WorkerKey,
@@ -995,7 +1125,7 @@ impl CaptureCoordinator {
     /// rank still mid-capture drops its result on completion instead of orphaning a stashed graph,
     /// while leaving the bucket retryable on subsequent hits (and preserving any existing
     /// deterministic `ColdState::Failed` tombstone).
-    pub fn discard_cold(&mut self, generation: GenId, key: WorkerKey, permanent: bool)
+    pub(crate) fn discard_cold(&mut self, generation: GenId, key: WorkerKey, permanent: bool)
         requires
             old(self).inv(),
         ensures
@@ -1051,7 +1181,7 @@ impl CaptureCoordinator {
 
     /// Permanently shuts down the coordinator, clearing all cold stashes and cancelling all
     /// background work.
-    pub fn shutdown(&mut self)
+    pub(crate) fn shutdown(&mut self)
         requires
             old(self).inv(),
         ensures
@@ -1108,12 +1238,21 @@ impl CaptureCoordinator {
         res
     }
 
+    /// Spec predicate: whether `key` is already completed for `generation`.
+    pub open(in crate::graph_lease) spec fn spec_is_completed(
+        &self,
+        generation: GenId,
+        key: WorkerKey,
+    ) -> bool {
+        self.completed.dom_spec().contains((generation, key))
+    }
+
     /// Whether `key` is already completed for `generation`.
     pub fn is_completed(&self, generation: GenId, key: WorkerKey) -> (res: bool)
         requires
             self.inv(),
         ensures
-            res <==> self.completed.dom_spec().contains((generation, key)),
+            res <==> self.spec_is_completed(generation, key),
     {
         self.completed.contains_key(&(generation, key))
     }
@@ -2305,7 +2444,7 @@ impl CaptureCoordinator {
 
     /// Submits background `Work` for `generation`. Refused if `generation` is background-cancelled,
     /// retired, or already drained.
-    pub fn submit_work(&mut self, generation: GenId) -> (ok: bool)
+    pub(crate) fn submit_work(&mut self, generation: GenId) -> (ok: bool)
         requires
             old(self).inv(),
         ensures
@@ -2330,7 +2469,7 @@ impl CaptureCoordinator {
 
     /// Cancels background work and stashed results for a single generation `g` without retiring it
     /// (so an older serving generation can still serve on-demand captures during `Prepare(next)`).
-    pub fn cancel_background(&mut self, g: GenId)
+    pub(crate) fn cancel_background(&mut self, g: GenId)
         requires
             old(self).inv(),
         ensures
@@ -2364,7 +2503,7 @@ impl CaptureCoordinator {
     }
 
     /// Cancels background work and stashed results for every generation strictly older than `next`.
-    pub fn cancel_background_older_than(&mut self, next: GenId)
+    pub(crate) fn cancel_background_older_than(&mut self, next: GenId)
         requires
             old(self).inv(),
         ensures
@@ -2562,7 +2701,7 @@ impl CaptureCoordinator {
     /// Cancels and retires `generation` and registers a drain waiter so the caller can wait until
     /// every active `Work`, active cold capture, queued `Work`, `stash` entry, stashed cold graph,
     /// and `default_instances` entry of `generation` has dropped.
-    pub fn cancel_and_drain(&mut self, generation: GenId)
+    pub(crate) fn cancel_and_drain(&mut self, generation: GenId)
         requires
             old(self).inv(),
         ensures
@@ -2599,7 +2738,7 @@ impl CaptureCoordinator {
 
     /// Enqueues a high-priority `Renew` replacing `runner`'s default capture pair with
     /// `generation`. Refused if `generation` is retired or drained.
-    pub fn enqueue_renew(&mut self, runner: RunnerId, generation: GenId) -> (ok: bool)
+    pub(crate) fn enqueue_renew(&mut self, runner: RunnerId, generation: GenId) -> (ok: bool)
         requires
             old(self).inv(),
         ensures
@@ -2621,11 +2760,15 @@ impl CaptureCoordinator {
 
     /// Executes a specific pending `Renew(runner, generation)` immediately, updating
     /// `default_instances[runner]`.
-    pub fn run_renew_for(&mut self, runner: RunnerId, generation: GenId) -> (ok: bool)
+    pub(crate) fn run_renew_for(&mut self, runner: RunnerId, generation: GenId) -> (ok: bool)
         requires
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).outputs == old(self).outputs,
+            final(self).drained_below == old(self).drained_below,
+            final(self).retired == old(self).retired,
+            final(self).drained == old(self).drained,
     {
         let mut kept: FifoQueue<(RunnerId, GenId)> = FifoQueue::new();
         let mut matched = false;
@@ -2633,6 +2776,10 @@ impl CaptureCoordinator {
         while i < self.renew_pending.len()
             invariant
                 self.inv(),
+                self.outputs == old(self).outputs,
+                self.drained_below == old(self).drained_below,
+                self.retired == old(self).retired,
+                self.drained == old(self).drained,
                 kept.wf(),
                 0 <= i <= self.renew_pending@.len(),
                 forall|j: int|
@@ -2663,11 +2810,12 @@ impl CaptureCoordinator {
 
     /// Completes a specific pending `DrainGeneration(generation)` once zero capture-thread leases
     /// of `generation` remain held.
-    pub fn complete_drain_for(&mut self, generation: GenId) -> (ok: bool)
+    pub(crate) fn complete_drain_for(&mut self, generation: GenId) -> (ok: bool)
         requires
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).outputs == old(self).outputs,
             forall|g2: GenId| final(self).spec_is_retired(g2) <==> old(self).spec_is_retired(g2),
             ok ==> (
                 old(self).spec_is_retired(generation)
@@ -2721,11 +2869,15 @@ impl CaptureCoordinator {
 
     /// Starts a specific queued background `Work` for `generation` when no `active_work` is
     /// running and no high-priority `Renew` is pending.
-    pub fn start_bg_work_for(&mut self, generation: GenId) -> (ok: bool)
+    pub(crate) fn start_bg_work_for(&mut self, generation: GenId) -> (ok: bool)
         requires
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).outputs == old(self).outputs,
+            final(self).drained_below == old(self).drained_below,
+            final(self).retired == old(self).retired,
+            final(self).drained == old(self).drained,
             ok ==> old(self).renew_pending@.len() == 0,
     {
         if self.active_work.is_some() || !self.renew_pending.is_empty() {
@@ -2737,6 +2889,10 @@ impl CaptureCoordinator {
         while i < self.queued_work.len()
             invariant
                 self.inv(),
+                self.outputs == old(self).outputs,
+                self.drained_below == old(self).drained_below,
+                self.retired == old(self).retired,
+                self.drained == old(self).drained,
                 kept.wf(),
                 self.active_work.is_none(),
                 self.renew_pending@.len() == 0,
@@ -2772,7 +2928,7 @@ impl CaptureCoordinator {
     /// Priority contract (`RenewPreemptsColdCapture`): any pending `Renew` ALWAYS executes before
     /// starting or advancing background cold captures; any ready `DrainGeneration` whose leases
     /// are completely gone completes before starting new background work.
-    pub fn dispatch_next(&mut self) -> (action: CaptureAction)
+    pub(crate) fn dispatch_next(&mut self) -> (action: CaptureAction)
         requires
             old(self).inv(),
         ensures
@@ -2859,7 +3015,7 @@ impl CaptureCoordinator {
     ///
     /// Guard (`StaleBackgroundInstall`): refuses to stash any result for a generation whose
     /// background work was cancelled.
-    pub fn finish_bg_capture(
+    pub(crate) fn finish_bg_capture(
         &mut self,
         generation: GenId,
         key: WorkerKey,
@@ -2892,7 +3048,7 @@ impl CaptureCoordinator {
 
     /// Marks `active_work` finished and dropped on the capture thread, releasing its `Work` and
     /// `Work::instances` region leases.
-    pub fn finish_active_work(&mut self)
+    pub(crate) fn finish_active_work(&mut self)
         requires
             old(self).inv(),
         ensures
@@ -2910,7 +3066,7 @@ impl CaptureCoordinator {
     ///
     /// Guard (`StaleBackgroundInstall`): if `generation` is background-cancelled, drops any
     /// stashed result without approving installation.
-    pub fn take_for_install(
+    pub(crate) fn take_for_install(
         &mut self,
         generation: GenId,
         key: WorkerKey,
@@ -2949,7 +3105,7 @@ impl CaptureCoordinator {
     /// instructs the worker to issue high-priority `CaptureNow` without prematurely marking the
     /// bucket ready before synchronous capture succeeds (`mark_ready` records readiness after
     /// installation).
-    pub fn on_demand_capture(
+    pub(crate) fn on_demand_capture(
         &mut self,
         generation: GenId,
         key: WorkerKey,
@@ -2984,47 +3140,63 @@ impl CaptureCoordinator {
         OnDemandDecision::CaptureNow
     }
 
-    /// Attempts to complete any pending `DrainGeneration` whose capture-thread leases are zero,
-    /// returning the list of generations drained in this step.
-    pub fn flush_drains(&mut self) -> (completed_drains: Vec<GenId>)
+    /// Completes the first pending `DrainGeneration` whose capture-thread leases are zero,
+    /// returning the drained generation if one was ready.
+    pub(crate) fn complete_next_drain(&mut self) -> (drained: Option<GenId>)
         requires
             old(self).inv(),
         ensures
             final(self).inv(),
-            forall|i: int|
-                0 <= i < completed_drains@.len() ==> {
-                    let g = #[trigger] completed_drains@[i];
-                    final(self).spec_is_drained(g) && !final(self).spec_gen_lease_held(g)
-                },
+            final(self).outputs == old(self).outputs,
+            forall|g2: GenId| final(self).spec_is_retired(g2) <==> old(self).spec_is_retired(g2),
+            match drained {
+                Some(g) => {
+                    &&& old(self).spec_is_retired(g)
+                    &&& !old(self).spec_gen_lease_held(g)
+                    &&& final(self).spec_is_drained(g)
+                    &&& !final(self).spec_gen_lease_held(g)
+                    &&& forall|g2: GenId| g2 != g ==> (
+                        final(self).spec_is_drained(g2) <==> old(self).spec_is_drained(g2)
+                    )
+                }
+                None => forall|g2: GenId|
+                    final(self).spec_is_drained(g2) <==> old(self).spec_is_drained(g2),
+            },
     {
-        let mut done: Vec<GenId> = Vec::new();
-        let mut kept: Vec<GenId> = Vec::new();
-        let mut i: usize = 0;
-        while i < self.pending_drains.len()
+        let mut idx: usize = 0;
+        while idx < self.pending_drains.len()
             invariant
+                *self == *old(self),
                 self.inv(),
-                0 <= i <= self.pending_drains@.len(),
-                forall|j: int|
-                    0 <= j < done@.len() ==> {
-                        let g = #[trigger] done@[j];
-                        self.spec_is_drained(g) && !self.spec_gen_lease_held(g)
-                    },
-            decreases self.pending_drains@.len() - i,
+                self.outputs == old(self).outputs,
+                0 <= idx <= self.pending_drains@.len(),
+            decreases self.pending_drains@.len() - idx,
         {
-            let g = self.pending_drains[i];
+            let g = self.pending_drains[idx];
             if self.is_retired(g) && !self.gen_lease_held(g) {
+                let _ = self.pending_drains.remove(idx);
                 if !self.is_drained(g) {
                     let _ = self.drained.insert(g, true);
+                    let ghost after_insert = *self;
                     self.compact_drained();
+                    proof {
+                        assert forall|g2: GenId|
+                            self.spec_is_retired(g2) <==> old(self).spec_is_retired(g2) by {
+                            assert(self.spec_is_retired(g2) <==> after_insert.spec_is_retired(g2));
+                        };
+                        assert forall|g2: GenId|
+                            g2 != g implies (
+                                self.spec_is_drained(g2) <==> old(self).spec_is_drained(g2)
+                            ) by {
+                            assert(self.spec_is_drained(g2) <==> after_insert.spec_is_drained(g2));
+                        };
+                    }
                 }
-                done.push(g);
-            } else {
-                kept.push(g);
+                return Some(g);
             }
-            i = i + 1;
+            idx = idx + 1;
         }
-        self.pending_drains = kept;
-        done
+        None
     }
 
     /// Behavioral step relation for [`Self::step`] covering every [`CaptureInput`] variant.
@@ -3309,6 +3481,73 @@ impl CaptureCoordinator {
                             == ColdState::Stashed
                 ))
             }
+            CaptureInput::MarkReady { generation, runner, bucket } => {
+                &&& (forall|g: GenId| post.spec_is_retired(g) <==> pre.spec_is_retired(g))
+                &&& (forall|g: GenId| post.spec_is_drained(g) <==> pre.spec_is_drained(g))
+                &&& out == CaptureOutput::Ack
+                &&& post.readiness_ready.dom_spec().contains((generation, (runner, bucket)))
+            }
+            CaptureInput::SetStagedColdInstall { staged } => {
+                &&& (forall|g: GenId| post.spec_is_retired(g) <==> pre.spec_is_retired(g))
+                &&& (forall|g: GenId| post.spec_is_drained(g) <==> pre.spec_is_drained(g))
+                &&& out == CaptureOutput::Ack
+                &&& post.staged_cold_install == staged
+            }
+            CaptureInput::FailCold { generation, runner, bucket } => {
+                &&& (forall|g: GenId| post.spec_is_retired(g) <==> pre.spec_is_retired(g))
+                &&& (forall|g: GenId| post.spec_is_drained(g) <==> pre.spec_is_drained(g))
+                &&& matches!(out, CaptureOutput::ColdFailed(_))
+                &&& post.cold_state.dom_spec().contains((generation, (runner, bucket)))
+                &&& post.cold_state.map_view()[(generation, (runner, bucket))] == ColdState::Failed
+            }
+            CaptureInput::RunRenewFor { .. } => {
+                &&& (forall|g: GenId| post.spec_is_retired(g) <==> pre.spec_is_retired(g))
+                &&& (forall|g: GenId| post.spec_is_drained(g) <==> pre.spec_is_drained(g))
+                &&& (out == CaptureOutput::Ack || out == CaptureOutput::Refused)
+            }
+            CaptureInput::StartBgWorkFor { .. } => {
+                &&& (forall|g: GenId| post.spec_is_retired(g) <==> pre.spec_is_retired(g))
+                &&& (forall|g: GenId| post.spec_is_drained(g) <==> pre.spec_is_drained(g))
+                &&& match out {
+                    CaptureOutput::Ack => pre.renew_pending@.len() == 0,
+                    CaptureOutput::Refused => true,
+                    _ => false,
+                }
+            }
+            CaptureInput::CompleteDrainFor { generation } => {
+                &&& (forall|g: GenId| post.spec_is_retired(g) <==> pre.spec_is_retired(g))
+                &&& match out {
+                    CaptureOutput::Ack => {
+                        &&& pre.spec_is_retired(generation)
+                        &&& !pre.spec_gen_lease_held(generation)
+                        &&& post.spec_is_drained(generation)
+                        &&& !post.spec_gen_lease_held(generation)
+                        &&& (forall|g: GenId| g != generation ==> (
+                            post.spec_is_drained(g) <==> pre.spec_is_drained(g)
+                        ))
+                    }
+                    CaptureOutput::Refused => forall|g: GenId|
+                        post.spec_is_drained(g) <==> pre.spec_is_drained(g),
+                    _ => false,
+                }
+            }
+            CaptureInput::CompleteNextDrain => {
+                &&& (forall|g: GenId| post.spec_is_retired(g) <==> pre.spec_is_retired(g))
+                &&& match out {
+                    CaptureOutput::Drained(Some(generation)) => {
+                        &&& pre.spec_is_retired(generation)
+                        &&& !pre.spec_gen_lease_held(generation)
+                        &&& post.spec_is_drained(generation)
+                        &&& !post.spec_gen_lease_held(generation)
+                        &&& (forall|g: GenId| g != generation ==> (
+                            post.spec_is_drained(g) <==> pre.spec_is_drained(g)
+                        ))
+                    }
+                    CaptureOutput::Drained(None) => forall|g: GenId|
+                        post.spec_is_drained(g) <==> pre.spec_is_drained(g),
+                    _ => false,
+                }
+            }
             CaptureInput::Shutdown => {
                 &&& (forall|g: GenId| post.spec_is_retired(g) <==> pre.spec_is_retired(g))
                 &&& (forall|g: GenId| post.spec_is_drained(g) <==> pre.spec_is_drained(g))
@@ -3321,7 +3560,7 @@ impl CaptureCoordinator {
     }
 
     /// Steps one [`CaptureInput`] synchronously and returns its [`CaptureOutput`].
-    pub fn step(&mut self, input: CaptureInput) -> (out: CaptureOutput)
+    pub(crate) fn step(&mut self, input: CaptureInput) -> (out: CaptureOutput)
         requires
             old(self).inv(),
         ensures
@@ -3460,6 +3699,47 @@ impl CaptureCoordinator {
             } => {
                 self.discard_cold(generation, (runner, bucket), permanent);
                 CaptureOutput::Ack
+            }
+            CaptureInput::MarkReady {
+                generation,
+                runner,
+                bucket,
+            } => {
+                self.mark_ready(generation, (runner, bucket));
+                CaptureOutput::Ack
+            }
+            CaptureInput::SetStagedColdInstall { staged } => {
+                self.set_staged_cold_install(staged);
+                CaptureOutput::Ack
+            }
+            CaptureInput::FailCold {
+                generation,
+                runner,
+                bucket,
+            } => CaptureOutput::ColdFailed(self.fail_cold(generation, (runner, bucket))),
+            CaptureInput::RunRenewFor { runner, generation } => {
+                if self.run_renew_for(runner, generation) {
+                    CaptureOutput::Ack
+                } else {
+                    CaptureOutput::Refused
+                }
+            }
+            CaptureInput::StartBgWorkFor { generation } => {
+                if self.start_bg_work_for(generation) {
+                    CaptureOutput::Ack
+                } else {
+                    CaptureOutput::Refused
+                }
+            }
+            CaptureInput::CompleteDrainFor { generation } => {
+                if self.complete_drain_for(generation) {
+                    CaptureOutput::Ack
+                } else {
+                    CaptureOutput::Refused
+                }
+            }
+            CaptureInput::CompleteNextDrain => {
+                CaptureOutput::Drained(self.complete_next_drain())
             }
             CaptureInput::Shutdown => {
                 self.shutdown();

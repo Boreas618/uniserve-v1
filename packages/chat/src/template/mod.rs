@@ -12,7 +12,7 @@
 //! `format` when unset). The template is given the tools the model may call. The template
 //! environment's compatibility with Python Jinja lives in `python`.
 
-use hlse::processor::Refusal;
+use hlse::processor::RenderError;
 
 use crate::conversation::{
     Content, ContentFormat, ContentPart, Function, GenerationPromptMode, Message, Render, Tool,
@@ -104,16 +104,20 @@ impl HfChatRenderer {
     /// variable the request itself determines, an assistant tool call without arguments or
     /// whose arguments are not JSON (naming the field at fault), and a template that fails to
     /// render.
-    pub fn render(&self, request: &Render, mode: GenerationPromptMode) -> Result<String, Refusal> {
+    pub fn render(
+        &self,
+        request: &Render,
+        mode: GenerationPromptMode,
+    ) -> Result<String, RenderError> {
         if request.messages.is_empty() {
-            return Err(Refusal::new(
+            return Err(RenderError::new(
                 "chat request must contain at least one message",
             ));
         }
         let ends_with_assistant =
             matches!(request.messages.last(), Some(Message::Assistant { .. }));
         if mode == GenerationPromptMode::ContinueFinalAssistant && !ends_with_assistant {
-            return Err(Refusal::new(
+            return Err(RenderError::new(
                 "cannot continue the final message when the last message is not from the \
                  assistant",
             ));
@@ -121,7 +125,7 @@ impl HfChatRenderer {
         let template = self
             .default_template
             .as_ref()
-            .ok_or_else(|| Refusal::new("chat template is required but none was configured"))?;
+            .ok_or_else(|| RenderError::new("chat template is required but none was configured"))?;
 
         // Template arguments may not replace the variables the render takes from the request.
         if let Some(kwargs) = request.template_kwargs.as_ref()
@@ -129,7 +133,7 @@ impl HfChatRenderer {
                 .iter()
                 .find(|&&name| kwargs.contains_key(name))
         {
-            return Err(Refusal::of(
+            return Err(RenderError::of(
                 "chat_template_kwargs",
                 format!(
                     "chat_template_kwargs may not set `{name}`, which the request itself \
@@ -172,13 +176,13 @@ impl HfChatRenderer {
                 special_tokens: self.special_tokens.as_ref(),
                 reasoning_effort: request.reasoning_effort.as_deref(),
             })
-            .map_err(|error| Refusal::new(error.to_string()))
+            .map_err(|error| RenderError::new(error.to_string()))
     }
 }
 
 /// The refusal of an image part a renderer cannot place.
-fn unsupported_image() -> Refusal {
-    Refusal::new("unsupported multimodal content: image_url")
+fn unsupported_image() -> RenderError {
+    RenderError::new("unsupported multimodal content: image_url")
 }
 
 /// Chat message in the JSON shape expected by Jinja chat templates.
@@ -259,7 +263,7 @@ fn to_template_messages(
     messages: &[Message],
     content_format: ContentFormat,
     image_markup: Option<&str>,
-) -> Result<Vec<TemplateMessage>, Refusal> {
+) -> Result<Vec<TemplateMessage>, RenderError> {
     messages
         .iter()
         .map(|message| to_template_message(message, content_format, image_markup))
@@ -276,8 +280,8 @@ fn to_template_message(
     message: &Message,
     content_format: ContentFormat,
     image_markup: Option<&str>,
-) -> Result<TemplateMessage, Refusal> {
-    let message_of = |role, content: &Content| -> Result<TemplateMessage, Refusal> {
+) -> Result<TemplateMessage, RenderError> {
+    let message_of = |role, content: &Content| -> Result<TemplateMessage, RenderError> {
         Ok(TemplateMessage {
             role,
             content: to_template_content(content, content_format, image_markup)?,
@@ -311,7 +315,7 @@ fn to_template_message(
                         ContentPart::Text { text } => Ok(text.as_str()),
                         ContentPart::Image => Err(unsupported_image()),
                     })
-                    .collect::<Result<String, Refusal>>()?,
+                    .collect::<Result<String, RenderError>>()?,
             };
             TemplateMessage {
                 reasoning_content: reasoning.clone().filter(|text| !text.is_empty()),
@@ -335,9 +339,11 @@ fn to_template_message(
 ///
 /// Refuses, naming `messages`, a call that states no arguments (the OpenAI schema requires
 /// them) or whose arguments are not JSON.
-fn to_template_tool_calls(calls: &[ToolCall]) -> Result<Option<Vec<TemplateToolCall>>, Refusal> {
+fn to_template_tool_calls(
+    calls: &[ToolCall],
+) -> Result<Option<Vec<TemplateToolCall>>, RenderError> {
     let mut tool_calls = Vec::new();
-    let invalid = |message: String| Refusal::of("messages", message);
+    let invalid = |message: String| RenderError::of("messages", message);
 
     // Arguments reach the template as a parsed JSON value rather than JSON
     // text, so templates can index or iterate them (`arguments.items()`).
@@ -377,7 +383,7 @@ fn to_template_content(
     content: &Content,
     content_format: ContentFormat,
     image_markup: Option<&str>,
-) -> Result<TemplateContent, Refusal> {
+) -> Result<TemplateContent, RenderError> {
     Ok(match content_format {
         ContentFormat::String => {
             TemplateContent::String(to_template_string_content(content, image_markup)?)
@@ -398,7 +404,7 @@ fn to_template_content(
 fn to_template_openai_content(
     content: &Content,
     image_markup: Option<&str>,
-) -> Result<Vec<TemplateContentPart>, Refusal> {
+) -> Result<Vec<TemplateContentPart>, RenderError> {
     match content {
         Content::Text(text) => Ok(vec![TemplateContentPart::Text { text: text.clone() }]),
         Content::Parts(parts) => parts
@@ -420,7 +426,7 @@ fn to_template_openai_content(
 fn to_template_string_content(
     content: &Content,
     image_markup: Option<&str>,
-) -> Result<String, Refusal> {
+) -> Result<String, RenderError> {
     match content {
         Content::Text(text) => Ok(text.clone()),
         Content::Parts(parts) => {

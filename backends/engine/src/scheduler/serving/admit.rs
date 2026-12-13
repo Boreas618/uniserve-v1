@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use hlse::request::Request as View;
 use hlse::schedule::Group;
+use hlse_core::Machine as _;
 use hlse_core::contexts::ContextDecl;
 use hlse_core::decision::Pick;
 use hlse_core::requests::Stop;
@@ -77,9 +78,14 @@ impl Scheduler {
             warm_up,
         );
         let laid = self.lay_out_images(&mut entry);
-        let refusal = if let Some(drain) = &self.lifecycle.draining {
+        let refusal = if self.control.is_draining() {
             // A drain admits nothing: the request continues elsewhere, having computed nothing.
-            Some(super::super::types::migratable(drain.cause))
+            let cause = self
+                .lifecycle
+                .drain
+                .as_ref()
+                .map_or(proto::request::MigrationCause::Drain, |drain| drain.cause);
+            Some(super::super::types::migratable(cause))
         } else if let Err(message) = laid.and_then(|()| self.validate(&entry)) {
             Some(Event::Rejected {
                 kind: RejectionKind::Invalid,
@@ -571,8 +577,8 @@ impl Scheduler {
     /// names, in its order ([`Scheduler::enter_named`]).
     fn admit_waiting(&mut self) {
         if self.requests.waiting.is_empty()
-            || self.lifecycle.paused
-            || self.lifecycle.draining.is_some()
+            || self.control.is_paused()
+            || self.control.is_draining()
         {
             return;
         }
@@ -592,7 +598,7 @@ impl Scheduler {
         if !(self.lists_first() && !self.tier.listing.is_empty()) {
             let waiting: Vec<RequestId> = self.requests.waiting.iter().copied().collect();
             for id in waiting {
-                if self.lifecycle.stopped {
+                if self.control.is_stopped() {
                     return;
                 }
                 if !self.requests.waiting.contains(&id) {
@@ -990,7 +996,11 @@ impl Scheduler {
         }
         let mut holder = lend.as_ref().and_then(|lend| self.adopt(lend));
         if let Some(taken) = holder.take_if(|taken| !homes.contains(&taken.home)) {
-            self.exec.detaching.insert(taken.owner, taken.home);
+            self.control
+                .take(hlse_core::serving::ControlInput::StartDetach {
+                    owner: taken.owner.0,
+                    home: taken.home,
+                });
             self.pair.submit(runtime::Request::Detach {
                 owner: taken.owner,
                 after: Vec::new(),
@@ -1311,7 +1321,7 @@ impl Scheduler {
         let bound_ns = u64::try_from(self.withheld_bound().as_nanos()).unwrap_or(u64::MAX);
         let due_ns = self
             .serving
-            .withheld_due_at(self.lifecycle.paused, asked_ns, bound_ns)?;
+            .withheld_due_at(self.control.is_paused(), asked_ns, bound_ns)?;
         let now = self.clock.now();
         let now_ns = registry::clock::at(now);
         let left = Duration::from_nanos(due_ns.saturating_sub(now_ns));
@@ -1341,7 +1351,7 @@ impl Scheduler {
             return;
         };
         let bound = self.withheld_bound();
-        if self.lifecycle.paused || now.duration_since(asked) < bound {
+        if self.control.is_paused() || now.duration_since(asked) < bound {
             return;
         }
         if !self.serving.has_deferrable_withheld() {
@@ -1385,12 +1395,12 @@ impl Scheduler {
     /// Whether the schedule was asked: a step that has nothing to decide, or whose machine still
     /// waits for an earlier answer, asks it nothing.
     pub(in crate::scheduler) fn dispatch(&mut self) -> bool {
-        if self.lifecycle.paused || self.serving.deciding() {
+        if self.control.is_paused() || self.serving.deciding() {
             return false;
         }
         self.preempt_yielding();
         self.take(Input::Tick {
-            now: self.exec.step,
+            now: self.control.step(),
         });
         self.perform();
         // The rows set aside that the pool placed since launch first, as the open answer of this
@@ -1401,15 +1411,17 @@ impl Scheduler {
                 self.requests.mark_record_dirty(id);
             }
         }
-        self.serving.rejoin();
+        self.take(Input::Rejoin);
         self.perform();
         if self.serving.deciding() {
             self.answer_opened();
             return false;
         }
         // Break a mutual shortage-wait stall before asking `Serving` for ready candidates.
-        if self.serving.resolve_shortage_stall(self.returning()) {
-            self.requests.mark_records_full_resync();
+        if self.serving.shortage_waiting() > 0 {
+            self.take(Input::ResolveShortageStall {
+                returning: self.returning(),
+            });
             self.perform();
         }
         let (active_requests, groups) = self.serving.candidates();
@@ -1478,7 +1490,7 @@ impl Scheduler {
         // request's readmission. Waiting continuations backed by an attached follower holder on a
         // valid home already own their slot and are admitted through Pass 1 once their follow ends.
         // A drain admits nothing.
-        let arrivals = if self.lifecycle.draining.is_some() {
+        let arrivals = if self.control.is_draining() {
             Vec::new()
         } else {
             match self.contended() {

@@ -425,6 +425,7 @@ impl Updater {
             // Identity 0 is the one a command's undelivery carries, which nothing awaits.
             next_ticket: 1,
             retention: None,
+            releasing_commit: None,
             refused: 0,
             ghost_step_prefix: Ghost(Seq::empty()),
         };
@@ -446,28 +447,51 @@ impl Updater {
         self.refused
     }
 
+    /// Whether any engine of a committed generation update is still releasing what it kept.
+    pub closed spec fn spec_releasing_commit(&self) -> bool {
+        match &self.releasing_commit {
+            Some((_, engines)) => engines@.len() > 0,
+            None => false,
+        }
+    }
+
     /// Abstract predicate for [`Self::is_quiescent`]: no active update, continuation, retention,
-    /// retirement, or awaited effect tickets.
+    /// retirement, post-commit generation release, or awaited effect tickets.
     pub closed spec fn spec_quiescent(&self) -> bool {
         self.active.is_none()
             && self.continuation.is_none()
             && self.retention.is_none()
             && self.retire.claims.is_none()
+            && !self.spec_releasing_commit()
             && self.asked@.len() == 0
     }
 
     /// Whether the updater has no active update, no pending continuation, no retention or
-    /// retirement in flight, and no awaited effect tickets (`Handover.tla::Quiescent`).
-    /// Zero-allocation O(1) check.
+    /// retirement in flight, no post-commit generation release in flight, and no awaited effect
+    /// tickets (`Handover.tla::Quiescent`). Zero-allocation O(1) check.
     pub fn is_quiescent(&self) -> (res: bool)
         ensures
             res == self.spec_quiescent(),
     {
+        let releasing = match &self.releasing_commit {
+            Some((_, engines)) => engines.len() > 0,
+            None => false,
+        };
         self.active.is_none()
             && self.continuation.is_none()
             && self.retention.is_none()
             && self.retire.claims.is_none()
+            && !releasing
             && self.asked.is_empty()
+    }
+
+    /// A committed generation update whose engines have not yet reported `Committed` or exited,
+    /// keeping the update in flight in `Stage::Committed` until all engines finish releasing.
+    pub fn releasing_commit(&self) -> Option<(u64, Stage)> {
+        match &self.releasing_commit {
+            Some((update, engines)) if engines.len() > 0 => Some((*update, Stage::Committed)),
+            _ => None,
+        }
     }
 
     /// Takes the epochs `records`, the unavailable marks `marks` and the storage awaiting
@@ -798,12 +822,12 @@ impl Updater {
             self.wf(),
     {
         match &self.active {
-            Some(u) => Some(Self::snapshot_of(u)),
+            Some(u) => Some(Self::snapshot_of(u, self.trial_observing)),
             None => None,
         }
     }
 
-    fn snapshot_of(u: &ActiveUpdate) -> UpdateSnapshot
+    fn snapshot_of(u: &ActiveUpdate, trial_observed: bool) -> UpdateSnapshot
         requires
             match &u.form {
                 ActiveForm::Generation => true,
@@ -846,6 +870,7 @@ impl Updater {
                     switch_began_ns: u.switch_began_ns,
                     switched_in_ns: u.switched_in_ns,
                     trial_began_ns: u.trial_began_ns,
+                    trial_observed,
                     trial_ns: u.trial_ns,
                     uncompared: clone_string_vec(u.uncompared.as_slice()),
                     claim_failed: clone_opt_string(&u.claim_failed),
@@ -887,6 +912,7 @@ impl Updater {
                     switch_began_ns: u.switch_began_ns,
                     switched_in_ns: u.switched_in_ns,
                     trial_began_ns: u.trial_began_ns,
+                    trial_observed,
                     trial_ns: u.trial_ns,
                     uncompared: clone_string_vec(u.uncompared.as_slice()),
                     claim_failed: clone_opt_string(&u.claim_failed),
@@ -914,6 +940,7 @@ impl Updater {
                 switch_began_ns: u.switch_began_ns,
                 switched_in_ns: u.switched_in_ns,
                 trial_began_ns: u.trial_began_ns,
+                trial_observed,
                 trial_ns: u.trial_ns,
                 uncompared: clone_string_vec(u.uncompared.as_slice()),
                 claim_failed: clone_opt_string(&u.claim_failed),
@@ -1121,6 +1148,8 @@ impl Updater {
             final(self).ended == old(self).ended,
             final(self).asked == old(self).asked,
             final(self).next_ticket == old(self).next_ticket,
+            final(self).retention == old(self).retention,
+            final(self).releasing_commit == old(self).releasing_commit,
             final(self).ghost_step_prefix == old(self).ghost_step_prefix,
             final(self).refused == old(self).refused,
     {
@@ -1137,6 +1166,221 @@ impl Updater {
                     assert(self.outputs.view()[i] == output);
                 }
             };
+        }
+    }
+
+    /// Removes `(host, launch)` from `self.releasing_commit` when an engine reports `Committed`,
+    /// exits (`update == None`), or fails delivery of `EngineCommand::Commit`.
+    pub(super) fn settle_releasing_commit(&mut self, host: &str, launch: u64, update: Option<u64>)
+        requires
+            old(self).wf(),
+        ensures
+            Self::step_wf(*old(self), *final(self)),
+            final(self).records == old(self).records,
+            final(self).active == old(self).active,
+            final(self).continuation == old(self).continuation,
+            final(self).trial_observing == old(self).trial_observing,
+            final(self).unavailable == old(self).unavailable,
+            final(self).retire == old(self).retire,
+            final(self).ended == old(self).ended,
+            final(self).asked == old(self).asked,
+            final(self).retention == old(self).retention,
+            final(self).outputs == old(self).outputs,
+            final(self).spec_view() == old(self).spec_view(),
+    {
+        let Some((active_update, engines)) = self.releasing_commit.take() else {
+            return;
+        };
+        let matches_update = match update {
+            None => true,
+            Some(u) => u == active_update || u == 0,
+        };
+        if !matches_update {
+            self.releasing_commit = Some((active_update, engines));
+            return;
+        }
+        let mut kept: Vec<(String, u64)> = Vec::new();
+        let mut i: usize = 0;
+        while i < engines.len()
+            invariant
+                0 <= i <= engines@.len(),
+            decreases engines@.len() - i,
+        {
+            if !(engines[i].1 == launch && str_eq(engines[i].0.as_str(), host)) {
+                kept.push((clone_string(&engines[i].0), engines[i].1));
+            }
+            i = i + 1;
+        }
+        if kept.len() > 0 {
+            self.releasing_commit = Some((active_update, kept));
+        }
+    }
+
+    /// Emits [`Output::GiveUpEpochs`] once per host hosting any target of an abandoned or
+    /// rolled-back epoch update so Storage Server releases the target's booking immediately.
+    pub(super) fn emit_give_up_targets(&mut self)
+        requires
+            old(self).wf_core(),
+        ensures
+            final(self).wf_core(),
+            final(self).continuation == old(self).continuation,
+            final(self).records == old(self).records,
+            final(self).trial_observing == old(self).trial_observing,
+            final(self).unavailable == old(self).unavailable,
+            final(self).retire == old(self).retire,
+            final(self).ended == old(self).ended,
+            final(self).asked == old(self).asked,
+            final(self).retention == old(self).retention,
+            final(self).releasing_commit == old(self).releasing_commit,
+            final(self).ghost_step_prefix == old(self).ghost_step_prefix,
+            final(self).refused == old(self).refused,
+            final(self).spec_view() == old(self).spec_view(),
+            final(self).continuation_wf() == old(self).continuation_wf(),
+            final(self).wf() == old(self).wf(),
+            match (&old(self).active, &final(self).active) {
+                (None, None) => true,
+                (Some(a), Some(b)) => {
+                    &&& b.number == a.number
+                    &&& b.stage == a.stage
+                    &&& b.back == a.back
+                    &&& b.nodes@ == a.nodes@
+                    &&& b.acknowledged@ == a.acknowledged@
+                    &&& b.program == a.program
+                    &&& match (&a.form, &b.form) {
+                        (ActiveForm::Generation, ActiveForm::Generation) => true,
+                        (ActiveForm::Recovery(r1), ActiveForm::Recovery(r2)) => r1 == r2,
+                        (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => {
+                            &&& t2.plan == t1.plan
+                            &&& t2.targets@ == t1.targets@
+                            &&& t2.parked@ == t1.parked@
+                            &&& t2.serving@ == t1.serving@
+                            &&& t2.target_left@ == t1.target_left@
+                            &&& t2.drained@ == t1.drained@
+                            &&& t2.previous_exited@ == t1.previous_exited@
+                            &&& t2.relaunch_due@ == t1.relaunch_due@
+                            &&& t2.held_sanitizers@ == t1.held_sanitizers@
+                        }
+                        _ => false,
+                    }
+                }
+                _ => false,
+            },
+    {
+        let mut to_emit: Vec<(String, Vec<u64>)> = Vec::new();
+        let mut update_number: u64 = 0;
+        if let Some(mut u) = self.active.take() {
+            let should_give_up = u.back || stage_eq(u.stage, Stage::Abandoned);
+            if should_give_up {
+                if let ActiveForm::Epoch(mut t) = u.form {
+                    if !t.gave_up_targets {
+                        t.gave_up_targets = true;
+                        update_number = u.number;
+                        // Group distinct target epochs per host in lexicographical host order.
+                        let mut i: usize = 0;
+                        while i < t.targets.len()
+                            invariant
+                                0 <= i <= t.targets@.len(),
+                            decreases t.targets@.len() - i,
+                        {
+                            let host = &t.targets[i].host;
+                            let epoch = t.targets[i].epoch;
+                            let mut pos: usize = 0;
+                            let mut found = false;
+                            while pos < to_emit.len()
+                                invariant_except_break
+                                    !found,
+                                invariant
+                                    0 <= pos <= to_emit@.len(),
+                                ensures
+                                    found ==> pos < to_emit@.len(),
+                                decreases to_emit@.len() - pos,
+                            {
+                                if str_eq(to_emit[pos].0.as_str(), host.as_str()) {
+                                    found = true;
+                                    break;
+                                }
+                                if str_lt(host.as_str(), to_emit[pos].0.as_str()) {
+                                    break;
+                                }
+                                pos = pos + 1;
+                            }
+                            if found {
+                                let mut entry = (String::new(), Vec::new());
+                                to_emit.set_and_swap(pos, &mut entry);
+                                if !u64_vec_contains(entry.1.as_slice(), epoch) {
+                                    entry.1.push(epoch);
+                                }
+                                to_emit.set_and_swap(pos, &mut entry);
+                            } else {
+                                let mut epochs: Vec<u64> = Vec::new();
+                                epochs.push(epoch);
+                                to_emit.insert(pos, (clone_string(host), epochs));
+                            }
+                            i = i + 1;
+                        }
+                    }
+                    u.form = ActiveForm::Epoch(t);
+                }
+            }
+            self.active = Some(u);
+        }
+        let mut ei: usize = 0;
+        while ei < to_emit.len()
+            invariant
+                0 <= ei <= to_emit@.len(),
+                self.wf_core(),
+                self.continuation == old(self).continuation,
+                self.records == old(self).records,
+                self.trial_observing == old(self).trial_observing,
+                self.unavailable == old(self).unavailable,
+                self.retire == old(self).retire,
+                self.ended == old(self).ended,
+                self.asked == old(self).asked,
+                self.retention == old(self).retention,
+                self.releasing_commit == old(self).releasing_commit,
+                self.ghost_step_prefix == old(self).ghost_step_prefix,
+                self.refused == old(self).refused,
+                self.spec_view() == old(self).spec_view(),
+                self.continuation_wf() == old(self).continuation_wf(),
+                self.wf() == old(self).wf(),
+                match (&old(self).active, &self.active) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => {
+                        &&& b.number == a.number
+                        &&& b.stage == a.stage
+                        &&& b.back == a.back
+                        &&& b.nodes@ == a.nodes@
+                        &&& b.acknowledged@ == a.acknowledged@
+                        &&& b.program == a.program
+                        &&& match (&a.form, &b.form) {
+                            (ActiveForm::Generation, ActiveForm::Generation) => true,
+                            (ActiveForm::Recovery(r1), ActiveForm::Recovery(r2)) => r1 == r2,
+                            (ActiveForm::Epoch(t1), ActiveForm::Epoch(t2)) => {
+                                &&& t2.plan == t1.plan
+                                &&& t2.targets@ == t1.targets@
+                                &&& t2.parked@ == t1.parked@
+                                &&& t2.serving@ == t1.serving@
+                                &&& t2.target_left@ == t1.target_left@
+                                &&& t2.drained@ == t1.drained@
+                                &&& t2.previous_exited@ == t1.previous_exited@
+                                &&& t2.relaunch_due@ == t1.relaunch_due@
+                                &&& t2.held_sanitizers@ == t1.held_sanitizers@
+                            }
+                            _ => false,
+                        }
+                    }
+                    _ => false,
+                },
+            decreases to_emit@.len() - ei,
+        {
+            let host = clone_string(&to_emit[ei].0);
+            let epochs = clone_u64_vec(to_emit[ei].1.as_slice());
+            self.emit(Output::GiveUpEpochs {
+                update: update_number,
+                host,
+                epochs,
+            });
+            ei = ei + 1;
         }
     }
 
@@ -1293,6 +1537,7 @@ impl Updater {
             final(self).ended == old(self).ended,
             final(self).asked == old(self).asked,
             final(self).next_ticket == old(self).next_ticket,
+            final(self).releasing_commit == old(self).releasing_commit,
             final(self).ghost_step_prefix == old(self).ghost_step_prefix,
             final(self).refused == old(self).refused,
     {
@@ -1310,6 +1555,7 @@ impl Updater {
                 self.ended == old(self).ended,
                 self.asked == old(self).asked,
                 self.next_ticket == old(self).next_ticket,
+                self.releasing_commit == old(self).releasing_commit,
                 self.ghost_step_prefix == old(self).ghost_step_prefix,
                 self.refused == old(self).refused,
             decreases drain_cmds@.len() - di,
@@ -1377,7 +1623,7 @@ impl Updater {
             Some(u) => u,
             None => return,
         };
-        let snapshot = Box::new(Self::snapshot_of(&u));
+        let snapshot = Box::new(Self::snapshot_of(&u, self.trial_observing));
         let target_epoch = match &u.form {
             ActiveForm::Generation => u.serving_epoch,
             ActiveForm::Epoch(t) => t.plan.epoch,

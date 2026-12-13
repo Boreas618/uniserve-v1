@@ -1326,12 +1326,16 @@ impl Contexts {
         req.pval = Ghost(blank_cells(nc, ni, b));
         req.lval = Ghost(no_values(nc));
 
+        let ghost g_held = group.held;
+        let ghost g_unheld = group.unheld;
         self.held.set_and_swap(g, &mut group.held);
         self.unheld_named.set_and_swap(g, &mut group.unheld);
         self.holders = Ghost(self.holders@.update(g as int, group.holders@));
         self.reqs.set_and_swap(r, &mut req);
         proof {
-            assert(group.holders@ == h_after);
+            assert(self.held@[g as int] == g_held);
+            assert(self.unheld_named@[g as int] == g_unheld);
+            assert(self.holders@[g as int] == h_after);
         }
 
         proof {
@@ -1418,7 +1422,11 @@ impl Contexts {
                 self.shared@[gg].map_view(),
                 self.held@[gg].map_view(),
             ) by {
-                if gg != g as int {
+                if gg == g as int {
+                    assert(self.shared@[gg] == pre.shared@[gg]);
+                    assert(self.unheld_named@[gg] == g_unheld);
+                    assert(self.held@[gg] == g_held);
+                } else {
                     assert(self.unheld_named@[gg] == pre.unheld_named@[gg]);
                     assert(self.shared@[gg] == pre.shared@[gg]);
                     assert(self.held@[gg] == pre.held@[gg]);

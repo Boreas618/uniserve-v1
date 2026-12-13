@@ -45,7 +45,7 @@ use crate::observation::{Event, Kind, Store};
 use crate::updates::observe::{controller_options, next_record};
 
 /// The most lifecycle events one call lends; the rest are lent at the next call, made at once.
-const LENT_PER_CALL: usize = 256;
+const EVENTS_PER_CALL: usize = 256;
 
 /// The kinds of the store's events that are lifecycle events; of the `log` events, only those of
 /// the sources [`SOURCES`] are.
@@ -329,14 +329,14 @@ fn next_rpc_retry(leader: &Leader, failures: &mut u32) -> Option<Instant> {
 }
 
 /// The lifecycle events `store` appended after the event `after` and up to `last`, at most
-/// [`LENT_PER_CALL`] of them, as the controllers are lent them, and the last event they cover:
+/// [`EVENTS_PER_CALL`] of them, as the controllers are lent them, and the last event they cover:
 /// `last` when every one was read, else the last one lent.
 fn lifecycle(store: &Store, after: u64, last: u64) -> (Vec<wire::ControllerEvent>, u64) {
     let kinds: Vec<String> = KINDS.iter().map(|kind| (*kind).to_owned()).collect();
     let mut events = Vec::new();
     let mut read_to = after;
     loop {
-        let batch = store.events_of(&kinds, read_to, LENT_PER_CALL);
+        let batch = store.events_of(&kinds, read_to, EVENTS_PER_CALL);
         let Some(end) = batch.last().map(|event| event.id) else {
             return (events, last.max(after));
         };
@@ -344,7 +344,7 @@ fn lifecycle(store: &Store, after: u64, last: u64) -> (Vec<wire::ControllerEvent
             read_to = event.id;
             if let Some(lent) = lent(&event) {
                 events.push(lent);
-                if events.len() == LENT_PER_CALL {
+                if events.len() == EVENTS_PER_CALL {
                     return (events, read_to);
                 }
             }

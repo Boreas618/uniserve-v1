@@ -1123,6 +1123,43 @@ impl WeightBinding {
         expect_unit(responses)
     }
 
+    /// Waits for every peer to measure generation `generation`'s shapes and returns the bytes each
+    /// of the peers' GPUs (by UUID) needs room for in the deployment's quota: what those shapes
+    /// map of their own (`DataOperation::AwaitRoom`). A peer whose runners keep their shapes names
+    /// no GPU. Every peer that named one waits, without raising its quota, until
+    /// [`Self::peer_room_made`] or a cancellation. Asked only once every peer's first phase
+    /// ([`Self::await_peer_modules`] and [`Self::load_peer_modules`]) ended, since a peer measures
+    /// its shapes with the modules it loads there. Fails fast on the first peer error and
+    /// immediately cancels all other peers' waits for `generation`.
+    pub(crate) fn await_peer_room(&self, generation: u64) -> Result<BTreeMap<[u8; 16], u64>> {
+        if self.mesh.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let responses = self.ask_peers(None, || DataOperation::AwaitRoom { generation })?;
+        match collect_replies_fail_fast(responses, |reply| match reply {
+            OperatedReply::Room(needed) => Ok(needed),
+            other => Err(other),
+        }) {
+            // Each GPU belongs to one process, so the peers' figures do not overlap.
+            Ok(needs) => Ok(needs.into_iter().flatten().collect()),
+            Err(error) => {
+                self.cancel_peer_prepare(generation, &error.to_string());
+                Err(error)
+            }
+        }
+    }
+
+    /// Tells every peer that each GPU it named in [`Self::await_peer_room`] for generation
+    /// `generation` has the room it asked for (`DataOperation::RoomMade`), so its preparation
+    /// raises its quota for its shapes. A peer that named none has nothing to wake.
+    pub(crate) fn peer_room_made(&self, generation: u64) -> Result<()> {
+        if self.mesh.is_empty() {
+            return Ok(());
+        }
+        let responses = self.ask_peers(None, || DataOperation::RoomMade { generation })?;
+        expect_unit(responses)
+    }
+
     /// Waits for every peer to finish off-boundary preparation staging for generation `generation`,
     /// returning whether any peer needs to run worker preparation inside the scheduler node's
     /// quiescent batch boundary. Fails fast on the first peer error and immediately cancels all

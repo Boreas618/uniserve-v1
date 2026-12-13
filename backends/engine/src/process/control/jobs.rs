@@ -8,8 +8,10 @@
 //! `FormatJob`, `Notify`, `/metrics`, `/admin/query`) free of per-RPC OS thread creation while
 //! isolating observability scrapes and query statements from token streaming.
 
+use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::num::NonZeroUsize;
+use std::sync::Mutex;
 
 use anyhow::{Context as _, Result};
 use crossbeam_channel::{Receiver, Sender};
@@ -81,6 +83,10 @@ pub(crate) enum Lane {
     AdminPool,
     /// Dedicated `/admin/query` statement pool isolated from `/metrics` scrapes.
     QueryPool,
+    /// Per-GPU serialized FIFO lane for Storage Server handover commands (`DescribeRelease`,
+    /// `Release`, `Hand`, and `LiftReclaim` plan teardown) so wire-ordered commands for one GPU
+    /// never race or reorder while distinct GPUs execute concurrently without blocking `Serial`.
+    Handover([u8; 16]),
     /// Dedicated OS thread spawned beside the batches (`start`, `work`, `attach`, etc.).
     Detached(&'static str),
 }
@@ -176,6 +182,13 @@ impl ControlHandle {
     }
 }
 
+/// Lazily spawned per-GPU FIFO handover worker threads.
+#[derive(Default)]
+struct HandoverLanes {
+    senders: BTreeMap<[u8; 16], Sender<Task>>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
 /// Persistent worker lanes and completion channel owned by [`EpochLoop`].
 ///
 /// Dropping the queue closes every pool channel and joins all persistent worker threads so
@@ -186,6 +199,7 @@ pub(crate) struct JobQueue {
     work_pool: Option<Sender<Task>>,
     admin_pool: Option<Sender<Task>>,
     query_pool: Option<Sender<Task>>,
+    handover: Mutex<Option<HandoverLanes>>,
     handles: Vec<std::thread::JoinHandle<()>>,
     detach_on_drop: bool,
     context: EpochContext,
@@ -198,13 +212,20 @@ impl Drop for JobQueue {
         drop(self.work_pool.take());
         drop(self.admin_pool.take());
         drop(self.query_pool.take());
+        let handover_handles = service::lock(&self.handover)
+            .take()
+            .map(|lanes| {
+                drop(lanes.senders);
+                lanes.handles
+            })
+            .unwrap_or_default();
 
         if self.detach_on_drop {
             self.handles.clear();
             return;
         }
         let current = std::thread::current().id();
-        for handle in self.handles.drain(..) {
+        for handle in self.handles.drain(..).chain(handover_handles) {
             if handle.thread().id() != current {
                 let _ = handle.join();
             }
@@ -243,6 +264,7 @@ impl JobQueue {
             work_pool: Some(work_pool),
             admin_pool: Some(admin_pool),
             query_pool: Some(query_pool),
+            handover: Mutex::new(Some(HandoverLanes::default())),
             handles,
             detach_on_drop: false,
             context,
@@ -342,8 +364,48 @@ impl JobQueue {
                         "the engine query pool ended".to_owned(),
                     )
                 }),
+            Lane::Handover(gpu) => self.submit_handover(gpu, job),
             Lane::Detached(name) => self.spawn_detached(name, job).map(drop),
         }
+    }
+
+    /// Dispatches `job` onto the per-GPU FIFO handover worker for `gpu`, spawning the worker on
+    /// first use so steady-state serving keeps zero handover threads.
+    fn submit_handover<J: Job>(
+        &self,
+        gpu: [u8; 16],
+        job: J,
+    ) -> std::result::Result<(), (proto::process::FaultKind, String)> {
+        let sender = {
+            let mut guard = service::lock(&self.handover);
+            let lanes = guard.as_mut().ok_or_else(|| {
+                (
+                    proto::process::FaultKind::Operations,
+                    "the handover lane ended".to_owned(),
+                )
+            })?;
+            if let Some(tx) = lanes.senders.get(&gpu) {
+                tx.clone()
+            } else {
+                let name = format!("handover-{:02x}{:02x}", gpu[0], gpu[1]);
+                let (tx, handles) = spawn_pool(&name, 1, &self.completed.0, &self.context)
+                    .map_err(|error| {
+                        (
+                            proto::process::FaultKind::Operations,
+                            format!("starting the handover lane for {name}: {error}"),
+                        )
+                    })?;
+                lanes.handles.extend(handles);
+                lanes.senders.insert(gpu, tx.clone());
+                tx
+            }
+        };
+        sender.send(Box::new(QueuedJob(job))).map_err(|_| {
+            (
+                proto::process::FaultKind::Operations,
+                "the handover lane ended".to_owned(),
+            )
+        })
     }
 
     /// Spawns `job` on a named detached thread bound to this queue's [`EpochContext`] and returns
@@ -648,6 +710,52 @@ mod tests {
             .expect("serial job submits");
         drop(queue);
         // Once `JobQueue::drop` returns, every pool thread has finished its queued work and exited.
+        assert_eq!(Arc::strong_count(&sentinel), 1);
+    }
+
+    #[test]
+    fn handover_lane_preserves_fifo_order_per_gpu_and_joins_on_drop() {
+        let queue =
+            JobQueue::with_context(EpochContext::default(), 1, 1).expect("job queue starts");
+        let gpu_a = [0xaa; 16];
+        let gpu_b = [0xbb; 16];
+        let log_a = Arc::new(Mutex::new(Vec::new()));
+        let log_b = Arc::new(Mutex::new(Vec::new()));
+
+        for value in 1..=4 {
+            queue
+                .submit(RecordOrder {
+                    lane: Lane::Handover(gpu_a),
+                    value,
+                    log: Arc::clone(&log_a),
+                })
+                .expect("handover job submits on gpu_a");
+        }
+        queue
+            .submit(RecordOrder {
+                lane: Lane::Handover(gpu_b),
+                value: 99,
+                log: Arc::clone(&log_b),
+            })
+            .expect("handover job submits on gpu_b");
+
+        let completions = queue.completions();
+        for _ in 0..5 {
+            completions
+                .recv_timeout(Duration::from_secs(5))
+                .expect("handover job completes");
+        }
+        assert_eq!(*log_a.lock().unwrap(), vec![1, 2, 3, 4]);
+        assert_eq!(*log_b.lock().unwrap(), vec![99]);
+
+        let sentinel = Arc::new(());
+        let carried = Arc::clone(&sentinel);
+        queue
+            .submit(SilentJob::on(Lane::Handover(gpu_a), move || {
+                let _hold = carried;
+            }))
+            .expect("silent handover job submits");
+        drop(queue);
         assert_eq!(Arc::strong_count(&sentinel), 1);
     }
 

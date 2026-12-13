@@ -25,7 +25,7 @@ use hlse::register;
 use hlse::request::Request;
 use hlse::schedule::{Batch, Block, Budget, Group, Packing, Schedule, Shortage, Victim};
 
-use crate::class::{Placement, SchedClass, pick_class, preempt_class};
+use crate::class::{AdmissionDecision, SchedClass, pick_class, preempt_class};
 use crate::placement;
 
 /// Each waiting request to the group with the largest hit.
@@ -40,7 +40,12 @@ impl SchedClass for CacheAware {
 
     fn rank_waiting(&self, _request: &Request) {}
 
-    fn place_group(&self, request: &Request, pending: NonZeroU32, step: &Packing<'_>) -> Placement {
+    fn place_group(
+        &self,
+        request: &Request,
+        pending: NonZeroU32,
+        step: &Packing<'_>,
+    ) -> AdmissionDecision {
         // Candidate groups whose free positions hold the request's uncached prompt positions.
         let candidates: Vec<usize> = step
             .groups()
@@ -52,11 +57,11 @@ impl SchedClass for CacheAware {
             })
             .collect();
         match placement::pick_group(step, request, &candidates, |index| index) {
-            Some((group, hit)) => Placement::Admit {
+            Some((group, hit)) => AdmissionDecision::Admit {
                 group,
                 reserved: pending.get().saturating_sub(hit),
             },
-            None => Placement::NoRoom,
+            None => AdmissionDecision::NoRoom,
         }
     }
 

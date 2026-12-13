@@ -2,7 +2,7 @@
 //! in [`hlse_core::updater`].
 //!
 //! Every transition, acknowledgement, claim sequence, rollback, and trial decision executes in
-//! [`hlse_core::updater::Updater`]. This module only constructs [`core::UpdateSpec`] values
+//! [`hlse_core::updater::Updater`]. This module only constructs [`core::UpdateConfig`] values
 //! from daemon plans, translates protobuf engine events/commands to and from core types, projects
 //! [`core::UpdateSnapshot`] into [`UpdateReport`], and bridges [`hlse_core::updater::model`] into
 //! `serde_json::Value` for the convergence trace (`tools/verification/convergence`, `Updater.tla`).
@@ -69,7 +69,7 @@ impl ActivePayload {
     }
 }
 
-/// Builds a [`core::UpdateSpec`] and [`ActivePayload`] for a generation update: the serving
+/// Builds a [`core::UpdateConfig`] and [`ActivePayload`] for a generation update: the serving
 /// engines `nodes` prepare `target`'s root package's module and graphs and switch to them.
 pub(crate) fn generation(
     number: u64,
@@ -78,7 +78,7 @@ pub(crate) fn generation(
     group: String,
     nodes: Vec<core::Node>,
     trial: Duration,
-) -> (core::UpdateSpec, ActivePayload) {
+) -> (core::UpdateConfig, ActivePayload) {
     build_spec(
         (number, serving.number(), group),
         target,
@@ -90,7 +90,7 @@ pub(crate) fn generation(
     )
 }
 
-/// Builds a [`core::UpdateSpec`] and [`ActivePayload`] for a program update: the serving engines
+/// Builds a [`core::UpdateConfig`] and [`ActivePayload`] for a program update: the serving engines
 /// `nodes` take `target`'s program at their next step, and once committed the parked standbys
 /// `standbys` install it too.
 pub(crate) fn program(
@@ -101,7 +101,7 @@ pub(crate) fn program(
     nodes: Vec<core::Node>,
     standbys: Vec<(String, u64)>,
     trial: Duration,
-) -> (core::UpdateSpec, ActivePayload) {
+) -> (core::UpdateConfig, ActivePayload) {
     build_spec(
         (number, serving.number(), group),
         target,
@@ -113,7 +113,7 @@ pub(crate) fn program(
     )
 }
 
-/// Builds a [`core::UpdateSpec`] and [`ActivePayload`] for a recovery: the replicas whose engines
+/// Builds a [`core::UpdateConfig`] and [`ActivePayload`] for a recovery: the replicas whose engines
 /// are gone start again directly at `record.epoch` (`target`'s configuration), which no engine
 /// served before; `serving` is the epoch the deployment served last.
 pub(crate) fn recovery(
@@ -124,7 +124,7 @@ pub(crate) fn recovery(
     record: EpochStatus,
     replicas: Vec<(u64, String)>,
     hosts: Vec<String>,
-) -> (core::UpdateSpec, ActivePayload) {
+) -> (core::UpdateConfig, ActivePayload) {
     let epoch = record.epoch;
     build_spec(
         (number, serving, group),
@@ -180,7 +180,7 @@ pub(crate) fn epoch_plan(
     }
 }
 
-/// Builds a [`core::UpdateSpec`] and [`ActivePayload`] for an epoch update: `plan`'s target
+/// Builds a [`core::UpdateConfig`] and [`ActivePayload`] for an epoch update: `plan`'s target
 /// engines start beside the serving engines `nodes`, and service moves to them.
 pub(crate) fn epoch(
     (number, serving, group): (u64, EpochId, String),
@@ -190,7 +190,7 @@ pub(crate) fn epoch(
     plan: core::EpochPlan,
     record: EpochStatus,
     launches: Vec<(proto::config::EngineArgs, Vec<u64>)>,
-) -> (core::UpdateSpec, ActivePayload) {
+) -> (core::UpdateConfig, ActivePayload) {
     build_spec(
         (number, serving.number(), group),
         target,
@@ -210,13 +210,13 @@ fn build_spec(
     form: core::UpdateForm,
     launches: Vec<(proto::config::EngineArgs, Vec<u64>)>,
     epoch_record: Option<EpochStatus>,
-) -> (core::UpdateSpec, ActivePayload) {
+) -> (core::UpdateConfig, ActivePayload) {
     let digest = super::target_digest(&target);
     let target_modules = config_name(&target.engine);
     let has_package_source = target.engine.package.is_some();
     let trial_ns = u64::try_from(trial.as_nanos()).unwrap_or(u64::MAX);
     let target_epoch = epoch_record.as_ref().map(|record| record.epoch);
-    let spec = core::UpdateSpec {
+    let spec = core::UpdateConfig {
         number,
         digest,
         serving_epoch,
@@ -238,7 +238,7 @@ fn build_spec(
 }
 
 /// Formats `spec` and `queued_retire` as the convergence trace's `apply` input record.
-pub(crate) fn apply_json(spec: &core::UpdateSpec, queued_retire: &[u64]) -> Value {
+pub(crate) fn apply_json(spec: &core::UpdateConfig, queued_retire: &[u64]) -> Value {
     let mut record = spec_model_json(spec, queued_retire);
     if let Some(fields) = record.as_object_mut() {
         fields.insert("k".to_owned(), json!("apply"));
@@ -364,6 +364,9 @@ fn report_to_core(report: &Report) -> Option<core::EngineReport> {
         Some(report::Kind::Shrunk(s)) => Some(core::EngineReport::Shrunk {
             host: s.host.clone(),
         }),
+        Some(report::Kind::Committed(c)) => {
+            Some(core::EngineReport::Committed { update: c.update })
+        }
         Some(report::Kind::Fault(f))
             if proto::process::FaultKind::try_from(f.kind)
                 == Ok(proto::process::FaultKind::Drain) =>
@@ -484,6 +487,8 @@ pub(crate) fn snapshot_to_report(
         trial: None,
         transfers: None,
         opens: 0,
+        calibration_rows: None,
+        calibration_placements: None,
     }
 }
 
@@ -531,8 +536,8 @@ impl core::Json for JsonVal {
     }
 }
 
-/// Projects an initial [`core::UpdateSpec`] into the `Updater.tla` `apply` input record.
-pub(crate) fn spec_model_json(spec: &core::UpdateSpec, queued_retire: &[u64]) -> Value {
+/// Projects an initial [`core::UpdateConfig`] into the `Updater.tla` `apply` input record.
+pub(crate) fn spec_model_json(spec: &core::UpdateConfig, queued_retire: &[u64]) -> Value {
     core::model::spec_json::<JsonVal>(spec, queued_retire).0
 }
 

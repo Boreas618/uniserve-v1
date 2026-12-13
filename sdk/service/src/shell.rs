@@ -1076,7 +1076,7 @@ pub fn run(args: Vec<OsString>, inherit: Vec<RawFd>) -> io::Result<Ended> {
         return Err(io::Error::last_os_error());
     }
     let signals = signal_descriptor()?;
-    let lifeline = crate::Lifeline::new()?;
+    let lifeline = crate::ParentDeathPipe::new()?;
     let (link, serving_link) = UnixStream::pair()?;
     let image = std::fs::File::open("/proc/self/exe")?;
 
@@ -1478,7 +1478,7 @@ pub mod testing {
         static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
         STARTED.get_or_init(|| {
             let lifeline =
-                crate::Lifeline::new().unwrap_or_else(|error| panic!("lifeline: {error}"));
+                crate::ParentDeathPipe::new().unwrap_or_else(|error| panic!("lifeline: {error}"));
             let (ours, theirs) = UnixStream::pair().unwrap_or_else(|error| panic!("link: {error}"));
             let mut command = std::process::Command::new(
                 std::env::current_exe().unwrap_or_else(|error| panic!("test binary: {error}")),

@@ -102,7 +102,7 @@
 //! use hlse_core::machine::{Backend, run};
 //! use hlse_core::updater::{
 //!     EngineCommand, EngineEvent, EngineReport, Input, Node, Output, Stage, UpdateForm,
-//!     UpdateSpec, Updater,
+//!     UpdateConfig, Updater,
 //! };
 //!
 //! /// One serving engine of launch 4 on `host-0`, which takes every command at once.
@@ -147,7 +147,7 @@
 //!     }
 //! }
 //!
-//! let spec = UpdateSpec {
+//! let spec = UpdateConfig {
 //!     number: 1,
 //!     digest: "next".to_owned(),
 //!     serving_epoch: 1,

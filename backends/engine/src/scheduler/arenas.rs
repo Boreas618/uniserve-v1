@@ -65,6 +65,10 @@ pub(super) struct ArenaState {
     /// hit quota exhaustion while `ro_sessions > 1`; cleared deterministically on any
     /// `SetSessions`, `SetPoolCapacity`, `Resized`, or `DonorFreed` event so no spin loop occurs.
     pub(super) rw_quota_grow_exhausted: HashSet<u32>,
+    /// The rule the expansion policy last refused an expansion of each dual arena by, until an
+    /// expansion of it is emitted: a refusal is recorded when its rule changes, so the record of a
+    /// writable half short of pages names what keeps it from growing without one line per step.
+    pub(super) expand_refused: HashMap<u32, ExpandRule>,
     /// Each `SetTarget` the pool has not answered, in submission FIFO order.
     pub(super) resizing: Vec<PendingTarget>,
     /// Bounds the scheduler waits for its regions to reach (`Message::Bound`), one per arena.
@@ -241,6 +245,7 @@ impl ArenaState {
             rw_quota_grow_in_flight: HashMap::new(),
             rw_quota_flight_seq: 0,
             rw_quota_grow_exhausted: HashSet::new(),
+            expand_refused: HashMap::new(),
             resizing: Vec::new(),
             bounds: Vec::new(),
             fences: HashMap::new(),
@@ -463,6 +468,9 @@ impl Scheduler {
                 if let Some((free, version)) = free_units {
                     self.sync_free_pool(target, free, version)?;
                 }
+                if donor_pinned {
+                    self.record_pinned_donor(arena);
+                }
                 let _ = self.arenas.expand_take_dual(ExpandInput::CancelInFlight {
                     arena,
                     flight_id: id,
@@ -488,6 +496,7 @@ impl Scheduler {
         if was_expanding && !self.arenas.is_expanding(arena) {
             self.wake_short_imports();
             self.submit_roomed_imports();
+            self.load_room();
         }
         Ok(())
     }
@@ -539,9 +548,12 @@ impl Scheduler {
     /// from the writable half's surplus instead of evicting cached blocks: an expansion of `ro`
     /// was emitted for `lack_bytes` now, or one is already in flight. `rw_reserve_bytes` is the
     /// writable half's step reserve, which the policy keeps mapped with its held units and a
-    /// one-quantum hysteresis band. `false` when the policy refuses (the writable half has no
-    /// surplus, its tail is pinned, a session shares the pair, a bound or a drain is active),
-    /// and the caller evicts. The shift itself runs on the update thread, never on a step.
+    /// one-quantum hysteresis band. `false` when the writable half has demand the segments may be
+    /// needed for ([`Scheduler::writable_unmet`]: a request waiting for its room or to be
+    /// readmitted, or running requests' next blocks it would no longer place) or the policy
+    /// refuses (the writable half has no surplus, its tail is pinned, a session shares the pair,
+    /// a bound or a drain is active), and the caller evicts. The shift itself runs on the update
+    /// thread, never on a step.
     pub(in crate::scheduler) fn grow_immutable(
         &mut self,
         ro: u32,
@@ -557,7 +569,53 @@ impl Scheduler {
         if growing(self) {
             return true;
         }
+        // The writable half gives a segment only when it has no demand the segment may be
+        // needed for: a segment shifted back to it for requests that fell short or were
+        // preempted stays there until they placed their pages, so the two shifts never chase
+        // each other.
+        let Some((rw, _)) = self.dual_pair(ro) else {
+            return false;
+        };
+        let segment_bytes = match self.arenas.part_bytes_of(rw) {
+            Ok(bytes) => bytes.max(1),
+            Err(error) => {
+                self.fail(error);
+                return false;
+            }
+        };
+        if self.writable_unmet(rw, segment_bytes, lack_bytes.div_ceil(segment_bytes).max(1)) {
+            return false;
+        }
         self.request_arena_expansion(ro, lack_bytes, rw_reserve_bytes) || growing(self)
+    }
+
+    /// Records why the read-only half could not give the flight on `arena`'s pair the segments it
+    /// asked for (`CancelExpand` with the donor pinned): the pages past the room left after the
+    /// flight, how many of them the pool fixed (another queue pair's tables name them, as during
+    /// a generation's trial) and how many lie outside the allocator's runs, neither of which a
+    /// move relocates. Read only on this refusal, never on a step.
+    fn record_pinned_donor(&self, arena: u32) {
+        let Some(flight) = self.arenas.expand.active_flight(arena) else {
+            return;
+        };
+        if flight.from_free || flight.donor != hlse_core::dual_pool::Subregion::Immutable {
+            return;
+        }
+        let Some((_, ro)) = self.dual_pair(arena) else {
+            return;
+        };
+        let asked = u64::from(flight.units).saturating_mul(self.part(ro));
+        let bound = self.allocator.bytes(ro).saturating_sub(asked);
+        let (pages, fixed, outside) = self.allocator.census_past(ro, bound);
+        tracing::info!(
+            arena = ro,
+            bound,
+            reach = self.allocator.reach(ro).0,
+            pages,
+            fixed,
+            outside,
+            "the read-only tail an expansion of the writable half asked for is held"
+        );
     }
 
     /// Deterministic wake event: pages or cached blocks were freed/unheld in `arena`, clearing
@@ -783,8 +841,24 @@ impl Scheduler {
                         "RequestExpand rejected for arena {target}: {rule:?}"
                     )));
                 }
-                ExpandOutput::Refused { .. } => {}
+                // An expansion or a resize in flight answers the demand already.
+                ExpandOutput::Refused {
+                    rule: ExpandRule::InFlight | ExpandRule::Resizing,
+                } => {}
+                ExpandOutput::Refused { rule } => {
+                    if self.arenas.expand_refused.insert(target, rule) != Some(rule) {
+                        tracing::info!(
+                            arena = target,
+                            missing_units,
+                            ?rule,
+                            "the expansion policy refused to grow a dual arena"
+                        );
+                    }
+                }
             }
+        }
+        if emitted {
+            self.arenas.expand_refused.remove(&target);
         }
         if !emitted
             && refused_shared_session
@@ -898,7 +972,7 @@ impl Scheduler {
     /// Called when a slot row comes free: an owner's detach was answered and its stamps
     /// returned, or a lend ended. A draining scheduler attaches no owner and asks nothing.
     pub(super) fn trim_slot_rows(&mut self) {
-        if self.lifecycle.draining.is_some() {
+        if self.control.is_draining() {
             return;
         }
         let trims: Vec<(u32, u64)> = self
@@ -966,11 +1040,7 @@ impl Scheduler {
         };
         let mut pending = self.arenas.resizing.remove(position);
         let retry_relevant = pending.reply.is_some()
-            || self
-                .lifecycle
-                .draining
-                .as_ref()
-                .is_some_and(|drain| drain.shrink)
+            || self.control.is_shrinking_drain()
             || self.arenas.bounds.iter().any(|bound| bound.arena == arena);
         if cause == runtime::Cause::Class
             && retry_relevant
@@ -1045,25 +1115,21 @@ impl Scheduler {
         if was_expanding && !self.arenas.is_expanding(arena) {
             self.wake_short_imports();
             self.submit_roomed_imports();
+            self.load_room();
         }
         if let Some(reply) = pending.reply {
             let _ = reply.send(cur_units);
         }
-        if let Some(drain) = self
-            .lifecycle
-            .draining
-            .as_mut()
-            .filter(|drain| drain.shrink)
-        {
+        if self.control.is_shrinking_drain() {
+            self.control
+                .take(hlse_core::serving::ControlInput::DrainTargetRefused { arena });
             let mut shrink_failed = false;
-            if let Some(pos) = drain.giving.iter().position(|known| *known == arena) {
-                drain.giving.remove(pos);
-            } else if let Some(pending_shrink) = drain.shrinking.as_mut()
-                && pending_shrink.contains(&arena)
-            {
-                shrink_failed = true;
-                if !drain.retry_shrink.contains(&arena) {
-                    drain.retry_shrink.push(arena);
+            while let Some(out) = self.control.next() {
+                if matches!(
+                    out,
+                    hlse_core::serving::ControlOutput::DrainShrinkRefused { .. }
+                ) {
+                    shrink_failed = true;
                 }
             }
             if shrink_failed {
@@ -1175,13 +1241,11 @@ impl Scheduler {
         // `asked` server-side via `ConvergeTarget`; reconcile the scheduler's catalogue once
         // whenever cached keys may still exist or a final drain shrink stopped short of `asked`.
         let final_drain_short = bytes > asked
-            && self.lifecycle.draining.as_ref().is_some_and(|drain| {
-                drain.shrink
-                    && drain
-                        .shrinking
-                        .as_ref()
-                        .is_some_and(|pending| pending.contains(&arena))
-            });
+            && self.control.is_shrinking_drain()
+            && self
+                .control
+                .drain_shrinking()
+                .is_some_and(|pending| pending.contains(&arena));
         if (asked < given || bytes < given)
             && is_context
             && (self.has_cached_evictables() || final_drain_short)
@@ -1207,26 +1271,17 @@ impl Scheduler {
             }
         }
 
-        if let Some(drain) = self
-            .lifecycle
-            .draining
-            .as_mut()
-            .filter(|drain| drain.shrink)
-        {
+        if self.control.is_shrinking_drain() {
+            self.control
+                .take(hlse_core::serving::ControlInput::DrainTargetResized { arena, bytes });
             let mut drain_updated = false;
-            if let Some(position) = drain.giving.iter().position(|known| *known == arena) {
-                drain.giving.remove(position);
-                drain_updated = true;
-            } else if let Some(pending_shrink) = drain.shrinking.as_mut()
-                && let Some(position) = pending_shrink.iter().position(|known| *known == arena)
-            {
-                if bytes == 0 {
-                    pending_shrink.remove(position);
-                    drain.retry_shrink.retain(|&known| known != arena);
-                } else if !drain.retry_shrink.contains(&arena) {
-                    drain.retry_shrink.push(arena);
+            while let Some(out) = self.control.next() {
+                if matches!(
+                    out,
+                    hlse_core::serving::ControlOutput::DrainShrinkUpdated { .. }
+                ) {
+                    drain_updated = true;
                 }
-                drain_updated = true;
             }
             if drain_updated {
                 if let Ok(region) = u8::try_from(arena) {

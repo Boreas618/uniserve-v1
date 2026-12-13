@@ -9,8 +9,8 @@
 //!
 //! The Hugging Face checkpoint stores a layer's experts as two stacks, `gate_up_proj` of
 //! `[experts, 2 · intermediate, hidden]` (each expert's gate rows, then its up rows) and
-//! `down_proj` of `[experts, hidden, intermediate]`, read by `Held::stacked`. A quantized export
-//! (ModelOpt's) stores one module an expert, read in its representation by `Held::modules`.
+//! `down_proj` of `[experts, hidden, intermediate]`, read by `LocalExperts::stacked`. A quantized export
+//! (ModelOpt's) stores one module an expert, read in its representation by `LocalExperts::modules`.
 //!
 //! Over a tensor-parallel group a rank holds its block of every expert's intermediate width and
 //! sums its partial output over the group; over an expert axis it holds a contiguous window of

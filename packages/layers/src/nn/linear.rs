@@ -3,12 +3,12 @@
 use std::ops::Range;
 
 use hlse::Result;
-use hlse::checkpoint::{Selection, Weights};
+use hlse::checkpoint::{AxisRuns, Weights};
 use hlse::kernel::call;
 use hlse::mesh::{Axis, Parallel, Split};
 use hlse::tensor::{DType, Tensor};
 
-use super::quantized::{Share, Weight};
+use super::quantized::{ProjectionShard, Weight};
 use crate::ops::{AllReduce, AllReduceArgs, TensorExt, concat};
 use crate::quantization::{Quantization, Scheme};
 
@@ -103,7 +103,7 @@ impl Linear {
         output: usize,
         parallel: Parallel,
     ) -> Result<Self> {
-        let share = Share::of(whole_rows(parallel)?, (output, input));
+        let share = ProjectionShard::of(whole_rows(parallel)?, (output, input));
         Ok(Self {
             parts: vec![Weight::load(&weights, quantization, &share)?],
             bias: None,
@@ -123,7 +123,7 @@ impl Linear {
         output: usize,
         parallel: Parallel,
     ) -> Result<Self> {
-        let share = Share::of(whole_rows(parallel)?, (output, input));
+        let share = ProjectionShard::of(whole_rows(parallel)?, (output, input));
         Ok(Self {
             parts: vec![Weight::transposed(&position, &share)?],
             bias: None,
@@ -176,7 +176,7 @@ impl Linear {
             }
             // Each part selects its runs along dimension 0, the rows.
             let selections: Vec<_> = dense.iter().map(|&(_, runs)| [(0, runs)]).collect();
-            let selected: Vec<(Weights<'_>, Selection<'_>)> = dense
+            let selected: Vec<(Weights<'_>, AxisRuns<'_>)> = dense
                 .iter()
                 .zip(&selections)
                 .map(|((weights, _), selection)| (weights.clone(), &selection[..]))
@@ -195,7 +195,7 @@ impl Linear {
                 }
                 _ => {
                     join(&mut dense, &mut dense_rows, &mut parts)?;
-                    let share = Share::rows(rows.to_vec(), input);
+                    let share = ProjectionShard::rows(rows.to_vec(), input);
                     parts.push(Weight::load(module, quantization, &share)?);
                 }
             }
@@ -351,7 +351,7 @@ impl RowLinear {
         output: usize,
         split: Split,
     ) -> Result<Self> {
-        let share = Share::of(Parallel::Row(split), (output, input));
+        let share = ProjectionShard::of(Parallel::Row(split), (output, input));
         Ok(Self {
             weight: Weight::load(&weights, quantization, &share)?,
             over: (split.parts > 1).then_some(Axis::Tensor),
@@ -367,7 +367,7 @@ impl RowLinear {
         output: usize,
         split: Split,
     ) -> Result<Self> {
-        let share = Share::of(Parallel::Row(split), (output, input));
+        let share = ProjectionShard::of(Parallel::Row(split), (output, input));
         Ok(Self {
             weight: Weight::transposed(&position, &share)?,
             over: (split.parts > 1).then_some(Axis::Tensor),

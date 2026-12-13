@@ -1935,7 +1935,8 @@ impl BufferPool {
     ///
     /// Delegates to [`Self::take_budgeted`] with `usize::MAX` so synchronous and bounded-step
     /// execution share one unified path.
-    pub fn take(&mut self, queue: QueueId, id: RequestId, request: Request)
+    #[cfg(any(verus_keep_ghost, test))]
+    pub(crate) fn take(&mut self, queue: QueueId, id: RequestId, request: Request)
         requires
             old(self).safe_inv(),
         ensures
@@ -1976,6 +1977,7 @@ impl BufferPool {
             Request::Reply { .. } | Request::Moved { .. } => Err(Cause::Request),
             Request::Instance => self.instance(queue),
             Request::Lease { arena } => self.lease(queue, arena),
+            Request::Admission { open } => self.admission(queue, open),
             Request::Owners => Ok(Some(self.owners_of(queue.0))),
             Request::Take {
                 owner,
@@ -2006,7 +2008,7 @@ impl BufferPool {
                 at,
                 count,
                 after,
-            } => self.release(queue, owner, class, at, count, &after),
+            } => self.release_followed(queue, owner, class, at, count, &after),
             Request::Commit {
                 owner,
                 class,

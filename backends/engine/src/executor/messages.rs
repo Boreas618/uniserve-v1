@@ -213,6 +213,11 @@ pub(crate) enum MainProcessRequest {
         ok: bool,
         reason: Option<String>,
     },
+    /// Answers a peer's [`MainProcessResponse::RoomWanted`] `token` once the scheduler node
+    /// made the room the peer asked for from the epoch's KV cache (`refusal` is `None`), or
+    /// could not, with the exact bytes a device still lacks. Carries no response frame
+    /// (`ToPeer::id == 0`).
+    RoomAnswered { token: u64, refusal: Option<String> },
     /// Maps completions of the buffer pool, in order, each with the request it
     /// responds, into the device block tables of the process's ranks of `group`:
     /// the process's route numbers them as the group's consecutive table jobs,
@@ -297,7 +302,8 @@ pub(crate) enum MainProcessRequest {
     CancelStart { reason: String },
     /// Explicitly cancels an in-flight generation preparation on the peer (`PeerModules`), handled
     /// out-of-band on the peer link thread so it wakes both a blocked `peer-operations` waiter
-    /// (`AwaitModules` / `AwaitPrepare`) and the peer's preparation thread immediately.
+    /// (`AwaitModules` / `AwaitRoom` / `AwaitPrepare`) and the peer's preparation thread
+    /// immediately.
     CancelPrepare { generation: u64, reason: String },
     /// Requests orderly worker shutdown.
     Close,
@@ -362,6 +368,15 @@ impl MainProcessRequest {
     /// Constructs the Phase-1 answer to a peer that asked for sanitizer slot `token`.
     pub(crate) fn sanitizer_slot_prepared(token: u64, ok: bool, reason: Option<String>) -> Self {
         Self::SanitizerSlotPrepared { token, ok, reason }
+    }
+
+    /// Constructs the answer to a peer that asked for room `token`: `made`, or why the room
+    /// could not be made.
+    pub(crate) fn room_answered(token: u64, made: std::result::Result<(), String>) -> Self {
+        Self::RoomAnswered {
+            token,
+            refusal: made.err(),
+        }
     }
 
     /// Constructs the request that maps `mappings`, in order, into the device
@@ -597,6 +612,16 @@ pub(crate) enum DataOperation {
     /// Loads the modules previously staged by [`Self::AwaitModules`] for generation `generation`
     /// into the peer's devices; invoked only while the scheduler node holds a batch boundary.
     LoadModules { generation: u64 },
+    /// Responds once the peer measured generation `generation`'s shapes with the bytes each of
+    /// its GPUs needs room for in the deployment's quota: what those shapes map of their own,
+    /// their regions and step pages ([`OperatedReply::Room`]); none for a peer whose runners
+    /// keep their shapes. A peer releases no KV segment of its own, so the scheduler node makes
+    /// that room from the epoch's KV cache and tells the peer with [`Self::RoomMade`], before
+    /// which the peer raises no quota for its shapes.
+    AwaitRoom { generation: u64 },
+    /// Tells the peer that every GPU it named in [`Self::AwaitRoom`] for generation `generation`
+    /// has the room it asked for, so its preparation raises the quota for its shapes.
+    RoomMade { generation: u64 },
     /// Responds once the peer finished off-boundary preparation staging for generation
     /// `generation` (`bool`: whether the peer needs to run worker preparation inside the
     /// scheduler node's quiescent batch boundary).
@@ -766,11 +791,14 @@ pub(crate) struct AdapterReport {
 pub(crate) enum OperatedReply {
     /// Acknowledgement for operations that return no payload (`SetFractions`, `SetDualRwDemand`,
     /// `SuspendGraphs`, `RestoreGraphs`, `ReserveServing`, `SettleProcess`,
-    /// `InstantiateGraphs`, `LoadModules`, `PrepareWorkers`, `Reclaim`,
+    /// `InstantiateGraphs`, `LoadModules`, `RoomMade`, `PrepareWorkers`, `Reclaim`,
     /// `StartSanitizerMember`, `EndSanitizerMember`, `ReportReclaimed`, `ReportReclaimFailed`).
     Unit,
     /// Boolean reply (`AwaitModules`, `AwaitPrepare`).
     Bool(bool),
+    /// The bytes each GPU of the peer, by UUID, needs room for (`AwaitRoom`); a GPU that needs
+    /// none is not named.
+    Room(BTreeMap<[u8; 16], u64>),
     /// Unsigned count reply (`GrowStepPages`).
     Count(u32),
     /// Freed CUDA device ordinals and the most bytes freed on one of them (`ReleaseStepChunks`).
@@ -825,6 +853,7 @@ impl OperatedReply {
         match self {
             Self::Unit => "unit",
             Self::Bool(_) => "bool",
+            Self::Room(_) => "room",
             Self::Count(_) => "count",
             Self::StepReleased { .. } => "step_released",
             Self::StepChunks(_) => "step_chunks",
@@ -875,6 +904,8 @@ pub(crate) enum ResponseKind {
     SanitizerSlotWanted,
     /// Unsolicited decision of a peer host's sanitizer on the slot it asked for.
     SanitizerSlotDecided,
+    /// Unsolicited request of a peer for room on its GPUs from the epoch's KV cache.
+    RoomWanted,
     /// Explicit Phase-1 per-host acknowledgement for [`MainProcessRequest::StageCold`].
     ColdInstalled,
     /// Explicit cancellation reply (for example retryable transient memory pressure or superseded
@@ -1089,6 +1120,16 @@ pub(crate) enum MainProcessResponse {
         proceed: bool,
         reason: Option<String>,
     },
+    /// The peer asks the scheduler node for room `token` (`FromPeer::id == 0`): `needed`, the
+    /// bytes each GPU of the peer (by UUID) must add beside what it holds, for storage the peer
+    /// maps when it is not told beforehand (the private storage of the member it holds of the
+    /// scheduler node's sanitizer). Only the scheduler node releases segments of the epoch's KV
+    /// cache, on every host, so it makes that room and answers with
+    /// [`MainProcessRequest::RoomAnswered`]. `token` is the asking process's own.
+    RoomWanted {
+        token: u64,
+        needed: BTreeMap<[u8; 16], u64>,
+    },
     /// Explicit Phase-1 staging acknowledgement for [`MainProcessRequest::StageCold`]: reports
     /// [`ColdInstallAck::Installed`] only when every serving rank of the group on this peer
     /// staged (or already held) the graph, and [`ColdInstallAck::Dropped`] otherwise.
@@ -1136,6 +1177,7 @@ impl MainProcessResponse {
             Self::ColdAdmitted { .. } => ResponseKind::ColdAdmitted,
             Self::SanitizerSlotWanted { .. } => ResponseKind::SanitizerSlotWanted,
             Self::SanitizerSlotDecided { .. } => ResponseKind::SanitizerSlotDecided,
+            Self::RoomWanted { .. } => ResponseKind::RoomWanted,
             Self::ColdInstalled { .. } => ResponseKind::ColdInstalled,
             Self::Cancelled { .. } => ResponseKind::Cancelled,
             Self::Closing => ResponseKind::Closing,
@@ -1641,6 +1683,8 @@ mod link_tests {
                     None,
                 )),
             },
+            DataOperation::AwaitRoom { generation: 3 },
+            DataOperation::RoomMade { generation: 3 },
             DataOperation::ReclaimGpuInfo { gpu: [7; 16] },
             DataOperation::AttachHost {
                 attachments: Vec::new(),
@@ -1783,6 +1827,8 @@ mod link_tests {
             },
             MainProcessRequest::cancel_start("scheduler node rank load failed"),
             MainProcessRequest::cancel_prepare(2, "scheduler node prepare failed"),
+            MainProcessRequest::room_answered(3, Ok(())),
+            MainProcessRequest::room_answered(4, Err("device 07 still lacks 2097152 bytes".into())),
             MainProcessRequest::close(),
         ];
         fixtures.extend(operations().into_iter().map(MainProcessRequest::data));
@@ -1859,6 +1905,9 @@ mod link_tests {
                 reply: OperatedReply::Bool(true),
             },
             MainProcessResponse::Operated {
+                reply: OperatedReply::Room(std::collections::BTreeMap::from([([7; 16], 4 << 20)])),
+            },
+            MainProcessResponse::Operated {
                 reply: OperatedReply::ReclaimGpuInfo(ReclaimGpuInfo {
                     host_link_bytes_per_second: Some(50_000_000_000),
                     shared_cache_segments: std::collections::BTreeSet::from([storage::Segment {
@@ -1908,6 +1957,10 @@ mod link_tests {
                     origin: 3,
                     request: 9,
                 },
+            },
+            MainProcessResponse::RoomWanted {
+                token: 3,
+                needed: std::collections::BTreeMap::from([([7; 16], 4 << 20)]),
             },
             MainProcessResponse::ColdAdmitted {
                 group: storage::runtime::GroupId(2),
@@ -1986,6 +2039,7 @@ mod link_tests {
             ResponseKind::DescribeRelease,
             ResponseKind::Release,
             ResponseKind::Hand,
+            ResponseKind::RoomWanted,
             ResponseKind::ColdAdmitted,
             ResponseKind::ColdInstalled,
             ResponseKind::Cancelled,

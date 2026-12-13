@@ -379,7 +379,8 @@ pub enum EngineState {
     Parked,
     /// It admits and executes requests.
     Serving,
-    /// It admits nothing more; its requests end as migratable at their step
+    /// It admits nothing more: a request sent to it ends at once as migratable, stored nothing,
+    /// for the engine that serves now, and its requests in flight end as migratable at their step
     /// boundaries.
     Draining,
     /// It reported that it shut down, every request it held having ended before the report, or

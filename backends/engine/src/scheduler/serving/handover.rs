@@ -450,7 +450,11 @@ impl Scheduler {
             .map(super::super::WorkerGroup::id)
             .collect();
         for group in groups {
-            self.exec.mark_carrier(group, true);
+            self.control
+                .take(hlse_core::serving::ControlInput::MarkCarrier {
+                    group: u32::from(group.0),
+                    urgent: true,
+                });
         }
     }
 
@@ -880,7 +884,11 @@ impl Scheduler {
         match (request, completion) {
             (Some(runtime::Request::SwapOut { owner, .. }), Completion::Copy { group, .. }) => {
                 self.handoff.swap_copies.insert(number.0, *owner);
-                self.exec.pending_carriers.insert(*group, true);
+                self.control
+                    .take(hlse_core::serving::ControlInput::MarkCarrier {
+                        group: u32::from(group.0),
+                        urgent: true,
+                    });
             }
             (Some(runtime::Request::SwapOut { owner, .. }), completion) => {
                 self.swapped_out(*owner, completion);

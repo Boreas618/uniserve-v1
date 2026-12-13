@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 use crossbeam_channel::Receiver;
+use hlse_core::epoch::{EpochInput, EpochOutput, GrowKind};
 use service::lock;
 
 use super::jobs::{GrowState, dispatch_grow_round, settle_retired_predecessor};
@@ -26,8 +27,8 @@ pub(in crate::process) enum GrowTrigger {
 use super::verify::format_succession_refusal;
 use super::{epoch, operations};
 use crate::executor::messages::RankOperation;
-use crate::process::control::jobs::{FnJob, Lane};
-use crate::process::control::lifecycle::{self, Lifecycle, Update};
+use crate::process::control::jobs::{FnJob, Lane, SilentJob};
+use crate::process::control::lifecycle::{self, Lifecycle};
 use crate::process::control::{EpochLoop, Input, state_shared_memory};
 use crate::process::sanitizer;
 use crate::process::topology::ranks;
@@ -114,9 +115,10 @@ impl EpochLoop {
     }
 
     /// Handles a Storage Server hand over command (`Event::DescribeRelease`,
-    /// `Event::Release`, `Event::Hand`) on a detached worker: each waits for schedulers and the
-    /// pool, never for the control thread or `Lane::Serial`. A command that fails is reported as
-    /// failed, so the demands waiting on this epoch are refused with its cause.
+    /// `Event::Release`, `Event::Hand`) on the per-GPU FIFO handover lane: commands for one GPU
+    /// execute in strict wire arrival order alongside `Event::LiftReclaim` plan teardown without
+    /// blocking the control thread, `Lane::Serial`, or sibling GPUs. A command that fails is
+    /// reported as failed, so the demands waiting on this epoch are refused with its cause.
     fn on_handover(&mut self, signal: operations::reclaim::ReclaimSignal) {
         let Some(engine) = self.engine.as_ref() else {
             return;
@@ -124,13 +126,20 @@ impl EpochLoop {
         let Some(head) = engine.execution.head.clone() else {
             return;
         };
+        use operations::reclaim::ReclaimSignal as Signal;
+        let gpu = match &signal {
+            Signal::DescribeRelease { gpu, .. }
+            | Signal::Release { gpu, .. }
+            | Signal::Hand { gpu, .. } => *gpu,
+            Signal::Reclaim { .. } | Signal::LiftReclaim { .. } => return,
+        };
         let schedulers = engine.inboxes();
         let binding = Arc::clone(&engine.execution.binding);
         let switch_host = Arc::clone(&self.storage.switch_host);
         let plans = Arc::clone(&self.storage.plans);
         let config = self.launch.engine_config.clone();
         self.dispatch(FnJob::new(
-            Lane::Detached("handover"),
+            Lane::Handover(gpu),
             move || {
                 let parts = operations::handover::Parts {
                     schedulers: &schedulers,
@@ -140,7 +149,6 @@ impl EpochLoop {
                     config: &config,
                     plans: &plans,
                 };
-                use operations::reclaim::ReclaimSignal as Signal;
                 let (gpu, result) = match signal {
                     Signal::DescribeRelease { gpu, need } => (
                         gpu,
@@ -194,7 +202,7 @@ impl EpochLoop {
     /// serving: they take no more stores and are detached once the requests that hit their
     /// blocks loaded them back (`operations::reclaim::close_switch_hosts`). The close waits for
     /// the schedulers' answers, so it runs on a detached worker.
-    fn close_switch_hosts(&mut self) {
+    pub(super) fn close_switch_hosts(&mut self) {
         if !lock(&self.storage.switch_host).has_attached_hosts() {
             return;
         }
@@ -230,10 +238,13 @@ impl EpochLoop {
         let Some(engine) = self.engine.as_ref() else {
             return;
         };
-        // The Storage Server ended the release plan of `gpu`: drop it and lift arena fences once
-        // no GPU has a standing plan, keeping handed requests' terminals held until the switch
-        // itself ends (`end_switch`) or this epoch drains.
-        operations::handover::lift(&engine.inboxes(), &self.storage.plans, gpu);
+        // The Storage Server ended the release plan of `gpu`: enqueue plan teardown on the
+        // per-GPU FIFO handover lane so it runs strictly after any earlier `DescribeRelease`,
+        // `Release`, or `Hand` and before any later `DescribeRelease` on `gpu`, keeping handed
+        // requests' terminals held until the switch itself ends (`end_switch`) or this epoch
+        // drains.
+        let lift_schedulers = engine.inboxes();
+        let lift_plans = Arc::clone(&self.storage.plans);
         if all_clear {
             for scheduler in &engine.schedulers.threads {
                 let _ = scheduler
@@ -249,22 +260,25 @@ impl EpochLoop {
                 }
             }
         }
+        self.dispatch(SilentJob::on(Lane::Handover(gpu), move || {
+            operations::handover::lift(&lift_schedulers, &lift_plans, gpu);
+        }));
         // An engine that does not serve regrows nothing. A draining engine's regions shrink and
         // its request slots' step pages go to the epoch that takes its requests: mapping them
         // again takes back what the drain gave, and raises this process's storage on GPUs the
         // other epoch fills, a raise that waits on the operations thread for memory only this
         // engine's own release frees, with a rollback's promotion queued behind it. The growth
         // is kept for the promotion that makes the engine serve again, which closes the
-        // switch-time host regions too (`lifecycle::grow`).
-        if !lifecycle::grow(self.lifecycle, &mut self.storage.growth.pending) {
+        // switch-time host regions too.
+        if !matches!(
+            self.step_control(EpochInput::ReclaimLifted).as_slice(),
+            [EpochOutput::DispatchLiftReclaim]
+        ) {
             return;
         }
-        // While a generation update is in flight (`Prepare`/`Prepared`/`Trial`/`Committing`),
-        // old and new generation graphs coexist and `grow_after_update()` will regrow the KV
-        // cache and detach temporary host regions once the superseded generation actually drops.
-        if self.generations.update != Update::Steady {
+        let Some(engine) = self.engine.as_ref() else {
             return;
-        }
+        };
         let Some(head) = engine.execution.head.clone() else {
             return;
         };
@@ -325,7 +339,7 @@ impl EpochLoop {
             });
             worker.on_fault(&faulted);
         }
-        self.storage.relist_predecessor = engine.transition.relist_predecessor.take();
+        let relist_predecessor = engine.transition.relist_predecessor.take();
         if let Some(head) = engine.execution.head.as_ref() {
             let control = self.jobs.control();
             match operations::reclaim::ReclaimWatch::start(head, move |signal| {
@@ -409,6 +423,23 @@ impl EpochLoop {
                             });
                         });
                     }
+                });
+                // The member a peer holds of this epoch's sanitizer books storage outside every
+                // quota that its host's free bytes hold only once the epoch's KV cache gives
+                // back its tail, and only this node releases the epoch's segments. The peer asks
+                // over its link; the epoch's own reclaim pass makes the room among the devices'
+                // free bytes, as for this node's sanitizer (`sanitizer_room`), and the ask is
+                // answered with the outcome. An ask the control thread no longer takes is
+                // dropped, which refuses it.
+                let control = self.jobs.control();
+                remote.on_room_ask(move |ask| {
+                    let _ = control.post(move |proc| {
+                        let needed = ask.needed.clone();
+                        proc.own_room(
+                            (needed, crate::storage::capacity::Bound::Device),
+                            move |made| ask.answer(made.map_err(|error| format!("{error:#}"))),
+                        );
+                    });
                 });
             }
         } else if let (Some(peer_hosts), Some(upstream)) = (
@@ -530,7 +561,11 @@ impl EpochLoop {
         // The start formed every communicator of the epoch, those the packages open included.
         state_shared_memory();
         // An engine that failed while it started is left as it is when the control thread ends.
-        if self.lifecycle != Lifecycle::Starting {
+        if !matches!(
+            self.step_control(EpochInput::EngineStarted { relist_predecessor })
+                .as_slice(),
+            [EpochOutput::StartAccepted]
+        ) {
             if let Some((sanitizer, _)) = early_sanitized {
                 sanitizer.close();
             }
@@ -586,7 +621,8 @@ impl EpochLoop {
         &mut self,
         sanitized: Result<Option<sanitizer::Succession>>,
     ) {
-        let target = ranks::beside(&self.launch).filter(|_| self.lifecycle == Lifecycle::Starting);
+        let target =
+            ranks::beside(&self.launch).filter(|_| self.control.lifecycle() == Lifecycle::Starting);
         match (sanitized, target) {
             (Err(error), Some(predecessor)) => {
                 let reason = format!(
@@ -617,7 +653,7 @@ impl EpochLoop {
             }
             (Ok(_), _) => {}
         }
-        if self.lifecycle == Lifecycle::Starting {
+        if self.control.lifecycle() == Lifecycle::Starting {
             if let Some(sanitizer) = &self.sanitizer.handle
                 && let Err(error) = sanitizer.mark_parked()
             {
@@ -678,6 +714,7 @@ impl EpochLoop {
             eps_nat_mean = metrics.eps_nat_mean,
             max_bound = metrics.max_bound,
             mean_bound = metrics.mean_bound,
+            calibration = metrics.calibration().as_deref().unwrap_or("no bound calibrated"),
             poison_tampered_bytes = metrics.poison_tampered_bytes,
             non_finite_rows = metrics.non_finite_rows,
             l_inf = metrics.l_inf,
@@ -702,14 +739,26 @@ impl EpochLoop {
                 ),
                 sticky_fault: metrics.poison_tampered_bytes > 0,
             }),
-            sanitizer::Verdict::Admitted => Ok(()),
+            sanitizer::Verdict::Admitted => {
+                self.sanitizer.succession_calibration = super::verify::calibration_sample(&metrics);
+                Ok(())
+            }
         }
     }
 
     /// The start ended, the shadow sandbox with it: the engine parks, or opens admission.
     pub(super) fn start_ended(&mut self) {
         if !self.launch.parked() {
-            return self.open_admission();
+            for output in self.step_control(EpochInput::BeginOpenAdmission) {
+                if let EpochOutput::OpenAdmission {
+                    promote_gen,
+                    readied,
+                } = output
+                {
+                    self.dispatch_open_admission(promote_gen, readied);
+                }
+            }
+            return;
         }
         // A standby gives its graph pools' storage back while it parks, as its failure domain
         // resolved.
@@ -763,7 +812,7 @@ impl EpochLoop {
                     precopy_ms = opening.precopy_ms,
                     "the target was readied for its promotion before it parks"
                 );
-                self.storage.readied = true;
+                let _ = self.step_control(EpochInput::MarkReadied);
                 if !opening.precopied.is_empty()
                     && let Some(source) = &self.launch.predecessor
                 {
@@ -791,44 +840,34 @@ impl EpochLoop {
 
     /// The start ends parked. A grow kept during the start waits for the promotion.
     pub(super) fn park(&mut self) {
-        self.lifecycle = lifecycle::started(true);
+        let generation = match self.step_control(EpochInput::Park).as_slice() {
+            [EpochOutput::Parked { generation }] => *generation,
+            _ => return,
+        };
         self.announce(true);
         let shares = self
             .engine
             .as_ref()
             .and_then(|engine| engine.transition.shares_regions);
         let uncompared = std::mem::take(&mut self.sanitizer.succession_uncompared);
+        let calibration = self.sanitizer.succession_calibration.take();
         self.report(lifecycle::parked(
             self.launch.engine,
-            self.generations.generation,
+            generation,
             shares,
-            uncompared,
+            (uncompared, calibration),
         ));
     }
 
-    /// Opens admission on the operations thread ([`epoch::promote`]): a target readied before it
-    /// parked has its regions resized to what the epoch states of them and every scheduler
-    /// resumed; any other engine first has its graph storage restored and what serving holds
-    /// reserved. A cold start warms the request path on its first opening. Every start settled its
-    /// memory before it parked (`epoch::settle_warm`), an epoch update's target beside its
-    /// serving predecessor, so nothing here waits for another epoch: the time from the promotion
-    /// to the admission is the opening's alone, which `opened` states part by part.
-    pub(super) fn open_admission(&mut self) {
+    /// Dispatches `epoch::promote` on the operations thread once [`EpochControl`] authorized
+    /// `EpochOutput::OpenAdmission { promote_gen, readied }`.
+    pub(super) fn dispatch_open_admission(&mut self, promote_gen: u64, readied: bool) {
         let Some(engine) = self.engine.as_ref() else {
             return;
         };
         let schedulers = engine.inboxes();
         let head = engine.execution.head.clone();
         let binding = Arc::clone(&engine.execution.binding);
-        // Cancel any in-flight drain callbacks (`draining`, `drained`) before
-        // queuing `epoch::promote` (`Message::Resume`) on `Lane::Serial`.
-        self.storage.drain_gen = self.storage.drain_gen.wrapping_add(1);
-        self.storage.promote_gen = self.storage.promote_gen.wrapping_add(1);
-        self.storage.promoting = true;
-        let promote_gen = self.storage.promote_gen;
-        // A start readied before it parked is promoted once with what readying did; any later
-        // promotion (a rollback's, of an engine a drain parked or aborted) does all of it again.
-        let readied = std::mem::take(&mut self.storage.readied);
         let promoted = Instant::now();
         self.storage.promoted = Some(promoted);
         self.dispatch(FnJob::new(
@@ -856,26 +895,31 @@ impl EpochLoop {
     }
 
     pub(super) fn opened(&mut self, promote_gen: u64, opened: Result<epoch::Opening>) {
-        if self.storage.promote_gen != promote_gen {
-            return;
-        }
-        self.storage.promoting = false;
-        let opening = match opened {
-            Ok(opening) => opening,
-            Err(error) => {
-                let reason = format!("opening admission: {error:#}");
-                return self.fail(
-                    reason.clone(),
-                    lifecycle::fault(proto::process::FaultKind::Promote, reason, None),
-                );
+        let ok = opened.is_ok();
+        let outputs = self.step_control(EpochInput::AdmissionOpened { promote_gen, ok });
+        let (generation, relist_predecessor, has_kept_grow) = match outputs.as_slice() {
+            [
+                EpochOutput::Serving {
+                    generation,
+                    relist_predecessor,
+                    has_kept_grow,
+                },
+            ] => (*generation, *relist_predecessor, *has_kept_grow),
+            [EpochOutput::OpenAdmissionFailed] => {
+                if let Err(error) = opened {
+                    let reason = format!("opening admission: {error:#}");
+                    self.fail(
+                        reason.clone(),
+                        lifecycle::fault(proto::process::FaultKind::Promote, reason, None),
+                    );
+                }
+                return;
             }
+            _ => return,
         };
-        if !matches!(
-            self.lifecycle,
-            Lifecycle::Starting | Lifecycle::Parked | Lifecycle::Draining
-        ) {
+        let Ok(opening) = opened else {
             return;
-        }
+        };
 
         // A replacement has warmed its runners for the predecessor's workload.
         // A synthetic prefill here would compete with the arriving continuations
@@ -887,7 +931,6 @@ impl EpochLoop {
         // Admission opened over the epoch's communicators, whose first collectives may have
         // connected more of NCCL's transports since the start ended.
         state_shared_memory();
-        self.lifecycle = Lifecycle::Serving;
         // The epoch launches the online steps from here on: its threads' driver calls no longer
         // wait for a predecessor's.
         if let Some(slack) = crate::process::control::host::EpochContext::current().step_slack {
@@ -909,27 +952,26 @@ impl EpochLoop {
                 "the engine admits from its promotion"
             );
         }
-        self.report(lifecycle::serving(
-            self.launch.engine,
-            self.generations.generation,
-        ));
+        self.report(lifecycle::serving(self.launch.engine, generation));
         // An epoch update ends for this engine once it serves; its predecessor's release follows
         // on the daemon's side, which the next update's line counts.
         self.state_ledger(format!("the start of engine {}", self.launch.engine));
         self.release();
-        self.grow_kept();
+        if has_kept_grow {
+            self.grow_kept();
+        }
         // When the predecessor lived on another host or already exited before promotion (so no
         // local Storage Server `Grow` notification will fire for its retirement), settle exact
         // solo process storage right away.
-        if let Some(predecessor) = self.storage.relist_predecessor
+        if let Some(predecessor) = relist_predecessor
             && let Ok((schedulers, _head, binding)) = self.segment_parts()
         {
             self.dispatch(FnJob::new(
                 Lane::Serial,
                 move || settle_retired_predecessor(&schedulers, &binding, predecessor),
                 move |retired, proc| {
-                    if retired && proc.storage.relist_predecessor == Some(predecessor) {
-                        proc.storage.relist_predecessor = None;
+                    if retired {
+                        let _ = proc.step_control(EpochInput::PredecessorRetired { predecessor });
                     }
                 },
             ));
@@ -967,29 +1009,30 @@ impl EpochLoop {
                 .map(|engine| {
                     Arc::clone(&engine.execution.binding) as Arc<dyn sanitizer::MemberHosts>
                 });
-            let sanitizer =
-                if self.lifecycle == Lifecycle::Starting && ranks::beside(&self.launch).is_some() {
-                    let handle = sanitizer::Sanitizer::for_start(
-                        self.launch.clone(),
-                        storage,
-                        self.generations.options.clone(),
-                        members,
-                        hlse_core::sanitizer::StartKind::EpochTarget {
-                            early_eligible: false,
-                            comparison_required: self.launch.engine_config.sanitizer.enabled,
-                        },
-                    );
-                    handle.weights_published();
-                    let _ = handle.begin_settle_warm();
-                    handle
-                } else {
-                    sanitizer::Sanitizer::spawn(
-                        self.launch.clone(),
-                        storage,
-                        self.generations.options.clone(),
-                        members,
-                    )
-                };
+            let sanitizer = if self.control.lifecycle() == Lifecycle::Starting
+                && ranks::beside(&self.launch).is_some()
+            {
+                let handle = sanitizer::Sanitizer::for_start(
+                    self.launch.clone(),
+                    storage,
+                    self.generations.options.clone(),
+                    members,
+                    hlse_core::sanitizer::StartKind::EpochTarget {
+                        early_eligible: false,
+                        comparison_required: self.launch.engine_config.sanitizer.enabled,
+                    },
+                );
+                handle.weights_published();
+                let _ = handle.begin_settle_warm();
+                handle
+            } else {
+                sanitizer::Sanitizer::spawn(
+                    self.launch.clone(),
+                    storage,
+                    self.generations.options.clone(),
+                    members,
+                )
+            };
             self.sanitizer.handle = Some(sanitizer);
         }
     }
@@ -1150,31 +1193,37 @@ impl EpochLoop {
     /// every scheduler's reply and queues the drain's end on the operations thread, behind the
     /// releases of the `Shrunk`s that preceded it.
     pub(super) fn drain(&mut self, drain: proto::process::Drain) {
-        let overtaking_promote = self.storage.promoting
-            && matches!(self.lifecycle, Lifecycle::Parked | Lifecycle::Draining);
-        if overtaking_promote {
-            self.lifecycle = Lifecycle::Draining;
-        } else {
-            match lifecycle::drain(&mut self.lifecycle, drain.epoch) {
-                Ok(true) => {}
-                Ok(false) => return,
-                Err(report) => return self.report(report),
+        let (drain_gen, discarded_generation) = match self
+            .step_control(EpochInput::Drain { epoch: drain.epoch })
+            .as_slice()
+        {
+            [
+                EpochOutput::StartDrain {
+                    drain_gen,
+                    discarded_generation,
+                    ..
+                },
+            ] => (*drain_gen, *discarded_generation),
+            [EpochOutput::DrainAlreadyInFlight] => return,
+            [EpochOutput::AlreadyDrained { epoch }] => {
+                return self.report(lifecycle::drained_report(*epoch));
             }
-        }
-        self.storage.promoting = false;
-        self.storage.promote_gen = self.storage.promote_gen.wrapping_add(1);
-        self.storage.drain_gen = self.storage.drain_gen.wrapping_add(1);
-        let drain_gen = self.storage.drain_gen;
-        if let Some(generation) = lifecycle::discarded_by_drain(&mut self.generations.update) {
+            [EpochOutput::DrainRefused { lifecycle }] => {
+                return self.report(lifecycle::drain_refused(*lifecycle));
+            }
+            _ => return,
+        };
+        if let Some(generation) = discarded_generation {
             self.discard(generation);
             let reason =
                 format!("the engine drained before generation {generation} was switched to");
             self.report(lifecycle::rolled_back(reason));
         }
         // The daemon's client reads this before the first request ends migratable, on the same
-        // connection, so a request that moves never finds this engine serving.
+        // connection, so a request that moves never finds this engine serving. The requests the
+        // gate holds were never admitted, and go back to the daemon for the engine that serves.
         self.announce(false);
-        self.refuse_held("the engine drains and admits nothing");
+        self.hand_back_held();
 
         let Some(engine) = self.engine.as_ref() else {
             return;
@@ -1297,9 +1346,7 @@ impl EpochLoop {
     }
 
     fn draining_now(&self, generation: u64) -> bool {
-        self.storage.drain_gen == generation
-            && self.lifecycle == Lifecycle::Draining
-            && !self.cancel.is_cancelled()
+        self.control.is_draining_gen(generation) && !self.cancel.is_cancelled()
     }
 
     /// Awaits every scheduler's drain reply on a thread of its own, then ends the drain
@@ -1388,7 +1435,13 @@ impl EpochLoop {
         if !self.draining_now(drain_gen) {
             return;
         }
-        lifecycle::drained(&mut self.lifecycle, &mut self.storage.growth.pending);
+        if !matches!(
+            self.step_control(EpochInput::Drained { epoch, drain_gen })
+                .as_slice(),
+            [EpochOutput::Drained { .. }]
+        ) {
+            return;
+        }
         self.metrics();
         self.report(lifecycle::drained_report(epoch));
         self.announce(false);
@@ -1451,126 +1504,200 @@ impl EpochLoop {
     /// serializing rounds on `Lane::Serial` and preventing concurrent growth paths from
     /// interleaving or bypassing update/reclaim guards.
     pub(in crate::process) fn request_grow(&mut self, trigger: GrowTrigger) {
-        let waiter = match trigger {
-            GrowTrigger::Operated { front, id } => {
-                if let Some(refusal) = self.lifecycle.boundary_refusal() {
-                    return self.operated(front, id, Err(anyhow::anyhow!(refusal)));
-                }
-                if !matches!(self.generations.update, Update::Steady)
-                    || lock(&self.storage.switch_host).has_active_reclaim()
-                {
-                    // Defer VMM growth until the active generation update or reclaim ends rather
-                    // than bypassing isolation or failing an already-committed expert operation.
-                    self.storage.growth.pending = true;
-                    return self.operated(front, id, Ok(None));
-                }
-                Some((front, id))
-            }
-            GrowTrigger::Epoch | GrowTrigger::ReclaimLifted => {
-                if !lifecycle::grow(self.lifecycle, &mut self.storage.growth.pending) {
-                    return;
-                }
-                if !matches!(self.generations.update, Update::Steady) {
-                    // Defer live KV growth while a generation update or sanitizer is active so VMM
-                    // allocations do not contend with co-resident graph capture or replay;
-                    // `grow_after_update` resumes automatically once `self.generations.update`
-                    // returns to `Update::Steady`.
-                    self.storage.growth.pending = true;
-                    return;
-                }
-                None
-            }
+        let (kind, waiter) = match trigger {
+            GrowTrigger::Epoch => (GrowKind::Epoch, None),
+            GrowTrigger::ReclaimLifted => (GrowKind::ReclaimLifted, None),
+            GrowTrigger::Operated { front, id } => (GrowKind::Operated, Some((front, id))),
         };
+        let reclaim_active = lock(&self.storage.switch_host).has_active_reclaim();
+        let has_session = self.segment_parts().is_ok();
+        let outputs = self.step_control(EpochInput::RequestGrow {
+            kind,
+            reclaim_active,
+            has_session,
+        });
+        self.apply_grow_outputs(outputs, waiter);
+    }
 
-        if matches!(trigger, GrowTrigger::Epoch) {
-            // `Command::Grow` arrives when a failed target epoch rolls back or a predecessor
-            // retires and the serving epoch reclaims full GPU headroom. Cancel any active/queued
-            // reclaim immediately on the control thread and lift scheduler bounds so an in-flight
-            // reclaim aborts before blocking Pass 2.
-            if lock(&self.storage.switch_host).clear_all_pending()
-                && let Some(engine) = self.engine.as_ref()
-            {
-                for scheduler in &engine.schedulers.threads {
-                    let _ = scheduler
-                        .inbox
-                        .send(crate::scheduler::Message::LiftBound(None));
-                }
-            }
-            if let Some(engine) = self.engine.as_ref() {
-                operations::handover::end_switch(&engine.inboxes(), &self.storage.plans);
-            }
-            self.close_switch_hosts();
-        } else if matches!(trigger, GrowTrigger::ReclaimLifted)
-            && lock(&self.storage.switch_host).has_active_reclaim()
+    fn clear_reclaim_for_grow(&mut self) {
+        // `Command::Grow` arrives when a failed target epoch rolls back or a predecessor
+        // retires and the serving epoch reclaims full GPU headroom. Cancel any active/queued
+        // reclaim immediately on the control thread and lift scheduler bounds so an in-flight
+        // reclaim aborts before blocking Pass 2.
+        if lock(&self.storage.switch_host).clear_all_pending()
+            && let Some(engine) = self.engine.as_ref()
         {
-            self.storage.growth.pending = true;
-            return;
-        }
-
-        if self.storage.growth.in_flight {
-            if let Some(waiter) = waiter {
-                self.storage.growth.next_waiters.push(waiter);
+            for scheduler in &engine.schedulers.threads {
+                let _ = scheduler
+                    .inbox
+                    .send(crate::scheduler::Message::LiftBound(None));
             }
-            self.storage.growth.retrigger.store(true, Ordering::Release);
-            return;
         }
+        if let Some(engine) = self.engine.as_ref() {
+            operations::handover::end_switch(&engine.inboxes(), &self.storage.plans);
+        }
+        self.close_switch_hosts();
+    }
 
-        let (schedulers, head, binding) = match self.segment_parts() {
-            Ok(parts) => parts,
-            Err(error) => {
-                if let Some((front, id)) = waiter {
-                    self.operated(front, id, Err(error));
-                } else {
-                    tracing::warn!(error = %format!("{error:#}"), "a grow changes nothing");
+    fn apply_grow_outputs(&mut self, outputs: Vec<EpochOutput>, waiter: Option<(usize, u64)>) {
+        for output in outputs {
+            match output {
+                EpochOutput::GrowRefusedDraining => {
+                    if let Some((front, id)) = waiter {
+                        self.operated(front, id, Err(anyhow::anyhow!(lifecycle::BOUNDARY_REFUSAL)));
+                    }
+                    return;
                 }
-                return;
+                EpochOutput::GrowDeferred { reply_ok } => {
+                    if reply_ok && let Some((front, id)) = waiter {
+                        self.operated(front, id, Ok(None));
+                    }
+                    return;
+                }
+                EpochOutput::GrowNoSession { clear_reclaim } => {
+                    if clear_reclaim {
+                        self.clear_reclaim_for_grow();
+                    }
+                    if let Err(error) = self.segment_parts() {
+                        if let Some((front, id)) = waiter {
+                            self.operated(front, id, Err(error));
+                        } else {
+                            tracing::warn!(error = %format!("{error:#}"), "a grow changes nothing");
+                        }
+                    }
+                    return;
+                }
+                EpochOutput::RetriggerGrow {
+                    clear_reclaim,
+                    retrigger_gen,
+                } => {
+                    if clear_reclaim {
+                        self.clear_reclaim_for_grow();
+                    }
+                    if let Some(waiter) = waiter {
+                        self.storage.growth.next_waiters.push(waiter);
+                    }
+                    self.storage
+                        .growth
+                        .retrigger_signal
+                        .store(retrigger_gen, Ordering::Release);
+                    return;
+                }
+                EpochOutput::StartGrow {
+                    clear_reclaim,
+                    relist_predecessor,
+                } => {
+                    if clear_reclaim {
+                        self.clear_reclaim_for_grow();
+                    }
+                    let Ok((schedulers, head, binding)) = self.segment_parts() else {
+                        return;
+                    };
+                    if let Some(waiter) = waiter {
+                        self.storage.growth.waiters.push(waiter);
+                    }
+                    self.storage
+                        .growth
+                        .retrigger_signal
+                        .store(0, Ordering::Release);
+                    let switch_host = Arc::clone(&self.storage.switch_host);
+                    let grow_retrigger = Arc::clone(&self.storage.growth.retrigger_signal);
+                    let transfers = self
+                        .engine
+                        .as_ref()
+                        .map(|engine| Arc::clone(&engine.transition.transfers));
+                    dispatch_grow_round(
+                        self,
+                        GrowState {
+                            schedulers,
+                            head,
+                            binding,
+                            relist: relist_predecessor,
+                            switch_host,
+                            grow_retrigger,
+                            transfers,
+                            round: 1,
+                            first_round: true,
+                            blocked_grants: std::collections::BTreeSet::new(),
+                        },
+                    );
+                    return;
+                }
+                _ => {}
             }
-        };
-
-        if let Some(waiter) = waiter {
-            self.storage.growth.waiters.push(waiter);
         }
-        self.storage.growth.in_flight = true;
-        self.storage.growth.pending = false;
-        self.storage
-            .growth
-            .retrigger
-            .store(false, Ordering::Release);
-        let relist = self.storage.relist_predecessor;
-        let switch_host = Arc::clone(&self.storage.switch_host);
-        let grow_retrigger = Arc::clone(&self.storage.growth.retrigger);
-        let transfers = self
-            .engine
-            .as_ref()
-            .map(|engine| Arc::clone(&engine.transition.transfers));
-        dispatch_grow_round(
-            self,
-            GrowState {
-                schedulers,
-                head,
-                binding,
-                relist,
-                switch_host,
-                grow_retrigger,
-                transfers,
-                round: 1,
-                first_round: true,
-                blocked_grants: std::collections::BTreeSet::new(),
-            },
-        );
     }
 
     /// Applies the grow kept while the engine could not grow, once it serves.
     pub(super) fn grow_kept(&mut self) {
-        if std::mem::take(&mut self.storage.growth.pending) {
-            self.grow();
-        }
+        let reclaim_active = lock(&self.storage.switch_host).has_active_reclaim();
+        let has_session = self.segment_parts().is_ok();
+        let outputs = self.step_control(EpochInput::ApplyKeptGrow {
+            reclaim_active,
+            has_session,
+        });
+        self.apply_grow_outputs(outputs, None);
+    }
+
+    /// Gives back the KV cache tail of this epoch until every device of `devices` (by GPU UUID)
+    /// has room under `bound` for the bytes there, and calls `answer` with the outcome: in its
+    /// quota for what a kernel generation of the epoch maps of its own (its shapes' step pages
+    /// and regions, `generation::kernels`) before it raises the quota for them, or among its free
+    /// bytes for what the epoch's sanitizer books outside every quota to verify that generation
+    /// ([`operations::make_own_room`]).
+    ///
+    /// It runs on `Lane::Serial`, where the epoch's segments change, while the schedulers serve.
+    /// The tail returns to the KV cache, and the switch-time host regions the release attached
+    /// close, when the update ends (`grow_after_update`). `devices` may name the GPUs of peer
+    /// processes, whose segments the release gives back through the binding: a peer holds no
+    /// Storage Server session over the epoch's KV cache and asks the scheduler node for its room
+    /// (`generation::make_room`), so an engine with no such session is refused here. The same
+    /// holds for the member a peer holds of this epoch's sanitizer, whose room the peer asks for
+    /// over its link (`executor::peers::RoomAsk`).
+    ///
+    /// `answer` is called once, on the operations thread or here when the epoch holds no
+    /// session, so a caller that must not block (a peer link's thread) answers from it.
+    pub(in crate::process) fn own_room(
+        &mut self,
+        (devices, bound): (
+            std::collections::BTreeMap<[u8; 16], u64>,
+            crate::storage::capacity::Bound,
+        ),
+        answer: impl FnOnce(Result<()>) + Send + 'static,
+    ) {
+        let (schedulers, head, binding) = match self.segment_parts() {
+            Ok(parts) => parts,
+            Err(error) => {
+                answer(Err(error));
+                return;
+            }
+        };
+        let switch_host = Arc::clone(&self.storage.switch_host);
+        let config = self.launch.engine_config.clone();
+        self.dispatch(SilentJob::serial(move || {
+            let made = operations::make_own_room(
+                &schedulers,
+                &head,
+                &binding,
+                (&switch_host, &config),
+                &devices,
+                bound,
+            );
+            answer(made);
+        }));
     }
 
     /// Shrinks KV tail segments if `PrepareExperts` reported pending allocations, then starts
     /// experts on every rank.
     pub(in crate::process) fn start_experts(&mut self, front: usize, id: u64) {
-        let devices = std::mem::take(&mut self.storage.prepared_experts);
+        let mut devices = std::collections::BTreeMap::new();
+        for output in self.step_control(EpochInput::TakePreparedExperts) {
+            if let EpochOutput::PreparedExpertsTaken(entries) = output {
+                for (gpu, bytes) in entries {
+                    devices.insert(gpu, bytes);
+                }
+            }
+        }
         if devices.values().any(|&bytes| bytes > 0)
             && let Ok((schedulers, head, binding)) = self.segment_parts()
         {
@@ -1680,27 +1807,30 @@ mod tests {
         main.requests.warmed = true;
         let done = main.jobs.completions();
 
-        // The first drain starts from serving, and a rollback's promotion cancels it while its
-        // scheduler's reply is still outstanding.
-        main.lifecycle = Lifecycle::Serving;
-        assert_eq!(lifecycle::drain(&mut main.lifecycle, 1), Ok(true));
-        main.storage.drain_gen = main.storage.drain_gen.wrapping_add(1);
-        let first = main.storage.drain_gen;
+        // Drain #1 starts from Serving, and a rollback `Promote` cancels it immediately while
+        // its scheduler's reply is still outstanding.
+        main.enter_serving_for_test();
+        let first = main.enter_draining_for_test(1);
+        assert_eq!(first, main.control.drain_gen());
         let (first_reply, first_replied) = crossbeam_channel::bounded(1);
         main.draining(1, first, Ok(vec![first_replied]));
 
-        let serving = lifecycle::serving(main.launch.engine, main.generations.generation);
-        assert_eq!(lifecycle::promote(&mut main.lifecycle, serving), Ok(true));
-        main.open_admission();
-        while main.lifecycle != Lifecycle::Serving {
-            let finish = done.recv_timeout(LONG).expect("the promotion's completion");
+        main.command(proto::process::Command {
+            kind: Some(proto::process::command::Kind::Promote(
+                proto::process::Promote::default(),
+            )),
+        });
+        assert_eq!(main.control.drain_gen(), first + 1);
+        while main.control.lifecycle() != Lifecycle::Serving {
+            let finish = done
+                .recv_timeout(LONG)
+                .expect("immediate Promote completion");
             finish.apply(&mut main);
         }
 
-        // The second drain starts while its scheduler still runs requests.
-        assert_eq!(lifecycle::drain(&mut main.lifecycle, 2), Ok(true));
-        main.storage.drain_gen = main.storage.drain_gen.wrapping_add(1);
-        let second = main.storage.drain_gen;
+        // Drain #2 starts while its scheduler still runs requests.
+        let second = main.enter_draining_for_test(2);
+        assert_eq!(second, first + 2);
         let (second_reply, second_replied) = crossbeam_channel::bounded(1);
         main.draining(2, second, Ok(vec![second_replied]));
 
@@ -1726,15 +1856,42 @@ mod tests {
             finish.apply(&mut main);
         }
         assert_eq!(
-            main.lifecycle,
+            main.control.lifecycle(),
             Lifecycle::Draining,
             "a cancelled drain's reply does not end the drain that follows it"
         );
 
         // The second drain's own reply ends it.
         second_reply.send(()).unwrap();
-        while main.lifecycle != Lifecycle::Parked {
+        while main.control.lifecycle() != Lifecycle::Parked {
             let finish = done.recv_timeout(LONG).expect("the second drain's end");
+            finish.apply(&mut main);
+        }
+
+        // Verify that a subsequent `EpochLoop::drain` bumps `drain_gen` monotonically.
+        main.command(proto::process::Command {
+            kind: Some(proto::process::command::Kind::Promote(
+                proto::process::Promote::default(),
+            )),
+        });
+        while main.control.lifecycle() != Lifecycle::Serving {
+            let finish = done.recv_timeout(LONG).expect("Promote before Drain #3");
+            finish.apply(&mut main);
+        }
+        let gen_before_3 = main.control.drain_gen();
+        main.drain(proto::process::Drain {
+            epoch: 3,
+            shrink: false,
+            lend: true,
+            complete: false,
+        });
+        assert_eq!(
+            main.control.drain_gen(),
+            gen_before_3 + 1,
+            "EpochLoop::drain must monotonically increment drain_gen"
+        );
+        while main.control.lifecycle() != Lifecycle::Parked {
+            let finish = done.recv_timeout(LONG).expect("Drain #3 finish");
             finish.apply(&mut main);
         }
     }
@@ -1835,7 +1992,7 @@ mod tests {
             observability: Observability::for_config(config, None),
         });
         main.requests.warmed = true;
-        main.lifecycle = Lifecycle::Serving;
+        main.enter_serving_for_test();
 
         (main, Connection::new(daemon_process).unwrap())
     }
@@ -2032,7 +2189,7 @@ mod tests {
 
         let (mut main, _daemon) = serving_with(scheduler, &remote, Some(head));
         let done = main.jobs.completions();
-        main.lifecycle = Lifecycle::Draining;
+        let _ = main.enter_draining_for_test(1);
 
         main.on_lift_reclaim(GPU);
 
@@ -2058,7 +2215,7 @@ mod tests {
             0,
             "a draining engine maps no step page again"
         );
-        assert_eq!(main.lifecycle, Lifecycle::Draining);
+        assert_eq!(main.control.lifecycle(), Lifecycle::Draining);
 
         drop(main);
         remote.close();
@@ -2072,12 +2229,12 @@ mod tests {
     #[test]
     fn shutdown_abandons_the_drain_wait() {
         let (mut main, mut daemon, _draining, close) = serving_over_a_peer();
-        main.lifecycle = Lifecycle::Draining;
+        let drain_gen = main.enter_draining_for_test(1);
         // One scheduler never acknowledges; a second one must still observe the shutdown,
         // which the first one's outstanding wait does not hold back.
         let (_busy, waiting) = crossbeam_channel::bounded(0);
         let (drained, drain_reply) = crossbeam_channel::bounded(0);
-        main.draining(1, main.storage.drain_gen, Ok(vec![waiting, drain_reply]));
+        main.draining(1, drain_gen, Ok(vec![waiting, drain_reply]));
         main.request_orderly();
         assert_eq!(
             drained.send_timeout((), LONG),
@@ -2304,7 +2461,7 @@ mod tests {
             observability: Observability::for_config(config, None),
         });
         main.requests.warmed = true;
-        main.lifecycle = Lifecycle::Serving;
+        main.enter_serving_for_test();
         let done = main.jobs.completions();
 
         main.drain(proto::process::Drain {
@@ -2314,13 +2471,13 @@ mod tests {
             complete: false,
         });
 
-        while main.lifecycle != Lifecycle::Failed {
+        while main.control.lifecycle() != Lifecycle::Failed {
             let finish = done
                 .recv_timeout(LONG)
                 .expect("fatal partial-unmap failure from drain parked release");
             finish.apply(&mut main);
         }
-        assert_eq!(main.lifecycle, Lifecycle::Failed);
+        assert_eq!(main.control.lifecycle(), Lifecycle::Failed);
 
         drop(main);
         remote.close();
@@ -2386,32 +2543,36 @@ mod tests {
             observability: Observability::for_config(config, None),
         });
         main.requests.warmed = true;
-        main.lifecycle = Lifecycle::Draining;
+        let _ = main.enter_draining_for_test(6);
         let done = main.jobs.completions();
 
         // Start immediate Promote from Draining, then before `opened()` applies on the control
         // thread, issue a fresh Drain that overtakes it.
-        main.open_admission();
-        assert!(main.storage.promoting);
-        let stale_promote_gen = main.storage.promote_gen;
+        main.command(proto::process::Command {
+            kind: Some(proto::process::command::Kind::Promote(
+                proto::process::Promote::default(),
+            )),
+        });
+        assert!(main.control.is_promoting());
+        let stale_promote_gen = main.control.promote_gen();
         main.drain(proto::process::Drain {
             epoch: 7,
             shrink: false,
             lend: false,
             complete: true,
         });
-        assert!(!main.storage.promoting);
-        assert_ne!(main.storage.promote_gen, stale_promote_gen);
+        assert!(!main.control.is_promoting());
+        assert_ne!(main.control.promote_gen(), stale_promote_gen);
 
         // Process all queued jobs (stale `opened(stale_promote_gen)` must be ignored, and the
         // overtaking Drain #7 must complete and park the engine).
-        while main.lifecycle != Lifecycle::Parked {
+        while main.control.lifecycle() != Lifecycle::Parked {
             let finish = done
                 .recv_timeout(LONG)
                 .expect("overtaking drain completion");
             finish.apply(&mut main);
         }
-        assert_eq!(main.lifecycle, Lifecycle::Parked);
+        assert_eq!(main.control.lifecycle(), Lifecycle::Parked);
     }
 
     /// `Drain` arriving while `Lifecycle::Parked && promoting` (overtaking an in-flight
@@ -2474,15 +2635,19 @@ mod tests {
             observability: Observability::for_config(config, None),
         });
         main.requests.warmed = true;
-        main.lifecycle = Lifecycle::Parked;
+        main.enter_parked_for_test();
         let done = main.jobs.completions();
 
         // Start Promote from Parked, then issue Drain before `opened()` lands on the control
         // thread.
-        main.open_admission();
-        assert!(main.storage.promoting);
-        assert_eq!(main.lifecycle, Lifecycle::Parked);
-        let stale_promote_gen = main.storage.promote_gen;
+        main.command(proto::process::Command {
+            kind: Some(proto::process::command::Kind::Promote(
+                proto::process::Promote::default(),
+            )),
+        });
+        assert!(main.control.is_promoting());
+        assert_eq!(main.control.lifecycle(), Lifecycle::Parked);
+        let stale_promote_gen = main.control.promote_gen();
 
         main.drain(proto::process::Drain {
             epoch: 8,
@@ -2491,22 +2656,22 @@ mod tests {
             complete: true,
         });
         assert_eq!(
-            main.lifecycle,
+            main.control.lifecycle(),
             Lifecycle::Draining,
             "Drain overtaking Promote from Parked must enter Draining rather than staying Parked"
         );
-        assert!(!main.storage.promoting);
-        assert_ne!(main.storage.promote_gen, stale_promote_gen);
+        assert!(!main.control.is_promoting());
+        assert_ne!(main.control.promote_gen(), stale_promote_gen);
 
         // Process queued jobs in order: stale `opened(stale_promote_gen)` must be ignored and
         // Drain #8 must run behind Promote and park the engine before reporting `Drained(8)`.
-        while main.lifecycle != Lifecycle::Parked {
+        while main.control.lifecycle() != Lifecycle::Parked {
             let finish = done
                 .recv_timeout(LONG)
                 .expect("overtaking drain completion from Parked");
             finish.apply(&mut main);
         }
-        assert_eq!(main.lifecycle, Lifecycle::Parked);
+        assert_eq!(main.control.lifecycle(), Lifecycle::Parked);
 
         let mut daemon = Connection::new(daemon_process).unwrap();
         let mut saw_drained = false;
@@ -2544,7 +2709,7 @@ mod tests {
             launch,
         )
         .unwrap();
-        main.lifecycle = Lifecycle::Serving;
+        main.enter_serving_for_test();
 
         main.output(
             0,
@@ -2554,7 +2719,7 @@ mod tests {
             main.ending.is_none(),
             "Output::DrainFailed must not terminate the epoch"
         );
-        assert_eq!(main.lifecycle, Lifecycle::Serving);
+        assert_eq!(main.control.lifecycle(), Lifecycle::Serving);
 
         let mut daemon = Connection::new(daemon_process).unwrap();
         let upstream = daemon

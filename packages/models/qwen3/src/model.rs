@@ -108,7 +108,7 @@ impl DecoderLayer {
 /// places. The checkpoint stores one module an expert (`experts.<e>.{gate,up,down}_proj`): the
 /// rank holds the expert axis's window of the block's slots, each the expert the deployment's
 /// order places there, and its block of each expert's intermediate width
-/// ([`DeviceMesh::expert_tensor`]), read as the routed product's stacks (`Held::modules`).
+/// ([`DeviceMesh::expert_tensor`]), read as the routed product's stacks (`LocalExperts::modules`).
 fn experts(config: &Config, weights: Weights<'_>, mesh: &DeviceMesh, layer: usize) -> Result<Moe> {
     let (experts, intermediate) = (config.num_experts, config.moe_intermediate_size);
     if experts % mesh.experts.parts as usize != 0 {

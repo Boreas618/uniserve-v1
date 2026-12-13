@@ -73,12 +73,12 @@ pub(crate) fn claimant_from_wire(
 /// the identity the leader's service gives it, or the leader's updater, which asks over no
 /// connection. A reply goes back to it, and so does the exit report of a launch it asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-pub(crate) enum Asker {
+pub(crate) enum Requester {
     Connection(u64),
     Updater,
 }
 
-impl Asker {
+impl Requester {
     /// The asker of a forwarded request's `connection` field.
     pub(crate) fn of_wire(connection: Option<u64>) -> Self {
         connection.map_or(Self::Updater, Self::Connection)
@@ -98,7 +98,7 @@ impl Asker {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 struct Key {
     owner: storage::Claimant,
-    asker: Asker,
+    asker: Requester,
     group: String,
     rank: u32,
     generation: u64,
@@ -112,7 +112,7 @@ impl Key {
         status: ExitStatus,
         reason: String,
         retire_reason: RetireReason,
-    ) -> (Asker, Reaped) {
+    ) -> (Requester, Reaped) {
         self.make_reaped(
             host,
             status.to_string(),
@@ -130,7 +130,7 @@ impl Key {
         code: i32,
         reason: String,
         retire_reason: RetireReason,
-    ) -> (Asker, Reaped) {
+    ) -> (Requester, Reaped) {
         self.make_reaped(
             host,
             format!("exit status: {code}"),
@@ -148,7 +148,7 @@ impl Key {
         code: i32,
         reason: String,
         retire_reason: RetireReason,
-    ) -> (Asker, Reaped) {
+    ) -> (Requester, Reaped) {
         self.make_reaped(
             host,
             format!("exit status: {code}"),
@@ -165,7 +165,7 @@ impl Key {
         reason: String,
         kind: ExitKind,
         retire_reason: RetireReason,
-    ) -> (Asker, Reaped) {
+    ) -> (Requester, Reaped) {
         let Self {
             asker,
             group,
@@ -342,11 +342,11 @@ pub(crate) struct Supervisor {
     next_process: u64,
     next_host_request: u64,
     /// Asynchronous replies to queued/multiplexed spawns, drained via [`Supervisor::spawned`].
-    spawned_replies: Vec<(Asker, proto::process::Reply)>,
+    spawned_replies: Vec<(Requester, proto::process::Reply)>,
     /// Stops awaiting completion of every epoch they ended, bounded by [`STOP_BOUND`].
     stopping: Vec<Stopping>,
     /// Completed stop replies, drained via [`Supervisor::stopped`].
-    stopped: Vec<(Asker, proto::process::Reply)>,
+    stopped: Vec<(Requester, proto::process::Reply)>,
     reservations: HashMap<u64, Reservation>,
     next_reservation: u64,
 }
@@ -355,7 +355,7 @@ pub(crate) struct Supervisor {
 /// the launch generations of those that have, and when it replies regardless.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Stopping {
-    asker: Asker,
+    asker: Requester,
     request: u64,
     keys: Vec<Key>,
     exited: Vec<u64>,
@@ -441,14 +441,14 @@ impl Supervisor {
         })
     }
 
-    /// Rebinds every locally supervised epoch's asker to [`Asker::Updater`] when this member
+    /// Rebinds every locally supervised epoch's asker to [`Requester::Updater`] when this member
     /// daemon promotes to leader (the old leader's connection ids no longer exist here).
     pub(crate) fn rebind_to_updater(&mut self) {
         for process in self.processes.values_mut() {
             for epoch in &mut process.epochs {
-                epoch.key.asker = Asker::Updater;
+                epoch.key.asker = Requester::Updater;
                 if let EpochState::Stopping { report, .. } = &mut epoch.state {
-                    *report = Asker::Updater;
+                    *report = Requester::Updater;
                 }
             }
         }
@@ -559,7 +559,7 @@ impl Supervisor {
     pub(crate) fn spawn_or_defer(
         &mut self,
         owner: storage::Claimant,
-        asker: Asker,
+        asker: Requester,
         request_id: u64,
         spawn: &Spawn,
     ) -> Result<SpawnOutcome, String> {
@@ -845,7 +845,7 @@ impl Supervisor {
     }
 
     /// Replaces any existing running epoch matching `key` across `self.processes`.
-    fn replace_duplicate_key(&mut self, key: &Key, asker: Asker) {
+    fn replace_duplicate_key(&mut self, key: &Key, asker: Requester) {
         let now = Instant::now();
         let reason = "a repeated spawn of its launch replaced it".to_owned();
         for process in self.processes.values_mut() {
@@ -1018,7 +1018,7 @@ impl Supervisor {
     pub(crate) fn stop(
         &mut self,
         owner: storage::Claimant,
-        asker: Asker,
+        asker: Requester,
         (group, generation): (&str, Option<u64>),
         request: u64,
     ) {
@@ -1150,7 +1150,7 @@ impl Supervisor {
             let mut stop_epochs = Vec::new();
             let mut idx = 0;
             while idx < process.epochs.len() {
-                let matched = process.epochs[idx].key.asker == Asker::Connection(connection)
+                let matched = process.epochs[idx].key.asker == Requester::Connection(connection)
                     || Some(process.epochs[idx].key.owner) == owner;
                 if !matched {
                     idx += 1;
@@ -1287,7 +1287,7 @@ impl Supervisor {
     /// Processes all incoming `FromHost` messages on `--host-control` channels, dispatches queued
     /// spawns once `HostHello` arrives, retries safe fallbacks, reaps exited OS processes, and
     /// settles stops. Never blocks.
-    pub(crate) fn exits(&mut self) -> Vec<(Asker, Reaped)> {
+    pub(crate) fn exits(&mut self) -> Vec<(Requester, Reaped)> {
         let now = Instant::now();
         let mut reported = Vec::new();
         let mut retry_spawns = Vec::new();
@@ -1554,7 +1554,7 @@ impl Supervisor {
         &mut self,
         process_id: u64,
         now: Instant,
-        reported: &mut Vec<(Asker, Reaped)>,
+        reported: &mut Vec<(Requester, Reaped)>,
         retry_spawns: &mut Vec<RetrySpawn>,
         gpus_changed: &mut bool,
     ) {
@@ -2104,12 +2104,12 @@ impl Supervisor {
     }
 
     /// The replies of queued/multiplexed spawns that settled since the last call.
-    pub(crate) fn spawned(&mut self) -> Vec<(Asker, proto::process::Reply)> {
+    pub(crate) fn spawned(&mut self) -> Vec<(Requester, proto::process::Reply)> {
         std::mem::take(&mut self.spawned_replies)
     }
 
     /// The replies of the stops that ended since the last call, each with the asker of its stop.
-    pub(crate) fn stopped(&mut self) -> Vec<(Asker, proto::process::Reply)> {
+    pub(crate) fn stopped(&mut self) -> Vec<(Requester, proto::process::Reply)> {
         std::mem::take(&mut self.stopped)
     }
 

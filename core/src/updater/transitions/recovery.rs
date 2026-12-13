@@ -11,7 +11,7 @@ impl Updater {
     /// replica's engine is started at it, each start an effect whose end is an input
     /// ([`Restart::started`], [`Restart::failed`]). With no replica to start, the epoch is released
     /// and the recovery abandoned at once.
-    pub(super) fn start_recovery(&mut self, spec: UpdateSpec, now_ns: u64)
+    pub(super) fn start_recovery(&mut self, spec: UpdateConfig, now_ns: u64)
         requires
             old(self).wf(),
             old(self).active.is_none(),

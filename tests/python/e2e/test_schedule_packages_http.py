@@ -1014,7 +1014,7 @@ def test_a_schedule_whose_answers_are_refused_gives_way_to_the_built_in_one(
 #: The fresh instance the scheduler serves next computes that step: its
 #: count of steps starts over.
 TRAP_MAIN = """
-use schedules::arrival::Arrival;
+use schedules::arrival::Fcfs;
 use hlse::decision::{Candidates, Pick};
 use hlse::register;
 use hlse::request::Request;
@@ -1024,7 +1024,7 @@ use hlse::schedule::{
 
 #[derive(Default)]
 struct Trapping {
-    arrival: Arrival,
+    arrival: Fcfs,
     picks: u32,
 }
 

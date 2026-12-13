@@ -27,7 +27,14 @@
 //! pages past the arena's, it holds a [`Spare`]: storage of this process alone mapped at the
 //! start of a free spare segment, of the bytes the shape's pages take. The storage is freed when
 //! the last holder drops it, once nothing addresses it. Nothing retains a spare at the Storage
-//! Server, and no other epoch maps one. An epoch that opens with the wider shape lays its step
+//! Server, and no other epoch maps one.
+//!
+//! The bytes of a spare count in the device's quota from before it is mapped: whoever prepares
+//! the shape books them ([`platform::private::reserve`]) while the rank still serves, and
+//! [`Arena::spare`] maps storage over that reservation. A raise of the quota that finds no room
+//! waits until the holders of the device give memory back, this rank's own region among them,
+//! which a rank held at a batch boundary cannot do; so the mapping itself states nothing to the
+//! Storage Server. An epoch that opens with the wider shape lays its step
 //! pages out for it at its open. There are two spare segments so that the serving shape's pages
 //! and those of the shape a generation prepares beside it can coexist.
 //!
@@ -65,7 +72,8 @@ mod view;
 use std::sync::{Arc, Mutex};
 
 use hlse_core::dual_pool::Subregion;
-use platform::{DeviceId, DeviceRange, Lease, ReadWrite, Stream};
+use platform::private::PrivateReservation;
+use platform::{DeviceId, DeviceRange, Lease, ReadWrite, SegmentKind, Stream};
 use proto::config::WriteProtection;
 use storage::runtime::Page;
 
@@ -87,7 +95,7 @@ use super::segments::{self, PlaneSegment};
 use crate::error::{Error, Result};
 use crate::storage::allocation::Storage;
 use crate::storage::exclusive::{
-    CachePlaneRun, CacheSegment, ExclusiveConfig, ExclusiveStorage, SegmentPart,
+    CachePlaneRun, CacheSegment, ExclusiveConfig, ExclusiveStorage, SegmentPart, SegmentedConfig,
 };
 
 /// Hardware write-protection configuration for an [`Arena`].
@@ -166,6 +174,17 @@ impl Segments {
     }
 }
 
+/// Reserved spare segments at the end of an arena's virtual range, for the step pages of a
+/// shape past the arena's own ([`Arena::spare`]).
+struct Spares {
+    /// Byte offset of the first spare segment from the arena's base address.
+    base_offset: u64,
+    /// Segment index of the first spare segment inside `DeviceArena::storage`.
+    first_index: usize,
+    /// Reserved byte length of each spare segment in address order.
+    lengths: Vec<usize>,
+}
+
 /// The arena on a device.
 struct DeviceArena {
     device: DeviceId,
@@ -174,6 +193,9 @@ struct DeviceArena {
     storage: Arc<Storage>,
     /// The segments of a split arena.
     segments: Option<Segments>,
+    /// Spare segments reserved after the arena's own pages for shapes that need more step pages
+    /// than the arena opened with (both split arenas and unsplit local arenas with `spares`).
+    spares: Option<Spares>,
     /// Where the Storage Server retains every unit's bytes of the primary/immutable arena, run by
     /// run. A split arena holds one run per segment in unit order, of the segments given back too,
     /// whose storage keeps its key when it is created again; [`Arena::runs`] states those of the
@@ -352,67 +374,139 @@ impl Arena {
         };
         let effective_parts = parts.or(synthesized.as_deref());
 
-        let (storage, segments, runs, runs_rw, created, step_meta) = match effective_parts {
-            None => {
-                let config = ExclusiveConfig {
-                    name: ARENA,
-                    device,
-                    bytes: (region_bytes + step_bytes) as usize,
-                    access: &peers,
-                    epoch: None,
-                };
-                let runs = owner
-                    .key(&config)?
-                    .map(|(key, gpu)| {
-                        vec![CachePlaneRun {
-                            field: format!("{ARENA}/0"),
-                            key,
-                            gpu,
-                            first: 0,
-                            count: units,
-                            offset: 0,
-                            bytes: unit_bytes,
-                        }]
-                    })
-                    .unwrap_or_default();
-                let (storage, created) = owner
-                    .exclusive(&[config])?
-                    .pop()
-                    .ok_or_else(|| Error::Invariant("the arena's storage is missing".into()))?;
-                let created = match created {
-                    true => vec![(0, region_bytes + step_bytes, false)],
-                    false => Vec::new(),
-                };
-                (storage, None, runs, Vec::new(), created, None)
-            }
-            Some(parts) => {
-                if segments::units(parts) != units {
-                    return Err(Error::Invalid(
-                        "the arena's segments do not hold its units".into(),
-                    ));
-                }
-                // Each recurrent spare segment can hold step pages of any size the device's memory
-                // holds.
-                let spare = match spares {
-                    true => {
-                        let gran = platform::PhysicalAllocation::granularity(device)?;
-                        let total = usize::try_from(device.total_memory()?).map_err(|_| {
+        let (storage, segments, reserved_spares, runs, runs_rw, created, step_meta) =
+            match effective_parts {
+                None if spares && owner.is_local() => {
+                    // An unsplit local arena of a recurrent-state model (such as a sanitizer's
+                    // `PoisonPool`) still reserves `SPARES` unmapped virtual spare segments after
+                    // its granularity-aligned backing so a shadow shape of wider stride can map
+                    // temporary step pages in the same arena address range (`Arena::spare`).
+                    let gran = platform::PhysicalAllocation::granularity(device)?;
+                    let main_len = usize::try_from(region_bytes + step_bytes)
+                        .map_err(|_| Error::Invalid("the arena exceeds addressable memory".into()))?
+                        .next_multiple_of(gran);
+                    let spare_len = usize::try_from(device.total_memory()?)
+                        .map_err(|_| {
                             Error::Invalid("the device holds more memory than is addressed".into())
-                        })?;
-                        total.next_multiple_of(gran)
+                        })?
+                        .next_multiple_of(gran);
+                    let part = SegmentPart {
+                        length: main_len,
+                        column: 0,
+                        segment: CacheSegment {
+                            epoch,
+                            ordinal: 0,
+                            units,
+                        },
+                        create: true,
+                        kind: SegmentKind::ReadWrite,
+                        local: true,
+                    };
+                    let spare_lengths = vec![spare_len; SPARES];
+                    let (storage, created_parts) = owner.segmented(&SegmentedConfig {
+                        name: ARENA,
+                        device,
+                        parts: &[part],
+                        access: &peers,
+                        spares: &spare_lengths,
+                    })?;
+                    let created = match created_parts.first().copied().unwrap_or(false) {
+                        true => vec![(0, region_bytes + step_bytes, false)],
+                        false => Vec::new(),
+                    };
+                    let reserved_spares = Some(Spares {
+                        base_offset: main_len as u64,
+                        first_index: 1,
+                        lengths: spare_lengths,
+                    });
+                    (
+                        storage,
+                        None,
+                        reserved_spares,
+                        Vec::new(),
+                        Vec::new(),
+                        created,
+                        None,
+                    )
+                }
+                None => {
+                    let config = ExclusiveConfig {
+                        name: ARENA,
+                        device,
+                        bytes: (region_bytes + step_bytes) as usize,
+                        access: &peers,
+                        epoch: None,
+                    };
+                    let runs = owner
+                        .key(&config)?
+                        .map(|(key, gpu)| {
+                            vec![CachePlaneRun {
+                                field: format!("{ARENA}/0"),
+                                key,
+                                gpu,
+                                first: 0,
+                                count: units,
+                                offset: 0,
+                                bytes: unit_bytes,
+                            }]
+                        })
+                        .unwrap_or_default();
+                    let (storage, created) = owner
+                        .exclusive(&[config])?
+                        .pop()
+                        .ok_or_else(|| Error::Invariant("the arena's storage is missing".into()))?;
+                    let created = match created {
+                        true => vec![(0, region_bytes + step_bytes, false)],
+                        false => Vec::new(),
+                    };
+                    (storage, None, None, runs, Vec::new(), created, None)
+                }
+                Some(parts) => {
+                    if segments::units(parts) != units {
+                        return Err(Error::Invalid(
+                            "the arena's segments do not hold its units".into(),
+                        ));
                     }
-                    false => 0,
-                };
-                let (storage, segments, runs, runs_rw, created, step_meta) = split(
-                    (parts, unit_bytes, step_layout, epoch),
-                    protection,
-                    guard_bytes,
-                    (device, &peers, spare),
-                    owner,
-                )?;
-                (storage, segments, runs, runs_rw, created, Some(step_meta))
-            }
-        };
+                    // Each recurrent spare segment can hold step pages of any size the device's
+                    // memory holds.
+                    let spare = match spares {
+                        true => {
+                            let gran = platform::PhysicalAllocation::granularity(device)?;
+                            let total = usize::try_from(device.total_memory()?).map_err(|_| {
+                                Error::Invalid(
+                                    "the device holds more memory than is addressed".into(),
+                                )
+                            })?;
+                            total.next_multiple_of(gran)
+                        }
+                        false => 0,
+                    };
+                    let (storage, segments, runs, runs_rw, created, step_meta) = split(
+                        (parts, unit_bytes, step_layout, epoch),
+                        protection,
+                        guard_bytes,
+                        (device, &peers, spare),
+                        owner,
+                    )?;
+                    let reserved_spares = segments
+                        .as_ref()
+                        .filter(|segments| !segments.spares.is_empty())
+                        .map(|segments| Spares {
+                            base_offset: segments.parts.iter().map(|part| part.length as u64).sum(),
+                            first_index: segments.parts.len(),
+                            lengths: segments.spares.clone(),
+                        });
+                    (
+                        storage,
+                        segments,
+                        reserved_spares,
+                        runs,
+                        runs_rw,
+                        created,
+                        Some(step_meta),
+                    )
+                }
+            };
 
         // The memory trace states the reservation's layout, to place a device's fault in it.
         let step_va_start = match protection.mode {
@@ -421,18 +515,19 @@ impl Arena {
         };
         if platform::trace::enabled() {
             let base = storage.address();
-            let spares: Vec<(u64, u64)> = segments.as_ref().map_or_else(Vec::new, |segments| {
-                let mut at: u64 = segments.parts.iter().map(|part| part.length as u64).sum();
-                segments
-                    .spares
-                    .iter()
-                    .map(|&length| {
-                        let spare = (base + at, length as u64);
-                        at += length as u64;
-                        spare
-                    })
-                    .collect()
-            });
+            let spares: Vec<(u64, u64)> =
+                reserved_spares.as_ref().map_or_else(Vec::new, |spares| {
+                    let mut at = spares.base_offset;
+                    spares
+                        .lengths
+                        .iter()
+                        .map(|&length| {
+                            let spare = (base + at, length as u64);
+                            at += length as u64;
+                            spare
+                        })
+                        .collect()
+                });
             platform::trace::arena(
                 device.0,
                 (base, unit_bytes),
@@ -487,6 +582,7 @@ impl Arena {
                 peers,
                 storage,
                 segments,
+                spares: reserved_spares,
                 runs,
                 runs_rw,
             }),
@@ -954,16 +1050,25 @@ impl Arena {
 
     /// Maps `bytes` of storage of this process at the start of a free spare segment (module
     /// documentation, "Spare segments"), for the step pages of a shape past the arena's own,
-    /// and returns it: the storage is unmapped and freed when the value drops. Unless `map`, or
-    /// on an arena of no device, it maps nothing and states where such pages would lie past the
-    /// arena's view: what a shape measured over meta tensors addresses, which reads no byte.
+    /// and returns it: the storage is unmapped and freed when the value drops. The storage is
+    /// `reserved`, the bytes ([`Self::spare_bytes`]) the shape's preparation booked on the
+    /// arena's device, so mapping them never waits for memory. Unless `map`, or on an arena of
+    /// no device, it maps nothing and states where such pages would lie past the arena's view:
+    /// what a shape measured over meta tensors addresses, which reads no byte.
     ///
     /// # Errors
     ///
     /// [`Error::Unsupported`] for an arena that reserved no spare segment or whose spare
-    /// segments are held, or for more bytes than a spare segment reserves; the driver's
-    /// refusal of the storage, such as a device out of memory.
-    pub(crate) fn spare(&self, bytes: u64, map: bool, tokens: u32) -> Result<Spare> {
+    /// segments are held, or for more bytes than a spare segment reserves;
+    /// [`Error::Invariant`] for pages mapped with no storage reserved for them or with other
+    /// bytes than they take; the driver's refusal of the storage.
+    pub(crate) fn spare(
+        &self,
+        bytes: u64,
+        map: bool,
+        reserved: Option<PrivateReservation>,
+        tokens: u32,
+    ) -> Result<Spare> {
         let bytes = self.spare_bytes(bytes)?;
         let device = match &self.device {
             Some(device) if map => device,
@@ -977,20 +1082,20 @@ impl Arena {
                 });
             }
         };
-        let segments = device
-            .segments
+        let spares = device
+            .spares
             .as_ref()
-            .filter(|segments| !segments.spares.is_empty())
+            .filter(|spares| !spares.lengths.is_empty())
             .ok_or_else(|| {
                 Error::Unsupported(
                     "the arena reserved no addresses for step pages past its own".into(),
                 )
             })?;
 
-        // The spares lie after the parts, back to back.
-        let mut offset: u64 = segments.parts.iter().map(|part| part.length as u64).sum();
-        for (spare, &length) in segments.spares.iter().enumerate() {
-            let index = segments.parts.len() + spare;
+        // The spares lie after the arena's own parts, back to back.
+        let mut offset = spares.base_offset;
+        for (spare, &length) in spares.lengths.iter().enumerate() {
+            let index = spares.first_index + spare;
             if device.storage.segment_mapped(index)? {
                 offset += length as u64;
                 continue;
@@ -1001,9 +1106,20 @@ impl Arena {
                      spare segment reserves"
                 )));
             }
-            let length = usize::try_from(bytes)
-                .map_err(|_| Error::Invalid("step pages larger than memory".into()))?;
-            device.storage.create_within(index, length)?;
+            let reserved = reserved.ok_or_else(|| {
+                Error::Invariant(format!(
+                    "step pages of {bytes} bytes past the arena's are mapped with no storage \
+                     reserved for them"
+                ))
+            })?;
+            if reserved.bytes() != bytes {
+                return Err(Error::Invariant(format!(
+                    "step pages of {bytes} bytes past the arena's are mapped over {} reserved \
+                     bytes",
+                    reserved.bytes()
+                )));
+            }
+            device.storage.create_within(index, reserved)?;
             platform::trace::spare(
                 true,
                 device.device.0,
@@ -1027,7 +1143,7 @@ impl Arena {
         }
         Err(Error::Unsupported(format!(
             "the arena's {} spare segments hold the step pages of other shapes",
-            segments.spares.len()
+            spares.lengths.len()
         )))
     }
 }

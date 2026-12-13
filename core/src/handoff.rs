@@ -1368,10 +1368,14 @@ pub enum PrecopyPhase {
     /// No pre-copy is active.
     #[default]
     Idle,
-    /// Waiting for the single `Completion::Owners` listing.
+    /// Waiting for the initial `Completion::Owners` listing.
     Listing { demand_only: bool },
-    /// Waiting for every `FollowOrigin::Precopy` holder to cover its initial target.
+    /// Waiting for every `FollowOrigin::Precopy` holder to start its follow or cover its target.
     Following,
+    /// Waiting for the confirming `Completion::Owners` listing once every follow started.
+    Confirming,
+    /// Targets were narrowed to the confirming listing; waiting for remaining holders to cover.
+    Confirmed,
 }
 
 /// One input to [`PrecopyGate`].
@@ -1385,8 +1389,9 @@ pub enum PrecopyInput {
     /// `Completion::Owners` arrived; `has_missing` states whether any unheld block run remains.
     OwnersListed { has_missing: bool },
     /// Pre-copy holders progressed (or just started); `any_waiting` states whether any pre-copy
-    /// holder still waits on pins or its initial target.
-    CheckReady { any_waiting: bool },
+    /// holder still waits on pins or its initial target, and `all_started` states whether every
+    /// pre-copy holder has settled pins and submitted its queued follows.
+    CheckReady { any_waiting: bool, all_started: bool },
     /// Cancel any active pre-copy (drain, fault, shutdown, or superseding start).
     Abort,
 }
@@ -1399,8 +1404,12 @@ pub enum PrecopyOutput {
     ReleaseWaitingHolders,
     /// Reply to an aborted or failed pre-copy channel.
     ReplyAborted { demand_only: bool },
-    /// Submit `Request::Owners` to the buffer pool.
+    /// Submit the initial `Request::Owners` to the buffer pool and bind `next_handle`.
     QueryOwners,
+    /// Submit the confirming `Request::Owners` to the buffer pool for the active pre-copy.
+    QueryConfirmOwners,
+    /// Narrow each pre-copy holder's target to the confirming listing (`ok == false` if refused).
+    ConfirmTargets { ok: bool },
     /// Compute and send the demand probe reply.
     ReplyDemand,
     /// Start streaming follow holders for missing runs, then feed `CheckReady`.
@@ -1414,6 +1423,7 @@ pub enum PrecopyOutput {
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
 pub struct PrecopyGate {
     phase: PrecopyPhase,
+    stale_listings: u32,
     pending: Vec<PrecopyOutput>,
 }
 
@@ -1421,6 +1431,11 @@ impl PrecopyGate {
     /// Current phase (spec view).
     pub closed spec fn phase_spec(self) -> PrecopyPhase {
         self.phase
+    }
+
+    /// Unanswered stale `Owners` listings whose completions must be dropped (spec view).
+    pub closed spec fn stale_listings_spec(self) -> u32 {
+        self.stale_listings
     }
 
     /// Queued outputs (spec view).
@@ -1432,9 +1447,10 @@ impl PrecopyGate {
     pub fn new() -> (g: Self)
         ensures
             g.phase_spec() == PrecopyPhase::Idle,
+            g.stale_listings_spec() == 0,
             g.pending_spec().len() == 0,
     {
-        Self { phase: PrecopyPhase::Idle, pending: Vec::new() }
+        Self { phase: PrecopyPhase::Idle, stale_listings: 0, pending: Vec::new() }
     }
 
     /// Current phase.
@@ -1453,6 +1469,14 @@ impl PrecopyGate {
         !matches!(self.phase, PrecopyPhase::Idle)
     }
 
+    /// Whether an incoming `Owners` completion belongs to an already-ended pre-copy.
+    pub fn has_stale_listings(&self) -> (stale: bool)
+        ensures
+            stale == (self.stale_listings_spec() > 0),
+    {
+        self.stale_listings > 0
+    }
+
     /// Specification step relation for [`Machine::spec_step`].
     pub open spec fn machine_step(pre: Self, post: Self, input: PrecopyInput) -> bool {
         match input {
@@ -1462,48 +1486,92 @@ impl PrecopyGate {
                     && post.pending_spec().last() == PrecopyOutput::QueryOwners
             },
             PrecopyInput::OwnersFailed => {
-                match pre.phase_spec() {
-                    PrecopyPhase::Listing { demand_only } => {
-                        post.phase_spec() == PrecopyPhase::Idle
-                            && post.pending_spec() == pre.pending_spec().push(
-                                PrecopyOutput::ReplyAborted { demand_only },
-                            )
-                    },
-                    _ => post == pre,
+                if pre.stale_listings_spec() > 0 {
+                    post.phase_spec() == pre.phase_spec()
+                        && post.stale_listings_spec() == pre.stale_listings_spec() - 1
+                        && post.pending_spec() == pre.pending_spec()
+                } else {
+                    match pre.phase_spec() {
+                        PrecopyPhase::Listing { demand_only } => {
+                            post.phase_spec() == PrecopyPhase::Idle
+                                && post.pending_spec() == pre.pending_spec().push(
+                                    PrecopyOutput::ReplyAborted { demand_only },
+                                )
+                        },
+                        PrecopyPhase::Confirming => {
+                            post.phase_spec() == PrecopyPhase::Confirmed
+                                && post.pending_spec() == pre.pending_spec().push(
+                                    PrecopyOutput::ConfirmTargets { ok: false },
+                                )
+                        },
+                        _ => post == pre,
+                    }
                 }
             },
             PrecopyInput::OwnersListed { has_missing } => {
-                match pre.phase_spec() {
-                    PrecopyPhase::Listing { demand_only: true } => {
-                        post.phase_spec() == PrecopyPhase::Idle
-                            && post.pending_spec() == pre.pending_spec().push(
-                                PrecopyOutput::ReplyDemand,
-                            )
-                    },
-                    PrecopyPhase::Listing { demand_only: false } => {
-                        if has_missing {
-                            post.phase_spec() == PrecopyPhase::Following
-                                && post.pending_spec() == pre.pending_spec().push(
-                                    PrecopyOutput::StartFollows,
-                                )
-                        } else {
+                if pre.stale_listings_spec() > 0 {
+                    post.phase_spec() == pre.phase_spec()
+                        && post.stale_listings_spec() == pre.stale_listings_spec() - 1
+                        && post.pending_spec() == pre.pending_spec()
+                } else {
+                    match pre.phase_spec() {
+                        PrecopyPhase::Listing { demand_only: true } => {
                             post.phase_spec() == PrecopyPhase::Idle
                                 && post.pending_spec() == pre.pending_spec().push(
-                                    PrecopyOutput::ReplyRun { zero_missing: true },
+                                    PrecopyOutput::ReplyDemand,
                                 )
+                        },
+                        PrecopyPhase::Listing { demand_only: false } => {
+                            if has_missing {
+                                post.phase_spec() == PrecopyPhase::Following
+                                    && post.pending_spec() == pre.pending_spec().push(
+                                        PrecopyOutput::StartFollows,
+                                    )
+                            } else {
+                                post.phase_spec() == PrecopyPhase::Idle
+                                    && post.pending_spec() == pre.pending_spec().push(
+                                        PrecopyOutput::ReplyRun { zero_missing: true },
+                                    )
+                            }
+                        },
+                        PrecopyPhase::Confirming => {
+                            post.phase_spec() == PrecopyPhase::Confirmed
+                                && post.pending_spec() == pre.pending_spec().push(
+                                    PrecopyOutput::ConfirmTargets { ok: true },
+                                )
+                        },
+                        _ => post == pre,
+                    }
+                }
+            },
+            PrecopyInput::CheckReady { any_waiting, all_started } => {
+                match pre.phase_spec() {
+                    PrecopyPhase::Following => {
+                        if !any_waiting {
+                            post.phase_spec() == PrecopyPhase::Idle
+                                && post.pending_spec() == pre.pending_spec().push(
+                                    PrecopyOutput::ReplyRun { zero_missing: false },
+                                )
+                        } else if all_started {
+                            post.phase_spec() == PrecopyPhase::Confirming
+                                && post.pending_spec() == pre.pending_spec().push(
+                                    PrecopyOutput::QueryConfirmOwners,
+                                )
+                        } else {
+                            post == pre
+                        }
+                    },
+                    PrecopyPhase::Confirming | PrecopyPhase::Confirmed => {
+                        if !any_waiting {
+                            post.phase_spec() == PrecopyPhase::Idle
+                                && post.pending_spec() == pre.pending_spec().push(
+                                    PrecopyOutput::ReplyRun { zero_missing: false },
+                                )
+                        } else {
+                            post == pre
                         }
                     },
                     _ => post == pre,
-                }
-            },
-            PrecopyInput::CheckReady { any_waiting } => {
-                if pre.phase_spec() == PrecopyPhase::Following && !any_waiting {
-                    post.phase_spec() == PrecopyPhase::Idle
-                        && post.pending_spec() == pre.pending_spec().push(
-                            PrecopyOutput::ReplyRun { zero_missing: false },
-                        )
-                } else {
-                    post == pre
                 }
             },
             PrecopyInput::Abort => {
@@ -1531,10 +1599,16 @@ impl Machine for PrecopyGate {
                 match self.phase {
                     PrecopyPhase::Idle => {},
                     PrecopyPhase::Listing { demand_only: prev } => {
+                        self.stale_listings = self.stale_listings.saturating_add(1);
                         self.pending.push(PrecopyOutput::ReleaseWaitingHolders);
                         self.pending.push(PrecopyOutput::ReplyAborted { demand_only: prev });
                     },
-                    PrecopyPhase::Following => {
+                    PrecopyPhase::Confirming => {
+                        self.stale_listings = self.stale_listings.saturating_add(1);
+                        self.pending.push(PrecopyOutput::ReleaseWaitingHolders);
+                        self.pending.push(PrecopyOutput::ReplyAborted { demand_only: false });
+                    },
+                    PrecopyPhase::Following | PrecopyPhase::Confirmed => {
                         self.pending.push(PrecopyOutput::ReleaseWaitingHolders);
                         self.pending.push(PrecopyOutput::ReplyAborted { demand_only: false });
                     },
@@ -1543,12 +1617,27 @@ impl Machine for PrecopyGate {
                 self.pending.push(PrecopyOutput::QueryOwners);
             },
             PrecopyInput::OwnersFailed => {
-                if let PrecopyPhase::Listing { demand_only } = self.phase {
-                    self.phase = PrecopyPhase::Idle;
-                    self.pending.push(PrecopyOutput::ReplyAborted { demand_only });
+                if self.stale_listings > 0 {
+                    self.stale_listings = self.stale_listings - 1;
+                    return;
+                }
+                match self.phase {
+                    PrecopyPhase::Listing { demand_only } => {
+                        self.phase = PrecopyPhase::Idle;
+                        self.pending.push(PrecopyOutput::ReplyAborted { demand_only });
+                    },
+                    PrecopyPhase::Confirming => {
+                        self.phase = PrecopyPhase::Confirmed;
+                        self.pending.push(PrecopyOutput::ConfirmTargets { ok: false });
+                    },
+                    _ => {},
                 }
             },
             PrecopyInput::OwnersListed { has_missing } => {
+                if self.stale_listings > 0 {
+                    self.stale_listings = self.stale_listings - 1;
+                    return;
+                }
                 match self.phase {
                     PrecopyPhase::Listing { demand_only: true } => {
                         self.phase = PrecopyPhase::Idle;
@@ -1563,24 +1652,56 @@ impl Machine for PrecopyGate {
                             self.pending.push(PrecopyOutput::ReplyRun { zero_missing: true });
                         }
                     },
+                    PrecopyPhase::Confirming => {
+                        self.phase = PrecopyPhase::Confirmed;
+                        self.pending.push(PrecopyOutput::ConfirmTargets { ok: true });
+                    },
                     _ => {},
                 }
             },
-            PrecopyInput::CheckReady { any_waiting } => {
-                if matches!(self.phase, PrecopyPhase::Following) && !any_waiting {
-                    self.phase = PrecopyPhase::Idle;
-                    self.pending.push(PrecopyOutput::ReplyRun { zero_missing: false });
+            PrecopyInput::CheckReady { any_waiting, all_started } => {
+                match self.phase {
+                    PrecopyPhase::Following => {
+                        if !any_waiting {
+                            self.phase = PrecopyPhase::Idle;
+                            self.pending.push(PrecopyOutput::ReplyRun { zero_missing: false });
+                        } else if all_started {
+                            self.phase = PrecopyPhase::Confirming;
+                            self.pending.push(PrecopyOutput::QueryConfirmOwners);
+                        }
+                    },
+                    PrecopyPhase::Confirming => {
+                        if !any_waiting {
+                            self.stale_listings = self.stale_listings.saturating_add(1);
+                            self.phase = PrecopyPhase::Idle;
+                            self.pending.push(PrecopyOutput::ReplyRun { zero_missing: false });
+                        }
+                    },
+                    PrecopyPhase::Confirmed => {
+                        if !any_waiting {
+                            self.phase = PrecopyPhase::Idle;
+                            self.pending.push(PrecopyOutput::ReplyRun { zero_missing: false });
+                        }
+                    },
+                    PrecopyPhase::Idle | PrecopyPhase::Listing { .. } => {},
                 }
             },
             PrecopyInput::Abort => {
                 match self.phase {
                     PrecopyPhase::Idle => {},
                     PrecopyPhase::Listing { demand_only } => {
+                        self.stale_listings = self.stale_listings.saturating_add(1);
                         self.phase = PrecopyPhase::Idle;
                         self.pending.push(PrecopyOutput::ReleaseWaitingHolders);
                         self.pending.push(PrecopyOutput::ReplyAborted { demand_only });
                     },
-                    PrecopyPhase::Following => {
+                    PrecopyPhase::Confirming => {
+                        self.stale_listings = self.stale_listings.saturating_add(1);
+                        self.phase = PrecopyPhase::Idle;
+                        self.pending.push(PrecopyOutput::ReleaseWaitingHolders);
+                        self.pending.push(PrecopyOutput::ReplyAborted { demand_only: false });
+                    },
+                    PrecopyPhase::Following | PrecopyPhase::Confirmed => {
                         self.phase = PrecopyPhase::Idle;
                         self.pending.push(PrecopyOutput::ReleaseWaitingHolders);
                         self.pending.push(PrecopyOutput::ReplyAborted { demand_only: false });
@@ -1752,11 +1873,29 @@ mod tests {
         assert_eq!(g.phase(), PrecopyPhase::Following);
         assert_eq!(drain(&mut g), vec![PrecopyOutput::StartFollows]);
 
-        g.take(PrecopyInput::CheckReady { any_waiting: true });
+        g.take(PrecopyInput::CheckReady {
+            any_waiting: true,
+            all_started: false,
+        });
         assert_eq!(g.phase(), PrecopyPhase::Following);
         assert!(drain(&mut g).is_empty());
 
-        g.take(PrecopyInput::CheckReady { any_waiting: false });
+        // Once every holder's follow has started while still waiting, request a confirming listing.
+        g.take(PrecopyInput::CheckReady {
+            any_waiting: true,
+            all_started: true,
+        });
+        assert_eq!(g.phase(), PrecopyPhase::Confirming);
+        assert_eq!(drain(&mut g), vec![PrecopyOutput::QueryConfirmOwners]);
+
+        g.take(PrecopyInput::OwnersListed { has_missing: false });
+        assert_eq!(g.phase(), PrecopyPhase::Confirmed);
+        assert_eq!(drain(&mut g), vec![PrecopyOutput::ConfirmTargets { ok: true }]);
+
+        g.take(PrecopyInput::CheckReady {
+            any_waiting: false,
+            all_started: true,
+        });
         assert_eq!(g.phase(), PrecopyPhase::Idle);
         assert_eq!(
             drain(&mut g),
@@ -1765,10 +1904,11 @@ mod tests {
             }]
         );
 
-        // Superseding Start aborts the active listing before querying owners again.
+        // Superseding Start aborts the active listing and records it as stale.
         g.take(PrecopyInput::Start { demand_only: true });
         let _ = drain(&mut g);
         g.take(PrecopyInput::Start { demand_only: false });
+        assert!(g.has_stale_listings());
         assert_eq!(
             drain(&mut g),
             vec![
@@ -1777,8 +1917,15 @@ mod tests {
                 PrecopyOutput::QueryOwners,
             ]
         );
+        // The stale listing's completion is dropped without disturbing the active listing.
+        g.take(PrecopyInput::OwnersListed { has_missing: false });
+        assert!(!g.has_stale_listings());
+        assert_eq!(g.phase(), PrecopyPhase::Listing { demand_only: false });
+        assert!(drain(&mut g).is_empty());
+
         g.take(PrecopyInput::Abort);
         assert_eq!(g.phase(), PrecopyPhase::Idle);
+        assert!(g.has_stale_listings());
         assert_eq!(
             drain(&mut g),
             vec![

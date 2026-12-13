@@ -2,8 +2,11 @@
 //! commands for one request, the events each admitted request produces and their journal, and
 //! warm-up requests when a cold start first opens admission.
 //!
-//! A submitted request is refused at once with a `Rejected` event while the engine does not
-//! serve; while admissions are paused (`Pause`, the operator's `pause_generation`) it waits,
+//! A submitted request is refused at once with a `Rejected` event while the engine serves nothing
+//! yet or nothing more. One that finds the engine draining, or parked after its drain, was routed
+//! here before the daemon read the drain, and the engine hands it back unadmitted as a drain's
+//! migration that stored nothing, which the daemon submits where the deployment serves now. While
+//! admissions are paused (`Pause`, the operator's `pause_generation`) it waits,
 //! with every request that arrived after it, in arrival order, and is submitted when the gate
 //! opens. A request that passes goes to the scheduler it names: the leader's routing program
 //! chose it among the deployment's replicas, each scheduler being one, so the engine makes no
@@ -51,7 +54,7 @@ use proto::request::{
 };
 
 use crate::process::control::EpochLoop;
-use crate::process::control::lifecycle::Lifecycle;
+use crate::process::control::lifecycle::{Admission, Lifecycle};
 use crate::scheduler::Message;
 
 /// Request queued at the admission pause gate with its owning front and attached condition media.
@@ -395,7 +398,7 @@ impl EpochLoop {
             let taken: Vec<Arc<MappedMedia>> = media.by_ref().take(conditions).collect();
             // A request that arrives while others wait at the gate waits behind them, so the
             // gate releases in arrival order.
-            if self.requests.paused && self.lifecycle == Lifecycle::Serving {
+            if self.requests.paused && self.control.lifecycle() == Lifecycle::Serving {
                 self.requests.held.push_back((front, request, taken));
             } else {
                 self.admit(front, request, taken);
@@ -412,8 +415,16 @@ impl EpochLoop {
         }
     }
 
-    /// Ends every request the gate holds with a refusal the daemon resubmits elsewhere: the
-    /// engine stopped serving before the gate opened.
+    /// Hands every request the gate holds back to the daemon unadmitted ([`Self::hand_back`]):
+    /// the engine drains before the gate opened.
+    pub(in crate::process) fn hand_back_held(&mut self) {
+        for (front, request, _) in std::mem::take(&mut self.requests.held) {
+            self.hand_back(front, request.id);
+        }
+    }
+
+    /// Ends every request the gate holds with a refusal: the engine shut down before the gate
+    /// opened.
     pub(in crate::process) fn refuse_held(&mut self, reason: &str) {
         for (front, request, _) in std::mem::take(&mut self.requests.held) {
             self.reject(
@@ -425,14 +436,32 @@ impl EpochLoop {
         }
     }
 
-    /// Admits one request with the media of its conditions: refused while the engine does not
-    /// serve, when it does not convert or when its media do not match its conditions; routed,
-    /// accepted, and passed to its scheduler.
+    /// Admits one request with the media of its conditions: handed back to the daemon while the
+    /// engine drains or is drained, refused while it serves nothing yet or nothing more, when it
+    /// does not convert or when its media do not match its conditions; routed, accepted, and
+    /// passed to its scheduler.
     fn admit(&mut self, front: usize, request: wire::Request, media: Vec<Arc<MappedMedia>>) {
         let id = request.id;
         let named = request.scheduler;
-        if let Some(refusal) = self.lifecycle.refusal() {
-            return self.reject(front, id, RejectionKind::Overloaded, refusal.to_owned());
+        match self.control.admission() {
+            Admission::Admit => {}
+            Admission::HandBack => return self.hand_back(front, id),
+            Admission::RefuseStarting => {
+                return self.reject(
+                    front,
+                    id,
+                    RejectionKind::Overloaded,
+                    "the engine is starting and serves nothing yet".to_owned(),
+                );
+            }
+            Admission::RefuseEnded => {
+                return self.reject(
+                    front,
+                    id,
+                    RejectionKind::Overloaded,
+                    "the engine serves nothing more".to_owned(),
+                );
+            }
         }
         if self
             .requests
@@ -986,6 +1015,22 @@ impl EpochLoop {
         }
     }
 
+    /// Ends one request this engine did not admit, of front `front` that names it `id`, as a
+    /// drain's migration that stored nothing (`Migratable { Drain }`): the daemon routed it here
+    /// before it read that the engine drains, and submits it again, as it was, to the engine that
+    /// serves now. The event carries no lend and no stored step, so nothing of this engine stays
+    /// of use to the request.
+    fn hand_back(&mut self, front: usize, id: u64) {
+        let returned = Event::Migratable {
+            cause: MigrationCause::Drain,
+            denoised_steps: 0,
+            stored_layout: Vec::new(),
+            lend: None,
+        };
+        let (event, _) = returned.to_wire(RequestId(id));
+        self.send(front, from_engine::Kind::Event(event), None);
+    }
+
     /// Ends one request before any scheduler took it, with the refusal that says why: the
     /// daemon learns of it no other way.
     pub(in crate::process) fn reject(
@@ -1440,6 +1485,93 @@ mod tests {
             });
         }
         assert_eq!(frames, ["draining", "lost", "stopped"]);
+    }
+
+    /// A request the daemon routed here before it read that the engine drains reaches the engine
+    /// after the drain began: the drain comes on the process link and the request on its front,
+    /// which the engine reads in no order. The engine states `Draining` on the front first, and
+    /// then hands back, unadmitted, both the request its paused gate held when the drain began
+    /// and the request that arrived after it, each as a drain's migration that stored nothing,
+    /// which the daemon submits where the deployment serves. It refuses neither, accepts
+    /// neither, and gives neither to a scheduler.
+    #[test]
+    fn requests_that_reach_a_draining_engine_go_back_to_the_daemon_unadmitted() {
+        let (engine_front, daemon_front) = UnixStream::pair().unwrap();
+        let (engine_process, _daemon_process) = UnixStream::pair().unwrap();
+        let (mut main, mailbox, _outputs) = serving(engine_front, engine_process);
+        main.enter_serving_for_test();
+        // The operator paused admissions: the first request waits at the gate.
+        main.requests.paused = true;
+
+        let submit = |id: u64| {
+            let submit = wire::Submit {
+                requests: vec![wire::Request {
+                    id,
+                    ..Default::default()
+                }],
+            };
+            let frame = wire::ToEngine {
+                kind: Some(to_engine::Kind::Submit(submit)),
+            };
+            Input::Frame(0, Box::new(frame), Vec::new())
+        };
+        let drain = proto::process::Command {
+            kind: Some(proto::process::command::Kind::Drain(
+                proto::process::Drain {
+                    epoch: 1,
+                    shrink: false,
+                    complete: false,
+                    lend: false,
+                },
+            )),
+        };
+        main.input(submit(7));
+        let link = main.links.process_link;
+        main.input(Input::Command(link, Some(Box::new(drain))));
+        main.input(submit(8));
+
+        let mut daemon = Connection::new(daemon_front).unwrap();
+        let mut seen = Vec::new();
+        while seen.len() < 3 {
+            let frame = daemon
+                .recv::<wire::FromEngine>(std::time::Duration::from_secs(5))
+                .unwrap()
+                .expect("the engine answers both requests");
+            let events = match frame.kind {
+                Some(from_engine::Kind::State(state)) => {
+                    if state.state == wire::EngineState::Draining as i32 {
+                        seen.push("draining".to_owned());
+                    }
+                    continue;
+                }
+                Some(from_engine::Kind::Accepted(accepted)) => {
+                    seen.push(format!("accepted {}", accepted.request));
+                    continue;
+                }
+                Some(from_engine::Kind::Event(event)) => vec![event],
+                Some(from_engine::Kind::Events(wire::Events { events })) => events,
+                // What else the engine states (its metrics) orders nothing here.
+                _ => continue,
+            };
+            for event in events {
+                seen.push(match event.kind {
+                    Some(wire::event::Kind::Migratable(returned))
+                        if returned.cause == wire::MigrationCause::Drain as i32
+                            && returned.lend.is_none() =>
+                    {
+                        format!("handed back {}", event.request)
+                    }
+                    other => format!("request {} ended with {other:?}", event.request),
+                });
+            }
+        }
+        assert_eq!(seen, ["draining", "handed back 7", "handed back 8"]);
+        assert!(
+            !mailbox
+                .try_iter()
+                .any(|message| matches!(message, Message::AddRequest(..))),
+            "a scheduler was given a request the engine handed back"
+        );
     }
 
     /// A request that names a scheduler of the engine goes to it, whatever the load.

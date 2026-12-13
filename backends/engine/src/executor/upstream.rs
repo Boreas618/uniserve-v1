@@ -154,6 +154,94 @@ impl SlotAsks {
     }
 }
 
+/// How this peer asks the scheduler node of its epoch for room on its GPUs: bytes its storage
+/// maps when it is not told beforehand, which the deployment's quota or the device holds only
+/// once the epoch's KV cache gives back its tail (the private storage of the member this host
+/// holds of the scheduler node's sanitizer). Only the scheduler node releases segments of the
+/// epoch's KV cache, on every host through its binding, so this host asks it over this link:
+/// [`MainProcessResponse::RoomWanted`] up, [`MainProcessRequest::RoomAnswered`] down once the
+/// scheduler node's reclaim pass made the room or found that it cannot.
+pub(crate) struct RoomAsks {
+    responses: Sender<FromPeer>,
+    wake: service::Wake,
+    state: Mutex<RoomAsksState>,
+}
+
+#[derive(Default)]
+struct RoomAsksState {
+    /// The answers awaited, by token.
+    awaited: HashMap<u64, Sender<std::result::Result<(), String>>>,
+    /// The token of the next ask.
+    next: u64,
+    /// Why the link takes no further ask, once it ended.
+    closed: Option<String>,
+}
+
+impl RoomAsks {
+    fn new(responses: Sender<FromPeer>, wake: service::Wake) -> Arc<Self> {
+        Arc::new(Self {
+            responses,
+            wake,
+            state: Mutex::default(),
+        })
+    }
+
+    /// Asks the scheduler node for `needed`, the bytes each GPU of this host (by UUID) must add
+    /// beside what it holds, and waits for its answer. The wait ends only with the answer or
+    /// with the link: the scheduler node answers every ask it receives.
+    ///
+    /// # Errors
+    ///
+    /// The scheduler node's refusal, with the exact bytes a device still lacks, or why the link
+    /// ended.
+    pub(crate) fn ask(&self, needed: BTreeMap<[u8; 16], u64>) -> std::result::Result<(), String> {
+        let (answer, answered) = crossbeam_channel::bounded(1);
+        let token = {
+            let mut state = lock(&self.state);
+            if let Some(reason) = &state.closed {
+                return Err(reason.clone());
+            }
+            state.next += 1;
+            let token = state.next;
+            state.awaited.insert(token, answer);
+            token
+        };
+        if self
+            .responses
+            .send(FromPeer {
+                id: 0,
+                response: MainProcessResponse::RoomWanted { token, needed },
+            })
+            .is_ok()
+        {
+            self.wake.wake();
+        }
+        answered.recv().unwrap_or_else(|_| {
+            Err("the scheduler node's link ended before it answered the room".to_owned())
+        })
+    }
+
+    /// Delivers the scheduler node's answer for `token` to whoever asked for it.
+    fn answered(&self, token: u64, outcome: std::result::Result<(), String>) {
+        let answer = lock(&self.state).awaited.remove(&token);
+        if let Some(answer) = answer {
+            let _ = answer.send(outcome);
+        }
+    }
+
+    /// Ends every awaited answer with `reason` and refuses further asks: the link ended.
+    fn close(&self, reason: &str) {
+        let awaited = {
+            let mut state = lock(&self.state);
+            state.closed.get_or_insert_with(|| reason.to_owned());
+            std::mem::take(&mut state.awaited)
+        };
+        for answer in awaited.into_values() {
+            let _ = answer.send(Err(reason.to_owned()));
+        }
+    }
+}
+
 /// One sanitizer slot asked of the scheduler node ([`SlotAsks::want`]): decided once, by
 /// [`Self::proceed`] or [`Self::abort`], and aborted when dropped undecided, so no worker of the
 /// route stays parked at a slot nobody decides.
@@ -232,6 +320,8 @@ pub struct Upstream {
     wake: service::Wake,
     /// The asks of sanitizers on this host for slots on the scheduler node's route.
     slot_asks: Arc<SlotAsks>,
+    /// This host's asks for room on its GPUs from the epoch's KV cache.
+    room_asks: Arc<RoomAsks>,
     /// The link's thread, which returns the connection when the scheduler node closed it in
     /// order.
     link: Mutex<Option<JoinHandle<Option<Connection>>>>,
@@ -391,6 +481,7 @@ impl Upstream {
         spawned.threads.push(operator);
 
         let slot_asks = SlotAsks::new(responses.clone(), wake.clone());
+        let room_asks = RoomAsks::new(responses.clone(), wake.clone());
 
         let link = {
             let closing = Arc::clone(&closing);
@@ -399,6 +490,7 @@ impl Upstream {
             let outbound_wake = wake.clone();
             let link_ctx = slot_ctx.clone();
             let slot_asks = Arc::clone(&slot_asks);
+            let room_asks = Arc::clone(&room_asks);
 
             std::thread::Builder::new()
                 .name("peer-upstream".into())
@@ -411,7 +503,7 @@ impl Upstream {
                         operations: &operations,
                         responses: &outbound,
                         wake: &outbound_wake,
-                        slot_asks: &slot_asks,
+                        asks: (&slot_asks, &room_asks),
                     };
                     upstream_link(
                         channel,
@@ -431,6 +523,7 @@ impl Upstream {
             responses,
             wake,
             slot_asks,
+            room_asks,
             link: Mutex::new(Some(link)),
             threads: Mutex::new(threads),
             held: Mutex::new(None),
@@ -441,6 +534,12 @@ impl Upstream {
     /// on the route that drives this peer's ranks.
     pub(crate) fn slot_asks(&self) -> Arc<SlotAsks> {
         Arc::clone(&self.slot_asks)
+    }
+
+    /// The means by which this host asks the scheduler node for room on its GPUs from the
+    /// epoch's KV cache ([`RoomAsks`]).
+    pub(crate) fn room_asks(&self) -> Arc<RoomAsks> {
+        Arc::clone(&self.room_asks)
     }
 
     /// Returns a non-blocking notifier that relays unsolicited peer Storage Server reclaim
@@ -646,7 +745,8 @@ struct DispatchLanes<'a> {
     operations: &'a Sender<Operation>,
     responses: &'a Sender<FromPeer>,
     wake: &'a service::Wake,
-    slot_asks: &'a SlotAsks,
+    /// The asks of this host's sanitizers for slots, and of this host for room.
+    asks: (&'a SlotAsks, &'a RoomAsks),
 }
 
 /// A peer's side of its connection: hands each job the scheduler node sends to this process's
@@ -668,7 +768,7 @@ fn upstream_link(
         operations,
         responses,
         wake,
-        slot_asks,
+        asks: (slot_asks, room_asks),
     } = lanes;
     let peer_cold = Arc::new(Mutex::new(PeerColdOrder::default()));
     let failure = loop {
@@ -676,6 +776,7 @@ fn upstream_link(
             hooks.disconnect("the peer closed its link to the scheduler node".to_owned());
             route.abort_all_prepared("the peer link closed in order");
             slot_asks.close("the peer link closed in order");
+            room_asks.close("the peer link closed in order");
             let sent = channel.send(&FromPeer {
                 id: 0,
                 response: MainProcessResponse::Closing,
@@ -782,6 +883,10 @@ fn upstream_link(
                         })),
                     };
                     slot_asks.answered(token, outcome);
+                    continue;
+                }
+                MainProcessRequest::RoomAnswered { token, refusal } => {
+                    room_asks.answered(token, refusal.map_or(Ok(()), Err));
                     continue;
                 }
                 MainProcessRequest::Map { group, mappings } => {
@@ -1092,6 +1197,7 @@ fn upstream_link(
                     hooks.disconnect("the scheduler node closed the epoch".to_owned());
                     route.abort_all_prepared("the scheduler node closed the peer link");
                     slot_asks.close("the scheduler node closed the peer link");
+                    room_asks.close("the scheduler node closed the peer link");
                     let sent = channel.send(&FromPeer {
                         id,
                         response: MainProcessResponse::CloseAck,
@@ -1138,6 +1244,7 @@ fn upstream_link(
     hooks.disconnect(failure.clone());
     route.abort_all_prepared(&failure);
     slot_asks.close(&failure);
+    room_asks.close(&failure);
     if !closing.load(Ordering::Acquire) {
         link_lost.store(true, Ordering::Release);
         liveness.lose(failure);
@@ -1685,6 +1792,94 @@ mod tests {
         assert_eq!(watermark.completed(), 2);
 
         remote.close();
+        peer.join().expect("the peer");
+    }
+
+    /// A peer asks the scheduler node for room on its GPUs from the epoch's KV cache, and each
+    /// ask is answered once: the room made, a refusal that reaches the asker with the exact
+    /// shortfall, or a refusal when the scheduler node drops the ask unanswered. An ask still
+    /// awaited when the link ends is ended with the link instead of waiting on.
+    #[test]
+    fn a_peer_s_room_ask_is_answered_once_by_the_scheduler_node_or_ends_with_the_link() {
+        let (liveness, _called) = liveness();
+        let (peer_liveness, _peer_called) = self::liveness();
+        let (go_tx, go_rx) = crossbeam_channel::bounded::<()>(1);
+        let (outcomes_tx, outcomes_rx) = crossbeam_channel::unbounded();
+        let (remote, peer) = linked(1, 3, liveness, move |channel| {
+            let route = Route::new(Vec::new(), Vec::new(), Vec::new()).expect("a route");
+            let operate: Operate = Arc::new(|_| {
+                Err(MainProcessResponseError::non_fatal(
+                    "this peer runs no operation",
+                ))
+            });
+            let upstream = Upstream::serve(
+                channel,
+                Arc::new(route),
+                peer_liveness,
+                operate,
+                PeerCancelHooks::default(),
+            )
+            .expect("the peer serves");
+            let asks = upstream.room_asks();
+            go_rx
+                .recv()
+                .expect("the scheduler node attached its handler");
+
+            // Four asks in turn: one the scheduler node makes room for, one it refuses, one it
+            // drops unanswered, and one it keeps unanswered, which ends with the link.
+            for bytes in [4 << 20, 6 << 20, 7 << 20, 8 << 20] {
+                let needed = std::collections::BTreeMap::from([([2; 16], bytes)]);
+                outcomes_tx.send(asks.ask(needed)).expect("the test reads");
+            }
+            upstream.close();
+        });
+
+        let (held_tx, held_rx) = crossbeam_channel::unbounded();
+        remote.on_room_ask(move |ask| {
+            let bytes = ask.needed[&[2; 16]];
+            if bytes == 4 << 20 {
+                ask.answer(Ok(()));
+            } else if bytes == 6 << 20 {
+                ask.answer(Err("device 02 still lacks 2097152 bytes".to_owned()));
+            } else if bytes == 7 << 20 {
+                drop(ask);
+            } else {
+                held_tx.send(ask).expect("the test keeps the ask");
+            }
+        });
+        go_tx.send(()).expect("the peer asks");
+
+        assert_eq!(
+            outcomes_rx.recv_timeout(LONG).expect("the first answer"),
+            Ok(())
+        );
+        let refused = outcomes_rx
+            .recv_timeout(LONG)
+            .expect("the second answer")
+            .expect_err("the second ask is refused");
+        assert!(refused.contains("still lacks 2097152 bytes"), "{refused}");
+        let dropped = outcomes_rx
+            .recv_timeout(LONG)
+            .expect("the third answer")
+            .expect_err("an ask dropped unanswered is refused");
+        assert!(
+            dropped.contains("ended before it made the room"),
+            "{dropped}"
+        );
+        let held = held_rx.recv_timeout(LONG).expect("the fourth ask");
+        assert_eq!(
+            held.needed,
+            std::collections::BTreeMap::from([([2; 16], 8 << 20)])
+        );
+
+        // The link ends with the fourth ask awaited: the asker's wait ends with it.
+        remote.close();
+        let ended = outcomes_rx
+            .recv_timeout(LONG)
+            .expect("the awaited ask ends with the link")
+            .expect_err("an ask the link ended is not made");
+        assert!(!ended.is_empty());
+        drop(held);
         peer.join().expect("the peer");
     }
 

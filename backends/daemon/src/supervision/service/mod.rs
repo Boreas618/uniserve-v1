@@ -53,21 +53,23 @@ use proto::process::{
 };
 use service::{Checkpointable as _, Connection, FdTable, Listener, ListenerSnapshot, Waker};
 
-use crate::supervision::claims::{self, ClaimHolder};
+use crate::supervision::claims::{self, StorageNode};
 pub(crate) use renewal::LeaseRenewer;
 
 use crate::supervision::lease::Lease;
 use crate::supervision::supervisor::{
-    Asker, LiveProcess, PreviousImage, Reaped, SpawnOutcome, Supervisor, SupervisorSnapshot,
+    LiveProcess, PreviousImage, Reaped, Requester, SpawnOutcome, Supervisor, SupervisorSnapshot,
     claimant_from_wire, owner_to_wire,
 };
-use crate::supervision::{Greeting, Start};
+use crate::supervision::{EngineHello, Start};
 
 mod checkpoint;
 mod leader;
 mod renewal;
 
-pub(crate) use checkpoint::{Ended, LocalSnapshot, Passed, Refused, ServiceSnapshot, restore};
+pub(crate) use checkpoint::{
+    Ended, LocalSnapshot, Refused, ServiceSnapshot, StoppedService, restore,
+};
 use leader::Held;
 pub(crate) use leader::{LeaderStart, serve_leader};
 
@@ -96,7 +98,7 @@ impl Stop {
 /// of this node.
 pub(crate) struct Local {
     pub(crate) supervisor: Supervisor,
-    pub(crate) claims: ClaimHolder,
+    pub(crate) claims: StorageNode,
     /// This node's address other nodes reach; `None` on a single node.
     pub(crate) address: Option<IpAddr>,
     /// Cached end-sorted span snapshots so multi-page `Spans` queries read the daemon and
@@ -108,8 +110,8 @@ pub(crate) struct Local {
     /// The claims of this node that await its Storage Server's start, in arrival order, each
     /// with whom it is served for, who asked and its request's id: they are made once the server
     /// serves, or refused with why it did not start ([`Local::settled`]). Empty but while the
-    /// server starts, which no handover to the daemon's successor passes ([`ClaimHolder::handoff`]).
-    awaiting: Vec<(storage::Claimant, Asker, u64, process::Claim)>,
+    /// server starts, which no handover to the daemon's successor passes ([`StorageNode::handoff`]).
+    awaiting: Vec<(storage::Claimant, Requester, u64, process::Claim)>,
     /// Path to the node GPU registration lock file (`gpus::node()` in production; isolated per
     /// daemon in tests).
     gpus_path: std::path::PathBuf,
@@ -120,7 +122,7 @@ impl Local {
     /// (`None` on a single node).
     pub(crate) fn new(
         supervisor: Supervisor,
-        claims: ClaimHolder,
+        claims: StorageNode,
         address: Option<IpAddr>,
     ) -> Self {
         Self {
@@ -154,7 +156,7 @@ impl Local {
             Err(error) => {
                 let node = self.supervisor.host().to_owned();
                 let storage = self.claims.take_switched_storage();
-                match ClaimHolder::restore_with_storage(claims, fds, node, self.address, storage) {
+                match StorageNode::restore_with_storage(claims, fds, node, self.address, storage) {
                     Ok(claims) => self.claims = claims,
                     Err(again) => {
                         return Err(anyhow::Error::new(error).context(format!(
@@ -195,7 +197,7 @@ impl Local {
             .with_previous(previous)
             .with_window(window);
         let claims =
-            ClaimHolder::restore_with_storage(snap.claims, fds, host, snap.address, storage)?;
+            StorageNode::restore_with_storage(snap.claims, fds, host, snap.address, storage)?;
         let mut local = Self::new(supervisor, claims, snap.address);
         local.reconcile_retention();
         Ok(local)
@@ -211,7 +213,7 @@ impl Local {
 
     /// Polls supervised exits and reconciles GPU retention against the Storage Server whenever an
     /// exit leaves GPUs pinned solely by retention.
-    pub(super) fn exits(&mut self) -> Vec<(Asker, Reaped)> {
+    pub(super) fn exits(&mut self) -> Vec<(Requester, Reaped)> {
         let exits = self.supervisor.exits();
         if !exits.is_empty() && self.supervisor.has_idle_retained_gpus() {
             self.reconcile_retention();
@@ -228,7 +230,7 @@ impl Local {
     fn reply(
         &mut self,
         owner: storage::Claimant,
-        asker: Asker,
+        asker: Requester,
         request: &Request,
     ) -> Option<Reply> {
         let mut reply = Reply {
@@ -445,7 +447,7 @@ impl Local {
     /// retains no weights, and its description reads none; nothing starts the server for it.
     fn describe(
         &mut self,
-        (asker, id): (Asker, u64),
+        (asker, id): (Requester, u64),
         describe: &process::Describe,
     ) -> Result<(), String> {
         let launch: proto::config::EngineArgs = serde_json::from_slice(&describe.launch)
@@ -462,11 +464,11 @@ impl Local {
     }
 
     /// The replies of the descriptions that ended on this node since the last call.
-    fn described(&self) -> Vec<(Asker, Reply)> {
+    fn described(&self) -> Vec<(Requester, Reply)> {
         self.descriptions.ended()
     }
 
-    /// Makes `claim`, which [`ClaimHolder::admit`] admitted, for `owner` at this node's serving
+    /// Makes `claim`, which [`StorageNode::admit`] admitted, for `owner` at this node's serving
     /// Storage Server, stating the outcome in `reply`.
     fn claim(&mut self, owner: storage::Claimant, claim: &process::Claim, reply: &mut Reply) {
         let opening_claim = !self.claims.has_claim();
@@ -490,7 +492,7 @@ impl Local {
     /// The replies to the claims that awaited this node's Storage Server, once its start ended:
     /// each claim is made now that the server serves, in arrival order, or refused with why it
     /// did not start. None while the start runs or none ran.
-    fn settled(&mut self) -> Vec<(Asker, Reply)> {
+    fn settled(&mut self) -> Vec<(Requester, Reply)> {
         let Some(started) = self.claims.settle() else {
             return Vec::new();
         };
@@ -539,7 +541,7 @@ pub(crate) struct Membership {
     /// loss. A daemon's next image starts with none, and a request forwarded before an exec
     /// ends with its asker's connection when its node is lost: no preparation runs across an
     /// exec, which waits for the update in flight to end.
-    pub(crate) forwarded: Vec<(Asker, u64)>,
+    pub(crate) forwarded: Vec<(Requester, u64)>,
     /// The launches the member replied it started and has not reported ended, each as
     /// [`InDoubt`] names it: they become in doubt when the member is lost.
     pub(crate) started: Vec<InDoubt>,
@@ -688,13 +690,13 @@ impl Joins {
                         .and_then(|revs| revs.switchover_answer().ok().flatten());
                     match answer {
                         Some(answer) if answer.revision == query.revision => match answer.outcome {
-                            crate::package::revision::SwitchoverOutcome::Taken => HandoverStatus {
+                            crate::package::revision::SwitchoverDecision::Taken => HandoverStatus {
                                 revision: query.revision,
                                 known: true,
                                 taken: true,
                                 refused: String::new(),
                             },
-                            crate::package::revision::SwitchoverOutcome::Refused { reason } => {
+                            crate::package::revision::SwitchoverDecision::Refused { reason } => {
                                 HandoverStatus {
                                     revision: query.revision,
                                     known: true,
@@ -805,7 +807,7 @@ impl Joins {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Role {
     /// Accepted; its hello has not arrived.
-    Greeting,
+    Unidentified,
     /// The process link of the engine of this number: the one connection commands for that
     /// engine go down, and the one its reports come up on.
     Process(u64),
@@ -823,7 +825,7 @@ impl Role {
     fn owner(self) -> storage::Claimant {
         match self {
             Self::Process(engine) | Self::Requests(engine) => storage::Claimant::Engine(engine),
-            Self::Greeting | Self::Client => storage::Claimant::Head,
+            Self::Unidentified | Self::Client => storage::Claimant::Head,
         }
     }
 
@@ -908,7 +910,7 @@ impl Links {
             Role::Requests(engine) => {
                 self.requests.insert(engine, connection);
             }
-            Role::Greeting | Role::Client => {}
+            Role::Unidentified | Role::Client => {}
         }
     }
 
@@ -922,7 +924,7 @@ impl Links {
             Role::Requests(engine) => {
                 self.requests.remove(&engine);
             }
-            Role::Greeting | Role::Client => {}
+            Role::Unidentified | Role::Client => {}
         }
     }
 }
@@ -930,7 +932,7 @@ impl Links {
 /// Reports one exit: to the asker of its launch, and to the updater, whose switch reads every
 /// exit of the deployment.
 fn report_exit(
-    asker: Asker,
+    asker: Requester,
     reaped: Reaped,
     exits: &Sender<Reaped>,
     wake: &Sender<()>,
@@ -939,7 +941,7 @@ fn report_exit(
     let exit = reaped.exit().clone();
     let _ = exits.send(reaped);
     let _ = wake.send(());
-    if let Asker::Connection(connection) = asker
+    if let Requester::Connection(connection) = asker
         && let Some(peer) = peers.get_mut(&connection)
     {
         let _ = peer.connection.deliver(&downstream_exit(exit));
@@ -1024,7 +1026,7 @@ pub(crate) struct Updater {
     /// Every engine whose process link greeted the leader, with the build its hello states and
     /// the version of the engine interface it agreed on: the updater checks the build of every
     /// engine it starts and records the version in its process row.
-    pub(crate) greetings: Sender<Greeting>,
+    pub(crate) greetings: Sender<EngineHello>,
     /// Every supervised process that exited, for the updater's switch.
     pub(crate) exits: Sender<Reaped>,
     /// Every engine a node started for another asker than the updater (the daemon's engine
@@ -1038,7 +1040,7 @@ pub(crate) struct Updater {
     /// The versions the service's connections agreed on, which this service keeps current as
     /// connections greet and close: the daemon's next image must speak each to go on with
     /// them.
-    pub(crate) spoken: SpokenTable,
+    pub(crate) spoken: NegotiatedVersions,
     /// Planned leader switchover commands sent from the leader node orchestration.
     pub(crate) switchover: Receiver<SwitchoverOp>,
 }
@@ -1052,7 +1054,7 @@ pub(crate) struct SwitchoverTarget {
 
 /// Decisive outcome received from the target member for a planned leader switchover.
 #[derive(Debug, Clone)]
-pub(crate) enum SwitchoverOutcome {
+pub(crate) enum SwitchoverDecision {
     Taken {
         requests: String,
         process: String,
@@ -1082,7 +1084,7 @@ pub(crate) enum SwitchoverOp {
         target: String,
         revision: u64,
         state: Vec<u8>,
-        reply: Sender<SwitchoverOutcome>,
+        reply: Sender<SwitchoverDecision>,
     },
     Finish {
         target: String,
@@ -1106,13 +1108,13 @@ pub(crate) enum SwitchoverOp {
     MemberExecCommit,
     MemberExecCancel,
     /// Switch the node's storage server over to the daemon's successor process at the other end of
-    /// `channel` (`ClaimHolder::switch_storage`), replying with where its outcome is told.
+    /// `channel` (`StorageNode::switch_storage`), replying with where its outcome is told.
     SwitchStorage {
         channel: std::os::unix::net::UnixStream,
         reply: Sender<StorageSwitchover>,
     },
     /// Go on with the storage server a successor that did not go on returned
-    /// (`ClaimHolder::take_storage_back`).
+    /// (`StorageNode::take_storage_back`).
     TakeStorageBack(Box<storage_server::Storage>),
     /// Suppress storage-server child restarts while the leader daemon drains and stops engines.
     BeginStopping,
@@ -1270,7 +1272,7 @@ enum ActiveSwitchover {
     AwaitingReply {
         target: String,
         revision: u64,
-        reply: Sender<SwitchoverOutcome>,
+        reply: Sender<SwitchoverDecision>,
     },
     Taken {
         target: String,
@@ -1294,7 +1296,7 @@ pub(crate) struct IncomingSwitchover {
 /// The versions a node's connections agreed on, which the service publishes every round: a hot
 /// exec's next image goes on with the connections it is passed only when it speaks each.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Spoken {
+pub(crate) struct Negotiated {
     /// The engine interface's, on the connections of the process socket (the engines' links,
     /// their workers' and the daemon's own clients) and the members' links.
     pub(crate) engine: std::collections::BTreeSet<u32>,
@@ -1302,8 +1304,8 @@ pub(crate) struct Spoken {
     pub(crate) storage: Option<u32>,
 }
 
-/// The versions the leader's service last published ([`Spoken`]), which the daemon reads.
-pub(crate) type SpokenTable = std::sync::Arc<std::sync::Mutex<Spoken>>;
+/// The versions the leader's service last published ([`Negotiated`]), which the daemon reads.
+pub(crate) type NegotiatedVersions = std::sync::Arc<std::sync::Mutex<Negotiated>>;
 
 /// Everything the leader's service holds between two rounds.
 pub(crate) struct LeaderService {
@@ -1329,13 +1331,13 @@ pub(crate) struct LeaderService {
     /// The connection each engine's links are on.
     links: Links,
     /// Stops, by asker and request id, awaiting the members' replies.
-    stops: HashMap<(Asker, u64), PendingStop>,
+    stops: HashMap<(Requester, u64), PendingStop>,
     /// The updater's requests a node has not replied to yet, by request id.
     pending: HashMap<u64, Sender<Reply>>,
     /// The spawns connections asked of a member, by asker and request id, awaiting the member's
     /// reply, which names the process the updater is told of ([`LeaderService::follow_spawn`]),
     /// each with the epoch its launch states. The launch they carry is left out.
-    spawning: HashMap<(Asker, u64), (process::Spawn, Option<u64>)>,
+    spawning: HashMap<(Requester, u64), (process::Spawn, Option<u64>)>,
     /// The launches of the nodes this leader lost, whose end no stop can prove until their
     /// node's lease expired.
     in_doubt: Vec<InDoubt>,
@@ -1365,8 +1367,10 @@ pub(crate) fn run_leader(mut service: LeaderService, stop: &mut Stop) -> anyhow:
         // What this node supervises now, for the daemon's process table: the
         // loop turns on events, so a reader of the table sees the processes
         // that started and ended.
-        publish(&service.local, &service.updater.processes);
-        *::service::lock(&service.updater.spoken) = Spoken {
+        leader::step("publish", String::new, || {
+            publish(&service.local, &service.updater.processes);
+        });
+        *::service::lock(&service.updater.spoken) = Negotiated {
             engine: service
                 .peers
                 .values()
@@ -1468,7 +1472,7 @@ pub(crate) fn serve_member(
                 version,
                 lease,
             };
-            return Ok(Ended::Passed(Box::new(Passed {
+            return Ok(Ended::Passed(Box::new(StoppedService {
                 snapshot,
                 fds,
                 updater: None,
@@ -1488,7 +1492,7 @@ pub(crate) fn serve_member(
                             request: Some(request),
                         })),
                 })) => {
-                    let asker = Asker::of_wire(connection);
+                    let asker = Requester::of_wire(connection);
                     let reply = match claimant_from_wire(owner) {
                         // A preparation is responded to once it ends, below; a claim while
                         // this node's Storage Server starts, once the start ended.

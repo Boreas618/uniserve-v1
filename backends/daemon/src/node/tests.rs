@@ -38,7 +38,7 @@ async fn a_node_refuses_invalid_or_mismatched_package_submissions() {
             &proto::checkpoint::Locks::default(),
         )
         .unwrap();
-    revisions.converged(first, 0.0, None).unwrap();
+    revisions.converged(first, 0.0, (None, None)).unwrap();
 
     let runtime = tempfile::tempdir().unwrap();
     let runtime = service::RuntimeDirectory::within(runtime.path()).unwrap();
@@ -169,7 +169,7 @@ async fn node_accepts_connections_through_shm_manager_and_stops_cleanly() {
     let recorder = leader.recorder().clone();
     let brought = Deployment {
         config: config.clone(),
-        stated: crate::config::Stated::default(),
+        stated: crate::config::ExplicitKeys::default(),
         leader,
         daemon: None,
         streams: Vec::new(),
@@ -241,7 +241,7 @@ async fn serve_node(
     let recorder = leader.recorder().clone();
     let brought = Deployment {
         config: config.clone(),
-        stated: crate::config::Stated::default(),
+        stated: crate::config::ExplicitKeys::default(),
         leader,
         daemon: None,
         streams: Vec::new(),
@@ -813,7 +813,7 @@ async fn a_subscription_streams_each_batch_of_events_and_resumes_after_the_last_
     let store = recorder.store().clone();
     let brought = Deployment {
         config: config.clone(),
-        stated: crate::config::Stated::default(),
+        stated: crate::config::ExplicitKeys::default(),
         leader,
         daemon: None,
         streams: Vec::new(),
@@ -998,7 +998,7 @@ async fn video_jobs_are_created_retrieved_downloaded_and_cancelled_over_http() {
     let counted = recorder.clone();
     let brought = Deployment {
         config: config.clone(),
-        stated: crate::config::Stated::default(),
+        stated: crate::config::ExplicitKeys::default(),
         leader,
         daemon: None,
         streams: Vec::new(),
@@ -1196,7 +1196,7 @@ async fn serving_the_committed_package_again_starts_a_replica_that_serves_no_eng
             &proto::checkpoint::Locks::default(),
         )
         .unwrap();
-    revisions.converged(first, 0.0, None).unwrap();
+    revisions.converged(first, 0.0, (None, None)).unwrap();
 
     let runtime = tempfile::tempdir().unwrap();
     let runtime = service::RuntimeDirectory::within(runtime.path()).unwrap();

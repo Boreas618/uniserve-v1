@@ -64,6 +64,7 @@ hazards = [
   { module = "MC_Finality", hazards = "H13", expected = "CopyFinality" },
   { module = "MC_Cross", hazards = "H14", expected = "ReadIsolation" },
   { module = "MC_CapTail", hazards = "UncappedSharedResizePastPeerMapped", expected = "ActiveWriterCapExact" },
+  { module = "MC_CapTail", hazards = "AdmittingIdlePeerUncapped", expected = "ActiveWriterCapExact" },
   { module = "MC_CapTail", hazards = "ReclaimBelowReach", expected = "TailReclaimSafe" },
   { module = "MC_CapTail", hazards = "ReclaimRwBeforeRoUnpinned", expected = "TailReclaimSafe" },
   { module = "MC_CapTail", hazards = "DeadlockedWriteArenaBound", expected = "TailReclaimSafe" },

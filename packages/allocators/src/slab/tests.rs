@@ -1952,7 +1952,7 @@ fn coarse_vmm_granularity_does_not_inflate_cells_or_starve_large_pages() {
         "1 GiB arena must retain abundant 16 MiB state capacity alongside small pages: {state_fit:?}"
     );
 
-    // Sub-granularity arena quota (144.5 MiB < 256 MiB VMM slab, reproducing live W4 switch):
+    // Sub-granularity arena quota (144.5 MiB < 256 MiB VMM slab):
     // logical cells stay usable instead of rounding down to zero cells and deadlocking.
     let mut sub_base = Base::default();
     sub_base.arena(Arena {

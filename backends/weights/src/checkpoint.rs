@@ -8,7 +8,7 @@ use proto::checkpoint::RootFile;
 use sha2::Digest as _;
 use tensor::DType;
 
-use crate::adapter::{Adapter, Fusion};
+use crate::adapter::{Adapter, Merge};
 use crate::error::{Error, Result};
 pub use crate::shards::{
     CheckpointFile, FileIdentity, Library, Snapshot, Source, Sources, TensorLocation,
@@ -306,7 +306,7 @@ pub struct Checkpoint {
     /// manifests) so [`Checkpoint::fingerprint`] always covers every actually-read file.
     read_files: Mutex<BTreeSet<PathBuf>>,
     /// The adapter fused into this shard set's tensors ([`Checkpoint::attach`]).
-    adapter: Option<Fusion>,
+    adapter: Option<Merge>,
 }
 
 impl Checkpoint {
@@ -960,7 +960,7 @@ impl Checkpoint {
     }
 
     /// The adapter fused into this shard set, when one is.
-    pub fn adapter(&self) -> Option<&Fusion> {
+    pub fn adapter(&self) -> Option<&Merge> {
         self.adapter.as_ref()
     }
 

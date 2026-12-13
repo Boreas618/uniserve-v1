@@ -185,32 +185,35 @@ struct hlse_sparse_layer_call {
 
     /// EXPERTS: the gate matrix's four-row tiles, whether this stage computes the router product
     /// (`fuse_router`: 1 for fused 4/32-row routing, 0 when the host ran `Gemm`), the router's
-    /// product `[rows, GATE_ROWS]` F32 (`512 + 2 · ED + 1` rounded up to 8), the routing tables,
-    /// the shared expert's activation `[rows, ED]`, the quantized input `[rows, 1280]` and its
-    /// scales `[rows, 160]`.
+    /// product `[rows, GATE_ROWS]` F32 (`512 + 2 · ED + 1` rounded up to 8); the routes as the
+    /// routed experts read them (`gdn/experts.cuh`, `route_choice`): the tokens of each expert
+    /// and the experts' job counter `[512 + 1]` U32 (zeroed by the stage), each expert's tokens
+    /// `[512, 256]` (a token and its slot, its weight), and each choice's expert `[rows · 10]`
+    /// I32, its weight times the expert's output scale `[rows · 10]` F32 and the expert's first
+    /// output scales `[rows · 10, 2]` F32; the shared expert's activation `[rows, ED]`; the
+    /// quantized input `[rows, 1440]` (1280 bytes of E2M1 codes, then 160 E4M3 block scales).
     void *gate_tiles;
     int64_t fuse_router;
     void *logits;
-    void *counts;
-    void *active;
-    void *route_rows;
-    void *route_slots;
-    void *slot_experts;
-    void *slot_indices;
-    void *route_weights;
-    void *route_scales;
+    void *expert_counts;
+    void *expert_lists;
+    void *choice_experts;
+    void *choice_weights;
+    void *choice_scales;
     void *shared_mid;
     void *quantized;
-    void *quantized_scales;
-    /// EXPERTS: the experts' NVFP4 values and scales (`fp4.h`), the products' intermediates
-    /// and the routed outputs `[rows · 10, 2560]` F32.
+    /// EXPERTS: the experts' NVFP4 values and block scales in the routed experts' layout
+    /// (`gdn/experts.cuh`), their output scales (`first_scales` `[512, 2]` F32 the gate's and
+    /// the up rows' and then the input's and the intermediate's global scales, `second_scales`
+    /// `[512]` F32 the second product's), and the routed outputs `[rows · 10 · parts, 2560]` F32,
+    /// a slot a choice and part, already weighted (`parts` the experts' parts when `rows <= 16`,
+    /// else 1). COMBINE: the routed outputs.
     void *up_gate;
     void *up_gate_scales;
     void *down;
     void *down_scales;
     void *first_scales;
     void *second_scales;
-    void *expert_partials;
     void *routed;
 
     /// COMBINE: the shared expert's down projection `[2560, ED]` and the block output
@@ -333,41 +336,36 @@ HLSE_SPARSE_ASSERT_SLOT(ranks, 85);
 HLSE_SPARSE_ASSERT_SLOT(gate_tiles, 86);
 HLSE_SPARSE_ASSERT_SLOT(fuse_router, 87);
 HLSE_SPARSE_ASSERT_SLOT(logits, 88);
-HLSE_SPARSE_ASSERT_SLOT(counts, 89);
-HLSE_SPARSE_ASSERT_SLOT(active, 90);
-HLSE_SPARSE_ASSERT_SLOT(route_rows, 91);
-HLSE_SPARSE_ASSERT_SLOT(route_slots, 92);
-HLSE_SPARSE_ASSERT_SLOT(slot_experts, 93);
-HLSE_SPARSE_ASSERT_SLOT(slot_indices, 94);
-HLSE_SPARSE_ASSERT_SLOT(route_weights, 95);
-HLSE_SPARSE_ASSERT_SLOT(route_scales, 96);
-HLSE_SPARSE_ASSERT_SLOT(shared_mid, 97);
-HLSE_SPARSE_ASSERT_SLOT(quantized, 98);
-HLSE_SPARSE_ASSERT_SLOT(quantized_scales, 99);
-HLSE_SPARSE_ASSERT_SLOT(up_gate, 100);
-HLSE_SPARSE_ASSERT_SLOT(up_gate_scales, 101);
-HLSE_SPARSE_ASSERT_SLOT(down, 102);
-HLSE_SPARSE_ASSERT_SLOT(down_scales, 103);
-HLSE_SPARSE_ASSERT_SLOT(first_scales, 104);
-HLSE_SPARSE_ASSERT_SLOT(second_scales, 105);
-HLSE_SPARSE_ASSERT_SLOT(expert_partials, 106);
-HLSE_SPARSE_ASSERT_SLOT(routed, 107);
-HLSE_SPARSE_ASSERT_SLOT(shared_down, 108);
-HLSE_SPARSE_ASSERT_SLOT(combined, 109);
-HLSE_SPARSE_ASSERT_SLOT(pack_source, 110);
-HLSE_SPARSE_ASSERT_SLOT(pack_scales, 111);
-HLSE_SPARSE_ASSERT_SLOT(pack_output, 112);
-HLSE_SPARSE_ASSERT_SLOT(pack_output_scales, 113);
-HLSE_SPARSE_ASSERT_SLOT(pack_tiles, 114);
-HLSE_SPARSE_ASSERT_SLOT(pack_input_scale, 115);
-HLSE_SPARSE_ASSERT_SLOT(pack_intermediate_scale, 116);
-HLSE_SPARSE_ASSERT_SLOT(pack_rows, 117);
-HLSE_SPARSE_ASSERT_SLOT(pack_columns, 118);
-HLSE_SPARSE_ASSERT_SLOT(ring_override, 119);
-HLSE_SPARSE_ASSERT_SLOT(error, 120);
+HLSE_SPARSE_ASSERT_SLOT(expert_counts, 89);
+HLSE_SPARSE_ASSERT_SLOT(expert_lists, 90);
+HLSE_SPARSE_ASSERT_SLOT(choice_experts, 91);
+HLSE_SPARSE_ASSERT_SLOT(choice_weights, 92);
+HLSE_SPARSE_ASSERT_SLOT(choice_scales, 93);
+HLSE_SPARSE_ASSERT_SLOT(shared_mid, 94);
+HLSE_SPARSE_ASSERT_SLOT(quantized, 95);
+HLSE_SPARSE_ASSERT_SLOT(up_gate, 96);
+HLSE_SPARSE_ASSERT_SLOT(up_gate_scales, 97);
+HLSE_SPARSE_ASSERT_SLOT(down, 98);
+HLSE_SPARSE_ASSERT_SLOT(down_scales, 99);
+HLSE_SPARSE_ASSERT_SLOT(first_scales, 100);
+HLSE_SPARSE_ASSERT_SLOT(second_scales, 101);
+HLSE_SPARSE_ASSERT_SLOT(routed, 102);
+HLSE_SPARSE_ASSERT_SLOT(shared_down, 103);
+HLSE_SPARSE_ASSERT_SLOT(combined, 104);
+HLSE_SPARSE_ASSERT_SLOT(pack_source, 105);
+HLSE_SPARSE_ASSERT_SLOT(pack_scales, 106);
+HLSE_SPARSE_ASSERT_SLOT(pack_output, 107);
+HLSE_SPARSE_ASSERT_SLOT(pack_output_scales, 108);
+HLSE_SPARSE_ASSERT_SLOT(pack_tiles, 109);
+HLSE_SPARSE_ASSERT_SLOT(pack_input_scale, 110);
+HLSE_SPARSE_ASSERT_SLOT(pack_intermediate_scale, 111);
+HLSE_SPARSE_ASSERT_SLOT(pack_rows, 112);
+HLSE_SPARSE_ASSERT_SLOT(pack_columns, 113);
+HLSE_SPARSE_ASSERT_SLOT(ring_override, 114);
+HLSE_SPARSE_ASSERT_SLOT(error, 115);
 
 #undef HLSE_SPARSE_ASSERT_SLOT
 
 static_assert(HLSE_SPARSE_COMBINE == 12, "hlse_sparse_layer_stage enum must stay contiguous 1..=12");
-static_assert(sizeof(hlse_sparse_layer_call) == 120 * 8 + HLSE_MESSAGE,
+static_assert(sizeof(hlse_sparse_layer_call) == 115 * 8 + HLSE_MESSAGE,
     "the package's packing of hlse_sparse_layer_call");

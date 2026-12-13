@@ -31,7 +31,7 @@ pub(crate) type Reader = Arc<dyn Fn() -> BoxFuture<'static, Vec<Event>> + Send +
 
 /// Where a process that recorded spans runs, as the reader that gathered them knows it.
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Place<'a> {
+pub(crate) struct SpanOrigin<'a> {
     /// The replica whose engine recorded them.
     pub(crate) replica: Option<usize>,
     /// The epoch that engine executes, which qualifies its batch ids.
@@ -42,7 +42,7 @@ pub(crate) struct Place<'a> {
 
 /// The event of `span`, which a process at `place` recorded, under configuration revision
 /// `revision`. Its time is the span's start.
-pub(crate) fn event(span: &Span, place: Place<'_>, revision: u64) -> Event {
+pub(crate) fn event(span: &Span, place: SpanOrigin<'_>, revision: u64) -> Event {
     let mut labels = Labels::new();
     labels.insert("process".to_owned(), span.process.name().to_owned());
     if let Some(replica) = place.replica {
@@ -181,7 +181,7 @@ mod tests {
                 1_000,
             )
         };
-        let place = Place {
+        let place = SpanOrigin {
             replica: Some(2),
             epoch: Some(7),
             host: None,
@@ -205,9 +205,9 @@ mod tests {
             bytes: Some(4096),
             ..span(Process::Storage, Label::None, stage("handoff"), 2_000)
         };
-        let place = Place {
+        let place = SpanOrigin {
             host: Some("node-1"),
-            ..Place::default()
+            ..SpanOrigin::default()
         };
         let event = super::event(&handoff, place, 5);
         assert_eq!(event.labels.get("host").map(String::as_str), Some("node-1"));
@@ -228,7 +228,7 @@ mod tests {
             ..span(Process::Storage, Label::None, stage(stage_name), 3_000)
         };
         let field = |span: &Span, key: &str| {
-            let event = super::event(span, Place::default(), 1);
+            let event = super::event(span, SpanOrigin::default(), 1);
             event
                 .fields
                 .get(key)
@@ -300,7 +300,7 @@ mod tests {
                 ..at(Process::Worker, worker, stage("launch"), 400)
             },
         ];
-        let place = Place {
+        let place = SpanOrigin {
             replica: Some(0),
             epoch: Some(3),
             host: None,

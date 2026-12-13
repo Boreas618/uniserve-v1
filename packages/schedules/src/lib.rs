@@ -3,7 +3,7 @@
 //! All twelve built-in and optional scheduling policies live here as modules and can be registered
 //! standalone or statically combined at zero runtime cost via [`SchedClass`] and [`Compose`]:
 //!
-//! - [`class`]: [`SchedClass`] trait, [`Compose<A, B>`] combinator, and [`Placement`] result.
+//! - [`class`]: [`SchedClass`] trait, [`Compose<A, B>`] combinator, and [`AdmissionDecision`] result.
 //! - [`arrival`]: built-in FCFS schedule with decode/prefill alternation and round-robin placement.
 //! - [`shortest_first`]: shortest-remaining-pending-tokens admission and preemption.
 //! - [`priority`]: strict priority, least-service fairness, and arrival ordering.
@@ -37,10 +37,10 @@ mod roles;
 pub mod shortest_first;
 pub mod speculation;
 
-pub use arrival::Arrival;
+pub use arrival::Fcfs;
 pub use cache_aware::CacheAware;
 pub use chunked_prefill::ChunkedPrefill;
-pub use class::{Compose, Placement, SchedClass};
+pub use class::{AdmissionDecision, Compose, SchedClass};
 pub use deadline::Deadline;
 pub use disaggregation::DemandSplit;
 pub use hierarchical::{Division, Hierarchical};

@@ -96,6 +96,22 @@ impl Places {
         self.0.values().copied().fold(0u64, u64::saturating_add)
     }
 
+    /// Converts into core's verified [`hlse_core::serving::PagePlaces`].
+    pub(in crate::scheduler) fn to_page_places(&self) -> hlse_core::serving::PagePlaces {
+        hlse_core::serving::PagePlaces {
+            entries: self.0.iter().map(|(&size, &pages)| (size, pages)).collect(),
+        }
+    }
+
+    /// Reconstructs from core's verified [`hlse_core::serving::PagePlaces`].
+    pub(in crate::scheduler) fn from_page_places(places: &hlse_core::serving::PagePlaces) -> Self {
+        let mut out = Self::default();
+        for &(size, pages) in &places.entries {
+            out.add(size, pages);
+        }
+        out
+    }
+
     /// Whether these places hold at least `need`'s pages of every size `need` counts.
     pub(in crate::scheduler) fn covers(&self, need: &Places) -> bool {
         need.0.iter().all(|(size, &pages)| self.get(size) >= pages)

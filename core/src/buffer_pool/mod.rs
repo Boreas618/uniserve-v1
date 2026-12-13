@@ -56,7 +56,6 @@ pub use machine::{Input, Output, PoolView, SpanEvent};
 pub use pages::Reply;
 pub use sessions::Reserved;
 
-use std::time::Duration;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
@@ -406,6 +405,7 @@ impl BufferPool {
             reveal(immutable_partners_wf);
             reveal(trial_keys_wf);
             reveal(non_paged_keys_wf);
+            reveal(free_blocks_wf);
             reveal(extents_unheld_sound);
             // No lend is transferred yet.
             lends::lemma_transfers_wf_empty(res.handoffs.borrows.dom_spec(), res.topology.sessions.dom_spec());
@@ -417,8 +417,7 @@ impl BufferPool {
     }
 
     /// Bounds every task that starts from now on by `transfer_ns` and `put_ns` in nanoseconds.
-    #[cfg(any(verus_keep_ghost, test, feature = "verification"))]
-    pub fn set_deadlines_ns(&mut self, transfer_ns: u64, put_ns: u64)
+    pub(crate) fn set_deadlines_ns(&mut self, transfer_ns: u64, put_ns: u64)
         requires
             old(self).inv(),
         ensures
@@ -453,16 +452,6 @@ impl BufferPool {
 }
 
 } // verus!
-
-impl BufferPool {
-    /// Bounds every task that starts from now on by the `transfer` and `put` deadlines; a task
-    /// that is already running keeps its deadline.
-    pub fn set_deadlines(&mut self, transfer: Duration, put: Duration) {
-        let transfer_ns = u64::try_from(transfer.as_nanos()).unwrap_or(u64::MAX);
-        let put_ns = u64::try_from(put.as_nanos()).unwrap_or(u64::MAX);
-        self.workload.limits = (transfer_ns, put_ns);
-    }
-}
 
 #[cfg(test)]
 mod tests;

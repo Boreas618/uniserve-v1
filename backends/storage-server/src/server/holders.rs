@@ -26,14 +26,14 @@ use hlse_core::device_storage::DeploymentId;
 /// process whose allocation it is.
 #[derive(Debug, Default)]
 pub(super) struct SegmentIndex {
-    segments: BTreeMap<(DeploymentId, Segment), Held>,
+    segments: BTreeMap<(DeploymentId, Segment), SegmentRefs>,
 }
 
 /// The storages of one segment: how many the ledger holds, and for each epoch how many of them
 /// it holds. Counts rather than sets, so that one storage's contribution leaves without
 /// disturbing another's.
 #[derive(Debug, Default)]
-struct Held {
+struct SegmentRefs {
     storages: usize,
     epochs: BTreeMap<u64, usize>,
 }

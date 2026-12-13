@@ -10,7 +10,7 @@ use super::load::{Loaded, LoadedRank};
 use super::model::member_order;
 use crate::runner::step;
 use crate::storage::pool::CacheLayout;
-use crate::storage::pool::layout::{Class as ArenaClass, Part};
+use crate::storage::pool::layout::Class as ArenaClass;
 
 /// The session's numbers of the deployment's worker groups `groups` and each scheduler's groups,
 /// for `data_parallel` schedulers: the groups that serve requests in the order the schedulers
@@ -149,11 +149,11 @@ pub(crate) fn layout(launch: &EngineArgs, ranks: &[LoadedRank]) -> Result<Open> 
 ///   epoch). A unit's bytes are summed over the ranks of the group that hold a part of it: its
 ///   tensor ranks, pipeline stages or sequence members, each a part of the same size.
 /// - **Host KV regions.** When the deployment keeps a host tier (`kv_cache_config.host_tier` with
-///   `prefix_caching`), per context class whose page bytes carry its whole content (no field of
-///   it stored in E4M3, whose scales lie beside the pages), the host region of its blocks
-///   ([`host_kv`]), the deployment's on the host, shared by every scheduler and by the ranks of
-///   one index of every group: a unit is one block, its pages on one rank back to back in a part,
-///   and its parts are the ranks of a group. Its units are sized by [`host_blocks`].
+///   `prefix_caching`), per context class, the host region of its blocks ([`host_kv`]), the
+///   deployment's on the host, shared by every scheduler and by the ranks of one index of every
+///   group: a unit is one block whole on one rank in a part (its pages back to back, then the
+///   scales of the fields it stores in E4M3, `CacheLayout`'s `Class::host_bytes`), and its parts
+///   are the ranks of a group. Its units are sized by [`host_blocks`].
 /// - **Classes**, in the numbering the worker uses: the model's context `c` is class `c`, its pages
 ///   placed in the arena (an appended context's a block of positions each, an overwritten
 ///   context's its live value and checkpoints) and a host copy of a block one unit of its host
@@ -187,17 +187,14 @@ pub fn text_layout(
         u8::try_from(regions.len()).context("more regions than a session numbers")
     };
 
-    // Per class with host copies, the host region of its blocks; `None` for a class without.
+    // Per class, the host region of its blocks when the deployment keeps a host tier; `None`
+    // for every class of a deployment that keeps none.
     let kv = &config.kv_cache;
     let host_regions: Vec<Option<u8>> = if kv.host_tier && kv.prefix_caching {
         let arenas = schedulers.len() as u64;
         let sized = host_blocks(cache, u64::from(units) * unit, tensor, arenas, kv);
         let mut stated = Vec::with_capacity(sized.len());
         for (class, blocks) in sized.into_iter().enumerate() {
-            let Some(blocks) = blocks else {
-                stated.push(None);
-                continue;
-            };
             stated.push(Some(region_index(&regions)?));
             regions.push(host_kv(cache, class, tensor, blocks)?);
         }
@@ -364,32 +361,33 @@ pub fn text_layout(
     })
 }
 
-/// Whether the host tier keeps copies of the blocks of `class`: a block's pages carry its whole
-/// content. A field stored in E4M3 keeps its scales per page beside the arena's pages, which a
-/// host copy of the pages' bytes would not carry.
-fn host_copied(class: &ArenaClass) -> bool {
-    match class {
-        ArenaClass::Appended(appended) => !appended.parts.iter().any(Part::scaled),
-        ArenaClass::Overwritten(_) => true,
-    }
-}
-
-/// The bytes one block of `class` takes on one rank: its pages back to back, which a unit of its
-/// host region holds.
-fn block_bytes(class: &ArenaClass) -> u64 {
-    class.pages().iter().map(|(bytes, _)| bytes).sum()
-}
-
 /// The units of each class's host region for a cache laid out as `cache`, whose arena takes
 /// `arena_bytes` on one rank, split over `tensor` ranks, served by `arenas` schedulers each of an
-/// arena of its own, by the deployment's `kv` options; `None` for a class whose blocks have no
-/// host copy ([`host_copied`]). The classes with host copies share the host tier evenly, each in
-/// its own blocks:
+/// arena of its own, by the deployment's `kv` options. A unit holds a block's host copy on one
+/// rank (`Class::host_bytes`).
 ///
-/// - `host_gib` states the tier's bytes on the host: a class takes its share of them over the
-///   bytes its block takes on every rank of a group;
-/// - otherwise `host_ratio` times the deployment's device cache: a class takes its share of the
-///   blocks of it every scheduler's arena would hold if it held that class's blocks alone.
+/// The tier holds cached prefixes, and a prefix is a hit only as deep as every class holds its
+/// blocks of it, so the tier is split by what a prefix takes of each class. Over a period of
+/// `lcm(positions, checkpoint_interval)` positions of a prefix ([`period_blocks`]), an appended
+/// class stores exactly a block every `positions` positions, and an overwritten class at most one
+/// checkpoint: a step writes a request's recurrent state after the last whole block it crosses,
+/// the allocator keeps it where the position is a multiple of `checkpoint_interval`, and the tier
+/// stores only a full block, so the checkpoints a prefix stores lie where a block ends on a
+/// multiple of the interval, one at each such position when the prefill's steps end at every one
+/// and fewer when they span several. A class's units are the periods the tier holds times its
+/// blocks of a period, so the appended classes hold the same prefixes and the overwritten classes
+/// have room for every checkpoint those prefixes can store, which never limits how deep a prefix
+/// hits:
+///
+/// - `host_gib` states the tier's bytes on the host: the periods they hold, a period taking every
+///   class's blocks of it on every rank of a group;
+/// - otherwise `host_ratio` times the periods of every scheduler's arena, which holds every
+///   class's blocks on one rank.
+///
+/// The checkpoint interval is the epoch's as it starts: a later change of it, which takes effect
+/// at a step, keeps the regions the epoch opened. The checkpoint a request keeps where its prompt
+/// ends, when that position is no multiple of the interval, is one per prefix rather than per
+/// period, and takes the place of another block of its class as the tier evicts.
 ///
 /// Every class takes at least one block. The size is kept as the options state it: the host's
 /// Storage Server admits each part of a region whole as a rank takes it, against the host memory
@@ -402,30 +400,57 @@ fn host_blocks(
     tensor: u64,
     arenas: u64,
     kv: &KvCacheConfig,
-) -> Vec<Option<u32>> {
-    let copied: Vec<Option<u64>> = cache
+) -> Vec<u32> {
+    let blocks = period_blocks(cache, kv.checkpoint_interval.get());
+    // Each class: its blocks of a period and the bytes one host copy takes on one rank.
+    let copied: Vec<(u64, u64)> = cache
         .classes
         .iter()
-        .map(|class| host_copied(class).then(|| block_bytes(class).max(1)))
+        .zip(blocks)
+        .map(|(class, blocks)| (blocks, class.host_bytes().max(1)))
         .collect();
-    let shares = copied.iter().flatten().count().max(1) as u64;
+    // The bytes one period of a prefix takes on one rank, across every class.
+    let period_bytes: u128 = copied
+        .iter()
+        .map(|&(blocks, bytes)| u128::from(blocks) * u128::from(bytes))
+        .sum::<u128>()
+        .max(1);
 
     copied
         .iter()
-        .map(|bytes| {
-            bytes.map(|bytes| {
-                let blocks = match kv.host_gib {
-                    Some(gib) => {
-                        let unit = bytes.saturating_mul(tensor).saturating_mul(shares);
-                        gib.get().saturating_mul(1 << 30) / unit
-                    }
-                    None => {
-                        let device = (arena_bytes / bytes).saturating_mul(arenas);
-                        (device as f64 * kv.host_ratio / shares as f64) as u64
-                    }
-                };
-                u32::try_from(blocks.max(1)).unwrap_or(u32::MAX)
-            })
+        .map(|&(blocks, _)| {
+            let units = match kv.host_gib {
+                Some(gib) => {
+                    let tier = u128::from(gib.get()) << 30;
+                    tier * u128::from(blocks) / (period_bytes * u128::from(tensor))
+                }
+                None => {
+                    let periods = arena_bytes as f64 * arenas as f64 / period_bytes as f64
+                        * kv.host_ratio;
+                    (periods * blocks as f64) as u128
+                }
+            };
+            u32::try_from(units.max(1)).unwrap_or(u32::MAX)
+        })
+        .collect()
+}
+
+/// Each class's blocks of a period of a prefix in which every class of `cache` stores whole
+/// blocks, when the scheduler keeps a recurrent state every `interval` positions: the period is
+/// `lcm(positions, interval)` positions, of which an appended class stores a block every
+/// `positions` positions and an overwritten class the one checkpoint at the period's end, the
+/// first position that both ends a block and is a multiple of the interval.
+fn period_blocks(cache: &CacheLayout, interval: u32) -> Vec<u64> {
+    let positions = u64::from(cache.positions.max(1));
+    let interval = u64::from(interval.max(1));
+    let period = positions / crate::storage::allocation::gcd_u64(positions, interval) * interval;
+
+    cache
+        .classes
+        .iter()
+        .map(|class| match class {
+            ArenaClass::Appended(_) => period / positions,
+            ArenaClass::Overwritten(_) => 1,
         })
         .collect()
 }
@@ -465,13 +490,13 @@ pub(super) fn host_kv(
     digest.number(tensor);
     let name = format!("host kv {class} {}", short(&digest.finish()));
 
-    let bytes = block_bytes(layout).max(1);
+    let bytes = layout.host_bytes().max(1);
     Ok(Region {
         space: name.clone(),
         name,
         tier: Medium::Host,
         unit_bytes: bytes * tensor,
-        // Each rank's pages of a block lie in the part of its index in its group.
+        // Each rank's host copy of a block lies in the part of its index in its group.
         part_bytes: bytes,
         reserved: 0,
         units: blocks,

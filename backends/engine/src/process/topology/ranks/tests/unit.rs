@@ -967,3 +967,115 @@ mod communicator_consensus_unit {
         }
     }
 }
+
+mod bounded_rank_failure_unit {
+    use std::path::PathBuf;
+
+    use proto::request::wire::{EngineState, FromEngine, State, from_engine};
+    use service::Connection;
+
+    use crate::parallel::HostGroup;
+    use crate::process::topology::ranks::load::{SelectionRoots, share_selections};
+    use crate::process::topology::ranks::{SIBLING_ABORT_MSG, summarize_rank_failures};
+
+    #[test]
+    fn rank_failure_summary_prefers_root_cause_and_stays_o1_across_many_ranks() {
+        let mut failures = Vec::new();
+        for rank in 0u32..256 {
+            let message = if rank == 73 {
+                "CUDA_ERROR_OUT_OF_MEMORY while loading expert slab".to_owned()
+            } else {
+                format!("{SIBLING_ABORT_MSG} (waiting on rank 73)")
+            };
+            failures.push((rank, message));
+        }
+
+        let summary = summarize_rank_failures("opening the ranks failed", &failures)
+            .expect("non-empty failures must summarize");
+        assert!(
+            summary.contains("opening the ranks failed: rank 73: CUDA_ERROR_OUT_OF_MEMORY"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("(+ 255 other failed rank(s))"),
+            "{summary}"
+        );
+        assert!(summary.len() < 512, "summary must stay O(1): {summary}");
+
+        let (mut engine, mut daemon) = Connection::pair().unwrap();
+        engine
+            .deliver(&FromEngine {
+                kind: Some(from_engine::Kind::State(State {
+                    state: EngineState::Failed as i32,
+                    error: summary.clone(),
+                    ..Default::default()
+                })),
+            })
+            .unwrap();
+        let Some(from_engine::Kind::State(state)) = daemon.recv_next::<FromEngine>().unwrap().kind
+        else {
+            panic!("daemon must receive failed state");
+        };
+        assert_eq!(state.error, summary);
+    }
+
+    #[test]
+    fn selection_root_mismatch_stays_o1_with_many_members_and_read_only_roots() {
+        let dir0 = tempfile::tempdir().unwrap();
+        let dir1 = tempfile::tempdir().unwrap();
+        let many_ro: Vec<PathBuf> = (0..512)
+            .map(|i| PathBuf::from(format!("/mnt/shared/selection-cache/ro-layer-{i:04}")))
+            .collect();
+        let members = HostGroup::local(8).unwrap();
+        let outcomes: Vec<Result<(), String>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = members
+                .into_iter()
+                .map(|host| {
+                    let writable = if host.rank() == 0 {
+                        dir0.path().to_path_buf()
+                    } else {
+                        dir1.path().to_path_buf()
+                    };
+                    let ro = many_ro.clone();
+                    scope.spawn(move || {
+                        let own = SelectionRoots {
+                            host: format!("node-{}", host.rank()),
+                            process: 1000 + host.rank() as u32,
+                            roots: Some((ro, writable)),
+                        };
+                        share_selections(&host, own).map_err(|err| format!("{err:#}"))
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        let err = outcomes[0]
+            .as_ref()
+            .expect_err("disagreeing writable roots across processes must fail");
+        assert!(err.contains("7 of 8 member(s) disagree"), "{err}");
+        assert!(err.contains("512 read-only root(s)"), "{err}");
+        assert!(err.contains("first mismatch is member 1"), "{err}");
+        assert!(
+            !err.contains("ro-layer-0000"),
+            "error must not expand unbounded read-only root vectors: {err}"
+        );
+        assert!(err.len() < 1024, "error must stay O(1): {err}");
+
+        let (mut engine, mut daemon) = Connection::pair().unwrap();
+        engine
+            .deliver(&FromEngine {
+                kind: Some(from_engine::Kind::State(State {
+                    state: EngineState::Failed as i32,
+                    error: err.clone(),
+                    ..Default::default()
+                })),
+            })
+            .unwrap();
+        let Some(from_engine::Kind::State(state)) = daemon.recv_next::<FromEngine>().unwrap().kind
+        else {
+            panic!("daemon must receive failed state");
+        };
+        assert_eq!(state.error, *err);
+    }
+}

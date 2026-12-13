@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
-use builder::{Cache, Key, Record};
+use builder::{BuildRecord, Cache, Key};
 
 /// The role a process of the test plays, when it is one the test started.
 const ROLE: &str = "HLSE_CACHE_TEST_ROLE";
@@ -43,8 +43,8 @@ fn keys() -> Vec<Key> {
         .collect()
 }
 
-fn record() -> Record {
-    Record {
+fn record() -> BuildRecord {
+    BuildRecord {
         source: "cuda build".to_owned(),
         constants: serde_json::json!({"BLOCK": 64}),
         target: "sm_100a".to_owned(),

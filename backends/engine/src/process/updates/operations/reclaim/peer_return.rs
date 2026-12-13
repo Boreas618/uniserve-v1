@@ -48,7 +48,7 @@ pub(super) enum PeerReturn {
     /// (`peer_borrowed == 0`).
     Ready(Option<DualLayout>),
     /// Running requests on a retained borrowing peer (`kv_ro`) still hold borrowed handles, and
-    /// the peer's bound was answered held; callers may defer into Pass 2 (where `kv_ro` compacts via
+    /// no release the peer's bound issued can return them; callers may defer into Pass 2 (where `kv_ro` compacts via
     /// `evacuate_tail`), but must NOT detach while `peer_borrowed > 0`.
     Held,
     /// Writable peer subregion (`kv_rw`) holds borrowed handles at or below its live
@@ -97,12 +97,14 @@ pub(super) fn return_peer_borrowed_segments(
                      target_units: u32,
                      _deadline: Option<Instant>,
                      _yields: bool| {
-        // A peer's return of its tail stores nothing on the host.
+        // A peer's return of its tail stores nothing on the host. Its bound is a reclaim bound,
+        // which has no deadline ([`ReleaseContext::ask_bound`]).
         ctx.ask_bound(
             peer_inbox,
             peer_scheduler,
             peer_region,
             target_units,
+            Arc::from([]),
             Reservations::default(),
         )
     };
@@ -460,11 +462,14 @@ pub(super) fn partial_release_from(
 }
 
 /// The plan a bound of a region's tail follows once the host keeps the tail's unheld blocks: the
-/// first segment it releases, the units it keeps, and the reservations of host units the tail's
+/// first segment it releases, the units it keeps, the published blocks whose pages lie past
+/// those units, which a reclaim bound hands to the scheduler
+/// ([`crate::scheduler::BoundMode::Reclaim`]), and the reservations of host units the tail's
 /// stores take, which end once it is dropped.
 pub(super) struct SavedTail<'a> {
     pub(super) first: usize,
     pub(super) kept: u32,
+    pub(super) blocks: Arc<[storage::Key]>,
     pub(super) reservations: HostReservations<'a>,
 }
 
@@ -483,17 +488,19 @@ pub(super) fn offload_tail_unheld<'a>(
         return Ok(Some(SavedTail {
             first: plan.0,
             kept: plan.1,
+            blocks: Arc::from([]),
             reservations: HostReservations::none(ctx.head),
         }));
     };
     let mut missing = match save_tail(ctx, inbox, candidate, plan.1, tail)? {
-        Ok(reservations) => {
+        Ok((blocks, reservations)) => {
             if ctx.is_cancelled() {
                 return Ok(None);
             }
             return Ok(Some(SavedTail {
                 first: plan.0,
                 kept: plan.1,
+                blocks,
                 reservations,
             }));
         }
@@ -508,13 +515,14 @@ pub(super) fn offload_tail_unheld<'a>(
         let tail = super::inspect_candidate_tail(inbox, candidate, kept)?
             .ok_or_else(|| anyhow::anyhow!("the scheduler did not report its last segment"))?;
         match save_tail(ctx, inbox, candidate, kept, &tail)? {
-            Ok(reservations) => {
+            Ok((blocks, reservations)) => {
                 if ctx.is_cancelled() {
                     return Ok(None);
                 }
                 return Ok(Some(SavedTail {
                     first: last,
                     kept,
+                    blocks,
                     reservations,
                 }));
             }
@@ -532,17 +540,18 @@ pub(super) fn offload_tail_unheld<'a>(
     Ok(None)
 }
 
-/// What [`save_tail`] answers: the reservations the tail's stores take, or the host bytes the
-/// tail lacks.
-type KeptTail<'a> = std::result::Result<HostReservations<'a>, u64>;
+/// What [`save_tail`] answers: the blocks past the bound and the reservations their stores take,
+/// or the host bytes the tail lacks.
+type KeptTail<'a> = std::result::Result<(Arc<[storage::Key]>, HostReservations<'a>), u64>;
 
-/// Keeps on the host the published blocks no request holds whose pages lie past `kept` units of
-/// the region: resolves those pages to their blocks by address, has the scheduler count the host
-/// copies they need ([`crate::scheduler::Message::TailDemand`]), reserves that many units of
-/// switch-time host memory ([`super::host::reserve_switch_host`]) and demotes the unheld blocks
-/// under the reservations. Nothing is demoted before every reservation stands. Returns the
-/// reservations, or the additional host bytes needed, without copying any block, when the host
-/// cannot keep them all.
+/// Keeps on the host the published blocks whose pages lie past `kept` units of the region:
+/// resolves those pages to their blocks by address, has the scheduler count the host copies
+/// they need ([`crate::scheduler::Message::TailDemand`]), reserves that many units of switch-time
+/// host memory ([`super::host::reserve_switch_host`]) and demotes the unheld blocks under the
+/// reservations; the held ones are stored under the same reservations when a yielding bound's
+/// holders give way. Nothing is demoted, and no request gives way, before every reservation
+/// stands. Returns the blocks past `kept` and the reservations, or the additional host bytes
+/// needed, without copying any block, when the host cannot keep them all.
 fn save_tail<'a>(
     ctx: &ReleaseContext<'a>,
     inbox: &Sender<Message>,
@@ -551,7 +560,7 @@ fn save_tail<'a>(
     tail: &crate::scheduler::TailState,
 ) -> Result<KeptTail<'a>> {
     let region = candidate.number;
-    let none = || Ok(Ok(HostReservations::none(ctx.head)));
+    let none = || Ok(Ok((Arc::from([]), HostReservations::none(ctx.head))));
     if ctx.is_cancelled()
         || tail.reach <= kept
         || (tail.past_unowned == 0 && tail.past_running == 0)
@@ -570,6 +579,7 @@ fn save_tail<'a>(
     }
     let blocks: Arc<[storage::protocol::CachedBlock]> =
         ctx.head.cached_blocks(&candidate.name, pages)?.into();
+    let keys: Arc<[storage::Key]> = blocks.iter().map(|block| block.key).collect();
     let demand = ask(std::slice::from_ref(inbox), |reply| {
         Message::TailDemand(Arc::clone(&blocks), true, reply)
     })?
@@ -589,7 +599,7 @@ fn save_tail<'a>(
             reservations.reservations(),
         )?;
     }
-    Ok(Ok(reservations))
+    Ok(Ok((keys, reservations)))
 }
 
 /// Stores on the host the published blocks past `kept` units of the candidate's region that no

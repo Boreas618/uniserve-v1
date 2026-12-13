@@ -306,7 +306,7 @@ fn changed(leader: &Leader, change: impl FnOnce(&mut Config)) -> Config {
 }
 
 async fn apply(leader: &Leader, target: Config) -> Result<Convergence, UpdateError> {
-    let stated = Stated::from_paths(Vec::new());
+    let stated = ExplicitKeys::from_paths(Vec::new());
     let checkpoints = Checkpoints::default();
     Box::pin(leader.apply(target, stated, &checkpoints, false, 2, 2)).await
 }
@@ -1562,7 +1562,7 @@ async fn a_committed_updates_predecessor_answers_its_requests_whose_ends_arrive_
 
 /// A replica whose restart fails (`relaunch_lost`, `recover`, or `recover_with`) transitions
 /// through the single unified restart path and closes its hold with the failure reason instead of
-/// stranding waiting requests indefinitely in `HoldTarget::Holding`.
+/// stranding waiting requests indefinitely in `GateTarget::Holding`.
 #[tokio::test]
 async fn a_failed_replica_restart_closes_the_hold_and_wakes_waiters() {
     let leader = crate::test_support::scripted_leader();
@@ -2294,18 +2294,13 @@ async fn soft_fault_generation_trial_rollback_terminates_emitted_streams_and_res
         .unwrap();
 }
 
-/// When a deployment omits `max_model_len` (`engine.model.max_model_len == 0`, checkpoint default),
-/// `Leader::snapshot_replay_batches` must not set `max_row_tokens = Some(4)` and drop real traffic;
-/// when `max_model_len > 0` is explicit, it enforces `max_model_len + MAX_FOLLOWUP_TOKENS`.
-#[tokio::test]
-async fn snapshot_replay_batches_accepts_real_traffic_when_max_model_len_is_unset() {
-    use proto::replay::{ReplayBatch, ReplayKind, ReplayRow};
-
+/// A leader with no engine, whose replay ring the update path snapshots, with its serving epoch
+/// and the scripted engines its processes link to, which live as long as the caller keeps them.
+fn replay_leader() -> (Leader, Epoch, crate::test_support::Engines) {
     let mut options = crate::test_support::default_config();
     options.checkpoint.served_model_name = Some(crate::test_support::SERVED_MODEL.to_owned());
     let epochs = Arc::new(crate::epoch::Epochs::default());
-    let (_engines, link) =
-        crate::test_support::Engines::link(testkit::process::Refusals::default());
+    let (engines, link) = crate::test_support::Engines::link(testkit::process::Refusals::default());
     let processes = crate::supervision::processes::Processes::new(
         Arc::clone(&epochs),
         "deployment".to_owned(),
@@ -2324,6 +2319,30 @@ async fn snapshot_replay_batches_accepts_real_traffic_when_max_model_len_is_unse
         epochs,
     )
     .expect("leader");
+    (leader, serving, engines)
+}
+
+/// One real prefill row of `tokens` prompt tokens for request `request_id`.
+fn prefill_row(request_id: u64, tokens: u32) -> proto::replay::ReplayRow {
+    proto::replay::ReplayRow {
+        request_id,
+        prefix_tokens: Vec::new(),
+        step_tokens: (0..tokens).map(|t| 100 + t + request_id as u32).collect(),
+        followup_tokens: Vec::new(),
+        seed: Some(request_id),
+        kind: proto::replay::ReplayKind::Prefill,
+        has_multimodal: false,
+    }
+}
+
+/// When a deployment omits `max_model_len` (`engine.model.max_model_len == 0`, checkpoint default),
+/// `Leader::snapshot_replay_batches` must not set `max_row_tokens = Some(4)` and drop real traffic;
+/// when `max_model_len > 0` is explicit, it enforces `max_model_len + MAX_FOLLOWUP_TOKENS`.
+#[tokio::test]
+async fn snapshot_replay_batches_accepts_real_traffic_when_max_model_len_is_unset() {
+    use proto::replay::{ReplayBatch, ReplayKind, ReplayRow};
+
+    let (leader, serving, _engines) = replay_leader();
 
     // Record real multi-row traffic (20-token prompts > 4) into the leader's ReplayBuffer.
     for req_id in 1..=4_u64 {
@@ -2366,8 +2385,8 @@ async fn snapshot_replay_batches_accepts_real_traffic_when_max_model_len_is_unse
             .is_empty(),
         "20-token rows exceed explicit max_model_len (12) + 4 = 16"
     );
-    // 3. A single 16-token row is too few rows to calibrate on: a generation's update waits for
-    //    more and, when none come within the timeout, is refused instead of calibrating on it.
+    // 3. A single 16-token row is what the deployment served within the bound: a generation's
+    //    update verifies on it at once instead of waiting for more concurrent requests.
     leader.replay_buffer().record_request_step(ReplayRow {
         request_id: 99,
         prefix_tokens: Vec::new(),
@@ -2378,15 +2397,18 @@ async fn snapshot_replay_batches_accepts_real_traffic_when_max_model_len_is_unse
         has_multimodal: false,
     });
     leader.replay_buffer().flush();
-    assert!(
-        leader
-            .snapshot_replay_batches(&bounded, ReplayWait::Always)
-            .await
-            .is_err(),
-        "one row is fewer than the sanitizer calibrates on"
-    );
+    let encoded_single = leader
+        .snapshot_replay_batches(&bounded, ReplayWait::Always)
+        .await
+        .expect("a single served row is verified on without a wait");
+    let single_batches: Vec<ReplayBatch> =
+        service::msgpack::decode(&encoded_single).expect("decode single-row batches");
+    assert_eq!(single_batches.len(), 1);
+    assert_eq!(single_batches[0].rows.len(), 1);
+    assert_eq!(single_batches[0].rows[0].request_id, 99);
 
-    // 4. Four concurrent 16-token rows fit max_model_len (12) + 4 and are a batch to calibrate on.
+    // 4. Four concurrent 16-token rows fit max_model_len (12) + 4 and form a full calibration
+    //    batch, which the update takes in place of the single row.
     for req_id in 100..104_u64 {
         leader.replay_buffer().record_request_step(ReplayRow {
             request_id: req_id,
@@ -2406,13 +2428,108 @@ async fn snapshot_replay_batches_accepts_real_traffic_when_max_model_len_is_unse
     let bounded_batches: Vec<ReplayBatch> =
         service::msgpack::decode(&encoded_bounded).expect("decode bounded batches");
     assert_eq!(bounded_batches.len(), 1);
-    assert_eq!(bounded_batches[0].rows.len(), 4);
+    assert_eq!(
+        bounded_batches[0].rows.len(),
+        proto::replay::TARGET_CALIBRATION_ROWS
+    );
     assert!(
         bounded_batches[0]
             .rows
             .iter()
             .all(|row| row.step_tokens.len() == 16)
     );
+}
+
+/// An update whose ring holds batches of fewer concurrent requests than a full calibration batch
+/// does not wait, whatever its form: it calibrates on the newest rows of every request the ring
+/// recorded, which outnumber the widest batch served.
+#[tokio::test]
+async fn an_update_calibrates_on_every_request_served_without_waiting() {
+    use proto::replay::ReplayBatch;
+
+    let (leader, serving, _engines) = replay_leader();
+    let mut engine = serving.engine.clone();
+    // A wait would outlast the test's own timeout below.
+    engine.sanitizer.timeout = Duration::from_secs(600);
+
+    leader
+        .replay_buffer()
+        .record_batch(vec![prefill_row(1, 8), prefill_row(2, 8)]);
+    leader.replay_buffer().record_batch(vec![prefill_row(3, 8)]);
+
+    for wait in [
+        ReplayWait::Always,
+        ReplayWait::WhileServed,
+        ReplayWait::Never,
+    ] {
+        let encoded = tokio::time::timeout(
+            Duration::from_secs(5),
+            leader.snapshot_replay_batches(&engine, wait),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{wait:?}: the update waited although the ring served rows"))
+        .expect("the served rows are verified on");
+        let batches: Vec<ReplayBatch> = service::msgpack::decode(&encoded).expect("decode");
+        assert_eq!(batches.len(), 1, "{wait:?}");
+        let ids: Vec<u64> = batches[0].rows.iter().map(|row| row.request_id).collect();
+        assert_eq!(
+            ids,
+            vec![3, 2, 1],
+            "{wait:?}: every request served, newest first"
+        );
+    }
+}
+
+/// An update whose ring holds no real batch: a generation's update waits for the first real
+/// request and is refused when none arrives; an epoch's update leaves its target uncompared and a
+/// program's takes nothing, neither waiting.
+#[tokio::test]
+async fn an_update_with_no_real_batch_waits_only_in_its_generation_form() {
+    use proto::replay::ReplayBatch;
+
+    let (leader, serving, _engines) = replay_leader();
+    let mut engine = serving.engine.clone();
+    engine.sanitizer.timeout = Duration::from_millis(50);
+
+    for wait in [ReplayWait::WhileServed, ReplayWait::Never] {
+        let encoded = leader
+            .snapshot_replay_batches(&engine, wait)
+            .await
+            .expect("no wait, no refusal");
+        assert!(encoded.is_empty(), "{wait:?}");
+    }
+
+    let refused = leader
+        .snapshot_replay_batches(&engine, ReplayWait::Always)
+        .await
+        .expect_err("no real request arrived within the timeout");
+    let refused = refused.to_string();
+    assert!(
+        refused.contains("waiting for a real request"),
+        "the refusal names what it waited for: {refused}"
+    );
+
+    // The first real request recorded during a generation update's wait ends it.
+    engine.sanitizer.timeout = Duration::from_secs(30);
+    let mut traffic = leader.replay_buffer().traffic();
+    let buffer = Arc::clone(leader.replay_buffer());
+    let recorder = tokio::spawn(async move {
+        while *traffic.borrow_and_update()
+            != crate::leader::replay_buffer::TrafficWait::Waiting(Duration::from_secs(30))
+        {
+            traffic.changed().await.expect("the ring lives");
+        }
+        buffer.record_request_step(prefill_row(7, 8));
+    });
+    let encoded = leader
+        .snapshot_replay_batches(&engine, ReplayWait::Always)
+        .await
+        .expect("the first real request arrived during the wait");
+    recorder.await.expect("the recorder ran");
+    let batches: Vec<ReplayBatch> = service::msgpack::decode(&encoded).expect("decode");
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].rows.len(), 1);
+    assert_eq!(batches[0].rows[0].request_id, 7);
 }
 
 /// Scripted multi-replica policy used by post-program-swap live handoff tests.
@@ -3704,7 +3821,7 @@ async fn program_swap_back_to_back_aborts_stale_route_and_never_reorders_set_tra
 /// 3. daemon `exec` `RequestEvents::checkpoint()` encodes the updated `transfer` flag.
 #[tokio::test(flavor = "multi_thread")]
 async fn program_swap_syncs_wal_transfer_for_drain_continuation_and_checkpoint() {
-    use crate::engine::hold::HoldTarget;
+    use crate::engine::hold::GateTarget;
 
     // --- Part 1: `2P2D -> Unified` (`keep`) followed by `Drain` submits `transfer == false`. ---
     let policy1 = Arc::new(std::sync::Mutex::new(SwapRoutePolicy::PdSplit {
@@ -3768,7 +3885,7 @@ async fn program_swap_syncs_wal_transfer_for_drain_continuation_and_checkpoint()
     leader1.replicas()[0]
         .next_target(0)
         .hold
-        .set_target(HoldTarget::Engine(Arc::clone(&epoch2_keep.client)));
+        .set_target(GateTarget::Engine(Arc::clone(&epoch2_keep.client)));
     replicas1[0]
         .emit
         .send((
@@ -3898,7 +4015,7 @@ async fn program_swap_syncs_wal_transfer_for_drain_continuation_and_checkpoint()
     leader2.replicas()[0]
         .next_target(0)
         .hold
-        .set_target(HoldTarget::Engine(Arc::clone(&epoch2_handoff.client)));
+        .set_target(GateTarget::Engine(Arc::clone(&epoch2_handoff.client)));
     replicas2[0]
         .emit
         .send((

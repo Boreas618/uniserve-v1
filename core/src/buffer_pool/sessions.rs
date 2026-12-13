@@ -167,7 +167,7 @@ fn format_segment_name(segment: Segment) -> String {
 
 impl BufferPool {
     /// Adds a range of a memory space to its free ranges.
-    pub fn grant(&mut self, space: u8, offset: u64, bytes: u64)
+    pub(crate) fn grant(&mut self, space: u8, offset: u64, bytes: u64)
         requires
             old(self).inv(),
         ensures
@@ -333,7 +333,7 @@ impl BufferPool {
     }
 
     /// Takes a range out of a memory space's free ranges.
-    pub fn withdraw(&mut self, space: u8, offset: u64, bytes: u64) -> (ok: bool)
+    pub(crate) fn withdraw(&mut self, space: u8, offset: u64, bytes: u64) -> (ok: bool)
         requires
             old(self).inv(),
         ensures
@@ -722,9 +722,10 @@ impl BufferPool {
         sat_sub_u32(max_end, reserved)
     }
 
-    /// Whether session `client` holds at least one standing lend in `self.handoffs.lends`.
-    pub open(crate) spec fn session_has_lend_spec(&self, client: ClientId) -> bool {
-        exists|o: OwnerId| #[trigger] self.handoffs.lends.dom_spec().contains((client, o))
+    /// Whether session `client` closed its admission (`Request::Admission`): it attaches no owner
+    /// until it opens it again.
+    pub open(crate) spec fn admission_closed_spec(&self, client: ClientId) -> bool {
+        self.topology.admission_closed@.contains(client)
     }
 
     /// Whether session `client` holds at least one live owner in `self.workload.owners` that is not lent.
@@ -734,20 +735,28 @@ impl BufferPool {
             && !self.handoffs.lends.dom_spec().contains((client, o))
     }
 
-    /// Whether open peer session `peer` is an active writer relative to `caller`:
-    /// an older predecessor (`epoch(peer) < epoch(caller)`) that has started lending
-    /// (`session_has_lend_spec`) and has zero remaining unlent owners
-    /// (`!session_has_unlent_owner_spec`) is a passive read-only lender and does not cap `caller`;
-    /// every other open peer (same epoch, canary, rollback, or still-writing predecessor) is an
-    /// active writer (`ActiveWriterCapExact`).
+    /// Whether session `peer` runs no step: its admission is closed (`admission_closed_spec`), so
+    /// it attaches no owner, and every owner it holds is lent (`!session_has_unlent_owner_spec`),
+    /// so none of its owners grows. A session's steps are placed by the lessee's allocator, which
+    /// knows only the lessee's mapped units, so a session that may still step must not see the
+    /// region grow past its own mapped units.
+    pub open(crate) spec fn session_passive_spec(&self, peer: ClientId) -> bool {
+        &&& self.admission_closed_spec(peer)
+        &&& !self.session_has_unlent_owner_spec(peer)
+    }
+
+    /// Whether open peer session `peer` is an active writer relative to `caller`: an older
+    /// predecessor (`epoch(peer) < epoch(caller)`) that runs no step (`session_passive_spec`)
+    /// does not cap `caller`; every other open peer (same epoch, a newer epoch, or a predecessor
+    /// that may still step: one whose admission is open, or that holds an owner it has not lent)
+    /// is an active writer (`ActiveWriterCapExact`).
     pub open(crate) spec fn peer_active_writer_spec(&self, caller: ClientId, peer: ClientId) -> bool {
         &&& peer != caller
         &&& self.topology.sessions.dom_spec().contains(caller)
         &&& self.topology.sessions.dom_spec().contains(peer)
         &&& !(
             self.topology.sessions.map_view()[peer] < self.topology.sessions.map_view()[caller]
-            && self.session_has_lend_spec(peer)
-            && !self.session_has_unlent_owner_spec(peer)
+            && self.session_passive_spec(peer)
         )
     }
 
@@ -788,41 +797,14 @@ impl BufferPool {
         }
     }
 
-    /// Whether session `client` holds at least one standing lend.
-    pub(crate) fn session_has_lend(&self, client: ClientId) -> (res: bool)
+    /// Whether session `client` runs no step ([`Self::session_passive_spec`]).
+    pub(crate) fn session_passive(&self, client: ClientId) -> (res: bool)
         requires
             self.inv(),
         ensures
-            res == self.session_has_lend_spec(client),
+            res == self.session_passive_spec(client),
     {
-        let mut i: usize = 0;
-        while i < self.handoffs.lends.len()
-            invariant
-                self.inv(),
-                0 <= i <= self.handoffs.lends.keys_spec().len(),
-                forall|j: int| 0 <= j < i ==> (#[trigger] self.handoffs.lends.keys_spec()[j]).0 != client,
-            decreases self.handoffs.lends.keys_spec().len() - i,
-        {
-            let key = *self.handoffs.lends.key_at(i);
-            if key.0 == client {
-                proof {
-                    assert(self.handoffs.lends.dom_spec().contains((client, key.1)));
-                }
-                return true;
-            }
-            i = i + 1;
-        }
-        proof {
-            assert forall|o: OwnerId| !#[trigger] self.handoffs.lends.dom_spec().contains((client, o)) by {
-                if self.handoffs.lends.dom_spec().contains((client, o)) {
-                    let j = choose|j: int|
-                        0 <= j < self.handoffs.lends.keys_spec().len()
-                            && self.handoffs.lends.keys_spec()[j] == (client, o);
-                    assert(self.handoffs.lends.keys_spec()[j].0 == client);
-                }
-            };
-        }
-        false
+        self.topology.admission_closed_contains(client) && !self.session_has_unlent_owner(client)
     }
 
     /// Whether session `client` holds at least one live owner that is not lent.
@@ -889,10 +871,7 @@ impl BufferPool {
         }
         let caller_epoch = *self.topology.sessions.val_at(caller_idx);
         let peer_epoch = *self.topology.sessions.val_at(peer_idx);
-        if peer_epoch < caller_epoch
-            && self.session_has_lend(peer)
-            && !self.session_has_unlent_owner(peer)
-        {
+        if peer_epoch < caller_epoch && self.session_passive(peer) {
             return false;
         }
         true
@@ -1288,7 +1267,7 @@ impl BufferPool {
     /// epoch `by_epoch` raises `self.topology.mapped` only for the open sessions of that epoch;
     /// a grant on behalf of no epoch (`None`) raises it for every open session. Peers whose cap
     /// rose are notified (`Output::RegionCapLifted`).
-    pub fn grant_segments(
+    pub(crate) fn grant_segments(
         &mut self,
         region: u8,
         first: u32,
@@ -1369,7 +1348,7 @@ impl BufferPool {
     /// open sessions of `by_epoch` to at most the withdrawn segment's starting unit. A withdrawal on
     /// behalf of no epoch (`None`, the server reclaiming an entry nothing live holds) first shrinks a
     /// device region no session names to the withdrawn entry and closes it once it holds no unit.
-    pub fn withdraw_segment(
+    pub(crate) fn withdraw_segment(
         &mut self,
         region: u8,
         segment: Segment,
@@ -1500,8 +1479,7 @@ impl BufferPool {
                                     let peer_epoch = *self.topology.sessions.val_at(sidx);
                                     let active = peer_epoch != caller_epoch
                                         && !(peer_epoch < caller_epoch
-                                            && self.session_has_lend(peer)
-                                            && !self.session_has_unlent_owner(peer));
+                                            && self.session_passive(peer));
                                     if active {
                                         let eff = if raw_units < table_mapped {
                                             raw_units
@@ -1744,6 +1722,22 @@ impl BufferPool {
             self.topology.regions[region as usize].units()
         } else {
             0
+        }
+    }
+
+    /// The active unit count of host-tier region `region` while it is present and not retired;
+    /// `None` for device regions, unknown region numbers, or retired host regions.
+    pub fn host_units_of(&self, region: u8) -> Option<u32>
+        requires
+            self.inv(),
+    {
+        if (region as usize) < self.topology.regions.len()
+            && medium_eq(self.topology.regions[region as usize].tier, Medium::Host)
+            && !self.retired(region)
+        {
+            Some(self.topology.regions[region as usize].units())
+        } else {
+            None
         }
     }
 
@@ -2187,7 +2181,8 @@ impl BufferPool {
     ///
     /// The Storage Server asks it of the host regions no session names, oldest first, when new
     /// host storage does not fit what the host admits, and releases a retired region's memory. A session that names a region before it is retired reopens it ([`Self::admit`]).
-    pub fn retire_region(&mut self, region: u8) -> (res: bool)
+    #[cfg(any(verus_keep_ghost, test))]
+    pub(crate) fn retire_region(&mut self, region: u8) -> (res: bool)
         requires
             old(self).inv(),
         ensures
@@ -2205,7 +2200,7 @@ impl BufferPool {
     /// return to quota), advances eviction by up to `budget` entries inline (`usize::MAX` runs
     /// synchronously; smaller budgets drain the remainder through [`Self::step_maintenance`]),
     /// and returns whether the region is already fully retired ([`Self::retired`]).
-    pub fn retire_region_budgeted(&mut self, region: u8, budget: usize) -> (res: bool)
+    pub(crate) fn retire_region_budgeted(&mut self, region: u8, budget: usize) -> (res: bool)
         requires
             old(self).inv(),
         ensures
@@ -2232,7 +2227,7 @@ impl BufferPool {
     /// and per-group host parts so the session may `Store` and `Load` blocks through it without
     /// altering steady-state sessions that already bind a different host region.
     #[verifier::spinoff_prover]
-    pub fn attach_host(
+    pub(crate) fn attach_host(
         &mut self,
         client: ClientId,
         attach: &crate::storage::HostAttachment,
@@ -2678,7 +2673,7 @@ impl BufferPool {
     /// Returns [`Reserved::Granted`] with the reservation's number, or [`Reserved::Short`] with
     /// the free units no reservation holds when they are fewer than `units`; an error when the
     /// session, the region or its binding does not allow a reservation.
-    pub fn reserve_host(&mut self, client: ClientId, region: u8, units: u32) -> (res: Result<Reserved, String>)
+    pub(crate) fn reserve_host(&mut self, client: ClientId, region: u8, units: u32) -> (res: Result<Reserved, String>)
         requires
             old(self).inv(),
         ensures
@@ -2743,7 +2738,7 @@ impl BufferPool {
     /// lacks ([`Self::reserve_host`]) once it admitted their host memory. Returns the units the
     /// region grew by, fewer than `units` when its address range ends first; none for a region
     /// that is not an open host region the session's classes bind.
-    pub fn grow_host(&mut self, client: ClientId, region: u8, units: u32) -> (res: u32)
+    pub(crate) fn grow_host(&mut self, client: ClientId, region: u8, units: u32) -> (res: u32)
         requires
             old(self).inv(),
         ensures
@@ -2768,7 +2763,7 @@ impl BufferPool {
     /// Ends reservation `reservation` of session `client` ([`Region::end_reservation`]): the
     /// units it still holds return to the free units no reservation holds. Returns them, `None`
     /// when no region holds such a reservation (it ended already, with its session or region).
-    pub fn end_reservation(&mut self, client: ClientId, reservation: u64) -> (res: Option<u32>)
+    pub(crate) fn end_reservation(&mut self, client: ClientId, reservation: u64) -> (res: Option<u32>)
         requires
             old(self).inv(),
         ensures
@@ -2847,7 +2842,8 @@ impl BufferPool {
     /// Returns `(retired, unnamed)`: `unnamed` is `true` when no open session names `region` any
     /// longer; `retired` is `true` when the region is closed with zero live blocks so its host
     /// parts can be released at once.
-    pub fn detach_host(&mut self, client: ClientId, region: u8) -> (res: (bool, bool))
+    #[cfg(any(verus_keep_ghost, test))]
+    pub(crate) fn detach_host(&mut self, client: ClientId, region: u8) -> (res: (bool, bool))
         requires
             old(self).inv(),
         ensures
@@ -2863,7 +2859,7 @@ impl BufferPool {
     /// Bounded variant of [`Self::detach_host`]: if `region` becomes unnamed, retires it with
     /// inline eviction budget `budget` ([`Self::retire_region_budgeted`]).
     #[verifier::spinoff_prover]
-    pub fn detach_host_budgeted(
+    pub(crate) fn detach_host_budgeted(
         &mut self,
         client: ClientId,
         region: u8,
@@ -2988,7 +2984,7 @@ impl BufferPool {
     }
 
     /// Admits session `client` with layout `open`.
-    pub fn admit(&mut self, client: ClientId, open: &Open) -> (res: Result<Vec<(u8, u32)>, String>)
+    pub(crate) fn admit(&mut self, client: ClientId, open: &Open) -> (res: Result<Vec<(u8, u32)>, String>)
         requires
             old(self).inv(),
         ensures
@@ -5601,7 +5597,8 @@ impl BufferPool {
     /// segments (preserving their published cached blocks across a sole-engine hard-fault
     /// relaunch; epoch-private `kv_rw` closes and retires immediately while `close_region`
     /// preserves blocks already published to `kv_ro`).
-    pub fn end(&mut self, client: ClientId)
+    #[cfg(any(verus_keep_ghost, test))]
+    pub(crate) fn end(&mut self, client: ClientId)
         requires
             old(self).inv(),
             old(self).closing_idle(),
@@ -5621,7 +5618,7 @@ impl BufferPool {
     /// invisible to foreground lookups and its free units return to quota at once, then evicts at
     /// most `budget` entries inline across all closing regions (`usize::MAX` runs synchronously;
     /// smaller budgets drain remaining blocks across [`Self::step_maintenance`] turns).
-    pub fn end_budgeted(&mut self, client: ClientId, budget: usize)
+    pub(crate) fn end_budgeted(&mut self, client: ClientId, budget: usize)
         requires
             old(self).inv(),
             old(self).closing_idle(),
@@ -5705,7 +5702,8 @@ impl BufferPool {
     }
 
     /// Closes a session (A7, R9).
-    pub fn close(&mut self, client: ClientId)
+    #[cfg(any(verus_keep_ghost, test))]
+    pub(crate) fn close(&mut self, client: ClientId)
         requires
             old(self).inv(),
             old(self).closing_idle(),
@@ -6202,6 +6200,7 @@ impl BufferPool {
         self.sessions_remove(client);
         self.reclaim_taken(&taken, Ghost(entry_held), Ghost(entry_commit));
         self.mapped_remove_client(client);
+        self.topology.open_admission(client);
         self.notify_cap_lifted(&caps_before);
         if sync_evict {
             self.evict_dual_mutable_for_client(client);
@@ -6522,7 +6521,7 @@ impl BufferPool {
     }
 
     /// The update of an epoch on trial is committed: what the epoch made is visible to every epoch.
-    pub fn commit_update(&mut self, epoch: u64)
+    pub(crate) fn commit_update(&mut self, epoch: u64)
         requires
             old(self).inv(),
         ensures
@@ -6701,7 +6700,8 @@ impl BufferPool {
     }
 
     /// The update of an epoch on trial is rolled back once its session is closed.
-    pub fn roll_back(&mut self, epoch: u64)
+    #[cfg(any(verus_keep_ghost, test))]
+    pub(crate) fn roll_back(&mut self, epoch: u64)
         requires
             old(self).inv(),
         ensures

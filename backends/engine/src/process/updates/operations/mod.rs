@@ -45,6 +45,7 @@ use super::generation::PeerModules;
 use crate::process::sanitizer::SanitizerMember;
 use crate::process::topology::binding::WeightBinding;
 use crate::scheduler::{BoundMode, Bounded, Message};
+use crate::storage::capacity::{Bound, Room};
 use crate::storage::client::StorageClient;
 use crate::worker::Worker;
 
@@ -111,6 +112,89 @@ pub(crate) fn wake(
     drop(held);
     resume(schedulers);
     Ok(reached)
+}
+
+/// Gives back this epoch's own KV cache tail until every device `devices` names (by GPU UUID)
+/// has room under `bound` for the bytes there: in its quota for what a kernel generation of the
+/// epoch maps of its own (its shapes' step pages and regions) before it raises the quota for
+/// them, or among the device's free bytes for what the epoch's sanitizer books outside every
+/// quota to verify that generation (`Bound::Device`). No other epoch of the deployment holds
+/// room for that storage, and the epoch's KV cache fills its quota.
+///
+/// Each device's shortfall is read from the Storage Server's ledger (its [`Room`]) and given
+/// back by the epoch's own pass ([`reclaim::reclaim_own`]) while the schedulers serve: the tail
+/// past every running request's pages, its cached blocks that no request holds stored to the
+/// host first, and then the tail running requests hold, whose requests give way to the host
+/// until the update ends, through the same event-driven wait a Storage Server demand uses. A
+/// region spanning several devices gives back on each of them, so a later device may already
+/// have its room.
+///
+/// # Errors
+///
+/// The exact bytes a device still lacks once the epoch gave back all it could (`missing - freed`);
+/// the additional host bytes the smallest releasable tail's blocks need when the host cannot keep
+/// them; a failed release.
+pub(crate) fn make_own_room(
+    schedulers: &[Sender<Message>],
+    head: &StorageClient,
+    binding: &WeightBinding,
+    (switch_host, config): (
+        &std::sync::Mutex<reclaim::ReclaimState>,
+        &proto::config::EngineConfig,
+    ),
+    devices: &BTreeMap<[u8; 16], u64>,
+    bound: Bound,
+) -> Result<()> {
+    for (&gpu, &needed) in devices {
+        let Some(room) = room_on(head, binding, gpu)? else {
+            continue;
+        };
+        let missing = room.shortfall_under(needed, bound);
+        if missing == 0 {
+            continue;
+        }
+        let reclaimed = reclaim::reclaim_own(
+            schedulers,
+            head,
+            binding,
+            (switch_host, config),
+            (gpu, missing),
+        )?;
+        let Some(room) = room_on(head, binding, gpu)? else {
+            continue;
+        };
+        let missing = room.shortfall_under(needed, bound);
+        if missing > 0 {
+            bail!(
+                "the epoch's KV cache gave back {} bytes of device {}, which still lacks {missing} \
+                 of the {needed} bytes the generation takes there: the requests holding the rest \
+                 of its tail did not give way",
+                reclaimed.bytes(),
+                platform::DeviceUuid(gpu)
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The room of device `gpu` in this epoch's quota ([`Room`]), read with the KV region that
+/// places pages there; `None` for a device no KV region of the epoch places pages on.
+fn room_on(head: &StorageClient, binding: &WeightBinding, gpu: [u8; 16]) -> Result<Option<Room>> {
+    let (open, opened) = epoch::session(head)?;
+    for index in epoch::kv_regions(&open) {
+        let Some(&(number, _)) = opened.regions.get(index) else {
+            continue;
+        };
+        let groups = epoch::groups_of(&open, index);
+        if let Some((_, room, _)) = binding
+            .device_rooms(&groups, number)?
+            .into_iter()
+            .find(|(uuid, _, _)| *uuid == gpu)
+        {
+            return Ok(Some(room));
+        }
+    }
+    Ok(None)
 }
 
 /// Gives the KV cache's tail segments back until every device `devices` names (by GPU UUID)
@@ -400,10 +484,12 @@ pub(crate) fn shrink_for_limits(
                     requests,
                 }) => bail!(
                     "region {number} still holds {units} units after {} s, the update's preparation \
-                     bound: its pages reach unit {reach}, {} units past the {kept} a release of its \
-                     tail keeps, and {requests} running requests hold pages there",
+                     bound: its pages reach unit {reach}, {} units ({} bytes of each device) past \
+                     the {kept} a release of its tail keeps, and {requests} running requests hold \
+                     pages there",
                     wait.as_secs(),
-                    reach.saturating_sub(kept)
+                    reach.saturating_sub(kept),
+                    u64::from(reach.saturating_sub(kept)).saturating_mul(part_bytes)
                 ),
                 Some(Bounded::Ended(units)) => bail!(
                     "region {number} holds {units} units, past the {kept} a release of its tail \
@@ -654,6 +740,13 @@ fn operate(
         }
         Operation::LoadModules { generation } => {
             peer_modules.run_load(generation)?;
+            OperatedReply::Unit
+        }
+        Operation::AwaitRoom { generation } => {
+            OperatedReply::Room(peer_modules.await_room(generation)?)
+        }
+        Operation::RoomMade { generation } => {
+            peer_modules.room_made(generation)?;
             OperatedReply::Unit
         }
         Operation::AwaitPrepare { generation } => {

@@ -10,7 +10,7 @@ pub mod chunk;
 pub mod layout;
 pub mod trial;
 
-pub use agreement::Agreement;
+pub use agreement::TokenAgreement;
 pub use chunk::Chunk;
-pub use layout::Layout;
+pub use layout::Parallelism;
 pub use trial::TrialJudge;

@@ -14,7 +14,7 @@ use crate::attention::Placement;
 use crate::config::{Config, LayerType, TextConfig};
 use crate::fused::{FUSED_SPAN, FUSED_STEP_TOKENS};
 use crate::layer::{DecoderLayer, LayerContexts};
-use crate::mtp::{DraftContexts, Drafting, Mtp};
+use crate::mtp::{DraftContexts, Mtp, SharedDrafter};
 
 /// What one request keeps on the device.
 pub struct Qwen4ExpState {
@@ -360,7 +360,7 @@ impl Model for Qwen4Exp {
             .as_mut()
             .ok_or_else(|| Error::new("a drafter whose draft cache the step lends none of"))?;
         let mut contexts = DraftContexts { cache, ring };
-        let drafter = Drafting {
+        let drafter = SharedDrafter {
             mtp,
             embedding: &self.embed_tokens,
             head: &self.lm_head,

@@ -12,7 +12,7 @@ fn a_launch_places_the_process_on_the_engine_hosts_devices() {
     let args = EngineArgs::new(
         crate::config::engine_config(&options).expect("the configuration resolves"),
     );
-    let interfaces = Interfaces {
+    let interfaces = LaunchEndpoints {
         deployment: "",
         requests: "",
         processes: "",
@@ -97,7 +97,7 @@ fn two_host_launches(
     let mut config = crate::config::engine_config(&options).expect("the configuration resolves");
     config.parallel.worker_groups = groups;
     let args = EngineArgs::new(config);
-    let interfaces = Interfaces {
+    let interfaces = LaunchEndpoints {
         deployment: "",
         requests: "",
         processes: "",

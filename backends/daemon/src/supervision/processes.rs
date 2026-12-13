@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::epoch::Epochs;
 use crate::observation::record::Recorder;
-use crate::supervision::{Greeting, ProcessCommands, Reaped, Start, ToService};
+use crate::supervision::{EngineHello, ProcessCommands, Reaped, Start, ToService};
 
 /// Converts a core updater process scope into the wire process scope.
 pub(crate) fn scope_from_core(scope: &core::Scope) -> process::Scope {
@@ -53,7 +53,7 @@ pub(crate) struct ProcessLink {
     pub(crate) requests: ToService<(Request, Sender<process::Reply>)>,
     /// Every engine whose process link greeted the leader, by its launch generation, with the
     /// build its hello states and the version of the engine interface it agreed on.
-    pub(crate) greetings: Receiver<Greeting>,
+    pub(crate) greetings: Receiver<EngineHello>,
     /// The evidence of the end of every supervised process that exited.
     pub(crate) exits: Receiver<Reaped>,
     /// Every engine the service started for another asker than the updater.
@@ -483,7 +483,7 @@ impl Processes {
     /// checks the build of every engine it starts, and the launch's row states the version from
     /// its next state on. An engine of no launch known here (one the daemon neither started nor
     /// adopted) raises nothing.
-    fn greeted(&mut self, greeting: crate::supervision::Greeting) {
+    fn greeted(&mut self, greeting: crate::supervision::EngineHello) {
         let generation = greeting.engine;
         let Some(launch) = self.launches.get_mut(&generation) else {
             return;

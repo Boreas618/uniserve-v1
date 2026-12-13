@@ -32,7 +32,7 @@ pub(in crate::process) struct ControlLinks {
     pub(in crate::process) agreed: proto::Version,
     /// The write half of the process interface, shared with the packages' outbound connection
     /// asks ([`egress::Relay`]); `None` once the daemon closed it.
-    pub(in crate::process) process: egress::ProcessLink,
+    pub(in crate::process) process: egress::DaemonLink,
     /// Generation id of the active process interface reader, incremented when a leader handover
     /// attaches a new process link so closing the superseded link does not clear `process`.
     pub(in crate::process) process_link: u64,
@@ -64,7 +64,7 @@ impl ControlLinks {
         let writer = process
             .writer()
             .context("a write half of the process interface")?;
-        let writer = egress::ProcessLink::new(writer)
+        let writer = egress::DaemonLink::new(writer)
             .context("starting the process interface writer thread")?;
         let relay = Arc::new(egress::Relay::new(writer.clone()));
         let readers = vec![

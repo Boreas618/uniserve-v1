@@ -753,7 +753,7 @@ fn a_planned_handover_promotes_the_member_and_keeps_its_supervised_process_runni
     let outcome = leader
         .switchover_send("new", 5, b"handover-state".to_vec())
         .unwrap();
-    let SwitchoverOutcome::Taken { process, .. } = outcome else {
+    let SwitchoverDecision::Taken { process, .. } = outcome else {
         panic!("expected Taken, got {outcome:?}");
     };
     leader
@@ -870,7 +870,7 @@ fn a_refused_handover_resumes_the_member_and_keeps_the_old_leader_serving() {
         .switchover_send("new", 3, b"payload".to_vec())
         .unwrap();
     match outcome {
-        SwitchoverOutcome::Refused(reason) => assert!(reason.contains("api port in use")),
+        SwitchoverDecision::Refused(reason) => assert!(reason.contains("api port in use")),
         other => panic!("expected Refused, got {other:?}"),
     }
     let mut resumed_member = member_thread.join().unwrap();
@@ -952,7 +952,7 @@ fn a_handing_leader_waits_across_disconnect_until_target_rejoins() {
         .recv_timeout(Duration::from_secs(5))
         .expect("leader should resume once target rejoined as member");
     assert!(
-        matches!(outcome, SwitchoverOutcome::Refused(_)),
+        matches!(outcome, SwitchoverDecision::Refused(_)),
         "{outcome:?}"
     );
 
@@ -1065,7 +1065,7 @@ fn a_third_node_redirects_to_the_new_leader_without_stopping_its_processes() {
     });
 
     let outcome = leader.switchover_send("new", 9, b"three".to_vec()).unwrap();
-    let SwitchoverOutcome::Taken { process, join, .. } = outcome else {
+    let SwitchoverDecision::Taken { process, join, .. } = outcome else {
         panic!("expected Taken, got {outcome:?}");
     };
     leader

@@ -66,7 +66,7 @@ use storage::protocol::{Request, Response, Sharing, UnitRun};
 use storage::runtime::{Open, Opened};
 use storage::{Claim, Client, Key, Location, Quota, Role, Scope, StorageTag, TensorRecord};
 
-pub(crate) use accounting::{AccountingGuard, ReclaimGpuInfo};
+pub(crate) use accounting::{AccountingGuard, ReclaimGpuInfo, RoomMaker};
 use accounting::{DeltaLedger, DeviceAccounting, SanitizerAccounting, ServingAccounting};
 #[cfg(test)]
 pub(in crate::storage) use rpc::available_device_room_from_quotas;
@@ -392,11 +392,12 @@ impl StorageClient {
     }
 
     /// Registers the active isolated [`platform::private::PrivateScope`]'s sanitizer accounting
-    /// backend on `device`, enforcing `memory_limit` before any raising Storage Server reservation.
+    /// backend on `device`, which books every allocation and measured growth at its exact size
+    /// against the GPU's room, asking `room` for what a refused raise lacks ([`RoomMaker`]).
     pub(crate) fn register_sanitizer_device(
         self: &Arc<Self>,
         device: DeviceId,
-        memory_limit: u64,
+        room: Option<RoomMaker>,
     ) -> Result<Option<AccountingGuard>> {
         let Some((socket, role)) = self.inner.window_launch.clone() else {
             return Ok(None);
@@ -411,8 +412,8 @@ impl StorageClient {
             let backend = Arc::new(SanitizerAccounting::new(
                 gpu,
                 total,
-                memory_limit,
                 dedicated,
+                room.clone(),
             ));
             installed = Some(Arc::clone(&backend));
             Ok(backend as Arc<dyn StorageAccounting>)

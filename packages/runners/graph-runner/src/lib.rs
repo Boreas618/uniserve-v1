@@ -12,12 +12,12 @@
 //! ## Microbatches
 //!
 //! A member of an expert union exchanges every expert layer's routes with the other members. The
-//! runner cuts an expert-union decode or verification shape of at least [`SPLIT_ROWS`] rows (the
+//! runner cuts an expert-union decode or verification shape of at least [`MICROBATCH_MIN_ROWS`] rows (the
 //! package's parameter, [`register_split`]) into two microbatches
 //! (`hlse::schedule::Bucket::microbatches`), which the base runs interleaved so that one
 //! part's exchange overlaps the other's computation; every other shape runs whole. A small batch
 //! is not cut: halving it leaves too little computation to hide an exchange behind, and each
-//! part's kernels run at half the rows. By default [`SPLIT_ROWS`] is `u32::MAX` (microbatch
+//! part's kernels run at half the rows. By default [`MICROBATCH_MIN_ROWS`] is `u32::MAX` (microbatch
 //! splitting disabled); deployments enable splitting at an explicit row threshold (such as 32) via
 //! [`register_split`].
 
@@ -31,7 +31,7 @@ use hlse::schedule::{Bucket, Budget};
 /// two microbatches when the deployment registers it without a parameter ([`register`]): none
 /// (`u32::MAX`), until an end-to-end measurement of the cut shows it gains; a deployment states
 /// its own threshold with [`register_split`].
-pub const SPLIT_ROWS: u32 = u32::MAX;
+pub const MICROBATCH_MIN_ROWS: u32 = u32::MAX;
 
 /// The built-in CUDA graph runner: plans shapes using the built-in ladder and expert capacity
 /// classes, captures every prepared shape during `warm_up`, and replays the smallest captured
@@ -45,7 +45,7 @@ pub struct BuiltInRunner {
 
 impl Default for BuiltInRunner {
     fn default() -> Self {
-        Self::splitting(SPLIT_ROWS)
+        Self::splitting(MICROBATCH_MIN_ROWS)
     }
 }
 
@@ -75,7 +75,7 @@ impl Runner for BuiltInRunner {
 }
 
 /// Registers the built-in runner at the key `runner`, cutting expert-union decode and
-/// verification shapes of at least [`SPLIT_ROWS`] rows into two microbatches (none by default).
+/// verification shapes of at least [`MICROBATCH_MIN_ROWS`] rows into two microbatches (none by default).
 pub fn register() {
     register::runner(BuiltInRunner::default());
 }

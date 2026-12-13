@@ -6,11 +6,11 @@
 //! creates no CUDA context. It starts when the node first needs it, with the settings the
 //! deployment states, and ends with the daemon, which releases what it held.
 //!
-//! The start runs on a thread of its own ([`ClaimHolder::begin`]): binding the socket, reading or
+//! The start runs on a thread of its own ([`StorageNode::begin`]): binding the socket, reading or
 //! measuring the host's transfer calibration and building the server take seconds to minutes,
 //! and the daemon's service thread answers the leader's or the members' heartbeats and its
 //! connections meanwhile. A request that needs the server (such as a claim) waits for the
-//! start's end ([`ClaimHolder::settle`]) without blocking the service thread, which then answers
+//! start's end ([`StorageNode::settle`]) without blocking the service thread, which then answers
 //! it.
 //!
 //! An engine asks every node's daemon to claim the deployment before a worker starts there
@@ -25,10 +25,10 @@
 //! epoch a rollback discarded.
 //!
 //! The server passes itself on to the daemon's successor process while it serves
-//! ([`ClaimHolder::hand_storage`]): the successor takes every connection, tensor and buffer pool
-//! over and serves them before the daemon's own state crosses ([`ClaimHolder::handoff`]), and a
+//! ([`StorageNode::hand_storage`]): the successor takes every connection, tensor and buffer pool
+//! over and serves them before the daemon's own state crosses ([`StorageNode::handoff`]), and a
 //! successor that does not go on hands the server back the same way
-//! ([`ClaimHolder::take_storage_back`]). A change of the storage settings that the running server
+//! ([`StorageNode::take_storage_back`]). A change of the storage settings that the running server
 //! reads when it acts is taken at once (`storage::Client::configure`); one it takes only at its
 //! start is taken across that handover, which passes the server on with the new settings.
 //!
@@ -95,7 +95,7 @@ impl Drop for Starting {
 
 /// The deployment's storage server on this node, the settings it serves with, and the
 /// deployment's claim at it.
-pub(crate) struct ClaimHolder {
+pub(crate) struct StorageNode {
     /// The node's runtime directory, where the deployment's storage server keeps its socket.
     runtime: service::RuntimeDirectory,
     /// The deployment this node's daemon serves, whose Storage Server it claims.
@@ -142,9 +142,9 @@ pub(crate) struct ClaimHolder {
     stopping: bool,
 }
 
-/// Serializable snapshot of [`ClaimHolder`] crossing a daemon checkpoint/restore boundary: the
+/// Serializable snapshot of [`StorageNode`] crossing a daemon checkpoint/restore boundary: the
 /// claim client's [`storage::ClaimSnapshot`] (which indexes into [`FdTable`]) and whether a
-/// storage server already switched over to the successor ([`ClaimHolder::switch_storage`]).
+/// storage server already switched over to the successor ([`StorageNode::switch_storage`]).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ClaimsSnapshot {
     runtime: service::RuntimeDirectory,
@@ -161,13 +161,13 @@ pub(crate) struct ClaimsSnapshot {
     stated: Option<storage::protocol::PeerSecret>,
 }
 
-/// Restoration context for [`ClaimHolder`]'s [`Checkpointable`] implementation.
+/// Restoration context for [`StorageNode`]'s [`Checkpointable`] implementation.
 pub(crate) struct ClaimRestoreContext {
     pub(crate) node: String,
     pub(crate) address: Option<std::net::IpAddr>,
 }
 
-impl ClaimHolder {
+impl StorageNode {
     pub(crate) fn new(
         runtime: service::RuntimeDirectory,
         deployment: String,
@@ -678,10 +678,12 @@ impl ClaimHolder {
     }
 
     /// Commits the node's storage to this image once the deployment is committed to it: before
-    /// then a rollback executes the previous image again, whose Storage Server reads only what
-    /// that image reads. The node's Storage Server writes its pools' images in this image's
-    /// newest format from now on ([`storage_server::Handle::commit`]), and the node's claim moves
-    /// to a connection in this image's window of the storage protocol ([`Self::upgrade`]).
+    /// then a rollback executes the previous image again, whose Storage Server reads and speaks
+    /// only what that image does. The node's Storage Server writes its pools' images in this
+    /// image's newest format and agrees on its newest versions from now on
+    /// ([`storage_server::Handle::commit`], which returns once the server took it), and then the
+    /// node's claim moves to a connection in this image's window of the storage protocol
+    /// ([`Self::upgrade`]), whose hello the server answers in its newest version.
     pub(crate) fn commit(&mut self) {
         if let Some(storage) = &self.storage {
             storage.handle().commit();
@@ -1082,7 +1084,7 @@ impl ClaimHolder {
         self.storage.take()
     }
 
-    /// Restores a [`ClaimHolder`] from `snap` and `fds` together with `storage`, the storage
+    /// Restores a [`StorageNode`] from `snap` and `fds` together with `storage`, the storage
     /// server switched over before the boundary.
     ///
     /// # Errors
@@ -1108,7 +1110,7 @@ impl ClaimHolder {
     }
 }
 
-impl Checkpointable for ClaimHolder {
+impl Checkpointable for StorageNode {
     type Snapshot = ClaimsSnapshot;
     type Context = ClaimRestoreContext;
     type Error = anyhow::Error;
@@ -1174,7 +1176,7 @@ mod tests {
     fn usage_returns_empty_for_unclaimed_deployment_and_refuses_other_deployment() {
         let dir = tempfile::tempdir().unwrap();
         let runtime = service::RuntimeDirectory::within(dir.path()).unwrap();
-        let mut holder = ClaimHolder::new(
+        let mut holder = StorageNode::new(
             runtime,
             "dep".to_owned(),
             "member".to_owned(),

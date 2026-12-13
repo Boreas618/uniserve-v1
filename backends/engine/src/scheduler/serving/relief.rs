@@ -6,12 +6,13 @@ use std::collections::{HashMap, HashSet};
 use hlse::allocator::Vacancy;
 use hlse::request::Request as View;
 use hlse::schedule::{Block, BlockId, Shortage};
+use hlse_core::Machine as _;
 use hlse_core::serving::{
     ArenaRole, Input, ReliefCandidate, ShortageContext, cache_role_reclaimable,
     plan_shortage_relief, reclaim_unheld_after_preempt_allowed,
 };
 use proto::request::{FinishReason, RequestId};
-use storage::runtime::{self, OwnerId};
+use storage::runtime;
 
 use super::super::Scheduler;
 use super::Loading;
@@ -532,7 +533,11 @@ impl Scheduler {
         };
         // The group owes these pages to the request until its next reservation is placed; no
         // preempted request resumes into them meanwhile ([`Scheduler::readmit`]).
-        self.exec.lacked.insert(id, step.clone());
+        self.control
+            .take(hlse_core::serving::ControlInput::SetLacked {
+                request: id,
+                places: step.to_page_places(),
+            });
         // The step's pages plus the exact unplaced page demand of any other currently scheduled
         // batches on this group, and the room the allocator holds for them now and once its moves
         // ended, each counted up to them.
@@ -1038,7 +1043,8 @@ impl Scheduler {
                 Ok(victims) => victims,
                 Err(fault) => return self.schedule_failed(fault),
             };
-        self.exec.shortages.insert(index);
+        self.control
+            .take(hlse_core::serving::ControlInput::RecordShortage { group: index });
 
         let mut evicted = false;
         let mut preempted = false;
@@ -1088,7 +1094,8 @@ impl Scheduler {
                             newly_freed.add_all(places, 1);
                             preempted = true;
                         } else {
-                            self.exec.yielding.insert(request);
+                            self.control
+                                .take(hlse_core::serving::ControlInput::MarkYielding { request });
                             yielding = true;
                         }
                         // The short request giving way itself needs no room any more.
@@ -1242,7 +1249,7 @@ impl Scheduler {
         let is_overwritten = self.arenas.overwritten.contains(&class);
         let mut blocks: u64 = 0;
 
-        for grow in self.exec.growing.values() {
+        for grow in self.control.growing_values() {
             if grow.group() as usize != index {
                 continue;
             }
@@ -1339,7 +1346,7 @@ impl Scheduler {
                 blocks = blocks.saturating_add(step_publish(row.request, row.base, top));
             }
         }
-        for grow in self.exec.growing.values() {
+        for grow in self.control.growing_values() {
             if grow.group() as usize != index {
                 continue;
             }
@@ -1566,7 +1573,8 @@ impl Scheduler {
             self.preempt(request);
             if let (Some(home), Some(places)) = (home, places) {
                 self.adjust_credited(home, request, &places, &Places::default());
-                self.exec.shortages.insert(home);
+                self.control
+                    .take(hlse_core::serving::ControlInput::RecordShortage { group: home });
                 self.reclaim_unheld(home);
             }
         }
@@ -1612,22 +1620,24 @@ impl Scheduler {
                 self.preempt(req);
                 preempted_any = true;
             } else {
-                self.exec.yielding.insert(req);
+                self.control
+                    .take(hlse_core::serving::ControlInput::MarkYielding { request: req });
             }
         }
         if preempted_any {
             let group_index = index;
-            self.exec.shortages.insert(group_index);
+            self.control
+                .take(hlse_core::serving::ControlInput::RecordShortage { group: group_index });
             self.reclaim_unheld(group_index);
             self.perform();
             self.flush_evicts();
         }
     }
 
-    /// Updates the pending-relief credit ([`Scheduler::credited`]) of every unanswered reservation
-    /// of another request on group `index` after a shortage or yielding preemption freed `added`
-    /// places and claimed `consumed` places for its own retry: each waiting reservation receives
-    /// `(credit + added).saturating_sub(consumed)` per page size.
+    /// Updates the pending-relief credit ([`hlse_core::serving::Control`]) of every unanswered
+    /// reservation of another request on group `index` after a shortage or yielding preemption
+    /// freed `added` places and claimed `consumed` places for its own retry: each waiting
+    /// reservation receives `(credit + added).saturating_sub(consumed)` per page size.
     fn adjust_credited(
         &mut self,
         index: usize,
@@ -1635,18 +1645,16 @@ impl Scheduler {
         added: &Places,
         consumed: &Places,
     ) {
-        let waiting: Vec<OwnerId> = self
-            .exec
-            .growing
-            .iter()
-            .filter(|(_, grow)| grow.group() as usize == index && grow.request() != exclude)
-            .map(|(owner, _)| *owner)
-            .collect();
-        for owner in waiting {
-            let credit = self.exec.credited.entry(owner).or_default();
-            credit.add_all(added, 1);
-            *credit = credit.beyond(consumed);
-        }
+        let Ok(group) = u32::try_from(index) else {
+            return;
+        };
+        self.control
+            .take(hlse_core::serving::ControlInput::AdjustCredited {
+                group,
+                exclude,
+                added: added.to_page_places(),
+                consumed: consumed.to_page_places(),
+            });
     }
 
     /// Ends request `id` where the cache is full (`FinishReason::CacheCapacity`), its committed
@@ -1804,7 +1812,7 @@ impl Scheduler {
             || self.pair.owes()
             || self.pair.evicting()
             || self.pair.has_moves()
-            || !self.exec.pending_carriers.is_empty()
+            || self.control.has_pending_carriers()
             || !self.blocks.evicts.pending_evicts.is_empty()
             || !self.blocks.evicts.kept.is_empty()
             || !self.tier.eviction_demotes.is_empty()
@@ -2076,7 +2084,20 @@ impl Scheduler {
             // request in a step that preempted): the published blocks no request holds give way
             // to the short request's pages first (a short `Grow` reclaims them,
             // [`Scheduler::relieve`]).
-            if self.exec.shortages.contains(&home) {
+            if self.control.has_shortage(home) {
+                blocked_groups.insert(home);
+                continue;
+            }
+            // No resumption that would map cached blocks past a bound its group's regions keep
+            // free of new mappings ([`Scheduler::bound_skips_prefix_read`]: a yielding bound,
+            // whose holders past it give way, or one under a deployment allocator that compacts
+            // no tail page). A resumption maps the deepest cached prefix of the request's record
+            // unless the request skips reading the prefix cache, which its arrival fixed: resumed
+            // under such a bound, a request that gave way for it would map the blocks past it
+            // again, hold the bound's tail and give way at the bound's next yield, and the tail
+            // would never empty. It waits for the bound to end; the allocator places a resumed
+            // request's new pages within the bound ([`Scheduler::resume_fits`] asks its room).
+            if self.bound_skips_prefix_read(home) && self.reads_prefix_cache(id) {
                 blocked_groups.insert(home);
                 continue;
             }
@@ -2110,7 +2131,8 @@ impl Scheduler {
             );
             // Its records of a short step end with the preemption: what it owes from here is
             // counted from its record ([`Scheduler::resume_fits`]).
-            self.exec.lacked.remove(&id);
+            self.control
+                .take(hlse_core::serving::ControlInput::ClearLacked { request: id });
             self.take(Input::Resume { request: id });
             self.perform();
         }
@@ -2152,6 +2174,38 @@ impl Scheduler {
         id: RequestId,
         index: usize,
     ) -> Result<Option<bool>, super::super::Error> {
+        let writes = self
+            .requests
+            .get(&id)
+            .is_none_or(|entry| entry.binding.writes);
+        // Each running request owes the pages of its record and its next position.
+        let (mut wanted, running) =
+            self.running_owed(index, Some(id), |record, reserved| record.max(reserved) + 1);
+        if !running && wanted.is_empty() {
+            return Ok(Some(true));
+        }
+        let Some(held) = self.needs_places(index, self.waiting_record(id) + 1, writes) else {
+            return Ok(None);
+        };
+        wanted.add_all(&held, 1);
+        Ok(self.room_now_holds(&wanted).then_some(false))
+    }
+
+    /// The pages group `index` owes beyond what its running requests hold, and whether any
+    /// request other than `exclude` runs there: the unplaced pages of its reservations in flight,
+    /// loads and imports ([`Scheduler::scheduled_grow_places`]); for each running request, the
+    /// pages of its context through position `through(record, reserved)` it has not reserved
+    /// yet (`record` the positions of its record, `reserved` those its steps computed or
+    /// reserved, none while it is being admitted or resumed), its overwritten contexts' pages
+    /// among them until a placement gave it its live pages; and the pages of each running
+    /// request's step that last found no room and has not been placed since
+    /// (`ExecutionState::lacked`).
+    fn running_owed(
+        &self,
+        index: usize,
+        exclude: Option<RequestId>,
+        through: impl Fn(usize, usize) -> usize,
+    ) -> (Places, bool) {
         let preempted = self.serving.preempted();
         let writes_of = |request: RequestId| {
             self.requests
@@ -2161,7 +2215,7 @@ impl Scheduler {
         let mut wanted = self.scheduled_grow_places(index);
         let mut running = false;
         for (&request, &home) in &self.requests.homes {
-            if home != index || request == id || preempted.contains(&request) {
+            if home != index || Some(request) == exclude || preempted.contains(&request) {
                 continue;
             }
             // A request the serving machine no longer records has ended and holds nothing.
@@ -2169,8 +2223,8 @@ impl Scheduler {
                 continue;
             }
             running = true;
-            if let Some(owed) = self.exec.lacked.get(&request) {
-                wanted.add_all(owed, 1);
+            if let Some(owed) = self.control.lacked(request) {
+                wanted.add_all(&Places::from_page_places(owed), 1);
             }
             // The positions it reserved: none while it is being admitted or resumed (it is not
             // running yet, so the machine states no view of it).
@@ -2178,7 +2232,7 @@ impl Scheduler {
                 .serving
                 .view(request)
                 .map_or(0, |view| view.computed.saturating_add(view.in_flight));
-            let through = self.record_len(request).max(reserved) + 1;
+            let through = through(self.record_len(request), reserved);
             let writes = writes_of(request);
             let (Some(whole), Some(reserved_places), Some(overwritten)) = (
                 self.needs_places(index, through, writes),
@@ -2203,7 +2257,7 @@ impl Scheduler {
                     .all(|&class| entry.binding.strays.contains(&(class, 0)))
                     || entry
                         .owner
-                        .is_some_and(|(owner, _)| self.exec.growing.contains_key(&owner))
+                        .is_some_and(|(owner, _)| self.control.growing_contains(owner.0))
             });
             // `needs_places` at no position counts only the overwritten contexts' pages, so
             // what lies beyond them is the appended contexts' blocks through `reserved`.
@@ -2214,15 +2268,94 @@ impl Scheduler {
             };
             wanted.add_all(&whole.beyond(&held), 1);
         }
-        if !running && wanted.is_empty() {
-            return Ok(Some(true));
+        (wanted, running)
+    }
+
+    /// Whether writable arena `rw` has demand its room would not meet once it gave `segments`
+    /// whole segments of `segment_bytes` to its read-only partner, so that the partner evicts its
+    /// own unheld blocks instead of taking them ([`Scheduler::grow_immutable`]). The demand of the
+    /// groups placing pages in `rw`:
+    ///
+    /// - a running request waits for room there: its last step found none and has not been
+    ///   placed since (`ExecutionState::lacked`);
+    /// - a request that ran there and was preempted waits to be readmitted
+    ///   ([`Scheduler::resumable_preempted`], of the requests a step launched): its pages come
+    ///   back to `rw` when it resumes, and a segment taken meanwhile keeps it out;
+    /// - the pages every running request owes through its next block ([`Scheduler::running_owed`]
+    ///   through the end of the block after the one its record or reservation reaches into) are
+    ///   not placed, now and together, by `rw`'s free slots and cells beside pages of the largest
+    ///   of their sizes that fill the segments given ([`Scheduler::room_now_holds`]).
+    ///
+    /// Requests of equal lengths that decode together reach their next blocks at the same step,
+    /// and a page size is short whatever the arena's free bytes when no slot of it is vacant and
+    /// no free run of cells takes it, so the owed pages are asked per page size at slot level,
+    /// beside the cells the segments given take away. A segment the partner takes fills with the
+    /// running requests' published blocks and does not come back before they end.
+    pub(in crate::scheduler) fn writable_unmet(
+        &self,
+        rw: u32,
+        segment_bytes: u64,
+        segments: u64,
+    ) -> bool {
+        let block = self.arenas.block_size.max(1);
+        // The requests that ran and gave way, and wait to be readmitted: not those still to be
+        // admitted for the first time, nor those whose blocks load from the host tier.
+        let readmitting: Vec<RequestId> = self
+            .resumable_preempted()
+            .into_iter()
+            .filter(|id| self.requests.get(id).is_some_and(|entry| entry.cursor.seen))
+            .collect();
+        let mut wanted = Places::default();
+        for index in 0..self.groups.len() {
+            if !self.group_places_in(index, rw) {
+                continue;
+            }
+            let homed = |request: &RequestId| self.requests.homes.get(request) == Some(&index);
+            let waiting = self.control.lacked_entries().any(|(request, pages)| {
+                homed(&request)
+                    && pages
+                        .entries
+                        .iter()
+                        .any(|&((arena, _, _), count)| arena == rw && count > 0)
+            });
+            if waiting || readmitting.iter().any(homed) {
+                return true;
+            }
+            let (owed, _) = self.running_owed(index, None, |record, reserved| {
+                record.max(reserved).next_multiple_of(block) + 1
+            });
+            for (&size, &pages) in owed.iter() {
+                if size.0 == rw && pages > 0 {
+                    wanted.add(size, pages);
+                }
+            }
         }
-        let Some(held) = self.needs_places(index, self.waiting_record(id) + 1, writes_of(id))
+        // The largest page size owed stands for the segments given: pages of it that fill them.
+        let Some(largest) = wanted
+            .iter()
+            .map(|(&size, _)| size)
+            .max_by_key(|size| size.1)
         else {
-            return Ok(None);
+            return false;
         };
-        wanted.add_all(&held, 1);
-        Ok(self.room_now_holds(&wanted).then_some(false))
+        let given = segments
+            .saturating_mul(segment_bytes)
+            .div_ceil(largest.1.max(1));
+        wanted.add(largest, given);
+        !self.room_now_holds(&wanted)
+    }
+
+    /// Whether group `index` places pages of any context class in arena `arena`.
+    fn group_places_in(&self, index: usize, arena: u32) -> bool {
+        let Some(group) = self.groups.get(index) else {
+            return false;
+        };
+        self.arenas.contexts.iter().any(|&class| {
+            group
+                .regions(class)
+                .iter()
+                .any(|&region| self.arena(region) == arena)
+        })
     }
 
     /// Whether the allocator places `places` (pages per size) now, each size in the arena its
@@ -2254,6 +2387,16 @@ impl Scheduler {
             .all(|(room, fit)| fit.now >= room.enough)
     }
 
+    /// Whether request `request`'s admissions read the prefix cache: its arrival did not fix it
+    /// to skip reading it (`NewRequest::skip_reading_prefix_cache`), so each admission, a
+    /// resumption's included, maps the deepest cached prefix of its record.
+    fn reads_prefix_cache(&self, request: RequestId) -> bool {
+        self.serving
+            .slot(request)
+            .and_then(|slot| self.serving.contexts().requests().get(slot))
+            .is_some_and(|context| !context.skip_reading_prefix_cache)
+    }
+
     /// The positions of request `request`'s record: its prompt and the tokens it generated.
     fn record_len(&self, request: RequestId) -> usize {
         self.serving
@@ -2279,9 +2422,9 @@ impl Scheduler {
             })
             .sum();
         let growing: usize = self
-            .exec
-            .growing
-            .values()
+            .control
+            .growing_values()
+            .iter()
             .filter(|grow| grow.group() as usize == index)
             .map(|grow| {
                 let (base, top) = grow.positions();

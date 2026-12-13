@@ -342,7 +342,7 @@ impl SpecStorage {
 /// Complete abstract state matching the ledger portion of `DeviceStorage.tla` (`dep`, `hconn`,
 /// `proc`, `shot`, `ten`, `sto`, `limits`, `res`, `lost`, `wonly`, `ts.res`, `room`,
 /// `outsideLimits`, `sessions`). Transfer Server process liveness and task state live in
-/// [`super::transfer_spec::TransferSpec`].
+/// [`super::transfer_spec::SpecTransfer`].
 pub ghost struct DeviceStorageSpec {
     pub heads: Map<HeadId, (DeploymentId, bool)>,
     pub deployments: Map<DeploymentId, SpecDep>,
@@ -816,7 +816,7 @@ impl DeviceStorageSpec {
     }
 
     /// S3 Live reservations (`ReservedLive` in `StorageSafety.tla`, worker side; Transfer Server
-    /// reservation liveness lives in [`super::transfer_spec::TransferSpec::ts_reserved_live`]).
+    /// reservation liveness lives in [`super::transfer_spec::SpecTransfer::ts_reserved_live`]).
     pub open spec fn reserved_live(self) -> bool {
         forall|p: ProcId, slot: (LocationId, ItemId)|
             #[trigger] self.procs.contains_key(p)

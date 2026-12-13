@@ -13,7 +13,6 @@ use storage::runtime::{
 };
 use storage::{Key, QueuePair};
 
-use super::lifecycle::Drain;
 use super::*;
 use crate::batch::capacity::CapturedShapes;
 use crate::batch::{BatchExtent, BatchOutput, Generations, Shape, StepMode, TimingCounters};
@@ -184,6 +183,30 @@ fn push_completion(pool: &mut QueuePair, id: RequestId, completion: Completion) 
     assert!(pool.complete(&record).unwrap());
 }
 
+/// Answers, as the pool does, the confirming `Owners` listing a pre-copy submits once every
+/// follow started, with `runs`: the listing reserves its lane's whole completion ring, so the
+/// requests behind it post only once it is answered. Returns the other requests drained with it.
+fn answer_confirming_listing(
+    pool: &mut QueuePair,
+    runs: &[(u32, OwnerId, u8, u32, u32)],
+) -> Vec<(RequestId, Request)> {
+    let mut others = Vec::new();
+    for (id, req) in drain_requests(pool) {
+        if matches!(req, Request::Owners) {
+            push_completion(
+                pool,
+                id,
+                Completion::Owners {
+                    runs: runs.to_vec(),
+                },
+            );
+        } else {
+            others.push((id, req));
+        }
+    }
+    others
+}
+
 /// Drives the initial startup catalogue `Request::List` so `catalogue_known` is set and the
 /// queue pair has zero outstanding ring reservation before a test begins.
 fn finish_initial_listing(
@@ -212,6 +235,55 @@ fn finish_initial_listing(
         sched.step();
         let _ = drain_requests(pool);
     }
+}
+
+/// A drain closes the session's admission in the buffer pool, so the pool learns that the
+/// session attaches no owner from then on (`Request::Admission`); the `Resume` that cancels the
+/// drain opens it again before the scheduler admits anything.
+#[test]
+fn a_drain_closes_the_session_s_admission_and_a_resume_opens_it_again() {
+    let (mut sched, mut pool, _, _) = make_scheduler();
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    let (reply_tx, _reply_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Drain(
+        MigrationCause::Drain,
+        Some(Instant::now()),
+        false,
+        true,
+        reply_tx,
+    ));
+    sched.step();
+    let drained = drain_requests(&mut pool);
+    let closed = drained
+        .iter()
+        .position(|(_, request)| *request == Request::Admission { open: false })
+        .unwrap_or_else(|| panic!("the drain closes the admission: {drained:?}"));
+    assert!(
+        drained[..closed]
+            .iter()
+            .all(|(_, request)| !matches!(request, Request::Lend { .. })),
+        "the admission closes before any lend: {drained:?}"
+    );
+    for (id, request) in &drained {
+        if matches!(request, Request::Admission { .. }) {
+            push_completion(&mut pool, *id, Completion::Done);
+        }
+    }
+
+    sched.apply(Message::Resume);
+    sched.step();
+    let resumed = drain_requests(&mut pool);
+    let opened = resumed
+        .iter()
+        .position(|(_, request)| *request == Request::Admission { open: true })
+        .unwrap_or_else(|| panic!("the resume opens the admission: {resumed:?}"));
+    assert!(
+        resumed[..opened]
+            .iter()
+            .all(|(_, request)| !matches!(request, Request::Attach { .. })),
+        "the admission opens before any attach: {resumed:?}"
+    );
 }
 
 /// Regression for event-driven shrinking drain: when a shrinking drain's final `SetTarget(0)`
@@ -262,12 +334,7 @@ fn draining_shrink_syncs_catalogue_and_never_spins_aside_or_starves_resize_zero(
                     );
                 }
                 Request::SetTarget { arena: 0, bytes: 0 } => {
-                    if sched
-                        .lifecycle
-                        .draining
-                        .as_ref()
-                        .is_some_and(|drain| drain.shrinking.is_some())
-                    {
+                    if sched.control.drain_shrinking().is_some() {
                         final_resize_id = Some(id);
                     } else {
                         push_completion(&mut pool, id, Completion::Resized { bytes: PAGE });
@@ -526,11 +593,7 @@ fn drain_final_shrink_waits_for_queued_move_and_pending_carrier() {
     sched.step();
     let while_busy = drain_requests(&mut pool);
     assert!(
-        sched
-            .lifecycle
-            .draining
-            .as_ref()
-            .is_some_and(|drain| drain.shrinking.is_none()),
+        sched.control.is_draining() && sched.control.drain_shrinking().is_none(),
         "drain must not enter final shrinking pass while carrier/move is active: {while_busy:?}"
     );
     // Answer any `give_back` resize if emitted (none expected while `reach == PAGE`, or handle).
@@ -558,11 +621,7 @@ fn drain_final_shrink_waits_for_queued_move_and_pending_carrier() {
         }
     }
     assert!(
-        sched
-            .lifecycle
-            .draining
-            .as_ref()
-            .is_some_and(|drain| drain.shrinking.is_none()),
+        sched.control.is_draining() && sched.control.drain_shrinking().is_none(),
         "drain must still wait for second queued move's carrier batch"
     );
     let carrier2 = submitted
@@ -590,13 +649,7 @@ fn drain_final_shrink_waits_for_queued_move_and_pending_carrier() {
             _ => None,
         })
         .expect("completing final move carrier immediately triggers final Resize(0)");
-    assert!(
-        sched
-            .lifecycle
-            .draining
-            .as_ref()
-            .is_some_and(|drain| drain.shrinking.is_some())
-    );
+    assert!(sched.control.drain_shrinking().is_some());
 
     push_completion(&mut pool, resize_id, Completion::Resized { bytes: 0 });
     sched.step();
@@ -637,9 +690,65 @@ fn pin_writable_donor(sched: &mut Scheduler, outputs: &Receiver<Output>) {
         free_units: None,
         donor_pinned: true,
     });
-    sched.lifecycle.paused = true;
+    sched.control.take(hlse_core::serving::ControlInput::Pause);
     sched.step();
-    sched.lifecycle.paused = false;
+    sched.control.take(hlse_core::serving::ControlInput::Resume);
+}
+
+/// The read-only half takes no segment of the writable half while a running request there waits
+/// for room, and takes the writable half's surplus once that request placed its pages: a segment
+/// shifted back to the writable half for a request that fell short stays there until the request
+/// holds it, so the two shifts never chase each other.
+#[test]
+fn read_only_half_takes_no_writable_segment_while_a_running_request_waits_for_room() {
+    let (mut sched, mut pool, outputs) = make_dual_scheduler(665, 6170);
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+    assert_eq!(sched.arenas.expand.free_units(0), Some(0));
+    while outputs.try_recv().is_ok() {}
+
+    // A request running on group 0 whose last step found no room for a page of the writable
+    // half (`Control::lacked`).
+    let waiting = hlse_core::fault::RequestId(7);
+    sched.requests.homes.insert(waiting, 0);
+    let mut lacked = serving::Places::default();
+    lacked.add((0, PAGE, PAGE), 1);
+    sched
+        .control
+        .take(hlse_core::serving::ControlInput::SetLacked {
+            request: waiting,
+            places: lacked.to_page_places(),
+        });
+
+    assert!(
+        !sched.grow_immutable(1, PAGE, 0),
+        "the read-only half evicts its cached blocks while a running request waits for the \
+         writable half's room"
+    );
+    assert!(
+        !std::iter::from_fn(|| outputs.try_recv().ok())
+            .any(|out| matches!(out, Output::ExpandArena { target: 1, .. })),
+        "no segment of the writable half is shifted to the read-only half"
+    );
+
+    // The request placed its pages.
+    sched
+        .control
+        .take(hlse_core::serving::ControlInput::ClearLacked { request: waiting });
+    assert!(
+        sched.grow_immutable(1, PAGE, 0),
+        "the read-only half takes the writable half's surplus once no request waits for room"
+    );
+    assert!(
+        std::iter::from_fn(|| outputs.try_recv().ok()).any(|out| matches!(
+            out,
+            Output::ExpandArena {
+                target: 1,
+                donor: 0,
+                ..
+            }
+        )),
+        "the writable half gives the read-only half a segment"
+    );
 }
 
 struct DualSchedulerFixture {
@@ -1617,7 +1726,8 @@ fn resume_precopied_suffix(shortage: bool) {
     let holder_owner = holder_owner.expect("precopy attached holder owner");
     sched.step();
 
-    // Streaming pre-copy completes after the single initial `Owners` listing (no polling loop).
+    // Streaming pre-copy completes once the holder caught up, before its confirming listing is
+    // answered; the answer then frees the lane for the continuation's requests.
     assert_eq!(
         precopy_rx.try_recv(),
         Ok(vec![proto::request::wire::PrecopySource {
@@ -1625,6 +1735,8 @@ fn resume_precopied_suffix(shortage: bool) {
             owner: 99
         }])
     );
+    assert!(answer_confirming_listing(&mut pool, &suffix_runs).is_empty());
+    sched.step();
 
     // 2. Admit the lent continuation covering 4 blocks (`64` prompt tokens, `56` lent tokens):
     //    whole blocks `{0..2}` live in shared `kv_ro`, whole block `{2}` is already in
@@ -1711,6 +1823,115 @@ fn resume_precopied_suffix(shortage: bool) {
         vec![(holder_owner, vec![(0, 3, 1)])],
         "Import must copy only the dirty tail after unioning precopy holder and in-place Take"
     );
+}
+
+/// A pre-copy holder whose follow has not read every listed position yet waits only for what
+/// the predecessor's owner still holds: once every follow started, the scheduler lists the
+/// running owners again, and a listed position the owner gave back meanwhile (a preempted
+/// request gives back every position) is no longer waited for. A position the owner still
+/// holds is waited for until the follow delivers it.
+#[test]
+fn precopy_waits_only_for_the_positions_the_predecessor_still_holds() {
+    precopy_confirmed_by_second_listing(false);
+}
+
+#[test]
+fn precopy_waits_for_a_listed_position_the_predecessor_still_holds() {
+    precopy_confirmed_by_second_listing(true);
+}
+
+fn precopy_confirmed_by_second_listing(still_held: bool) {
+    let (mut sched, mut pool, _outputs) = make_dual_scheduler(8, 8);
+    sched
+        .handoff
+        .transports
+        .push(storage::runtime::TransportCode(1));
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+    let _ = drain_requests(&mut pool);
+
+    // The first listing names positions {2, 3} of predecessor owner (session 2, owner 99).
+    let (precopy_tx, precopy_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Precopy(precopy_tx));
+    sched.step();
+    let owners_id = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(id, r)| matches!(r, Request::Owners).then_some(id))
+        .expect("pre-copy lists the running owners");
+    push_completion(
+        &mut pool,
+        owners_id,
+        Completion::Owners {
+            runs: vec![(2u32, OwnerId(99), 0u8, 2u32, 2u32)],
+        },
+    );
+    sched.step();
+
+    // The follow delivers position 2 only and stays open.
+    let followed = |position: u32, offset: u64| Completion::Followed {
+        blocks: vec![(0, position)],
+        pages: vec![Page {
+            arena: 0,
+            offset,
+            bytes: PAGE,
+        }],
+        done: false,
+    };
+    let mut follow_id = None;
+    for (id, req) in drain_requests(&mut pool) {
+        match req {
+            Request::Attach { .. } => {
+                push_completion(&mut pool, id, Completion::Attached { slot: 1 });
+            }
+            Request::Import { follow, .. } => {
+                assert!(follow, "pre-copy follows the owner");
+                follow_id = Some(id);
+                push_completion(&mut pool, id, followed(2, 0));
+            }
+            _ => {}
+        }
+    }
+    let follow_id = follow_id.expect("pre-copy imports the owner's unseeded positions");
+    sched.step();
+    assert!(
+        precopy_rx.try_recv().is_err(),
+        "position 3 is listed and not delivered yet"
+    );
+
+    // Every follow started, so the owners are listed once more.
+    let confirm_id = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(id, r)| matches!(r, Request::Owners).then_some(id))
+        .expect("a holder still waits once every follow started: the owners are listed again");
+    let runs = if still_held {
+        vec![(2u32, OwnerId(99), 0u8, 2u32, 2u32)]
+    } else {
+        // The owner was preempted: it holds no position, so the pool lists no run of it.
+        Vec::new()
+    };
+    push_completion(&mut pool, confirm_id, Completion::Owners { runs });
+    sched.step();
+
+    let source = vec![proto::request::wire::PrecopySource {
+        session: 2,
+        owner: 99,
+    }];
+    if !still_held {
+        assert_eq!(
+            precopy_rx.try_recv(),
+            Ok(source),
+            "a position the owner gave back is not waited for"
+        );
+        return;
+    }
+    assert!(
+        precopy_rx.try_recv().is_err(),
+        "position 3 is still held by the owner and not delivered"
+    );
+
+    // The follow delivers position 3: every position the owner still holds landed.
+    push_completion(&mut pool, follow_id, followed(3, PAGE));
+    sched.step();
+    assert_eq!(precopy_rx.try_recv(), Ok(source));
 }
 
 /// Regression for cross-layout post-switch `prefix_seed` self-eviction (`#1015`/`#1016`):
@@ -1926,7 +2147,7 @@ fn dual_immutable_zero_or_growing_preserves_seeded_blocks_until_growth_completes
     }
     sched.step();
     assert!(
-        !sched.exec.growing.is_empty(),
+        !sched.control.growing_is_empty(),
         "test request must have a scheduled Grow batch driving exact publish demand"
     );
     assert_eq!(sched.allocator.bytes(1), 0);
@@ -2289,11 +2510,11 @@ fn land_in_place_continuation(
             // Pause batch dispatch while landing `Completion::Imported` so the continuation
             // finishes `Publish` and remains idle (`steps.len() == 0`) with no uncompleted GPU
             // batch in flight.
-            sched.lifecycle.paused = true;
+            sched.control.take(hlse_core::serving::ControlInput::Pause);
         }
         sched.step();
         if imported {
-            sched.lifecycle.paused = false;
+            sched.control.take(hlse_core::serving::ControlInput::Resume);
             break;
         }
         let reqs = drain_requests(pool);
@@ -2446,7 +2667,7 @@ fn steady_state_in_place_adopted_continuation_protects_shared_prefix_from_evicti
         Vec::new(),
     ));
     sched.admit();
-    sched.lifecycle.paused = true;
+    sched.control.take(hlse_core::serving::ControlInput::Pause);
     sched.step();
     for (id, req) in drain_requests(&mut pool) {
         if matches!(req, Request::Attach { .. }) {
@@ -2454,11 +2675,11 @@ fn steady_state_in_place_adopted_continuation_protects_shared_prefix_from_evicti
         }
     }
     sched.step();
-    sched.lifecycle.paused = false;
+    sched.control.take(hlse_core::serving::ControlInput::Resume);
     sched.dispatch();
     sched.pair.post().unwrap();
     assert!(
-        !sched.exec.growing.is_empty(),
+        !sched.control.growing_is_empty(),
         "writer must have a scheduled Grow batch for exact kv_ro publish demand"
     );
     let (writer_grow_id, _) = drain_requests(&mut pool)
@@ -2486,9 +2707,9 @@ fn steady_state_in_place_adopted_continuation_protects_shared_prefix_from_evicti
         vec![cold_key],
         "refill must skip in-place held prefix blocks and evict only cold_key"
     );
-    sched.lifecycle.paused = true;
+    sched.control.take(hlse_core::serving::ControlInput::Pause);
     sched.step();
-    sched.lifecycle.paused = false;
+    sched.control.take(hlse_core::serving::ControlInput::Resume);
     // Mark `cold_key`'s returning reservation settled while `kv_ro` remains full so both the
     // next refill (while held) and the final refill (after release) see `returning == 0`.
     sched.blocks.reserve.arrived([(1, PAGE)]);
@@ -2533,7 +2754,7 @@ fn steady_state_in_place_adopted_continuation_protects_shared_prefix_from_evicti
         Vec::new(),
     ));
     sched.admit();
-    sched.lifecycle.paused = true;
+    sched.control.take(hlse_core::serving::ControlInput::Pause);
     sched.step();
     let mut pinned_keys = Vec::new();
     for (id, req) in drain_requests(&mut pool) {
@@ -2563,7 +2784,7 @@ fn steady_state_in_place_adopted_continuation_protects_shared_prefix_from_evicti
         }
     }
     sched.step();
-    sched.lifecycle.paused = false;
+    sched.control.take(hlse_core::serving::ControlInput::Resume);
     assert_eq!(
         pinned_keys, prefix_keys,
         "fresh arrival must still hit all 3 shared prefix blocks after steady-state refill"
@@ -2635,10 +2856,12 @@ fn steady_state_in_place_adopted_continuation_protects_shared_prefix_from_evicti
             rollback_pages: Vec::new(),
         },
     );
-    sched.lifecycle.paused = true;
+    sched.control.take(hlse_core::serving::ControlInput::Pause);
     sched.step();
-    sched.exec.shortages.clear();
-    sched.lifecycle.paused = false;
+    sched
+        .control
+        .take(hlse_core::serving::ControlInput::ClearShortages);
+    sched.control.take(hlse_core::serving::ControlInput::Resume);
     sched.pair.flush(sched.executor.as_ref());
     let writer_detaches: Vec<Request> = std::mem::take(&mut *stamped.lock().unwrap());
     if !writer_detaches.is_empty() {
@@ -2646,7 +2869,7 @@ fn steady_state_in_place_adopted_continuation_protects_shared_prefix_from_evicti
     }
     sched.pair.post().unwrap();
     let _ = drain_requests(&mut pool);
-    assert!(sched.exec.growing.is_empty());
+    assert!(sched.control.growing_is_empty());
     assert_eq!(sched.serving.contexts().unheld_named_count(0, 0), 3);
 
     // Once an unrelated request schedules a real 3-block writing batch under full `kv_ro`,
@@ -2677,7 +2900,7 @@ fn steady_state_in_place_adopted_continuation_protects_shared_prefix_from_evicti
         Vec::new(),
     ));
     sched.admit();
-    sched.lifecycle.paused = true;
+    sched.control.take(hlse_core::serving::ControlInput::Pause);
     sched.step();
     for (id, req) in drain_requests(&mut pool) {
         if matches!(req, Request::Attach { .. }) {
@@ -2685,7 +2908,7 @@ fn steady_state_in_place_adopted_continuation_protects_shared_prefix_from_evicti
         }
     }
     sched.step();
-    sched.lifecycle.paused = false;
+    sched.control.take(hlse_core::serving::ControlInput::Resume);
     sched.dispatch();
     sched.pair.post().unwrap();
     let _ = drain_requests(&mut pool);
@@ -2693,7 +2916,7 @@ fn steady_state_in_place_adopted_continuation_protects_shared_prefix_from_evicti
         sched.scheduled_publish_blocks(0, 0),
         3,
         "req 9 must schedule 3 publish blocks (growing={}, launched={}, waiting={}, req9={})",
-        sched.exec.growing.len(),
+        sched.control.growing_len(),
         sched.exec.launched.len(),
         sched.requests.waiting.len(),
         sched.requests.contains_key(&proto::request::RequestId(9)),
@@ -2853,9 +3076,9 @@ fn shared_kv_ro_recycles_cold_unheld_blocks_during_growing_while_preserving_adop
             held: Some(ro_full_pages.clone()),
         },
     );
-    sched.lifecycle.paused = true;
+    sched.control.take(hlse_core::serving::ControlInput::Pause);
     sched.step();
-    sched.lifecycle.paused = false;
+    sched.control.take(hlse_core::serving::ControlInput::Resume);
     let evicts_while_unshared: Vec<_> = drain_requests(&mut pool)
         .into_iter()
         .filter(|(_, req)| matches!(req, Request::Evict { .. }))
@@ -2896,7 +3119,7 @@ fn shared_kv_ro_recycles_cold_unheld_blocks_during_growing_while_preserving_adop
         Vec::new(),
     ));
     sched.admit();
-    sched.lifecycle.paused = true;
+    sched.control.take(hlse_core::serving::ControlInput::Pause);
     sched.step();
     for (id, req) in drain_requests(&mut pool) {
         if matches!(req, Request::Attach { .. }) {
@@ -2904,11 +3127,11 @@ fn shared_kv_ro_recycles_cold_unheld_blocks_during_growing_while_preserving_adop
         }
     }
     sched.step();
-    sched.lifecycle.paused = false;
+    sched.control.take(hlse_core::serving::ControlInput::Resume);
     sched.dispatch();
     let _ = drain_requests(&mut pool);
     assert!(
-        !sched.exec.growing.is_empty(),
+        !sched.control.growing_is_empty(),
         "writer must have a scheduled Grow batch driving 2-block kv_ro publish demand"
     );
 
@@ -2933,9 +3156,9 @@ fn shared_kv_ro_recycles_cold_unheld_blocks_during_growing_while_preserving_adop
         [cold_1, cold_2].into_iter().collect::<HashSet<_>>(),
         "shared kv_ro (`sessions >= 2`, `bytes > 0`) must recycle cold unheld blocks during Growing"
     );
-    sched.lifecycle.paused = true;
+    sched.control.take(hlse_core::serving::ControlInput::Pause);
     sched.step();
-    sched.lifecycle.paused = false;
+    sched.control.take(hlse_core::serving::ControlInput::Resume);
     for _ in 0..2 {
         sched.blocks.reserve.arrived([(1, PAGE)]);
     }
@@ -2953,7 +3176,7 @@ fn shared_kv_ro_recycles_cold_unheld_blocks_during_growing_while_preserving_adop
     //     prefix blocks.
     sched.apply(Message::RegionSessions(1, 1, 3));
     sched.apply(Message::Relist);
-    sched.lifecycle.paused = true;
+    sched.control.take(hlse_core::serving::ControlInput::Pause);
     sched.step();
     let list_id_shared = drain_requests(&mut pool)
         .into_iter()
@@ -2972,7 +3195,7 @@ fn shared_kv_ro_recycles_cold_unheld_blocks_during_growing_while_preserving_adop
         },
     );
     sched.step();
-    sched.lifecycle.paused = false;
+    sched.control.take(hlse_core::serving::ControlInput::Resume);
     let _ = drain_requests(&mut pool);
     assert!(sched.blocks.catalogue.id_of(&cold_2).is_some());
 
@@ -2988,9 +3211,9 @@ fn shared_kv_ro_recycles_cold_unheld_blocks_during_growing_while_preserving_adop
             held: Some(ro_full_pages.clone()),
         },
     );
-    sched.lifecycle.paused = true;
+    sched.control.take(hlse_core::serving::ControlInput::Pause);
     sched.step();
-    sched.lifecycle.paused = false;
+    sched.control.take(hlse_core::serving::ControlInput::Resume);
     let mut evicts_2 = Vec::new();
     for (id, req) in drain_requests(&mut pool) {
         if let Request::Evict { keys } = req {
@@ -3003,9 +3226,9 @@ fn shared_kv_ro_recycles_cold_unheld_blocks_during_growing_while_preserving_adop
         vec![cold_2],
         "reactive Upcall publish relief on shared kv_ro must recycle cold_2 during Growing"
     );
-    sched.lifecycle.paused = true;
+    sched.control.take(hlse_core::serving::ControlInput::Pause);
     sched.step();
-    sched.lifecycle.paused = false;
+    sched.control.take(hlse_core::serving::ControlInput::Resume);
     sched.blocks.reserve.arrived([(1, PAGE)]);
     for key in &prefix_keys {
         assert!(
@@ -3019,7 +3242,7 @@ fn shared_kv_ro_recycles_cold_unheld_blocks_during_growing_while_preserving_adop
     //     prefix blocks while post-switch growth is in progress.
     sched.apply(Message::RegionSessions(1, 1, 5));
     sched.apply(Message::Relist);
-    sched.lifecycle.paused = true;
+    sched.control.take(hlse_core::serving::ControlInput::Pause);
     sched.step();
     let list_id = drain_requests(&mut pool)
         .into_iter()
@@ -3036,7 +3259,7 @@ fn shared_kv_ro_recycles_cold_unheld_blocks_during_growing_while_preserving_adop
         Completion::Listing { keys: relist_keys },
     );
     sched.step();
-    sched.lifecycle.paused = false;
+    sched.control.take(hlse_core::serving::ControlInput::Resume);
     let _ = drain_requests(&mut pool);
     assert!(sched.blocks.catalogue.id_of(&unshared_seed).is_some());
 
@@ -3063,9 +3286,9 @@ fn shared_kv_ro_recycles_cold_unheld_blocks_during_growing_while_preserving_adop
             held: Some(ro_full_pages),
         },
     );
-    sched.lifecycle.paused = true;
+    sched.control.take(hlse_core::serving::ControlInput::Pause);
     sched.step();
-    sched.lifecycle.paused = false;
+    sched.control.take(hlse_core::serving::ControlInput::Resume);
     let evicts_unshared_upcall: Vec<_> = drain_requests(&mut pool)
         .into_iter()
         .filter(|(_, req)| matches!(req, Request::Evict { .. }))
@@ -3105,9 +3328,9 @@ fn shrinking_bound_caps_tail_evacuation_refill_to_sliding_window() {
     // Attach temporary switch-time host tier for class 0 so `evict_in` routes via `Demote`.
     let (host_tx, host_rx) = crossbeam_channel::bounded(1);
     sched.apply(Message::AttachHost(vec![0], None, host_tx));
-    sched.lifecycle.paused = true;
+    sched.control.take(hlse_core::serving::ControlInput::Pause);
     sched.step();
-    sched.lifecycle.paused = false;
+    sched.control.take(hlse_core::serving::ControlInput::Resume);
     assert_eq!(host_rx.try_recv(), Ok(()));
 
     // Add one running request so `immutable_class_rooms` has active demand (1 block/step).
@@ -3164,9 +3387,9 @@ fn shrinking_bound_caps_tail_evacuation_refill_to_sliding_window() {
             held: Some(held_pages),
         },
     );
-    sched.lifecycle.paused = true;
+    sched.control.take(hlse_core::serving::ControlInput::Pause);
     sched.step();
-    sched.lifecycle.paused = false;
+    sched.control.take(hlse_core::serving::ControlInput::Resume);
     let _ = drain_requests(&mut pool);
     assert_eq!(
         sched
@@ -3218,9 +3441,9 @@ fn shrinking_bound_caps_tail_evacuation_refill_to_sliding_window() {
     for (id, keys) in wave1_store_ids {
         push_completion(&mut pool, id, Completion::Stored { keys });
     }
-    sched.lifecycle.paused = true;
+    sched.control.take(hlse_core::serving::ControlInput::Pause);
     sched.step();
-    sched.lifecycle.paused = false;
+    sched.control.take(hlse_core::serving::ControlInput::Resume);
     let _ = drain_requests(&mut pool);
     for _ in 0..wave1_demoting {
         sched.blocks.reserve.arrived([(1, PAGE)]);
@@ -3257,10 +3480,31 @@ fn lending_drain_declaratively_gives_back_tail_and_finishes_on_return() {
 
     let lent_a = OwnerId(42);
     let lent_b = OwnerId(43);
-    let mut drain = Drain::new(MigrationCause::Drain, None, None, true, true, reply_tx);
-    drain.lent.insert(lent_a, proto::request::RequestId(777));
-    drain.lent.insert(lent_b, proto::request::RequestId(778));
-    sched.lifecycle.draining = Some(drain);
+    sched.lifecycle.drain = Some(lifecycle::DrainHandles {
+        reply: reply_tx,
+        cause: MigrationCause::Drain,
+        deadline: None,
+        fallback: None,
+    });
+    sched
+        .control
+        .take(hlse_core::serving::ControlInput::BeginDrain {
+            shrink: true,
+            lend: true,
+        });
+    while sched.control.next().is_some() {}
+    sched
+        .control
+        .take(hlse_core::serving::ControlInput::RecordDrainLent {
+            owner: lent_a.0,
+            request: proto::request::RequestId(777),
+        });
+    sched
+        .control
+        .take(hlse_core::serving::ControlInput::RecordDrainLent {
+            owner: lent_b.0,
+            request: proto::request::RequestId(778),
+        });
 
     // Declarative `give_back` immediately emits `SetTarget { arena: 0, bytes: 0 }` on the cold
     // lane without waiting on any magic grace timer.
@@ -3438,9 +3682,9 @@ fn same_layout_lending_drain_flushes_pending_dual_promotions_before_lend() {
             after: Vec::new(),
         },
     );
-    sched.lifecycle.paused = true;
+    sched.control.take(hlse_core::serving::ControlInput::Pause);
     sched.step();
-    sched.lifecycle.paused = false;
+    sched.control.take(hlse_core::serving::ControlInput::Resume);
     assert_eq!(
         sched.groups[0].in_flight, 1,
         "promotion move should launch one carrier batch"
@@ -3466,14 +3710,9 @@ fn same_layout_lending_drain_flushes_pending_dual_promotions_before_lend() {
             .all(|req| !matches!(req, Request::Lend { .. })),
         "same-layout drain must defer Request::Lend while dual-arena promotion carrier runs"
     );
-    assert_eq!(
-        sched
-            .lifecycle
-            .draining
-            .as_ref()
-            .map(|d| d.deferred_lends.len()),
-        Some(1),
-        "expected 1 deferred lend waiting on dual-arena promotion"
+    assert!(
+        sched.control.is_draining() && !sched.control.drain_deferred_lends_is_empty(),
+        "expected deferred lend waiting on dual-arena promotion"
     );
 
     // Finish the carrier batch -> `has_pending_dual_promotions()` clears and `Request::Lend`
@@ -3509,11 +3748,7 @@ fn same_layout_lending_drain_flushes_pending_dual_promotions_before_lend() {
     sched.step();
 
     assert!(
-        sched
-            .lifecycle
-            .draining
-            .as_ref()
-            .is_some_and(|d| d.deferred_lends.is_empty()),
+        sched.control.is_draining() && sched.control.drain_deferred_lends_is_empty(),
         "deferred lends must flush once promotion carrier completes"
     );
     assert!(
@@ -3602,7 +3837,7 @@ fn handoff_admit_and_lend_flush_stats_without_waiting_for_report_period() {
                 Request::Import { .. } => {
                     // Pause before completing the import so `RecordingExecutor` does not keep
                     // a follow-up prefill batch perpetually in flight ahead of the lend drain.
-                    sched.lifecycle.paused = true;
+                    sched.control.take(hlse_core::serving::ControlInput::Pause);
                     push_completion(
                         &mut pool,
                         id,
@@ -4035,7 +4270,7 @@ fn adopted_handoff_continuation_counts_only_unpreserved_tail_as_recomputed() {
                         push_completion(&mut pool, id, Completion::Taken { blocks: Vec::new() });
                     }
                     Request::Import { .. } => {
-                        sched.lifecycle.paused = true;
+                        sched.control.take(hlse_core::serving::ControlInput::Pause);
                         push_completion(
                             &mut pool,
                             id,
@@ -4137,7 +4372,7 @@ fn shrinking_drain_flushes_published_blocks_and_forgets_shrunk_blocks_cleanly() 
             "every published block must be evicted during shrinking drain"
         );
         assert!(sched.blocks.catalogue.published().is_empty());
-        assert!(sched.lifecycle.draining.is_none(), "drain must complete");
+        assert!(!sched.control.is_draining(), "drain must complete");
     }
 
     // Part B: shrinking drain receiving an empty `Listing::Shrunk` forgets vanished blocks with
@@ -4198,11 +4433,7 @@ fn shrinking_drain_flushes_published_blocks_and_forgets_shrunk_blocks_cleanly() 
                         push_completion(&mut pool, id, Completion::Listing { keys: Vec::new() });
                     }
                     Request::SetTarget { arena: 0, bytes: 0 } => {
-                        let is_final = sched
-                            .lifecycle
-                            .draining
-                            .as_ref()
-                            .is_some_and(|drain| drain.shrinking.is_some());
+                        let is_final = sched.control.drain_shrinking().is_some();
                         if is_final {
                             saw_final_shrink = true;
                         }
@@ -4224,7 +4455,7 @@ fn shrinking_drain_flushes_published_blocks_and_forgets_shrunk_blocks_cleanly() 
             "drain must enter final drain.shrinking Resize(0)"
         );
         assert!(
-            completed && sched.lifecycle.draining.is_none(),
+            completed && !sched.control.is_draining(),
             "shrinking drain must complete cleanly after shrunk relist"
         );
     }
@@ -4273,7 +4504,7 @@ fn bulk_completion_freed_applies_natively_in_one_step_and_completes_drain() {
         reply_rx.try_recv().is_ok(),
         "6,000 freed pages + Resized(0) should apply directly in one native step and complete drain"
     );
-    assert!(sched.lifecycle.draining.is_none());
+    assert!(!sched.control.is_draining());
 }
 
 /// Regression for atomic `Completion::Shortage { rollback_pages }`: when the buffer pool reports a
@@ -4646,7 +4877,7 @@ fn set_transfer_handoff_lends_idle_and_in_flight_decodes_with_zero_refusals() {
         .expect("prefill batch submitted");
     // Pause before finishing the prefill so no follow-up decode batch launches automatically;
     // the request finishes with `gen = 1, in_flight = 0` and sits idle in `Serving`.
-    sched.lifecycle.paused = true;
+    sched.control.take(hlse_core::serving::ControlInput::Pause);
     sched.apply(complete_batch_with_token(prefill_batch, 16, 42));
     let lent_before = pump_pool_for_transfer(&mut sched, &mut pool, &stamped, 4);
     assert!(lent_before.is_empty(), "must not lend while transfer=false");
@@ -4702,7 +4933,7 @@ fn set_transfer_handoff_lends_idle_and_in_flight_decodes_with_zero_refusals() {
     );
 
     // --- Part 2: In-flight `gen > 0` decode (`in_flight > 0`) lends on step completion. ---
-    sched.lifecycle.paused = false;
+    sched.control.take(hlse_core::serving::ControlInput::Resume);
     let busy_id = proto::request::RequestId(102);
     sched.apply(Message::AddRequest(
         gen_req(busy_id.0, 16, false),
@@ -5108,9 +5339,9 @@ fn proactive_refill_uses_exact_scheduled_batch_demand_independent_of_queue_depth
                 held: Some(ro_full),
             },
         );
-        sched.lifecycle.paused = true;
+        sched.control.take(hlse_core::serving::ControlInput::Pause);
         sched.step();
-        sched.lifecycle.paused = false;
+        sched.control.take(hlse_core::serving::ControlInput::Resume);
         let _ = drain_requests(&mut pool);
         // `kv_rw` cannot give `kv_ro` a segment, so `kv_ro` recycles its own cached blocks.
         pin_writable_donor(&mut sched, &outputs);
@@ -5158,7 +5389,7 @@ fn proactive_refill_uses_exact_scheduled_batch_demand_independent_of_queue_depth
         //     `refill()` must evict EXACTLY 2 blocks from `kv_ro`, completely independent of
         //     `queue_depth` (1 vs 16).
         sched.admit();
-        sched.lifecycle.paused = true;
+        sched.control.take(hlse_core::serving::ControlInput::Pause);
         sched.step();
         for (id, r) in drain_requests(&mut pool) {
             if matches!(r, Request::Attach { .. }) {
@@ -5166,7 +5397,7 @@ fn proactive_refill_uses_exact_scheduled_batch_demand_independent_of_queue_depth
             }
         }
         sched.step();
-        sched.lifecycle.paused = false;
+        sched.control.take(hlse_core::serving::ControlInput::Resume);
         sched.dispatch();
         sched.pair.post().unwrap();
         let (batch1_grow, batch1_owner) = drain_requests(&mut pool)
@@ -5202,16 +5433,16 @@ fn proactive_refill_uses_exact_scheduled_batch_demand_independent_of_queue_depth
                 rollback_pages: Vec::new(),
             },
         );
-        sched.lifecycle.paused = true;
+        sched.control.take(hlse_core::serving::ControlInput::Pause);
         sched.step();
         sched.apply(Message::AddRequest(
             proto::request::Request::Generation(Box::new(make_req(2, 16, false))),
             std::num::NonZeroU32::new(16).unwrap(),
             Vec::new(),
         ));
-        sched.lifecycle.paused = false;
+        sched.control.take(hlse_core::serving::ControlInput::Resume);
         sched.admit();
-        sched.lifecycle.paused = true;
+        sched.control.take(hlse_core::serving::ControlInput::Pause);
         sched.step();
         for (id, r) in drain_requests(&mut pool) {
             if matches!(r, Request::Attach { .. }) {
@@ -5219,7 +5450,7 @@ fn proactive_refill_uses_exact_scheduled_batch_demand_independent_of_queue_depth
             }
         }
         sched.step();
-        sched.lifecycle.paused = false;
+        sched.control.take(hlse_core::serving::ControlInput::Resume);
         sched.dispatch();
         let _ = drain_requests(&mut pool);
         let grow_total = sched.scheduled_grow_blocks(0, 0) as usize;
@@ -5586,7 +5817,11 @@ fn precopy_with_ten_concurrent_open_follows_never_deadlocks_hot_lane() {
         .into_iter()
         .find_map(|(id, req)| matches!(req, Request::Owners).then_some(id))
         .expect("Precopy must submit Request::Owners");
-    push_completion(&mut pool, owners_id, Completion::Owners { runs });
+    push_completion(
+        &mut pool,
+        owners_id,
+        Completion::Owners { runs: runs.clone() },
+    );
     sched.step();
 
     let reqs = drain_requests(&mut pool);
@@ -5614,6 +5849,11 @@ fn precopy_with_ten_concurrent_open_follows_never_deadlocks_hot_lane() {
                     "Precopy must submit open-ended follow range"
                 );
                 follow_ids.push(id);
+            }
+            // The confirming listing once every follow started: the owners still hold what
+            // they listed.
+            Request::Owners => {
+                push_completion(&mut pool, id, Completion::Owners { runs: runs.clone() })
             }
             other => panic!("unexpected precopy request: {other:?}"),
         }
@@ -5662,6 +5902,8 @@ fn precopy_with_ten_concurrent_open_follows_never_deadlocks_hot_lane() {
             .iter()
             .all(|source| source.target(&[0, 1]) == Some(0))
     );
+    assert!(answer_confirming_listing(&mut pool, &runs).is_empty());
+    sched.step();
 
     // While all 10 open follows remain outstanding on `Lane::Hot`, another request (`Detach` via
     // `release_all_followers`) must post immediately without deadlocking `Lane::Hot`.
@@ -6077,6 +6319,15 @@ fn second_precopy_reuses_active_open_follow_without_deadlock() {
                 holder_owner = Some(owner);
                 follow_id = Some(id);
             }
+            // The confirming listing once every follow started: the owners still hold what
+            // they listed.
+            Request::Owners => push_completion(
+                &mut pool,
+                id,
+                Completion::Owners {
+                    runs: vec![(3, OwnerId(1), 0, 0, 2)],
+                },
+            ),
             other => panic!("unexpected round 1 precopy request: {other:?}"),
         }
     }
@@ -6107,6 +6358,8 @@ fn second_precopy_reuses_active_open_follow_without_deadlock() {
     );
     sched.step();
     rx1.try_recv().expect("round 1 Precopy must complete");
+    assert!(answer_confirming_listing(&mut pool, &[(3, OwnerId(1), 0, 0, 2)]).is_empty());
+    sched.step();
     assert!(sched.handoff.imports[&holder_owner].is_follow_active());
 
     // Round 2: predecessor owner 1 now has blocks 0..3 committed (block 2 is new).
@@ -6125,10 +6378,22 @@ fn second_precopy_reuses_active_open_follow_without_deadlock() {
         },
     );
     sched.step();
+    let round2: Vec<(RequestId, Request)> = drain_requests(&mut pool);
     assert!(
-        drain_requests(&mut pool).is_empty(),
-        "round 2 Precopy must reuse the existing open follow without submitting duplicate Attach/Import"
+        round2.iter().all(|(_, req)| matches!(req, Request::Owners)),
+        "round 2 Precopy must reuse the existing open follow without submitting duplicate Attach/Import: {round2:?}"
     );
+    // The confirming listing: the owner still holds blocks 0..3.
+    for (id, _) in round2 {
+        push_completion(
+            &mut pool,
+            id,
+            Completion::Owners {
+                runs: vec![(3, OwnerId(1), 0, 0, 3)],
+            },
+        );
+    }
+    sched.step();
     assert!(
         rx2.try_recv().is_err(),
         "round 2 Precopy must wait until newly listed block 2 arrives"
@@ -6448,7 +6713,7 @@ fn incremental_schedule_inputs_match_full_snapshot_across_lifecycle() {
             keys: vec![(block0_key, 0, 16, 0, 1, 0)],
         },
     );
-    sched.lifecycle.paused = true;
+    sched.control.take(hlse_core::serving::ControlInput::Pause);
     sched.step();
     sched.sync_schedule_inputs();
     assert_eq!(
@@ -6838,7 +7103,7 @@ fn live_shortage_bytes_tracks_waiting_demand_and_clears_when_satisfied() {
             ],
         },
     );
-    sched.lifecycle.paused = true;
+    sched.control.take(hlse_core::serving::ControlInput::Pause);
     sched.step();
     assert_eq!(
         sched.live_shortage_bytes(0),
@@ -6908,7 +7173,7 @@ fn same_batch_evicted_progress_after_stalled_resize_still_triggers_hold_shrink()
         },
     );
 
-    sched.lifecycle.paused = true;
+    sched.control.take(hlse_core::serving::ControlInput::Pause);
     sched.step();
     let emitted = drain_requests(&mut pool);
     assert!(
@@ -7380,18 +7645,25 @@ fn resume_cancels_stuck_drain_immediately_and_resumes_serving() {
     // Start a lending drain with a standing lent owner keeping the drain open while an
     // in-flight batch is simulated on group 0.
     let (drain_tx, drain_rx) = crossbeam_channel::bounded(1);
-    let mut drain = Drain::new(
-        MigrationCause::Drain,
-        Some(sched.clock.now()),
-        None,
-        true,
-        true,
-        drain_tx,
-    );
-    drain
-        .lent
-        .insert(OwnerId(99), proto::request::RequestId(501));
-    sched.lifecycle.draining = Some(drain);
+    sched.lifecycle.drain = Some(lifecycle::DrainHandles {
+        reply: drain_tx,
+        cause: MigrationCause::Drain,
+        deadline: Some(sched.clock.now()),
+        fallback: None,
+    });
+    sched
+        .control
+        .take(hlse_core::serving::ControlInput::BeginDrain {
+            shrink: true,
+            lend: true,
+        });
+    while sched.control.next().is_some() {}
+    sched
+        .control
+        .take(hlse_core::serving::ControlInput::RecordDrainLent {
+            owner: OwnerId(99).0,
+            request: proto::request::RequestId(501),
+        });
     sched.groups[0].in_flight = 1;
     sched.take(hlse_core::serving::Input::Drain {
         deadline: None,
@@ -7410,8 +7682,8 @@ fn resume_cancels_stuck_drain_immediately_and_resumes_serving() {
     // immediately cancels the drain, drops its reply (disconnected, not parked), and uncordons.
     sched.groups[0].in_flight = 0;
     sched.apply(Message::Resume);
-    assert!(sched.lifecycle.draining.is_none());
-    assert!(!sched.lifecycle.paused);
+    assert!(!sched.control.is_draining());
+    assert!(!sched.control.is_paused());
     assert!(matches!(
         drain_rx.try_recv(),
         Err(crossbeam_channel::TryRecvError::Disconnected)
@@ -7659,7 +7931,7 @@ fn dual_mirror_rejects_stale_versions_and_mismatched_flight_ids() {
     sched.apply(Message::PoolFree(0, 4, 10));
     sched.apply(Message::RegionSessions(0, 1, 20));
     sched.apply(Message::RegionSessions(1, 1, 20));
-    assert!(!sched.lifecycle.stopped);
+    assert!(!sched.control.is_stopped());
     assert_eq!(sched.arenas.expand.free_units(0), Some(4));
     assert_eq!(sched.free_pool_bytes(0, 1).unwrap(), 4 * PAGE);
     assert_eq!(sched.arenas.region_sessions.get(&1), Some(&(1, 20)));
@@ -7668,7 +7940,7 @@ fn dual_mirror_rejects_stale_versions_and_mismatched_flight_ids() {
     sched.apply(Message::PoolCapacity(0, 8, 9));
     sched.apply(Message::PoolFree(0, 0, 9));
     sched.apply(Message::RegionSessions(1, 2, 19));
-    assert!(!sched.lifecycle.stopped);
+    assert!(!sched.control.is_stopped());
     assert_eq!(
         sched.arenas.expand.free_units(0),
         Some(4),
@@ -7761,7 +8033,7 @@ fn dual_mirror_rejects_stale_versions_and_mismatched_flight_ids() {
     });
     assert!(!sched.arenas.rw_quota_grow_in_flight.contains_key(&0));
     assert!(sched.arenas.rw_quota_grow_exhausted.contains(&0));
-    assert!(!sched.lifecycle.stopped);
+    assert!(!sched.control.is_stopped());
 }
 
 /// Verifies missing dual-arena mirror metadata or zero `part_bytes` fails explicitly with
@@ -7906,7 +8178,7 @@ fn dual_mirror_missing_arena_or_zero_part_bytes_fails_explicitly_instead_of_fabr
         finish_initial_listing(&mut sched, &mut pool, Vec::new());
         sched.apply(msg);
         assert!(
-            sched.lifecycle.stopped,
+            sched.control.is_stopped(),
             "{label} for unregistered arena must stop scheduler"
         );
         let mut saw_storage_failure = false;
@@ -7958,13 +8230,13 @@ fn resume_returns_standing_drain_lends_and_guards_settled_shortage() {
         true,
         reply_tx,
     ));
+    assert!(sched.control.is_draining());
     sched
-        .lifecycle
-        .draining
-        .as_mut()
-        .expect("draining")
-        .lent
-        .insert(OwnerId(9001), proto::request::RequestId(9001));
+        .control
+        .take(hlse_core::serving::ControlInput::RecordDrainLent {
+            owner: OwnerId(9001).0,
+            request: proto::request::RequestId(9001),
+        });
     sched.apply(Message::Resume);
     sched.step();
     let reqs = drain_requests(&mut pool);
@@ -8010,7 +8282,12 @@ fn resume_returns_standing_drain_lends_and_guards_settled_shortage() {
     );
     sched.step();
     let _ = drain_requests(&mut pool);
-    sched.exec.detaching.insert(OwnerId(8888), 0);
+    sched
+        .control
+        .take(hlse_core::serving::ControlInput::StartDetach {
+            owner: OwnerId(8888).0,
+            home: 0,
+        });
     let (resize_tx, _resize_rx) = crossbeam_channel::bounded(1);
     sched.apply(Message::Resize(1, 1, resize_tx));
     sched.step();
@@ -8180,16 +8457,15 @@ fn a_short_import_keeps_every_precopy_holder_and_continuation() {
         .into_iter()
         .find_map(|(id, req)| matches!(req, Request::Owners).then_some(id))
         .expect("Precopy Owners request");
+    let runs = vec![
+        (3, OwnerId(10), 0, 0, 2),
+        (3, OwnerId(20), 0, 0, 2),
+        (3, OwnerId(40), 0, 0, 2),
+    ];
     push_completion(
         &mut pool,
         owners_id,
-        Completion::Owners {
-            runs: vec![
-                (3, OwnerId(10), 0, 0, 2),
-                (3, OwnerId(20), 0, 0, 2),
-                (3, OwnerId(40), 0, 0, 2),
-            ],
-        },
+        Completion::Owners { runs: runs.clone() },
     );
     sched.step();
 
@@ -8222,6 +8498,11 @@ fn a_short_import_keeps_every_precopy_holder_and_continuation() {
                     holder_40 = Some(owner);
                     follow_40 = Some(id);
                 }
+            }
+            // The confirming listing once every follow started: the owners still hold what
+            // they listed.
+            Request::Owners => {
+                push_completion(&mut pool, id, Completion::Owners { runs: runs.clone() })
             }
             other => panic!("unexpected precopy request: {other:?}"),
         }
@@ -8297,6 +8578,8 @@ fn a_short_import_keeps_every_precopy_holder_and_continuation() {
     );
     sched.step();
     rx.try_recv().expect("Precopy caught up");
+    assert!(answer_confirming_listing(&mut pool, &runs).is_empty());
+    sched.step();
     assert!(sched.handoff.imports[&holder_10].is_follow_active());
     assert!(!sched.handoff.imports[&holder_20].is_follow_active());
     assert!(sched.handoff.imports[&holder_40].is_follow_active());
@@ -8642,7 +8925,11 @@ fn adoptable_continuations_bypass_full_slot_hol_waiting_warmup_and_new_arrivals(
         .expect("Precopy Owners request");
     let runs: Vec<(u32, OwnerId, u8, u32, u32)> =
         (44..60).map(|owner| (1, OwnerId(owner), 0, 0, 2)).collect();
-    push_completion(&mut pool, owners_id, Completion::Owners { runs });
+    push_completion(
+        &mut pool,
+        owners_id,
+        Completion::Owners { runs: runs.clone() },
+    );
     sched.step();
 
     let mut follows = Vec::new();
@@ -8660,6 +8947,11 @@ fn adoptable_continuations_bypass_full_slot_hol_waiting_warmup_and_new_arrivals(
                 ..
             } => {
                 follows.push((id, owner, lender.owner.0));
+            }
+            // The confirming listing once every follow started: the owners still hold what
+            // they listed.
+            Request::Owners => {
+                push_completion(&mut pool, id, Completion::Owners { runs: runs.clone() })
             }
             other => panic!("unexpected precopy request: {other:?}"),
         }
@@ -8694,6 +8986,8 @@ fn adoptable_continuations_bypass_full_slot_hol_waiting_warmup_and_new_arrivals(
     }
     sched.step();
     rx.try_recv().expect("streaming pre-copy caught up");
+    assert!(answer_confirming_listing(&mut pool, &runs).is_empty());
+    sched.step();
 
     // Promote: `WarmUp` arrives first at `waiting[0]` while `groups[0].held == 16 == mapped_slots`.
     let make_req = |req_id: u64, prompt: Vec<u32>, max_und_tokens: usize, lend| {
@@ -8882,6 +9176,14 @@ fn contended_and_enter_named_exclude_holder_backed_continuations_from_free_slot_
     }
     sched.step();
     rx.try_recv().expect("precopy caught up");
+    assert!(
+        answer_confirming_listing(
+            &mut pool,
+            &[(1, OwnerId(10), 0, 0, 1), (1, OwnerId(11), 0, 0, 1)]
+        )
+        .is_empty()
+    );
+    sched.step();
 
     // Enqueue 2 active-follow continuations + 1 fresh non-continuation request while `free == 1`:
     // only the 1 fresh request acquires a free slot, so `contended()` must be `false` (1 <= 1).
@@ -9028,6 +9330,8 @@ fn orphaned_precopy_holder_releases_after_default_ttl_when_lease_unset() {
     );
     sched.step();
     rx.try_recv().expect("precopy ready");
+    assert!(answer_confirming_listing(&mut pool, &[(1, OwnerId(77), 0, 0, 1)]).is_empty());
+    sched.step();
 
     // Promote (`Resume`) with `lease == None` and enqueue a fresh request while no continuation
     // ever arrives for orphaned owner 77.
@@ -9119,11 +9423,11 @@ fn attach_precopy_holders(
         .into_iter()
         .find_map(|(id, req)| matches!(req, Request::Owners).then_some(id))
         .expect("a pre-copy asks for the predecessor's owners");
-    let runs = lent
+    let runs: Vec<(u32, OwnerId, u8, u32, u32)> = lent
         .iter()
         .map(|&owner| (1, OwnerId(owner), 0, 0, 2))
         .collect();
-    push_completion(pool, owners, Completion::Owners { runs });
+    push_completion(pool, owners, Completion::Owners { runs: runs.clone() });
     sched.step();
 
     let mut rows: Vec<(OwnerId, u32)> = Vec::new();
@@ -9141,6 +9445,9 @@ fn attach_precopy_holders(
                 follow: true,
                 ..
             } => follows.push((id, owner, lender.owner.0)),
+            // The confirming listing once every follow started: the owners still hold what
+            // they listed.
+            Request::Owners => push_completion(pool, id, Completion::Owners { runs: runs.clone() }),
             other => panic!("unexpected pre-copy request: {other:?}"),
         }
     }
@@ -9172,6 +9479,8 @@ fn attach_precopy_holders(
     }
     sched.step();
     readied.try_recv().expect("the pre-copy caught up");
+    assert!(answer_confirming_listing(pool, &runs).is_empty());
+    sched.step();
 
     follows
         .into_iter()
@@ -9623,7 +9932,7 @@ fn batch_failure_fatal_stops_serving_before_dispatching_queued_while_non_fatal_f
         })),
     ));
     assert!(
-        !sched.lifecycle.stopped,
+        !sched.control.is_stopped(),
         "cleanly group-voided non-fatal refusal must not stop scheduler"
     );
     assert_eq!(
@@ -9704,7 +10013,7 @@ fn batch_failure_fatal_stops_serving_before_dispatching_queued_while_non_fatal_f
         })),
     ));
     assert!(
-        sched.lifecycle.stopped,
+        sched.control.is_stopped(),
         "fatal tracked batch failure must stop scheduler"
     );
     assert!(
@@ -9772,7 +10081,7 @@ fn batch_failure_fatal_stops_serving_before_dispatching_queued_while_non_fatal_f
         })),
     ));
     assert!(
-        sched.lifecycle.stopped,
+        sched.control.is_stopped(),
         "fatal carrier batch failure must stop scheduler"
     );
     assert!(
@@ -10341,14 +10650,19 @@ fn slot_holders_name_the_requests_on_each_mapped_chunk() {
     assert!(slot_holders(&mut sched, group).is_empty());
 
     let (drain_tx, _drain_rx) = crossbeam_channel::bounded(1);
-    sched.lifecycle.draining = Some(Drain::new(
-        MigrationCause::Drain,
-        Some(sched.clock.now()),
-        None,
-        true,
-        true,
-        drain_tx,
-    ));
+    sched.lifecycle.drain = Some(lifecycle::DrainHandles {
+        reply: drain_tx,
+        cause: MigrationCause::Drain,
+        deadline: Some(sched.clock.now()),
+        fallback: None,
+    });
+    sched
+        .control
+        .take(hlse_core::serving::ControlInput::BeginDrain {
+            shrink: true,
+            lend: true,
+        });
+    while sched.control.next().is_some() {}
     let held = slot_holders(&mut sched, group);
     let on_rows = |rows: std::ops::RangeInclusive<u32>| {
         let mut found: Vec<storage::protocol::RequestKey> = keys
@@ -10481,7 +10795,7 @@ fn a_writable_floor_names_its_holders_and_keeps_new_pages_below() {
     };
     // Completes every batch in flight with no further step formed.
     let settle = |sched: &mut Scheduler, pool: &mut QueuePair| {
-        sched.lifecycle.paused = true;
+        sched.control.take(hlse_core::serving::ControlInput::Pause);
         let batches: Vec<ScheduleOutput> = std::mem::take(&mut *submitted.lock().unwrap());
         for batch in batches {
             sched.apply(complete_batch_with_token(batch, 16, 42));
@@ -10802,7 +11116,7 @@ fn page_relocation_moves_only_movers_above_new_end_with_zero_copy_budget() {
             }
         }
         let _ = pump_pool_for_transfer(sched, pool, &stamped, 8);
-        sched.lifecycle.paused = true;
+        sched.control.take(hlse_core::serving::ControlInput::Pause);
         let batches: Vec<ScheduleOutput> = std::mem::take(&mut *submitted.lock().unwrap());
         for batch in batches {
             sched.apply(complete_batch_with_token(batch, 16, 42));
@@ -10946,8 +11260,10 @@ fn page_relocation_moves_only_movers_above_new_end_with_zero_copy_budget() {
     );
     sched.step();
     assert_eq!(
-        sched.exec.pending_carriers.get(&sched.groups[0].id()),
-        Some(&true),
+        sched
+            .control
+            .pending_carrier(u32::from(sched.groups[0].id().0)),
+        Some(true),
         "alias move must mark worker group as urgent carrier"
     );
 

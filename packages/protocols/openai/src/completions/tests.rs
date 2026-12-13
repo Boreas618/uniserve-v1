@@ -595,7 +595,7 @@ fn an_unstated_max_tokens_is_openais_default() {
     );
     assert_eq!(
         max_tokens(&json!({"model": MODEL, "prompt": "hi", "max_tokens": null})),
-        TokenBound::Room { cap: None }
+        TokenBound::Remaining { cap: None }
     );
     assert_eq!(
         max_tokens(&json!({"model": MODEL, "prompt": "hi", "max_tokens": 4})),

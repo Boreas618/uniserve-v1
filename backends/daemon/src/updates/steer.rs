@@ -59,7 +59,7 @@ pub(crate) fn steering(updating: &Package, submitted: &Package) -> Option<Update
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Stated;
+    use crate::config::ExplicitKeys;
     use crate::package::Source;
     use proto::admin::InFlight;
 
@@ -76,7 +76,7 @@ mod tests {
                 module: false,
             },
             config,
-            stated: Stated::from_paths(paths.iter().map(|path| (*path).to_owned()).collect()),
+            stated: ExplicitKeys::from_paths(paths.iter().map(|path| (*path).to_owned()).collect()),
             files: Default::default(),
         }
     }

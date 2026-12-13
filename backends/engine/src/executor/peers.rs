@@ -637,6 +637,68 @@ fn deliver_reclaim(reclaim: &Mutex<ReclaimSink>, signal: PeerReclaim) {
     callback(signal);
 }
 
+/// A peer's ask for room on its GPUs from the epoch's KV cache
+/// ([`MainProcessResponse::RoomWanted`]), which the scheduler node answers exactly once: with
+/// [`RoomAsk::answer`], or with a refusal when the ask is dropped unanswered (its handler or
+/// the epoch that would make the room ended), so the asking peer never waits on an ask nobody
+/// holds.
+pub(crate) struct RoomAsk {
+    /// The bytes each GPU of the peer (by UUID) must add beside what it holds.
+    pub(crate) needed: BTreeMap<[u8; 16], u64>,
+    /// Where the answer goes, until it went.
+    reply: Option<(u64, Sender<ToPeer>, service::Wake)>,
+}
+
+impl RoomAsk {
+    /// Answers the ask: the room was made (`Ok`), or why it could not be, with the exact bytes a
+    /// device still lacks ([`MainProcessRequest::RoomAnswered`]). A link that ended takes no
+    /// answer; the asking peer's wait ended with it.
+    pub(crate) fn answer(mut self, made: std::result::Result<(), String>) {
+        self.reply_with(made);
+    }
+
+    fn reply_with(&mut self, made: std::result::Result<(), String>) {
+        let Some((token, outbox, wake)) = self.reply.take() else {
+            return;
+        };
+        let request = MainProcessRequest::room_answered(token, made);
+        if outbox.send(ToPeer { id: 0, request }).is_ok() {
+            wake.wake();
+        }
+    }
+}
+
+impl Drop for RoomAsk {
+    fn drop(&mut self) {
+        self.reply_with(Err(
+            "the scheduler node ended before it made the room".to_owned()
+        ));
+    }
+}
+
+/// The scheduler node's handler of one peer link's [`RoomAsk`]s, or the asks that arrived before
+/// the epoch attached it.
+enum RoomAskSink {
+    Pending(Vec<RoomAsk>),
+    Attached(Arc<dyn Fn(RoomAsk) + Send + Sync>),
+}
+
+/// Hands `ask` to the attached handler outside the sink lock, or keeps it until the epoch
+/// attaches one ([`Remote::on_room_ask`]).
+fn deliver_room_ask(room_asks: &Mutex<RoomAskSink>, ask: RoomAsk) {
+    let handler = {
+        let mut sink = lock(room_asks);
+        match &mut *sink {
+            RoomAskSink::Pending(pending) => {
+                pending.push(ask);
+                return;
+            }
+            RoomAskSink::Attached(handler) => Arc::clone(handler),
+        }
+    };
+    handler(ask);
+}
+
 /// Per-group delivery state for unsolicited [`MainProcessResponse::ColdAdmitted`] notifications
 /// arriving from a peer host: buffers early signals per `GroupId` until `Route::new` attaches
 /// that group's coordinator handler, so multiple groups sharing one peer link never overwrite
@@ -671,6 +733,12 @@ struct LinkSinks<'a> {
     reclaim: &'a Mutex<ReclaimSink>,
     cold: &'a Mutex<ColdDispatch>,
     slot_asks: &'a Mutex<Option<SlotAskHandler>>,
+    /// The handler of the peer's room asks, and the link's way back to the peer for answers.
+    room_asks: (
+        &'a Mutex<RoomAskSink>,
+        &'a Sender<ToPeer>,
+        &'a service::Wake,
+    ),
 }
 
 /// Hands `ask` to the route's handler outside the sink lock. A link whose route attached none
@@ -763,6 +831,8 @@ pub struct Remote {
     cold: Arc<Mutex<ColdDispatch>>,
     /// The route's handler of the peer's sanitizer slot asks ([`Self::on_slot_ask`]).
     slot_asks: Arc<Mutex<Option<SlotAskHandler>>>,
+    /// The epoch's handler of the peer's room asks ([`Self::on_room_ask`]).
+    room_asks: Arc<Mutex<RoomAskSink>>,
     /// The number of the next frame.
     next: AtomicU64,
     liveness: Arc<Liveness>,
@@ -795,12 +865,15 @@ impl Remote {
         let wake = channel.wake();
 
         let slot_asks: Arc<Mutex<Option<SlotAskHandler>>> = Arc::default();
+        let room_asks = Arc::new(Mutex::new(RoomAskSink::Pending(Vec::new())));
 
         let thread = {
             let in_flight = Arc::clone(&in_flight);
             let reclaim = Arc::clone(&reclaim);
             let cold = Arc::clone(&cold);
             let slot_asks = Arc::clone(&slot_asks);
+            let room_asks = Arc::clone(&room_asks);
+            let answers = (outbox.clone(), wake.clone());
             let liveness = Arc::clone(&liveness);
             let closing = Arc::clone(&closing);
             let ending = Arc::clone(&ending);
@@ -814,6 +887,7 @@ impl Remote {
                         reclaim: &reclaim,
                         cold: &cold,
                         slot_asks: &slot_asks,
+                        room_asks: (&room_asks, &answers.0, &answers.1),
                     };
                     remote_link(
                         rank,
@@ -835,6 +909,7 @@ impl Remote {
             reclaim,
             cold,
             slot_asks,
+            room_asks,
             next: AtomicU64::new(1),
             liveness,
             closing,
@@ -876,6 +951,23 @@ impl Remote {
     /// Detaches the handler of this peer's sanitizer slot asks when the owning route drops.
     pub(super) fn clear_slot_ask(&self) {
         *lock(&self.slot_asks) = None;
+    }
+
+    /// Attaches the epoch's handler of this peer's asks for room on its GPUs
+    /// ([`MainProcessResponse::RoomWanted`]), which answers each exactly once
+    /// ([`RoomAsk::answer`]), and hands it at once the asks that arrived before.
+    pub(crate) fn on_room_ask(&self, handler: impl Fn(RoomAsk) + Send + Sync + 'static) {
+        let handler: Arc<dyn Fn(RoomAsk) + Send + Sync> = Arc::new(handler);
+        let pending = {
+            let mut sink = lock(&self.room_asks);
+            match std::mem::replace(&mut *sink, RoomAskSink::Attached(Arc::clone(&handler))) {
+                RoomAskSink::Pending(pending) => pending,
+                RoomAskSink::Attached(_) => Vec::new(),
+            }
+        };
+        for ask in pending {
+            handler(ask);
+        }
     }
 
     /// Attaches the scheduler node's reclaim handler for unsolicited `Event::Reclaim` and
@@ -1447,6 +1539,15 @@ fn settle(rank: u32, sinks: &LinkSinks<'_>, FromPeer { id, response }: FromPeer)
         }
         MainProcessResponse::SanitizerSlotWanted { groups, token } => {
             deliver_slot_ask(rank, sinks.slot_asks, PeerSlotAsk::Wanted { groups, token });
+            return;
+        }
+        MainProcessResponse::RoomWanted { token, needed } => {
+            let (room_asks, outbox, wake) = sinks.room_asks;
+            let ask = RoomAsk {
+                needed,
+                reply: Some((token, outbox.clone(), wake.clone())),
+            };
+            deliver_room_ask(room_asks, ask);
             return;
         }
         MainProcessResponse::SanitizerSlotDecided {

@@ -1977,7 +1977,7 @@ fn an_epoch_update_with_no_target_is_abandoned_at_preparation() {
 }
 
 /// An epoch update whose target takes half of the new requests at first.
-fn part_share(deployment: &mut Deployment) -> (UpdateSpec, ActivePayload) {
+fn part_share(deployment: &mut Deployment) -> (UpdateConfig, ActivePayload) {
     let nodes = deployment.nodes(1);
     let mut switch = deployment.switch(vec![(target_launch(HOST, 0, SPAWNED), Vec::new())]);
     switch.share = WHOLE / 2;
@@ -2123,4 +2123,20 @@ fn epoch_update_holds_sanitizers_before_spawn_and_releases_on_abandon_or_rollbac
         deployment.updater.done(|now_ns| release.done(now_ns));
     }
     assert_eq!(deployment.status()["phase"], "abandoned");
+}
+
+/// An epoch update's status states the rows (real requests) its target's sanitizer
+/// calibrated the bounds it admitted the target under on, and the placements its batch
+/// replayed, as the target's `Parked` report states them.
+#[test]
+fn an_epoch_updates_status_states_the_rows_its_targets_bounds_were_calibrated_on() {
+    let mut deployment = Deployment::new(Refusals::default());
+    deployment
+        .engines
+        .arm_spawned(|engine| engine.state_calibration(Some(1), Some(4)));
+    let update = deployment.epoch(1, LONG);
+    deployment.apply(update);
+    assert_eq!(deployment.status()["phase"], "trial");
+    assert_eq!(deployment.status()["calibration_rows"], 1);
+    assert_eq!(deployment.status()["calibration_placements"], 4);
 }

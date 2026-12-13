@@ -5,11 +5,12 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use anyhow::{Context as _, Result, bail};
 use crossbeam_channel::Sender;
+use hlse_core::epoch::{EpochInput, EpochOutput};
 use service::lock;
 
 use super::verify::{Verification, Verifier, effective_generation_numerics, verify};
@@ -17,7 +18,6 @@ use super::{Prepared, Shaped, epoch, generation, operations};
 use crate::batch::Numerics;
 use crate::process::control::EpochLoop;
 use crate::process::control::jobs::{ControlHandle, FnJob, Lane, SilentJob};
-use crate::process::control::lifecycle::{Lifecycle, Update};
 use crate::process::control::reports;
 use crate::process::ingress::{HandlerPool, chat, router};
 use crate::process::topology::{binding, ranks, shapes};
@@ -138,6 +138,30 @@ pub(super) fn prepare_generation(inputs: PrepareInputs) -> Result<(Prepared, Vec
     // NCCL collective is in flight on any rank during `cuLibraryLoadData` /
     // `cuKernelGetFunction`. Routing through the control thread serializes the boundary with
     // `Drain` and refuses to pause if the engine began draining or discarded the update.
+    // Gives back the epoch's own KV cache tail, its running requests giving way to the host
+    // where they hold it, until each device has room for what the generation maps there, the
+    // peers' devices among them (`generation::make_room`), on the operations thread, where the
+    // epoch's segments change, while the schedulers serve. Only the scheduler node calls it: a
+    // peer asks the scheduler node for its room. A process of one device makes its room so
+    // too: its KV cache fills its quota as any process's does, and only the boundary's module
+    // loads, which wait on no other device, skip the control thread when it serves alone.
+    let room_control = control.clone();
+    let room = move |devices: std::collections::BTreeMap<[u8; 16], u64>| -> Result<()> {
+        let (reply, replied) = crossbeam_channel::bounded(1);
+        let devices_bound = (devices, crate::storage::capacity::Bound::Quota);
+        let answer = move |made| {
+            let _ = reply.send(made);
+        };
+        if !room_control.post(move |proc| proc.own_room(devices_bound, answer)) {
+            bail!("the control thread ended before making room for the generation");
+        }
+        replied.recv().map_err(|_| {
+            anyhow::anyhow!("the engine ended before making room for the generation")
+        })?
+    };
+    // The epoch's sanitizer verifies the generation with storage of its own outside every quota,
+    // and takes the room a raise of it lacks from the same tail, on one device as on several.
+    let sanitizer_room = super::sanitizer_room(control.clone());
     let boundary = move |job: Box<dyn FnOnce() -> Result<()> + Send>| -> Result<()> {
         if alone {
             return service::logging::timed("load", job);
@@ -193,7 +217,7 @@ pub(super) fn prepare_generation(inputs: PrepareInputs) -> Result<(Prepared, Vec
         verify(
             &sandbox,
             (generation, options.as_ref()),
-            replay_batches.clone(),
+            (replay_batches.clone(), Some(Arc::clone(&sanitizer_room))),
             (&serving_options, &engine_config),
             (probing.as_deref(), &store, &egress),
         )
@@ -202,6 +226,7 @@ pub(super) fn prepare_generation(inputs: PrepareInputs) -> Result<(Prepared, Vec
         admitted,
         uncompared,
         opens: verified_opens,
+        calibration,
     } = match resolve() {
         Ok(verification) => verification,
         Err(error) => {
@@ -224,7 +249,7 @@ pub(super) fn prepare_generation(inputs: PrepareInputs) -> Result<(Prepared, Vec
         &binding,
         peer_modules.as_ref(),
         markers.as_deref(),
-        &boundary,
+        (&boundary, &room),
     )
     .and_then(|(sources, reshaped)| {
         // The generation's graph options with the bounds they hold the engine to, and how its
@@ -296,6 +321,7 @@ pub(super) fn prepare_generation(inputs: PrepareInputs) -> Result<(Prepared, Vec
             sources,
             numerics,
             opens,
+            calibration,
         };
         Ok((prepared, uncompared))
     })
@@ -359,7 +385,6 @@ pub(super) enum CommitOutcome {
         result: Result<()>,
     },
     RolledBack {
-        kept: u64,
         update: u64,
         reason: String,
         result: Result<()>,
@@ -412,17 +437,19 @@ pub(super) struct GrowState {
     pub(super) binding: Arc<binding::WeightBinding>,
     pub(super) relist: Option<u64>,
     pub(super) switch_host: Arc<std::sync::Mutex<operations::reclaim::ReclaimState>>,
-    pub(super) grow_retrigger: Arc<AtomicBool>,
+    pub(super) grow_retrigger: Arc<AtomicU64>,
     pub(super) transfers: Option<Arc<std::sync::Mutex<Option<epoch::Transfers>>>>,
     pub(super) round: u32,
     pub(super) first_round: bool,
     pub(super) blocked_grants: BTreeSet<usize>,
 }
 
-/// Outcome of one incremental grow round: whether predecessor storage retired during this round
-/// and the next round's state (or `None` when growth reached fixpoint).
+/// Outcome of one incremental grow round: whether predecessor storage retired during this round,
+/// any retrigger token consumed by the worker, and the next round's state (or `None` when growth
+/// reached fixpoint).
 struct GrowStep {
     predecessor_retired: bool,
+    consumed_retrigger_gen: u64,
     next: Option<Box<GrowState>>,
 }
 
@@ -470,6 +497,7 @@ pub(super) fn dispatch_grow_round(proc: &mut EpochLoop, mut state: GrowState) {
                 let _ = epoch::state_growth(&state.schedulers, &state.head, &state.binding, false);
                 return Ok(GrowStep {
                     predecessor_retired,
+                    consumed_retrigger_gen: 0,
                     next: None,
                 });
             }
@@ -486,7 +514,7 @@ pub(super) fn dispatch_grow_round(proc: &mut EpochLoop, mut state: GrowState) {
                     // 1. Another `Grow` arrived while this round was running (`grow_retrigger`);
                     // 2. The co-resident predecessor retired during this round, releasing GPU quota
                     //    after `grow_round` already returned `created == 0`.
-                    let retriggered = state.grow_retrigger.swap(false, Ordering::AcqRel);
+                    let consumed_retrigger_gen = state.grow_retrigger.swap(0, Ordering::AcqRel);
                     let retired_now = state.relist.is_some_and(|predecessor| {
                         settle_retired_predecessor(&state.schedulers, &state.binding, predecessor)
                     });
@@ -494,17 +522,19 @@ pub(super) fn dispatch_grow_round(proc: &mut EpochLoop, mut state: GrowState) {
                         state.relist = None;
                         predecessor_retired = true;
                     }
-                    if retriggered || retired_now {
+                    if consumed_retrigger_gen != 0 || retired_now {
                         state.round = 1;
                         state.first_round = true;
                         return Ok(GrowStep {
                             predecessor_retired,
+                            consumed_retrigger_gen,
                             next: Some(Box::new(state)),
                         });
                     }
                     epoch::state_growth(&state.schedulers, &state.head, &state.binding, false)?;
                     Ok(GrowStep {
                         predecessor_retired,
+                        consumed_retrigger_gen: 0,
                         next: None,
                     })
                 }
@@ -512,6 +542,7 @@ pub(super) fn dispatch_grow_round(proc: &mut EpochLoop, mut state: GrowState) {
                     state.round = state.round.saturating_mul(2).min(epoch::MAX_GROW_ROUND);
                     Ok(GrowStep {
                         predecessor_retired,
+                        consumed_retrigger_gen: 0,
                         next: Some(Box::new(state)),
                     })
                 }
@@ -525,62 +556,95 @@ pub(super) fn dispatch_grow_round(proc: &mut EpochLoop, mut state: GrowState) {
         move |outcome: Result<GrowStep>, proc: &mut EpochLoop| match outcome {
             Ok(GrowStep {
                 predecessor_retired,
+                consumed_retrigger_gen,
                 next: Some(mut next),
             }) => {
-                if predecessor_retired {
-                    proc.storage.relist_predecessor = None;
-                }
-                next.relist = proc.storage.relist_predecessor;
-                let update_steady = matches!(proc.generations.update, Update::Steady);
-                if proc.lifecycle == Lifecycle::Serving
-                    && update_steady
-                    && !lock(&proc.storage.switch_host).has_active_reclaim()
-                {
-                    dispatch_grow_round(proc, *next);
-                    return;
-                }
-                let schedulers = next.schedulers;
-                let head = next.head;
-                let binding = next.binding;
-                proc.dispatch(SilentJob::serial(move || {
-                    let _held = binding.restructuring();
-                    let _ = epoch::state_growth(&schedulers, &head, &binding, false);
-                }));
-                proc.storage.growth.in_flight = false;
-                proc.storage
-                    .growth
-                    .retrigger
-                    .store(false, Ordering::Release);
-                if proc.lifecycle == Lifecycle::Serving && !update_steady {
-                    proc.storage.growth.pending = true;
-                }
-                for (front, id) in proc.storage.growth.take_all_waiters() {
-                    proc.operated(front, id, Ok(None));
+                let reclaim_active = lock(&proc.storage.switch_host).has_active_reclaim();
+                for output in proc.step_control(EpochInput::GrowRoundContinue {
+                    predecessor_retired,
+                    consumed_retrigger_gen,
+                    reclaim_active,
+                }) {
+                    match output {
+                        EpochOutput::ContinueGrow { relist_predecessor } => {
+                            next.relist = relist_predecessor;
+                            dispatch_grow_round(proc, *next);
+                            return;
+                        }
+                        EpochOutput::StopGrow { clear_growing } => {
+                            if clear_growing {
+                                let schedulers = next.schedulers;
+                                let head = next.head;
+                                let binding = next.binding;
+                                proc.dispatch(SilentJob::serial(move || {
+                                    let _held = binding.restructuring();
+                                    let _ =
+                                        epoch::state_growth(&schedulers, &head, &binding, false);
+                                }));
+                            }
+                            proc.storage.growth.retrigger_signal.store(0, Ordering::Release);
+                            for (front, id) in proc.storage.growth.take_all_waiters() {
+                                proc.operated(front, id, Ok(None));
+                            }
+                            return;
+                        }
+                        _ => {}
+                    }
                 }
             }
             Ok(GrowStep {
                 predecessor_retired,
+                consumed_retrigger_gen: _,
                 next: None,
             }) => {
-                if predecessor_retired {
-                    proc.storage.relist_predecessor = None;
-                }
-                proc.storage.growth.in_flight = false;
+                let reclaim_active = lock(&proc.storage.switch_host).has_active_reclaim();
+                let has_session = proc.segment_parts().is_ok();
                 let done_waiters = std::mem::take(&mut proc.storage.growth.waiters);
                 for (front, id) in done_waiters {
                     proc.operated(front, id, Ok(None));
                 }
-                let retrigger = proc.storage.growth.retrigger.swap(false, Ordering::AcqRel);
                 let queued = std::mem::take(&mut proc.storage.growth.next_waiters);
-                if retrigger {
-                    proc.storage.growth.waiters = queued;
-                    proc.request_grow(super::GrowTrigger::ReclaimLifted);
-                    if !proc.storage.growth.in_flight {
-                        for (front, id) in proc.storage.growth.take_all_waiters() {
-                            proc.operated(front, id, Ok(None));
-                        }
+                proc.storage.growth.retrigger_signal.store(0, Ordering::Release);
+                let outputs = proc.step_control(EpochInput::GrowFinished {
+                    predecessor_retired,
+                    ok: true,
+                    reclaim_active,
+                    has_session,
+                });
+                let mut restarted = false;
+                for output in outputs {
+                    if let EpochOutput::GrowEnded {
+                        failed: false,
+                        restart_grow: Some(relist),
+                    } = output
+                        && let Ok((schedulers, head, binding)) = proc.segment_parts()
+                    {
+                        restarted = true;
+                        proc.storage.growth.waiters = queued.clone();
+                        let switch_host = Arc::clone(&proc.storage.switch_host);
+                        let grow_retrigger = Arc::clone(&proc.storage.growth.retrigger_signal);
+                        let transfers = proc
+                            .engine
+                            .as_ref()
+                            .map(|engine| Arc::clone(&engine.transition.transfers));
+                        dispatch_grow_round(
+                            proc,
+                            GrowState {
+                                schedulers,
+                                head,
+                                binding,
+                                relist,
+                                switch_host,
+                                grow_retrigger,
+                                transfers,
+                                round: 1,
+                                first_round: true,
+                                blocked_grants: BTreeSet::new(),
+                            },
+                        );
                     }
-                } else {
+                }
+                if !restarted {
                     for (front, id) in queued {
                         proc.operated(front, id, Ok(None));
                     }
@@ -594,11 +658,13 @@ pub(super) fn dispatch_grow_round(proc: &mut EpochLoop, mut state: GrowState) {
                 } else {
                     tracing::warn!(error = %message, "growing the cache failed");
                 }
-                proc.storage.growth.in_flight = false;
-                proc.storage
-                    .growth
-                    .retrigger
-                    .store(false, Ordering::Release);
+                proc.storage.growth.retrigger_signal.store(0, Ordering::Release);
+                let _ = proc.step_control(EpochInput::GrowFinished {
+                    predecessor_retired: false,
+                    ok: false,
+                    reclaim_active: false,
+                    has_session: false,
+                });
                 for (front, id) in proc.storage.growth.take_all_waiters() {
                     proc.operated(front, id, Err(anyhow::anyhow!(message.clone())));
                 }

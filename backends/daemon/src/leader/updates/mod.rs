@@ -37,7 +37,7 @@ use super::prepare::{
 use super::replica::{Ended, EpochTarget, FractionBoosts, Replica, apply_program, take};
 use super::replicas::Replicas;
 use super::wal::Wal;
-use crate::config::{Config, Stated};
+use crate::config::{Config, ExplicitKeys};
 use crate::engine::client::{EngineClient, EngineOp, EngineReply, Program};
 use crate::engine::control::{EngineControl, LaunchNumbers, NodeOp, NodeReply};
 use crate::epoch::Epoch;
@@ -690,7 +690,7 @@ impl Leader {
     pub(crate) async fn apply(
         &self,
         target: Config,
-        stated: Stated,
+        stated: ExplicitKeys,
         checkpoints: &Checkpoints,
         force: bool,
         number: u64,
@@ -709,7 +709,7 @@ impl Leader {
     async fn apply_change(
         &self,
         target: Config,
-        stated: Stated,
+        stated: ExplicitKeys,
         checkpoints: &Checkpoints,
         force: bool,
         number: u64,
@@ -923,7 +923,7 @@ impl Leader {
     async fn apply_in_place(
         &self,
         target: Config,
-        stated: Stated,
+        stated: ExplicitKeys,
         checkpoints: &Checkpoints,
         revision: u64,
     ) -> Result<Convergence, UpdateError> {
@@ -968,7 +968,7 @@ impl Leader {
         &self,
         replicas: &[Arc<Replica>],
         current: &Config,
-        (target, stated, checkpoints): (&Config, &Stated, &Checkpoints),
+        (target, stated, checkpoints): (&Config, &ExplicitKeys, &Checkpoints),
         number: u64,
         revision: u64,
     ) -> Result<bool, UpdateError> {
@@ -1462,7 +1462,7 @@ impl Leader {
 
         let mut engine = prepare_engine(
             target,
-            &Stated::from_paths(Vec::new()),
+            &ExplicitKeys::from_paths(Vec::new()),
             checkpoints,
             installed_media,
         )
@@ -1852,9 +1852,11 @@ impl Leader {
     }
 
     /// Snapshots real captured serving batches from [`Self::replay_buffer`] for `Sanitizer`
-    /// verification. When `wait_if_empty` is true (generation update on a real GPU deployment),
-    /// waits up to `engine.sanitizer.timeout` for real traffic rather than synthesizing a
-    /// fallback batch.
+    /// verification (`ReplayBuffer::calibration_snapshot`): batches of at least
+    /// [`proto::replay::TARGET_CALIBRATION_ROWS`] rows when the ring holds any, else the widest
+    /// real batches it holds, taken at once. Only a ring that holds no real batch makes the
+    /// update wait, as `wait` states, up to `engine.sanitizer.timeout` for the first real request
+    /// rather than synthesizing a fallback batch.
     async fn snapshot_replay_batches(
         &self,
         engine: &EngineConfig,
@@ -1873,9 +1875,6 @@ impl Leader {
                 ))
             })?;
         let mut batches = buffer.calibration_snapshot(&filter);
-        // The ring hands out only batches of enough rows for the sanitizer's calibration
-        // ([`crate::leader::replay_buffer::TARGET_CALIBRATION_ROWS`]); smaller batches it
-        // recorded show that the deployment serves, and more concurrent traffic will come.
         let waits = match wait {
             ReplayWait::Always => true,
             ReplayWait::WhileServed => !buffer.is_empty(),
@@ -1888,20 +1887,15 @@ impl Leader {
             // request, which the submitting command also reports ([`ReplayBuffer::traffic`]).
             tracing::info!(
                 timeout_s = timeout.as_secs(),
-                calibration_rows = crate::leader::replay_buffer::TARGET_CALIBRATION_ROWS,
-                "the update waits for real requests: the sanitizer verifies only on real \
-                 traffic, and the replay buffer holds no batch of enough concurrent requests"
+                "the update waits for a real request: the sanitizer verifies only on real \
+                 traffic, and the replay buffer holds no real request to verify on"
             );
             let began = std::time::Instant::now();
             let wait_buf = Arc::clone(&buffer);
             let wait_filter = filter.clone();
             batches = tokio::task::spawn_blocking(move || {
                 let _recording = recording;
-                wait_buf.wait_for_matching(
-                    &wait_filter,
-                    crate::leader::replay_buffer::TARGET_CALIBRATION_ROWS,
-                    timeout,
-                )
+                wait_buf.wait_for_matching(&wait_filter, timeout)
             })
             .await
             .unwrap_or_default();
@@ -1909,21 +1903,36 @@ impl Leader {
                 tracing::info!(
                     waited_ms = began.elapsed().as_millis() as u64,
                     batches = batches.len(),
-                    "real requests arrived: the update goes on"
+                    "a real request arrived: the update goes on"
                 );
             }
             if batches.is_empty() {
                 return Err(UpdateError::Failed(anyhow::anyhow!(
-                    "sanitizer timed out after {}s waiting for a ReplayBuffer batch of at least {} \
-                     concurrent real requests, which it calibrates its bound on (send concurrent \
-                     real requests before triggering an update)",
-                    timeout.as_secs(),
-                    crate::leader::replay_buffer::TARGET_CALIBRATION_ROWS
+                    "sanitizer timed out after {}s waiting for a real request in the \
+                     ReplayBuffer, which it verifies the update on (send a real request before \
+                     triggering an update)",
+                    timeout.as_secs()
                 )));
             }
         }
         if batches.is_empty() {
             return Ok(Vec::new());
+        }
+        // The rows the sanitizer can calibrate on: fewer than a full calibration batch only when
+        // the ring recorded fewer real requests of one step kind, which the verdict then states.
+        let widest = batches
+            .iter()
+            .map(|batch| batch.rows.len())
+            .max()
+            .unwrap_or(0);
+        if widest < proto::replay::TARGET_CALIBRATION_ROWS {
+            tracing::info!(
+                widest_rows = widest,
+                target_rows = proto::replay::TARGET_CALIBRATION_ROWS,
+                batches = batches.len(),
+                "the update verifies on every real request the replay buffer recorded, fewer than \
+                 a full calibration batch holds"
+            );
         }
         service::msgpack::encode(&batches).map_err(|error| {
             UpdateError::Failed(anyhow::anyhow!("encoding ReplayBuffer batches: {error}"))
@@ -1931,14 +1940,16 @@ impl Leader {
     }
 }
 
-/// When an update waits for real traffic before it takes the replay batches its sanitizer
-/// verifies with ([`Leader::snapshot_replay_batches`]).
+/// When an update whose ring holds no real batch its filter admits waits for the first real
+/// request before it takes the replay batches its sanitizer verifies with
+/// ([`Leader::snapshot_replay_batches`]). A ring that holds any such batch never makes an update
+/// wait.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReplayWait {
     /// A generation's update: it verifies its candidate on the batches, so it waits for them.
     Always,
-    /// An epoch update: it waits when the ring recorded traffic but no batch of enough rows; a
-    /// ring that recorded none leaves its target uncompared.
+    /// An epoch update: it waits when the ring recorded traffic but holds no batch the filter
+    /// admits; a ring that recorded none leaves its target uncompared.
     WhileServed,
     /// A program's update: it takes what the ring holds now and does not wait.
     Never,

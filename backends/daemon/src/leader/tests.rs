@@ -675,7 +675,7 @@ async fn multi_host_peer_loss_wakes_replica_watch_and_terminates_both_hosts() {
     // EngineControl to respawn).
     let closed_reason = tokio::time::timeout(std::time::Duration::from_secs(10), async move {
         loop {
-            if let crate::engine::hold::HoldTarget::Closed(reason) =
+            if let crate::engine::hold::GateTarget::Closed(reason) =
                 hold_targets.borrow_and_update().clone()
             {
                 return reason;
@@ -700,12 +700,12 @@ async fn multi_host_peer_loss_wakes_replica_watch_and_terminates_both_hosts() {
 }
 
 /// Regression for `#2208` Defect 7: once `Replica::shutdown()` closes `hold` permanently, racing
-/// `relaunch_lost()` or `set_target(HoldTarget::Holding)` calls can never revert `HoldTarget::Closed`
-/// back to `HoldTarget::Holding`, and blocked submission waiters wake immediately with `Unavailable`.
+/// `relaunch_lost()` or `set_target(GateTarget::Holding)` calls can never revert `GateTarget::Closed`
+/// back to `GateTarget::Holding`, and blocked submission waiters wake immediately with `Unavailable`.
 #[tokio::test(flavor = "multi_thread")]
 async fn shutdown_hold_closure_is_monotonically_irreversible_against_relaunch_lost() {
     use crate::engine::client::EngineClient;
-    use crate::engine::hold::{HoldState, HoldTarget};
+    use crate::engine::hold::{GateState, GateTarget};
 
     let (daemon, link) = std::os::unix::net::UnixStream::pair().unwrap();
     let reader = service::Connection::new(daemon).unwrap();
@@ -728,15 +728,15 @@ async fn shutdown_hold_closure_is_monotonically_irreversible_against_relaunch_lo
 
     // Shutdown permanently closes the hold.
     engine.shutdown().await.expect("shutdown completes");
-    assert!(matches!(replica.hold.state(), HoldState::Closed(_)));
+    assert!(matches!(replica.hold.state(), GateState::Closed(_)));
 
     // Racing `relaunch_lost()` and direct `set_target(Holding)` must be strict no-ops.
     replica.relaunch_lost();
-    replica.hold.set_target(HoldTarget::Holding);
+    replica.hold.set_target(GateTarget::Holding);
     tokio::task::yield_now().await;
 
     assert!(
-        matches!(replica.hold.state(), HoldState::Closed(_)),
+        matches!(replica.hold.state(), GateState::Closed(_)),
         "shutdown hold closure must remain monotonically Closed, got {:?}",
         replica.hold.state()
     );

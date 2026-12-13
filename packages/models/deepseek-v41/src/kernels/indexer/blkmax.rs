@@ -9,8 +9,8 @@ use super::sources::{INDEX_SCORE_SM100, RADIX_TOPK_CUDA};
 use crate::kernels::device_sms;
 use crate::kernels::kv::{Place, SourceRows, page_stride};
 
-/// The arguments of [`IndexScoreFullBlkmax`].
-pub struct IndexScoreFullBlkmaxArgs<'a> {
+/// The arguments of [`IndexScoreFullBlockMax`].
+pub struct IndexScoreFullBlockMaxArgs<'a> {
     pub q_codes: &'a Tensor,
     pub q_scales: &'a Tensor,
     pub weights: &'a Tensor,
@@ -28,13 +28,13 @@ pub struct IndexScoreFullBlkmaxArgs<'a> {
 /// Blackwell `sm_100a` 7-warp 4-stage 2D-TMA Level-1 indexer that emits both full scores and
 /// 8-key `blk_max` summaries via warp-shuffle reduction for mathematically exact block-max
 /// superset top-k.
-pub struct IndexScoreFullBlkmax;
+pub struct IndexScoreFullBlockMax;
 
-impl Op for IndexScoreFullBlkmax {
+impl Op for IndexScoreFullBlockMax {
     const NAME: &'static str = "index_score_full_blkmax";
-    type Args<'a> = IndexScoreFullBlkmaxArgs<'a>;
+    type Args<'a> = IndexScoreFullBlockMaxArgs<'a>;
 
-    fn arguments<'a>(a: &'a mut IndexScoreFullBlkmaxArgs<'_>) -> Vec<Arg<'a>> {
+    fn arguments<'a>(a: &'a mut IndexScoreFullBlockMaxArgs<'_>) -> Vec<Arg<'a>> {
         let mut arguments = vec![
             Arg::Read(a.q_codes),
             Arg::Read(a.q_scales),
@@ -54,7 +54,7 @@ impl Op for IndexScoreFullBlkmax {
         arguments
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<IndexScoreFullBlkmaxArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<IndexScoreFullBlockMaxArgs<'a>> {
         let [
             q_codes,
             q_scales,
@@ -78,7 +78,7 @@ impl Op for IndexScoreFullBlkmax {
             scores,
             blk_max,
         ] = listed(Self::NAME, arguments)?;
-        Ok(IndexScoreFullBlkmaxArgs {
+        Ok(IndexScoreFullBlockMaxArgs {
             q_codes: q_codes.read()?,
             q_scales: q_scales.read()?,
             weights: weights.read()?,
@@ -103,8 +103,8 @@ impl Op for IndexScoreFullBlkmax {
     }
 }
 
-fn launch_index_score_full_blkmax(a: IndexScoreFullBlkmaxShardedArgs<'_>) -> Result<()> {
-    let IndexScoreFullBlkmaxShardedArgs {
+fn launch_index_score_full_blkmax(a: IndexScoreFullBlockMaxShardedArgs<'_>) -> Result<()> {
+    let IndexScoreFullBlockMaxShardedArgs {
         q_codes,
         q_scales,
         weights,
@@ -209,11 +209,11 @@ fn launch_index_score_full_blkmax(a: IndexScoreFullBlkmaxShardedArgs<'_>) -> Res
     )
 }
 
-struct IndexScoreFullBlkmaxKernel;
+struct IndexScoreFullBlockMaxKernel;
 
-impl Kernel<IndexScoreFullBlkmax> for IndexScoreFullBlkmaxKernel {
-    fn launch(&self, a: IndexScoreFullBlkmaxArgs<'_>) -> Result<()> {
-        launch_index_score_full_blkmax(IndexScoreFullBlkmaxShardedArgs {
+impl Kernel<IndexScoreFullBlockMax> for IndexScoreFullBlockMaxKernel {
+    fn launch(&self, a: IndexScoreFullBlockMaxArgs<'_>) -> Result<()> {
+        launch_index_score_full_blkmax(IndexScoreFullBlockMaxShardedArgs {
             q_codes: a.q_codes,
             q_scales: a.q_scales,
             weights: a.weights,
@@ -231,8 +231,8 @@ impl Kernel<IndexScoreFullBlkmax> for IndexScoreFullBlkmaxKernel {
     }
 }
 
-/// The arguments of [`SelectTopkFullBlkmax`].
-pub struct SelectTopkFullBlkmaxArgs<'a> {
+/// The arguments of [`SelectTopkFullBlockMax`].
+pub struct SelectTopkFullBlockMaxArgs<'a> {
     pub scores: &'a Tensor,
     pub blk_max: &'a Tensor,
     pub place: Place<'a>,
@@ -244,13 +244,13 @@ pub struct SelectTopkFullBlkmaxArgs<'a> {
 
 /// Mathematically exact block-max superset top-k (`blkmax`): scans L2-resident 8-key `blk_max`,
 /// selects the exact top-K blocks, then resolves exact top-K elements in SMEM (0 bit diffs).
-pub struct SelectTopkFullBlkmax;
+pub struct SelectTopkFullBlockMax;
 
-impl Op for SelectTopkFullBlkmax {
+impl Op for SelectTopkFullBlockMax {
     const NAME: &'static str = "select_topk_full_blkmax";
-    type Args<'a> = SelectTopkFullBlkmaxArgs<'a>;
+    type Args<'a> = SelectTopkFullBlockMaxArgs<'a>;
 
-    fn arguments<'a>(a: &'a mut SelectTopkFullBlkmaxArgs<'_>) -> Vec<Arg<'a>> {
+    fn arguments<'a>(a: &'a mut SelectTopkFullBlockMaxArgs<'_>) -> Vec<Arg<'a>> {
         let mut arguments = vec![Arg::Read(a.scores), Arg::Read(a.blk_max)];
         arguments.extend(a.place.arguments());
         arguments.extend(a.source.arguments());
@@ -262,7 +262,7 @@ impl Op for SelectTopkFullBlkmax {
         arguments
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<SelectTopkFullBlkmaxArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<SelectTopkFullBlockMaxArgs<'a>> {
         let [
             scores,
             blk_max,
@@ -281,7 +281,7 @@ impl Op for SelectTopkFullBlkmax {
             q_count,
             out,
         ] = listed(Self::NAME, arguments)?;
-        Ok(SelectTopkFullBlkmaxArgs {
+        Ok(SelectTopkFullBlockMaxArgs {
             scores: scores.read()?,
             blk_max: blk_max.read()?,
             place: Place::from_arguments([tables, slots, positions, offsets])?,
@@ -301,8 +301,8 @@ impl Op for SelectTopkFullBlkmax {
     }
 }
 
-fn launch_select_topk_full_blkmax(a: SelectTopkFullBlkmaxShardedArgs<'_>) -> Result<()> {
-    let SelectTopkFullBlkmaxShardedArgs {
+fn launch_select_topk_full_blkmax(a: SelectTopkFullBlockMaxShardedArgs<'_>) -> Result<()> {
+    let SelectTopkFullBlockMaxShardedArgs {
         scores,
         blk_max,
         place,
@@ -339,11 +339,11 @@ fn launch_select_topk_full_blkmax(a: SelectTopkFullBlkmaxShardedArgs<'_>) -> Res
     compute::launch(&module, Grid::linear(q_count), &mut args)
 }
 
-struct SelectTopkFullBlkmaxKernel;
+struct SelectTopkFullBlockMaxKernel;
 
-impl Kernel<SelectTopkFullBlkmax> for SelectTopkFullBlkmaxKernel {
-    fn launch(&self, a: SelectTopkFullBlkmaxArgs<'_>) -> Result<()> {
-        launch_select_topk_full_blkmax(SelectTopkFullBlkmaxShardedArgs {
+impl Kernel<SelectTopkFullBlockMax> for SelectTopkFullBlockMaxKernel {
+    fn launch(&self, a: SelectTopkFullBlockMaxArgs<'_>) -> Result<()> {
+        launch_select_topk_full_blkmax(SelectTopkFullBlockMaxShardedArgs {
             scores: a.scores,
             blk_max: a.blk_max,
             place: a.place,
@@ -356,8 +356,8 @@ impl Kernel<SelectTopkFullBlkmax> for SelectTopkFullBlkmaxKernel {
     }
 }
 
-/// The arguments of [`SelectCandidateBlocksBlkmax`].
-pub struct SelectCandidateBlocksBlkmaxArgs<'a> {
+/// The arguments of [`SelectCandidateBlocksBlockMax`].
+pub struct SelectCandidateBlocksBlockMaxArgs<'a> {
     pub blk_max: &'a Tensor,
     pub place: Place<'a>,
     pub source: SourceRows,
@@ -369,13 +369,13 @@ pub struct SelectCandidateBlocksBlkmaxArgs<'a> {
 
 /// Level-1 candidate block selection reading ONLY pre-emitted 8-key `blk_max` (zero reads of
 /// 128K `scores`, 4 CTAs/SM, zero spills, bit-exact with [`SelectCandidateBlocks`]).
-pub struct SelectCandidateBlocksBlkmax;
+pub struct SelectCandidateBlocksBlockMax;
 
-impl Op for SelectCandidateBlocksBlkmax {
+impl Op for SelectCandidateBlocksBlockMax {
     const NAME: &'static str = "select_candidate_blocks_blkmax";
-    type Args<'a> = SelectCandidateBlocksBlkmaxArgs<'a>;
+    type Args<'a> = SelectCandidateBlocksBlockMaxArgs<'a>;
 
-    fn arguments<'a>(a: &'a mut SelectCandidateBlocksBlkmaxArgs<'_>) -> Vec<Arg<'a>> {
+    fn arguments<'a>(a: &'a mut SelectCandidateBlocksBlockMaxArgs<'_>) -> Vec<Arg<'a>> {
         let mut arguments = vec![Arg::Read(a.blk_max)];
         arguments.extend(a.place.arguments());
         arguments.extend(a.source.arguments());
@@ -388,7 +388,9 @@ impl Op for SelectCandidateBlocksBlkmax {
         arguments
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<SelectCandidateBlocksBlkmaxArgs<'a>> {
+    fn from_arguments<'a>(
+        arguments: Vec<Arg<'a>>,
+    ) -> Result<SelectCandidateBlocksBlockMaxArgs<'a>> {
         let [
             blk_max,
             tables,
@@ -407,7 +409,7 @@ impl Op for SelectCandidateBlocksBlkmax {
             block_size,
             out,
         ] = listed(Self::NAME, arguments)?;
-        Ok(SelectCandidateBlocksBlkmaxArgs {
+        Ok(SelectCandidateBlocksBlockMaxArgs {
             blk_max: blk_max.read()?,
             place: Place::from_arguments([tables, slots, positions, offsets])?,
             source: SourceRows::from_arguments([
@@ -428,9 +430,9 @@ impl Op for SelectCandidateBlocksBlkmax {
 }
 
 fn launch_select_candidate_blocks_blkmax(
-    a: SelectCandidateBlocksBlkmaxShardedArgs<'_>,
+    a: SelectCandidateBlocksBlockMaxShardedArgs<'_>,
 ) -> Result<()> {
-    let SelectCandidateBlocksBlkmaxShardedArgs {
+    let SelectCandidateBlocksBlockMaxShardedArgs {
         blk_max,
         place,
         source,
@@ -470,11 +472,11 @@ fn launch_select_candidate_blocks_blkmax(
     compute::launch(&module, Grid::linear(q_count), &mut args)
 }
 
-struct SelectCandidateBlocksBlkmaxKernel;
+struct SelectCandidateBlocksBlockMaxKernel;
 
-impl Kernel<SelectCandidateBlocksBlkmax> for SelectCandidateBlocksBlkmaxKernel {
-    fn launch(&self, a: SelectCandidateBlocksBlkmaxArgs<'_>) -> Result<()> {
-        launch_select_candidate_blocks_blkmax(SelectCandidateBlocksBlkmaxShardedArgs {
+impl Kernel<SelectCandidateBlocksBlockMax> for SelectCandidateBlocksBlockMaxKernel {
+    fn launch(&self, a: SelectCandidateBlocksBlockMaxArgs<'_>) -> Result<()> {
+        launch_select_candidate_blocks_blkmax(SelectCandidateBlocksBlockMaxShardedArgs {
             blk_max: a.blk_max,
             place: a.place,
             source: a.source,
@@ -487,8 +489,8 @@ impl Kernel<SelectCandidateBlocksBlkmax> for SelectCandidateBlocksBlkmaxKernel {
     }
 }
 
-/// The arguments of [`IndexScoreFullBlkmaxSharded`].
-pub struct IndexScoreFullBlkmaxShardedArgs<'a> {
+/// The arguments of [`IndexScoreFullBlockMaxSharded`].
+pub struct IndexScoreFullBlockMaxShardedArgs<'a> {
     pub q_codes: &'a Tensor,
     pub q_scales: &'a Tensor,
     pub weights: &'a Tensor,
@@ -506,13 +508,13 @@ pub struct IndexScoreFullBlkmaxShardedArgs<'a> {
 
 /// TP-sharded Level-1 `blkmax` indexer scoring over shard-local `(q_codes, q_scales, weights)`
 /// starting at global token `q_in_base`.
-pub struct IndexScoreFullBlkmaxSharded;
+pub struct IndexScoreFullBlockMaxSharded;
 
-impl Op for IndexScoreFullBlkmaxSharded {
+impl Op for IndexScoreFullBlockMaxSharded {
     const NAME: &'static str = "index_score_full_blkmax_sharded";
-    type Args<'a> = IndexScoreFullBlkmaxShardedArgs<'a>;
+    type Args<'a> = IndexScoreFullBlockMaxShardedArgs<'a>;
 
-    fn arguments<'a>(a: &'a mut IndexScoreFullBlkmaxShardedArgs<'_>) -> Vec<Arg<'a>> {
+    fn arguments<'a>(a: &'a mut IndexScoreFullBlockMaxShardedArgs<'_>) -> Vec<Arg<'a>> {
         let mut arguments = vec![
             Arg::Read(a.q_codes),
             Arg::Read(a.q_scales),
@@ -533,7 +535,9 @@ impl Op for IndexScoreFullBlkmaxSharded {
         arguments
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<IndexScoreFullBlkmaxShardedArgs<'a>> {
+    fn from_arguments<'a>(
+        arguments: Vec<Arg<'a>>,
+    ) -> Result<IndexScoreFullBlockMaxShardedArgs<'a>> {
         let [
             q_codes,
             q_scales,
@@ -558,7 +562,7 @@ impl Op for IndexScoreFullBlkmaxSharded {
             scores,
             blk_max,
         ] = listed(Self::NAME, arguments)?;
-        Ok(IndexScoreFullBlkmaxShardedArgs {
+        Ok(IndexScoreFullBlockMaxShardedArgs {
             q_codes: q_codes.read()?,
             q_scales: q_scales.read()?,
             weights: weights.read()?,
@@ -584,16 +588,16 @@ impl Op for IndexScoreFullBlkmaxSharded {
     }
 }
 
-struct IndexScoreFullBlkmaxShardedKernel;
+struct IndexScoreFullBlockMaxShardedKernel;
 
-impl Kernel<IndexScoreFullBlkmaxSharded> for IndexScoreFullBlkmaxShardedKernel {
-    fn launch(&self, a: IndexScoreFullBlkmaxShardedArgs<'_>) -> Result<()> {
+impl Kernel<IndexScoreFullBlockMaxSharded> for IndexScoreFullBlockMaxShardedKernel {
+    fn launch(&self, a: IndexScoreFullBlockMaxShardedArgs<'_>) -> Result<()> {
         launch_index_score_full_blkmax(a)
     }
 }
 
-/// The arguments of [`SelectTopkFullBlkmaxSharded`].
-pub struct SelectTopkFullBlkmaxShardedArgs<'a> {
+/// The arguments of [`SelectTopkFullBlockMaxSharded`].
+pub struct SelectTopkFullBlockMaxShardedArgs<'a> {
     pub scores: &'a Tensor,
     pub blk_max: &'a Tensor,
     pub place: Place<'a>,
@@ -605,13 +609,13 @@ pub struct SelectTopkFullBlkmaxShardedArgs<'a> {
 }
 
 /// TP-sharded Level-1 `blkmax` exact top-k writing to shard-local `out[out_offset ..]`.
-pub struct SelectTopkFullBlkmaxSharded;
+pub struct SelectTopkFullBlockMaxSharded;
 
-impl Op for SelectTopkFullBlkmaxSharded {
+impl Op for SelectTopkFullBlockMaxSharded {
     const NAME: &'static str = "select_topk_full_blkmax_sharded";
-    type Args<'a> = SelectTopkFullBlkmaxShardedArgs<'a>;
+    type Args<'a> = SelectTopkFullBlockMaxShardedArgs<'a>;
 
-    fn arguments<'a>(a: &'a mut SelectTopkFullBlkmaxShardedArgs<'_>) -> Vec<Arg<'a>> {
+    fn arguments<'a>(a: &'a mut SelectTopkFullBlockMaxShardedArgs<'_>) -> Vec<Arg<'a>> {
         let mut arguments = vec![Arg::Read(a.scores), Arg::Read(a.blk_max)];
         arguments.extend(a.place.arguments());
         arguments.extend(a.source.arguments());
@@ -624,7 +628,9 @@ impl Op for SelectTopkFullBlkmaxSharded {
         arguments
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<SelectTopkFullBlkmaxShardedArgs<'a>> {
+    fn from_arguments<'a>(
+        arguments: Vec<Arg<'a>>,
+    ) -> Result<SelectTopkFullBlockMaxShardedArgs<'a>> {
         let [
             scores,
             blk_max,
@@ -644,7 +650,7 @@ impl Op for SelectTopkFullBlkmaxSharded {
             q_count,
             out,
         ] = listed(Self::NAME, arguments)?;
-        Ok(SelectTopkFullBlkmaxShardedArgs {
+        Ok(SelectTopkFullBlockMaxShardedArgs {
             scores: scores.read()?,
             blk_max: blk_max.read()?,
             place: Place::from_arguments([tables, slots, positions, offsets])?,
@@ -665,16 +671,16 @@ impl Op for SelectTopkFullBlkmaxSharded {
     }
 }
 
-struct SelectTopkFullBlkmaxShardedKernel;
+struct SelectTopkFullBlockMaxShardedKernel;
 
-impl Kernel<SelectTopkFullBlkmaxSharded> for SelectTopkFullBlkmaxShardedKernel {
-    fn launch(&self, a: SelectTopkFullBlkmaxShardedArgs<'_>) -> Result<()> {
+impl Kernel<SelectTopkFullBlockMaxSharded> for SelectTopkFullBlockMaxShardedKernel {
+    fn launch(&self, a: SelectTopkFullBlockMaxShardedArgs<'_>) -> Result<()> {
         launch_select_topk_full_blkmax(a)
     }
 }
 
-/// The arguments of [`SelectCandidateBlocksBlkmaxSharded`].
-pub struct SelectCandidateBlocksBlkmaxShardedArgs<'a> {
+/// The arguments of [`SelectCandidateBlocksBlockMaxSharded`].
+pub struct SelectCandidateBlocksBlockMaxShardedArgs<'a> {
     pub blk_max: &'a Tensor,
     pub place: Place<'a>,
     pub source: SourceRows,
@@ -686,13 +692,13 @@ pub struct SelectCandidateBlocksBlkmaxShardedArgs<'a> {
 }
 
 /// TP-sharded Level-1 `blkmax` candidate-block selection writing to shard-local `out[out_offset ..]`.
-pub struct SelectCandidateBlocksBlkmaxSharded;
+pub struct SelectCandidateBlocksBlockMaxSharded;
 
-impl Op for SelectCandidateBlocksBlkmaxSharded {
+impl Op for SelectCandidateBlocksBlockMaxSharded {
     const NAME: &'static str = "select_candidate_blocks_blkmax_sharded";
-    type Args<'a> = SelectCandidateBlocksBlkmaxShardedArgs<'a>;
+    type Args<'a> = SelectCandidateBlocksBlockMaxShardedArgs<'a>;
 
-    fn arguments<'a>(a: &'a mut SelectCandidateBlocksBlkmaxShardedArgs<'_>) -> Vec<Arg<'a>> {
+    fn arguments<'a>(a: &'a mut SelectCandidateBlocksBlockMaxShardedArgs<'_>) -> Vec<Arg<'a>> {
         let mut arguments = vec![Arg::Read(a.blk_max)];
         arguments.extend(a.place.arguments());
         arguments.extend(a.source.arguments());
@@ -708,7 +714,7 @@ impl Op for SelectCandidateBlocksBlkmaxSharded {
 
     fn from_arguments<'a>(
         arguments: Vec<Arg<'a>>,
-    ) -> Result<SelectCandidateBlocksBlkmaxShardedArgs<'a>> {
+    ) -> Result<SelectCandidateBlocksBlockMaxShardedArgs<'a>> {
         let [
             blk_max,
             tables,
@@ -728,7 +734,7 @@ impl Op for SelectCandidateBlocksBlkmaxSharded {
             block_size,
             out,
         ] = listed(Self::NAME, arguments)?;
-        Ok(SelectCandidateBlocksBlkmaxShardedArgs {
+        Ok(SelectCandidateBlocksBlockMaxShardedArgs {
             blk_max: blk_max.read()?,
             place: Place::from_arguments([tables, slots, positions, offsets])?,
             source: SourceRows::from_arguments([
@@ -749,22 +755,22 @@ impl Op for SelectCandidateBlocksBlkmaxSharded {
     }
 }
 
-struct SelectCandidateBlocksBlkmaxShardedKernel;
+struct SelectCandidateBlocksBlockMaxShardedKernel;
 
-impl Kernel<SelectCandidateBlocksBlkmaxSharded> for SelectCandidateBlocksBlkmaxShardedKernel {
-    fn launch(&self, a: SelectCandidateBlocksBlkmaxShardedArgs<'_>) -> Result<()> {
+impl Kernel<SelectCandidateBlocksBlockMaxSharded> for SelectCandidateBlocksBlockMaxShardedKernel {
+    fn launch(&self, a: SelectCandidateBlocksBlockMaxShardedArgs<'_>) -> Result<()> {
         launch_select_candidate_blocks_blkmax(a)
     }
 }
 
 pub(super) fn register() {
-    register::kernel::<IndexScoreFullBlkmax>("", IndexScoreFullBlkmaxKernel);
-    register::kernel::<SelectTopkFullBlkmax>("", SelectTopkFullBlkmaxKernel);
-    register::kernel::<SelectCandidateBlocksBlkmax>("", SelectCandidateBlocksBlkmaxKernel);
-    register::kernel::<IndexScoreFullBlkmaxSharded>("", IndexScoreFullBlkmaxShardedKernel);
-    register::kernel::<SelectTopkFullBlkmaxSharded>("", SelectTopkFullBlkmaxShardedKernel);
-    register::kernel::<SelectCandidateBlocksBlkmaxSharded>(
+    register::kernel::<IndexScoreFullBlockMax>("", IndexScoreFullBlockMaxKernel);
+    register::kernel::<SelectTopkFullBlockMax>("", SelectTopkFullBlockMaxKernel);
+    register::kernel::<SelectCandidateBlocksBlockMax>("", SelectCandidateBlocksBlockMaxKernel);
+    register::kernel::<IndexScoreFullBlockMaxSharded>("", IndexScoreFullBlockMaxShardedKernel);
+    register::kernel::<SelectTopkFullBlockMaxSharded>("", SelectTopkFullBlockMaxShardedKernel);
+    register::kernel::<SelectCandidateBlocksBlockMaxSharded>(
         "",
-        SelectCandidateBlocksBlkmaxShardedKernel,
+        SelectCandidateBlocksBlockMaxShardedKernel,
     );
 }

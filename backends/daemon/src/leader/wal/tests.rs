@@ -4,7 +4,7 @@ use proto::request::{PositionLogprobs, SamplingParams, TokenLogprob};
 
 use super::*;
 use crate::engine::client::EngineClient;
-use crate::engine::hold::HoldTarget;
+use crate::engine::hold::GateTarget;
 use crate::test_support::{Arrival, scripted_client};
 
 /// A text request of a four-token prompt that generates `max_tokens` tokens.
@@ -79,7 +79,7 @@ fn client() -> Arc<EngineClient> {
 
 /// A deployment of one replica whose engine `client` is, and that replica's hold, whose target
 /// a test changes as the replica's engine is lost and replaced.
-fn deployment(client: Arc<EngineClient>) -> (crate::leader::Leader, Arc<RequestHold>) {
+fn deployment(client: Arc<EngineClient>) -> (crate::leader::Leader, Arc<AdmissionGate>) {
     let leader = crate::test_support::leader_over("sim-model".into(), vec![client]);
     let hold = Arc::clone(&leader.replicas()[0].hold);
     (leader, hold)
@@ -314,10 +314,10 @@ async fn epoch_trial_rollback_preserves_streams_running_on_previous_epoch() {
         writer_thread: trial_writer,
     } = interactive_engine(2);
 
-    let old_hold = Arc::new(RequestHold::new());
-    old_hold.set_target(HoldTarget::Engine(Arc::clone(&old_engine)));
-    let trial_hold = Arc::new(RequestHold::new());
-    trial_hold.set_target(HoldTarget::Engine(Arc::clone(&trial_engine)));
+    let old_hold = Arc::new(AdmissionGate::new());
+    old_hold.set_target(GateTarget::Engine(Arc::clone(&old_engine)));
+    let trial_hold = Arc::new(AdmissionGate::new());
+    trial_hold.set_target(GateTarget::Engine(Arc::clone(&trial_engine)));
 
     let old_migrator = Migrator::new(Arc::clone(&old_hold), 0, None).with_wal_and_replay(
         Arc::clone(&wal),
@@ -529,7 +529,7 @@ async fn epoch_trial_rollback_preserves_streams_running_on_previous_epoch() {
     ));
 
     // `trial_zero` emitted zero tokens on epoch 2, so draining back to epoch 1 succeeds cleanly.
-    trial_hold.set_target(HoldTarget::Engine(Arc::clone(&old_engine)));
+    trial_hold.set_target(GateTarget::Engine(Arc::clone(&old_engine)));
     trial_tx
         .send((
             trial_zero_id,
@@ -629,8 +629,8 @@ async fn post_trial_arrivals_and_pre_enter_epoch_tokens_terminate_on_untrusted_r
             finished(2),
         ]
     });
-    let gen_hold = Arc::new(RequestHold::new());
-    gen_hold.set_target(HoldTarget::Engine(Arc::new(gen_engine)));
+    let gen_hold = Arc::new(AdmissionGate::new());
+    gen_hold.set_target(GateTarget::Engine(Arc::new(gen_engine)));
     let gen_migrator = Migrator::new(Arc::clone(&gen_hold), 0, None).with_wal_and_replay(
         Arc::clone(&wal),
         Arc::clone(&replay),
@@ -722,8 +722,8 @@ async fn post_trial_arrivals_and_pre_enter_epoch_tokens_terminate_on_untrusted_r
             finished(2),
         ]
     });
-    let epoch2_hold = Arc::new(RequestHold::new());
-    epoch2_hold.set_target(HoldTarget::Engine(Arc::new(epoch2_engine)));
+    let epoch2_hold = Arc::new(AdmissionGate::new());
+    epoch2_hold.set_target(GateTarget::Engine(Arc::new(epoch2_engine)));
     let epoch2_migrator = Migrator::new(Arc::clone(&epoch2_hold), 0, None).with_wal_and_replay(
         Arc::clone(&wal),
         Arc::clone(&replay),
@@ -785,8 +785,8 @@ async fn post_trial_arrivals_and_pre_enter_epoch_tokens_terminate_on_untrusted_r
             finished(1),
         ]
     });
-    let epoch3_hold = Arc::new(RequestHold::new());
-    epoch3_hold.set_target(HoldTarget::Engine(Arc::new(epoch3_engine)));
+    let epoch3_hold = Arc::new(AdmissionGate::new());
+    epoch3_hold.set_target(GateTarget::Engine(Arc::new(epoch3_engine)));
     let epoch3_migrator = Migrator::new(Arc::clone(&epoch3_hold), 0, None).with_wal_and_replay(
         Arc::clone(&wal),
         Arc::clone(&replay),
@@ -842,8 +842,8 @@ async fn keep_intercepts_text_token_racing_with_untrusted_rollback_without_leaki
             },
         ]
     });
-    let gen_hold = Arc::new(RequestHold::new());
-    gen_hold.set_target(HoldTarget::Engine(Arc::new(gen_engine)));
+    let gen_hold = Arc::new(AdmissionGate::new());
+    gen_hold.set_target(GateTarget::Engine(Arc::new(gen_engine)));
     let gen_migrator = Migrator::new(Arc::clone(&gen_hold), 0, None).with_wal_and_replay(
         Arc::clone(&wal),
         Arc::clone(&replay),
@@ -896,8 +896,8 @@ async fn keep_intercepts_text_token_racing_with_untrusted_rollback_without_leaki
         true,
     ));
     let (epoch2_engine, _) = scripted_client(2, |_| vec![scheduling()]);
-    let epoch2_hold = Arc::new(RequestHold::new());
-    epoch2_hold.set_target(HoldTarget::Engine(Arc::new(epoch2_engine)));
+    let epoch2_hold = Arc::new(AdmissionGate::new());
+    epoch2_hold.set_target(GateTarget::Engine(Arc::new(epoch2_engine)));
     let epoch2_migrator = Migrator::new(Arc::clone(&epoch2_hold), 0, None).with_wal_and_replay(
         Arc::clone(&wal),
         Arc::clone(&epoch_replay),
@@ -978,10 +978,10 @@ async fn pre_enter_trial_epoch_token_survives_migration_back_to_previous_epoch_a
     });
     let target_engine = Arc::new(target_engine);
 
-    let old_hold = Arc::new(RequestHold::new());
-    old_hold.set_target(HoldTarget::Engine(Arc::clone(&old_engine)));
-    let target_hold = Arc::new(RequestHold::new());
-    target_hold.set_target(HoldTarget::Engine(Arc::clone(&target_engine)));
+    let old_hold = Arc::new(AdmissionGate::new());
+    old_hold.set_target(GateTarget::Engine(Arc::clone(&old_engine)));
+    let target_hold = Arc::new(AdmissionGate::new());
+    target_hold.set_target(GateTarget::Engine(Arc::clone(&target_engine)));
 
     let old_migrator = Migrator::new(Arc::clone(&old_hold), 0, None).with_wal_and_replay(
         Arc::clone(&wal),
@@ -1025,7 +1025,7 @@ async fn pre_enter_trial_epoch_token_survives_migration_back_to_previous_epoch_a
 
     // Target epoch 2 drains back to epoch 1, and the stream emits token 101 on epoch 1 BEFORE
     // `settle_rolled_back_trial` runs.
-    target_hold.set_target(HoldTarget::Engine(Arc::clone(&old_engine)));
+    target_hold.set_target(GateTarget::Engine(Arc::clone(&old_engine)));
     assert!(matches!(
         migrated_back.recv().await,
         Some(Event::TextToken { id: 101, .. })
@@ -1066,7 +1066,7 @@ async fn pre_enter_trial_epoch_token_survives_migration_back_to_previous_epoch_a
 
 #[tokio::test]
 async fn a_drained_engines_request_continues_on_the_next_engine() {
-    let hold = Arc::new(RequestHold::new());
+    let hold = Arc::new(AdmissionGate::new());
     let (first, _) = scripted_client(1, |_| {
         let mut out = vec![scheduling()];
         for i in 0..5u32 {
@@ -1079,7 +1079,7 @@ async fn a_drained_engines_request_continues_on_the_next_engine() {
         out
     });
     let first = Arc::new(first);
-    hold.set_target(HoldTarget::Engine(Arc::clone(&first)));
+    hold.set_target(GateTarget::Engine(Arc::clone(&first)));
     let migrator = Migrator::new(Arc::clone(&hold), 0, None);
     let (mut events, _) = migrator
         .submit(Request::Generation(Box::new(request(200))), None, None)
@@ -1095,7 +1095,7 @@ async fn a_drained_engines_request_continues_on_the_next_engine() {
             None => panic!("the request ended before its engine drained"),
         }
     }
-    hold.set_target(HoldTarget::Engine(client()));
+    hold.set_target(GateTarget::Engine(client()));
 
     let finished = loop {
         match events.recv().await {
@@ -1126,7 +1126,7 @@ async fn a_drained_engines_request_continues_on_the_next_engine() {
 async fn a_request_that_leaves_in_its_prefill_receives_every_prompt_score_once() {
     let prompt: Vec<u32> = b"abcdefgh".iter().copied().map(u32::from).collect();
 
-    let hold = Arc::new(RequestHold::new());
+    let hold = Arc::new(AdmissionGate::new());
     let sent = prompt.clone();
     let (first, _) = scripted_client(1, move |_| {
         vec![
@@ -1137,7 +1137,7 @@ async fn a_request_that_leaves_in_its_prefill_receives_every_prompt_score_once()
         ]
     });
     let first = Arc::new(first);
-    hold.set_target(HoldTarget::Engine(Arc::clone(&first)));
+    hold.set_target(GateTarget::Engine(Arc::clone(&first)));
     let mut asking = request(1);
     asking.prompt_token_ids = prompt.clone();
     asking.sampling.return_prompt_logprobs = true;
@@ -1170,7 +1170,7 @@ async fn a_request_that_leaves_in_its_prefill_receives_every_prompt_score_once()
         events.push(finished(1));
         events
     });
-    hold.set_target(HoldTarget::Engine(Arc::new(next)));
+    hold.set_target(GateTarget::Engine(Arc::new(next)));
 
     let mut received = Vec::new();
     let mut generated = Vec::new();
@@ -1204,7 +1204,7 @@ async fn a_request_that_leaves_in_its_prefill_receives_every_prompt_score_once()
 #[tokio::test]
 async fn a_request_that_generated_a_token_asks_no_prompt_scores_again() {
     let prompt: Vec<u32> = b"abcd".iter().copied().map(u32::from).collect();
-    let hold = Arc::new(RequestHold::new());
+    let hold = Arc::new(AdmissionGate::new());
     let sent = prompt.clone();
     let (first, _) = scripted_client(1, move |_| {
         vec![
@@ -1218,7 +1218,7 @@ async fn a_request_that_generated_a_token_asks_no_prompt_scores_again() {
         ]
     });
     let first = Arc::new(first);
-    hold.set_target(HoldTarget::Engine(Arc::clone(&first)));
+    hold.set_target(GateTarget::Engine(Arc::clone(&first)));
     let mut asking = request(2);
     asking.prompt_token_ids = prompt;
     asking.sampling.return_prompt_logprobs = true;
@@ -1236,7 +1236,7 @@ async fn a_request_that_generated_a_token_asks_no_prompt_scores_again() {
             finished(2),
         ]
     });
-    hold.set_target(HoldTarget::Engine(Arc::new(next)));
+    hold.set_target(GateTarget::Engine(Arc::new(next)));
 
     let mut scored = 0;
     loop {
@@ -1277,7 +1277,7 @@ async fn a_resumed_stream_keeps_the_scheduling_its_consumer_never_read() {
             finished(1),
         ]
     });
-    hold.set_target(HoldTarget::Engine(Arc::new(next)));
+    hold.set_target(GateTarget::Engine(Arc::new(next)));
     assert!(
         matches!(events.recv().await, Some(Event::Scheduled { .. })),
         "the next engine's scheduling is the first the consumer reads, not a repeat"
@@ -1294,7 +1294,7 @@ async fn a_lost_engines_request_waits_through_a_slow_relaunch() {
         .submit(Request::Generation(Box::new(request(8))))
         .await
         .unwrap();
-    hold.set_target(HoldTarget::Holding);
+    hold.set_target(GateTarget::Holding);
 
     tokio::time::pause();
     let waiting = tokio::spawn(async move {
@@ -1308,7 +1308,7 @@ async fn a_lost_engines_request_waits_through_a_slow_relaunch() {
     );
 
     tokio::time::resume();
-    hold.set_target(HoldTarget::Engine(client()));
+    hold.set_target(GateTarget::Engine(client()));
     let (first, mut events) = waiting.await.unwrap();
     let mut tokens = usize::from(matches!(first, Some(Event::TextToken { .. })));
     let finished = loop {
@@ -1336,8 +1336,8 @@ async fn a_lost_engines_request_waits_through_a_slow_relaunch() {
 #[tokio::test]
 async fn losses_and_failed_transfers_beyond_the_limit_fail_the_request() {
     for cause in [MigrationCause::Loss, MigrationCause::Transfer] {
-        let hold = Arc::new(RequestHold::new());
-        hold.set_target(HoldTarget::Engine(migrating(1, cause)));
+        let hold = Arc::new(AdmissionGate::new());
+        hold.set_target(GateTarget::Engine(migrating(1, cause)));
         let migrator = Migrator::new(Arc::clone(&hold), 0, None);
         let (mut events, _) = migrator
             .submit(Request::Generation(Box::new(request(8))), None, None)
@@ -1359,9 +1359,9 @@ async fn a_request_taken_over_without_its_record_fails_on_a_migratable_end() {
         Arrival::TakenOver(_) | Arrival::Submitted(_) => Vec::new(),
     });
     let stream = client.take_over(RequestId(5), 0).unwrap();
-    let migrator = Migrator::new(Arc::new(RequestHold::new()), 0, None);
+    let migrator = Migrator::new(Arc::new(AdmissionGate::new()), 0, None);
     let mut events = migrator
-        .take_over(Some(stream), 0, None, &Continuity::default())
+        .take_over(Some(stream), 0, None, &RequestCheckpoint::default())
         .unwrap();
     assert!(matches!(events.recv().await, Some(Event::Error { .. })));
 }
@@ -1393,7 +1393,7 @@ async fn a_lost_engines_request_continues_from_its_record() {
         .unwrap();
     let (next, next_engine) =
         scripted_client(2, move |_| vec![token(b'c'), token(b'd'), finished(4)]);
-    hold.set_target(HoldTarget::Engine(Arc::new(next)));
+    hold.set_target(GateTarget::Engine(Arc::new(next)));
 
     let mut read = Vec::new();
     while let Some(event) = events.recv().await {
@@ -1447,18 +1447,18 @@ async fn a_request_taken_over_with_its_record_migrates_from_it() {
         request_id: 5,
         num_computed_tokens: 4,
     });
-    let hold = Arc::new(RequestHold::new());
+    let hold = Arc::new(AdmissionGate::new());
     let migrator = Migrator::new(Arc::clone(&hold), 0, None);
     let mut events = migrator
         .take_over(
             Some(stream),
             1,
             Some(Request::Generation(Box::new(record))),
-            &Continuity::default(),
+            &RequestCheckpoint::default(),
         )
         .unwrap();
     let (next, next_engine) = scripted_client(2, |_| vec![finished(2)]);
-    hold.set_target(HoldTarget::Engine(Arc::new(next)));
+    hold.set_target(GateTarget::Engine(Arc::new(next)));
 
     loop {
         match events.recv().await {
@@ -1545,7 +1545,7 @@ async fn a_handoff_continues_on_the_decode_replica_with_the_lend() {
 
 #[tokio::test]
 async fn a_migration_whose_receive_is_dropped_goes_on_at_the_next_receive() {
-    let hold = Arc::new(RequestHold::new());
+    let hold = Arc::new(AdmissionGate::new());
     let (first, _) = scripted_client(1, |_| {
         let token = |letter: u8| Event::TextToken {
             id: u32::from(letter),
@@ -1559,13 +1559,13 @@ async fn a_migration_whose_receive_is_dropped_goes_on_at_the_next_receive() {
         ]
     });
     let first = Arc::new(first);
-    hold.set_target(HoldTarget::Engine(Arc::clone(&first)));
+    hold.set_target(GateTarget::Engine(Arc::clone(&first)));
     let migrator = Migrator::new(Arc::clone(&hold), 0, None);
     let (mut events, _) = migrator
         .submit(Request::Generation(Box::new(request(4))), None, None)
         .await
         .unwrap();
-    hold.set_target(HoldTarget::Holding);
+    hold.set_target(GateTarget::Holding);
 
     let mut tokens = Vec::new();
     while let Ok(event) = tokio::time::timeout(Duration::from_millis(300), events.recv()).await {
@@ -1578,7 +1578,7 @@ async fn a_migration_whose_receive_is_dropped_goes_on_at_the_next_receive() {
     }
     assert_eq!(tokens, b"ab".map(u32::from));
 
-    hold.set_target(HoldTarget::Engine(client()));
+    hold.set_target(GateTarget::Engine(client()));
     let end = read_to_end(&mut events, &mut tokens).await;
     assert!(matches!(end, Event::Finished { .. }), "{end:?}");
     assert_eq!(tokens, b"abcd".map(u32::from));
@@ -1766,7 +1766,7 @@ async fn a_takeover_on_a_replica_not_served_asks_no_other_engine() {
         RequestId(1),
         0,
         None,
-        &crate::leader::wal::Continuity::default(),
+        &crate::leader::wal::RequestCheckpoint::default(),
     );
     let Err(error) = refused else {
         panic!("a takeover on replica 1 of one replica went on");
@@ -1893,7 +1893,7 @@ async fn an_exec_in_a_scoring_prefill_repeats_no_prompt_score() {
         events
     });
     let following = Arc::new(following);
-    hold.set_target(HoldTarget::Engine(Arc::clone(&following)));
+    hold.set_target(GateTarget::Engine(Arc::clone(&following)));
 
     let end = loop {
         match tokio::time::timeout(Duration::from_secs(5), next.recv())
@@ -2031,8 +2031,8 @@ async fn wal_terminates_stream_after_untrusted_trial_token_and_records_replay() 
         ]
     });
     let engine = Arc::new(engine);
-    let hold = Arc::new(RequestHold::new());
-    hold.set_target(HoldTarget::Engine(Arc::clone(&engine)));
+    let hold = Arc::new(AdmissionGate::new());
+    hold.set_target(GateTarget::Engine(Arc::clone(&engine)));
     let migrator = Migrator::new(Arc::clone(&hold), 0, None).with_wal_and_replay(
         Arc::clone(&wal),
         Arc::clone(&replay),
@@ -2080,7 +2080,7 @@ async fn wal_terminates_stream_after_untrusted_trial_token_and_records_replay() 
 }
 
 /// `RecoveryCursor` (last emitted epoch and untrusted trial epoch) crosses a daemon `exec` inside
-/// `Continuity`: dropping the old handed-over stream does not evict the taken-over WAL entry, and
+/// `RequestCheckpoint`: dropping the old handed-over stream does not evict the taken-over WAL entry, and
 /// untrusted rollback after the upgrade still terminates a stream that emitted a trial token
 /// before the upgrade.
 #[tokio::test]
@@ -2231,8 +2231,8 @@ async fn cancel_trial_clears_trial_state_without_terminating_healthy_streams() {
             finished(3),
         ]
     });
-    let hold = Arc::new(RequestHold::new());
-    hold.set_target(HoldTarget::Engine(Arc::new(engine)));
+    let hold = Arc::new(AdmissionGate::new());
+    hold.set_target(GateTarget::Engine(Arc::new(engine)));
     let migrator = Migrator::new(Arc::clone(&hold), 0, None).with_wal_and_replay(
         Arc::clone(&wal),
         Arc::clone(&replay),
@@ -2318,8 +2318,8 @@ async fn simultaneous_shared_host_loss_recovers_all_in_flight_requests_losslessl
         .unwrap();
 
     // Simultaneous shared-host crash holds both replicas while the fresh host restarts.
-    hold_a.set_target(HoldTarget::Holding);
-    hold_b.set_target(HoldTarget::Holding);
+    hold_a.set_target(GateTarget::Holding);
+    hold_b.set_target(GateTarget::Holding);
 
     // Drain the tokens emitted before the shared host crashed.
     let (mut tokens_a, mut sched_a) = (0, 0);
@@ -2342,8 +2342,8 @@ async fn simultaneous_shared_host_loss_recovers_all_in_flight_requests_losslessl
     }
 
     // Both replicas recover onto fresh replacement engines (epoch 2).
-    hold_a.set_target(HoldTarget::Engine(client()));
-    hold_b.set_target(HoldTarget::Engine(client()));
+    hold_a.set_target(GateTarget::Engine(client()));
+    hold_b.set_target(GateTarget::Engine(client()));
 
     let finish_a = loop {
         match events_a.recv().await {
@@ -2542,7 +2542,7 @@ async fn drain_and_transfer_reselect_replica_via_router_instead_of_piling_onto_o
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct PickingRouter {
-        target_hold: Arc<RequestHold>,
+        target_hold: Arc<AdmissionGate>,
         routed_calls: AtomicUsize,
     }
 
@@ -2573,8 +2573,8 @@ async fn drain_and_transfer_reselect_replica_via_router_instead_of_piling_onto_o
     }
 
     for cause in [MigrationCause::Drain, MigrationCause::Transfer] {
-        let hold_0 = Arc::new(RequestHold::new());
-        let hold_1 = Arc::new(RequestHold::new());
+        let hold_0 = Arc::new(AdmissionGate::new());
+        let hold_1 = Arc::new(AdmissionGate::new());
 
         let (source, _) = scripted_client(1, move |_| {
             let mut out = vec![scheduling()];
@@ -2588,7 +2588,7 @@ async fn drain_and_transfer_reselect_replica_via_router_instead_of_piling_onto_o
             out
         });
         let source = Arc::new(source);
-        hold_0.set_target(HoldTarget::Engine(Arc::clone(&source)));
+        hold_0.set_target(GateTarget::Engine(Arc::clone(&source)));
 
         // Target 0 sits behind `hold_0` (simulating `make_whole` redirecting old replica 0's hold
         // to target 0, which has no spare capacity); Target 1 sits behind `hold_1` (chosen by
@@ -2643,8 +2643,8 @@ async fn drain_and_transfer_reselect_replica_via_router_instead_of_piling_onto_o
                 prefix_seeds: Some(vec![[7u8; 32], [11u8; 32]]),
             });
         }
-        hold_0.set_target(HoldTarget::Engine(Arc::clone(&target_0)));
-        hold_1.set_target(HoldTarget::Engine(Arc::clone(&target_1)));
+        hold_0.set_target(GateTarget::Engine(Arc::clone(&target_0)));
+        hold_1.set_target(GateTarget::Engine(Arc::clone(&target_1)));
 
         let finished = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -3116,10 +3116,10 @@ async fn streaming_follow_dispatches_on_accepted_and_cancels_on_abort() {
         }
     });
 
-    let p_hold = Arc::new(RequestHold::new());
-    p_hold.set_target(HoldTarget::Engine(Arc::clone(&prefill_client)));
-    let d_hold = Arc::new(RequestHold::new());
-    d_hold.set_target(HoldTarget::Engine(Arc::clone(&decode_client)));
+    let p_hold = Arc::new(AdmissionGate::new());
+    p_hold.set_target(GateTarget::Engine(Arc::clone(&prefill_client)));
+    let d_hold = Arc::new(AdmissionGate::new());
+    d_hold.set_target(GateTarget::Engine(Arc::clone(&decode_client)));
 
     let migrator = Migrator::new(p_hold, 2, None);
     let (mut events, _) = migrator
@@ -3264,10 +3264,10 @@ async fn streaming_follow_waits_for_follow_ready_after_accepted_and_ignores_post
         }
     });
 
-    let p_hold = Arc::new(RequestHold::new());
-    p_hold.set_target(HoldTarget::Engine(Arc::clone(&prefill_client)));
-    let d_hold = Arc::new(RequestHold::new());
-    d_hold.set_target(HoldTarget::Engine(Arc::clone(&decode_client)));
+    let p_hold = Arc::new(AdmissionGate::new());
+    p_hold.set_target(GateTarget::Engine(Arc::clone(&prefill_client)));
+    let d_hold = Arc::new(AdmissionGate::new());
+    d_hold.set_target(GateTarget::Engine(Arc::clone(&decode_client)));
 
     let migrator = Migrator::new(p_hold, 2, None);
 
@@ -4772,8 +4772,8 @@ async fn wal_stream_skips_replay_when_disabled_and_retains_zero_copy_rows_after_
             },
         ]
     });
-    let hold_off = Arc::new(RequestHold::new());
-    hold_off.set_target(HoldTarget::Engine(Arc::new(engine_off)));
+    let hold_off = Arc::new(AdmissionGate::new());
+    hold_off.set_target(GateTarget::Engine(Arc::new(engine_off)));
     let migrator_off = Migrator::new(Arc::clone(&hold_off), 0, None).with_wal_and_replay(
         Arc::new(Wal::new()),
         Arc::clone(&disabled_replay),
@@ -4815,8 +4815,8 @@ async fn wal_stream_skips_replay_when_disabled_and_retains_zero_copy_rows_after_
         });
         evs
     });
-    let hold_on = Arc::new(RequestHold::new());
-    hold_on.set_target(HoldTarget::Engine(Arc::new(engine_on)));
+    let hold_on = Arc::new(AdmissionGate::new());
+    hold_on.set_target(GateTarget::Engine(Arc::new(engine_on)));
     let migrator_on = Migrator::new(Arc::clone(&hold_on), 0, None).with_wal_and_replay(
         Arc::clone(&wal),
         Arc::clone(&enabled_replay),
@@ -4900,8 +4900,8 @@ async fn detached_long_output_wal_log_truncates_to_referenced_bound_and_matches_
         });
         evs
     });
-    let hold_fin = Arc::new(RequestHold::new());
-    hold_fin.set_target(HoldTarget::Engine(Arc::new(engine_fin)));
+    let hold_fin = Arc::new(AdmissionGate::new());
+    hold_fin.set_target(GateTarget::Engine(Arc::new(engine_fin)));
     let migrator_fin = Migrator::new(Arc::clone(&hold_fin), 0, None).with_wal_and_replay(
         Arc::new(Wal::new()),
         Arc::clone(&replay),
@@ -4960,8 +4960,8 @@ async fn detached_long_output_wal_log_truncates_to_referenced_bound_and_matches_
         }
         evs
     });
-    let hold_ckpt = Arc::new(RequestHold::new());
-    hold_ckpt.set_target(HoldTarget::Engine(Arc::new(engine_ckpt)));
+    let hold_ckpt = Arc::new(AdmissionGate::new());
+    hold_ckpt.set_target(GateTarget::Engine(Arc::new(engine_ckpt)));
     let migrator_ckpt = Migrator::new(Arc::clone(&hold_ckpt), 0, None).with_wal_and_replay(
         Arc::new(Wal::new()),
         Arc::clone(&replay_ckpt),
@@ -4987,4 +4987,123 @@ async fn detached_long_output_wal_log_truncates_to_referenced_bound_and_matches_
         expected_cap,
         "checkpoint detached WalTokenLog must truncate 8192-token tail to exact max_end={expected_cap}"
     );
+}
+
+/// An epoch switch's race at the drain boundary: the deployment routes a request to the engine
+/// that serves, and that engine begins its drain before it reads the request, since the drain
+/// command and the request travel on different connections. The engine hands the request back
+/// unadmitted: it states `Draining` on the request's link and then ends the request, with no
+/// acceptance, as a drain's migration that stored nothing. The request runs on the engine the
+/// switch made serve, which is given it as it was submitted, and the client receives the
+/// request's whole output and no refusal.
+#[tokio::test]
+async fn a_request_that_reaches_its_engine_after_the_drain_began_completes_on_the_next() {
+    use crate::test_support::holding_client;
+
+    let (draining, link) = holding_client(1);
+    let (leader, hold) = deployment(Arc::new(draining));
+    let leader = Arc::new(leader);
+
+    // The deployment's schedule routes the request to epoch 1's scheduler, which serves.
+    let submitting = {
+        let leader = Arc::clone(&leader);
+        tokio::spawn(async move {
+            leader
+                .submit_routed(
+                    Request::Generation(Box::new(request(3))),
+                    Some((0, 0)),
+                    None,
+                )
+                .await
+        })
+    };
+    let (submit, mut link) = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || {
+            let mut link = link;
+            loop {
+                let (frame, _) = link
+                    .recv_next_with::<wire::ToEngine>()
+                    .expect("the daemon's frame");
+                if let Some(wire::to_engine::Kind::Submit(submit)) = frame.kind {
+                    return (submit, link);
+                }
+            }
+        }),
+    )
+    .await
+    .expect("the daemon submits the request to the engine that serves")
+    .unwrap();
+
+    // The switch: epoch 2 serves and the replica's hold directs requests to it, and epoch 1,
+    // whose drain began before it read the request, hands the request back.
+    let (next, next_engine) = scripted_client(2, |arrival| match arrival {
+        Arrival::Submitted(Request::Generation(request)) => {
+            let mut events = vec![scheduling()];
+            events.extend((0..request.max_und_tokens).map(|token| Event::TextToken {
+                id: u32::from(b'a') + token as u32,
+                logprob: None,
+            }));
+            events.push(finished(request.max_und_tokens));
+            events
+        }
+        _ => Vec::new(),
+    });
+    hold.set_target(GateTarget::Engine(Arc::new(next)));
+    let draining_state = wire::State {
+        state: wire::EngineState::Draining as i32,
+        info: None,
+        error: String::new(),
+        stage: String::new(),
+        fault: None,
+    };
+    let (handed_back, _) =
+        migratable(MigrationCause::Drain, 0, &[]).to_wire(RequestId(submit.requests[0].id));
+    for kind in [
+        wire::from_engine::Kind::State(draining_state),
+        wire::from_engine::Kind::Event(handed_back),
+    ] {
+        link.deliver(&wire::FromEngine { kind: Some(kind) })
+            .expect("the engine's frame");
+    }
+
+    let (mut events, _) = submitting.await.unwrap().expect("the request is submitted");
+    let mut received = Vec::new();
+    while let Some(event) = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .expect("the request goes on")
+    {
+        received.push(event);
+    }
+    let tokens: Vec<u32> = received
+        .iter()
+        .filter_map(|event| match event {
+            Event::TextToken { id, .. } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        tokens,
+        [u32::from(b'a'), u32::from(b'b'), u32::from(b'c')],
+        "{received:?}"
+    );
+    assert!(
+        matches!(
+            received.last(),
+            Some(Event::Finished {
+                completion_tokens: 3,
+                ..
+            })
+        ),
+        "{received:?}"
+    );
+
+    // Epoch 2 was given the request as the client submitted it: nothing generated, nothing
+    // carried from epoch 1.
+    let resubmitted = submitted(&next_engine);
+    assert_eq!(resubmitted.prompt_token_ids, [1, 2, 3, 4]);
+    assert_eq!(resubmitted.max_und_tokens, 3);
+    assert!(resubmitted.generated_token_ids.is_empty());
+    assert!(resubmitted.cache.resume.is_none());
+    assert!(resubmitted.lend.is_none());
 }

@@ -4,7 +4,7 @@
 
 use chat::{Chat, Formats, ImageMarkup, ToolCallFormat};
 use hlse::checkpoint::Checkpoint;
-use hlse::processor::{Completion, Messages, Processor, Prompt, Refusal};
+use hlse::processor::{Completion, Messages, Processor, Prompt, RenderError};
 use layers::vision::{ENCODE, IMAGE_MARKUP, IMAGE_PAD, ImageRules};
 
 /// What Qwen3.6 writes and how its prompts take images.
@@ -35,10 +35,10 @@ impl Processor for Qwen36Processor {
         Ok(Self { chat, images })
     }
 
-    fn render(&self, messages: &Messages) -> Result<Prompt, Refusal> {
+    fn render(&self, messages: &Messages) -> Result<Prompt, RenderError> {
         self.chat.render_with(messages, |inputs| {
             let images = self.images.as_ref().ok_or_else(|| {
-                Refusal::of("messages", "unsupported multimodal content: image_url")
+                RenderError::of("messages", "unsupported multimodal content: image_url")
             })?;
             images.size(inputs)
         })
@@ -228,7 +228,7 @@ mod tests {
     fn processed(
         image: Option<&'static str>,
         messages: &Messages,
-    ) -> SdkResult<Result<Prompt, Refusal>> {
+    ) -> SdkResult<Result<Prompt, RenderError>> {
         let (_, processed) =
             hlse::base::test_objects::scope(Box::new(Lent(Files { image })), || {
                 hlse::checkpoint::lend_checkpoint(7, |checkpoint| {

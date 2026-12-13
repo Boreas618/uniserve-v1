@@ -1,22 +1,24 @@
-//! Scheduler lifecycle state: pause/resume boundaries, shrinking and lending drains, fault
-//! termination, and graceful shutdown.
+//! Scheduler lifecycle delivery shell: channel replies and wall-clock deadlines backing the
+//! Verus-verified [`hlse_core::serving::Control`] state machine.
+//!
+//! All lifecycle and drain protocol state (`paused`, `Halt`, `generation_trial`, `stopped`,
+//! `states_admission`, `admission_closed`, and every drain phase/counter/deferred lend) lives
+//! exclusively in [`hlse_core::serving::Control`].
 
-use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use crossbeam_channel::Sender;
-use hlse_core::serving::Input;
+use hlse_core::Machine as _;
+use hlse_core::serving::{ControlInput, ControlOutput, Input};
 use proto::request::{Event, FinishReason, MigrationCause, RequestId};
-use storage::runtime::OwnerId;
+use storage::runtime::{self, OwnerId};
 
 use super::Scheduler;
 use super::types::{self, Error, Output};
 
-/// A drain under way (`Message::Drain`): the machine admits nothing and evicts what it holds at
-/// the deadline, or lends what still runs then; the reply is owed once it holds no request and
-/// every lend it made ended, and with `shrink` once every arena of the scheduler's groups
-/// answered its shrink to nothing.
-pub(super) struct Drain {
+/// Non-protocol I/O handles and wall-clock wakeups associated with an active drain tracked inside
+/// [`hlse_core::serving::Control`].
+pub(super) struct DrainHandles {
     pub(super) reply: Sender<()>,
     /// What a request that leaves migrates for.
     pub(super) cause: MigrationCause,
@@ -24,112 +26,33 @@ pub(super) struct Drain {
     pub(super) deadline: Option<Instant>,
     /// Exact fallback deadline when lent requests time out (drives event-loop wakeup).
     pub(super) fallback: Option<Instant>,
-    /// Standing lent owners mapped to their `RequestId` forwarded to `Input::LendReturned`.
-    pub(super) lent: HashMap<OwnerId, RequestId>,
-    /// Whether the drain gives the arenas' memory back.
-    pub(super) shrink: bool,
-    /// Whether the drain lends running requests to its successor at its deadline.
-    pub(super) lend: bool,
-    /// Guard against re-entering `respond_to_drain` via `flush_published_for_drain() -> perform()`.
-    pub(super) flushing: bool,
-    /// Set once the shrinking drain has finished reclaiming its published blocks.
-    pub(super) flushed_published: bool,
-    /// Arenas whose final shrink to nothing (`SetTarget { bytes: 0 }`) has not yet answered with
-    /// `bytes == 0`; `None` before the final shrink began.
-    pub(super) shrinking: Option<Vec<u32>>,
-    /// Arenas in `shrinking` whose previous final `SetTarget(0)` returned `bytes > 0`, retried
-    /// strictly on event-driven progress (freed pages, evicted keys, or batch completion).
-    pub(super) retry_shrink: Vec<u32>,
-    /// Arenas a give-back is targeting while requests still run (`Scheduler::give_back`).
-    pub(super) giving: Vec<u32>,
-    /// Arenas on which a lending drain already ran its one-shot unheld-cache target pass.
-    pub(super) lent_evicted: HashSet<u32>,
-    /// Whether the lending drain already ran a tail-shrink pass for the current `lent` set.
-    pub(super) lent_shrunk: bool,
-    /// `Output::Lend` tokens deferred on a same-layout dual-arena drain strictly until pending
-    /// `kv_rw -> kv_ro` publish promotions finish.
-    pub(super) deferred_lends: Vec<hlse_core::serving::Lend>,
 }
 
-impl Drain {
-    pub(super) fn new(
-        cause: MigrationCause,
-        deadline: Option<Instant>,
-        fallback: Option<Instant>,
-        shrink: bool,
-        lend: bool,
-        reply: Sender<()>,
-    ) -> Self {
-        Self {
-            reply,
-            cause,
-            deadline,
-            fallback,
-            lent: HashMap::new(),
-            shrink,
-            lend,
-            flushing: false,
-            flushed_published: false,
-            shrinking: None,
-            retry_shrink: Vec::new(),
-            giving: Vec::new(),
-            lent_evicted: HashSet::new(),
-            lent_shrunk: false,
-            deferred_lends: Vec::new(),
-        }
-    }
-}
-
-/// How far a `Halt` got: asked while batches or moves are still in flight, and granted with the
-/// boundary's reply, from which the scheduler submits nothing until `Resume`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum Halt {
-    #[default]
-    None,
-    Asked,
-    Granted,
-}
-
-/// Scheduler-wide lifecycle state: pause boundary, in-place generation trial, stopped state, and
-/// active drain.
+/// Pure channel-handle shell for scheduler lifecycle boundaries (zero protocol state).
 #[derive(Default)]
 pub(super) struct LifecycleState {
-    pub(super) paused: bool,
-    /// Whether the pause is a `Halt`, which holds back the carriers of pending moves as well
-    /// once its boundary is reached.
-    pub(super) halt: Halt,
-    /// Whether an in-place generation trial is currently active (`SetSchedule` succeeded and
-    /// neither `CommitSchedule` nor `RollbackSchedule` has arrived yet). While active, workers
-    /// arm `KvStorage::begin_trial` so dual-arena `kv_rw -> kv_ro` publications must defer until
-    /// `generation::commit` or `generation::rollback` completes.
-    pub(super) generation_trial: bool,
-    /// Whether the scheduler stopped: it takes no message and no step from then on.
-    pub(super) stopped: bool,
-    /// The replies owed to `Pause` once nothing is in flight.
+    /// The replies owed to `Pause`/`Halt` once [`hlse_core::serving::Control`] emits
+    /// [`ControlOutput::BoundaryReached`].
     pub(super) boundary: Vec<Sender<()>>,
-    /// The drain under way, from its `Drain` to its reply.
-    pub(super) draining: Option<Drain>,
+    /// Reply channels, migration cause, and wall-clock wakeup deadlines for an active drain.
+    pub(super) drain: Option<DrainHandles>,
 }
 
 impl Scheduler {
     /// Responds to `Pause` and `Halt` once paused, no group has a batch or pending move carrier
     /// in flight, and the pool answered every `Grow`. A halt is in force from this reply on.
     pub(super) fn reply_at_boundary(&mut self) {
-        // A halt in force keeps the moves that arrived since its reply waiting, with nothing of
-        // theirs submitted: the scheduler still stands at the boundary it replied at.
-        let halted = self.lifecycle.halt == Halt::Granted;
-        let idle = self
+        let groups_idle = self
             .groups
             .iter()
-            .all(|group| group.in_flight == 0 && group.queued.is_empty())
-            && self.exec.growing.is_empty()
-            && (halted || self.exec.pending_carriers.is_empty());
-        if self.lifecycle.paused && idle {
-            if self.lifecycle.halt == Halt::Asked {
-                self.lifecycle.halt = Halt::Granted;
-            }
-            for reply in self.lifecycle.boundary.drain(..) {
-                let _ = reply.send(());
+            .all(|group| group.in_flight == 0 && group.queued.is_empty());
+        self.control
+            .take(ControlInput::CheckBoundary { groups_idle });
+        while let Some(out) = self.control.next() {
+            if matches!(out, ControlOutput::BoundaryReached) {
+                for reply in self.lifecycle.boundary.drain(..) {
+                    let _ = reply.send(());
+                }
             }
         }
     }
@@ -161,25 +84,31 @@ impl Scheduler {
                 .unwrap_or(super::serving::DEFAULT_FOLLOWER_TTL);
             self.handoff.holders_until = Some(self.clock.now() + ttl);
         }
-        self.lifecycle.paused = false;
-        self.lifecycle.halt = Halt::None;
-        if let Some(drain) = self.lifecycle.draining.take() {
-            for lend in drain.deferred_lends {
-                self.take(lend.refused());
-            }
-            // Every standing lend of the cancelled drain ends here, by the lender's `Detach`
-            // of its owner: no GPU KV page, slot row or `handoffs.lends` entry stands when
-            // `kv_cache_config.lease` is unset (`u64::MAX`), and the continuations that come
-            // back find their rows free.
-            let mut lent_owners: Vec<OwnerId> = drain.lent.into_keys().collect();
-            lent_owners.sort_unstable();
-            for owner in lent_owners {
-                self.end_own_lend(owner);
+        self.control.take(ControlInput::Resume);
+        let mut deferred_places = Vec::new();
+        while let Some(out) = self.control.next() {
+            match out {
+                ControlOutput::SetAdmission { open } => {
+                    self.pair.submit(runtime::Request::Admission { open });
+                }
+                ControlOutput::RefuseDeferredLend(lend) => {
+                    self.take(lend.refused());
+                }
+                ControlOutput::EndOwnLend { owner } => {
+                    self.end_own_lend(OwnerId(owner));
+                }
+                ControlOutput::DrainEnded { .. } => {
+                    let _ = self.lifecycle.drain.take();
+                }
+                ControlOutput::DeliverPlace(grow) => {
+                    deferred_places.push(grow);
+                }
+                _ => {}
             }
         }
         self.expand_set_draining(false);
         self.take(Input::Uncordon);
-        for grow in std::mem::take(&mut self.exec.deferred_places) {
+        for grow in deferred_places {
             self.requests.mark_record_dirty(grow.request());
             self.take(grow.placed());
         }
@@ -204,15 +133,29 @@ impl Scheduler {
             None
         };
         self.tier.relist = true;
-        self.lifecycle.draining = Some(Drain::new(
+        self.lifecycle.drain = Some(DrainHandles {
+            reply,
             cause,
             deadline,
-            fallback_instant,
-            shrink,
-            lend,
-            reply,
-        ));
+            fallback: fallback_instant,
+        });
+        self.control.take(ControlInput::BeginDrain { shrink, lend });
         self.expand_set_draining(true);
+        // The session closes its admission before the drain lends any owner: the pool learns it
+        // attaches no owner from now on, so once every owner it holds is lent it runs no step and
+        // no longer bounds how far a newer session grows the regions they share. The request is
+        // posted at once, so the pool knows it before the drain replies.
+        let mut closed_admission = false;
+        while let Some(out) = self.control.next() {
+            if let ControlOutput::SetAdmission { open } = out {
+                self.pair.submit(runtime::Request::Admission { open });
+                closed_admission = true;
+            }
+        }
+        if closed_admission && let Err(error) = self.pair.post() {
+            self.fail(error);
+            return;
+        }
         // The requests handed over during the update leave with the drain: the daemon routes
         // their continuations to the engine that serves next.
         self.release_handed();
@@ -238,7 +181,7 @@ impl Scheduler {
     /// Next exact wall-clock deadline owed by an active drain (`deadline` or `fallback`), so the
     /// scheduler loop sleeps event-driven without periodic polling.
     pub(super) fn drain_due(&self) -> Option<Instant> {
-        let drain = self.lifecycle.draining.as_ref()?;
+        let drain = self.lifecycle.drain.as_ref()?;
         let now = self.clock.now();
         [drain.deadline, drain.fallback]
             .into_iter()
@@ -253,17 +196,15 @@ impl Scheduler {
             return;
         }
         let ids = self.blocks.catalogue.published_unsorted();
-        if let Some(drain) = self.lifecycle.draining.as_mut() {
-            drain.flushing = true;
-        }
+        self.control
+            .take(ControlInput::SetDrainFlushing { flushing: true });
         for block in ids {
             self.take(Input::Reclaim { block });
         }
         self.perform();
         self.flush_evicts();
-        if let Some(drain) = self.lifecycle.draining.as_mut() {
-            drain.flushing = false;
-        }
+        self.control
+            .take(ControlInput::SetDrainFlushing { flushing: false });
     }
 
     /// Responds to a drain once the machine holds no request (`Serving::drained`), none waits
@@ -271,19 +212,16 @@ impl Scheduler {
     /// waits for in-flight batches and retiring pages to clear, and targets every context arena of
     /// the scheduler's groups all the way to zero before replying.
     pub(super) fn respond_to_drain(&mut self) {
-        let Some(drain) = &self.lifecycle.draining else {
-            return;
-        };
-        if drain.flushing {
+        if !self.control.is_draining() || self.control.is_drain_flushing() {
             return;
         }
-        let shrink = drain.shrink;
-        let flushed_published = drain.flushed_published;
+        let shrink = self.control.is_shrinking_drain();
+        let flushed_published = self.control.has_drain_flushed_published();
         // A request handed over during the update lends from the switch's host memory, which the
         // drained epoch detaches: the drain waits for its import to return the lend as it waits
         // for its own lends.
-        let lent_empty = drain.lent.is_empty()
-            && drain.deferred_lends.is_empty()
+        let lent_empty = self.control.drain_lent_is_empty()
+            && self.control.drain_deferred_lends_is_empty()
             && !self.handoff.handover.has_handed_lends();
         if !self.serving.drained()
             || !self.requests.waiting.is_empty()
@@ -299,7 +237,7 @@ impl Scheduler {
         if shrink {
             if self.groups.iter().any(|group| group.in_flight > 0)
                 || self.pair.has_moves()
-                || !self.exec.pending_carriers.is_empty()
+                || self.control.has_pending_carriers()
             {
                 return;
             }
@@ -311,33 +249,26 @@ impl Scheduler {
             }
             if !flushed_published {
                 self.flush_published_for_drain();
-                if let Some(drain) = self.lifecycle.draining.as_mut() {
-                    drain.flushed_published = true;
-                }
+                self.control.take(ControlInput::MarkPublishedFlushed);
                 if self.pair.evicting() {
                     return;
                 }
             }
-            if !self
-                .lifecycle
-                .draining
-                .as_ref()
-                .is_none_or(|drain| drain.giving.is_empty())
-            {
+            if !self.control.drain_giving_is_empty() {
                 return;
             }
-            let shrinking = self
-                .lifecycle
-                .draining
-                .as_ref()
-                .and_then(|drain| drain.shrinking.as_ref());
-            match shrinking {
+            match self.control.drain_shrinking() {
                 None => {
                     let arenas = self.context_arenas();
-                    if let Some(drain) = self.lifecycle.draining.as_mut() {
-                        drain.shrinking = Some(arenas.clone());
+                    self.control
+                        .take(ControlInput::DrainBeginFinalShrink { arenas });
+                    let mut targets = Vec::new();
+                    while let Some(out) = self.control.next() {
+                        if let ControlOutput::ShrinkArena { arena } = out {
+                            targets.push(arena);
+                        }
                     }
-                    for arena in arenas {
+                    for arena in targets {
                         self.submit_target(arena, 0, None);
                     }
                     return;
@@ -346,49 +277,49 @@ impl Scheduler {
                 Some(_) => {}
             }
         }
-        if let Some(drain) = self.lifecycle.draining.take() {
-            if self.obs.stats_dirty {
-                self.publish_stats_now(self.clock.now());
+        self.control.take(ControlInput::CompleteDrain);
+        while let Some(out) = self.control.next() {
+            if matches!(out, ControlOutput::DrainEnded { completed: true })
+                && let Some(drain) = self.lifecycle.drain.take()
+            {
+                if self.obs.stats_dirty {
+                    self.publish_stats_now(self.clock.now());
+                }
+                self.expand_set_draining(false);
+                let _ = drain.reply.send(());
             }
-            self.expand_set_draining(false);
-            self.lifecycle.paused = true;
-            let _ = drain.reply.send(());
         }
     }
 
     /// Retries pending final drain targets strictly on event-driven progress (freed pages,
     /// evicted blocks, or completed batches).
     pub(super) fn retry_drain_shrink(&mut self) {
-        let Some(drain) = self
-            .lifecycle
-            .draining
-            .as_ref()
-            .filter(|drain| drain.shrink)
-        else {
+        if !self.control.is_shrinking_drain() {
             return;
-        };
+        }
         if !self.serving.drained()
             || !self.requests.waiting.is_empty()
             || !self.handoff.migrations.is_empty()
             || !self.tier.storing.is_empty()
-            || !drain.lent.is_empty()
+            || !self.control.drain_lent_is_empty()
             || self.pair.evicting()
             || self.pair.has_moves()
-            || !self.exec.pending_carriers.is_empty()
+            || self.control.has_pending_carriers()
             || self
                 .groups
                 .iter()
                 .any(|group| group.in_flight > 0 || !group.queued.is_empty())
-            || drain.retry_shrink.is_empty()
+            || !self.control.has_drain_retry_shrink()
         {
             return;
         }
-        let retry = self
-            .lifecycle
-            .draining
-            .as_mut()
-            .map(|drain| std::mem::take(&mut drain.retry_shrink))
-            .unwrap_or_default();
+        self.control.take(ControlInput::DrainTakeRetryShrink);
+        let mut retry = Vec::new();
+        while let Some(out) = self.control.next() {
+            if let ControlOutput::ShrinkArena { arena } = out {
+                retry.push(arena);
+            }
+        }
         for arena in retry {
             if !self.resizing(arena) {
                 self.submit_target(arena, 0, None);
@@ -399,18 +330,14 @@ impl Scheduler {
     /// Gives the context arenas' memory back while a drain to an epoch of another layout
     /// (`shrink`) waits for its requests to end.
     pub(super) fn give_back(&mut self) {
-        let Some(drain) = self
-            .lifecycle
-            .draining
-            .as_ref()
-            .filter(|drain| drain.shrink)
-        else {
-            return;
-        };
-        if drain.shrinking.is_some() {
+        if !self.control.is_shrinking_drain() {
             return;
         }
-        if drain.lend
+        if self.control.drain_shrinking().is_some() {
+            return;
+        }
+        let lend = self.control.is_lending_drain();
+        if lend
             && (!self.handoff.lending.is_empty()
                 || self
                     .groups
@@ -419,8 +346,8 @@ impl Scheduler {
         {
             return;
         }
-        if drain.lend && self.serving.drained() && !drain.lent.is_empty() {
-            if drain.lent_shrunk {
+        if lend && self.serving.drained() && !self.control.drain_lent_is_empty() {
+            if self.control.is_drain_lent_shrunk() {
                 return;
             }
             let mut started_evict = false;
@@ -438,17 +365,12 @@ impl Scheduler {
                     continue;
                 }
                 let holds_cache = self.dual_pair(arena).is_none_or(|(_, ro)| ro == arena);
-                let needs_evict = holds_cache
-                    && self
-                        .lifecycle
-                        .draining
-                        .as_ref()
-                        .is_some_and(|drain| !drain.lent_evicted.contains(&arena));
+                let needs_evict = holds_cache && !self.control.drain_lent_evicted_contains(arena);
                 if needs_evict {
-                    if let Some(drain) = self.lifecycle.draining.as_mut() {
-                        drain.lent_evicted.insert(arena);
-                        drain.giving.push(arena);
-                    }
+                    self.control.take(ControlInput::DrainRecordGiving {
+                        arena,
+                        mark_lent_evicted: true,
+                    });
                     self.submit_target(arena, 0, None);
                     started_evict = true;
                     continue;
@@ -456,25 +378,23 @@ impl Scheduler {
                 let (reach, _) = self.allocator.reach(arena);
                 let target = reach.div_ceil(part).saturating_mul(part);
                 if target < bytes {
-                    if let Some(drain) = self.lifecycle.draining.as_mut() {
-                        drain.giving.push(arena);
-                    }
+                    self.control.take(ControlInput::DrainRecordGiving {
+                        arena,
+                        mark_lent_evicted: false,
+                    });
                     self.submit_target(arena, target, None);
                     submitted_shrink = true;
                 }
             }
-            if !started_evict
-                && submitted_shrink
-                && let Some(drain) = self.lifecycle.draining.as_mut()
-            {
-                drain.lent_shrunk = true;
+            if !started_evict && submitted_shrink {
+                self.control.take(ControlInput::DrainMarkLentShrunk);
             }
             return;
         }
-        let flush_cached = !drain.lend || self.serving.drained();
-        let flushing = drain.flushing;
-        if drain.lend
-            && (!drain.lent.is_empty()
+        let flush_cached = !lend || self.serving.drained();
+        let flushing = self.control.is_drain_flushing();
+        if lend
+            && (!self.control.drain_lent_is_empty()
                 || (!self.serving.drained() && self.serving.wave_done() == 0))
         {
             return;
@@ -523,9 +443,10 @@ impl Scheduler {
             let keep = reach.max(held.saturating_add(future));
             let target = keep.div_ceil(part).saturating_mul(part);
             if target < bytes {
-                if let Some(drain) = self.lifecycle.draining.as_mut() {
-                    drain.giving.push(arena);
-                }
+                self.control.take(ControlInput::DrainRecordGiving {
+                    arena,
+                    mark_lent_evicted: false,
+                });
                 self.submit_target(arena, target, None);
             }
         }
@@ -533,10 +454,10 @@ impl Scheduler {
 
     /// Stops the scheduler on a fault it cannot recover from.
     pub(super) fn fail(&mut self, error: Error) {
-        if self.lifecycle.stopped {
+        if self.control.is_stopped() {
             return;
         }
-        self.lifecycle.stopped = true;
+        self.control.take(ControlInput::Stop);
         self.tier.pending_detaches.clear();
         self.abort_precopy();
         self.release_all_followers();
@@ -571,7 +492,7 @@ impl Scheduler {
         self.release_all_followers();
         self.abort_prefix_seeding();
         self.abort_all();
-        self.lifecycle.stopped = true;
+        self.control.take(ControlInput::Stop);
     }
 
     /// No sender of the inbox is left: the engine has gone. Every request ends, aborted.

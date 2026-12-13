@@ -379,7 +379,7 @@ pub fn loads_modules() -> Result<bool> {
 
 /// What a native module's plan entry states of one call before its launch ([`plan`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Planned {
+pub struct LaunchPlan {
     /// The bytes of device workspace the launch takes, which the caller allocates (a
     /// [`Tensor::temporary`] of them) and passes in the call's workspace operand; zero for a
     /// call that takes none.
@@ -396,8 +396,8 @@ pub struct Planned {
 ///
 /// The base's refusal, among them a forward that loads no module (a profile's, a meta model's),
 /// which has no device to size the workspace on, and the entry's refusal of the shape.
-pub fn plan(module: &Module, arguments: &mut [Arg<'_>]) -> Result<Planned> {
-    Ok(Planned {
+pub fn plan(module: &Module, arguments: &mut [Arg<'_>]) -> Result<LaunchPlan> {
+    Ok(LaunchPlan {
         workspace_bytes: base::plan(module.id, &listed(arguments))?,
     })
 }

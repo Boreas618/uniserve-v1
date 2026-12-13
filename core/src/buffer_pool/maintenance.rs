@@ -81,6 +81,7 @@ pub(crate) enum Maintenance {
     /// Bounded sweep of unheld copies whose rolled-back trial epoch left `self.topology.trial`.
     RollBackSweep { index: usize },
     /// Bounded promotion of trial epoch `epoch` cache entries plus dual-arena publish.
+    #[cfg_attr(not(any(verus_keep_ghost, test)), allow(dead_code))]
     CommitUpdate { epoch: u64, index: usize },
 }
 
@@ -1847,7 +1848,7 @@ impl BufferPool {
     /// Preserves `self.inv()` across every call so high-priority online requests interleave
     /// freely; all completions and freed pages leave through `next_completion()` / `next_asked()`.
     /// Returns `true` iff more maintenance work remains queued.
-    pub fn step_maintenance(&mut self, budget: usize) -> (more: bool)
+    pub(crate) fn step_maintenance(&mut self, budget: usize) -> (more: bool)
         requires
             old(self).inv(),
         ensures
@@ -2012,7 +2013,7 @@ impl BufferPool {
     ///   batch `Request::Evict`) validate R1 request numbering in O(1) at call time, advance up
     ///   to `budget` entries inline (`0` = enqueue without scanning), and queue any remainder for
     ///   [`Self::step_maintenance`].
-    pub fn take_budgeted(
+    pub(crate) fn take_budgeted(
         &mut self,
         queue: QueueId,
         id: RequestId,
@@ -2108,7 +2109,8 @@ impl BufferPool {
 
     /// Commits trial epoch `epoch` in O(1) metadata time and advances cache promotion by up to
     /// `budget` entries (`0` = enqueue only; remainder finishes via [`Self::step_maintenance`]).
-    pub fn commit_update_budgeted(&mut self, epoch: u64, budget: usize)
+    #[cfg(any(verus_keep_ghost, test))]
+    pub(crate) fn commit_update_budgeted(&mut self, epoch: u64, budget: usize)
         requires
             old(self).inv(),
         ensures
@@ -2131,7 +2133,7 @@ impl BufferPool {
     /// Rolls back trial epoch `epoch` in O(1) metadata time (when on trial with no open session)
     /// and advances its copy sweep by up to `budget` entries (`0` = enqueue only; remainder
     /// finishes via [`Self::step_maintenance`]).
-    pub fn roll_back_budgeted(&mut self, epoch: u64, budget: usize)
+    pub(crate) fn roll_back_budgeted(&mut self, epoch: u64, budget: usize)
         requires
             old(self).inv(),
         ensures
@@ -2179,8 +2181,8 @@ impl BufferPool {
     /// both device and host copies in `region` for pre-drain before `retire_region`/`end`),
     /// advancing at most `budget` entries inline (`0` = enqueue only; remainder finishes via
     /// [`Self::step_maintenance`]).
-    #[cfg(any(verus_keep_ghost, test, feature = "verification"))]
-    pub fn evict_region_budgeted(&mut self, region: u8, bytes: u64, budget: usize)
+    #[cfg(any(verus_keep_ghost, test))]
+    pub(crate) fn evict_region_budgeted(&mut self, region: u8, bytes: u64, budget: usize)
         requires
             old(self).inv(),
         ensures

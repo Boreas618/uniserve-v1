@@ -1398,6 +1398,8 @@ fn a_shape_rolled_back_on_trial_captures_no_further_bucket() {
         options,
         model: None,
         regions: vec![(None, 0, 0, 0)],
+        pages: vec![Mutex::new(None)],
+        private: vec![Mutex::new(None)],
         profiles: vec![None],
         force_replan: false,
         recapture: false,
@@ -4737,6 +4739,8 @@ fn a_shape_takes_its_own_region_when_its_call_state_or_its_forwards_outgrow_the_
             region,
             region_base: 0,
             held_state,
+            pages: 0,
+            private: 0,
         }
     };
     let held = 4 * ALIGNMENT;
