@@ -338,22 +338,37 @@ mod tests {
         // `lock_device_window` must complete without deadlocking against the reclaim worker.
         crate::reclaim::flush().unwrap();
 
-        // Another thread attempting to lock the same device window must block until `guard` drops.
+        // Another thread attempting to lock the same device window must not enter until `guard`
+        // drops. Verify mutual exclusion via a shared atomic flag checked inside the critical
+        // section rather than a negative timed sleep.
+        let held = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (started_tx, started_rx) = mpsc::channel();
         let (entered_tx, entered_rx) = mpsc::channel();
         let waiter_scope = scope.clone();
+        let waiter_held = std::sync::Arc::clone(&held);
         let waiter = std::thread::spawn(move || {
             let _waiter_entered = waiter_scope.enter();
+            let _ = started_tx.send(());
             let _other = crate::memory::private::lock_device_window(device);
-            let _ = entered_tx.send(());
+            let saw_held = waiter_held.load(std::sync::atomic::Ordering::Acquire);
+            let _ = entered_tx.send(saw_held);
         });
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("waiter thread did not start");
         assert!(
-            entered_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            entered_rx.try_recv().is_err(),
             "second thread entered device window while first guard was still held"
         );
+        held.store(false, std::sync::atomic::Ordering::Release);
         drop(guard);
-        entered_rx
+        let saw_held = entered_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("second thread did not acquire device window after guard dropped");
+        assert!(
+            !saw_held,
+            "second thread observed first guard still held inside device window"
+        );
         waiter.join().unwrap();
     }
 }

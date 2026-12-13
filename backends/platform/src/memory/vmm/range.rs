@@ -399,7 +399,7 @@ impl VirtualRange {
         // grants its unmap. A refused one leaves the range mapped and its handles held, leaking
         // them rather than unmapping memory a use may still address.
         if let Some(region) = self.region.take()
-            && let Err((region, _)) = region.release_owned()
+            && let Err((region, _)) = region.retire_and_unmap()
         {
             region.leak();
             if !private_reservations.is_empty() {
