@@ -157,6 +157,14 @@ pub(in crate::scheduler) struct Bound {
     /// owned by this `Bound` so ending, expiring, reaching, or unkeeping the bound clears them
     /// automatically without leaking stale marks into `exec.yielding`.
     pub(in crate::scheduler) yielding: BTreeSet<RequestId>,
+    /// Owners of running requests that THIS bound preempted via [`Scheduler::preempt_yielding`],
+    /// used to wait strictly for THIS bound's own `Release`/`Detach` completions and deferred
+    /// batch stamps rather than engine-wide quiescence of unrelated active requests.
+    pub(in crate::scheduler) yielded_owners: BTreeSet<OwnerId>,
+    /// Highest unreturned batch stamp per group carried by `Release`/`Detach` (for an owner in
+    /// `yielded_owners`) or `Finish` (for a key in `keeping`/`offloading`) whose `BufferPool`
+    /// retirement was deferred behind an in-flight GPU batch.
+    pub(in crate::scheduler) deferred_until: BTreeMap<runtime::GroupId, u64>,
     /// Event-driven compaction phase for [`BoundMode::Compact`]; `None` for all other modes.
     compact: Option<CompactState>,
     /// In-flight intra-arena compaction moves `(src_offset, dst_offset)` on `arena`, cleared once
@@ -434,6 +442,8 @@ impl Scheduler {
             offloading: HashSet::new(),
             keeping: None,
             yielding: BTreeSet::new(),
+            yielded_owners: BTreeSet::new(),
+            deferred_until: BTreeMap::new(),
             compact: None,
             moving: Vec::new(),
         });
@@ -474,6 +484,8 @@ impl Scheduler {
             offloading: HashSet::new(),
             keeping: None,
             yielding: BTreeSet::new(),
+            yielded_owners: BTreeSet::new(),
+            deferred_until: BTreeMap::new(),
             compact: is_compact.then_some(CompactState::Resizing),
             moving: Vec::new(),
         });
@@ -769,6 +781,7 @@ impl Scheduler {
                 if store_again {
                     again.push(bound.arena);
                 } else if bound.offloading.remove(key) && bound.offloading.is_empty() {
+                    bound.freed = true;
                     offload_drained = true;
                 }
             }
@@ -827,11 +840,12 @@ impl Scheduler {
                 *first = Some(KeepFailure::Unstored { key });
             }
             if bound.offloading.remove(&key) && bound.offloading.is_empty() {
+                bound.freed = true;
                 offload_drained = true;
             }
         }
         if offload_drained {
-            self.approach_bounds(None);
+            self.approach_bounds(Some(&[]));
         }
     }
 
@@ -841,6 +855,7 @@ impl Scheduler {
     pub(in crate::scheduler) fn yield_kept(&mut self) {
         let running = self.running_owners();
         let mut unkept = Vec::new();
+        let mut ready = false;
         for index in 0..self.arenas.bounds.len() {
             let Some((keys, failure)) = &self.arenas.bounds[index].keeping else {
                 continue;
@@ -871,10 +886,18 @@ impl Scheduler {
                 requests = holders.len(),
                 "the requests past a bound give way, their KV kept in the host tier"
             );
-            self.arenas.bounds[index].yielding.extend(holders);
+            if holders.is_empty() {
+                self.arenas.bounds[index].freed = true;
+                ready = true;
+            } else {
+                self.arenas.bounds[index].yielding.extend(holders);
+            }
         }
         for (arena, requests, failure) in unkept {
             self.unkept(arena, requests, failure);
+        }
+        if ready {
+            self.approach_bounds(Some(&[]));
         }
     }
 
@@ -992,6 +1015,180 @@ impl Scheduler {
         }
     }
 
+    /// Whether `bound` still has bound-local work in flight whose completion can free pages or
+    /// pins past `bound.bytes`, never requiring engine-wide quiescence of unrelated requests:
+    /// - `keeping`: host-tier stores issued by this yielding bound before preempting holders;
+    /// - `offloading`: host-tier stores issued by this non-yielding bound for newly-unheld keys;
+    /// - `yielding`: running requests this bound marked to yield, not yet preempted;
+    /// - `yielded_owners`: owners this bound preempted whose `Release`/`Detach` is still in flight;
+    /// - `deferred_until`: batch stamps carried by `Release`/`Detach`/`Finish` of this bound's own
+    ///   preemptions or host stores whose in-flight GPU batch has not yet returned;
+    /// - `moving` / `has_intra_arena_moves_past`: intra-arena moves relocating pages past
+    ///   `bound.bytes`.
+    fn bound_work_in_flight(&self, bound: &Bound) -> bool {
+        bound.keeping.is_some()
+            || !bound.offloading.is_empty()
+            || !bound.yielding.is_empty()
+            || !bound.moving.is_empty()
+            || self
+                .pair
+                .has_intra_arena_moves_past(bound.arena, bound.bytes)
+            || self
+                .pair
+                .has_pending_releases_for_owners(&bound.yielded_owners)
+            || bound.deferred_until.iter().any(|(&group, &stamp)| {
+                self.group_index(group)
+                    .is_some_and(|index| self.groups[index].returned() < stamp)
+            })
+    }
+
+    /// Records deferred `BufferPool::retire` batch stamps from a completed `Release`/`Detach`
+    /// strictly on active bounds that preempted `owner`.
+    pub(in crate::scheduler) fn note_bound_deferred_retire_for_owner(
+        &mut self,
+        owner: OwnerId,
+        after: &[(runtime::GroupId, u64)],
+    ) {
+        if after.is_empty() || self.arenas.bounds.is_empty() {
+            return;
+        }
+        let pending: Vec<(runtime::GroupId, u64)> = after
+            .iter()
+            .copied()
+            .filter(|&(group, stamp)| {
+                self.group_index(group)
+                    .is_some_and(|index| self.groups[index].returned() < stamp)
+            })
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        for bound in &mut self.arenas.bounds {
+            if !bound.yielded_owners.contains(&owner) {
+                continue;
+            }
+            for &(group, stamp) in &pending {
+                bound
+                    .deferred_until
+                    .entry(group)
+                    .and_modify(|cur| *cur = (*cur).max(stamp))
+                    .or_insert(stamp);
+            }
+        }
+    }
+
+    /// Records deferred `BufferPool::retire` batch stamps from a completed host-store `Finish`
+    /// strictly on active bounds waiting on any of `keys` in `keeping` or `offloading`.
+    pub(in crate::scheduler) fn note_bound_deferred_store(
+        &mut self,
+        keys: &[Key],
+        after: &[(runtime::GroupId, u64)],
+    ) {
+        if keys.is_empty() || after.is_empty() || self.arenas.bounds.is_empty() {
+            return;
+        }
+        let pending: Vec<(runtime::GroupId, u64)> = after
+            .iter()
+            .copied()
+            .filter(|&(group, stamp)| {
+                self.group_index(group)
+                    .is_some_and(|index| self.groups[index].returned() < stamp)
+            })
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        for bound in &mut self.arenas.bounds {
+            let relevant = keys.iter().any(|key| {
+                bound.offloading.contains(key)
+                    || bound
+                        .keeping
+                        .as_ref()
+                        .is_some_and(|(keeping, _)| keeping.contains(key))
+            });
+            if !relevant {
+                continue;
+            }
+            for &(group, stamp) in &pending {
+                bound
+                    .deferred_until
+                    .entry(group)
+                    .and_modify(|cur| *cur = (*cur).max(stamp))
+                    .or_insert(stamp);
+            }
+        }
+    }
+
+    /// Clears satisfied deferred retire stamps on `group` once `returned` advances, waking only
+    /// the bounds whose own deferred stamps just drained.
+    pub(in crate::scheduler) fn clear_bound_deferred_retires(
+        &mut self,
+        group: runtime::GroupId,
+        returned: u64,
+    ) {
+        if self.arenas.bounds.is_empty() {
+            return;
+        }
+        let mut woke = false;
+        for bound in &mut self.arenas.bounds {
+            let cleared = bound
+                .deferred_until
+                .get(&group)
+                .is_some_and(|&stamp| returned >= stamp);
+            if cleared {
+                bound.deferred_until.remove(&group);
+                if bound.deferred_until.is_empty() {
+                    bound.freed = true;
+                    woke = true;
+                }
+            }
+        }
+        if woke {
+            self.approach_bounds(Some(&[]));
+        }
+    }
+
+    /// Wakes non-reclaim bounds and any reclaim bound whose own preempted holders (`yielded_owners`)
+    /// intersect `owners` after one or more `Release`/`Detach` completions arrive.
+    pub(in crate::scheduler) fn wake_bounds_after_release(&mut self, owners: &[OwnerId]) {
+        if self.arenas.bounds.is_empty() {
+            return;
+        }
+        let mut woke = false;
+        for bound in &mut self.arenas.bounds {
+            let relevant = !matches!(bound.mode, BoundMode::Reclaim { .. })
+                || owners
+                    .iter()
+                    .any(|owner| bound.yielded_owners.contains(owner));
+            if relevant {
+                bound.freed = true;
+                woke = true;
+            }
+        }
+        if woke {
+            self.approach_bounds(Some(&[]));
+        }
+    }
+
+    /// Wakes any active bound whose `yielding` set just drained in [`Scheduler::preempt_yielding`]
+    /// and that has no remaining bound-local work in flight (e.g. a yielded holder that held zero
+    /// pages and emitted no `Release`).
+    pub(in crate::scheduler) fn wake_idle_reclaim_bounds(&mut self) {
+        if self.arenas.bounds.is_empty() {
+            return;
+        }
+        let mut woke = false;
+        for index in 0..self.arenas.bounds.len() {
+            if !self.bound_work_in_flight(&self.arenas.bounds[index]) {
+                self.arenas.bounds[index].freed = true;
+                woke = true;
+            }
+        }
+        if woke {
+            self.approach_bounds(Some(&[]));
+        }
+    }
+
     /// Moves every bound toward its region: a `Resize` to the bound once no running request owns
     /// a place past it and none may map a cached block there (the requests that held a place as
     /// the bound began, while cached blocks lie past it), after a `Freed` since the last one
@@ -1041,24 +1238,11 @@ impl Scheduler {
                 continue;
             }
 
-            // Do not submit `Request::SetTarget` while a yielding bound is still storing tail
-            // blocks (`keeping`), waiting for its holders to be preempted (`yielding`), waiting
-            // for those preempted holders' `Release`/`Detach` requests to finish, while any
-            // `Release`/`Detach`/`Finish` deferred releasing pages or block pins behind an
-            // in-flight batch (`has_deferred_retires`), or while intra-arena compaction moves are
-            // still in flight (`self.pair.has_moves()`): sending a premature resize before those
-            // releases/moves drain can return `Resized` short of the bound and make
-            // `bound_resized` falsely settle `Bounded::Held`.
-            let is_reclaim = matches!(self.arenas.bounds[index].mode, BoundMode::Reclaim { .. });
-            let keeping_or_yielding = self.arenas.bounds[index].keeping.is_some()
-                || !self.arenas.bounds[index].yielding.is_empty();
-            if keeping_or_yielding
-                || (is_reclaim
-                    && (self.has_deferred_retires()
-                        || self.pair.has_moves()
-                        || !self.arenas.bounds[index].moving.is_empty()))
-                || (yields && (self.pair.has_pending_releases() || !self.tier.storing.is_empty()))
-            {
+            // Do not submit `Request::SetTarget` while this bound's own causal work is still in
+            // flight (`keeping`, `offloading`, `yielding`, `yielded_owners` releases, deferred
+            // stamps from those releases/stores, or intra-arena moves past `bound.bytes`). Never
+            // wait on engine-wide quiescence of unrelated active requests.
+            if self.bound_work_in_flight(&self.arenas.bounds[index]) {
                 index += 1;
                 continue;
             }
@@ -1251,20 +1435,13 @@ impl Scheduler {
             }
             let bound = &self.arenas.bounds[position];
             if matches!(bound.mode, BoundMode::Reclaim { .. })
-                && bound.keeping.is_none()
-                && bound.offloading.is_empty()
-                && bound.yielding.is_empty()
                 && !bound.freed
-                && !self.pair.has_pending_releases()
-                && !self.has_deferred_retires()
-                && !self.pair.has_moves()
-                && bound.moving.is_empty()
-                && self.tier.storing.is_empty()
+                && !self.bound_work_in_flight(bound)
             {
-                // A standing loan can hold the last reference until the
-                // borrower imports it. Its return need not emit Freed.
-                // Give the reclaimer the actual ceiling so it can use
-                // the free suffix or move on to the next region.
+                // A standing loan or running holder keeps the tail occupied, and this bound has
+                // no remaining bound-local work in flight. Give the reclaimer the actual ceiling
+                // immediately so it can harvest the free suffix or advance to Pass 2 / next region
+                // without spinning on unrelated active requests.
                 let bound = self.arenas.bounds.remove(position);
                 self.sync_expand_bound(arena);
                 self.answer_held(bound, &self.running_owners());
@@ -1297,7 +1474,9 @@ impl Scheduler {
             return;
         }
         for bound in &mut self.arenas.bounds {
-            if bound.arena == page.arena {
+            if bound.arena == page.arena
+                && (bound.compact.is_some() || page.offset.saturating_add(page.bytes) > bound.bytes)
+            {
                 bound.moving.push((page.offset, dest.offset));
                 if bound.compact.is_some() {
                     bound.compact = Some(CompactState::Preparing);
@@ -2768,6 +2947,8 @@ mod tests {
             offloading: std::collections::HashSet::new(),
             keeping: None,
             yielding: std::collections::BTreeSet::from([req_id]),
+            yielded_owners: std::collections::BTreeSet::new(),
+            deferred_until: std::collections::BTreeMap::new(),
             compact: None,
             moving: Vec::new(),
         });
@@ -2798,6 +2979,8 @@ mod tests {
             offloading: std::collections::HashSet::new(),
             keeping: None,
             yielding: std::collections::BTreeSet::from([req_id]),
+            yielded_owners: std::collections::BTreeSet::new(),
+            deferred_until: std::collections::BTreeMap::new(),
             compact: None,
             moving: Vec::new(),
         });
@@ -3255,5 +3438,321 @@ mod tests {
         );
         sched.step();
         assert_eq!(p2_rx.try_recv(), Ok(Bounded::Reached(0)));
+    }
+
+    /// Regression for the two-host `E03_tp8_to_dp8` 20s livelock: neither Pass 1 (`yields: false`)
+    /// nor Pass 2 (`yields: true`) may wait on engine-wide quiescence (`tier.storing`, unrelated
+    /// pending `Release`s, or unrelated `Release` completions arriving while `SetTarget` is in
+    /// flight). Both must submit a single `SetTarget` and settle `Bounded::Held` immediately on a
+    /// short `Resized` with zero retry spin.
+    #[test]
+    fn reclaim_bounds_settle_immediately_despite_unrelated_stores_and_releases() {
+        let (mut sched, mut pool, submitted, stamped) = make_scheduler();
+        finish_initial_listing(&mut sched, &mut pool);
+
+        // First commit an unrelated cached block (`unrelated_key`) and let request 2 leave so
+        // `unrelated_key` stays in the catalogue as a live unheld block we can place into
+        // `tier.storing` via `Input::Store` without affecting `held`.
+        let prompt2: Vec<u32> = (101..=124).collect();
+        let unrelated_key =
+            run_and_commit_prefix(&mut sched, &mut pool, &submitted, &stamped, 2, prompt2);
+        let unrelated_id = sched
+            .blocks
+            .catalogue
+            .id_of(&unrelated_key)
+            .expect("unrelated block is published");
+        for batch in std::mem::take(&mut *submitted.lock().unwrap()) {
+            sched.apply(Message::Output(
+                batch,
+                Ok(BatchOutput {
+                    calls: vec![CallOutput {
+                        status: CallStatus::Ok,
+                        error_code: None,
+                        error_message: None,
+                        tokens: vec![100],
+                        committed: 25,
+                        token_logprobs: Vec::new(),
+                        prompt_logprobs: Vec::new(),
+                        media_output: None,
+                    }],
+                    timing: TimingCounters::default(),
+                    forward_stats: None,
+                }),
+            ));
+        }
+        sched.apply(Message::Cancel(
+            ProtoRequestId(2),
+            proto::request::FinishReason::Cancelled,
+        ));
+        sched.step();
+        flush_stamped(&mut sched, &stamped);
+        for (req_id, req) in drain_requests(&mut pool) {
+            if matches!(
+                req,
+                PoolRequest::Release { .. } | PoolRequest::Detach { .. }
+            ) {
+                push_completion(&mut pool, req_id, Completion::Done);
+            }
+        }
+        sched.step();
+
+        let prompt: Vec<u32> = (1..=24).collect();
+        let held = run_and_commit_prefix(&mut sched, &mut pool, &submitted, &stamped, 1, prompt);
+        let id = sched
+            .blocks
+            .catalogue
+            .id_of(&held)
+            .expect("the block is published");
+        let class = sched
+            .blocks
+            .catalogue
+            .class_of(id)
+            .expect("the block has a class");
+        // Attach host tier AFTER `held` committed, then start a genuine background host store of
+        // `unrelated_key` and leave it unanswered across both Pass 1 and Pass 2.
+        let (attached, attach) = crossbeam_channel::bounded(1);
+        sched.apply(Message::AttachHost(vec![class], None, attached));
+        assert_eq!(attach.try_recv(), Ok(()));
+
+        sched.tier.offered.insert(unrelated_key);
+        sched.take(hlse_core::serving::Input::Store {
+            block: unrelated_id,
+        });
+        sched.perform();
+        sched.flush_stores();
+        assert!(
+            sched.tier.storing.contains_key(&unrelated_key),
+            "test setup: unrelated host store must be in flight in tier.storing"
+        );
+
+        // Simulate an unowned `kv_ro` tail page past `bound = 0` while request 1 still maps `held`.
+        let arena_bytes = sched.allocator.bytes(0);
+        let owned_pages: Vec<Page> = (0..(arena_bytes / PAGE))
+            .map(|i| Page {
+                arena: 0,
+                offset: i * PAGE,
+                bytes: PAGE,
+            })
+            .collect();
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Freed { pages: owned_pages },
+        );
+        sched.step();
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Upcall {
+                question: 1,
+                migrate: false,
+                arena: Some(0),
+                demands: Vec::new(),
+                held: Some(vec![Page {
+                    arena: 0,
+                    offset: PAGE,
+                    bytes: PAGE,
+                }]),
+            },
+        );
+        sched.step();
+        let _ = drain_requests(&mut pool);
+
+        // Keep an unrelated pending `Release` for `OwnerId(998)` continuously in flight across
+        // both Pass 1 and Pass 2, and complete unrelated `Release` for `OwnerId(999)` while
+        // Pass 1's `SetTarget` is in flight.
+        sched.pair.submit(PoolRequest::Release {
+            owner: storage::runtime::OwnerId(998),
+            class,
+            at: 0,
+            count: 1,
+            after: Vec::new(),
+        });
+        sched.pair.submit(PoolRequest::Release {
+            owner: storage::runtime::OwnerId(999),
+            class,
+            at: 0,
+            count: 1,
+            after: Vec::new(),
+        });
+        sched.step();
+        let mut inflight_unrelated_release = None;
+        for (req_id, req) in drain_requests(&mut pool) {
+            if matches!(
+                req,
+                PoolRequest::Release {
+                    owner: storage::runtime::OwnerId(999),
+                    ..
+                }
+            ) {
+                inflight_unrelated_release = Some(req_id);
+            }
+        }
+        let inflight_unrelated_release =
+            inflight_unrelated_release.expect("unrelated release 999 submitted");
+
+        // Pass 1 (`yields: false`): must submit exactly ONE `SetTarget`, ignore an unrelated
+        // `Release` completing while `SetTarget` is in flight, and immediately settle
+        // `Bounded::Held` on a short `Resized` while unrelated store & release remain active.
+        let (p1_tx, p1_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Bound(
+            0,
+            0,
+            None,
+            BoundMode::Reclaim {
+                tail: [held].into(),
+                yields: false,
+                reservations: Reservations::default(),
+            },
+            p1_tx,
+        ));
+        sched.step();
+        let mut p1_set_targets = 0usize;
+        for (req_id, req) in drain_requests(&mut pool) {
+            match req {
+                PoolRequest::Lease { .. } => push_completion(&mut pool, req_id, Completion::Done),
+                PoolRequest::SetTarget { arena: 0, bytes: 0 } => {
+                    p1_set_targets += 1;
+                    // Complete unrelated Release 999 right before Resized to verify it cannot
+                    // flip `bound.freed` and re-trigger `SetTarget`.
+                    push_completion(&mut pool, inflight_unrelated_release, Completion::Done);
+                    push_completion(&mut pool, req_id, Completion::Resized { bytes: 2 * PAGE });
+                }
+                PoolRequest::List => {
+                    push_completion(
+                        &mut pool,
+                        req_id,
+                        Completion::Listing {
+                            keys: vec![(held, class, 16, 0, 1, 0)],
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(p1_set_targets, 1, "Pass 1 must send exactly one SetTarget");
+        sched.step();
+        assert!(
+            matches!(p1_rx.try_recv(), Ok(Bounded::Held { requests: 1, .. })),
+            "Pass 1 must settle Bounded::Held immediately despite active unrelated store/release"
+        );
+        let extra_p1_resizes = drain_requests(&mut pool)
+            .into_iter()
+            .filter(|(_, req)| matches!(req, PoolRequest::SetTarget { .. }))
+            .count();
+        assert_eq!(extra_p1_resizes, 0, "Pass 1 must not re-send SetTarget");
+
+        // Pass 2 (`yields: true`): while unrelated `tier.storing` and unrelated pending Release
+        // 998 remain in flight, Pass 2 must wait ONLY for its own holder's store + preemption +
+        // Release, then submit exactly ONE `SetTarget` and settle `Bounded::Held` immediately on
+        // a short `Resized` (e.g. standing loan).
+        let (p2_tx, p2_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Bound(
+            0,
+            0,
+            None,
+            BoundMode::Reclaim {
+                tail: [held].into(),
+                yields: true,
+                reservations: Reservations::new(vec![(class, 200, 1)]),
+            },
+            p2_tx,
+        ));
+        sched.step();
+        let mut store_id = None;
+        for (req_id, req) in drain_requests(&mut pool) {
+            match req {
+                PoolRequest::Lease { .. } => push_completion(&mut pool, req_id, Completion::Done),
+                PoolRequest::Store { keys, .. } if keys == vec![held] => store_id = Some(req_id),
+                PoolRequest::SetTarget { .. } => {
+                    panic!("Pass 2 must not send SetTarget before its own holder yields")
+                }
+                _ => {}
+            }
+        }
+        let store_id = store_id.expect("Pass 2 must store its own holder's tail block");
+        push_completion(&mut pool, store_id, Completion::Stored { keys: vec![held] });
+        sched.step();
+
+        for batch in std::mem::take(&mut *submitted.lock().unwrap()) {
+            let calls = (0..batch.requests.len())
+                .map(|_| CallOutput {
+                    status: CallStatus::Ok,
+                    error_code: None,
+                    error_message: None,
+                    tokens: vec![100],
+                    committed: 25,
+                    token_logprobs: Vec::new(),
+                    prompt_logprobs: Vec::new(),
+                    media_output: None,
+                })
+                .collect();
+            sched.apply(Message::Output(
+                batch,
+                Ok(BatchOutput {
+                    calls,
+                    timing: TimingCounters::default(),
+                    forward_stats: None,
+                }),
+            ));
+        }
+        sched.step();
+        let to_stamp: Vec<PoolRequest> = std::mem::take(&mut *stamped.lock().unwrap());
+        sched.apply(Message::Submit(to_stamp));
+        sched.step();
+
+        let mut holder_release = None;
+        for (req_id, req) in drain_requests(&mut pool) {
+            match req {
+                PoolRequest::Release { owner, .. } | PoolRequest::Detach { owner, .. }
+                    if owner != storage::runtime::OwnerId(998) =>
+                {
+                    holder_release = Some(req_id);
+                }
+                PoolRequest::SetTarget { .. } => {
+                    panic!("Pass 2 must wait for its own preempted holder's Release")
+                }
+                _ => {}
+            }
+        }
+        let holder_release = holder_release.expect("Pass 2 must submit its own holder's Release");
+        // Complete ONLY the preempted holder's Release (leaving unrelated Release 998 and
+        // unrelated `tier.storing` entry still active!).
+        push_completion(&mut pool, holder_release, Completion::Done);
+        sched.step();
+
+        let mut p2_set_targets = 0usize;
+        for (req_id, req) in drain_requests(&mut pool) {
+            match req {
+                PoolRequest::SetTarget { arena: 0, bytes: 0 } => {
+                    p2_set_targets += 1;
+                    push_completion(&mut pool, req_id, Completion::Resized { bytes: 2 * PAGE });
+                }
+                PoolRequest::List => {
+                    push_completion(&mut pool, req_id, Completion::Listing { keys: Vec::new() });
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            p2_set_targets, 1,
+            "Pass 2 must submit SetTarget immediately once its own holder's Release finishes, \
+             without waiting on unrelated tier.storing or unrelated Release 998"
+        );
+        sched.step();
+        assert!(
+            matches!(p2_rx.try_recv(), Ok(Bounded::Held { .. })),
+            "Pass 2 must settle Bounded::Held immediately on short Resized despite unrelated \
+             tier.storing and unrelated Release 998"
+        );
+        let extra_p2_resizes = drain_requests(&mut pool)
+            .into_iter()
+            .filter(|(_, req)| matches!(req, PoolRequest::SetTarget { .. }))
+            .count();
+        assert_eq!(extra_p2_resizes, 0, "Pass 2 must not re-send SetTarget");
+        assert!(
+            sched.tier.storing.contains_key(&unrelated_key),
+            "unrelated host store remained active throughout both passes"
+        );
     }
 }

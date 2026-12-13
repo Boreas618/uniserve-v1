@@ -1665,36 +1665,9 @@ impl Scheduler {
         for home in freed {
             self.unhold(Some(home));
         }
-        if let Some(group) = self.groups.get_mut(index)
-            && group.deferred_until > 0
-            && returned >= group.deferred_until
-        {
-            group.deferred_until = 0;
-            if !self.arenas.bounds.is_empty() {
-                self.approach_bounds(None);
-            }
+        if let Some(group_id) = self.groups.get(index).map(WorkerGroup::id) {
+            self.clear_bound_deferred_retires(group_id, returned);
         }
-    }
-
-    /// Records that a pool `Release`, `Detach`, or `Finish` answer deferred releasing its pages
-    /// or block pins behind `after`'s in-flight batches (`BufferPool::retire`). Bounds wait for
-    /// these batches to return before sending `SetTarget` or settling `Bounded::Held`.
-    pub(in crate::scheduler) fn note_deferred_retire(&mut self, after: &[(GroupId, u64)]) {
-        for &(group, stamp) in after {
-            if let Some(index) = self.group_index(group)
-                && self.groups[index].returned() < stamp
-            {
-                self.groups[index].deferred_until = self.groups[index].deferred_until.max(stamp);
-            }
-        }
-    }
-
-    /// Whether any group still has a batch in flight behind a deferred `Release`, `Detach`, or
-    /// `Finish` stamp whose pages or block pins `BufferPool::advance` has not yet released.
-    pub(in crate::scheduler) fn has_deferred_retires(&self) -> bool {
-        self.groups
-            .iter()
-            .any(|group| group.returned() < group.deferred_until)
     }
 }
 
@@ -2279,6 +2252,9 @@ impl Scheduler {
                         self.blocks.reserve.kept(key);
                     }
                 }
+                for key in &keys {
+                    self.blocks.evicts.clear_evicted(key);
+                }
                 self.count_evicted(keys.len());
                 if !keys.is_empty() {
                     self.wake_short_imports();
@@ -2302,6 +2278,12 @@ impl Scheduler {
                             self.blocks.evicts.kept.push(*key);
                         }
                     }
+                } else {
+                    for key in asked {
+                        if !evicted.contains(key) {
+                            self.blocks.evicts.clear_evicted(key);
+                        }
+                    }
                 }
                 self.respond_to_drain();
             }
@@ -2321,11 +2303,12 @@ impl Scheduler {
                 self.resized(*arena, bytes, given);
             }
             (
-                runtime::Request::Release { after, .. } | runtime::Request::Detach { after, .. },
+                runtime::Request::Release { owner, after, .. }
+                | runtime::Request::Detach { owner, after },
                 Completion::Done,
             ) => {
-                self.note_deferred_retire(after);
-                self.handle_release_done();
+                self.note_bound_deferred_retire_for_owner(*owner, after);
+                self.handle_release_done(&[*owner]);
             }
             (runtime::Request::SetTarget { arena, bytes }, Completion::Refused { cause }) => {
                 self.target_refused(*arena, *bytes, cause);
@@ -2500,13 +2483,15 @@ impl Scheduler {
     }
 
     /// Post-completion bound and import wakeups for one or more coalesced `Release`/`Detach`
-    /// `Completion::Done` answers.
+    /// `Completion::Done` answers for `owners`.
     ///
     /// Dropping a running owner's reference on a published shared block past an active bound
-    /// reduces `refs` to 1 without emitting `Completion::Freed`; re-approach active bounds so
-    /// `BufferPool::evict_past` can evict it and shrink.
-    pub(super) fn handle_release_done(&mut self) {
-        self.approach_bounds(None);
+    /// reduces `refs` to 1 without emitting `Completion::Freed`. Re-approach non-reclaim bounds
+    /// and any reclaim bound whose own preempted holders (`yielded_owners`) intersect `owners`,
+    /// without letting unrelated active requests' releases flip `freed` on an in-flight reclaim
+    /// `SetTarget`.
+    pub(super) fn handle_release_done(&mut self, owners: &[OwnerId]) {
+        self.wake_bounds_after_release(owners);
         self.wake_short_imports();
     }
 

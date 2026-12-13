@@ -1061,9 +1061,8 @@ fn shared_ro_allows_non_spinning_mutable_quota_grow_and_clears_on_session_drop()
     let (mut sched, mut pool, out_rx) = make_dual_scheduler(665, 6170);
     finish_initial_listing(&mut sched, &mut pool, Vec::new());
 
-    // Raise `numbered_bytes[0]` above current mapped sum `(665 + 6170) * PAGE` so unallocated
+    // `make_dual_scheduler` opens with `limit = 8192` (> `665 + 6170 = 6835`), so unallocated
     // numbering headroom exists for epoch-private `kv_rw` creation during `trial`.
-    sched.arenas.numbered_bytes.insert(0, 10_000 * PAGE);
     sched.apply(Message::RegionSessions(0, 1, 1));
     sched.apply(Message::RegionSessions(1, 2, 1));
     assert_eq!(sched.arenas.expand.free_units(0), Some(0));
@@ -1178,11 +1177,25 @@ fn shared_ro_allows_non_spinning_mutable_quota_grow_and_clears_on_session_drop()
     );
     assert!(out_rx.try_recv().is_err());
 
-    // 4. Deterministic capacity update (`PoolCapacity`) clears exhaustion and unlocks growth.
+    // 4. Unchanged `PoolCapacity`, `DonorFreed`, and redundant `RegionSessions(0, 1)` while
+    // `ro_sessions == 2` must NOT clear exhaustion (preventing 1500/s spin).
     sched.apply(Message::PoolCapacity(0, 665 + 6170, 2));
+    sched.apply(Message::RegionSessions(0, 1, 2));
+    sched.expand_donor_freed(0);
+    sched.expand_donor_freed(1);
+    assert!(
+        !sched.expand_arena(0, PAGE),
+        "unchanged PoolCapacity, DonorFreed, and redundant rw RegionSessions must not clear \
+         mutable quota-grow exhaustion"
+    );
+    assert!(out_rx.try_recv().is_err());
+
+    // 5. Real capacity increase (`PoolCapacity` growing above current pool) clears exhaustion and
+    // unlocks growth.
+    sched.apply(Message::PoolCapacity(0, 665 + 6170 + 1, 3));
     assert!(
         sched.expand_arena(0, PAGE),
-        "PoolCapacity event must clear mutable quota-grow exhaustion"
+        "real PoolCapacity growth must clear mutable quota-grow exhaustion"
     );
     assert!(matches!(
         out_rx.try_recv(),
@@ -7929,45 +7942,43 @@ fn dual_mirror_rejects_stale_versions_and_mismatched_flight_ids() {
         "CancelExpand with free_units: None must preserve existing free_units"
     );
 
-    // 3. PrivateQuota flight under shared `kv_ro` (`ro_sessions == 2`): mismatched flight ID must
-    //    leave `rw_quota_grow_in_flight` intact; matching flight ID settles and marks exhausted.
+    // 3. Epoch-private quota flight under shared `kv_ro` (`ro_sessions == 2`): issued directly by
+    //    `DualExpandPolicy` with monotonic `ExpandFlightId::Policy`; mismatched flight ID leaves
+    //    active flight intact, matching flight ID settles and marks `rw_quota_exhausted`.
     sched.apply(Message::PoolFree(0, 0, 11));
     sched.apply(Message::RegionSessions(1, 2, 21));
     assert!(sched.expand_arena(0, PAGE));
     let quota_flight = match out_rx.try_recv() {
         Ok(Output::ExpandArena {
             target: 0,
-            flight_id: ExpandFlightId::PrivateQuota(id),
+            flight_id: ExpandFlightId::Policy(id),
             ..
         }) => id,
-        other => panic!("expected PrivateQuota ExpandArena(0), got {other:?}"),
+        other => panic!("expected Policy ExpandArena(0), got {other:?}"),
     };
-    assert_eq!(
-        sched.arenas.rw_quota_grow_in_flight.get(&0),
-        Some(&quota_flight)
-    );
+    assert_eq!(sched.arenas.expand.active_flight_id(0), Some(quota_flight));
 
     sched.apply(Message::CancelExpand {
         target: 0,
-        flight_id: ExpandFlightId::PrivateQuota(quota_flight + 7),
+        flight_id: ExpandFlightId::Policy(quota_flight + 7),
         free_units: None,
         donor_pinned: false,
     });
     assert_eq!(
-        sched.arenas.rw_quota_grow_in_flight.get(&0),
-        Some(&quota_flight),
-        "stale PrivateQuota CancelExpand must not clear newer active flight"
+        sched.arenas.expand.active_flight_id(0),
+        Some(quota_flight),
+        "stale CancelExpand must not clear newer active private-quota flight"
     );
-    assert!(!sched.arenas.rw_quota_grow_exhausted.contains(&0));
+    assert!(!sched.arenas.expand.rw_quota_exhausted(0));
 
     sched.apply(Message::CancelExpand {
         target: 0,
-        flight_id: ExpandFlightId::PrivateQuota(quota_flight),
+        flight_id: ExpandFlightId::Policy(quota_flight),
         free_units: None,
         donor_pinned: false,
     });
-    assert!(!sched.arenas.rw_quota_grow_in_flight.contains_key(&0));
-    assert!(sched.arenas.rw_quota_grow_exhausted.contains(&0));
+    assert_eq!(sched.arenas.expand.active_flight_id(0), None);
+    assert!(sched.arenas.expand.rw_quota_exhausted(0));
     assert!(!sched.control.is_stopped());
 }
 

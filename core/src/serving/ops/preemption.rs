@@ -527,22 +527,22 @@ impl Serving {
         self.shortage_waiting
     }
 
-    /// Breaks a mutual shortage-wait stall: when nothing is returning, no running request is
-    /// unparked and ready, and at least one parked request holding committed positions shares its
-    /// group with another live request, wakes all shortage-parked requests so relief can preempt a
-    /// holder instead of sleeping indefinitely. One pass over the slots counts each group's live
-    /// requests (up to two: the holder and one more) and collects the groups of the parked
-    /// holders, so the whole check is linear in the slots.
-    pub(crate) fn resolve_shortage_stall(&mut self, returning: bool) -> (woke: bool)
+    /// Breaks a mutual shortage-wait stall independently per worker group: for every group not
+    /// listed in `returning_groups` where no running request in that group is unparked and ready
+    /// and at least one parked request in that group holding committed positions shares its group
+    /// with another live request, wakes that group's shortage-parked requests so relief can
+    /// preempt a holder instead of deadlocking while another DP group stays active.
+    pub(crate) fn resolve_shortage_stall(&mut self, returning_groups: &[GroupId]) -> (woke: bool)
         requires
             old(self).spec_inv(),
         ensures
             final(self).spec_inv(),
     {
-        if returning || self.shortage_waiting == 0 {
+        if self.shortage_waiting == 0 {
             return false;
         }
         let mut live: DenseMap<GroupId, usize> = DenseMap::new();
+        let mut ready_groups: DenseMap<GroupId, bool> = DenseMap::new();
         let mut holders: Vec<GroupId> = Vec::new();
         let n = self.entries.len();
         let mut i: usize = 0;
@@ -552,6 +552,7 @@ impl Serving {
                 i <= n,
                 self.entries@.len() == n,
                 live.wf(),
+                ready_groups.wf(),
             decreases n - i,
         {
             if let Some(e) = &self.entries[i] {
@@ -574,7 +575,7 @@ impl Serving {
                                 None => false,
                             };
                             if ready {
-                                return false;
+                                let _ = ready_groups.insert(e.group, true);
                             }
                         } else if self.contexts.reqs[i].n > 0 {
                             holders.push(e.group);
@@ -584,25 +585,45 @@ impl Serving {
             }
             i += 1;
         }
+        let mut woke = false;
         let mut k: usize = 0;
         while k < holders.len()
             invariant
                 self.spec_inv(),
                 k <= holders@.len(),
                 live.wf(),
+                ready_groups.wf(),
             decreases holders@.len() - k,
         {
-            let shared = match live.get(&holders[k]) {
+            let g = holders[k];
+            let shared = match live.get(&g) {
                 Some(count) => *count > 1,
                 None => false,
             };
-            if shared {
-                self.wake_shortage(None);
-                return true;
+            let group_ready = match ready_groups.get(&g) {
+                Some(r) => *r,
+                None => false,
+            };
+            let mut group_returning = false;
+            let mut r: usize = 0;
+            while r < returning_groups.len()
+                invariant
+                    r <= returning_groups@.len(),
+                decreases returning_groups@.len() - r,
+            {
+                if returning_groups[r] == g {
+                    group_returning = true;
+                }
+                r += 1;
+            }
+            if shared && !group_ready && !group_returning {
+                let _ = ready_groups.insert(g, true);
+                self.wake_shortage(Some(g));
+                woke = true;
             }
             k += 1;
         }
-        false
+        woke
     }
 }
 
