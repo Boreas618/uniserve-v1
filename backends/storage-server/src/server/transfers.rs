@@ -1120,9 +1120,10 @@ impl Server {
             failure,
             "the Transfer Server placed an exposure"
         );
-        if failure.is_some() {
-            self.transfers.exposure_gpus.remove(&number);
-        }
+        let failed_gpus = failure
+            .is_some()
+            .then(|| self.transfers.exposure_gpus.remove(&number))
+            .flatten();
         match self
             .transfers
             .exposures
@@ -1142,6 +1143,7 @@ impl Server {
                 self.release_exposure(client, request, *reply);
             }
         }
+        self.release_exposure_gpus(failed_gpus);
     }
 
     /// A peer's [`Request::Unexpose`](::storage::protocol::Request::Unexpose):
@@ -1185,9 +1187,29 @@ impl Server {
             failure,
             "the Transfer Server let an exposure go"
         );
-        self.transfers.exposure_gpus.remove(&number);
+        let gpus = self.transfers.exposure_gpus.remove(&number);
         self.transfers.exposures.deregistered(number);
         self.settle_revocations();
+        self.release_exposure_gpus(gpus);
+    }
+
+    /// Re-evaluates Transfer Server context release on every GPU that an ended or failed exposure
+    /// touched, ensuring idle or overrun-reclaim convergence regardless of whether
+    /// `Request::Quota(StorageTag::Staging, 0)` arrived before or after `Request::Deregistered`.
+    fn release_exposure_gpus(&mut self, gpus: Option<BTreeSet<[u8; 16]>>) {
+        let Some(gpus) = gpus else {
+            return;
+        };
+        for gpu in gpus {
+            if let Some(loc) = self.store.names.find_gpu(&gpu) {
+                let overrun = self.reclaim.overrun_on(loc);
+                if overrun > 0 {
+                    self.arm_transfer_context_release(loc, overrun);
+                } else {
+                    self.maybe_release_idle_transfer_context(loc);
+                }
+            }
+        }
     }
 
     /// Respond to a peer's exposure with `reply` and serve its connection on.
