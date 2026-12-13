@@ -803,19 +803,15 @@ pub(crate) trait Router: Send + Sync {
 
     /// Current monotonic program-swap epoch used to detect commits racing with in-flight routing
     /// or continuation submission.
-    fn program_epoch(&self) -> u64 {
-        0
-    }
+    fn program_epoch(&self) -> u64;
 
     /// Re-evaluates a single active WAL entry after a program swap raced with its submission.
     fn reevaluate_entry<'a>(
         &'a self,
-        _epoch: u64,
-        _wal: &'a Wal,
-        _active: ActiveRouteItem,
-    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
-        Box::pin(std::future::ready(()))
-    }
+        epoch: u64,
+        wal: &'a Wal,
+        active: ActiveRouteItem,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
     /// Registers expected prefix blocks for an in-flight generation request routed to `slot` so
     /// consecutive same-prefix requests immediately hit the same replica before prefill finishes.

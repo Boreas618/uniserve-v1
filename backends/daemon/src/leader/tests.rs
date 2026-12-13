@@ -699,9 +699,9 @@ async fn multi_host_peer_loss_wakes_replica_watch_and_terminates_both_hosts() {
     );
 }
 
-/// Regression for `#2208` Defect 7: once `Replica::shutdown()` closes `hold` permanently, racing
-/// `relaunch_lost()` or `set_target(HoldTarget::Holding)` calls can never revert `HoldTarget::Closed`
-/// back to `HoldTarget::Holding`, and blocked submission waiters wake immediately with `Unavailable`.
+/// Once `Replica::shutdown()` closes `hold` permanently, racing `relaunch_lost()` or
+/// `set_target(HoldTarget::Holding)` calls can never revert `HoldTarget::Closed` back to
+/// `HoldTarget::Holding`, and blocked submission waiters wake immediately with `Unavailable`.
 #[tokio::test(flavor = "multi_thread")]
 async fn shutdown_hold_closure_is_monotonically_irreversible_against_relaunch_lost() {
     use crate::engine::client::EngineClient;

@@ -189,11 +189,5 @@ verify-obligations:
 verification-report *args:
     python3 tools/verification/scripts/report.py "$@"
 
-# The crates each layer may reach through its normal dependencies (`deny.toml` and `tests/ownership`).
-[doc("Verify workspace crate layering and dependency boundaries")]
-verify-arch:
-    cargo deny --all-features check bans
-    cargo test -p ownership-defects --test workspace_rules
-
 [doc("Run all checks")]
 test-all: fmt clippy test-rust bench-build test-python-fast rules verify-manifests

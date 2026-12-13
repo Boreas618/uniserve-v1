@@ -2570,6 +2570,19 @@ async fn drain_and_transfer_reselect_replica_via_router_instead_of_piling_onto_o
                 })
             })
         }
+
+        fn program_epoch(&self) -> u64 {
+            0
+        }
+
+        fn reevaluate_entry<'a>(
+            &'a self,
+            _epoch: u64,
+            _wal: &'a Wal,
+            _active: ActiveRouteItem,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+            Box::pin(std::future::ready(()))
+        }
     }
 
     for cause in [MigrationCause::Drain, MigrationCause::Transfer] {
@@ -3160,9 +3173,9 @@ async fn streaming_follow_dispatches_on_accepted_and_cancels_on_abort() {
     let _ = decode_thread.join();
 }
 
-/// Regression for `#2082` Defect 4A: when a prefill engine returns `Accepted` without lender
-/// coordinates and emits `FromEngine::FollowReady` only once `BufferPool::attach` completes,
-/// `Migrator::submit` must NOT send `ToEngine::Follow` on `Accepted` alone, MUST dispatch
+/// When a prefill engine returns `Accepted` without lender coordinates and emits
+/// `FromEngine::FollowReady` only once `BufferPool::attach` completes, `Migrator::submit`
+/// must NOT send `ToEngine::Follow` on `Accepted` alone, MUST dispatch
 /// `ToEngine::Follow` immediately when `FollowReady` arrives (even before `recv()` is polled),
 /// and MUST NOT dispatch `Follow` if the request is cancelled before `FollowReady` arrives.
 #[tokio::test]
@@ -3333,9 +3346,9 @@ async fn streaming_follow_waits_for_follow_ready_after_accepted_and_ignores_post
     let _ = decode_thread.join();
 }
 
-/// Regression for `#2082` Defect 8: when `MigrationCause::Handoff` re-routes a prefill request to a
-/// DIFFERENT decode replica/scheduler than the one that received `ToEngine::Follow`, the daemon
-/// must cancel the original decode target's `active_follow` (`ToEngine::CancelFollow`); when
+/// When `MigrationCause::Handoff` re-routes a prefill request to a DIFFERENT decode
+/// replica/scheduler than the one that received `ToEngine::Follow`, the daemon must cancel
+/// the original decode target's `active_follow` (`ToEngine::CancelFollow`); when
 /// handing off to the SAME `(client, scheduler)`, it must NOT cancel so the target adopts it.
 #[tokio::test]
 async fn handoff_rerouted_to_different_decode_cancels_original_follow() {
@@ -4863,9 +4876,9 @@ async fn wal_stream_skips_replay_when_disabled_and_retains_zero_copy_rows_after_
     assert_eq!(decode.rows[0].followup_tokens, generated[1..5]);
 }
 
-/// Regression for `#2208` Defect 4b: long-output requests (e.g., 8,192 generated tokens) whose
-/// `WalRowRef` rows only read the initial prefill/decode prefix + `MAX_FOLLOWUP_TOKENS` truncate
-/// and shrink their detached `WalTokenLog` backing to `max_end` on both finish and checkpoint so
+/// Long-output requests (e.g., 8,192 generated tokens) whose `WalRowRef` rows only read the
+/// initial prefill/decode prefix + `MAX_FOLLOWUP_TOKENS` truncate and shrink their detached
+/// `WalTokenLog` backing to `max_end` on both finish and checkpoint so
 /// actual resident host RAM stays strictly bounded by `ReplayBuffer::used_bytes()`.
 #[tokio::test]
 async fn detached_long_output_wal_log_truncates_to_referenced_bound_and_matches_replay_bytes() {

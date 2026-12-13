@@ -1965,8 +1965,8 @@ mod tests {
         );
     }
 
-    /// Regression for `#2208` Defect 4a: disabling recording re-checked under the ring lock
-    /// guarantees concurrent producers can never leak rows into a disabled `ReplayBuffer`.
+    /// Re-checking disabled recording under the ring lock guarantees concurrent producers
+    /// can never leak rows into a disabled `ReplayBuffer`.
     #[test]
     fn concurrent_disable_never_leaks_rows_after_recording_stops() {
         use std::sync::atomic::AtomicBool;
