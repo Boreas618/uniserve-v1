@@ -363,7 +363,7 @@ impl Serving {
     /// Advances queued internal catalogue/tier work (`Learned`, `Listed`, `Catalogued`,
     /// `ForgetTier`, `Migrated`, `Loaded`) by at most `budget.max(1)` items in FIFO order,
     /// preserving `self.spec_inv()` across every call. Returns `true` iff more work remains queued.
-    pub fn step_pending(&mut self, budget: usize) -> (more: bool)
+    pub(crate) fn step_pending(&mut self, budget: usize) -> (more: bool)
         requires
             old(self).spec_inv(),
         ensures

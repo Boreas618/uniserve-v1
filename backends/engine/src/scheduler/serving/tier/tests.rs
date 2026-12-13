@@ -5,6 +5,7 @@ use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use hlse_core::Machine as _;
 use hlse_core::contexts::KeyForm;
 use proto::config::{DeviceKind, KvCacheConfig, SchedulerConfig, WorkerGroupConfig};
 use proto::request::{
@@ -264,16 +265,20 @@ fn finish_listing(
     pool: &mut QueuePair,
     keys: Vec<(Key, u8, u16, u8, u64, u64)>,
 ) {
+    // Answer every `Request::List` the scheduler queued (for example, `AttachHost`'s catalogue
+    // listing followed by an explicit `Message::Relist`): each `List` occupies the cold lane's
+    // whole completion ring budget while unanswered, so dropping a subsequent `List` without
+    // completing it would block every later cold-lane request (`Evict`, `EvictHost`).
     loop {
         sched.step();
-        let mut answered = false;
+        let mut listed = false;
         for (id, req) in drain_requests(pool) {
             if matches!(req, PoolRequest::List) {
                 push_completion(pool, id, Completion::Listing { keys: keys.clone() });
-                answered = true;
+                listed = true;
             }
         }
-        if !answered {
+        if !listed {
             break;
         }
     }
@@ -1126,8 +1131,8 @@ fn background_store_copy_piggybacks_on_active_decode_and_carries_when_idle() {
         "background Store copy must piggyback while in_flight > 0 instead of launching an empty carrier"
     );
     assert_eq!(
-        sched.exec.pending_carriers.get(&GroupId(0)),
-        Some(&false),
+        sched.control.pending_carrier(0),
+        Some(false),
         "pending_carriers must stay non-urgent while waiting for next real batch or idle"
     );
 
@@ -1142,7 +1147,7 @@ fn background_store_copy_piggybacks_on_active_decode_and_carries_when_idle() {
         "idle group must immediately launch one empty carrier batch for pending Store copy"
     );
     assert_eq!(batches[0].shape.rows, 0);
-    assert!(!sched.exec.pending_carriers.contains_key(&GroupId(0)));
+    assert!(sched.control.pending_carrier(0).is_none());
 }
 
 fn chain_for_prompt(sched: &Scheduler, prompt: &[u32]) -> hlse_core::contexts::Chained {
@@ -1205,7 +1210,7 @@ fn register_adopted_continuations(
     let mut commits_answered = 0usize;
     for _ in 0..20 {
         if imported == continuations.len() {
-            sched.lifecycle.paused = true;
+            sched.control.take(hlse_core::serving::ControlInput::Pause);
         }
         sched.step();
         flush_stamped(sched, stamped);
@@ -1389,7 +1394,7 @@ fn non_boundary_shared_prefix_snapshot_anchored_and_preserved_across_eviction() 
 
     // (2) Observable hit check: a brand-new arrival sharing `shared_prefix` matches and loads
     //     the surviving `snap_shared_k2` and `app_shared[0..2]` (32 tokens hit instead of 0).
-    sched.lifecycle.paused = false;
+    sched.control.take(hlse_core::serving::ControlInput::Resume);
     sched.apply(Message::AddRequest(
         gen_request(12, prompt_c.clone()),
         NonZeroU32::new(16).unwrap(),
@@ -2307,9 +2312,9 @@ fn bounded_immutable_evicts_cross_class_whole_cell_when_tail_class_has_no_unheld
             held: Some(held_pages),
         },
     );
-    sched.lifecycle.paused = true;
+    sched.control.take(hlse_core::serving::ControlInput::Pause);
     sched.step();
-    sched.lifecycle.paused = false;
+    sched.control.take(hlse_core::serving::ControlInput::Resume);
     let _ = drain_requests(&mut pool);
 
     // Activate shrinking bound on `kv_ro` (`8 -> 4` cells): Class 1 has 1 live page past `bound`
@@ -3519,9 +3524,9 @@ fn host_load_protects_resident_prefix_from_publish_eviction_and_expands_ro() {
             held: Some(held_ro),
         },
     );
-    sched.lifecycle.paused = true;
+    sched.control.take(hlse_core::serving::ControlInput::Pause);
     sched.step();
-    sched.lifecycle.paused = false;
+    sched.control.take(hlse_core::serving::ControlInput::Resume);
     let _ = drain_requests(&mut pool);
     while out_rx.try_recv().is_ok() {}
 
@@ -4055,4 +4060,313 @@ fn evict_host_frees_the_units_of_host_blocks_no_device_holds() {
     let (freed_tx, freed_rx) = crossbeam_channel::bounded(1);
     sched.apply(Message::EvictHost(0, 1, freed_tx));
     assert_eq!(freed_rx.try_recv(), Ok(0));
+}
+
+/// When a host-tier `Request::Load` hits `Completion::Shortage` and `relieve` emits
+/// `Output::ExpandArena { target: rw, donor: ro }` (deferring preemption while expansion is in
+/// flight), canceling the expansion via `Message::CancelExpand` (e.g. `donor_pinned: true`) must
+/// re-submit the stalled `loading.short` loads via `load_room()` so the next shortage can relieve
+/// by yielding instead of deadlocking permanently with `running > 0, formed = false`.
+#[test]
+fn cancel_expand_after_host_load_shortage_resubmits_stalled_loads() {
+    let mut pool = QueuePair::create(1 << 20, 1).unwrap();
+    let engine = QueuePair::open(pool.duplicate().unwrap(), true).unwrap();
+    let mut scratch = Vec::new();
+    while pool.next_request(&mut scratch).unwrap() {}
+
+    const SEG_UNITS: u32 = 4;
+    let group_id = GroupId(0);
+    let layout = Open {
+        oldest: storage::runtime::VERSIONS.oldest(),
+        newest: Some(storage::runtime::VERSIONS.newest()),
+        epoch: 1,
+        trial: false,
+        regions: vec![
+            Region {
+                name: "kv-rw".to_owned(),
+                tier: Medium::Device,
+                space: "kv".to_owned(),
+                unit_bytes: PAGE,
+                part_bytes: PAGE,
+                reserved: 0,
+                units: SEG_UNITS,
+                limit: 3 * SEG_UNITS,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            Region {
+                name: "kv-ro".to_owned(),
+                tier: Medium::Device,
+                space: "kv".to_owned(),
+                unit_bytes: PAGE,
+                part_bytes: PAGE,
+                reserved: 0,
+                units: 2 * SEG_UNITS,
+                limit: 3 * SEG_UNITS,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            Region {
+                name: "slots".to_owned(),
+                tier: Medium::Device,
+                space: "slots".to_owned(),
+                unit_bytes: 256,
+                part_bytes: 256,
+                reserved: 0,
+                units: 4,
+                limit: 4,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            Region {
+                name: "kv-host".to_owned(),
+                tier: Medium::Host,
+                space: "kv-host".to_owned(),
+                unit_bytes: PAGE,
+                part_bytes: PAGE,
+                reserved: 0,
+                units: 32,
+                limit: 32,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+        ],
+        classes: vec![
+            Class {
+                units: 1,
+                host: Some((3, 1)),
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: Some(Context::Appended { positions: 16 }),
+                pages: vec![(PAGE, 64)],
+            },
+            Class {
+                units: 0,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: None,
+                pages: Vec::new(),
+            },
+        ],
+        trajectory: 1,
+        groups: vec![Group {
+            id: group_id,
+            memory: "memory".to_owned(),
+            slots: 16,
+            regions: vec![vec![0, 1], Vec::new()],
+            receives: Vec::new(),
+            parts: Vec::new(),
+        }],
+        schedulers: vec![vec![group_id]],
+    };
+    let opened = Opened {
+        regions: vec![(0, SEG_UNITS), (1, 2 * SEG_UNITS), (2, 4), (3, 32)],
+        segments: vec![
+            Segments::default(),
+            Segments::default(),
+            Segments::default(),
+            Segments::default(),
+        ],
+        limits: vec![3 * SEG_UNITS, 3 * SEG_UNITS, 4, 32],
+        registers: vec![Registers { completed: vec![0] }],
+        session: 1,
+        version: Some(storage::runtime::VERSIONS.newest()),
+        transports: Vec::new(),
+    };
+    let mut cap = capacity();
+    cap.kv_cache = Some(KvCacheConfig {
+        block_size: NonZeroU32::new(16),
+        host_tier: true,
+        ..KvCacheConfig::default()
+    });
+    cap.cache_groups = vec![(ContextDecl::append(), 16)];
+    cap.functions.insert("prefill".to_owned(), 16);
+    cap.functions.insert("decode".to_owned(), 16);
+    cap.buckets = CapturedShapes::from(vec![
+        Shape::prefill(16, 128, StepMode::PREFILL_GREEDY),
+        Shape::prefill(16, 128, StepMode::PREFILL_WRITE),
+        Shape::prefill(16, 128, StepMode::PREFILL_OUTPUT),
+        Shape::decode(16, true),
+        Shape::decode(16, false),
+    ]);
+    let group_cfg = WorkerGroupConfig::data_parallel(
+        &["localhost".to_owned()],
+        DeviceKind::Cpu,
+        1,
+        1,
+        2,
+        BTreeMap::new(),
+    )
+    .remove(0);
+    let (out_tx, out_rx) = crossbeam_channel::unbounded();
+    let mut sched = Scheduler::new(
+        SchedulerConfig::default(),
+        GenerationLimits {
+            features: GenerationFeatures::UNDERSTANDING,
+            ..GenerationLimits::default()
+        },
+        &layout,
+        &opened,
+        0,
+        engine,
+        vec![(group_cfg, cap)],
+        built_in(),
+        Box::new(TestExecutor::default()),
+        out_tx,
+        Arc::new(Generations::new(1, 1)),
+        tuned(),
+    )
+    .expect("dual host-tier scheduler builds on CPU");
+    sched.apply(Message::PoolCapacity(0, 3 * SEG_UNITS, 1));
+
+    // Register 2 host-only prompt blocks (32 tokens + 4 tail tokens).
+    let prompt: Vec<u32> = (500..536).collect();
+    let computation = sched.serving.contexts().computation();
+    let decls = sched.serving.contexts().decls().to_vec();
+    let chained = hlse_core::contexts::Chained::new(
+        Vec::new(),
+        prompt.clone(),
+        Vec::new(),
+        16,
+        computation,
+        &decls,
+    )
+    .expect("chained digests");
+    let block_keys: Vec<Key> = chained.block_digests()[0]
+        .iter()
+        .map(|d| Key(d.0))
+        .collect();
+    assert_eq!(block_keys.len(), 2);
+    finish_listing(
+        &mut sched,
+        &mut pool,
+        block_keys
+            .iter()
+            .map(|&key| (key, 0u8, 16u16, 0u8, 0u64, 1u64))
+            .collect(),
+    );
+
+    // Fill `kv-rw` (arena 0) so `Request::Load` hits `Shortage` and `relieve` asks `kv-ro` to
+    // donate segments (`ExpandArena { target: 0, donor: 1 }`).
+    let held_rw: Vec<Page> = (0..u64::from(SEG_UNITS))
+        .map(|i| Page {
+            arena: 0,
+            offset: i * PAGE,
+            bytes: PAGE,
+        })
+        .collect();
+    push_completion(
+        &mut pool,
+        PoolRequestId(0),
+        Completion::Upcall {
+            question: 1,
+            migrate: false,
+            arena: Some(0),
+            demands: Vec::new(),
+            held: Some(held_rw),
+        },
+    );
+    sched.step();
+    let _ = drain_requests(&mut pool);
+
+    // Submit the host-hitting request and answer `Attach` so block 0's `Request::Load` issues.
+    sched.apply(Message::AddRequest(
+        gen_request(1, prompt),
+        NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    let mut load_id = None;
+    for _ in 0..4 {
+        sched.step();
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                PoolRequest::Attach { .. } => {
+                    push_completion(&mut pool, id, Completion::Attached { slot: 0 });
+                }
+                PoolRequest::Load { class: 0, .. } => {
+                    load_id = Some(id);
+                }
+                _ => {}
+            }
+        }
+        if load_id.is_some() {
+            break;
+        }
+    }
+    let load_id = load_id.expect("initial host Request::Load submitted");
+
+    // Answer block 0's `Request::Load` with `Shortage`: `relieve` emits `ExpandArena` (target 0,
+    // donor 1), parks block 0 in `loading.short`, and `Pair::post` dispatches block 1's queued
+    // `Request::Load`. Answer block 1 with `Shortage` too so zero `Request::Load`s remain in
+    // flight (the exact stalled state where all loads await `load_room()`).
+    push_completion(
+        &mut pool,
+        load_id,
+        Completion::Shortage {
+            owner: None,
+            rollback_pages: Vec::new(),
+        },
+    );
+    sched.step();
+    if let Some(load_1_id) = drain_requests(&mut pool).into_iter().find_map(|(id, req)| {
+        matches!(
+            req,
+            PoolRequest::Load {
+                class: 0,
+                at: 1,
+                ..
+            }
+        )
+        .then_some(id)
+    }) {
+        push_completion(
+            &mut pool,
+            load_1_id,
+            Completion::Shortage {
+                owner: None,
+                rollback_pages: Vec::new(),
+            },
+        );
+        sched.step();
+        let _ = drain_requests(&mut pool);
+    }
+    let flight_id = out_rx
+        .try_iter()
+        .find_map(|out| match out {
+            crate::scheduler::Output::ExpandArena {
+                target: 0,
+                donor: 1,
+                flight_id,
+                ..
+            } => Some(flight_id),
+            _ => None,
+        })
+        .expect("host load shortage on full kv-rw must request ExpandArena from kv-ro");
+    assert!(
+        !sched.tier.loading.is_empty() && !sched.tier.loading[0].short.is_empty(),
+        "short host load must wait in loading.short while ExpandArena is in flight"
+    );
+
+    // Cancel the expansion as `donor_pinned: true`: `cancel_expand` must call `load_room()` so the
+    // stalled `loading.short` block is immediately re-submitted as a fresh `Request::Load`.
+    sched.apply(Message::CancelExpand {
+        target: 0,
+        flight_id,
+        free_units: None,
+        donor_pinned: true,
+    });
+    sched.step();
+    let retried = drain_requests(&mut pool);
+    assert!(
+        retried.iter().any(|(_, req)| matches!(
+            req,
+            PoolRequest::Load {
+                class: 0,
+                at: 0,
+                ..
+            }
+        )),
+        "CancelExpand must immediately re-submit stalled host Request::Load via load_room(), got: {retried:?}"
+    );
 }

@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+use hlse_core::Machine as _;
 use hlse_core::serving::{End, Input, RowOutcome};
 use proto::request::{Event, FinishReason, PositionLogprobs, RejectionKind, RequestId, StopReason};
 use storage::runtime;
@@ -40,20 +41,20 @@ impl Scheduler {
                     return self.fail(error);
                 }
                 tracing::error!(batch = batch.id.0, %error, "a copy-carrier batch failed");
-                if !self.lifecycle.stopped
+                if !self.control.is_stopped()
                     && let Some(index) = group_index
                 {
                     self.submit_queued(index);
                 }
                 self.evict_kept();
-                if !self.lifecycle.stopped {
+                if !self.control.is_stopped() {
                     self.settle_drain_if_idle();
                 }
                 return;
             }
             // Submit the next queued batch immediately so the device never idles behind host
             // observation or kept-block eviction work.
-            if !self.lifecycle.stopped
+            if !self.control.is_stopped()
                 && let Some(index) = group_index
             {
                 self.submit_queued(index);
@@ -64,7 +65,7 @@ impl Scheduler {
             }
             // A batch that completed may be the stamp a kept block's release waited for.
             self.evict_kept();
-            if !self.lifecycle.stopped {
+            if !self.control.is_stopped() {
                 self.settle_drain_if_idle();
             }
             return;
@@ -108,7 +109,7 @@ impl Scheduler {
         // the device never waits on host-side output processing. Batches containing any request
         // from this landing launch MUST wait for `finish_launch` so invariant A4 (`restate` with
         // updated `view.computed`, `exec.launched`, and flushed block releases) holds strictly.
-        if !self.lifecycle.stopped
+        if !self.control.is_stopped()
             && let Some(index) = group_index
         {
             let mut landing_requests: Vec<RequestId> = batch.requests.clone();
@@ -281,7 +282,7 @@ impl Scheduler {
         // Check drain idleness only after output processing and launch completion, requiring both
         // `in_flight == 0` and `queued.is_empty()` so a pending queued batch never races with
         // deferred lend flushing, arena give-back, or `respond_to_drain`.
-        if !self.lifecycle.stopped {
+        if !self.control.is_stopped() {
             if let Some(index) = group_index {
                 self.submit_queued(index);
             }
@@ -291,7 +292,7 @@ impl Scheduler {
 
     /// Settles drain-idle actions once every group has zero in-flight and zero queued batches.
     fn settle_drain_if_idle(&mut self) {
-        if self.lifecycle.draining.is_some()
+        if self.control.is_draining()
             && self
                 .groups
                 .iter()
@@ -472,7 +473,7 @@ impl Scheduler {
                 self.obs.stats_dirty = true;
                 let cause = self
                     .lifecycle
-                    .draining
+                    .drain
                     .as_ref()
                     .map_or(proto::request::MigrationCause::Drain, |drain| drain.cause);
                 let terminal = super::super::types::migratable(cause);
@@ -520,7 +521,8 @@ impl Scheduler {
         // owner its arrival attached. The machine started no import for it either, so a lend it
         // named is returned as the lend of every request refused before the machine held it.
         if end == End::Refused {
-            self.exec.lacked.remove(&id);
+            self.control
+                .take(hlse_core::serving::ControlInput::ClearLacked { request: id });
             let home = self.requests.homes.remove(&id);
             let entry = self.remove_entry(id);
             if let Some(lend) = entry.as_ref().and_then(|entry| entry.input.lend.as_ref()) {
@@ -534,7 +536,11 @@ impl Scheduler {
                     });
                     match home {
                         Some(home) => {
-                            self.exec.detaching.insert(owner, home);
+                            self.control
+                                .take(hlse_core::serving::ControlInput::StartDetach {
+                                    owner: owner.0,
+                                    home,
+                                });
                         }
                         None => self.unhold(home),
                     }
@@ -612,6 +618,7 @@ mod tests {
     use std::num::NonZeroU32;
     use std::sync::{Arc, Mutex};
 
+    use hlse_core::Machine as _;
     use proto::config::{DeviceKind, KvCacheConfig, SchedulerConfig, WorkerGroupConfig};
     use proto::request::{GenerationFeatures, GenerationLimits, MigrationCause};
     use storage::QueuePair;
@@ -816,11 +823,9 @@ mod tests {
         let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
         sched.begin_drain(MigrationCause::Drain, None, true, true, reply_tx);
         assert!(
-            sched
-                .lifecycle
-                .draining
-                .as_ref()
-                .is_some_and(|drain| drain.giving.is_empty() && drain.shrinking.is_none()),
+            sched.control.is_draining()
+                && sched.control.drain_giving_is_empty()
+                && sched.control.drain_shrinking().is_none(),
             "draining must not give back or shrink while batches remain in flight or queued"
         );
         assert!(reply_rx.try_recv().is_err());
@@ -833,11 +838,9 @@ mod tests {
         assert_eq!(sched.groups[0].in_flight, 1);
         assert!(sched.groups[0].queued.is_empty());
         assert!(
-            sched
-                .lifecycle
-                .draining
-                .as_ref()
-                .is_some_and(|drain| drain.giving.is_empty() && drain.shrinking.is_none()),
+            sched.control.is_draining()
+                && sched.control.drain_giving_is_empty()
+                && sched.control.drain_shrinking().is_none(),
             "drain must not start give-back or shrink while dispatched queued batch is in flight"
         );
         assert!(reply_rx.try_recv().is_err());
@@ -847,11 +850,9 @@ mod tests {
         sched.apply(Message::Output(second, Ok(BatchOutput::default())));
         assert_eq!(sched.groups[0].in_flight, 0);
         assert!(
-            sched
-                .lifecycle
-                .draining
-                .as_ref()
-                .is_some_and(|drain| !drain.giving.is_empty() || drain.shrinking.is_some()),
+            sched.control.is_draining()
+                && (!sched.control.drain_giving_is_empty()
+                    || sched.control.drain_shrinking().is_some()),
             "drain must initiate give-back or final shrink once all in-flight and queued batches \
              complete"
         );
@@ -865,7 +866,7 @@ mod tests {
         let (mut sched, _pool, submitted, _out_rx) = make_scheduler();
         sched.groups[0].in_flight = 1;
         sched.groups[0].queued.push_back(carrier_batch(21));
-        sched.lifecycle.stopped = true;
+        sched.control.take(hlse_core::serving::ControlInput::Stop);
         sched.update(carrier_batch(20), Ok(BatchOutput::default()));
         assert!(
             submitted.lock().unwrap().is_empty(),
@@ -894,7 +895,7 @@ mod tests {
             ..BatchOutput::default()
         };
         sched.update(failing, Ok(fatal_output));
-        assert!(sched.lifecycle.stopped);
+        assert!(sched.control.is_stopped());
         assert!(
             submitted.lock().unwrap().is_empty(),
             "fatal batch output must fail scheduler without submitting queued batches"

@@ -306,7 +306,6 @@ impl Kernel<GatedDeltaMoe> for ChainLayer {
         super::experts::check_stacks(
             NAME,
             shape.columns,
-            false,
             [a.up_gate, a.up_gate_scales, a.down, a.down_scales],
         )?;
         expect_made(NAME, "streams_out", a.streams_out, &[tokens, width])?;

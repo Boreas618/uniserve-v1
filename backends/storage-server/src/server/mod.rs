@@ -30,7 +30,7 @@ use std::sync::{Arc, mpsc};
 use rustix::event::{PollFd, PollFlags, poll};
 use std::os::unix::net::UnixListener;
 
-use ::storage::protocol::{Child, ErrorKind, Event, Response, Role};
+use ::storage::protocol::{Child, ErrorKind, Event, Response, Role, VERSIONS};
 use service::Endpoint;
 
 use crate::ClientId;
@@ -112,12 +112,67 @@ pub struct Server {
     /// Lazy background thread for closing retired host `memfd` descriptors off the main loop so
     /// kernel `shmem_evict_inode` page reclamation never stalls `Server::turn`.
     host_fd_closer: Option<HostFdCloser>,
-    /// The format of the buffer pools' images this server writes for its successor, one of
-    /// [`crate::buffer_pool::FORMATS`]: the newest for a server that started here; the format its
-    /// predecessor wrote for one that took a server over, until the owner tells it that the
-    /// update that started its process committed ([`Control::committed`]). Until then the
-    /// update may roll back to the predecessor's build, which reads that format.
-    image_format: u32,
+    /// What this server holds to for its predecessor's build while the update that started its
+    /// process may still roll back to that build: `None` for a server that started here, and
+    /// from the moment its owner tells it that the update committed ([`Control::take_commit`]).
+    previous: Option<Previous>,
+}
+
+/// The versions a server taken over from a predecessor holds to while the update that started
+/// its process may roll back to the predecessor's build, each one that build reads or speaks:
+/// a connection that agreed on a newer storage protocol version, or an image of a newer format,
+/// would refuse the rollback's handover at the predecessor's build.
+///
+/// Buffer-pool runtime sessions are not held back: a new build's target engine opens its session
+/// in its own `runtime::VERSIONS.newest()`, and a rollback closes the target engine's session
+/// before handing the server back to the predecessor's build, leaving only the previous epoch's
+/// session (which already agreed on the previous build's runtime version).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Previous {
+    /// The format of the buffer pools' images the server writes for its successor: the one its
+    /// predecessor wrote.
+    format: u32,
+    /// The newest version of the storage protocol a connection's hello agrees on: the newest
+    /// its predecessor's connections agreed on.
+    protocol: u32,
+}
+
+impl Server {
+    /// The format of the buffer pools' images this server writes for its successor.
+    fn image_format(&self) -> u32 {
+        self.previous
+            .map_or(crate::buffer_pool::FORMATS.newest(), |previous| {
+                previous.format
+            })
+    }
+
+    /// The window of the storage protocol a connection's hello agrees in.
+    fn protocol(&self) -> service::Versions {
+        self.previous.map_or(VERSIONS, |previous| {
+            service::Versions::new(VERSIONS.oldest(), previous.protocol)
+        })
+    }
+
+    /// Holds this server, which took its predecessor's over, to `previous` until the update
+    /// that started its process commits.
+    fn hold_to(&mut self, previous: Previous) {
+        self.previous = Some(previous);
+    }
+
+    /// The update that started this process committed: the deployment never goes back to the
+    /// predecessor's build, so the server writes its newest image format and agrees on the
+    /// newest storage protocol version it speaks with every connection from now on.
+    fn commit(&mut self) {
+        if let Some(previous) = self.previous.take() {
+            tracing::info!(
+                ?previous,
+                image_format = crate::buffer_pool::FORMATS.newest(),
+                protocol = VERSIONS.newest(),
+                "the update committed: the storage server writes its newest image format and \
+                 speaks its newest storage protocol"
+            );
+        }
+    }
 }
 
 /// Generates a 128-bit random Storage Server lineage identity from the kernel CSPRNG.
@@ -216,7 +271,7 @@ impl Server {
             node,
             server_id: generate_server_id(),
             host_fd_closer: None,
-            image_format: crate::buffer_pool::FORMATS.newest(),
+            previous: None,
         };
         let trace = server.settings.server.buffer_pool_trace.clone();
         server.watch_pools(trace);
@@ -372,14 +427,9 @@ impl Server {
                 self.kv_storage.suppress_restarts();
                 self.transfers.process.suppress_restarts();
             }
-            let newest = crate::buffer_pool::FORMATS.newest();
-            if control.committed() && self.image_format != newest {
-                tracing::info!(
-                    from = self.image_format,
-                    to = newest,
-                    "the update committed: the storage server writes its newest image format"
-                );
-                self.image_format = newest;
+            if let Some(taken) = control.take_commit() {
+                self.commit();
+                let _ = taken.send(());
             }
             if let Some(switchover) = control.switchover() {
                 self.begin_switchover(switchover);

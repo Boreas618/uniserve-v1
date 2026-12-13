@@ -32,7 +32,7 @@ pub(crate) mod serde_image {
     ///
     /// Fails when the pool has no snapshot ([`BufferPool::snapshot`]) or it cannot be encoded.
     pub(crate) fn to_vec(pool: &BufferPool, format: u32) -> Result<Option<Vec<u8>>, String> {
-        let mut snapshot = pool.snapshot()?;
+        let mut snapshot = pool.snapshot_in(format)?;
         if snapshot.express(format).is_err() {
             return Ok(None);
         }
@@ -182,6 +182,18 @@ mod image_tests {
         id
     }
 
+    fn request(pool: &mut BufferPool, queue: QueueId, id: RequestId, request: Request) {
+        Machine::take(
+            pool,
+            Input::Request {
+                queue,
+                id,
+                request,
+                budget: usize::MAX,
+            },
+        );
+    }
+
     /// An image keeps the pool's ledgers, the page sets they place and the question an allocator
     /// has not answered: the restored pool passes its check, and the token the backend resumes
     /// with answers that question.
@@ -189,7 +201,8 @@ mod image_tests {
     fn buffer_pool_image_roundtrips_crossing_import_and_an_open_question_via_rmp_serde() {
         let mut pool = roundtrip_pool();
         let q = (1, 0);
-        pool.take(
+        request(
+            &mut pool,
             q,
             RequestId(1),
             Request::Attach {
@@ -197,7 +210,8 @@ mod image_tests {
                 group: GroupId(0),
             },
         );
-        pool.take(
+        request(
+            &mut pool,
             q,
             RequestId(2),
             Request::Grow {
@@ -207,7 +221,8 @@ mod image_tests {
             },
         );
         answer(&mut pool, vec![Some(0)]);
-        pool.take(
+        request(
+            &mut pool,
             q,
             RequestId(3),
             Request::Lend {
@@ -216,7 +231,8 @@ mod image_tests {
                 after: Vec::new(),
             },
         );
-        pool.take(
+        request(
+            &mut pool,
             q,
             RequestId(4),
             Request::Attach {
@@ -224,7 +240,8 @@ mod image_tests {
                 group: GroupId(1),
             },
         );
-        pool.take(
+        request(
+            &mut pool,
             q,
             RequestId(5),
             Request::Import {
@@ -243,11 +260,23 @@ mod image_tests {
         answer(&mut pool, vec![Some(64)]);
         while pool.next_completion().is_some() {}
         assert_eq!(pool.next_started(), Some((q, RequestId(5))));
-        assert!(pool.borrow(7, 1, OwnerId(1)).is_some());
+        Machine::take(
+            &mut pool,
+            Input::Borrow {
+                peer: 7,
+                client: 1,
+                owner: OwnerId(1),
+            },
+        );
+        assert!(matches!(
+            pool.next_response(),
+            Some(Output::Borrowed(Some(_)))
+        ));
 
         // A third owner's page is asked and the question left open, its token taken by the
         // backend as the image is made.
-        pool.take(
+        request(
+            &mut pool,
             q,
             RequestId(6),
             Request::Attach {
@@ -255,7 +284,8 @@ mod image_tests {
                 group: GroupId(0),
             },
         );
-        pool.take(
+        request(
+            &mut pool,
             q,
             RequestId(7),
             Request::Grow {
@@ -312,7 +342,14 @@ mod image_tests {
             restored.next_completion(),
             Some((q, RequestId(0), Completion::Returned { owner: OwnerId(1) }))
         );
-        restored.ended((q, RequestId(5)), true);
+        Machine::take(
+            &mut restored,
+            Input::Ended {
+                queue: q,
+                request: RequestId(5),
+                ok: true,
+            },
+        );
         restored.check().unwrap();
         assert!(matches!(
             restored.next_completion(),
@@ -325,7 +362,8 @@ mod image_tests {
     fn an_image_waits_for_the_allocators_questions_to_be_taken() {
         let mut pool = roundtrip_pool();
         let q = (1, 0);
-        pool.take(
+        request(
+            &mut pool,
             q,
             RequestId(1),
             Request::Attach {
@@ -333,7 +371,8 @@ mod image_tests {
                 group: GroupId(0),
             },
         );
-        pool.take(
+        request(
+            &mut pool,
             q,
             RequestId(2),
             Request::Grow {

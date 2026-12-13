@@ -161,9 +161,17 @@ const fn select_shared_expert_tile(
     }
 }
 
+/// Compiled warp counts of the two side-stream shared-expert overlap kernels
+/// (`shared_overlap.cu` / `shared_overlap_build.py`): 4 warps (128 threads) for 32x32,
+/// 8 warps (256 threads) for 64x64.
+const SHARED_OVERLAP_32_WARPS: usize = 4;
+const SHARED_OVERLAP_64_WARPS: usize = 8;
+
 /// Selects the side-stream shared-expert overlap tile (`32` or `64`) when its Tensor-Core grid
-/// fits within a single SM wave (`ctas <= sms`), or `None` when overlapping would spill past one
-/// wave (falling back to the fused combine-shared-expert kernel).
+/// fits within the single-SM-wave warp budget (`ctas * warps <= sms * SHARED_OVERLAP_64_WARPS`),
+/// picking the tile of lower wave-serialized per-K traffic `ceil(ctas / sms) * (tile_m + tile_n)`
+/// (breaking ties in favor of the lighter 4-warp 32x32 tile for higher SM occupancy and faster
+/// completion beside `sort` + `gate_up`), or `None` when overlapping would spill past one wave.
 const fn select_shared_overlap_tile(
     tokens: usize,
     hidden: usize,
@@ -173,11 +181,18 @@ const fn select_shared_overlap_tile(
         return None;
     }
     let ctas_32 = hidden.div_ceil(32).saturating_mul(tokens.div_ceil(32));
-    if tokens <= 32 && ctas_32 <= sms {
+    let ctas_64 = hidden.div_ceil(64).saturating_mul(tokens.div_ceil(64));
+    let fits_32 = ctas_32.saturating_mul(SHARED_OVERLAP_32_WARPS)
+        <= sms.saturating_mul(SHARED_OVERLAP_64_WARPS);
+    let fits_64 = ctas_64 <= sms;
+
+    let cost_32 = ctas_32.div_ceil(sms).saturating_mul(64);
+    let cost_64 = ctas_64.div_ceil(sms).saturating_mul(128);
+
+    if fits_32 && (!fits_64 || cost_32 <= cost_64) {
         return Some(("hlse_shared_expert_write_f32_32", 32));
     }
-    let ctas_64 = hidden.div_ceil(64).saturating_mul(tokens.div_ceil(64));
-    if ctas_64 <= sms {
+    if fits_64 {
         return Some(("hlse_shared_expert_write_f32_64", 64));
     }
     None
@@ -351,10 +366,11 @@ impl TileCost {
 
 /// The token tile of a step of `routes` routes over a block of `experts` experts, among `tiles`
 /// (ascending), chosen before the step's routing is known: the tile of the least expected cost
-/// `E[⌈R/t⌉] · cost.tile(t)` for each held expert, where an expert's routes `R` are
-/// `Binomial(routes, 1/experts)`, every route taking each expert alike. Ties take the smaller
-/// tile. Every held expert's expectation is the same, so their number scales every tile's cost
-/// alike and does not enter the choice.
+/// `E[⌈R/t⌉] · cost.tile(t)` for each held expert, where an expert's routes `R` follow the
+/// maximum-entropy distribution on `{0, 1, 2, …}` with mean `λ = routes / experts` (the geometric
+/// distribution, capturing non-uniform / skewed expert routing with no empirical parameters). Ties
+/// take the smaller tile. Every held expert's expectation is the same, so their number scales
+/// every tile's cost alike and does not enter the choice.
 ///
 /// The choice reads the bucket's extents alone, never the routing, so every replay of a
 /// captured step launches the modules its capture compiled.
@@ -370,49 +386,31 @@ pub(crate) fn token_tile(routes: usize, experts: usize, tiles: &[usize], cost: T
     chosen.0
 }
 
-/// `E[⌈R/t⌉]` for each tile `t` of `tiles` (ascending), for `R ~ Binomial(routes, 1/experts)`:
-/// the tiles one expert's routes fill on average when `routes` routes each take one of `experts`
-/// experts alike. Summed exactly over the distribution's terms from `R = 0` until, past its mean,
-/// a term no longer changes the sum in double precision. The expectations of a step's extents are
-/// kept for the life of the instance: every layer of a step asks for the same ones.
+/// `E[⌈R/t⌉]` for each tile `t` of `tiles` (ascending), for the maximum-entropy distribution on
+/// `{0, 1, 2, …}` with mean `λ = routes / experts`: `R ~ Geometric` with `P(R = k) = (1 - q) q^k`
+/// where `q = λ / (1 + λ)`.
+///
+/// Because `P(R >= m) = q^m`, the tail-sum identity gives the exact closed form
+/// `E[⌈R/t⌉] = Σ_{j >= 0} P(R >= j·t + 1) = q / (1 - q^t) = q / -expm1(t · ln q)`.
 fn expected_tiles(routes: usize, experts: usize, tiles: &[usize]) -> Vec<f64> {
-    type Key = (usize, usize, Vec<usize>);
-    thread_local! {
-        static EXPECTED: std::cell::RefCell<std::collections::HashMap<Key, Vec<f64>>> =
-            std::cell::RefCell::default();
-    }
-    let key = (routes, experts, tiles.to_vec());
-    if let Some(expected) = EXPECTED.with(|memo| memo.borrow().get(&key).cloned()) {
-        return expected;
-    }
-
-    let mut expected = vec![0.0; tiles.len()];
     if experts <= 1 {
         // Every route takes the one expert.
-        for (sum, &tile) in expected.iter_mut().zip(tiles) {
-            *sum = routes.div_ceil(tile) as f64;
-        }
-    } else if routes > 0 {
-        let p = 1.0 / experts as f64;
-        let n = routes as f64;
-        let log_odds = (p / (1.0 - p)).ln();
-        // `ln P(R = 0) = n · ln(1 − p)`, then `P(R = k + 1) / P(R = k) = (n − k) p / ((k + 1)(1 − p))`.
-        let mut log_term = n * (-p).ln_1p();
-        for k in 0..=routes {
-            let term = log_term.exp();
-            let densest = term * k.div_ceil(tiles[0]) as f64;
-            if k as f64 > n * p && expected[0] + densest == expected[0] {
-                break;
-            }
-            for (sum, &tile) in expected.iter_mut().zip(tiles) {
-                *sum += term * k.div_ceil(tile) as f64;
-            }
-            log_term += ((n - k as f64) / (k as f64 + 1.0)).ln() + log_odds;
-        }
+        return tiles
+            .iter()
+            .map(|&tile| routes.div_ceil(tile) as f64)
+            .collect();
     }
-
-    EXPECTED.with(|memo| memo.borrow_mut().insert(key, expected.clone()));
-    expected
+    if routes == 0 {
+        return vec![0.0; tiles.len()];
+    }
+    let mean = routes as f64 / experts as f64;
+    let q = mean / (1.0 + mean);
+    // `ln(q) = ln(1 - 1 / (1 + mean))` avoids cancellation when `mean` is large.
+    let ln_q = (-1.0 / (1.0 + mean)).ln_1p();
+    tiles
+        .iter()
+        .map(|&tile| q / -(tile as f64 * ln_q).exp_m1())
+        .collect()
 }
 
 /// Whether a block of experts of `width` columns and `hidden` features fills the MMA of a
@@ -1897,20 +1895,19 @@ mod tests {
     };
 
     #[test]
-    fn expected_tiles_are_the_binomial_expectation_of_the_tiles_filled() {
+    fn expected_tiles_are_the_geometric_expectation_of_the_tiles_filled() {
         // One expert takes every route.
         assert_eq!(expected_tiles(100, 1, &[8, 32]), vec![13.0, 4.0]);
-        // A tile no expert's routes can overflow is filled once by every expert that takes a
-        // route: `P(R > 0) = 1 - (1 - p)^n`.
-        let expected = expected_tiles(64, 256, &[64, 128]);
-        let taken = 1.0 - (255.0_f64 / 256.0).powi(64);
-        for filled in expected {
-            assert!((filled - taken).abs() < 1e-12, "{filled} against {taken}");
-        }
-        // Two routes over two experts: `R` is 0, 1 or 2 with probabilities 1/4, 1/2, 1/4.
+        // Zero routes fill zero tiles.
+        assert_eq!(expected_tiles(0, 256, &[8, 32]), vec![0.0, 0.0]);
+        // For mean λ = 1 (q = 1/2): E[⌈R/1⌉] = E[R] = 1, and E[⌈R/2⌉] = (1/2) / (1 - 1/4) = 2/3.
         let expected = expected_tiles(2, 2, &[1, 2]);
         assert!((expected[0] - 1.0).abs() < 1e-12);
-        assert!((expected[1] - 0.75).abs() < 1e-12);
+        assert!((expected[1] - 2.0 / 3.0).abs() < 1e-12);
+        // Very large tile approaches P(R >= 1) = q = λ / (1 + λ).
+        let expected = expected_tiles(64, 256, &[128]);
+        let q = 0.25 / 1.25;
+        assert!((expected[0] - q).abs() < 1e-12);
     }
 
     #[test]
@@ -1921,12 +1918,11 @@ mod tests {
             pass: 192.2e-9,
             row: 0.66e-9,
         };
-        // 256 rows of 8 routes over 256 experts take 8 routes an expert on average: the tile of
-        // 8 rows is filled twice by most experts, the tile of 16 rarely, and larger tiles add
-        // padding alone.
-        assert_eq!(token_tile(2048, 256, &TILE_TOKENS, cost), 16);
-        // At 4 routes an expert the smallest tile is filled about once.
-        assert_eq!(token_tile(1024, 256, &TILE_TOKENS, cost), 8);
+        // 256 rows of 8 routes over 256 experts (mean 8 routes/expert): under skewed routing,
+        // 32-row tiles avoid splitting hot experts across multiple weight passes.
+        assert_eq!(token_tile(2048, 256, &TILE_TOKENS, cost), 32);
+        // At 4 routes/expert, 16-row tiles avoid splitting moderately hot experts.
+        assert_eq!(token_tile(1024, 256, &TILE_TOKENS, cost), 16);
         // Every route on one expert fills the largest tile best.
         assert_eq!(token_tile(4096, 1, &TILE_TOKENS, cost), 128);
     }
@@ -1977,12 +1973,23 @@ mod tests {
 
     #[test]
     fn shared_overlap_tile_respects_single_sm_wave() {
+        // Up to 128 tokens at hidden=2048 on 148 SMs: the 4-warp 32x32 grid fits within the
+        // 8-warp-per-SM wave budget (<= 296 CTAs) with lower or equal wave-serialized traffic.
         assert_eq!(
             select_shared_overlap_tile(32, 2048, 148),
             Some(("hlse_shared_expert_write_f32_32", 32))
         );
         assert_eq!(
             select_shared_overlap_tile(64, 2048, 148),
+            Some(("hlse_shared_expert_write_f32_32", 32))
+        );
+        assert_eq!(
+            select_shared_overlap_tile(128, 2048, 148),
+            Some(("hlse_shared_expert_write_f32_32", 32))
+        );
+        // At 256 tokens, 32x32 spills past the wave budget (512 > 296) while 64x64 fits in 1 wave.
+        assert_eq!(
+            select_shared_overlap_tile(256, 2048, 148),
             Some(("hlse_shared_expert_write_f32_64", 64))
         );
         // Too many CTAs to fit in one wave on 32 SMs -> falls back to fused combine.

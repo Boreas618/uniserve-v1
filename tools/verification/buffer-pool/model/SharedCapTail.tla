@@ -13,6 +13,10 @@
 (*     predecessor holding only lent owners (`activeOwners = 0 /\          *)
 (*     lentOwners > 0`) as an active writer, deadlocking successor growth  *)
 (*     (violates `DrainedLenderUnblocksSuccessor`).                        *)
+(*   - `AdmittingIdlePeerUncapped`: `IsActiveWriter` treats an older peer  *)
+(*     with no active owner as passive while its admission is still open,  *)
+(*     so a successor grows past the units of a peer that may attach an    *)
+(*     owner and step there (violates `ActiveWriterCapExact`).             *)
 (*   - WaitingForLendReturn makes a short reclaim wait for a drained      *)
 (*     lender's pages. Returning the lend requires the very growth that   *)
 (*     this wait prevents.                                                *)
@@ -42,7 +46,7 @@ Max2(a, b) == IF a >= b THEN a ELSE b
 
 VARIABLES
     open,          \* SUBSET Sessions: currently open sessions
-    trial,         \* [Sessions -> BOOLEAN]: trial coexistence flag
+    admits,        \* [Sessions -> BOOLEAN]: admission open (`Request::Admission`)
     mapped,        \* [Sessions -> 0..MaxUnits]: authoritative mapped ceiling per session
     activeOwners,  \* [Sessions -> 0..MaxOwners]: un-lent active owners per session
     lentOwners,    \* [Sessions -> 0..MaxOwners]: lent owners awaiting borrower import
@@ -58,28 +62,33 @@ VARIABLES
     badRwStarve,   \* history flag: TailReclaimRw bounded `rw` <= `rwRunReach` while running > 0
     roReclaimed    \* history flag: retained `ro` tail was reclaimed (witness)
 
-vars == <<open, trial, mapped, activeOwners, lentOwners, ledgerSize, capLifted,
+vars == <<open, admits, mapped, activeOwners, lentOwners, ledgerSize, capLifted,
           roReach, roRunReach, rwReach, rwRunReach,
           badCapResize, badTailBelow, badTailOrder, badRwStarve, roReclaimed>>
 
-\* True active-writer predicate (`BufferPool::peer_active_writer_spec`).
+\* Whether `peer` runs no step: an older peer whose admission is closed attaches no owner, and
+\* one with no active (unlent) owner grows none (`BufferPool::session_passive_spec`).
+Passive(caller, peer) ==
+    /\ Epoch[peer] < Epoch[caller]
+    /\ ~admits[peer]
+    /\ activeOwners[peer] = 0
+
+\* True active-writer predicate (`BufferPool::peer_active_writer_spec`): every open peer but a
+\* passive one may still step, and its steps are placed within the region's units.
 TrueActiveWriter(caller, peer) ==
     /\ peer \in open
     /\ peer # caller
-    /\ (activeOwners[peer] > 0
-        \/ trial[caller]
-        \/ trial[peer]
-        \/ Epoch[caller] < Epoch[peer])
+    /\ ~Passive(caller, peer)
 
-\* Implementation active-writer predicate (with optional `DeadlockedDrainedLenderCap`).
+\* Implementation active-writer predicate (with optional `DeadlockedDrainedLenderCap` and
+\* `AdmittingIdlePeerUncapped`).
 ImplActiveWriter(caller, peer) ==
     /\ peer \in open
     /\ peer # caller
-    /\ (activeOwners[peer] > 0
-        \/ trial[caller]
-        \/ trial[peer]
-        \/ Epoch[caller] < Epoch[peer]
-        \/ (On("DeadlockedDrainedLenderCap") /\ lentOwners[peer] > 0))
+    /\ \/ ~(/\ Epoch[peer] < Epoch[caller]
+             /\ (~admits[peer] \/ On("AdmittingIdlePeerUncapped"))
+             /\ activeOwners[peer] = 0)
+       \/ (On("DeadlockedDrainedLenderCap") /\ lentOwners[peer] > 0)
 
 \* Minimum mapped ceiling across active writer peers (`BufferPool::active_peer_cap`).
 ActivePeerCap(caller) ==
@@ -100,7 +109,7 @@ AllowsSwitchReclaimBound(retained, hasRoReleasable, runReach, target) ==
 
 Init ==
     /\ open = Sessions
-    /\ trial = [s \in Sessions |-> (s = Successor)]
+    /\ admits = [s \in Sessions |-> TRUE]
     /\ mapped = [s \in Sessions |-> IF s = Successor THEN MaxUnits ELSE 1]
     /\ activeOwners = [s \in Sessions |-> IF s = Successor THEN 0 ELSE 1]
     /\ lentOwners = [s \in Sessions |-> 0]
@@ -122,20 +131,53 @@ GrowMapped(s, u) ==
     /\ u \in 1..MaxUnits
     /\ u > mapped[s]
     /\ mapped' = [mapped EXCEPT ![s] = u]
-    /\ UNCHANGED <<open, trial, activeOwners, lentOwners, ledgerSize, capLifted,
+    /\ UNCHANGED <<open, admits, activeOwners, lentOwners, ledgerSize, capLifted,
                    roReach, roRunReach, rwReach, rwRunReach,
                    badCapResize, badTailBelow, badTailOrder, badRwStarve, roReclaimed>>
 
-\* Predecessor lends an active owner; when its last active owner is lent, it
-\* transitions to a passive drained lender and emits `Output::RegionCapLifted`.
+\* A session whose admission is open attaches an owner (`Request::Attach`), which steps.
+AttachOwner(s) ==
+    /\ s \in open
+    /\ admits[s]
+    /\ activeOwners[s] + lentOwners[s] < MaxOwners
+    /\ activeOwners' = [activeOwners EXCEPT ![s] = @ + 1]
+    /\ UNCHANGED <<open, admits, mapped, lentOwners, ledgerSize, capLifted,
+                   roReach, roRunReach, rwReach, rwRunReach,
+                   badCapResize, badTailBelow, badTailOrder, badRwStarve, roReclaimed>>
+
+\* A session closes its admission (`Request::Admission`), as an engine does when its drain
+\* begins; with no active owner left it is passive at once and emits
+\* `Output::RegionCapLifted`.
+CloseAdmission(s) ==
+    /\ s \in open
+    /\ admits[s]
+    /\ admits' = [admits EXCEPT ![s] = FALSE]
+    /\ capLifted' = (capLifted \/ activeOwners[s] = 0)
+    /\ UNCHANGED <<open, mapped, activeOwners, lentOwners, ledgerSize,
+                   roReach, roRunReach, rwReach, rwRunReach,
+                   badCapResize, badTailBelow, badTailOrder, badRwStarve, roReclaimed>>
+
+\* An owner ends (`Request::Detach`): a request finished, or a drain that recomputes its
+\* requests ended it; a session whose admission is closed is passive once its last one ends.
+DetachOwner(s) ==
+    /\ s \in open
+    /\ activeOwners[s] > 0
+    /\ activeOwners' = [activeOwners EXCEPT ![s] = @ - 1]
+    /\ capLifted' = (capLifted \/ (activeOwners[s] = 1 /\ ~admits[s]))
+    /\ UNCHANGED <<open, admits, mapped, lentOwners, ledgerSize,
+                   roReach, roRunReach, rwReach, rwRunReach,
+                   badCapResize, badTailBelow, badTailOrder, badRwStarve, roReclaimed>>
+
+\* A session lends an active owner; when the last active owner of a session whose admission is
+\* closed is lent, it is passive and emits `Output::RegionCapLifted`.
 LendOwner(s) ==
     /\ s \in open
     /\ activeOwners[s] > 0
     /\ lentOwners[s] < MaxOwners
     /\ activeOwners' = [activeOwners EXCEPT ![s] = @ - 1]
     /\ lentOwners' = [lentOwners EXCEPT ![s] = @ + 1]
-    /\ capLifted' = (capLifted \/ activeOwners[s] = 1)
-    /\ UNCHANGED <<open, trial, mapped, ledgerSize,
+    /\ capLifted' = (capLifted \/ (activeOwners[s] = 1 /\ ~admits[s]))
+    /\ UNCHANGED <<open, admits, mapped, ledgerSize,
                    roReach, roRunReach, rwReach, rwRunReach,
                    badCapResize, badTailBelow, badTailOrder, badRwStarve, roReclaimed>>
 
@@ -145,17 +187,7 @@ ReturnLent(s) ==
     /\ lentOwners[s] > 0
     /\ ledgerSize = MaxUnits
     /\ lentOwners' = [lentOwners EXCEPT ![s] = @ - 1]
-    /\ UNCHANGED <<open, trial, mapped, activeOwners, ledgerSize, capLifted,
-                   roReach, roRunReach, rwReach, rwRunReach,
-                   badCapResize, badTailBelow, badTailOrder, badRwStarve, roReclaimed>>
-
-\* Trial promotion commits, ending trial coexistence and lifting peer caps.
-CommitTrial(s) ==
-    /\ s \in open
-    /\ trial[s]
-    /\ trial' = [trial EXCEPT ![s] = FALSE]
-    /\ capLifted' = TRUE
-    /\ UNCHANGED <<open, mapped, activeOwners, lentOwners, ledgerSize,
+    /\ UNCHANGED <<open, admits, mapped, activeOwners, ledgerSize, capLifted,
                    roReach, roRunReach, rwReach, rwRunReach,
                    badCapResize, badTailBelow, badTailOrder, badRwStarve, roReclaimed>>
 
@@ -167,7 +199,7 @@ CloseSession(s) ==
     /\ lentOwners[s] = 0
     /\ open' = open \ {s}
     /\ capLifted' = TRUE
-    /\ UNCHANGED <<trial, mapped, activeOwners, lentOwners, ledgerSize,
+    /\ UNCHANGED <<admits, mapped, activeOwners, lentOwners, ledgerSize,
                    roReach, roRunReach, rwReach, rwRunReach,
                    badCapResize, badTailBelow, badTailOrder, badRwStarve, roReclaimed>>
 
@@ -196,7 +228,7 @@ Resize(s, target) ==
        IN /\ eff # ledgerSize
           /\ ledgerSize' = eff
           /\ badCapResize' = (badCapResize \/ viol)
-    /\ UNCHANGED <<open, trial, mapped, activeOwners, lentOwners, capLifted,
+    /\ UNCHANGED <<open, admits, mapped, activeOwners, lentOwners, capLifted,
                    roReach, roRunReach, rwReach, rwRunReach,
                    badTailBelow, badTailOrder, badRwStarve, roReclaimed>>
 
@@ -205,7 +237,7 @@ Resize(s, target) ==
 CompactRoTail ==
     /\ roRunReach > 0
     /\ roRunReach' = roRunReach - 1
-    /\ UNCHANGED <<open, trial, mapped, activeOwners, lentOwners, ledgerSize, capLifted,
+    /\ UNCHANGED <<open, admits, mapped, activeOwners, lentOwners, ledgerSize, capLifted,
                    roReach, rwReach, rwRunReach,
                    badCapResize, badTailBelow, badTailOrder, badRwStarve, roReclaimed>>
 
@@ -221,7 +253,7 @@ TailReclaimRo(target) ==
           /\ roReach' = newReach
           /\ badTailBelow' = (badTailBelow \/ newReach < roRunReach)
           /\ roReclaimed' = TRUE
-    /\ UNCHANGED <<open, trial, mapped, activeOwners, lentOwners, ledgerSize, capLifted,
+    /\ UNCHANGED <<open, admits, mapped, activeOwners, lentOwners, ledgerSize, capLifted,
                    roRunReach, rwReach, rwRunReach, badCapResize, badTailOrder, badRwStarve>>
 
 TailReclaimRw(target) ==
@@ -236,12 +268,14 @@ TailReclaimRw(target) ==
           /\ badTailBelow' = (badTailBelow \/ newReach < rwRunReach)
           /\ badTailOrder' = (badTailOrder \/ RoHasReleasable)
           /\ badRwStarve' = (badRwStarve \/ (rwRunReach > 0 /\ target <= rwRunReach))
-    /\ UNCHANGED <<open, trial, mapped, activeOwners, lentOwners, ledgerSize, capLifted,
+    /\ UNCHANGED <<open, admits, mapped, activeOwners, lentOwners, ledgerSize, capLifted,
                    roReach, roRunReach, rwRunReach, badCapResize, roReclaimed>>
 
 Next ==
     \/ \E s \in Sessions, u \in 1..MaxUnits : GrowMapped(s, u) \/ Resize(s, u)
-    \/ \E s \in Sessions : LendOwner(s) \/ ReturnLent(s) \/ CommitTrial(s) \/ CloseSession(s)
+    \/ \E s \in Sessions :
+           \/ AttachOwner(s) \/ CloseAdmission(s) \/ DetachOwner(s)
+           \/ LendOwner(s) \/ ReturnLent(s) \/ CloseSession(s)
     \/ CompactRoTail
     \/ \E t \in 0..MaxUnits : TailReclaimRo(t) \/ TailReclaimRw(t)
 
@@ -249,7 +283,7 @@ Spec == Init /\ [][Next]_vars
 
 FairSpec ==
     /\ Spec
-    /\ \A s \in Sessions : WF_vars(LendOwner(s)) /\ WF_vars(CommitTrial(s)) /\ WF_vars(ReturnLent(s))
+    /\ \A s \in Sessions : WF_vars(LendOwner(s)) /\ WF_vars(ReturnLent(s))
     /\ WF_vars(Resize(Successor, MaxUnits))
 
 -----------------------------------------------------------------------------
@@ -257,7 +291,7 @@ FairSpec ==
 
 TypeOK ==
     /\ open \subseteq Sessions
-    /\ trial \in [Sessions -> BOOLEAN]
+    /\ admits \in [Sessions -> BOOLEAN]
     /\ mapped \in [Sessions -> 0..MaxUnits]
     /\ activeOwners \in [Sessions -> 0..MaxOwners]
     /\ lentOwners \in [Sessions -> 0..MaxOwners]
@@ -284,12 +318,13 @@ TailReclaimSafe ==
 
 Safety == ActiveWriterCapExact /\ TailReclaimSafe
 
-\* Symmetry-free liveness: once all peers have drained active owners and trial
-\* ended, the successor unblocks and grows `ledgerSize` to `MaxUnits` even
-\* while drained lenders still hold lent owners awaiting import.
+\* Symmetry-free liveness: once every other open session is an older one that is passive (its
+\* admission closed and no active owner left, whether it lent its owners or they ended), the
+\* successor unblocks and grows `ledgerSize` to `MaxUnits`, even while drained lenders still
+\* hold lent owners awaiting import and before any of them closes.
 DrainedLenderUnblocksSuccessor ==
-    ((\A p \in open : p = Successor \/ (activeOwners[p] = 0 /\ ~trial[p] /\ Epoch[p] < Epoch[Successor]))
-      /\ Successor \in open /\ ~trial[Successor] /\ mapped[Successor] = MaxUnits)
+    ((\A p \in open : p = Successor \/ Passive(Successor, p))
+      /\ Successor \in open /\ mapped[Successor] = MaxUnits)
     ~> (ledgerSize = MaxUnits)
 
 \* Reachability witnesses (each violated under design).

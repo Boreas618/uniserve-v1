@@ -154,6 +154,56 @@ pub fn hash_bytes32(b: &[u8; 32]) -> (res: u64)
     res
 }
 
+/// Pure hash for 16-byte identifiers (such as GPU UUIDs), folding both little-endian `u64` words.
+#[verifier::opaque]
+pub open spec fn spec_hash_bytes16(b: Seq<u8>) -> u64 {
+    let w0 = (b[0] as u64)
+        | ((b[1] as u64) << 8u64)
+        | ((b[2] as u64) << 16u64)
+        | ((b[3] as u64) << 24u64)
+        | ((b[4] as u64) << 32u64)
+        | ((b[5] as u64) << 40u64)
+        | ((b[6] as u64) << 48u64)
+        | ((b[7] as u64) << 56u64);
+    let w1 = (b[8] as u64)
+        | ((b[9] as u64) << 8u64)
+        | ((b[10] as u64) << 16u64)
+        | ((b[11] as u64) << 24u64)
+        | ((b[12] as u64) << 32u64)
+        | ((b[13] as u64) << 40u64)
+        | ((b[14] as u64) << 48u64)
+        | ((b[15] as u64) << 56u64);
+    spec_combine_hash(w0, w1)
+}
+
+/// Hashes all 16 bytes of an identifier in O(1).
+pub fn hash_bytes16(b: &[u8; 16]) -> (res: u64)
+    ensures
+        res == spec_hash_bytes16(b@),
+{
+    let w0 = (b[0] as u64)
+        | ((b[1] as u64) << 8u64)
+        | ((b[2] as u64) << 16u64)
+        | ((b[3] as u64) << 24u64)
+        | ((b[4] as u64) << 32u64)
+        | ((b[5] as u64) << 40u64)
+        | ((b[6] as u64) << 48u64)
+        | ((b[7] as u64) << 56u64);
+    let w1 = (b[8] as u64)
+        | ((b[9] as u64) << 8u64)
+        | ((b[10] as u64) << 16u64)
+        | ((b[11] as u64) << 24u64)
+        | ((b[12] as u64) << 32u64)
+        | ((b[13] as u64) << 40u64)
+        | ((b[14] as u64) << 48u64)
+        | ((b[15] as u64) << 56u64);
+    let res = combine_hash(w0, w1);
+    proof {
+        reveal(spec_hash_bytes16);
+    }
+    res
+}
+
 /// Verified key contract for [`DenseMap`]: deterministic hash and exact structural equality.
 pub trait TableKey: Sized {
     spec fn spec_hash(self) -> u64;
@@ -234,6 +284,36 @@ impl TableKey for usize {
 
     fn key_eq(&self, other: &Self) -> (res: bool) {
         *self == *other
+    }
+}
+
+impl TableKey for [u8; 16] {
+    open spec fn spec_hash(self) -> u64 {
+        spec_hash_bytes16(self@)
+    }
+
+    fn key_hash(&self) -> (res: u64) {
+        hash_bytes16(self)
+    }
+
+    fn key_eq(&self, other: &Self) -> (res: bool) {
+        let mut i: usize = 0;
+        while i < 16
+            invariant
+                0 <= i <= 16,
+                forall|j: int| 0 <= j < i as int ==> self@[j] == other@[j],
+            decreases 16 - i,
+        {
+            if self[i] != other[i] {
+                return false;
+            }
+            i = i + 1;
+        }
+        proof {
+            assert(self@ =~= other@);
+            assert(*self == *other);
+        }
+        true
     }
 }
 

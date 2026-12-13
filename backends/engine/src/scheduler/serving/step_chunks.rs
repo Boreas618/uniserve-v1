@@ -40,7 +40,7 @@ impl Scheduler {
     /// new owner on any free row of the group's `slots` region, so nothing would keep a new
     /// request off a chunk a plan lists.
     pub(in crate::scheduler) fn slot_holders(&self, group: GroupId) -> Vec<ChunkHolders> {
-        if self.lifecycle.draining.is_none() {
+        if !self.control.is_draining() {
             return Vec::new();
         }
         let Some(chunks) = self
@@ -95,7 +95,7 @@ impl Scheduler {
     /// other side waits for it. A scheduler that no longer drains forgets what it reported, so a
     /// later drain reports the chunks again.
     pub(in crate::scheduler) fn report_vacant_chunks(&mut self) {
-        if self.lifecycle.draining.is_none() {
+        if !self.control.is_draining() {
             for group in &mut self.groups {
                 group.vacated_chunks.clear();
             }

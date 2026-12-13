@@ -4,12 +4,12 @@ use serde::Serialize;
 
 use crate::request::video::frames::requested_frames;
 use crate::request::video::media::{AudioMetadata, resampled_len};
-use crate::request::video::{InputError, Length, VideoSpec};
+use crate::request::video::{InputError, Length, VideoConfig};
 use crate::request::{AUDIO_SAMPLE_RATE, FPS, FRAMES, MIN_SECONDS, audio_latents, track_rows};
 
 /// The public request parameter that states the request's length: `num_frames` when it states a
 /// frame count, `seconds` otherwise (a request that states none is refused for want of `seconds`).
-fn length_param(request: &VideoSpec) -> &'static str {
+fn length_param(request: &VideoConfig) -> &'static str {
     match request.length {
         Some(Length::Frames(_)) => "num_frames",
         Some(Length::Seconds(_)) | None => "seconds",
@@ -43,7 +43,7 @@ pub(crate) fn start_offset(seconds: f64, rate: f64) -> u64 {
 /// `ref2va` request exactly one of whose references carries audio lasts as long as that track
 /// after its start offset, and every other request states its length. `known` counts the
 /// references known to carry audio.
-pub(crate) fn unstated_length(request: &VideoSpec, known: usize) -> InputError {
+pub(crate) fn unstated_length(request: &VideoConfig, known: usize) -> InputError {
     InputError::invalid(
         length_param(request),
         format!(

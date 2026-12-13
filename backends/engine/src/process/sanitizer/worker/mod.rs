@@ -3,13 +3,12 @@
 //! Runs directly inside `hlse engine` on isolated thread-scoped [`ops::SourceScope`],
 //! [`platform::StreamScope`], [`platform::private::PrivateScope`], and [`CancelSignal`] contexts:
 //! - Full physical SMs on the shared `PrimaryContext` with hardware least-priority CUDA streams
-//!   (`Stream::with_sanitizer_priority`) and least-priority NCCL collectives (`Group::with_least_priority`),
-//!   or automatic zero-copy P2P offload onto idle GPUs when available.
+//!   (`Stream::with_sanitizer_priority`) and least-priority NCCL collectives (`Group::with_least_priority`).
 //! - CUDA-graphed replay (`Graphs::run_shadow_graphed` under `GroupMode::GraphSubmit`) on decode
 //!   and repeated buckets with shared-`GroupHold` eager fallback.
 //! - Zero-copy read-only shared `WeightStore` and warm shared `Compiler` (`CUlibrary` / `StageCache`).
-//! - Authoritative Storage Server `Item::Sanitizer` accounting bounded by `memory_limit` with
-//!   fast-fail on unsatisfiable reservations (`#2036` root fix).
+//! - Authoritative Storage Server `Item::Sanitizer` accounting: every byte reserved at its exact
+//!   size and admitted against the GPU's room, a refusal stating what the GPU lacked.
 //! - Real `ReplayBuffer` batches only, pinned Gen 0 `GoldenRef`, `0x7FC0_0000` `PoisonPool`,
 //!   isomorphic cryptographic skip-reverification, and scoped orderly teardown (never calling
 //!   `reclaim::begin_discard()` or `PrimaryContext::reset_all()`).
@@ -42,11 +41,6 @@ use super::{MemberHosts, Role, SanitizerRequest, SanitizerSpec, Succession, Veri
 
 pub(in crate::process::sanitizer) use self::candidate::judged;
 #[cfg(test)]
-pub(in crate::process::sanitizer) use self::memory::{
-    HostGpuCandidate, PlacementPlan, choose_sanitizer_devices, observed_open_overhead,
-    reserve_outside,
-};
-#[cfg(test)]
 pub(crate) use self::replay::{ReplaySide, merge_calibration_baselines, run_replay_steps};
 #[cfg(test)]
 pub(in crate::process::sanitizer) use self::replay::{
@@ -67,9 +61,6 @@ type Stated = (String, bool);
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Built {
     pub(super) failure: Option<Stated>,
-    /// The room this host's failed build lacked ([`Failure::room`]); zero when the build
-    /// succeeded or failed for another reason.
-    pub(super) room: u64,
     pub(super) changed: bool,
     pub(super) opens: u64,
 }
@@ -79,8 +70,6 @@ pub(super) struct Built {
 pub(super) struct Unbuilt {
     pub(super) reason: String,
     pub(super) poisoned: bool,
-    /// The most room a host's build lacked ([`Failure::room`]).
-    pub(super) room: u64,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -104,11 +93,7 @@ impl Built {
             }
         }
         if let Some((reason, poisoned)) = first {
-            return Err(Unbuilt {
-                reason,
-                poisoned,
-                room: parts.iter().map(|part| part.room).max().unwrap_or(0),
-            });
+            return Err(Unbuilt { reason, poisoned });
         }
         Ok(Decided {
             changed: parts.iter().any(|part| part.changed),
@@ -124,12 +109,6 @@ pub(in crate::process::sanitizer) struct Failure {
     pub(in crate::process::sanitizer) poisoned: bool,
     pub(in crate::process::sanitizer) agreed: bool,
     pub(in crate::process::sanitizer) cancelled: bool,
-    /// Bytes of `sanitizer_config.memory_limit` a candidate's build needs free beside the
-    /// replay content when it failed because a request of its own storage was refused under
-    /// the limit: the refused total less what the sanitizer held before the build, both exact
-    /// ([`super::session::Session::build`]). Zero for every other failure. A verification that
-    /// fails with room is run again over replay content narrowed by that room.
-    pub(in crate::process::sanitizer) room: u64,
 }
 
 impl Failure {
@@ -139,7 +118,6 @@ impl Failure {
             poisoned: false,
             agreed: false,
             cancelled: false,
-            room: 0,
         }
     }
 
@@ -149,7 +127,6 @@ impl Failure {
             poisoned: true,
             agreed: false,
             cancelled: false,
-            room: 0,
         }
     }
 
@@ -159,7 +136,6 @@ impl Failure {
             poisoned: false,
             agreed: false,
             cancelled: true,
-            room: 0,
         }
     }
 }
@@ -182,8 +158,6 @@ pub(super) enum WorkerEvent {
         reason: String,
         poisoned: bool,
         cancelled: bool,
-        /// The room a candidate's build lacked ([`Failure::room`]); zero otherwise.
-        room: u64,
     },
 }
 
@@ -559,7 +533,6 @@ fn run_leader_loop(
                 reason: format!("{error:#}"),
                 poisoned: false,
                 cancelled: cancel.is_cancelled(),
-                room: 0,
             });
             return;
         }
@@ -572,7 +545,6 @@ fn run_leader_loop(
                 reason: format!("{error:#}"),
                 poisoned: false,
                 cancelled: cancel.is_cancelled(),
-                room: 0,
             });
             return;
         }
@@ -583,7 +555,6 @@ fn run_leader_loop(
             reason: format!("sanitizer lost a cross-host peer during startup: {reason}"),
             poisoned: true,
             cancelled: false,
-            room: 0,
         });
         return;
     }
@@ -598,7 +569,6 @@ fn run_leader_loop(
                 reason: failure.reason,
                 poisoned: failure.poisoned,
                 cancelled: failure.cancelled,
-                room: 0,
             });
             return;
         }
@@ -620,7 +590,6 @@ fn run_leader_loop(
             reason: failure.reason,
             poisoned: failure.poisoned,
             cancelled: failure.cancelled,
-            room: 0,
         });
         return;
     }
@@ -655,7 +624,6 @@ fn run_leader_loop(
                     reason: format!("sanitizer lost a cross-host peer: {reason}"),
                     poisoned: true,
                     cancelled: false,
-                    room: 0,
                 });
                 return;
             }
@@ -679,7 +647,6 @@ fn run_leader_loop(
                 reason: format!("relaying a request to the sanitizer's members: {error:#}"),
                 poisoned: true,
                 cancelled: cancel.is_cancelled(),
-                room: 0,
             });
             session.teardown(true);
             return;
@@ -729,7 +696,6 @@ fn run_leader_loop(
                     reason: failure.reason,
                     poisoned,
                     cancelled: failure.cancelled,
-                    room: failure.room,
                 });
                 if poisoned || failure.cancelled {
                     session.teardown(poisoned);

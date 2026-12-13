@@ -189,14 +189,14 @@ impl Mtp {
 
 /// The drafter beside the parts of the target it shares: its embedding, its head and its
 /// rotation. What one pass of the shared chain computes.
-pub struct Drafting<'a> {
+pub struct SharedDrafter<'a> {
     pub mtp: &'a Mtp,
     pub embedding: &'a Embedding,
     pub head: &'a Head,
     pub rope: &'a Rotary,
 }
 
-impl MtpStep<Context> for Drafting<'_> {
+impl MtpStep<Context> for SharedDrafter<'_> {
     fn cache<'c>(&self, contexts: &'c mut Context) -> &'c mut Context {
         contexts
     }

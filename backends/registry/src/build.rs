@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use builder::child::{Cancel, Cancellation, Outcome, Sink};
+use builder::child::{Cancel, Cancellation, ChildExit, Sink};
 
 use crate::instance::Module;
 use crate::{Error, Result};
@@ -524,8 +524,8 @@ pub fn clean_root(directory: &Path, target: &Path) -> Result<()> {
                 Error::Load(format!("running cargo on {}: {error}", manifest.display()))
             })?;
         match cleaned.outcome {
-            Outcome::Exited(status) if status.success() => {}
-            Outcome::Exited(status) => {
+            ChildExit::Exited(status) if status.success() => {}
+            ChildExit::Exited(status) => {
                 return Err(Error::Load(format!(
                     "cleaning {} of {} ({status}): {}{}",
                     target.display(),
@@ -534,21 +534,21 @@ pub fn clean_root(directory: &Path, target: &Path) -> Result<()> {
                     String::from_utf8_lossy(&cleaned.stderr)
                 )));
             }
-            Outcome::TimedOut { limit, .. } => {
+            ChildExit::TimedOut { limit, .. } => {
                 return Err(Error::Load(format!(
                     "cleaning {} ran past its {} s limit, and every process of it was killed",
                     directory.display(),
                     limit.as_secs()
                 )));
             }
-            Outcome::MemoryExceeded { observed, limit } => {
+            ChildExit::MemoryExceeded { observed, limit } => {
                 return Err(Error::Load(format!(
                     "cleaning {} held {observed} bytes against its limit of {limit}, and every \
                      process of it was killed",
                     directory.display()
                 )));
             }
-            Outcome::Cancelled => {
+            ChildExit::Cancelled => {
                 return Err(Error::Load(format!(
                     "cleaning {} was cancelled",
                     directory.display()
@@ -611,29 +611,29 @@ fn binary(
             Error::Load(format!("running cargo on {}: {error}", manifest.display()))
         })?;
     match built.outcome {
-        Outcome::Exited(status) if status.success() => {}
-        Outcome::Exited(_) => {
+        ChildExit::Exited(status) if status.success() => {}
+        ChildExit::Exited(_) => {
             return Err(Error::Load(format!(
                 "building {}: {}",
                 directory.display(),
                 String::from_utf8_lossy(&built.stderr)
             )));
         }
-        Outcome::TimedOut { limit, .. } => {
+        ChildExit::TimedOut { limit, .. } => {
             return Err(Error::Load(format!(
                 "building {} ran past its {} s limit, and every process of it was killed",
                 directory.display(),
                 limit.as_secs()
             )));
         }
-        Outcome::MemoryExceeded { observed, limit } => {
+        ChildExit::MemoryExceeded { observed, limit } => {
             return Err(Error::Load(format!(
                 "building {} held {observed} bytes against its limit of {limit}, and every \
                  process of it was killed",
                 directory.display()
             )));
         }
-        Outcome::Cancelled => {
+        ChildExit::Cancelled => {
             return Err(Error::Load(format!(
                 "building {} was cancelled",
                 directory.display()

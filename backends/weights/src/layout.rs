@@ -17,7 +17,7 @@ fn tile_width(tiles: Tiles, cols: usize) -> usize {
         Tiles::RowMajor => cols,
         Tiles::BlockMajorK => BLOCK_MAJOR_K_COLS,
         Tiles::Swizzled | Tiles::SwizzledK => SWIZZLE_COLS,
-        Tiles::Blocked { width, .. } | Tiles::Xor { width, .. } => width as usize,
+        Tiles::Blocked { width, .. } => width as usize,
     }
 }
 
@@ -103,13 +103,6 @@ pub fn check_arrange(tensor: &str, shape: &[usize], layout: Layout) -> Result<()
                 && width != 0
                 && columns.is_multiple_of(width)
                 && padded_cols.is_multiple_of(width as usize)
-        }
-        Tiles::Xor {
-            rows,
-            width,
-            period,
-        } => {
-            rows != 0 && width != 0 && period != 0 && padded_cols.is_multiple_of(2 * width as usize)
         }
         _ => true,
     };
@@ -554,18 +547,6 @@ fn held_position(tiles: Tiles, rows: usize, cols: usize, row: usize, c: usize) -
             };
             base + ((c - left) / width * height + row - top) * width + c % width
         }
-        Tiles::Xor {
-            rows: m,
-            width,
-            period,
-        } => {
-            let (m, width) = (m as usize, width as usize);
-            let top = row / m * m;
-            let height = m.min(rows - top);
-            let pair = width * 2;
-            let lane = ((c / width) & 1) ^ (((row - top) / period as usize) & 1);
-            top * cols + (c / pair * height + row - top) * pair + lane * width + c % width
-        }
     }
 }
 
@@ -800,11 +781,6 @@ mod tests {
                 columns: 32,
                 width: 8,
                 column_major: true,
-            },
-            Tiles::Xor {
-                rows: 64,
-                width: 16,
-                period: 4,
             },
         ];
         rows.iter()

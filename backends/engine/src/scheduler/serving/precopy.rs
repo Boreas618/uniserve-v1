@@ -6,11 +6,15 @@
 //!    while the schedule predicts decode on another group of the same scheduler, a local holder
 //!    follows the prefill owner into the predicted decode group.
 //! 3. **Config-switch pre-copy (`Message::Precopy` / `Message::PrecopyDemand`)**: lists the
-//!    predecessor's running owners **once** (`Request::Owners`), mounts seeded shared prefix
-//!    blocks via zero-copy `Request::Pin`, and submits a single `Request::Import { follow: true }`
-//!    per unseeded owner — replying ready once the initially-listed committed blocks land (while
-//!    leaving the open follow to stream any newer commits until the predecessor's `Lend`, with no
-//!    repeated `Owners` polling loop or stagnation heuristics).
+//!    predecessor's running owners (`Request::Owners`), mounts seeded shared prefix blocks via
+//!    zero-copy `Request::Pin`, and submits a single `Request::Import { follow: true }` per
+//!    unseeded owner — replying ready once the listed committed blocks the predecessor still
+//!    holds land (while leaving the open follow to stream any newer commits until the
+//!    predecessor's `Lend`). A position the predecessor releases before its follow read it (a
+//!    preempted request gives every position back) is waited for by no one: the pool ends the
+//!    follow of an owner that withdraws a position it had not read, and a second listing, taken
+//!    once every follow started, confirms what each owner still holds. Nothing is polled and no
+//!    stagnation heuristic is used.
 //!
 //! All three paths share one `ImportPhase::Following` state machine in `HandoffState::imports`,
 //! one adoption path ([`Scheduler::adopt`]), one shortage-abandonment path
@@ -322,7 +326,11 @@ impl Scheduler {
         if abandon && let Some(key) = entry.follow_key() {
             self.handoff.abandoned_follows.insert(key);
         }
-        self.exec.detaching.insert(entry.owner, entry.home);
+        self.control
+            .take(hlse_core::serving::ControlInput::StartDetach {
+                owner: entry.owner.0,
+                home: entry.home,
+            });
         self.pair.submit(runtime::Request::Detach {
             owner: entry.owner,
             after: Vec::new(),
@@ -396,6 +404,7 @@ impl Scheduler {
         input: PrecopyInput,
         mut next_handle: Option<PrecopyHandle>,
         mut missing: Option<Missing>,
+        mut listed: Option<Vec<OwnerRun>>,
     ) {
         self.handoff.precopy_gate.take(input);
         let outputs = hlse_core::machine::drain(&mut self.handoff.precopy_gate);
@@ -419,6 +428,14 @@ impl Scheduler {
                 PrecopyOutput::QueryOwners => {
                     self.handoff.precopy_handle = next_handle.take();
                     self.pair.submit(runtime::Request::Owners);
+                }
+                PrecopyOutput::QueryConfirmOwners => {
+                    self.pair.submit(runtime::Request::Owners);
+                }
+                PrecopyOutput::ConfirmTargets { ok } => {
+                    let confirmed = if ok { listed.take() } else { None };
+                    self.confirm_targets(confirmed.as_deref());
+                    self.finish_precopy_if_ready();
                 }
                 PrecopyOutput::ReplyDemand => {
                     if let Some(handle) = self.handoff.precopy_handle.take()
@@ -499,7 +516,12 @@ impl Scheduler {
             reply,
             began: self.clock.now(),
         };
-        self.drive_precopy(PrecopyInput::Start { demand_only }, Some(handle), None);
+        self.drive_precopy(
+            PrecopyInput::Start { demand_only },
+            Some(handle),
+            None,
+            None,
+        );
     }
 
     /// Reports the unseeded demand of the sources assigned to this scheduler. Growth
@@ -532,7 +554,7 @@ impl Scheduler {
     /// Aborts any active pre-copy on cancellation, drain, fault, or shutdown, detaching holders
     /// that have not yet finished pre-copying.
     pub(in crate::scheduler) fn abort_precopy(&mut self) {
-        self.drive_precopy(PrecopyInput::Abort, None, None);
+        self.drive_precopy(PrecopyInput::Abort, None, None, None);
     }
 
     /// The runs of each listed owner's appended classes that its holder does not hold, by the
@@ -891,35 +913,46 @@ impl Scheduler {
         }
     }
 
-    /// The pool's answer to the single `Owners` listing: computes demand or launches streaming
-    /// follow holders once without any polling loop.
+    /// The pool's answer to an `Owners` listing: the first computes demand or launches streaming
+    /// follow holders; the second confirms each holder's target ([`Self::confirm_targets`]), all
+    /// driven through [`hlse_core::handoff::PrecopyGate`].
     pub(super) fn owners_answered(&mut self, completion: Completion) {
+        if self.handoff.precopy_gate.has_stale_listings() {
+            self.drive_precopy(
+                PrecopyInput::OwnersListed { has_missing: false },
+                None,
+                None,
+                None,
+            );
+            return;
+        }
         if !self.handoff.precopy_gate.is_active() {
             return;
         }
         let runs = match completion {
-            Completion::Owners { mut runs } => {
-                let targets = &self.policy.precopy_targets;
-                if !targets.is_empty() {
-                    runs.retain(|&(session, owner, ..)| {
-                        let source = PrecopySource {
-                            session,
-                            owner: owner.0,
-                        };
-                        source.target(targets) == Some(self.policy.ordinal)
-                    });
-                }
-                runs
-            }
+            Completion::Owners { runs } => self.assigned_runs(runs),
             other => {
                 tracing::warn!(
                     ?other,
                     "the buffer pool refused the listing of running owners"
                 );
-                self.drive_precopy(PrecopyInput::OwnersFailed, None, None);
+                self.drive_precopy(PrecopyInput::OwnersFailed, None, None, None);
                 return;
             }
         };
+
+        if matches!(
+            self.handoff.precopy_gate.phase(),
+            hlse_core::handoff::PrecopyPhase::Confirming
+        ) {
+            self.drive_precopy(
+                PrecopyInput::OwnersListed { has_missing: false },
+                None,
+                None,
+                Some(runs),
+            );
+            return;
+        }
 
         let missing = self.missing(&runs);
         let has_missing = !missing.is_empty();
@@ -927,6 +960,7 @@ impl Scheduler {
             PrecopyInput::OwnersListed { has_missing },
             None,
             Some(missing),
+            None,
         );
     }
 
@@ -1146,16 +1180,81 @@ impl Scheduler {
         }
     }
 
+    /// The listed runs of the running owners this scheduler pre-copies: with several targets
+    /// beside one predecessor, each source is assigned to one of them
+    /// ([`PrecopySource::target`]).
+    fn assigned_runs(&self, mut runs: Vec<OwnerRun>) -> Vec<OwnerRun> {
+        let targets = &self.policy.precopy_targets;
+        if !targets.is_empty() {
+            runs.retain(|&(session, owner, ..)| {
+                let source = PrecopySource {
+                    session,
+                    owner: owner.0,
+                };
+                source.target(targets) == Some(self.policy.ordinal)
+            });
+        }
+        runs
+    }
+
+    /// Narrows each pre-copy holder's target to the positions the confirming listing `listed`
+    /// shows its owner still holding, or to nothing when the pool refused the listing.
+    fn confirm_targets(&mut self, listed: Option<&[OwnerRun]>) {
+        let mut held_by_owner: HashMap<(u32, u64), BlockRanges> = HashMap::new();
+        for &(session, owner, class, at, count) in listed.unwrap_or_default() {
+            held_by_owner
+                .entry((session, owner.0))
+                .or_default()
+                .insert_range(class, at, count);
+        }
+        let empty = BlockRanges::default();
+        for entry in self.handoff.imports.values_mut() {
+            let Some((session, lent)) = entry.lender else {
+                continue;
+            };
+            let ImportPhase::Following {
+                origin: FollowOrigin::Precopy,
+                precopy_target,
+                ..
+            } = &mut entry.phase
+            else {
+                continue;
+            };
+            let held = held_by_owner.get(&(session, lent.0)).unwrap_or(&empty);
+            *precopy_target = precopy_target.intersection(held);
+        }
+    }
+
     /// Completes `Message::Precopy` as soon as every `FollowOrigin::Precopy` holder has finished
-    /// its zero-copy pins, drained any short-pin fallback, and covered its initial
-    /// `precopy_target` (or its follow terminated).
+    /// its zero-copy pins, drained any short-pin fallback, and covered its `precopy_target` (or
+    /// its follow terminated). When a holder still waits once every holder's follow started,
+    /// `PrecopyGate` transitions to `Confirming` and requests a confirming `Owners` listing.
     pub(super) fn finish_precopy_if_ready(&mut self) {
         let any_waiting = self
             .handoff
             .imports
             .values()
             .any(PendingImport::is_precopy_waiting);
-        self.drive_precopy(PrecopyInput::CheckReady { any_waiting }, None, None);
+        let all_started = self.handoff.imports.values().all(|entry| {
+            !entry.is_precopy()
+                || matches!(
+                    &entry.phase,
+                    ImportPhase::Following {
+                        pinning_pending: 0,
+                        pending_follow,
+                        ..
+                    } if pending_follow.is_empty()
+                )
+        });
+        self.drive_precopy(
+            PrecopyInput::CheckReady {
+                any_waiting,
+                all_started,
+            },
+            None,
+            None,
+            None,
+        );
     }
 
     /// Whether a follower holder for `lend` exists and still has an open `follow: true` import,

@@ -363,6 +363,7 @@ fn switch_reclaim_withdraws_tail_segments_and_lifts_reclaim_cleanly() {
         &node.head,
         &node.binding,
         &switch_host,
+        &testkit::serving::launch().engine_config,
         gpu,
         reclaim_bytes,
     )
@@ -463,8 +464,8 @@ pub(super) fn two_region_dual_open(epoch: u64) -> Open {
 }
 
 #[test]
-fn two_pass_reclaim_harvests_empty_sibling_first_and_never_bounds_pinned_writable_arena() {
-    use std::time::{Duration, Instant};
+fn two_pass_reclaim_harvests_empty_sibling_and_bounds_each_pinned_retained_region_once() {
+    use std::time::Duration;
 
     let server = StorageServer::start();
     let client = head(&server, 1);
@@ -520,7 +521,8 @@ fn two_pass_reclaim_harvests_empty_sibling_first_and_never_bounds_pinned_writabl
                     };
                     let _ = reply.send(state);
                 }
-                Message::Bound(region, kept, _, _, reply) => {
+                Message::Bound(region, kept, deadline, _, reply) => {
+                    assert_eq!(deadline, None, "a reclaim bound carries no deadline");
                     if region == rw_num {
                         rw_calls_bg.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
@@ -570,24 +572,19 @@ fn two_pass_reclaim_harvests_empty_sibling_first_and_never_bounds_pinned_writabl
     });
 
     let switch_host = Mutex::new(super::reclaim::ReclaimState::default());
-    let started = Instant::now();
     super::reclaim::reclaim_gpu(
         std::slice::from_ref(&tx),
         &head,
         &binding,
         &switch_host,
+        &config,
         gpu,
         u64::from(2 * SEGMENT_UNITS) * UNIT_BYTES,
     )
     .unwrap();
-    let elapsed = started.elapsed();
     drop(tx);
     let _pair = handler.join().unwrap();
 
-    assert!(
-        elapsed < Duration::from_secs(2),
-        "Pass 1 must harvest sibling empty retained tail without waiting on pinned region (took {elapsed:?})"
-    );
     assert_eq!(
         pinned_bound_calls.load(std::sync::atomic::Ordering::Relaxed),
         0,
@@ -615,9 +612,12 @@ fn two_pass_reclaim_harvests_empty_sibling_first_and_never_bounds_pinned_writabl
     );
 
     // Part 2: Both retained `kv ro` regions and writable `kv rw` are pinned (`past_running = 2`,
-    // `reach = 63`). Pass 2 must bound ONLY the two retained `kv ro` regions and NEVER issue a
-    // starving `Bound` to `kv rw` (`NoReclaimRwBeforeRoReleasable` + `NoStarveWriteArena`). Each
-    // bound is answered as held by its running requests, which ends the pass without a wait.
+    // `reach = 63`), and no release a bound issues can move them: the scheduler answers each
+    // reclaim bound held at once, with the running requests as the gap. `reclaim_gpu`
+    // (`Event::Reclaim`) leaves pinned running requests untouched (zero bounds on `kv ro` and
+    // `kv rw`), while `reclaim_own` runs Stage 2 and bounds ONLY the two retained `kv ro` regions,
+    // each once, and NEVER issues a starving `Bound` to `kv rw` (`NoReclaimRwBeforeRoReleasable` +
+    // `NoStarveWriteArena`).
     let (tx2, rx2) = crossbeam_channel::unbounded::<Message>();
     let ro_bound_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let ro_bound_count_bg = Arc::clone(&ro_bound_count);
@@ -638,7 +638,8 @@ fn two_pass_reclaim_harvests_empty_sibling_first_and_never_bounds_pinned_writabl
                         offsets: Vec::new(),
                     });
                 }
-                Message::Bound(region, _, _, _, reply) => {
+                Message::Bound(region, _, deadline, _, reply) => {
+                    assert_eq!(deadline, None, "a reclaim bound carries no deadline");
                     if region == rw_num {
                         rw_bound_count2_bg.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     } else {
@@ -660,19 +661,45 @@ fn two_pass_reclaim_harvests_empty_sibling_first_and_never_bounds_pinned_writabl
         &head,
         &binding,
         &switch_host,
+        &config,
         gpu,
         // The first retained region can return at most KV_UNITS minus its
-        // floor. This demand requires a second region.
+        // floor. This demand requires a second region in the same pass.
         u64::from(KV_UNITS) * UNIT_BYTES,
     )
     .unwrap();
-    drop(tx2);
-    handler2.join().unwrap();
-
+    assert_eq!(
+        ro_bound_count.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "Event::Reclaim leaves pinned retained kv ro regions untouched"
+    );
     assert_eq!(
         rw_bound_count2.load(std::sync::atomic::Ordering::Relaxed),
         0,
         "writable kv rw must never receive a blocking Bound while pinned (`NoStarveWriteArena`)"
+    );
+
+    let own = super::reclaim::reclaim_own(
+        std::slice::from_ref(&tx2),
+        &head,
+        &binding,
+        (&switch_host, &config),
+        (gpu, u64::from(KV_UNITS) * UNIT_BYTES),
+    )
+    .unwrap();
+    assert_eq!(own, super::reclaim::Reclaimed::Exhausted);
+    drop(tx2);
+    handler2.join().unwrap();
+
+    assert_eq!(
+        ro_bound_count.load(std::sync::atomic::Ordering::Relaxed),
+        2,
+        "reclaim_own Stage 2 must bound both pinned retained kv ro regions once"
+    );
+    assert_eq!(
+        rw_bound_count2.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "writable kv rw must never receive a blocking Stage 2 Bound while pinned (`NoStarveWriteArena`)"
     );
 }
 
@@ -1303,6 +1330,7 @@ fn reclaim_returns_peer_borrowed_handles_before_detaching_kv_ro_and_passes_bound
         &head,
         &binding,
         &switch_host,
+        &testkit::serving::launch().engine_config,
         gpu,
         u64::from(SEGMENT_UNITS) * UNIT_BYTES,
     )
@@ -1344,6 +1372,7 @@ fn reclaim_returns_peer_borrowed_handles_before_detaching_kv_ro_and_passes_bound
         &head,
         &binding,
         &switch_host,
+        &testkit::serving::launch().engine_config,
         gpu,
         u64::from(2 * SEGMENT_UNITS) * UNIT_BYTES,
     )
@@ -1604,7 +1633,16 @@ fn reclaim_ignores_foreign_gpu_without_reporting_exhausted_while_reporting_owned
 
     // 1. Invoking reclaim on this `gpu_owned`-only engine for `gpu_foreign` must be a clean no-op:
     //    `target_foreign` stays queued and no `ReclaimGpuInfo`/`ReportReclaimed` is issued.
-    super::reclaim::reclaim_gpu(&[], &head, &binding, &switch_host, gpu_foreign, 200).unwrap();
+    super::reclaim::reclaim_gpu(
+        &[],
+        &head,
+        &binding,
+        &switch_host,
+        &testkit::serving::launch().engine_config,
+        gpu_foreign,
+        200,
+    )
+    .unwrap();
     assert!(
         !target_foreign.is_finished(),
         "foreign GPU reclaim must not report exhausted or abort sibling epoch-2 admission"
@@ -1635,7 +1673,16 @@ fn reclaim_ignores_foreign_gpu_without_reporting_exhausted_while_reporting_owned
         )
     });
     std::thread::sleep(Duration::from_millis(50));
-    super::reclaim::reclaim_gpu(&[], &head, &binding, &switch_host, gpu_owned, 200).unwrap();
+    super::reclaim::reclaim_gpu(
+        &[],
+        &head,
+        &binding,
+        &switch_host,
+        &testkit::serving::launch().engine_config,
+        gpu_owned,
+        200,
+    )
+    .unwrap();
 
     // Release foreign_worker so `target_foreign` finishes cleanly and confirm `peer_thread` saw
     // `ReclaimGpuInfo(gpu_owned)` and `ReportReclaimed(gpu_owned, true)` and never `gpu_foreign`.
@@ -1685,8 +1732,6 @@ fn reclaim_ignores_foreign_gpu_without_reporting_exhausted_while_reporting_owned
 /// exact shortfall instead of asking the head again while decode goes on.
 #[test]
 fn reclaim_defers_without_bounding_writable_peer_when_running_reach_covers_borrowed_handles() {
-    use std::time::{Duration, Instant};
-
     use hlse_core::dual_pool::{
         DualPool, DualPoolInput, MigrateDir, RetireKind, SlotHandle, Subregion,
     };
@@ -1928,22 +1973,17 @@ fn reclaim_defers_without_bounding_writable_peer_when_running_reach_covers_borro
     });
 
     let switch_host = Mutex::new(super::reclaim::ReclaimState::default());
-    let started = Instant::now();
     super::reclaim::reclaim_gpu(
         std::slice::from_ref(&tx),
         &head,
         &binding,
         &switch_host,
+        &config,
         gpu,
         u64::from(2 * SEGMENT_UNITS) * UNIT_BYTES,
     )
     .unwrap();
-    let elapsed = started.elapsed();
 
-    assert!(
-        elapsed < Duration::from_secs(2),
-        "reclaim stalled for {elapsed:?} instead of deferring promptly without Pass 2 wait"
-    );
     assert!(
         bound_log.lock().unwrap().is_empty(),
         "must not issue Message::Bound on writable kv_rw below running_reach, got {:?}",
@@ -2398,6 +2438,7 @@ fn reclaim_clears_buried_peer_borrowed_handles_in_one_pass_and_restores_writable
         &head,
         &binding,
         &switch_host,
+        &testkit::serving::launch().engine_config,
         gpu,
         u64::from(2 * SEGMENT_UNITS) * UNIT_BYTES,
     )
@@ -2860,6 +2901,7 @@ fn switch_reclaim_rehomes_live_borrowed_handles_under_single_session_without_sta
         &head,
         &binding,
         &switch_host,
+        &testkit::serving::launch().engine_config,
         gpu,
         u64::from(SEGMENT_UNITS) * UNIT_BYTES,
     )

@@ -34,9 +34,8 @@ use super::replay::{
     select_fitting_batch, shrink_prefix_caps, shrink_row_counts, trim_row_to_cap,
 };
 use super::worker::{
-    HostGpuCandidate, PlacementPlan, ReplaySide, calibrate, choose_sanitizer_devices,
-    evaluate_candidate_tally, merge_calibration_baselines, project_forced_for_half,
-    reserve_outside, resolve_publish_baseline, run_replay_steps, tally_against_predecessor,
+    ReplaySide, calibrate, evaluate_candidate_tally, merge_calibration_baselines,
+    project_forced_for_half, resolve_publish_baseline, run_replay_steps, tally_against_predecessor,
 };
 use super::*;
 
@@ -70,6 +69,14 @@ fn sample_row(
         kind,
         has_multimodal: false,
     }
+}
+
+/// `rows` ordered by request, so two selections of the same rows compare equal whatever order a
+/// replay lays them out in.
+fn rows_by_request(rows: &[ReplayRow]) -> Vec<ReplayRow> {
+    let mut rows = rows.to_vec();
+    rows.sort_by_key(|row| row.request_id);
+    rows
 }
 
 fn sample_multi_row_batch(seq: u64, count: usize) -> ReplayBatch {
@@ -264,6 +271,8 @@ impl ReplaySide for SimulatedModel {
             futures: Vec::new(),
             lengths: Vec::new(),
             scored: step.scored,
+            places: Vec::new(),
+            inputs: Vec::new(),
         }))
     }
 
@@ -413,7 +422,8 @@ fn calibrated_plan_multi_row_and_single_row_warmup() {
 
     // Multi-row B = 4: full plan has 1 captured decode + D = 4 follow-up decodes (5 scored steps),
     // an interleaved bisection (even slots `[1, 3]` against odd slots `[2, 4]`) and a contiguous
-    // bisection (the first two slots `[1, 2]` against the last two `[3, 4]`).
+    // bisection (the first two slots against the last two), whose halves run their rows in
+    // descending order so the first row of the batch also runs second.
     let batch = sample_multi_row_batch(7, 4);
     let plan = CalibratedPlan::build(&batch, &shape, 16).expect("build B=4 calibrated plan");
     assert_eq!(plan.full.slots, 4);
@@ -439,28 +449,37 @@ fn calibrated_plan_multi_row_and_single_row_warmup() {
             ),
             (
                 BisectionKind::RowBit { bit: 1 },
-                vec![vec![1, 2], vec![3, 4]],
+                vec![vec![2, 1], vec![4, 3]],
             ),
         ]
     );
     assert_eq!(plan.full.scored_step_count(), 1 + FOLLOWUP_DECODE_STEPS);
 
-    // Three row indices take two bits: the last row is alone on the set side of the high bit.
-    let odd = CalibratedPlan::build(&sample_multi_row_batch(9, 3), &shape, 16).unwrap();
+    // Three row indices take two bits: the last row is alone on the set side of the high bit. (A
+    // deployment whose decode steps run three rows replays the three real rows as they are.)
+    let odd = CalibratedPlan::build(&sample_multi_row_batch(9, 3), &test_shape(3), 16).unwrap();
     assert_eq!(
         halves_of(&odd),
         vec![
             (BisectionKind::RowBit { bit: 0 }, vec![vec![1, 3], vec![2]]),
-            (BisectionKind::RowBit { bit: 1 }, vec![vec![1, 2], vec![3]]),
+            (BisectionKind::RowBit { bit: 1 }, vec![vec![2, 1], vec![3]]),
         ]
     );
 
     // Two row indices take one bit, so a two-row batch has a single bisection.
-    let pair = CalibratedPlan::build(&sample_multi_row_batch(10, 2), &shape, 16).unwrap();
+    let pair = CalibratedPlan::build(&sample_multi_row_batch(10, 2), &test_shape(2), 16).unwrap();
     assert_eq!(
         halves_of(&pair),
         vec![(BisectionKind::RowBit { bit: 0 }, vec![vec![1], vec![2]])]
     );
+
+    // Where decode steps run four rows or more, fewer real rows are placed again in four rows,
+    // the width the bound is designed for, and divided as a four-row batch is.
+    for real in 1..=3 {
+        let placed = CalibratedPlan::build(&sample_multi_row_batch(11, real), &shape, 16).unwrap();
+        assert_eq!((placed.real_rows(), placed.batch.rows.len()), (real, 4));
+        assert_eq!(halves_of(&placed), halves_of(&plan), "{real} real rows");
+    }
 
     // Verify `candidate_buckets` covers every bucket across all halved shrink sizes.
     let (all, max_slots) = candidate_buckets(&[batch], &shape, 16).unwrap();
@@ -469,7 +488,8 @@ fn calibrated_plan_multi_row_and_single_row_warmup() {
         assert!(all.contains(bucket));
     }
 
-    // Single-row B = 1 warmup: splits real prefill tokens T/2 + T/2 without synthetic fallback.
+    // Single-row B = 1 warmup on a deployment whose decode steps run one row: splits real prefill
+    // tokens T/2 + T/2 without synthetic fallback.
     let warmup = ReplayBatch {
         seq: 8,
         rows: vec![sample_row(
@@ -480,7 +500,7 @@ fn calibrated_plan_multi_row_and_single_row_warmup() {
             ReplayKind::Prefill,
         )],
     };
-    let single_plan = CalibratedPlan::build(&warmup, &shape, 16).expect("build B=1 plan");
+    let single_plan = CalibratedPlan::build(&warmup, &test_shape(1), 16).expect("build B=1 plan");
     assert_eq!(single_plan.full.slots, 1);
     assert_eq!(
         halves_of(&single_plan),
@@ -514,7 +534,7 @@ fn poison_word_is_quiet_nan_never_zero_and_layout_guards_every_active_block() {
     assert_ne!(POISON_WORD, 0);
 
     let layout = test_cache_layout(16, 2);
-    let placed = build_poison_layout(&layout, &[2, 2], None);
+    let placed = build_poison_layout(&layout, &[2, 2]);
     assert!(!placed.active_ranges.is_empty());
     assert!(!placed.bystander_ranges.is_empty());
 
@@ -531,12 +551,6 @@ fn poison_word_is_quiet_nan_never_zero_and_layout_guards_every_active_block() {
             );
         }
     }
-
-    // Compact mode falls back cleanly when arena budget is tight while preserving leading/trailing
-    // bystander guards.
-    let compact = build_poison_layout(&layout, &[2, 2], Some(placed.total_bytes - 1));
-    assert!(!compact.bystander_ranges.is_empty());
-    assert!(compact.total_bytes <= placed.total_bytes);
 }
 
 #[test]
@@ -742,7 +756,6 @@ fn row_jsd_properties_and_settings_validation() {
     let defaults = SanitizerConfig::default();
     assert!(defaults.enabled);
     assert_eq!(defaults.timeout, Duration::from_secs(300));
-    assert_eq!(defaults.memory_limit, 2 * 1024 * 1024 * 1024);
     assert_eq!(defaults.replay_tokens.get(), 8192);
     assert!((defaults.tolerance - 2.0).abs() < 1e-12);
     defaults.validate().unwrap();
@@ -754,10 +767,6 @@ fn row_jsd_properties_and_settings_validation() {
     let mut bad_nan = defaults;
     bad_nan.tolerance = f64::NAN;
     assert!(bad_nan.validate().is_err());
-
-    let mut bad_mem = defaults;
-    bad_mem.memory_limit = 0;
-    assert!(bad_mem.validate().is_err());
 
     let mut bad_timeout = defaults;
     bad_timeout.timeout = Duration::ZERO;
@@ -867,93 +876,38 @@ fn device_storage_enforces_sanitizer_outside_bound_and_clears_on_disconnect() {
 }
 
 #[test]
-fn select_fitting_batch_shrinks_rows_strictly_within_exact_kv_budget() {
-    // Use realistic layer/page sizes so 2 rows take multiple `MAX_ALIGN` units and 4/8 rows
-    // strictly exceed `budget_for_two`.
+fn select_fitting_batch_takes_the_widest_form_within_the_replay_tokens() {
     let layout = test_cache_layout(64, 64);
+    let page = layout.positions;
     let shape = test_shape(8);
     let batch = sample_multi_row_batch(9, 8);
+    let limits = |max_replay_tokens: usize| BatchLimits {
+        max_replay_tokens,
+        prefer_verbatim: false,
+    };
 
-    // Compute exact compact bytes needed for 2 rows vs 4 rows.
-    let unit = crate::storage::pool::layout::MAX_ALIGN;
-    let two_rows_compact = build_poison_layout(&layout, &[2, 2], Some(0)).total_bytes;
-    let four_rows_compact = build_poison_layout(&layout, &[2; 4], Some(0)).total_bytes;
-    let budget_for_two = two_rows_compact.div_ceil(unit) * unit;
-    assert!(
-        four_rows_compact > budget_for_two,
-        "4 rows ({four_rows_compact}) must exceed 2-row aligned budget ({budget_for_two})"
-    );
+    // No device memory budget narrows the content: every row the replay shapes serve is taken.
+    let widest = select_fitting_batch(std::slice::from_ref(&batch), &shape, page, limits(8192))
+        .expect("the whole batch fits the replay tokens");
+    assert_eq!(widest.rows.len(), 8);
 
-    let chosen = select_fitting_batch(
+    // A replay token budget of four rows' tokens narrows to four rows (`2 + 2`), verbatim.
+    let per_row = batch.rows[0].total_tokens();
+    assert!(batch.rows.iter().all(|row| row.total_tokens() == per_row));
+    let four = select_fitting_batch(
         std::slice::from_ref(&batch),
-        &layout,
         &shape,
-        BatchLimits {
-            max_replay_tokens: 8192,
-            max_rows_cap: None,
-            avail_bytes: budget_for_two,
-            prefer_verbatim: false,
-        },
-        |_, _| 0,
+        page,
+        limits(4 * per_row),
     )
-    .expect("2-row shrunk prefix must fit");
-    assert_eq!(chosen.rows.len(), 2);
+    .expect("four rows fit four rows' tokens");
+    // The four rows are a verbatim prefix of the order a plan replays the batch in.
+    assert_eq!(four.rows.len(), 4);
+    let whole = CalibratedPlan::build(&batch, &shape, page).unwrap();
+    assert!(is_verbatim_row_prefix(&four, &whole.batch));
 
-    // `max_rows_cap` strictly narrows along the pre-profiled halving schedule during
-    // reclaim-and-retry after first-forward driver initialization.
-    let capped = select_fitting_batch(
-        std::slice::from_ref(&batch),
-        &layout,
-        &shape,
-        BatchLimits {
-            max_replay_tokens: 8192,
-            max_rows_cap: Some(7),
-            avail_bytes: u64::MAX,
-            prefer_verbatim: false,
-        },
-        |_, _| 0,
-    )
-    .expect("capped prefix must fit");
-    assert_eq!(capped.rows.len(), 4);
-
-    // Fixed KV + per-bucket activation overhead narrows rows further when needed.
-    let one_row_compact =
-        crate::process::sanitizer::poison::build_poison_layout(&layout, &[2], Some(0)).total_bytes;
-    let budget_for_one = one_row_compact.div_ceil(unit) * unit;
-    let narrowed = select_fitting_batch(
-        std::slice::from_ref(&batch),
-        &layout,
-        &shape,
-        BatchLimits {
-            max_replay_tokens: 8192,
-            max_rows_cap: None,
-            avail_bytes: budget_for_one + 100_000,
-            prefer_verbatim: false,
-        },
-        |slots, buckets| {
-            assert!(!buckets.is_empty());
-            if slots > 2 { 10_000_000_000 } else { 100_000 }
-        },
-    )
-    .expect("1-row prefix must fit when fixed overhead scales with slots");
-    assert_eq!(narrowed.rows.len(), 1);
-
-    // Budget smaller than even 1 row returns `None` (never exceeds `memory_limit`).
-    assert!(
-        select_fitting_batch(
-            &[batch],
-            &layout,
-            &shape,
-            BatchLimits {
-                max_replay_tokens: 8192,
-                max_rows_cap: None,
-                avail_bytes: 1024,
-                prefer_verbatim: false,
-            },
-            |_, _| 0,
-        )
-        .is_none()
-    );
+    // A budget below one row's tokens selects nothing.
+    assert!(select_fitting_batch(&[batch], &shape, page, limits(per_row - 1)).is_none());
 
     // Descending power-of-two shrink schedule preserves `upper` and every power of two below it,
     // ensuring narrowing from 5..=7 rows hits 4 (`2 + 2`) rather than dropping straight to 2.
@@ -964,29 +918,15 @@ fn select_fitting_batch_shrinks_rows_strictly_within_exact_kv_budget() {
     assert_eq!(shrink_row_counts(3), vec![3, 2, 1]);
     assert_eq!(shrink_row_counts(1), vec![1]);
 
-    // Regression: when a 5-row batch exceeds `memory_limit` during first-forward cuBLASLt init and
-    // retries with `max_rows_cap = Some(4)`, it narrows to 4 rows (`2 + 2`) instead of skipping 4
-    // and falling back to a 2-row batch (`1 + 1`).
+    // The widest batch wins over a narrower one.
     let five_row = sample_multi_row_batch(10, 5);
     let two_row = sample_multi_row_batch(11, 2);
-    let retried = select_fitting_batch(
-        &[two_row, five_row],
-        &layout,
-        &shape,
-        BatchLimits {
-            max_replay_tokens: 8192,
-            max_rows_cap: Some(4),
-            avail_bytes: u64::MAX,
-            prefer_verbatim: false,
-        },
-        |_, _| 0,
-    )
-    .expect("4-row prefix of 5-row batch must be selected");
-    assert_eq!(retried.seq, 10);
-    assert_eq!(retried.rows.len(), 4);
+    let wider = select_fitting_batch(&[two_row, five_row], &shape, page, limits(8192))
+        .expect("the five-row batch fits");
+    assert_eq!(wider.seq, 10);
+    assert_eq!(wider.rows.len(), 5);
 
-    // At equal fitting row count `k = 4`, prefer the real batch with smaller exact GPU footprint
-    // and fewer tokens so cross-layout successors retain headroom to match `batch_digest`.
+    // At an equal row count `k = 4`, the batch of fewer tokens wins.
     let long_four = ReplayBatch {
         seq: 20,
         rows: (0..4)
@@ -997,30 +937,21 @@ fn select_fitting_batch_shrinks_rows_strictly_within_exact_kv_budget() {
             .collect(),
     };
     let short_four = sample_multi_row_batch(21, 4);
-    let compact_tie = select_fitting_batch(
-        &[long_four, short_four],
-        &layout,
-        &shape,
-        BatchLimits {
-            max_replay_tokens: 8192,
-            max_rows_cap: None,
-            avail_bytes: u64::MAX,
-            prefer_verbatim: false,
-        },
-        |_, _| 0,
-    )
-    .expect("compact 4-row batch must win tie against larger 4-row batch");
-    assert_eq!(compact_tie.seq, 21);
-    assert_eq!(compact_tie.rows.len(), 4);
+    let lighter = select_fitting_batch(&[long_four, short_four], &shape, page, limits(8192))
+        .expect("both four-row batches fit");
+    assert_eq!(lighter.seq, 21);
+    assert_eq!(lighter.rows.len(), 4);
 }
 
 #[test]
 fn half_batches_preserve_original_poison_pool_slots_for_asymmetric_lengths() {
+    // A deployment whose decode steps run two rows replays the two real rows as they are, without
+    // placing them again to reach the design width.
     let shape = ReplayShape {
         max_model_len: 4096,
         prefill: std::borrow::Cow::Borrowed("prefill"),
         decode: std::borrow::Cow::Borrowed("decode"),
-        decode_rows: 4,
+        decode_rows: 2,
         drafts: 3,
         max_prefill_chunk: 512,
         vocabulary: 1024,
@@ -1111,7 +1042,7 @@ fn verify_fails_fast_when_no_real_batches_exist_and_close_fences_spawn() {
     // Empty batches fail fast instead of blocking for `sanitizer.timeout`.
     let began = Instant::now();
     let err = sandbox
-        .verify(1, gen0.clone(), Vec::new())
+        .verify(1, gen0.clone(), Vec::new(), None)
         .expect_err("empty batches must fail fast");
     assert!(
         err.to_string().contains("zero real batches"),
@@ -1126,7 +1057,7 @@ fn verify_fails_fast_when_no_real_batches_exist_and_close_fences_spawn() {
     sandbox.close();
     assert!(service::lock(&sandbox.core).closing);
     let err = sandbox
-        .verify(2, gen0, Vec::new())
+        .verify(2, gen0, Vec::new(), None)
         .expect_err("closed sanitizer must refuse new verification runs");
     assert!(
         err.to_string().contains("cannot start"),
@@ -1213,6 +1144,7 @@ fn published_identity_detects_checkpoint_format_batch_and_layout_changes() {
         build_digest: [7; 32],
         kernel_digest: [11; 32],
         options_digest: [22; 32],
+        speculative: None,
     };
     assert!(base.uncompared(&base, 1).is_none());
     assert!(base.reordered(&base, 1).is_none());
@@ -1262,6 +1194,7 @@ fn compact_binary_reference_round_trips_and_rejects_corrupt_frames() {
         build_digest: [5; 32],
         kernel_digest: [3; 32],
         options_digest: [4; 32],
+        speculative: None,
     };
     let calibration = CalibrationBaseline {
         eps_nat_max: 0.004982,
@@ -1279,6 +1212,8 @@ fn compact_binary_reference_round_trips_and_rejects_corrupt_frames() {
                 futures: Vec::new(),
                 lengths: Vec::new(),
                 scored: false,
+                places: Vec::new(),
+                inputs: Vec::new(),
             },
             StepOutputs {
                 rows: 4,
@@ -1287,6 +1222,8 @@ fn compact_binary_reference_round_trips_and_rejects_corrupt_frames() {
                 futures: vec![vec![5, 9], vec![6, 10]],
                 lengths: vec![12, 13],
                 scored: true,
+                places: Vec::new(),
+                inputs: Vec::new(),
             },
         ],
     };
@@ -1350,6 +1287,7 @@ fn same_logits_epoch_chain_preserves_each_epochs_reference_after_retirement() {
         build_digest: [0; 32],
         kernel_digest: [0; 32],
         options_digest: [0; 32],
+        speculative: None,
     };
     let calibration = CalibrationBaseline {
         eps_nat_max: 0.002,
@@ -1366,6 +1304,8 @@ fn same_logits_epoch_chain_preserves_each_epochs_reference_after_retirement() {
             futures: Vec::new(),
             lengths: Vec::new(),
             scored: true,
+            places: Vec::new(),
+            inputs: Vec::new(),
         }],
     };
 
@@ -1442,6 +1382,7 @@ fn multi_replica_same_and_cross_epoch_reads_preserve_published_reference() {
         build_digest: [0; 32],
         kernel_digest: [0; 32],
         options_digest: [0; 32],
+        speculative: None,
     };
     let calibration = CalibrationBaseline {
         eps_nat_max: 0.004,
@@ -1458,6 +1399,8 @@ fn multi_replica_same_and_cross_epoch_reads_preserve_published_reference() {
             futures: Vec::new(),
             lengths: Vec::new(),
             scored: true,
+            places: Vec::new(),
+            inputs: Vec::new(),
         }],
     };
 
@@ -1569,6 +1512,8 @@ fn needs_forced_rerun_skips_second_pass_only_when_feeding_steps_match() {
                     futures: Vec::new(),
                     lengths: Vec::new(),
                     scored: step.scored,
+                    places: Vec::new(),
+                    inputs: Vec::new(),
                 }
             })
             .collect();
@@ -1618,6 +1563,8 @@ fn parallel_gate_tally_and_agreement_match_sequential_on_large_vocab() {
                         futures: Vec::new(),
                         lengths: Vec::new(),
                         scored: false,
+                        places: Vec::new(),
+                        inputs: Vec::new(),
                     };
                 }
                 let mut logits = Vec::with_capacity(rows * vocab);
@@ -1651,6 +1598,8 @@ fn parallel_gate_tally_and_agreement_match_sequential_on_large_vocab() {
                     futures: Vec::new(),
                     lengths: Vec::new(),
                     scored: true,
+                    places: Vec::new(),
+                    inputs: Vec::new(),
                 }
             })
             .collect();
@@ -1817,7 +1766,6 @@ fn pre_resolved_toolchain_roundtrip_rebuilds_exact_identities() {
 
 #[test]
 fn select_fitting_batch_trims_long_prefix_before_halving_row_count() {
-    let layout = test_cache_layout(64, 64);
     let shape = ReplayShape {
         max_model_len: 2048,
         prefill: std::borrow::Cow::Borrowed("prefill"),
@@ -1843,17 +1791,14 @@ fn select_fitting_batch_trims_long_prefix_before_halving_row_count() {
         sample_row(req_id, &prefix, &step, &followup, ReplayKind::Decode)
     };
 
-    // Regression for live TP4 -> TP2 under 2 GiB: a 4-row x 507-token batch whose verbatim KV
-    // pages exceed the budget, while 4 rows x 256 tokens fit strictly within budget.
+    // A 4-row x 507-token batch whose verbatim tokens exceed the replay token budget, while
+    // 4 rows x 256 prefix tokens fit within it exactly.
     let long_batch = ReplayBatch {
         seq: 66310,
         rows: (1..=4).map(|id| make_long_decode_row(id, 507)).collect(),
     };
     assert_eq!(shrink_prefix_caps(507, 64), vec![256, 128, 64]);
     assert!(shrink_prefix_caps(64, 64).is_empty());
-
-    let unit = crate::storage::pool::layout::MAX_ALIGN;
-    let plan_4x507 = CalibratedPlan::build(&long_batch, &shape, 64).unwrap();
     let trimmed_4x256 = ReplayBatch {
         seq: long_batch.seq,
         rows: long_batch
@@ -1862,54 +1807,43 @@ fn select_fitting_batch_trims_long_prefix_before_halving_row_count() {
             .map(|row| trim_row_to_cap(row, 256))
             .collect(),
     };
-    let plan_4x256 = CalibratedPlan::build(&trimmed_4x256, &shape, 64).unwrap();
-    let bytes_4x507 = build_poison_layout(&layout, &plan_4x507.full.pages, Some(0))
-        .total_bytes
-        .div_ceil(unit)
-        * unit;
-    let bytes_4x256 = build_poison_layout(&layout, &plan_4x256.full.pages, Some(0))
-        .total_bytes
-        .div_ceil(unit)
-        * unit;
-    assert!(
-        bytes_4x507 > bytes_4x256,
-        "4x507 ({bytes_4x507}) must strictly exceed 4x256 ({bytes_4x256})"
-    );
+    let tokens_4x256 = trimmed_4x256.total_tokens();
+    assert!(long_batch.total_tokens() > tokens_4x256);
+    let limits = |max_replay_tokens: usize, prefer_verbatim: bool| BatchLimits {
+        max_replay_tokens,
+        prefer_verbatim,
+    };
 
-    // 1. When 4x507 fits verbatim, verbatim batch is returned untouched (exact `batch_digest`).
+    // 1. When 4x507 fits verbatim, the batch's rows are returned untouched.
     let verbatim = select_fitting_batch(
         std::slice::from_ref(&long_batch),
-        &layout,
         &shape,
-        BatchLimits {
-            max_replay_tokens: 8192,
-            max_rows_cap: None,
-            avail_bytes: bytes_4x507,
-            prefer_verbatim: false,
-        },
-        |_, _| 0,
+        64,
+        limits(8192, false),
     )
     .expect("verbatim 4x507 must fit");
-    assert_eq!(batch_digest(&verbatim), batch_digest(&long_batch));
+    assert_eq!(
+        rows_by_request(&verbatim.rows),
+        rows_by_request(&long_batch.rows)
+    );
 
-    // 2. Under tighter budget (`bytes_4x256 < bytes_4x507`), `select_fitting_batch` with
-    //    `prefer_verbatim = false` preserves all 4 rows (`B = 4 -> B/2 = 2`) by trimming
-    //    contiguous position-0 real tokens instead of degrading `B` to 2.
+    // 2. Under a token budget of 4x256, `select_fitting_batch` with `prefer_verbatim = false`
+    //    preserves all 4 rows (`B = 4 -> B/2 = 2`) by trimming contiguous real tokens instead of
+    //    degrading `B` to 2.
     let preserved_b4 = select_fitting_batch(
         std::slice::from_ref(&long_batch),
-        &layout,
         &shape,
-        BatchLimits {
-            max_replay_tokens: 8192,
-            max_rows_cap: None,
-            avail_bytes: bytes_4x256,
-            prefer_verbatim: false,
-        },
-        |_, _| 0,
+        64,
+        limits(tokens_4x256, false),
     )
     .expect("prefix-trimmed 4-row batch must fit");
     assert_eq!(preserved_b4.rows.len(), 4);
-    for (orig, trimmed) in long_batch.rows.iter().zip(&preserved_b4.rows) {
+    for trimmed in &preserved_b4.rows {
+        let orig = long_batch
+            .rows
+            .iter()
+            .find(|row| row.request_id == trimmed.request_id)
+            .expect("a trimmed row of the batch");
         assert_eq!(trimmed.prefix_tokens.len(), 256);
         assert_eq!(trimmed.step_tokens, orig.step_tokens);
         assert_eq!(trimmed.followup_tokens, orig.followup_tokens);
@@ -1932,27 +1866,30 @@ fn select_fitting_batch_trims_long_prefix_before_halving_row_count() {
         assert_eq!(trimmed_stream.as_slice(), &orig_stream[tail_start..]);
     }
 
-    // 2b. Under the exact same tight budget with `prefer_verbatim = true` (cross-epoch succession
-    //     comparing against a predecessor's published `GoldenRef`), narrowing to 2 verbatim rows
-    //     strictly beats trimming 4 rows so `is_verbatim_row_prefix` stays true and `NumericGate`
-    //     comparison is preserved instead of forcing `Uncompared("rebuilding GoldenRef")`.
-    let succession_verbatim = select_fitting_batch(
-        std::slice::from_ref(&long_batch),
-        &layout,
+    // 2b. Under the exact same budget with `prefer_verbatim = true` (cross-epoch succession
+    //     comparing against a predecessor's published `GoldenRef`), a verbatim row prefix would
+    //     beat trimming, but a prefix of fewer than four real rows is still replayed in four
+    //     placed rows: two verbatim rows placed twice take as many tokens as all four, which the
+    //     budget does not hold. The succession therefore takes the four trimmed rows, as the first
+    //     calibration does. The successor selects from the batch its predecessor published, which
+    //     a plan lays out in the canonical order of its rows.
+    let published = CalibratedPlan::build(&long_batch, &shape, 64)
+        .unwrap()
+        .batch;
+    let succession = select_fitting_batch(
+        std::slice::from_ref(&published),
         &shape,
-        BatchLimits {
-            max_replay_tokens: 8192,
-            max_rows_cap: None,
-            avail_bytes: bytes_4x256,
-            prefer_verbatim: true,
-        },
-        |_, _| 0,
+        64,
+        limits(tokens_4x256, true),
     )
-    .expect("verbatim 2-row prefix must fit under succession budget");
-    assert_eq!(succession_verbatim.rows.len(), 2);
+    .expect("the trimmed four rows fit the succession budget");
+    assert_eq!(succession.rows.len(), 4);
     assert!(
-        is_verbatim_row_prefix(&succession_verbatim, &long_batch),
-        "succession selection must preserve verbatim row prefix over token trimming"
+        succession
+            .rows
+            .iter()
+            .all(|row| row.prefix_tokens.len() == 256),
+        "no verbatim prefix fits once placed at the design width, so the rows are trimmed"
     );
 
     // Every bucket required by the trimmed 4-row plan must be covered by `candidate_buckets`.
@@ -1967,47 +1904,26 @@ fn select_fitting_batch_trims_long_prefix_before_halving_row_count() {
         );
     }
 
-    // 3. When slot-scaled fixed overhead prevents even 4x64, falls back cleanly to 2 rows.
-    let fallback_b2 = select_fitting_batch(
-        std::slice::from_ref(&long_batch),
-        &layout,
-        &shape,
-        BatchLimits {
-            max_replay_tokens: 8192,
-            max_rows_cap: None,
-            avail_bytes: bytes_4x507,
-            prefer_verbatim: false,
-        },
-        |slots, _| if slots > 3 { bytes_4x507 + 1 } else { 0 },
-    )
-    .expect("must fall back to 2 rows when 5 slots exceed fixed budget");
-    assert_eq!(fallback_b2.rows.len(), 2);
-
-    // 4. Multi-batch tie at equal `k = 4`: verbatim batch beats a trimmed batch.
+    // 3. Multi-batch tie at equal `k = 4`: verbatim batch beats a trimmed batch.
     let short_verbatim = ReplayBatch {
         seq: 66311,
         rows: (1..=4).map(|id| make_long_decode_row(id, 200)).collect(),
     };
+    assert!(short_verbatim.total_tokens() <= tokens_4x256);
     let prefer_verbatim = select_fitting_batch(
         &[long_batch, short_verbatim.clone()],
-        &layout,
         &shape,
-        BatchLimits {
-            max_replay_tokens: 8192,
-            max_rows_cap: None,
-            avail_bytes: bytes_4x256,
-            prefer_verbatim: false,
-        },
-        |_, _| 0,
+        64,
+        limits(tokens_4x256, false),
     )
     .expect("verbatim 4-row batch must fit");
     assert_eq!(prefer_verbatim.seq, short_verbatim.seq);
     assert_eq!(
-        batch_digest(&prefer_verbatim),
-        batch_digest(&short_verbatim)
+        rows_by_request(&prefer_verbatim.rows),
+        rows_by_request(&short_verbatim.rows)
     );
 
-    // 5. Prefill rows keep their contiguous trailing window (preserving the prompt's trailing
+    // 4. Prefill rows keep their contiguous trailing window (preserving the prompt's trailing
     // question and chat turn boundary) and verbatim follow-up tokens.
     let prefill_row = sample_row(
         99,
@@ -2118,6 +2034,8 @@ fn publish_calibration_never_emits_zero_baseline_and_reuses_existing_calibrated_
             d_mean,
             eps_nat_max: cal.eps_nat_max,
             eps_nat_mean: cal.eps_nat_mean,
+            calibration_requests: cal.requests,
+            calibration_placements: cal.placements,
             max_bound: (DEFAULT_SANITIZER_TOLERANCE * cal.eps_nat_max.max(EPS_MIN_NATS))
                 .min(CATASTROPHIC_JS_CAP),
             mean_bound: (DEFAULT_SANITIZER_TOLERANCE * cal.eps_nat_mean.max(EPS_MIN_NATS))
@@ -2150,117 +2068,6 @@ fn publish_calibration_never_emits_zero_baseline_and_reuses_existing_calibrated_
 }
 
 #[test]
-fn offline_diagnostic_bytes_fit_within_budget_via_compact_poison_guards() {
-    use super::worker::observed_open_overhead;
-
-    let layout = test_cache_layout(64, 64);
-    let shape = ReplayShape {
-        max_model_len: 2048,
-        prefill: std::borrow::Cow::Borrowed("prefill"),
-        decode: std::borrow::Cow::Borrowed("decode"),
-        decode_rows: 16,
-        drafts: 0,
-        max_prefill_chunk: 512,
-        vocabulary: 32,
-        expert_union: false,
-        serving_buckets: Vec::new(),
-    };
-
-    // 16-row short real prefill batch reproducing TP1 under 2 GiB where dense per-slot bystander
-    // guards leave less than the exact profiled diagnostic peak (`74 MiB`).
-    let batch = ReplayBatch {
-        seq: 1585,
-        rows: (1..=16)
-            .map(|id| {
-                let len = 15 + ((id as usize) % 7);
-                let toks: Vec<u32> = (0..len)
-                    .map(|p| ((p as u32 + id as u32) % 30) + 1)
-                    .collect();
-                sample_row(id, &[], &toks, &[1, 2, 3, 4], ReplayKind::Prefill)
-            })
-            .collect(),
-    };
-    let plan = CalibratedPlan::build(&batch, &shape, 64).unwrap();
-    let dense = build_poison_layout(&layout, &plan.full.pages, None);
-    let compact = build_poison_layout(&layout, &plan.full.pages, Some(0));
-    assert!(
-        dense.total_bytes > compact.total_bytes,
-        "dense guards ({}) must exceed compact guards ({})",
-        dense.total_bytes,
-        compact.total_bytes
-    );
-
-    let unit = crate::storage::pool::layout::MAX_ALIGN;
-    let dense_aligned = dense.total_bytes.div_ceil(unit) * unit;
-    let compact_aligned = compact.total_bytes.div_ceil(unit) * unit;
-    let fixed_plus_region = 116_000_000_u64;
-    let diag_bytes = 77_594_624_u64; // 74 MiB exact VMM-rounded diagnostic peak
-
-    // 1. When `non_arena` includes exact `diag_bytes`, a tight available budget that fits
-    //    `fixed_plus_region + dense_aligned` (but NOT `+ diag_bytes`) preserves all 16 rows and
-    //    automatically switches `PoisonPool` from dense to compact guards so diagnostic scratch
-    //    stays strictly inside the limit.
-    let tight_avail = fixed_plus_region + dense_aligned + diag_bytes - (10 << 20);
-    let selected = select_fitting_batch(
-        std::slice::from_ref(&batch),
-        &layout,
-        &shape,
-        BatchLimits {
-            max_replay_tokens: 8192,
-            max_rows_cap: None,
-            avail_bytes: tight_avail,
-            prefer_verbatim: false,
-        },
-        |_, _| fixed_plus_region + diag_bytes,
-    )
-    .expect("16-row batch must fit with compact PoisonPool guards plus diagnostic scratch");
-    assert_eq!(selected.rows.len(), 16);
-    assert_eq!(batch_digest(&selected), batch_digest(&batch));
-
-    let arena_budget = tight_avail - (fixed_plus_region + diag_bytes);
-    let chosen_poison = build_poison_layout(&layout, &plan.full.pages, Some(arena_budget));
-    assert_eq!(chosen_poison.total_bytes, compact.total_bytes);
-    assert!(
-        fixed_plus_region + compact_aligned + diag_bytes <= tight_avail,
-        "compact PoisonPool plus exact diagnostic scratch must stay within budget"
-    );
-
-    // 2. When real post-`golden_full` NVML (`measured`) includes extra non-arena open overhead
-    //    (e.g. `24 MiB`) such that `measured + diag_bytes > limit`, `observed_open_overhead`
-    //    captures the exact delta so the reclaim-and-retry `next_avail - selected_non_arena` is
-    //    strictly `< prev_arena` and deterministically selects compact guards on retry.
-    let baseline = 832_569_344_u64;
-    let limit = baseline + fixed_plus_region + dense_aligned + diag_bytes + (14 << 20);
-    let extra_open = 24 << 20;
-    let measured_nvml = baseline + fixed_plus_region + dense_aligned + extra_open;
-    assert!(measured_nvml <= limit, "base forward alone fits limit");
-    assert!(
-        measured_nvml + diag_bytes > limit,
-        "base forward plus offline diagnostic exceeds limit by 10 MiB"
-    );
-
-    let overhead = observed_open_overhead(
-        measured_nvml,
-        dense.total_bytes,
-        baseline,
-        fixed_plus_region,
-    );
-    let next_avail = limit.saturating_sub(baseline.saturating_add(overhead));
-    let retry_arena_budget = next_avail.saturating_sub(fixed_plus_region + diag_bytes);
-    assert!(
-        retry_arena_budget < dense.total_bytes,
-        "retry arena budget ({retry_arena_budget}) must be strictly below dense ({})",
-        dense.total_bytes
-    );
-    let retry_poison = build_poison_layout(&layout, &plan.full.pages, Some(retry_arena_budget));
-    assert_eq!(retry_poison.total_bytes, compact.total_bytes);
-    assert!(
-        baseline + extra_open + fixed_plus_region + compact_aligned + diag_bytes <= limit,
-        "compact retry must leave full room for offline per-operator diagnostics"
-    );
-}
-
-#[test]
 fn multi_row_calibration_halves_bisect_rows_two_ways_and_split_prefill_chunks() {
     use super::replay::{SuiteOutputs, candidate_buckets};
 
@@ -2289,12 +2096,13 @@ fn multi_row_calibration_halves_bisect_rows_two_ways_and_split_prefill_chunks() 
     let plan = CalibratedPlan::build(&batch, &shape, 64).expect("build 8-row decode plan");
 
     // Eight row indices take three bits: the lowest parts even rows from odd ones, the highest
-    // the first four rows from the last four.
+    // the first four rows from the last four. The halves of the middle, odd bit run their rows
+    // in descending order.
     assert_eq!(plan.bisections.len(), 3);
     let (interleaved, contiguous) = (&plan.bisections[0], &plan.bisections[2]);
     assert_eq!(interleaved.kind, BisectionKind::RowBit { bit: 0 });
-    assert_eq!(plan.bisections[1].halves[0].active_slots, vec![1, 2, 5, 6]);
-    assert_eq!(plan.bisections[1].halves[1].active_slots, vec![3, 4, 7, 8]);
+    assert_eq!(plan.bisections[1].halves[0].active_slots, vec![6, 5, 2, 1]);
+    assert_eq!(plan.bisections[1].halves[1].active_slots, vec![8, 7, 4, 3]);
     assert_eq!(interleaved.halves[0].active_slots, vec![1, 3, 5, 7]);
     assert_eq!(interleaved.halves[1].active_slots, vec![2, 4, 6, 8]);
     assert_eq!(contiguous.kind, BisectionKind::RowBit { bit: 2 });
@@ -2367,6 +2175,8 @@ fn multi_row_calibration_halves_bisect_rows_two_ways_and_split_prefill_chunks() 
                             futures: Vec::new(),
                             lengths: Vec::new(),
                             scored: true,
+                            places: Vec::new(),
+                            inputs: Vec::new(),
                         }
                     })
                     .collect();
@@ -2428,9 +2238,9 @@ fn project_published_row_prefix_matches_narrowed_subset_and_detects_fault() {
     use super::replay::{ReplayPlan, SuiteOutputs, is_verbatim_row_prefix};
     use super::worker::project_published_row_prefix;
 
-    // Mirror `TP4 (4 rows) -> TP2 (2 rows)` where the successor keeps verbatim rows `0..2` under
-    // `sanitizer_config.memory_limit = 2GiB`: verify both non-speculative Decode and speculative
-    // (`width = 4`) Prefill+Verify plans.
+    // Mirror `TP4 (4 rows) -> TP2 (2 rows)` where the successor's replay shapes keep verbatim
+    // rows `0..2`: verify both non-speculative Decode and speculative (`width = 4`)
+    // Prefill+Verify plans.
     for speculate in [false, true] {
         let mut shape = test_shape(16);
         if speculate {
@@ -2542,6 +2352,8 @@ fn project_published_row_prefix_matches_narrowed_subset_and_detects_fault() {
                         futures,
                         lengths,
                         scored: true,
+                        places: Vec::new(),
+                        inputs: Vec::new(),
                     }
                 })
                 .collect();
@@ -2596,239 +2408,6 @@ fn project_published_row_prefix_matches_narrowed_subset_and_detects_fault() {
         assert!(
             project_published_row_prefix(&full_batch, &bad_pred, &target_plan, &shape, page)
                 .is_none()
-        );
-    }
-}
-
-/// A session selects its replay content within what its required storage leaves of
-/// `sanitizer_config.memory_limit`. Whatever room is left for the candidate's own storage, the
-/// content selected takes no more than the bytes that remain, and content is selected exactly
-/// while those bytes hold the smallest real batch, whose size the session states when they do
-/// not.
-#[test]
-fn replay_content_fits_what_the_candidate_room_leaves_down_to_the_smallest_real_batch() {
-    use super::poison::build_compact_poison_layout;
-    use super::replay::smallest_content_bytes;
-
-    let layout = test_cache_layout(64, 64);
-    let shape = ReplayShape {
-        max_model_len: 2048,
-        max_prefill_chunk: 512,
-        vocabulary: 32,
-        ..test_shape(8)
-    };
-    let batch = ReplayBatch {
-        seq: 7,
-        rows: (1_u64..=4)
-            .map(|id| {
-                let prefix: Vec<u32> = (0..507_u32).map(|pos| (pos + id as u32) % 30 + 1).collect();
-                sample_row(
-                    id,
-                    &prefix,
-                    &[1, 2, 3, 4],
-                    &[5, 6, 7, 8],
-                    ReplayKind::Decode,
-                )
-            })
-            .collect(),
-    };
-    let batches = std::slice::from_ref(&batch);
-
-    // The exact arena bytes a selected batch takes at its smallest; the test's ranks hold
-    // nothing else for a batch.
-    let unit = crate::storage::pool::layout::MAX_ALIGN;
-    let content_bytes = |selected: &ReplayBatch| -> u64 {
-        let plan = CalibratedPlan::build(selected, &shape, 64).unwrap();
-        build_compact_poison_layout(&layout, &plan.full.pages)
-            .total_bytes
-            .div_ceil(unit)
-            * unit
-    };
-    let select = |avail_bytes: u64| {
-        select_fitting_batch(
-            batches,
-            &layout,
-            &shape,
-            BatchLimits {
-                max_replay_tokens: 8192,
-                max_rows_cap: None,
-                avail_bytes,
-                prefer_verbatim: false,
-            },
-            |_, _| 0,
-        )
-    };
-
-    let smallest = smallest_content_bytes(batches, &layout, &shape, |_, _| 0)
-        .expect("the batch has a replayable row");
-    let whole = content_bytes(&batch);
-    assert!(
-        smallest < whole,
-        "a narrowed form is smaller than the whole batch"
-    );
-
-    // With no room left for a candidate the whole real batch is replayed verbatim.
-    let unnarrowed = select(whole).expect("the whole batch fits its own bytes");
-    assert_eq!(unnarrowed.rows, batch.rows);
-
-    // Every arena unit of room left for the candidate narrows what remains for the content.
-    for room in (0..=whole).step_by(unit as usize) {
-        let left = whole - room;
-        match select(left) {
-            Some(selected) => {
-                assert!(left >= smallest, "content was selected within {left} bytes");
-                assert!(
-                    content_bytes(&selected) <= left,
-                    "the selected content takes more than the {left} bytes left"
-                );
-                assert!(selected.rows.iter().all(|row| row.total_tokens() > 0));
-            }
-            None => assert!(
-                left < smallest,
-                "{left} bytes hold the smallest real batch ({smallest} bytes) yet none was selected"
-            ),
-        }
-    }
-
-    // The smallest real batch is the boundary itself.
-    assert_eq!(content_bytes(&select(smallest).unwrap()), smallest);
-    assert!(select(smallest - 1).is_none());
-}
-
-#[test]
-fn select_fitting_batch_prefers_lighter_dense_batch_over_heavier_compact_batch() {
-    use crate::runner::buckets::Bucket;
-
-    use super::poison::build_compact_poison_layout;
-
-    // Hybrid KV + overwritten recurrent-state layout where dense per-slot bystander guards add
-    // substantially more arena bytes than compact guards (mirroring Qwen3.6 GDN states).
-    let kv_fields = vec![
-        StateField {
-            name: "keys".to_owned(),
-            dtype: DType::BF16,
-            dims: vec![2, 64],
-        },
-        StateField {
-            name: "values".to_owned(),
-            dtype: DType::BF16,
-            dims: vec![2, 64],
-        },
-    ];
-    let kv = ContextLayout::appended_planes("kv", (0, 0), 10, kv_fields);
-    let gdn_layer = vec![StateField {
-        name: "recurrent".to_owned(),
-        dtype: DType::F32,
-        dims: vec![8, 128, 128],
-    }];
-    let gdn = ContextLayout::overwritten("gdn", 0, vec![gdn_layer; 30]);
-    let layout = CacheLayout::new(&[kv, gdn], 16, DType::BF16).unwrap();
-    let shape = ReplayShape {
-        max_model_len: 1024,
-        prefill: std::borrow::Cow::Borrowed("prefill"),
-        decode: std::borrow::Cow::Borrowed("decode"),
-        decode_rows: 8,
-        drafts: 0,
-        max_prefill_chunk: 512,
-        vocabulary: 32,
-        expert_union: false,
-        serving_buckets: Vec::new(),
-    };
-    let unit = crate::storage::pool::layout::MAX_ALIGN;
-
-    let light_batch = ReplayBatch {
-        seq: 128_815,
-        rows: (0..4)
-            .map(|i| {
-                let toks: Vec<u32> = (0..30).map(|t| ((i + t) % 15 + 1) as u32).collect();
-                sample_row(i as u64 + 1, &[], &toks, &[5, 6, 7, 8], ReplayKind::Prefill)
-            })
-            .collect(),
-    };
-    let heavy_batch = ReplayBatch {
-        seq: 127_674,
-        rows: (0..4)
-            .map(|i| {
-                let prefix: Vec<u32> = (0..128).map(|t| ((i + t) % 15 + 1) as u32).collect();
-                sample_row(
-                    i as u64 + 11,
-                    &prefix,
-                    &[9],
-                    &[1, 2, 3, 4],
-                    ReplayKind::Decode,
-                )
-            })
-            .collect(),
-    };
-
-    let light_plan = CalibratedPlan::build(&light_batch, &shape, layout.positions).unwrap();
-    let heavy_plan = CalibratedPlan::build(&heavy_batch, &shape, layout.positions).unwrap();
-    let light_dense = build_poison_layout(&layout, &light_plan.full.pages, None)
-        .total_bytes
-        .div_ceil(unit)
-        * unit;
-    let light_compact = build_compact_poison_layout(&layout, &light_plan.full.pages)
-        .total_bytes
-        .div_ceil(unit)
-        * unit;
-    let heavy_compact = build_compact_poison_layout(&layout, &heavy_plan.full.pages)
-        .total_bytes
-        .div_ceil(unit)
-        * unit;
-    assert!(
-        light_dense > light_compact,
-        "test layout must separate dense ({light_dense}) from compact ({light_compact}) guards"
-    );
-
-    // Give the heavier 4x128 batch a strictly larger activation region (`+2 MiB`) than the lighter
-    // 4x30 batch, and size `avail_bytes` right at `light_non_arena + light_dense`:
-    // - `light_batch` fits dense guards (`light_non_arena + light_dense == avail_bytes`);
-    // - `heavy_batch` overflows dense guards and degrades to compact (`heavy_non_arena +
-    //   heavy_compact < light_non_arena + light_dense`).
-    // Monotonic compact footprint comparison must still select `light_batch` regardless of input
-    // order.
-    let light_non_arena = 10 * unit;
-    let heavy_non_arena = light_non_arena + unit;
-    let avail_bytes = light_non_arena + light_dense;
-    assert!(
-        heavy_non_arena + heavy_compact < avail_bytes,
-        "heavy compact total must sit below light dense total to reproduce the inversion"
-    );
-
-    let non_arena = |_slots: u32, buckets: &[Bucket]| -> u64 {
-        let max_prefill = buckets
-            .iter()
-            .filter(|b| !b.is_decode())
-            .map(|b| b.tokens)
-            .max()
-            .unwrap_or(0);
-        if max_prefill > 200 {
-            heavy_non_arena
-        } else {
-            light_non_arena
-        }
-    };
-
-    for ordered in [
-        vec![light_batch.clone(), heavy_batch.clone()],
-        vec![heavy_batch.clone(), light_batch.clone()],
-    ] {
-        let picked = select_fitting_batch(
-            &ordered,
-            &layout,
-            &shape,
-            BatchLimits {
-                max_replay_tokens: 8192,
-                max_rows_cap: None,
-                avail_bytes,
-                prefer_verbatim: false,
-            },
-            non_arena,
-        )
-        .expect("a 4-row batch must fit");
-        assert_eq!(
-            picked.seq, light_batch.seq,
-            "lighter dense-capable batch must beat heavier compact-only batch"
         );
     }
 }
@@ -2910,8 +2489,9 @@ fn expert_union_replay_plan_and_candidate_buckets_stamp_exact_per_step_capacity(
         plan.full.buckets
     );
 
-    // Single-row prefill (`prefill_greedy/1 rows/48 tokens/48 expert rows`) matches the exact
-    // DEP4 shape that previously failed `forward_step` when un-stamped (`capacity == 0`).
+    // A single real prefill row of 48 tokens is placed four times to reach the design width, so
+    // its prefill step is `prefill_greedy/4 rows/192 tokens`, stamped with its exact 192 expert
+    // rows like every other step of an expert union (`capacity == 0` failed `forward_step`).
     let single_row = ReplayBatch {
         seq: 701,
         rows: vec![sample_row(
@@ -2928,10 +2508,10 @@ fn expert_union_replay_plan_and_candidate_buckets_stamp_exact_per_step_capacity(
     let expected_prefill = crate::runner::buckets::Bucket::step(
         "prefill",
         crate::batch::StepMode::PREFILL_GREEDY,
-        1,
-        48,
+        4,
+        192,
     )
-    .at_capacity(48);
+    .at_capacity(192);
     assert!(
         single_plan.full.buckets.contains(&expected_prefill),
         "expected {expected_prefill} in single-row DEP plan: {:?}",
@@ -3034,6 +2614,8 @@ fn reassemble_preserves_speculative_lengths_and_filters_diverged_multi_row_slots
                     futures,
                     lengths,
                     scored: true,
+                    places: Vec::new(),
+                    inputs: Vec::new(),
                 }
             })
             .collect();
@@ -3087,7 +2669,7 @@ fn reassemble_preserves_speculative_lengths_and_filters_diverged_multi_row_slots
             FOLLOWUP_DECODE_STEPS * shape.stride() as usize,
             "diverged slot must be excluded on all {FOLLOWUP_DECODE_STEPS} follow-up decode steps"
         );
-        let cal = tally.into_calibration(1, 1);
+        let cal = tally.into_calibration(1, 1, 1, 1);
         assert!(
             cal.eps_nat_max < 1e-3,
             "diverged slot's shifted logits leaked into multi-row eps_nat_max: {}",
@@ -3155,6 +2737,7 @@ fn published_layout_distinguishes_expert_parallel_and_expert_union_topologies() 
             build_digest: [0; 32],
             kernel_digest: [0; 32],
             options_digest: [0; 32],
+            speculative: None,
         }
     };
 
@@ -3196,77 +2779,6 @@ fn published_layout_distinguishes_expert_parallel_and_expert_union_topologies() 
         "DEP4 -> DEP8 must report cross-layout reduction order: dep4={}, dep8={}",
         dep4.layout,
         dep8.layout
-    );
-}
-
-#[test]
-fn idle_gpu_offload_selects_disjoint_free_gpus_and_falls_back_to_colocated_when_scarce() {
-    let limit = 2u64 << 30;
-    let gpus = vec![
-        HostGpuCandidate {
-            index: 0,
-            free_bytes: 120 << 30,
-            active_processes: 1,
-        },
-        HostGpuCandidate {
-            index: 1,
-            free_bytes: 120 << 30,
-            active_processes: 1,
-        },
-        HostGpuCandidate {
-            index: 2,
-            free_bytes: 180 << 30,
-            active_processes: 0,
-        },
-        HostGpuCandidate {
-            index: 3,
-            free_bytes: 180 << 30,
-            active_processes: 0,
-        },
-    ];
-
-    // TP2 serving on [0, 1] with idle [2, 3] meeting `memory_limit` offloads cleanly to [2, 3].
-    assert_eq!(
-        choose_sanitizer_devices(&[0, 1], &gpus, limit),
-        PlacementPlan {
-            devices: vec![2, 3],
-            offloaded: true,
-        }
-    );
-
-    // TP4 serving on [0, 1, 2, 3] has zero disjoint idle GPUs -> stays colocated in-process.
-    assert_eq!(
-        choose_sanitizer_devices(&[0, 1, 2, 3], &gpus, limit),
-        PlacementPlan {
-            devices: vec![0, 1, 2, 3],
-            offloaded: false,
-        }
-    );
-
-    // Busy or VRAM-tight idle GPU is rejected; stays colocated rather than risking OOM.
-    let tight = vec![
-        HostGpuCandidate {
-            index: 0,
-            free_bytes: 120 << 30,
-            active_processes: 1,
-        },
-        HostGpuCandidate {
-            index: 1,
-            free_bytes: limit - 1,
-            active_processes: 0,
-        },
-        HostGpuCandidate {
-            index: 2,
-            free_bytes: 180 << 30,
-            active_processes: 1,
-        },
-    ];
-    assert_eq!(
-        choose_sanitizer_devices(&[0], &tight, limit),
-        PlacementPlan {
-            devices: vec![0],
-            offloaded: false,
-        }
     );
 }
 
@@ -3317,6 +2829,7 @@ fn isomorphic_fingerprints_skip_identical_updates_and_never_skip_divergent_or_ze
         build_digest: [10; 32],
         kernel_digest: k_a,
         options_digest: options_digest_of(&gen0),
+        speculative: None,
     };
     assert!(base.isomorphic_to(&base));
     assert!(!base.isomorphic_to(&Identity {
@@ -3353,7 +2866,7 @@ fn isomorphic_fingerprints_skip_identical_updates_and_never_skip_divergent_or_ze
     let batch = sample_multi_row_batch(1, 2);
     let began = Instant::now();
     let outcome = sanitizer
-        .verify(1, runtime_only, vec![batch])
+        .verify(1, runtime_only, vec![batch], None)
         .expect("isomorphic same-epoch update skips GPU replay cleanly");
     assert_eq!(outcome.verdict, Verdict::Admitted);
     assert_eq!(outcome.forward_ms, 0);
@@ -3365,7 +2878,7 @@ fn isomorphic_fingerprints_skip_identical_updates_and_never_skip_divergent_or_ze
 }
 
 #[test]
-fn hold_of_a_published_epoch_returns_immediately_and_reserve_outside_fast_fails_over_limit() {
+fn hold_of_a_published_epoch_returns_immediately() {
     let launch = testkit::serving::launch();
     let storage = StorageLaunch {
         socket: "/tmp/unused-published-hold-test.sock".to_owned(),
@@ -3385,25 +2898,186 @@ fn hold_of_a_published_epoch_returns_immediately_and_reserve_outside_fast_fails_
     // An earlier update of the epoch published the reference: `hold()` computes nothing.
     let batch = sample_multi_row_batch(7, 2);
     let began = Instant::now();
-    sanitizer.hold(vec![batch]);
+    sanitizer.hold(vec![batch], None);
     assert!(
         began.elapsed() < Duration::from_millis(50),
         "hold() of an epoch that published its GoldenRef must return immediately, took {:?}",
         began.elapsed()
     );
     sanitizer.release_hold();
+}
 
-    // `#2036` root fix: requesting `bytes > memory_limit` fails fast locally before any Storage
-    // Server RPC or admission wait queue.
-    let limit = 2u64 << 30;
-    let err = reserve_outside(None, platform::DeviceId(0), limit + 1, limit)
-        .expect_err("over-limit reservation must fail fast");
-    assert!(
-        err.to_string().contains("exceeds configured"),
-        "unexpected error: {err:#}"
+/// A predecessor's reference that replayed other steps than the target (another speculative
+/// stride verifies four positions of a slot per decode step where the target verifies one) is
+/// compared row by row where both computed the same prediction: the same slot and position in
+/// the same context. A row the reference computed only in another context diverged; a position
+/// the reference never computed is no row of the comparison.
+#[test]
+fn a_reference_of_other_replay_steps_is_compared_by_the_place_each_row_predicts() {
+    use super::numeric_gate::{CalibrationBaseline, GateTally};
+    use super::replay::{RowPlace, SuiteOutputs};
+
+    let page = 16_u32;
+    let vocab = 64_usize;
+    let rows: Vec<ReplayRow> = (0..2_u64)
+        .map(|id| {
+            let prefix: Vec<u32> = (0..100_u32).map(|k| (id as u32 * 7 + k) % 50 + 1).collect();
+            sample_row(
+                id + 1,
+                &prefix,
+                &[10 + id as u32],
+                &[
+                    20 + id as u32,
+                    30 + id as u32,
+                    40 + id as u32,
+                    50 + id as u32,
+                ],
+                ReplayKind::Decode,
+            )
+        })
+        .collect();
+    let all: Vec<usize> = (0..rows.len()).collect();
+    let mut shape = test_shape(4);
+    shape.vocabulary = vocab as u32;
+    let plan = ReplayPlan::build_subset(&rows, &all, &shape, page, false).expect("target plan");
+
+    // A row's logits are a function of the context it is conditioned on alone, as a model's
+    // are: one-hot at an argmax the context names.
+    let context = |slot: u32, position: u32, diverged: bool| -> u64 {
+        u64::from(slot) << 40 | u64::from(position) << 1 | u64::from(diverged)
+    };
+    let logits_of = |context: u64| -> Vec<f32> {
+        (0..vocab)
+            .map(|v| {
+                if v == (context % vocab as u64) as usize {
+                    5.0
+                } else {
+                    0.0
+                }
+            })
+            .collect()
+    };
+
+    // The target: one row per slot and scored step, at consecutive positions from 1000. Slot 2
+    // chose another token at its third scored row, so its later rows are in another context.
+    let mut next_position: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut target_places = Vec::new();
+    let steps = plan
+        .steps
+        .iter()
+        .map(|step| {
+            let slots = step.logits_slots(&plan.buckets[step.bucket]);
+            let mut places = Vec::with_capacity(slots.len());
+            let mut logits = Vec::with_capacity(slots.len() * vocab);
+            for &slot in &slots {
+                // The unscored prefix chunks predict nothing the comparison reads.
+                if !step.scored {
+                    places.push(RowPlace {
+                        slot,
+                        position: 0,
+                        context: 0,
+                    });
+                    continue;
+                }
+                let position = next_position.entry(slot).or_insert(1000);
+                let diverged = slot == 2 && *position >= 1002;
+                let place = RowPlace {
+                    slot,
+                    position: *position,
+                    context: context(slot, *position, diverged),
+                };
+                *position += 1;
+                logits.extend(logits_of(place.context));
+                places.push(place);
+            }
+            if step.scored {
+                target_places.extend(places.iter().copied());
+            }
+            StepOutputs {
+                rows: slots.len(),
+                chosen: vec![0; slots.len()],
+                logits: if step.scored { logits } else { Vec::new() },
+                futures: Vec::new(),
+                lengths: Vec::new(),
+                scored: step.scored,
+                places,
+                inputs: Vec::new(),
+            }
+        })
+        .collect();
+    let target = SuiteOutputs { steps };
+
+    // The reference: decode steps of stride 4 over every slot the target scored, covering the
+    // positions 1000 to 1003 in the undiverged contexts, and position 1001 once more in a
+    // rejected draft's context, which pairs with nothing.
+    let slots: BTreeSet<u32> = target_places.iter().map(|place| place.slot).collect();
+    let mut places = Vec::new();
+    for &slot in &slots {
+        for position in 1000..1004 {
+            places.push(RowPlace {
+                slot,
+                position,
+                context: context(slot, position, false),
+            });
+        }
+        places.push(RowPlace {
+            slot,
+            position: 1001,
+            context: context(slot, 1001, false) ^ 0xff,
+        });
+    }
+    let reference = SuiteOutputs {
+        steps: vec![StepOutputs {
+            rows: places.len(),
+            chosen: vec![0; places.len()],
+            logits: places
+                .iter()
+                .flat_map(|place| logits_of(place.context))
+                .collect(),
+            futures: Vec::new(),
+            lengths: Vec::new(),
+            scored: true,
+            places,
+            inputs: Vec::new(),
+        }],
+    };
+
+    let tally = GateTally::of_refs(&plan, &[Some(&reference)], &[Some(&target)]);
+    let covered = |place: &RowPlace| (1000..1004).contains(&place.position);
+    let expected = target_places.iter().filter(|place| covered(place)).count();
+    let diverged = target_places
+        .iter()
+        .filter(|place| covered(place) && place.slot == 2 && place.position >= 1002)
+        .count();
+    assert!(expected > diverged && diverged > 0);
+    assert!(!tally.suite_mismatch);
+    assert_eq!(tally.non_finite_rows, 0);
+    assert_eq!(tally.diverged_rows, diverged);
+    assert_eq!(tally.js.len(), expected - diverged);
+    let metrics = tally.into_metrics(
+        CalibrationBaseline {
+            eps_nat_max: 0.0,
+            eps_nat_mean: 0.0,
+            rows: expected,
+            non_finite_rows: 0,
+            ..CalibrationBaseline::default()
+        },
+        DEFAULT_SANITIZER_TOLERANCE,
     );
-    reserve_outside(None, platform::DeviceId(0), limit, limit)
-        .expect("exact-limit reservation succeeds");
+    assert_eq!(metrics.d_max, 0.0);
+    assert_eq!(metrics.expected_rows, expected);
+    assert_eq!(
+        evaluate_gate(&metrics, DEFAULT_SANITIZER_TOLERANCE),
+        Verdict::Admitted
+    );
+
+    // The same reference with its places left out, as a build before row places published it,
+    // replayed other steps than the target and is refused as such, never compared out of step.
+    let mut unplaced = reference.clone();
+    unplaced.steps[0].places.clear();
+    let tally = GateTally::of_refs(&plan, &[Some(&unplaced)], &[Some(&target)]);
+    assert!(tally.suite_mismatch);
+    assert!(tally.l_inf.is_nan());
 }
 
 /// Cross-epoch replay comparing a predecessor captured at `chunked_prefill_size = 1024`
@@ -3480,6 +3154,8 @@ fn cross_chunk_scored_step_alignment_passes_gate_forced_replay_and_rejects_score
                         futures: Vec::new(),
                         lengths: Vec::new(),
                         scored: false,
+                        places: Vec::new(),
+                        inputs: Vec::new(),
                     };
                 }
                 let scored_ord = ord;
@@ -3500,6 +3176,8 @@ fn cross_chunk_scored_step_alignment_passes_gate_forced_replay_and_rejects_score
                     futures: Vec::new(),
                     lengths: Vec::new(),
                     scored: true,
+                    places: Vec::new(),
+                    inputs: Vec::new(),
                 }
             })
             .collect();
@@ -3563,6 +3241,8 @@ fn cross_chunk_scored_step_alignment_passes_gate_forced_replay_and_rejects_score
                     futures: Vec::new(),
                     lengths: Vec::new(),
                     scored: false,
+                    places: Vec::new(),
+                    inputs: Vec::new(),
                 }));
             }
             // Emit deliberately different chosen tokens `(99)` so every scored step forces
@@ -3576,6 +3256,8 @@ fn cross_chunk_scored_step_alignment_passes_gate_forced_replay_and_rejects_score
                 futures: Vec::new(),
                 lengths: Vec::new(),
                 scored: true,
+                places: Vec::new(),
+                inputs: Vec::new(),
             }))
         }
         fn force(&mut self, slot: u32, futures: &[u32]) -> Result<()> {
@@ -3698,6 +3380,8 @@ fn a_rank_without_logits_executes_every_step_of_the_replay() {
                 futures: Vec::new(),
                 lengths: Vec::new(),
                 scored: false,
+                places: Vec::new(),
+                inputs: Vec::new(),
             }))
         }
 
@@ -3782,12 +3466,15 @@ fn sanitizer_and_member_specs_adopt_tuned_chunked_prefill_size() {
     tuned_config.sanitizer.tolerance = 2.5;
     sanitizer.apply_engine_config(&tuned_config);
 
-    let spec = sanitizer.build_spec(&sanitizer.settings(), Vec::new());
+    let spec = sanitizer.build_spec(&sanitizer.settings(), Vec::new(), None);
     assert_eq!(
         spec.launch.engine_config.scheduler.chunked_prefill_size,
         NonZeroUsize::new(512)
     );
     assert_eq!(spec.launch.engine_config.sanitizer.tolerance, 2.5);
+
+    let room_maker: crate::storage::client::RoomMaker = Arc::new(|_| Ok(()));
+    member.take_room_through(room_maker);
 
     let start = MemberStart {
         instance: 1,
@@ -3796,10 +3483,14 @@ fn sanitizer_and_member_specs_adopt_tuned_chunked_prefill_size() {
         engine_config: Box::new(spec.launch.engine_config.clone()),
         golden: Box::new(spec.golden.clone()),
         batches: Vec::new(),
-        memory_limit: spec.memory_limit,
         replay_tokens: spec.replay_tokens,
+        own_room: true,
     };
     let member_spec = member.build_spec(&start);
+    assert!(
+        member_spec.room.is_some(),
+        "a serving epoch's peer member must carry the peer's own-room maker"
+    );
     assert_eq!(
         member_spec
             .launch
@@ -3811,6 +3502,15 @@ fn sanitizer_and_member_specs_adopt_tuned_chunked_prefill_size() {
     assert_eq!(
         member.launch_config().scheduler.chunked_prefill_size,
         NonZeroUsize::new(512)
+    );
+
+    let succession_start = MemberStart {
+        own_room: false,
+        ..start
+    };
+    assert!(
+        member.build_spec(&succession_start).room.is_none(),
+        "a starting epoch's succession member must not ask the scheduler node for own-epoch room"
     );
 }
 
@@ -3919,7 +3619,7 @@ fn incomplete_replay_coverage_and_zero_row_calibration_are_refused() {
 
     // 4. Zero-row and incomplete calibrations MUST produce `NaN` (never `0.0` noise), survive
     //    `merge_calibration_baselines`, and be refused by `evaluate_gate`.
-    let zero_cal = GateTally::default().into_calibration(1, 1);
+    let zero_cal = GateTally::default().into_calibration(1, 1, 1, 1);
     assert_eq!(zero_cal.rows, 0);
     assert!(zero_cal.eps_nat_max.is_nan());
     assert!(zero_cal.eps_nat_mean.is_nan());
@@ -4004,6 +3704,7 @@ fn cross_epoch_isomorphic_skip_rejects_every_weight_numerical_config_package_and
             build_digest: bd,
             kernel_digest: [0x42; 32],
             options_digest: options_digest_of(g),
+            speculative: None,
         };
 
     let base_id = make_identity(&cfg, &golden, build_digest);
@@ -4018,6 +3719,8 @@ fn cross_epoch_isomorphic_skip_rejects_every_weight_numerical_config_package_and
                 futures: Vec::new(),
                 lengths: Vec::new(),
                 scored: true,
+                places: Vec::new(),
+                inputs: Vec::new(),
             }],
         },
         calibration: CalibrationBaseline {
@@ -4207,7 +3910,7 @@ fn hold_cancels_an_active_verify_and_returns_without_waiting_for_the_timeout() {
     active_rx.recv().unwrap();
 
     let began = Instant::now();
-    sanitizer.hold(Vec::new());
+    sanitizer.hold(Vec::new(), None);
     let elapsed = began.elapsed();
     let was_cancelled = verify_thread.join().unwrap();
 
@@ -4394,6 +4097,8 @@ fn serving_aligned_padded_buckets_calibrate_and_evaluate_active_rows() {
                         futures: Vec::new(),
                         lengths: Vec::new(),
                         scored: false,
+                        places: Vec::new(),
+                        inputs: Vec::new(),
                     };
                 }
                 if require_padded {
@@ -4421,6 +4126,8 @@ fn serving_aligned_padded_buckets_calibrate_and_evaluate_active_rows() {
                     futures: vec![vec![1, 2, 3, 4]; slot_count],
                     lengths: vec![512; slot_count],
                     scored: true,
+                    places: Vec::new(),
+                    inputs: Vec::new(),
                 }
             })
             .collect();
@@ -4594,9 +4301,10 @@ fn self_calibration_takes_maximum_and_mean_over_every_row_of_every_batch_and_bis
     let mean = divergences.iter().sum::<f64>() / divergences.len() as f64;
 
     // One captured decode step and `D` follow-up steps score every row of a batch; each of the
-    // two bisections of a batch scores them once.
+    // two bisections of a batch scores them once. The three-row batch is placed in four rows,
+    // the width the bound is designed for.
     let scored_steps = 1 + FOLLOWUP_DECODE_STEPS;
-    assert_eq!(divergences.len(), 2 * scored_steps * (4 + 4 + 3));
+    assert_eq!(divergences.len(), 2 * scored_steps * (4 + 4 + 4));
 
     let pinned_full = run_replay_steps(&mut golden, &pinned.full, None).unwrap();
     let calibration =
@@ -4658,7 +4366,8 @@ fn calibration_batches_join_in_their_widest_form_the_pinned_ranks_hold() {
         distinct_decode_batch(2, 4),
         // The pinned batch's own sequence number: it is already calibrated as the pinned batch.
         distinct_decode_batch(1, 4),
-        // More rows than the pinned plan has slots: joins as its widest row prefix that fits.
+        // More rows than the pinned plan has slots: joins as the widest prefix of its rows, in the
+        // order a plan replays them, that fits.
         distinct_decode_batch(3, 8),
         long,
         distinct_decode_batch(5, 4),
@@ -4673,22 +4382,29 @@ fn calibration_batches_join_in_their_widest_form_the_pinned_ranks_hold() {
 
     let unbounded = calibration_batches(&batches, &pinned, &shape, page, usize::MAX, everything);
     assert_eq!(chosen(&unbounded), vec![(2, 4), (3, 4), (5, 4)]);
-    assert_eq!(unbounded[0].batch, batches[0]);
-    assert!(is_verbatim_row_prefix(&unbounded[1].batch, &batches[2]));
+    assert_eq!(unbounded[0].batch.seq, batches[0].seq);
+    assert_eq!(
+        rows_by_request(&unbounded[0].batch.rows),
+        rows_by_request(&batches[0].rows)
+    );
+    let widest = CalibratedPlan::build(&batches[2], &shape, page).unwrap();
+    assert!(is_verbatim_row_prefix(&unbounded[1].batch, &widest.batch));
 
     // The calibrated batches stay within the replay token budget together: once the pinned
-    // batch and sequences 2 and 3 are counted, sequence 5 has room for two of its rows only.
+    // batch and sequences 2 and 3 are counted, sequence 5 has room for two of its rows only, and
+    // fewer than four real rows are still replayed in four placed rows, so it stays out.
     let row_tokens = batches[0].rows[0].total_tokens();
     let budget = 14 * row_tokens;
     let bounded = calibration_batches(&batches, &pinned, &shape, page, budget, everything);
-    assert_eq!(chosen(&bounded), vec![(2, 4), (3, 4), (5, 2)]);
+    assert_eq!(chosen(&bounded), vec![(2, 4), (3, 4)]);
     let replayed: usize = std::iter::once(&pinned)
         .chain(&bounded)
         .map(|plan| plan.batch.total_tokens())
         .sum();
     assert!(replayed <= budget);
 
-    // A batch whose buckets the ranks' activation memory does not hold stays out.
+    // A batch whose buckets the ranks' activation memory does not hold stays out: memory that
+    // holds steps of two rows only holds no form, since every form replays four placed rows.
     let small_steps_only = |plan: &CalibratedPlan| plan.all_buckets.iter().all(|b| b.rows <= 2);
     let narrow = calibration_batches(
         &batches,
@@ -4698,7 +4414,7 @@ fn calibration_batches_join_in_their_widest_form_the_pinned_ranks_hold() {
         usize::MAX,
         small_steps_only,
     );
-    assert_eq!(chosen(&narrow), vec![(2, 2), (3, 2), (5, 2)]);
+    assert!(chosen(&narrow).is_empty());
 
     // A session started with its pinned batch alone calibrates that batch only.
     let only_pinned = calibration_batches(
@@ -4730,6 +4446,7 @@ fn published_calibration_states_its_sample_and_is_reused_with_it() {
         build_digest: [3; 32],
         kernel_digest: [4; 32],
         options_digest: [5; 32],
+        speculative: None,
     };
     let outputs = SuiteOutputs {
         steps: vec![StepOutputs {
@@ -4739,6 +4456,8 @@ fn published_calibration_states_its_sample_and_is_reused_with_it() {
             futures: Vec::new(),
             lengths: Vec::new(),
             scored: true,
+            places: Vec::new(),
+            inputs: Vec::new(),
         }],
     };
     let measured = CalibrationBaseline {
@@ -4747,6 +4466,8 @@ fn published_calibration_states_its_sample_and_is_reused_with_it() {
         rows: 320,
         batches: 2,
         bisections: 4,
+        requests: 4,
+        placements: 4,
         non_finite_rows: 0,
     };
 
@@ -4772,6 +4493,8 @@ fn published_calibration_states_its_sample_and_is_reused_with_it() {
         rows: 160,
         batches: 1,
         bisections: 2,
+        requests: 2,
+        placements: 4,
         non_finite_rows: 0,
     };
     let merged = merge_calibration_baselines([published, successor]);
@@ -4801,6 +4524,8 @@ fn published_calibration_states_its_sample_and_is_reused_with_it() {
             rows: 80,
             batches: 0,
             bisections: 0,
+            requests: 0,
+            placements: 0,
             non_finite_rows: 0,
         }
     );
@@ -4841,7 +4566,7 @@ fn abandon_cancels_the_active_run_and_returns_without_waiting_for_it() {
     // The handle admits no further publish: it returns without starting one, where an open
     // handle would refuse to start a run beside the live one.
     sanitizer
-        .publish_reference(vec![sample_multi_row_batch(950, 2)])
+        .publish_reference(vec![sample_multi_row_batch(950, 2)], None)
         .expect("an abandoned handle starts no publish");
     assert!(!sanitizer.has_published());
 
@@ -4872,7 +4597,7 @@ fn verify_waiting_for_a_resolving_generation_ends_when_the_sanitizer_closes() {
     let verifying = {
         let sanitizer = Arc::clone(&sanitizer);
         std::thread::spawn(move || {
-            let outcome = sanitizer.verify(2, gen0, vec![sample_multi_row_batch(960, 2)]);
+            let outcome = sanitizer.verify(2, gen0, vec![sample_multi_row_batch(960, 2)], None);
             let _ = ended_tx.send(outcome.map(|_| ()));
         })
     };
@@ -4975,54 +4700,6 @@ fn a_host_without_the_predecessors_reference_scores_nothing_and_keeps_the_hard_g
     assert!(matches!(verdict, Verdict::Refused(_)));
 }
 
-/// A sanitizer offloaded onto idle GPUs runs the deployment's own ranks there: each rank of this
-/// host keeps its number, group and position and is placed on the offload device that stands in
-/// for its serving device, so every rank lands on a device the sanitizer's process serves. Ranks
-/// of other hosts keep the devices the deployment gave them.
-#[test]
-fn offloaded_sanitizer_ranks_are_placed_on_the_devices_the_sanitizer_serves() {
-    use proto::config::{RankDevice, WorkerRank};
-
-    use crate::process::topology::ranks::members;
-
-    let mut launch = testkit::serving::launch();
-    let host = launch.host.clone();
-    launch.devices = vec![0, 1];
-    let group = &mut launch.engine_config.parallel.worker_groups[0];
-    group.ranks = vec![
-        WorkerRank {
-            host: host.clone(),
-            device: RankDevice::cuda(0),
-        },
-        WorkerRank {
-            host: "another-host".to_owned(),
-            device: RankDevice::cuda(0),
-        },
-        WorkerRank {
-            host,
-            device: RankDevice::cuda(1),
-        },
-    ];
-    let serving: Vec<_> = members(&launch).expect("the serving placement");
-
-    let plan = PlacementPlan {
-        devices: vec![2, 3],
-        offloaded: true,
-    };
-    plan.place(&mut launch);
-
-    assert_eq!(launch.devices, [2, 3]);
-    let offloaded = members(&launch).expect("every rank is on a device the sanitizer serves");
-    assert_eq!(offloaded.len(), serving.len());
-    for (was, now) in serving.iter().zip(&offloaded) {
-        assert_eq!((was.0, was.1, was.2), (now.0, now.1, now.2));
-    }
-    let devices: Vec<i32> = offloaded.iter().map(|member| member.3.0).collect();
-    assert_eq!(devices, [2, 3]);
-    let ranks = &launch.engine_config.parallel.worker_groups[0].ranks;
-    assert_eq!(ranks[1].device, RankDevice::cuda(0));
-}
-
 /// The divisions a batch is calibrated over part every two of its rows, with the fewest
 /// divisions that can: one for each bit of a row index. Every row is therefore replayed both
 /// beside and apart from each other row, wherever the batch placed them, so which rows happen
@@ -5090,7 +4767,8 @@ fn calibration_divisions_part_every_two_rows_whatever_their_order() {
         "the two fixed divisions measured the step for some row orders and missed it for others"
     );
 
-    // The plans of a real batch are those divisions, in the batch's own slots.
+    // The plans of a real batch are those divisions, in the batch's own slots, with the halves of
+    // odd bits running their rows in descending order.
     let plan = CalibratedPlan::build(&sample_multi_row_batch(1100, 5), &test_shape(8), 16).unwrap();
     let slots: Vec<Vec<Vec<u32>>> = plan
         .bisections
@@ -5107,8 +4785,621 @@ fn calibration_divisions_part_every_two_rows_whatever_their_order() {
         slots,
         vec![
             vec![vec![1, 3, 5], vec![2, 4]],
-            vec![vec![1, 2, 5], vec![3, 4]],
+            vec![vec![5, 2, 1], vec![4, 3]],
             vec![vec![1, 2, 3, 4], vec![5]],
         ]
     );
+}
+
+/// Real rows of different prompt lengths, two of them with the same content, whose prefill
+/// tokens exceed one 64-token chunk of [`test_shape`] together, so the order of the rows decides
+/// how a batched prefill packs them.
+fn prompts_of_mixed_lengths() -> Vec<ReplayRow> {
+    let mut rows: Vec<ReplayRow> = (0..11_u32)
+        .map(|prompt| {
+            let len = 5 + (prompt * 7) % 13;
+            let tokens: Vec<u32> = (0..len).map(|t| (prompt * 3 + t * 7) % 15 + 1).collect();
+            sample_row(
+                u64::from(prompt) + 1,
+                &[],
+                &tokens,
+                &[],
+                ReplayKind::Prefill,
+            )
+        })
+        .collect();
+    let mut repeated = rows[4].clone();
+    repeated.request_id = 12;
+    rows.push(repeated);
+    rows
+}
+
+/// Deterministic arrival orders of `count` rows: as recorded, reversed, rotated, even positions
+/// before odd ones, and a Fisher-Yates shuffle driven by a fixed linear congruential sequence.
+fn arrival_orders(count: usize) -> Vec<Vec<usize>> {
+    let recorded: Vec<usize> = (0..count).collect();
+    let reversed: Vec<usize> = recorded.iter().rev().copied().collect();
+    let rotated: Vec<usize> = (0..count).map(|index| (index + 5) % count).collect();
+    let interleaved: Vec<usize> = (0..count).step_by(2).chain((1..count).step_by(2)).collect();
+    let mut shuffled = recorded.clone();
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    for index in (1..count).rev() {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        shuffled.swap(index, (state >> 33) as usize % (index + 1));
+    }
+    vec![recorded, reversed, rotated, interleaved, shuffled]
+}
+
+/// The verdict on a candidate depends on the rows of real traffic the sanitizer replays, not on
+/// the order their requests arrived in: the same rows, recorded in any order, are selected,
+/// narrowed, replayed, calibrated and judged alike, to the bit. The simulated model's logits of
+/// a row depend on the rows beside it in each step and on how many rows a step holds, as a real
+/// kernel's rounding does, so a replay laid out in arrival order would calibrate a different
+/// bound for each order.
+#[test]
+fn the_same_rows_are_judged_alike_whatever_order_they_arrived_in() {
+    let shape = test_shape(16);
+    let page = 64;
+    let rows = prompts_of_mixed_lengths();
+
+    let mut golden = SimulatedModel::new(16);
+    golden.batch_jitter = 0.002;
+    golden.cross_talk = 0.03;
+    let mut candidate = golden.clone();
+    candidate.drift_logit = 0.01;
+
+    let mut judged = BTreeSet::new();
+    let mut replayed = BTreeSet::new();
+    for order in arrival_orders(rows.len()) {
+        let batch = ReplayBatch {
+            seq: 40,
+            rows: order.iter().map(|&index| rows[index].clone()).collect(),
+        };
+        // A token budget below the batch's 122 tokens narrows it, so which rows are kept is part
+        // of the verdict.
+        let selected = select_fitting_batch(
+            std::slice::from_ref(&batch),
+            &shape,
+            page,
+            BatchLimits {
+                max_replay_tokens: 90,
+                prefer_verbatim: false,
+            },
+        )
+        .expect("a narrowed form fits");
+        assert!(
+            selected.rows.len() < rows.len(),
+            "the budget narrows the batch"
+        );
+        let plan = CalibratedPlan::build(&selected, &shape, page).unwrap();
+        replayed.insert(batch_digest(&plan.batch));
+
+        let (metrics, verdict, calibrated) = drive_candidate_verification(
+            &mut golden,
+            &mut candidate,
+            &plan,
+            DEFAULT_SANITIZER_TOLERANCE,
+        )
+        .unwrap();
+        assert!(calibrated, "a drifting candidate is calibrated against");
+        assert!(
+            metrics.eps_nat_max > 0.0,
+            "calibration measured natural noise"
+        );
+        judged.insert((
+            metrics.d_max.to_bits(),
+            metrics.d_mean.to_bits(),
+            metrics.eps_nat_max.to_bits(),
+            metrics.eps_nat_mean.to_bits(),
+            format!("{verdict:?}"),
+        ));
+    }
+    assert_eq!(replayed.len(), 1, "every order replays the same rows");
+    assert_eq!(judged.len(), 1, "every order is judged alike: {judged:?}");
+}
+
+/// A [`ReplaySide`] that records, for each row of the full batch, every position it takes among
+/// the rows of the decode steps it runs in.
+struct PositionRecorder {
+    model: SimulatedModel,
+    positions: BTreeMap<usize, BTreeSet<usize>>,
+}
+
+impl ReplaySide for PositionRecorder {
+    fn start(&mut self, plan: &ReplayPlan) -> Result<()> {
+        self.model.start(plan)
+    }
+
+    fn step(&mut self, plan: &ReplayPlan, index: usize) -> Result<Option<StepOutputs>> {
+        let step = &plan.steps[index];
+        if plan.buckets[step.bucket].is_decode() {
+            for (position, &slot) in step.columns.slots.iter().enumerate() {
+                let row = plan.slot_full_row(slot).expect("a slot of the plan");
+                self.positions.entry(row).or_default().insert(position);
+            }
+        }
+        self.model.step(plan, index)
+    }
+
+    fn force(&mut self, slot: u32, futures: &[u32]) -> Result<()> {
+        self.model.force(slot, futures)
+    }
+
+    fn verify_poison(&mut self) -> Result<Option<PoisonTampering>> {
+        self.model.verify_poison()
+    }
+}
+
+/// A row's logits vary with its position in a step, so calibration replays every row of a batch
+/// at two different positions at least: the full batch and its halves together never pin a row
+/// to one place. A batch of fewer real rows than the design width places them in that width
+/// first, so even a single real row runs at several positions.
+#[test]
+fn calibration_runs_every_row_at_two_positions_at_least() {
+    let shape = test_shape(32);
+    for rows in 1..=17 {
+        let plan = CalibratedPlan::build(&sample_multi_row_batch(50, rows), &shape, 16).unwrap();
+        let mut golden = PositionRecorder {
+            model: SimulatedModel::new(16),
+            positions: BTreeMap::new(),
+        };
+        golden.model.batch_jitter = 0.002;
+        let mut candidate = golden.model.clone();
+        candidate.drift_logit = 0.01;
+
+        let (_, _, calibrated) = drive_candidate_verification(
+            &mut golden,
+            &mut candidate,
+            &plan,
+            DEFAULT_SANITIZER_TOLERANCE,
+        )
+        .unwrap();
+        assert!(
+            calibrated,
+            "{rows} rows: a drifting candidate is calibrated against"
+        );
+        // A batch of one or two real rows places them in the design width.
+        assert_eq!(golden.positions.len(), rows.max(4), "{rows} rows");
+        for (row, positions) in &golden.positions {
+            assert!(
+                positions.len() >= 2,
+                "row {row} of {rows} runs only at positions {positions:?}"
+            );
+        }
+    }
+}
+
+/// A real batch of fewer rows than the natural-noise bound is designed for is calibrated at the
+/// design width: its real rows are placed again at other positions and beside other companions,
+/// so one real row calibrates exactly the bound that four real requests with its tokens do, and
+/// the baseline states one real request in four placed rows.
+#[test]
+fn a_single_real_row_is_calibrated_at_the_design_width() {
+    let shape = test_shape(8);
+    let row = sample_multi_row_batch(60, 1).rows.remove(0);
+    let single = ReplayBatch {
+        seq: 60,
+        rows: vec![row.clone()],
+    };
+    // Four real requests that happened to carry the same tokens.
+    let four = ReplayBatch {
+        seq: 61,
+        rows: (0..4)
+            .map(|request| ReplayRow {
+                request_id: 100 + request,
+                ..row.clone()
+            })
+            .collect(),
+    };
+
+    let mut golden = SimulatedModel::new(16);
+    golden.batch_jitter = 0.002;
+    golden.cross_talk = 0.03;
+    let mut calibrated = |batch: &ReplayBatch| {
+        let plan = CalibratedPlan::build(batch, &shape, 16).unwrap();
+        let full = run_replay_steps(&mut golden, &plan.full, None).unwrap();
+        let calibration = drive_calibration(&mut golden, full.as_ref(), &plan, &[]).unwrap();
+        (plan.real_rows(), calibration)
+    };
+
+    let (single_real, single_cal) = calibrated(&single);
+    let (four_real, four_cal) = calibrated(&four);
+    assert_eq!((single_real, four_real), (1, 4));
+    assert!(
+        single_cal.eps_nat_max > 0.0,
+        "the placements measured noise"
+    );
+    assert_eq!(
+        single_cal.eps_nat_max.to_bits(),
+        four_cal.eps_nat_max.to_bits()
+    );
+    assert_eq!(
+        single_cal.eps_nat_mean.to_bits(),
+        four_cal.eps_nat_mean.to_bits()
+    );
+    assert_eq!(single_cal.rows, four_cal.rows);
+    assert_eq!((single_cal.requests, single_cal.placements), (1, 4));
+    assert_eq!((four_cal.requests, four_cal.placements), (4, 4));
+
+    // Calibrating the same real row again measures the same bound.
+    let (_, again) = calibrated(&single);
+    assert_eq!(again, single_cal);
+}
+
+/// A replay side whose logits are a fixed function of each row's context, as a model's are, and
+/// which verifies speculative drafts greedily: a draft is accepted while it equals the token the
+/// row before it chose, the slot commits through its last accepted draft, and the next step's
+/// first input is the token chosen after it. It proposes as many drafts as the replayed plan's
+/// verification steps carry. Its choices lie in the upper half of the vocabulary and its drafter
+/// proposes tokens of the lower half, as the replayed rows' recorded tokens are, so every draft it
+/// verifies is rejected.
+struct ContextModel {
+    vocab: u32,
+    /// Tokens fed to each slot by absolute position.
+    fed: BTreeMap<u32, Vec<u32>>,
+    /// Each slot's next inputs `[token, draft_1, ...]`.
+    next: BTreeMap<u32, Vec<u32>>,
+}
+
+impl ContextModel {
+    fn new(vocab: u32) -> Self {
+        Self {
+            vocab,
+            fed: BTreeMap::new(),
+            next: BTreeMap::new(),
+        }
+    }
+
+    /// The token the model chooses after `context`, always in the upper half of the vocabulary.
+    fn choose(&self, context: &[u32]) -> u32 {
+        let half = self.vocab / 2;
+        let digest = context.iter().fold(17_u32, |digest, &token| {
+            digest.wrapping_mul(31).wrapping_add(token + 1)
+        });
+        half + digest % half
+    }
+}
+
+impl ReplaySide for ContextModel {
+    fn start(&mut self, _plan: &ReplayPlan) -> Result<()> {
+        self.fed.clear();
+        self.next.clear();
+        Ok(())
+    }
+
+    fn step(&mut self, plan: &ReplayPlan, index: usize) -> Result<Option<StepOutputs>> {
+        let step = &plan.steps[index];
+        let decode = plan.buckets[step.bucket].is_decode();
+        let drafts = plan
+            .buckets
+            .iter()
+            .map(|bucket| bucket.stride())
+            .max()
+            .unwrap_or(1)
+            - 1;
+        let rows = &step.columns.rows;
+        let mut outputs = StepOutputs {
+            scored: step.scored,
+            ..StepOutputs::default()
+        };
+        for call in &rows.calls {
+            let first = rows.query_offsets[call.rows.start as usize] as usize;
+            let end = rows.query_offsets[call.rows.end as usize] as usize;
+            let next = self.next.get(&call.slot).cloned().unwrap_or_default();
+            let mut fed = self.fed.remove(&call.slot).unwrap_or_default();
+            let mut chosen = Vec::new();
+            for token in first..end {
+                let id = u32::try_from(step.columns.input_ids[token])
+                    .unwrap_or_else(|_| next[token - first]);
+                fed.truncate(rows.positions[token] as usize);
+                fed.push(id);
+                // A decode row emits logits on every token, a prefill row on its last one.
+                if decode || token + 1 == end {
+                    chosen.push(self.choose(&fed));
+                }
+            }
+            self.fed.insert(call.slot, fed);
+
+            // Greedy verification: inputs after the first are drafts of the tokens chosen before.
+            let accepted = match decode {
+                true => (1..end - first)
+                    .take_while(|&draft| next.get(draft) == chosen.get(draft - 1))
+                    .count(),
+                false => 0,
+            };
+            let committed = match decode {
+                true => rows.positions[first] as u32 + accepted as u32 + 1,
+                false => rows.positions[end - 1] as u32 + 1,
+            };
+            let bonus = if decode {
+                chosen[accepted]
+            } else {
+                chosen[chosen.len() - 1]
+            };
+            let half = self.vocab / 2;
+            let future: Vec<u32> = std::iter::once(bonus)
+                .chain((1..=drafts).map(|draft| (bonus + draft) % half))
+                .collect();
+            self.next.insert(call.slot, future.clone());
+
+            for &token in &chosen {
+                if step.scored {
+                    outputs
+                        .logits
+                        .extend((0..self.vocab).map(|v| if v == token { 5.0_f32 } else { 0.0 }));
+                }
+            }
+            outputs.rows += chosen.len();
+            outputs.chosen.extend(chosen);
+            if drafts > 0 {
+                outputs.futures.push(future);
+                outputs.lengths.push(committed);
+            }
+        }
+        Ok(Some(outputs))
+    }
+
+    fn force(&mut self, slot: u32, futures: &[u32]) -> Result<()> {
+        let next = self.next.entry(slot).or_default();
+        if next.len() < futures.len() {
+            next.resize(futures.len(), 0);
+        }
+        next[..futures.len()].copy_from_slice(futures);
+        Ok(())
+    }
+
+    fn verify_poison(&mut self) -> Result<Option<PoisonTampering>> {
+        Ok(None)
+    }
+}
+
+/// The same replayed rows run once without speculative decoding and once verifying three drafts
+/// per step, each in turn the reference the other is teacher-forced onto. Every position both
+/// replays computed for a slot is an expected row; the candidate is fed the reference's token at
+/// every position, so each such row is compared, except a row after a verification step that
+/// rejected a draft, whose recurrent state rolled back to another commit length than the other
+/// replay's: that row diverged and is not compared.
+#[test]
+fn replays_of_other_speculative_strides_compare_every_position_both_computed() {
+    use super::replay::RowPlace;
+
+    let vocab = 64_u32;
+    // Two decode rows captured on a speculative server (the step carries three drafts), whose
+    // recorded tokens lie in the lower half of the vocabulary the model never chooses.
+    let rows: Vec<ReplayRow> = (0..2_u32)
+        .map(|row| {
+            let prefix: Vec<u32> = (0..100).map(|k| (row * 7 + k) % 30 + 1).collect();
+            sample_row(
+                u64::from(row) + 1,
+                &prefix,
+                &[1 + row, 2 + row, 3 + row, 4 + row],
+                &[10 + row, 11 + row, 12 + row, 13 + row],
+                ReplayKind::Decode,
+            )
+        })
+        .collect();
+    let all: Vec<usize> = (0..rows.len()).collect();
+    let plan = |drafts: u32| {
+        let mut shape = test_shape(4);
+        shape.vocabulary = vocab;
+        shape.drafts = drafts;
+        ReplayPlan::build_subset(&rows, &all, &shape, 16, false).expect("replay plan")
+    };
+
+    // The first input position at which a run's rows of a slot follow a draft rejection: the end
+    // of the slot's first verification step that committed short of the positions it fed.
+    let rejections = |plan: &ReplayPlan, outputs: &SuiteOutputs| -> BTreeMap<u32, u32> {
+        let mut first = BTreeMap::new();
+        for (step, out) in plan.steps.iter().zip(&outputs.steps) {
+            for (index, &slot) in step.columns.slots.iter().enumerate() {
+                let slot = slot as u32;
+                let end = out
+                    .places
+                    .iter()
+                    .filter(|place| place.slot == slot)
+                    .map(|place| place.position)
+                    .max();
+                if let (Some(end), Some(&committed)) = (end, out.lengths.get(index))
+                    && committed < end
+                {
+                    first.entry(slot).or_insert(end);
+                }
+            }
+        }
+        first
+    };
+
+    for (reference_drafts, candidate_drafts) in [(0, 3), (3, 0)] {
+        let reference_plan = plan(reference_drafts);
+        let candidate_plan = plan(candidate_drafts);
+        let reference = run_replay_steps(&mut ContextModel::new(vocab), &reference_plan, None)
+            .expect("reference replay")
+            .expect("reference outputs");
+        let candidate = run_replay_steps(
+            &mut ContextModel::new(vocab),
+            &candidate_plan,
+            Some(&reference),
+        )
+        .expect("candidate replay")
+        .expect("candidate outputs");
+
+        // Expected rows: the candidate's scored rows at a slot and position the reference scored.
+        let computed: BTreeSet<(u32, u32)> = reference
+            .scored_steps()
+            .iter()
+            .flat_map(|step| step.places.iter().map(|place| (place.slot, place.position)))
+            .collect();
+        let shared: Vec<RowPlace> = candidate
+            .scored_steps()
+            .iter()
+            .flat_map(|step| step.places.iter().copied())
+            .filter(|place| computed.contains(&(place.slot, place.position)))
+            .collect();
+        // Diverged rows: those after a rejection in either replay.
+        let rejected = [
+            rejections(&reference_plan, &reference),
+            rejections(&candidate_plan, &candidate),
+        ];
+        let after_rejection = |place: &RowPlace| {
+            rejected.iter().any(|first| {
+                first
+                    .get(&place.slot)
+                    .is_some_and(|&end| place.position > end)
+            })
+        };
+        let diverged = shared.iter().filter(|place| after_rejection(place)).count();
+
+        let tally = GateTally::of_refs(&candidate_plan, &[Some(&reference)], &[Some(&candidate)]);
+        let case =
+            format!("{reference_drafts} reference drafts, {candidate_drafts} candidate drafts");
+        assert!(diverged > 0 && shared.len() > diverged, "{case}");
+        assert!(!tally.suite_mismatch, "{case}");
+        assert_eq!(tally.non_finite_rows, 0, "{case}");
+        assert_eq!(tally.expected_rows, shared.len(), "{case}");
+        assert_eq!(tally.diverged_rows, diverged, "{case}");
+        assert_eq!(tally.js.len(), shared.len() - diverged, "{case}");
+        assert!(tally.js.iter().all(|&js| js == 0.0), "{case}");
+    }
+}
+
+/// A target whose speculative decoding differs from the predecessor's reference replays its
+/// cross-epoch comparison under the speculative decoding the reference states, so both run the
+/// same steps: every row the target computes is a row of the reference in the same context, and
+/// identical computations compare with zero divergence in both directions (a plain target against
+/// a reference of three drafts, and the reverse). A reference that states no speculative decoding
+/// is replayed under the target's own and aligned by step order: equal speculative decoding
+/// compares every row, another one is refused.
+#[test]
+fn a_target_replays_under_the_speculative_decoding_its_reference_states() {
+    use super::published::{Speculation, decode_published, encode_published};
+    use super::replay::RowPlace;
+
+    let vocab = 64_u32;
+    let rows: Vec<ReplayRow> = (0..2_u32)
+        .map(|row| {
+            let prefix: Vec<u32> = (0..100).map(|k| (row * 7 + k) % 30 + 1).collect();
+            sample_row(
+                u64::from(row) + 1,
+                &prefix,
+                &[1 + row, 2 + row, 3 + row, 4 + row],
+                &[10 + row, 11 + row, 12 + row, 13 + row],
+                ReplayKind::Decode,
+            )
+        })
+        .collect();
+    let batch = ReplayBatch { seq: 0, rows };
+    let all: Vec<usize> = (0..batch.rows.len()).collect();
+    let shape = |drafts: u32| ReplayShape {
+        vocabulary: vocab,
+        drafts,
+        ..test_shape(4)
+    };
+    let plan = |shape: &ReplayShape| {
+        ReplayPlan::build_subset(&batch.rows, &all, shape, 16, false).expect("replay plan")
+    };
+    let speculation = |drafts: u32| Speculation {
+        drafts,
+        rejection: hlse::progress::Rule::Standard,
+        drafting: hlse::progress::Drafting::Argmax,
+        acceptance_length: None,
+        drafter: None,
+    };
+    // The reference an epoch of `drafts` drafts publishes, as its successor reads it back.
+    let published = |drafts: u32, speculative: Option<Speculation>| {
+        let outputs = run_replay_steps(&mut ContextModel::new(vocab), &plan(&shape(drafts)), None)
+            .expect("reference replay")
+            .expect("reference outputs");
+        let identity = Identity {
+            checkpoint: "/checkpoints/model".into(),
+            format: "auto:BFloat16".into(),
+            batch_digest: batch_digest(&batch),
+            layout: "Model [text tp1 pp1 Local None]".into(),
+            weights_digest: [1; 32],
+            config_digest: [2; 32],
+            build_digest: [3; 32],
+            kernel_digest: [4; 32],
+            options_digest: [5; 32],
+            speculative,
+        };
+        let encoded =
+            encode_published(&identity, &batch, &outputs, &CalibrationBaseline::default())
+                .expect("encoded reference");
+        decode_published(&encoded).expect("decoded reference")
+    };
+    let scored_places = |outputs: &SuiteOutputs| -> Vec<Vec<RowPlace>> {
+        outputs
+            .scored_steps()
+            .iter()
+            .map(|step| step.places.clone())
+            .collect()
+    };
+
+    for (reference_drafts, target_drafts) in [(3, 0), (0, 3)] {
+        let case = format!("{reference_drafts} reference drafts, {target_drafts} target drafts");
+        let reference = published(reference_drafts, Some(speculation(reference_drafts)));
+        let stated = reference.identity.speculative.as_ref().expect("stated");
+        assert_eq!(stated, &speculation(reference_drafts), "{case}");
+
+        // The target replays under the reference's speculative decoding.
+        let replayed = ReplayShape {
+            drafts: stated.drafts,
+            ..shape(target_drafts)
+        };
+        let target_plan = plan(&replayed);
+        let target = run_replay_steps(
+            &mut ContextModel::new(vocab),
+            &target_plan,
+            Some(&reference.outputs),
+        )
+        .expect("target replay")
+        .expect("target outputs");
+        assert_eq!(
+            scored_places(&target),
+            scored_places(&reference.outputs),
+            "{case}"
+        );
+
+        let tally = GateTally::of_refs(&target_plan, &[Some(&reference.outputs)], &[Some(&target)]);
+        let rows: usize = target.scored_steps().iter().map(|step| step.rows).sum();
+        assert!(rows > 0, "{case}");
+        assert!(!tally.suite_mismatch, "{case}");
+        assert_eq!(tally.non_finite_rows, 0, "{case}");
+        assert_eq!(tally.expected_rows, rows, "{case}");
+        assert_eq!(tally.diverged_rows, 0, "{case}");
+        assert_eq!(tally.js.len(), rows, "{case}");
+        assert!(tally.js.iter().all(|&js| js == 0.0), "{case}");
+
+        // A reference that states no speculative decoding is replayed under the target's own:
+        // aligned by step order, compared when both ran the same steps and refused otherwise.
+        let unstated = published(reference_drafts, None);
+        assert!(
+            unstated
+                .outputs
+                .steps
+                .iter()
+                .all(|step| step.places.is_empty()),
+            "{case}"
+        );
+        for drafts in [reference_drafts, target_drafts] {
+            let own_plan = plan(&shape(drafts));
+            let own = run_replay_steps(
+                &mut ContextModel::new(vocab),
+                &own_plan,
+                Some(&unstated.outputs),
+            )
+            .expect("target replay")
+            .expect("target outputs");
+            let tally = GateTally::of_refs(&own_plan, &[Some(&unstated.outputs)], &[Some(&own)]);
+            assert_eq!(
+                tally.suite_mismatch,
+                drafts != reference_drafts,
+                "{case}, {drafts}"
+            );
+            if drafts == reference_drafts {
+                assert!(tally.js.iter().all(|&js| js == 0.0), "{case}");
+            }
+        }
+    }
 }

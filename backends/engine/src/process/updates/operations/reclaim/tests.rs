@@ -15,6 +15,30 @@ fn no_tail_blocks(region: u8) -> storage::protocol::TailPages {
     }
 }
 
+/// The cache of the switch-time host tests' sessions: `classes` attention contexts, each of one
+/// layer of 16 positions of one head of 64 keys and as many values, stored in `stored`. A block of
+/// a BF16 context takes 4096 bytes on a rank, the pages the tests' sessions state.
+fn switch_cache(stored: tensor::DType, classes: usize) -> crate::storage::pool::CacheLayout {
+    use crate::storage::context::{ContextLayout, StateField};
+
+    let field = |name: &str| StateField {
+        name: name.to_owned(),
+        dtype: tensor::DType::BF16,
+        dims: vec![1, 64],
+    };
+    let contexts: Vec<ContextLayout> = (0..classes)
+        .map(|class| {
+            ContextLayout::appended_planes(
+                format!("kv{class}"),
+                (0, 0),
+                1,
+                vec![field("keys"), field("values")],
+            )
+        })
+        .collect();
+    crate::storage::pool::CacheLayout::new(&contexts, 16, stored).unwrap()
+}
+
 #[test]
 fn credit_freed_skips_residual_reclaim_arrived_during_release_and_reports_cleared_peers() {
     let gpu_a = [1u8; 16];
@@ -402,7 +426,6 @@ fn clear_all_pending_aborts_in_flight_reclaim_and_cancels_queued() {
 #[test]
 fn ask_bound_unblocks_and_sends_lift_bound_when_cancelled_mid_wait() {
     use std::sync::Arc;
-    use std::time::Instant;
 
     use super::ReclaimState;
     use crate::scheduler::{Bounded, Message};
@@ -412,9 +435,9 @@ fn ask_bound_unblocks_and_sends_lift_bound_when_cancelled_mid_wait() {
     let start_lift_epoch = lock(&switch_host).enter_direct_reclaim(gpu);
     let (tx, rx) = crossbeam_channel::unbounded();
 
-    // Simulate a scheduler that receives `Message::Bound` and never replies until
-    // `Message::LiftBound` arrives (reproducing the `LiftBound`-before-`Bound` race). The bound
-    // has no deadline: only the cancellation ends the wait.
+    // Simulate a scheduler that receives a reclaim `Message::Bound`, which carries no deadline,
+    // and never replies until `Message::LiftBound` arrives (reproducing the
+    // `LiftBound`-before-`Bound` race): the cancellation is the only event that ends the wait.
     let switch_host_cancel = Arc::clone(&switch_host);
     let watcher = std::thread::spawn(move || {
         let first = rx
@@ -422,29 +445,23 @@ fn ask_bound_unblocks_and_sends_lift_bound_when_cancelled_mid_wait() {
             .expect("expected Message::Bound");
         assert!(matches!(
             first,
-            Message::Bound(1, 200, None, BoundMode::Reclaim { yields: None, .. }, _)
+            Message::Bound(1, 200, None, BoundMode::Reclaim { yields: false, .. }, _)
         ));
         // Target epoch fails and rolls back while `ask_bound` is blocked waiting on the reply.
         assert!(lock(&switch_host_cancel).clear_all_pending());
-        // `ask_bound` must promptly send `Message::LiftBound(Some(1))`.
+        // The cancellation alone ends the wait: `ask_bound` lifts the bound.
         let second = rx
             .recv_timeout(Duration::from_secs(2))
             .expect("expected follow-up Message::LiftBound");
         assert!(matches!(second, Message::LiftBound(Some(1))));
     });
 
-    let started = Instant::now();
     let outcome =
         super::ask_bound_with_state(&tx, (0, 1, 200), &switch_host, (gpu, start_lift_epoch))
             .expect("ask_bound should return Cancelled without error");
     watcher.join().expect("watcher thread panicked");
 
     assert!(matches!(outcome, Some(Bounded::Ended(0))));
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "ask_bound must abort promptly on cancellation, took {:?}",
-        started.elapsed()
-    );
 }
 
 #[test]
@@ -503,7 +520,7 @@ fn shared_region_group_coalesces_tp_gpus_and_isolates_disjoint_lifts() {
     assert!(!all_clear);
     assert!(state.is_group_cancelled(dis_gid));
     assert!(!state.is_group_cancelled(tp_gid));
-    assert!(state.finish_group(dis_gid).is_empty());
+    assert!(state.finish_group(dis_gid).0.is_empty());
 
     // Lifting GPU 0 alone must NOT cancel `tp_gid` while GPUs 1, 2, 3 remain active.
     let (_, cancelled_regions, all_clear) = state.clear_pending_with_regions(gpu_0);
@@ -512,7 +529,8 @@ fn shared_region_group_coalesces_tp_gpus_and_isolates_disjoint_lifts() {
     assert!(!state.is_group_cancelled(tp_gid));
 
     // Finishing `tp_gid` returns all remaining non-cancelled sibling GPUs (`gpu_1`, `gpu_2`, `gpu_3`).
-    let mut reported = state.finish_group(tp_gid);
+    let (mut reported, interrupted) = state.finish_group(tp_gid);
+    assert!(!interrupted);
     reported.sort();
     assert_eq!(reported, vec![gpu_1, gpu_2, gpu_3]);
 }
@@ -610,17 +628,16 @@ fn interrupted_reservation(lift: bool) {
 /// End-to-end behavioral regression (Task 2): once retained `kv_ro` is drained to its minimum
 /// floor (`from = 1`, zero releasable segments) and writable `kv_rw` has active decode requests
 /// covering its entire tail (`NoStarveWriteArena` forbids bounding `kv_rw` below `running_reach`),
-/// a reclaim pass MUST:
+/// `reclaim_gpu` MUST:
 /// 1. harvest any empty tail strictly above `running_reach` first (`freed_bytes > 0`, `exhausted = false`),
 /// 2. on the follow-up reclaim with zero empty tail left above `running_reach`, issue zero
 ///    `Message::Bound` to `kv_rw` and immediately report `ReportReclaimed { gpu, exhausted: true }`
 ///    (without spinning `exhausted = false`), while
-/// 3. still reporting `exhausted = false` and running Pass 2 when retained `kv_ro` holds a
-///    releasable pinned segment (`table.len() > 1`).
+/// 3. still reporting `exhausted = false` when retained `kv_ro` holds a releasable pinned segment
+///    (`table.len() > 1`), and running Stage 2 yielding bounds for `reclaim_own`.
 #[test]
 fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_releasable() {
     use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-    use std::time::Instant;
 
     use storage::runtime::{self, Class, Medium, Open, Region};
     use testkit::LONG;
@@ -720,14 +737,20 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
         }
     };
 
+    // What the epoch's own pass (`reclaim_own`, a case run with `own`) returned.
+    let own_result = Mutex::new(None);
+
     // Helper that runs one reclaim pass against a mock peer + scheduler and returns
-    // `(reported_exhausted_flags, rw_bound_kepts, ro_bound_calls, final_rw_segs, elapsed)`.
+    // `(reported_exhausted_flags, rw_bound_kepts, ro_bound_calls, final_rw_segs)`. The mock
+    // scheduler answers every reclaim bound as the scheduler does when no release the bound
+    // issued can move its region: at once, held, with the running requests that keep it.
     let run_case = |rw_segs: u32,
                     ro_segs: u32,
                     rw_running_reach: u32,
                     rw_reach: u32,
                     ro_running_reach: u32,
-                    request_segs: u32| {
+                    request_segs: u32,
+                    own: bool| {
         let server = StorageServer::start();
         let head = StorageClient::connect_head(
             &server.socket,
@@ -861,7 +884,8 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
                     Message::TailPages(region, _, reply) => {
                         let _ = reply.send(no_tail_blocks(region));
                     }
-                    Message::Bound(region, kept, _, _, reply) => {
+                    Message::Bound(region, kept, deadline, _, reply) => {
+                        assert_eq!(deadline, None, "a reclaim bound carries no deadline");
                         if region == rw_num {
                             lock(&rw_bound_kepts_bg).push(kept);
                             // Empty/unpinned-tail bound strictly above `running_reach` succeeds
@@ -890,17 +914,29 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
         });
 
         let switch_host = Mutex::new(ReclaimState::default());
-        let started = Instant::now();
-        reclaim_gpu(
-            std::slice::from_ref(&tx),
-            &head,
-            &binding,
-            &switch_host,
-            gpu,
-            u64::from(request_segs * SEG_UNITS) * UNIT_BYTES,
-        )
-        .expect("reclaim succeeds");
-        let elapsed = started.elapsed();
+        let bytes = u64::from(request_segs * SEG_UNITS) * UNIT_BYTES;
+        if own {
+            let reclaimed = reclaim_own(
+                std::slice::from_ref(&tx),
+                &head,
+                &binding,
+                (&switch_host, &config),
+                (gpu, bytes),
+            )
+            .expect("the epoch's own pass succeeds");
+            *lock(&own_result) = Some(reclaimed);
+        } else {
+            reclaim_gpu(
+                std::slice::from_ref(&tx),
+                &head,
+                &binding,
+                &switch_host,
+                &config,
+                gpu,
+                bytes,
+            )
+            .expect("reclaim succeeds");
+        }
 
         drop(tx);
         sched_thread.join().expect("scheduler thread joined");
@@ -915,16 +951,15 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
             rw_kepts,
             ro_bounds.load(Ordering::Acquire),
             rw_owned.load(Ordering::Acquire),
-            elapsed,
         )
     };
 
     // Case 1: `kv_ro` already at `from = 1` (0 releasable segments), writable `kv_rw` has 4
     // segments with active decode pinning up to the top segment (`running_reach = 63`, 0 empty
     // tail above `running_reach`). MUST issue 0 `Message::Bound` to `kv_rw` and immediately
-    // report `exhausted = true` (zero 50 ms pace sleep / zero Pass 2 wait).
-    let (flags1, rw_k1, ro_b1, rw_rem1, _) =
-        run_case(4, 1, 4 * SEG_UNITS - 1, 4 * SEG_UNITS - 1, 0, 2);
+    // report `exhausted = true` without any Pass 2 bound.
+    let (flags1, rw_k1, ro_b1, rw_rem1) =
+        run_case(4, 1, 4 * SEG_UNITS - 1, 4 * SEG_UNITS - 1, 0, 2, false);
     assert_eq!(flags1, vec![true], "must report exhausted=true immediately");
     assert!(
         rw_k1.is_empty(),
@@ -937,8 +972,8 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
     // (strictly below segment 2's addressable start `31 = 2 * SEG_UNITS - reserved`), leaving 2
     // empty tail segments above `running_reach`. Fast harvest releases both (`rw_rem == 2`) and
     // reports `exhausted = false`.
-    let (flags2a, rw_k2a, ro_b2a, rw_rem2a, _) =
-        run_case(4, 1, 2 * SEG_UNITS - 2, 2 * SEG_UNITS - 2, 0, 2);
+    let (flags2a, rw_k2a, ro_b2a, rw_rem2a) =
+        run_case(4, 1, 2 * SEG_UNITS - 2, 2 * SEG_UNITS - 2, 0, 2, false);
     assert_eq!(
         flags2a,
         vec![false],
@@ -959,8 +994,8 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
     // (landing right on segment 2's addressable start `kept = 31`), leaving segment 3 (addressable
     // `[47..63)`) empty strictly above `running_reach`. Step 1a (`empty_tail`) must still harvest
     // segment 3 (`rw_rem == 3`) and report `exhausted = false`.
-    let (flags2b, rw_k2b, ro_b2b, rw_rem2b, _) =
-        run_case(4, 1, 2 * SEG_UNITS - 1, 2 * SEG_UNITS - 1, 0, 2);
+    let (flags2b, rw_k2b, ro_b2b, rw_rem2b) =
+        run_case(4, 1, 2 * SEG_UNITS - 1, 2 * SEG_UNITS - 1, 0, 2, false);
     assert_eq!(
         flags2b,
         vec![false],
@@ -978,15 +1013,17 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
     );
 
     // Case 3: `kv_ro` STILL has 2 segments (`from = 2`, 1 releasable segment) pinned by running
-    // requests (`ro_running_reach = 31`). Pass 2 MUST run on `kv_ro` (never `kv_rw`) and report
-    // `exhausted = false` so Storage Server keeps waiting for Pass 2 compaction.
-    let (flags3, rw_k3, _, _, _) = run_case(
+    // requests (`ro_running_reach = 31`). `Event::Reclaim` (`own = false`) leaves running requests
+    // untouched (never bounding `kv_rw` or preempting `kv_ro`) and reports `exhausted = false`
+    // while `kv_ro` still holds an unshared segment. Case 6 verifies `reclaim_own` Stage 2 bounds.
+    let (flags3, rw_k3, ro_b3, _) = run_case(
         4,
         2,
         4 * SEG_UNITS - 1,
         4 * SEG_UNITS - 1,
         2 * SEG_UNITS - 1,
         2,
+        false,
     );
     assert_eq!(
         flags3,
@@ -997,6 +1034,10 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
         rw_k3.is_empty(),
         "must never bound kv_rw while kv_ro still has releasable segments"
     );
+    assert_eq!(
+        ro_b3, 0,
+        "Event::Reclaim leaves pinned kv_ro requests untouched; Case 6 tests reclaim_own Stage 2"
+    );
 
     // Case 4 (W3/W5/W8 DEP4 regression): retained `kv_ro` still has pinned segments (`ro_segs = 2`,
     // `ro_running_reach = 31` — zero unpinned tail left in `kv_ro`), while writable `kv_rw` holds
@@ -1004,13 +1045,14 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
     // leaving 8 empty segments above `running_reach`). Stage 1 MUST immediately harvest the
     // requested 2 idle `kv_rw` segments strictly above `running_reach` (`rw_rem == 8`,
     // `flags == [false]`) without starving `kv_rw` and without stalling 30s on pinned `kv_ro`.
-    let (flags4, rw_k4, ro_b4, rw_rem4, _) = run_case(
+    let (flags4, rw_k4, ro_b4, rw_rem4) = run_case(
         10,
         2,
         2 * SEG_UNITS - 2,
         2 * SEG_UNITS - 2,
         2 * SEG_UNITS - 1,
         2,
+        false,
     );
     assert_eq!(
         flags4,
@@ -1038,13 +1080,14 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
     // `kept = 15 < 31` (`past_running > 0`), so Step 1b `unpinned_tail` must harvest `[3..6)`
     // with `unpinned_kept = 47 > 31` while preserving segment 2 as boundary headroom
     // (`NoStarveWriteArena`: `rw_rem == 3`, NOT `2`).
-    let (flags5, rw_k5, _ro_b5, rw_rem5, _) = run_case(
+    let (flags5, rw_k5, _ro_b5, rw_rem5) = run_case(
         6,
         2,
         2 * SEG_UNITS - 1,
         6 * SEG_UNITS - 1,
         2 * SEG_UNITS - 1,
         5,
+        false,
     );
     assert_eq!(
         flags5,
@@ -1060,8 +1103,310 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
         rw_rem5, 3,
         "segments [3..6) must be harvested via past_running > 0 unpinned_tail while segment 2 stays intact"
     );
+
+    // Case 6: case 3's tails, given back for the epoch's own generation (`reclaim_own`). Running
+    // requests pin the only releasable `kv_ro` segment, so the pass makes them give way as a
+    // Storage Server demand's pass does (a yielding bound on `kv_ro`, never on `kv_rw`), reports
+    // nothing to the Storage Server, which asked for nothing, and, as these requests never let
+    // the tail go, ends exhausted, which the generation refuses with as its shortfall.
+    let (flags6, rw_k6, ro_b6, rw_rem6) = run_case(
+        4,
+        2,
+        4 * SEG_UNITS - 1,
+        4 * SEG_UNITS - 1,
+        2 * SEG_UNITS - 1,
+        2,
+        true,
+    );
+    assert_eq!(*lock(&own_result), Some(Reclaimed::Exhausted));
+    assert!(
+        flags6.is_empty(),
+        "the own pass reports nothing to the Storage Server"
+    );
+    assert!(
+        rw_k6.is_empty(),
+        "no kv_rw bound below its running requests"
+    );
+    assert!(
+        ro_b6 >= 1,
+        "the running requests of kv_ro are asked to give way"
+    );
+    assert_eq!(rw_rem6, 4);
 }
 
+/// Regression: if one Stage-2 candidate's scheduler disconnects mid-`Select` (`None =>` error),
+/// RAII guards MUST unregister the `ReclaimState::cancel_waiters` entry AND send
+/// `Message::LiftBound` to every remaining bound sibling candidate so no scheduler is left pinned
+/// and no cancel waiter leaks.
+#[test]
+fn stage2_select_error_lifts_remaining_bound_siblings_and_unregisters_cancel_waiter() {
+    use storage::runtime::{self, Class, GroupId, Medium, Open, Region};
+    use testkit::LONG;
+    use testkit::serving::{DEPLOYMENT, StorageServer};
+
+    use crate::executor::messages::{
+        DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply, ToPeer,
+    };
+    use crate::executor::peers::{Liveness, Remote, accept, register};
+    use crate::process::topology::binding::{Room, Target, WeightBinding};
+    use crate::storage::client::StorageClient;
+    use crate::storage::pool::info::{CacheSegment, CacheTable};
+
+    const SEG_UNITS: u32 = 16;
+    const UNIT_BYTES: u64 = 4096;
+    const G0: GroupId = GroupId(0);
+    const G1: GroupId = GroupId(1);
+    let gpu = [0x6B_u8; 16];
+    let server = StorageServer::start();
+    let head = StorageClient::connect_head(
+        &server.socket,
+        DEPLOYMENT,
+        1,
+        1,
+        server.claim(1),
+        crate::storage::client::StorageContext::default(),
+    )
+    .expect("connect head");
+
+    let make_region = |name: &str| Region {
+        name: name.to_owned(),
+        tier: Medium::Device,
+        space: name.to_owned(),
+        unit_bytes: UNIT_BYTES,
+        part_bytes: UNIT_BYTES,
+        reserved: 1,
+        units: 2 * SEG_UNITS - 1,
+        limit: 2 * SEG_UNITS,
+        segments: (0..2)
+            .map(|ord| {
+                (
+                    storage::Segment {
+                        epoch: 1,
+                        ordinal: ord,
+                    },
+                    ord * SEG_UNITS,
+                    SEG_UNITS,
+                )
+            })
+            .collect(),
+        memory: String::new(),
+    };
+    let class = |units| Class {
+        units,
+        host: None,
+        tensors: [0; 32],
+        encoding: [0; 32],
+        context: None,
+        pages: Vec::new(),
+    };
+    let open = Open {
+        oldest: runtime::VERSIONS.oldest(),
+        newest: Some(runtime::VERSIONS.newest()),
+        epoch: 1,
+        trial: false,
+        regions: vec![
+            make_region("kv-sched-0"),
+            make_region("kv-sched-1"),
+            Region {
+                name: "slots".to_owned(),
+                tier: Medium::Device,
+                space: "slots".to_owned(),
+                unit_bytes: 256,
+                part_bytes: 256,
+                reserved: 1,
+                units: 4,
+                limit: 5,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+        ],
+        classes: vec![class(1), class(0)],
+        trajectory: 1,
+        groups: vec![
+            runtime::Group {
+                id: G0,
+                memory: "memory-0".to_owned(),
+                slots: 2,
+                regions: vec![vec![0], Vec::new()],
+                receives: Vec::new(),
+                parts: Vec::new(),
+            },
+            runtime::Group {
+                id: G1,
+                memory: "memory-1".to_owned(),
+                slots: 2,
+                regions: vec![vec![1], Vec::new()],
+                receives: Vec::new(),
+                parts: Vec::new(),
+            },
+        ],
+        schedulers: vec![vec![G0], vec![G1]],
+    };
+    let _pairs = head.open(open).expect("open 2-scheduler session");
+    let (_, opened) = head.session().expect("session");
+    let reg0 = opened.regions[0].0;
+
+    let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = listener.endpoint().to_string();
+    let peer_thread = std::thread::spawn(move || {
+        let mut channel = register(&address, 1, 1, LONG).expect("register peer");
+        loop {
+            let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                continue;
+            };
+            match request {
+                MainProcessRequest::Data { operation } => {
+                    let reply = match &operation {
+                        DataOperation::DeviceRooms { .. } => OperatedReply::DeviceRooms(vec![(
+                            gpu,
+                            Room {
+                                quota: 1 << 30,
+                                free: 1 << 30,
+                                elsewhere: 0,
+                                quota_deficit: 0,
+                            },
+                            UNIT_BYTES,
+                        )]),
+                        DataOperation::SegmentTables { .. } => {
+                            let segments = (0..2)
+                                .map(|ord| CacheSegment {
+                                    epoch: 1,
+                                    ordinal: ord,
+                                    units: SEG_UNITS,
+                                })
+                                .collect();
+                            OperatedReply::Tables(vec![Some(CacheTable { segments, held: 2 })])
+                        }
+                        DataOperation::DualLayout { .. } => OperatedReply::DualLayout(None),
+                        DataOperation::ReclaimGpuInfo { .. } => OperatedReply::ReclaimGpuInfo(
+                            crate::storage::client::ReclaimGpuInfo::default(),
+                        ),
+                        DataOperation::Places { .. } => OperatedReply::Places(Vec::new()),
+                        DataOperation::ReportReclaimed { .. } => OperatedReply::Unit,
+                        other => panic!("unexpected peer operation: {other:?}"),
+                    };
+                    channel
+                        .deliver(&FromPeer {
+                            id,
+                            response: MainProcessResponse::Operated { reply },
+                        })
+                        .expect("deliver peer reply");
+                }
+                MainProcessRequest::Close => return,
+                other => panic!("unexpected peer request: {other:?}"),
+            }
+        }
+    });
+
+    let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+    let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+    let config = testkit::serving::launch().engine_config;
+    let binding = WeightBinding::new(
+        Vec::new(),
+        Target::of(&config, BTreeMap::new()),
+        vec![(vec![G0, G1], Arc::clone(&remote))],
+    );
+
+    let (tx0, rx0) = crossbeam_channel::unbounded::<Message>();
+    let (tx1, rx1) = crossbeam_channel::unbounded::<Message>();
+    let (s0_bound_tx, s0_bound_rx) = crossbeam_channel::bounded(1);
+
+    // Scheduler 0 reports its tail pinned in Stage 1 (`past_running > 0`, so Stage 1 issues zero
+    // `Message::Bound`), holds its Stage-2 `Message::Bound` reply open, and waits for RAII
+    // `Message::LiftBound(Some(reg0))` once Scheduler 1 disconnects mid-`Select`.
+    let s0 = std::thread::spawn(move || {
+        let mut held_reply = None;
+        let mut saw_lift = false;
+        while let Ok(msg) = rx0.recv() {
+            match msg {
+                Message::InspectTail(_, kept, reply) => {
+                    let reach = 2 * SEG_UNITS - 1;
+                    let _ = reply.send(crate::scheduler::TailState {
+                        reach,
+                        running_reach: reach,
+                        past_unowned: 0,
+                        past_running: usize::from(reach > kept),
+                        pending_demand: 0,
+                    });
+                }
+                Message::TailPages(region, _, reply) => {
+                    let _ = reply.send(no_tail_blocks(region));
+                }
+                Message::Bound(_, _, _, _, reply) => {
+                    held_reply = Some(reply);
+                    let _ = s0_bound_tx.send(());
+                }
+                Message::LiftBound(Some(region)) if region == reg0 => {
+                    saw_lift = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        drop(held_reply);
+        saw_lift
+    });
+
+    // Scheduler 1 also enters Stage 2 directly, waits until Scheduler 0 has received its Stage-2
+    // `Message::Bound`, and drops its reply channel to force `Select`'s `None => Err(stopped(1))`.
+    let s1 = std::thread::spawn(move || {
+        while let Ok(msg) = rx1.recv() {
+            match msg {
+                Message::InspectTail(_, kept, reply) => {
+                    let reach = 2 * SEG_UNITS - 1;
+                    let _ = reply.send(crate::scheduler::TailState {
+                        reach,
+                        running_reach: reach,
+                        past_unowned: 0,
+                        past_running: usize::from(reach > kept),
+                        pending_demand: 0,
+                    });
+                }
+                Message::TailPages(region, _, reply) => {
+                    let _ = reply.send(no_tail_blocks(region));
+                }
+                Message::Bound(_, _, _, _, reply) => {
+                    let _ = s0_bound_rx.recv();
+                    drop(reply);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let switch_host = Mutex::new(ReclaimState::default());
+    let result = reclaim_own(
+        &[tx0.clone(), tx1.clone()],
+        &head,
+        &binding,
+        (&switch_host, &config),
+        // Both regions are required. Each has one releasable segment above its floor.
+        (gpu, u64::from(2 * SEG_UNITS) * UNIT_BYTES),
+    );
+    let err = result.expect_err("disconnected Stage-2 scheduler must error");
+    assert!(
+        format!("{err:#}").contains("scheduler 1"),
+        "expected Stage-2 scheduler 1 disconnect error, got: {err:#}"
+    );
+
+    drop(tx0);
+    drop(tx1);
+    assert!(
+        s0.join().unwrap(),
+        "RAII BoundWaiters must send Message::LiftBound to surviving sibling"
+    );
+    s1.join().unwrap();
+    assert_eq!(
+        lock(&switch_host).cancel_waiter_count(),
+        0,
+        "RAII CancelRegistration must unregister cancel_waiter on Stage-2 error"
+    );
+
+    drop(binding);
+    remote.close();
+    peer_thread.join().unwrap();
+}
 /// `unshared_tail_start` and `tail_plan` operate strictly on the contiguous unshared suffix
 /// past the last shared segment so reclaim never tries to bound/evict shared prefix segments
 /// when `needed_bytes` exceeds the unshared suffix, and accurately reports no releasable tail
@@ -1105,7 +1450,7 @@ fn unshared_tail_start_and_tail_plan_bound_contiguous_unshared_suffix() {
 
 /// When `kv_rw` is at its 1-segment floor and `kv_ro` holds a shared prefix `[0..3]` followed by
 /// an unshared tail `[3..6]` with running requests pinned ONLY inside the shared prefix `[0..3]`,
-/// A reclaim pass harvests the unshared `kv_ro` tail immediately without stalling on
+/// `reclaim_gpu` harvests the unshared `kv_ro` tail immediately without stalling on
 /// the shared prefix and reports `exhausted = false`.
 #[test]
 fn reclaim_harvests_unshared_ro_tail_when_rw_at_floor_and_prefix_pinned() {
@@ -1377,6 +1722,7 @@ fn reclaim_harvests_unshared_ro_tail_when_rw_at_floor_and_prefix_pinned() {
         &head,
         &binding,
         &switch_host,
+        &testkit::serving::launch().engine_config,
         gpu,
         10 * SEG_BYTES,
     )
@@ -1413,7 +1759,7 @@ fn build_switch_host_plans_sizes_exact_unheld_tail_and_respects_budget_and_host_
     use storage::runtime::{Class, Group, GroupId, Open};
 
     use super::host::{budget_limit, build_switch_host_plans};
-    use super::state::AttachedSwitchHost;
+    use super::state::AttachedHost;
 
     let open = Open {
         oldest: storage::runtime::VERSIONS.oldest(),
@@ -1446,29 +1792,73 @@ fn build_switch_host_plans_sizes_exact_unheld_tail_and_respects_budget_and_host_
     cfg.parallel.worker_groups.clear();
     cfg.kv_cache.host_tier = true;
     cfg.kv_cache.prefix_caching = true;
-    assert!(build_switch_host_plans(&cfg, None, &open, &[4], &[], 1 << 30).is_empty());
+    assert!(
+        build_switch_host_plans(
+            &cfg,
+            &switch_cache(tensor::DType::BF16, 1),
+            &open,
+            &[4],
+            &[],
+            1 << 30
+        )
+        .is_empty()
+    );
 
     // `prefix_caching = false` never attaches temporary switch host regions.
     cfg.kv_cache.host_tier = false;
     cfg.kv_cache.prefix_caching = false;
-    assert!(build_switch_host_plans(&cfg, None, &open, &[4], &[], 1 << 30).is_empty());
+    assert!(
+        build_switch_host_plans(
+            &cfg,
+            &switch_cache(tensor::DType::BF16, 1),
+            &open,
+            &[4],
+            &[],
+            1 << 30
+        )
+        .is_empty()
+    );
 
     // `tail == 0` attaches nothing.
     cfg.kv_cache.prefix_caching = true;
-    assert!(build_switch_host_plans(&cfg, None, &open, &[0], &[], 1 << 30).is_empty());
+    assert!(
+        build_switch_host_plans(
+            &cfg,
+            &switch_cache(tensor::DType::BF16, 1),
+            &open,
+            &[0],
+            &[],
+            1 << 30
+        )
+        .is_empty()
+    );
 
     // A region's address range is the whole budget in its units, reserved when it is first
     // attached, whatever the first tail; the attachment grows nothing, and the plan states the
     // units the tail reserves. Tensor parallel width = 2 ranks (`unit_bytes = 2 * 4096 = 8192`),
     // budget 1 GiB.
-    let first = build_switch_host_plans(&cfg, None, &open, &[3], &[], 1 << 30);
+    let first = build_switch_host_plans(
+        &cfg,
+        &switch_cache(tensor::DType::BF16, 1),
+        &open,
+        &[3],
+        &[],
+        1 << 30,
+    );
     assert_eq!(first[0].attachment.region.units, 0);
     assert_eq!(first[0].units, 3);
     assert_eq!(first[0].attachment.region.limit, (1 << 30) / 8192);
 
     // Budget = 5 units (40960 bytes); tail = 3 -> a reservation of 3 units in a region whose
     // address range is the 5 units the budget holds, canonical name `host kv 0 <16-hex>`.
-    let plans = build_switch_host_plans(&cfg, None, &open, &[3], &[], 5 * 8192);
+    let plans = build_switch_host_plans(
+        &cfg,
+        &switch_cache(tensor::DType::BF16, 1),
+        &open,
+        &[3],
+        &[],
+        5 * 8192,
+    );
     assert_eq!(plans.len(), 1);
     let plan = &plans[0];
     assert_eq!(plan.class, 0);
@@ -1481,7 +1871,7 @@ fn build_switch_host_plans_sizes_exact_unheld_tail_and_respects_budget_and_host_
     assert_eq!(plan.attachment.region.limit, 5);
 
     // A later wave of the attached region reserves its own tail in the same address range.
-    let existing = vec![AttachedSwitchHost {
+    let existing = vec![AttachedHost {
         class: 0,
         name: plan.attachment.region.name.clone(),
         region_number: 7,
@@ -1489,7 +1879,14 @@ fn build_switch_host_plans_sizes_exact_unheld_tail_and_respects_budget_and_host_
         limit_units: 5,
         unit_bytes: 8192,
     }];
-    let wave2 = build_switch_host_plans(&cfg, None, &open, &[2], &existing, 5 * 8192);
+    let wave2 = build_switch_host_plans(
+        &cfg,
+        &switch_cache(tensor::DType::BF16, 1),
+        &open,
+        &[2],
+        &existing,
+        5 * 8192,
+    );
     assert_eq!(wave2.len(), 1);
     assert!(!wave2[0].is_new);
     assert_eq!(wave2[0].units, 2);
@@ -1595,7 +1992,14 @@ fn multi_host_switch_host_plan_uses_member_order_and_peer_ranks_resolve_real_hos
         schedulers: vec![vec![G0]],
     };
 
-    let plans = build_switch_host_plans(&cfg, None, &open, &[2], &[], 1 << 30);
+    let plans = build_switch_host_plans(
+        &cfg,
+        &switch_cache(tensor::DType::BF16, 1),
+        &open,
+        &[2],
+        &[],
+        1 << 30,
+    );
     assert_eq!(plans.len(), 1);
     let attach = &plans[0].attachment;
     assert_eq!(attach.region.part_bytes, 4096);
@@ -1790,7 +2194,14 @@ fn reserve_switch_host_propagates_effective_limit_and_places_remote_peer_parts()
     // Seed head's `BufferPool` with an address range larger than the one the plan asks for (the
     // budget's units) for the canonical class-0 host region, then detach it so the pool
     // preserves that larger `pool_limit` while the next switch-host plan asks for less.
-    let seed_plans = build_switch_host_plans(&config, None, &open, &[4], &[], 1 << 30);
+    let seed_plans = build_switch_host_plans(
+        &config,
+        &switch_cache(tensor::DType::BF16, 1),
+        &open,
+        &[4],
+        &[],
+        1 << 30,
+    );
     assert_eq!(seed_plans.len(), 1);
     let canonical_name = seed_plans[0].attachment.region.name.clone();
     let requested_limit = seed_plans[0].attachment.region.limit;
@@ -1897,6 +2308,7 @@ fn reserve_switch_host_propagates_effective_limit_and_places_remote_peer_parts()
         schedulers: std::slice::from_ref(&sched_tx),
         head: &head,
         binding: &binding,
+        cache: Some(Arc::new(switch_cache(tensor::DType::BF16, 1))),
         switch_host: &switch_host,
         config: &config,
         gpu,
@@ -1914,6 +2326,7 @@ fn reserve_switch_host_propagates_effective_limit_and_places_remote_peer_parts()
     unbudgeted.kv_cache.host_gib = None;
     let unbudgeted_ctx = ReleaseContext {
         config: &unbudgeted,
+        cache: ctx.cache.clone(),
         ..ctx
     };
     assert_eq!(
@@ -2187,6 +2600,7 @@ fn reserve_switch_host_partial_failure_rollback_preserves_earlier_live_class() {
         schedulers: std::slice::from_ref(&sched_tx),
         head: &head,
         binding: &binding,
+        cache: Some(Arc::new(switch_cache(tensor::DType::BF16, 2))),
         switch_host: &switch_host,
         config: &config,
         gpu,
@@ -2407,6 +2821,7 @@ fn a_tail_whose_reservation_is_refused_demotes_and_preempts_nothing() {
         schedulers: std::slice::from_ref(&sched_tx),
         head: &head,
         binding: &binding,
+        cache: Some(Arc::new(switch_cache(tensor::DType::BF16, 1))),
         switch_host: &switch_host,
         config: &config,
         gpu,
@@ -2582,6 +2997,7 @@ fn a_short_yield_renews_its_class_reservation_with_the_units_its_stores_need() {
         schedulers: std::slice::from_ref(&sched_tx),
         head: &head,
         binding: &binding,
+        cache: Some(Arc::new(switch_cache(tensor::DType::BF16, 1))),
         switch_host: &switch_host,
         config: &config,
         gpu,
@@ -2622,4 +3038,62 @@ fn a_short_yield_renews_its_class_reservation_with_the_units_its_stores_need() {
     drop(again);
     drop(sched_tx);
     sched_thread.join().unwrap();
+}
+
+/// A switch-time host region of a class that stores its keys and values in E4M3 holds each block
+/// whole: a unit's part on a rank is the block's page of 2048 bytes (16 positions of one head of 64
+/// E4M3 keys and as many values), then the scales of its one layer's keys and values, two F32s
+/// padded to 256 bytes. The plan reserves the tail's units in the class's region, whose address
+/// range is the budget in those units.
+#[test]
+fn build_switch_host_plans_holds_the_scales_of_an_e4m3_class_after_its_pages() {
+    use storage::runtime::{Class, Group, GroupId, Open};
+
+    use super::host::build_switch_host_plans;
+
+    let cache = switch_cache(tensor::DType::F8E4M3, 1);
+    let (tensors, encoding) = cache.class_digests(0, 2);
+    let open = Open {
+        oldest: storage::runtime::VERSIONS.oldest(),
+        newest: Some(storage::runtime::VERSIONS.newest()),
+        epoch: 1,
+        trial: false,
+        regions: Vec::new(),
+        classes: vec![Class {
+            units: 1,
+            host: None,
+            tensors,
+            encoding,
+            context: Some(storage::runtime::Context::Appended { positions: 16 }),
+            pages: cache.classes[0].pages(),
+        }],
+        trajectory: 0,
+        groups: vec![Group {
+            id: GroupId(0),
+            memory: "host0/0,host0/1".to_owned(),
+            slots: 0,
+            regions: vec![vec![0]],
+            receives: Vec::new(),
+            parts: Vec::new(),
+        }],
+        schedulers: vec![vec![GroupId(0)]],
+    };
+    let mut cfg = testkit::serving::launch().engine_config;
+    cfg.parallel.worker_groups.clear();
+    cfg.kv_cache.host_tier = false;
+    cfg.kv_cache.prefix_caching = true;
+
+    assert_eq!(cache.classes[0].pages(), vec![(2048, 2048)]);
+    let part = 2048 + 256;
+    let plans = build_switch_host_plans(&cfg, &cache, &open, &[3], &[], 1 << 30);
+    let [plan] = plans.as_slice() else {
+        panic!("the E4M3 class's tail is planned: {plans:?}");
+    };
+    assert_eq!(plan.attachment.region.part_bytes, part);
+    assert_eq!(plan.attachment.region.unit_bytes, 2 * part);
+    assert_eq!(plan.units, 3);
+    assert_eq!(
+        u64::from(plan.attachment.region.limit),
+        (1 << 30) / (2 * part)
+    );
 }

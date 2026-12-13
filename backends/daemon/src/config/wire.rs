@@ -22,7 +22,7 @@ use serde::ser::{SerializeStruct as _, Serializer};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CheckpointOptions, Config, DiagnosticsOptions, EngineOptions, PlacementOptions, ServiceOptions,
+    CheckpointOptions, Config, DiagnosticsOptions, EngineOptions, NodeTopology, ServiceOptions,
     ServingControls,
 };
 
@@ -157,7 +157,7 @@ const _: fn(&Config) = |config: &Config| {
                 media: _,
             },
         placement:
-            PlacementOptions {
+            NodeTopology {
                 tensor_parallel_size: _,
                 data_parallel_size: _,
                 worker_groups: _,

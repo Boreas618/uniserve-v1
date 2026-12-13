@@ -464,5 +464,95 @@ fn in_flight_release_or_describe_does_not_emit_duplicate_describe_release() {
     assert_eq!(third_bytes.unwrap(), 100);
 }
 
+#[test]
+fn a_stale_release_plan_from_a_lifted_demand_does_not_fail_the_next_plan() {
+    let server = with_stand_in();
+    let (claim, _daemon, mut pred_head, mut pred_worker) = leaving_predecessor(&server, THIS_BUILD);
+
+    // First demand (300 bytes -> 200 bytes short) triggers DescribeRelease #1. Keep `worker1`
+    // connected so its 300-byte segment stays allocated while the second demand arrives.
+    let socket1 = server.socket.clone();
+    let first = std::thread::spawn(move || {
+        let mut worker = epoch_worker(&socket1, scope("text", 0), 2, claim);
+        let bytes = worker
+            .allocate(
+                Location::Device { gpu: GPU },
+                300,
+                Some(Segment {
+                    epoch: 2,
+                    ordinal: 0,
+                }),
+            )
+            .map(|(_, record, _)| record.bytes);
+        (worker, bytes)
+    });
+    match next_event(&mut pred_head) {
+        Event::DescribeRelease { gpu, need } => {
+            assert_eq!((gpu, need), (GPU, 200));
+        }
+        other => panic!("expected first DescribeRelease, got {other:?}"),
+    }
+
+    // Before the head replies to DescribeRelease #1, the predecessor frees enough private space
+    // for the first allocation to settle, lifting reclaim.
+    pred_worker
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 700)])
+        .unwrap();
+    let (_worker1, first_bytes) = first.join().unwrap();
+    assert_eq!(first_bytes.unwrap(), 300);
+    match next_event(&mut pred_head) {
+        Event::LiftReclaim { gpu } => assert_eq!(gpu, GPU),
+        other => panic!("expected LiftReclaim after first demand settled, got {other:?}"),
+    }
+
+    // A second demand (200 bytes -> 200 bytes short) triggers DescribeRelease #2 before the
+    // stale ReleasePlan #1 reaches the Storage Server.
+    let socket = server.socket.clone();
+    let second = std::thread::spawn(move || {
+        let mut worker = epoch_worker(&socket, scope("text", 0), 2, claim);
+        worker
+            .allocate(
+                Location::Device { gpu: GPU },
+                200,
+                Some(Segment {
+                    epoch: 2,
+                    ordinal: 1,
+                }),
+            )
+            .map(|(_, record, _)| record.bytes)
+    });
+    match next_event(&mut pred_head) {
+        Event::DescribeRelease { gpu, need } => {
+            assert_eq!((gpu, need), (GPU, 200));
+        }
+        other => panic!("expected second DescribeRelease, got {other:?}"),
+    }
+
+    // Now the stale ReleasePlan #1 arrives first on the FIFO connection, followed immediately by
+    // ReleasePlan #2. The stale plan must be dropped cleanly and ReleasePlan #2 must grant the
+    // second demand without rejecting it as a non-extending plan.
+    pred_head
+        .release_plan(GPU, vec![object(10, 200, &[])], false, Vec::new())
+        .unwrap();
+    pred_head
+        .release_plan(GPU, vec![object(11, 200, &[])], true, Vec::new())
+        .unwrap();
+
+    let command = match next_event(&mut pred_head) {
+        Event::Release {
+            command, objects, ..
+        } => {
+            assert_eq!(objects, vec![11]);
+            command
+        }
+        other => panic!("expected Release of object 11 from second plan, got {other:?}"),
+    };
+    pred_worker
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 500)])
+        .unwrap();
+    pred_head.command_done(GPU, command).unwrap();
+    assert_eq!(second.join().unwrap().unwrap(), 200);
+}
+
 /// This build's window, which agrees on the release plans version.
 const THIS_BUILD: Versions = ::storage::protocol::VERSIONS;

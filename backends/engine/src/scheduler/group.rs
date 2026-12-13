@@ -58,6 +58,10 @@ pub(crate) struct WorkerGroup {
     /// Batches of launched steps the group's queue has no place for yet, in launch order: each
     /// is submitted once a batch of the group returns (`config.queue_depth` on the device).
     pub queued: std::collections::VecDeque<crate::batch::ScheduleOutput>,
+    /// Highest batch stamp carried by a `Release`, `Detach`, or `Finish` whose pool answer
+    /// arrived while `BufferPool::retire` deferred releasing its pages/block pins behind that
+    /// batch (`returned() < deferred_until`). Cleared once `returned() >= deferred_until`.
+    pub deferred_until: u64,
 }
 
 impl WorkerGroup {
@@ -81,6 +85,7 @@ impl WorkerGroup {
             submitted: 0,
             in_flight: 0,
             queued: std::collections::VecDeque::new(),
+            deferred_until: 0,
         }
     }
 

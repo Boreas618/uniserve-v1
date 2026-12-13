@@ -10,8 +10,8 @@
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, bounded};
-use engine::scheduler::{BoundMode, Bounded, KeepFailure, Message};
-use proto::request::FinishReason;
+use engine::scheduler::{BoundMode, Bounded, KeepFailure, Message, Reservations};
+use proto::request::{FinishReason, MigrationCause};
 use storage::Key;
 use storage::runtime::{Completion, Page, Request};
 
@@ -1118,6 +1118,83 @@ fn a_yielding_bound_has_the_request_past_it_give_way_and_resume_from_the_host_ti
     }
 }
 
+/// Requests that give way for a reclaim bound stay preempted until the bound ends. A reclaim
+/// bound states the published blocks past it, and those stay cached on the device until the
+/// shrink takes them; a resumption maps the deepest cached prefix of a request's record, so a
+/// request resumed under the bound would map the bound's tail again, hold it, and keep the
+/// region from ever reaching the bound. Two requests that publish nothing hold the arena's low
+/// units while two more are placed past unit 32 and end, so the room below the bound is free;
+/// the two past it give way once, the bound is reached, and each then resumes and runs to its
+/// end.
+#[test]
+fn requests_that_give_way_for_a_reclaim_bound_resume_only_once_it_ends() {
+    let mut harness = Deployment::tokens().host(256).kv_units(64).build();
+    let fillers: Vec<_> = (1..=2u64)
+        .map(|id| {
+            let mut request = token(id, 60, 8);
+            request.cache.write = false;
+            harness.submit(request)
+        })
+        .collect();
+    harness.run_until(60, |harness| {
+        fillers.iter().all(|id| !harness.tokens(*id).is_empty())
+    });
+    let ids: Vec<_> = (3..=4u64)
+        .map(|id| harness.submit(token(id, 40, 24)))
+        .collect();
+    harness.run_until(400, |harness| {
+        fillers.iter().all(|id| harness.terminal(*id).is_some())
+            && ids.iter().all(|id| harness.tokens(*id).len() >= 2)
+    });
+    // The published blocks of the two requests, all past unit 32: the tail the bound states.
+    let tail: Vec<Key> = ids
+        .iter()
+        .flat_map(|id| harness.committed(harness.owner(*id, A).unwrap()))
+        .collect();
+    let units = 32;
+
+    let kv = harness.region("kv-0");
+    let (reply, replied) = bounded(1);
+    let deadline = harness.now() + Duration::from_secs(600);
+    harness.apply(Message::Bound(
+        kv,
+        units,
+        Some(deadline),
+        BoundMode::Reclaim {
+            tail: tail.into(),
+            yields: true,
+            reservations: Reservations::default(),
+        },
+        reply,
+    ));
+    harness.run_until(400, |_| !replied.is_empty());
+    match replied.try_recv().unwrap() {
+        Bounded::Reached(reached) => assert!(reached <= units, "{reached} > {units}"),
+        other => panic!("{other:?}: {}", harness.summary()),
+    }
+
+    harness.settle(800);
+    for id in &ids {
+        assert!(
+            harness.finished_with(*id, FinishReason::MaxTokens),
+            "{:?} {}",
+            harness.events(*id),
+            harness.summary()
+        );
+    }
+    harness.next_report();
+    let preempted: u64 = harness
+        .reports()
+        .into_iter()
+        .map(|report| report.preempted_requests)
+        .sum();
+    assert!(
+        preempted <= ids.len() as u64,
+        "{preempted} preemptions: {}",
+        harness.summary()
+    );
+}
+
 /// A yielding bound of a region without a host tier keeps the request past it running, as its
 /// KV would otherwise be lost: it is answered at once with the request that holds pages past
 /// it, the region keeps its quota, and the request runs to its end.
@@ -1139,6 +1216,52 @@ fn a_yielding_bound_without_a_host_tier_keeps_its_requests_and_is_unkept() {
     harness.settle(400);
     assert!(harness.finished_with(running, FinishReason::MaxTokens));
     assert_eq!(harness.tokens(running).len(), 24);
+}
+
+/// Sends a reclaim `Bound` (`BoundMode::Reclaim`, which carries no deadline) of the region `kv-0`
+/// to `units` and returns the receiver of its reply.
+fn bound_reclaim(harness: &mut Harness, units: u32) -> Receiver<Bounded> {
+    let kv = harness.region("kv-0");
+    let (reply, replied) = bounded(1);
+    harness.apply(Message::Bound(
+        kv,
+        units,
+        None,
+        BoundMode::Reclaim {
+            tail: std::sync::Arc::from([]),
+            yields: false,
+            reservations: Reservations::default(),
+        },
+        reply,
+    ));
+    replied
+}
+
+/// A reclaim bound waits for no request to end by itself. Below the pages a running request
+/// owns, with no release of its own under way, it is answered as it begins: held, with the
+/// request that keeps the region past it, the region left at its quota and the request running
+/// on to its end. Once the request ended, a reclaim bound to the same units is reached as soon as
+/// the pool answers the shrink it asks.
+#[test]
+fn a_reclaim_bound_is_held_at_once_past_a_running_request_and_reached_once_it_ended() {
+    let (mut harness, running, units) = running_past(Deployment::tokens());
+
+    let replied = bound_reclaim(&mut harness, units);
+    match replied.try_recv() {
+        Ok(Bounded::Held { requests, .. }) => assert_eq!(requests, 1),
+        other => panic!("a reclaim bound nothing it issued can advance is held at once: {other:?}"),
+    }
+
+    harness.settle(400);
+    assert!(harness.finished_with(running, FinishReason::MaxTokens));
+    assert_eq!(harness.tokens(running).len(), 24);
+
+    let replied = bound_reclaim(&mut harness, units);
+    harness.run_until(5, |_| !replied.is_empty());
+    match replied.try_recv() {
+        Ok(Bounded::Reached(reached)) => assert!(reached <= units, "{reached} > {units}"),
+        other => panic!("{other:?}"),
+    }
 }
 
 /// A drain ends every bound: a bound still owed is responded to with the units its region holds.
@@ -1317,6 +1440,74 @@ fn a_bound_compacts_movable_tail_pages_and_shared_prefix_below_bound_preserving_
         assert!(harness.finished_with(id, FinishReason::MaxTokens), "{id:?}");
         assert_eq!(harness.tokens(id).len(), expected);
     }
+}
+
+/// An update rolls back while the serving epoch drains lending its running requests. The target's
+/// promotion took the lease of the shared KV region while the serving epoch still ran requests,
+/// whose steps the target's allocator then placed, and the drain lent them at its first step
+/// boundary. The serving epoch's promotion reaches its own units before any `Resume`, as an engine
+/// resumes only once its region holds no unit past the segments its ranks map, and the serving
+/// epoch then serves on.
+#[test]
+fn a_rollback_while_a_lending_drain_runs_reaches_the_epoch_s_units_and_serves_on() {
+    let mut serving = Deployment::tokens().kv_units(16).kv_limit(64).build();
+    let running: Vec<_> = (1..=4)
+        .map(|id| serving.submit(token(id, 13, 200)))
+        .collect();
+    serving.run(20);
+    assert!(
+        running.iter().all(|&id| serving.terminal(id).is_none()),
+        "the requests still run when the update starts"
+    );
+
+    // The target's ranks create units 16 to 63, and its promotion takes the lease of the region.
+    let mut target = serving.beside(Deployment::tokens().kv_units(64));
+    target.grant("kv-0", 1, 16, 48);
+    target.resize("kv-0", 64);
+
+    // The serving epoch steps again beside the target and drains at its next step boundary,
+    // lending its running requests.
+    let mut serving = target.switch_to_parked();
+    let (reply, _drained) = bounded(1);
+    let boundary = serving.now();
+    serving.apply(Message::Drain(
+        MigrationCause::Drain,
+        Some(boundary),
+        false,
+        true,
+        reply,
+    ));
+    serving.run(5);
+
+    // The update rolls back: the target's session closes and the serving epoch is promoted again.
+    let target = serving.switch_to_parked();
+    let before = target.responses().len();
+    let mut serving = target.roll_back();
+    let kv = u32::from(serving.region("kv-0"));
+    let own = 16 * KV_UNIT;
+    let reached = |harness: &Harness| {
+        let responses = harness.responses().into_iter().skip(before);
+        responses
+            .filter_map(|response| match response {
+                (Request::SetTarget { arena, bytes }, Completion::Resized { bytes: took })
+                    if arena == kv && bytes == own =>
+                {
+                    Some(took)
+                }
+                _ => None,
+            })
+            .any(|took| took <= own)
+    };
+    serving.run_until(50, |harness| reached(harness));
+
+    serving.apply(Message::Resume);
+    let fresh = serving.submit(token(10, 13, 8));
+    serving.settle(800);
+    assert!(
+        serving.finished_with(fresh, FinishReason::MaxTokens),
+        "{:?}",
+        serving.terminal(fresh)
+    );
 }
 
 /// A rollback's promotion asks the pool for the serving epoch's own units while the target's

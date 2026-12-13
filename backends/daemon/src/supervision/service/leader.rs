@@ -71,10 +71,58 @@ pub(crate) fn serve_leader(start: LeaderStart, stop: &mut Stop) -> anyhow::Resul
 /// that added it to `hosts`, whose epoch places its engines there.
 pub(super) struct Held {
     owner: storage::Claimant,
-    asker: Asker,
+    asker: Requester,
     request: Request,
     /// When the wait ends.
     until: std::time::Instant,
+}
+
+/// Runs `work`, one step of a service round, and reports it when it held the service thread past
+/// the slow-loop threshold ([`::service::loop_stall_threshold_us`]), naming the step `op` and what
+/// it served (`detail`). A round serves every engine, client and member of the node one after the
+/// other, so a slow step delays every hello, claim and spawn behind it.
+pub(super) fn step<T>(
+    op: &'static str,
+    detail: impl FnOnce() -> String,
+    work: impl FnOnce() -> T,
+) -> T {
+    let wall = std::time::Instant::now();
+    let cpu = ::service::thread_cpu_us();
+    let done = work();
+    let wall_us = u64::try_from(wall.elapsed().as_micros()).unwrap_or(u64::MAX);
+    if wall_us >= ::service::loop_stall_threshold_us() {
+        ::service::warn_slow_loop(
+            "daemon",
+            op,
+            wall_us,
+            ::service::thread_cpu_us().saturating_sub(cpu),
+            detail(),
+        );
+    }
+    done
+}
+
+/// The name of `request`'s kind, for [`step`]'s reports.
+fn request_name(request: &Request) -> &'static str {
+    match &request.kind {
+        Some(request::Kind::Spawn(_)) => "spawn",
+        Some(request::Kind::Stop(_)) => "stop",
+        Some(request::Kind::Reserve(_)) => "reserve",
+        Some(request::Kind::Claim(_)) => "claim",
+        Some(request::Kind::Usage(_)) => "usage",
+        Some(request::Kind::KeepWeights(_)) => "keep_weights",
+        Some(request::Kind::ThrottleTransfers(_)) => "throttle_transfers",
+        Some(request::Kind::Nodes(_)) => "nodes",
+        Some(request::Kind::PublishEpochs(_)) => "publish_epochs",
+        Some(request::Kind::ConfigureStorage(_)) => "configure_storage",
+        Some(request::Kind::Spans(_)) => "spans",
+        Some(request::Kind::CopySource(_)) => "copy_source",
+        Some(request::Kind::Describe(_)) => "describe",
+        Some(request::Kind::ExpirePending(_)) => "expire_pending",
+        Some(request::Kind::Gpus(_)) => "gpus",
+        Some(request::Kind::GiveUpEpochs(_)) => "give_up_epochs",
+        None => "empty",
+    }
 }
 
 /// Whether `request` is a step of starting a world on the node it names: the copy of the module's
@@ -96,7 +144,7 @@ impl LeaderService {
                 self.next_connection,
                 Peer {
                     connection,
-                    role: Role::Greeting,
+                    role: Role::Unidentified,
                     version: 0,
                 },
             );
@@ -115,10 +163,10 @@ impl LeaderService {
             }
         }
         // Planned leader switchover commands from the leader node orchestration.
-        self.serve_switchover_ops();
+        step("switchover", String::new, || self.serve_switchover_ops());
         // The requests that awaited a node that joined now go to it; those whose wait ended are
         // refused.
-        self.serve_held();
+        step("held", String::new, || self.serve_held());
 
         // The daemon's commands down to an engine: each goes to its engine's process link, and
         // a connection that cannot be written closes below.
@@ -145,7 +193,12 @@ impl LeaderService {
         // node's supervisor and claims or by a member's daemon, and the reply goes back the way
         // it came, waking the updater, which does not wait for it.
         while let Ok((request, waiter)) = self.updater.requests.try_recv() {
-            match self.route(storage::Claimant::Head, Asker::Updater, &request) {
+            let routed = step(
+                request_name(&request),
+                || "asker=updater".to_owned(),
+                || self.route(storage::Claimant::Head, Requester::Updater, &request),
+            );
+            match routed {
                 Some(reply) => {
                     let _ = waiter.send(reply);
                     let _ = self.updater.wake.send(());
@@ -165,16 +218,23 @@ impl LeaderService {
             }
         }
         for connection in closed {
-            self.close(connection);
+            step(
+                "close",
+                || format!("connection={connection}"),
+                || {
+                    self.close(connection);
+                },
+            );
         }
 
-        self.serve_started();
-        self.serve_members();
-        self.settle_expired();
+        step("started", String::new, || self.serve_started());
+        step("members", String::new, || self.serve_members());
+        step("expired", String::new, || self.settle_expired());
 
         // This node's exits, then the stops they ended: a stop's asker reads each exit before the
         // stop's reply.
-        for (asker, exit) in self.local.exits() {
+        let exits = step("exits", String::new, || self.local.exits());
+        for (asker, exit) in exits {
             report_exit(
                 asker,
                 exit,
@@ -203,7 +263,7 @@ impl LeaderService {
 
     /// Takes this node's reply to a stop `asker` asked for: the stop is replied to once every
     /// node replied ([`PendingStop`]).
-    fn stopped_here(&mut self, asker: Asker, reply: Reply) {
+    fn stopped_here(&mut self, asker: Requester, reply: Reply) {
         let key = (asker, reply.id);
         let Some(stop) = self.stops.get_mut(&key) else {
             self.deliver(asker, reply);
@@ -215,7 +275,7 @@ impl LeaderService {
     }
 
     /// Delivers the reply of the stop of `key` once this node and every member replied to it.
-    fn settle_stop(&mut self, key: (Asker, u64)) {
+    fn settle_stop(&mut self, key: (Requester, u64)) {
         if self
             .stops
             .get(&key)
@@ -234,10 +294,15 @@ impl LeaderService {
             let Some(peer) = self.peers.get_mut(&connection) else {
                 return true;
             };
-            if peer.role == Role::Greeting {
+            if peer.role == Role::Unidentified {
                 match peer.connection.try_recv::<Hello>() {
                     Ok(Some(hello)) => {
-                        if !self.greet(connection, &hello) {
+                        let greeted = step(
+                            "greet",
+                            || format!("connection={connection}"),
+                            || self.greet(connection, &hello),
+                        );
+                        if !greeted {
                             return false;
                         }
                         continue;
@@ -251,8 +316,12 @@ impl LeaderService {
                 Ok(Some(Upstream {
                     kind: Some(upstream::Kind::Request(request)),
                 })) => {
-                    let asker = Asker::Connection(connection);
-                    let reply = self.route(role.owner(), asker, &request);
+                    let asker = Requester::Connection(connection);
+                    let reply = step(
+                        request_name(&request),
+                        || format!("connection={connection} role={role:?}"),
+                        || self.route(role.owner(), asker, &request),
+                    );
                     self.follow_spawn(asker, &request, reply.as_ref());
                     if let Some(reply) = reply
                         && let Some(peer) = self.peers.get_mut(&connection)
@@ -321,7 +390,7 @@ impl LeaderService {
         self.links.insert(role, connection);
         tracing::info!(connection, ?role, build = %hello.build, version, "a process connected");
         if let Role::Process(engine) = role {
-            let _ = self.updater.greetings.send(Greeting {
+            let _ = self.updater.greetings.send(EngineHello {
                 engine,
                 build: hello.build.clone(),
                 version,
@@ -351,11 +420,11 @@ impl LeaderService {
                 .send((engine, proto::process::Report { kind: None }));
         }
         self.stops
-            .retain(|&(asker, _), _| asker != Asker::Connection(connection));
+            .retain(|&(asker, _), _| asker != Requester::Connection(connection));
         self.spawning
-            .retain(|&(asker, _), _| asker != Asker::Connection(connection));
+            .retain(|&(asker, _), _| asker != Requester::Connection(connection));
         self.held
-            .retain(|held| held.asker != Asker::Connection(connection));
+            .retain(|held| held.asker != Requester::Connection(connection));
         self.local.supervisor.release(connection, engine);
         for member in &mut self.members {
             let _ = member.connection.deliver(&ToMember {
@@ -382,7 +451,7 @@ impl LeaderService {
                                 reply: Some(reply),
                             })),
                     })) => {
-                        let asker = Asker::of_wire(connection);
+                        let asker = Requester::of_wire(connection);
                         member
                             .forwarded
                             .retain(|&forwarded| forwarded != (asker, reply.id));
@@ -410,7 +479,7 @@ impl LeaderService {
                                 != (exit.group.as_str(), exit.rank, exit.generation)
                         });
                         // The member's report of a process it reaped.
-                        exits.push((Asker::of_wire(connection), Reaped::relayed(exit)));
+                        exits.push((Requester::of_wire(connection), Reaped::relayed(exit)));
                     }
                     Ok(Some(FromMember {
                         kind: Some(from_member::Kind::HandoverReply(reply)),
@@ -583,7 +652,7 @@ impl LeaderService {
         self.members
             .retain(|member| !lost.contains(&member.node_rank));
         self.nodes.retain(|node| !lost.contains(&node.node_rank));
-        let keys: Vec<(Asker, u64)> = self.stops.keys().copied().collect();
+        let keys: Vec<(Requester, u64)> = self.stops.keys().copied().collect();
         for key in keys {
             if let Some(stop) = self.stops.get_mut(&key) {
                 for (rank, why) in &unknown {
@@ -617,7 +686,7 @@ impl LeaderService {
     /// launches it names that ran there are replied to as ended.
     fn settle_expired(&mut self) {
         let now = super::super::lease::monotonic_ns();
-        let keys: Vec<(Asker, u64)> = self
+        let keys: Vec<(Requester, u64)> = self
             .stops
             .iter()
             .filter(|(_, stop)| stop.until.is_some_and(|until| until <= now))
@@ -738,7 +807,7 @@ impl LeaderService {
                             }
                         }
                     } else {
-                        let _ = reply.send(SwitchoverOutcome::Refused(format!(
+                        let _ = reply.send(SwitchoverDecision::Refused(format!(
                             "target node {target} disconnected before switchover state was sent"
                         )));
                         continue;
@@ -1014,7 +1083,7 @@ impl LeaderService {
                 done: None,
                 finished: false,
             });
-            let _ = tx.send(SwitchoverOutcome::Taken {
+            let _ = tx.send(SwitchoverDecision::Taken {
                 requests: reply.requests,
                 process: reply.process,
                 join: (!reply.join.is_empty()).then_some(reply.join),
@@ -1025,7 +1094,7 @@ impl LeaderService {
             } else {
                 reply.error
             };
-            let _ = tx.send(SwitchoverOutcome::Refused(reason));
+            let _ = tx.send(SwitchoverDecision::Refused(reason));
         }
     }
 
@@ -1071,7 +1140,7 @@ impl LeaderService {
                 "target node {target} restarted as a member without taking switchover revision {revision}"
             ),
         };
-        let _ = reply.send(SwitchoverOutcome::Refused(reason));
+        let _ = reply.send(SwitchoverDecision::Refused(reason));
     }
 
     fn switchover_deadline(&self) -> Option<std::time::Duration> {
@@ -1113,7 +1182,7 @@ impl LeaderService {
     /// deployment's first epoch, its relaunches and its standbys over its own connections, and
     /// the updater, which records every engine of the deployment, is told of each such start
     /// ([`Self::started`]). A spawn a member serves is told once the member's reply arrives.
-    fn follow_spawn(&mut self, asker: Asker, request: &Request, reply: Option<&Reply>) {
+    fn follow_spawn(&mut self, asker: Requester, request: &Request, reply: Option<&Reply>) {
         let Some(request::Kind::Spawn(spawn)) = &request.kind else {
             return;
         };
@@ -1166,15 +1235,15 @@ impl LeaderService {
 
     /// Delivers one reply: to the updater when it asked, otherwise down the connection that
     /// asked.
-    fn deliver(&mut self, asker: Asker, reply: Reply) {
+    fn deliver(&mut self, asker: Requester, reply: Reply) {
         match asker {
-            Asker::Updater => {
+            Requester::Updater => {
                 if let Some(waiter) = self.pending.remove(&reply.id) {
                     let _ = waiter.send(reply);
                     let _ = self.updater.wake.send(());
                 }
             }
-            Asker::Connection(connection) => {
+            Requester::Connection(connection) => {
                 if let Some(peer) = self.peers.get_mut(&connection) {
                     let _ = peer.connection.deliver(&downstream_reply(reply));
                 }
@@ -1230,7 +1299,7 @@ impl LeaderService {
     fn stop_everywhere(
         &mut self,
         owner: storage::Claimant,
-        asker: Asker,
+        asker: Requester,
         request: &Request,
         forwarded: &ToMember,
     ) -> Option<Reply> {
@@ -1339,7 +1408,7 @@ impl LeaderService {
     fn route(
         &mut self,
         owner: storage::Claimant,
-        asker: Asker,
+        asker: Requester,
         request: &Request,
     ) -> Option<Reply> {
         if let Some(request::Kind::Nodes(_)) = &request.kind {
@@ -1381,7 +1450,7 @@ impl LeaderService {
     fn dispatch(
         &mut self,
         owner: storage::Claimant,
-        asker: Asker,
+        asker: Requester,
         request: &Request,
     ) -> Option<Reply> {
         let stated = match self.stated(request) {

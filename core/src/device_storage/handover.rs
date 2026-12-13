@@ -139,6 +139,9 @@ pub enum HandoverInput {
     Handed { request: RequestKey },
     /// The standing demand was withdrawn.
     Withdraw,
+    /// The plan ended (demand lifted or epoch stopped leaving); any in-flight `Describe` question
+    /// is remembered as stale so its later `Declare` is dropped cleanly in FIFO order.
+    End,
 }
 
 /// One action [`HandoverBook`] asks the Storage Server to perform.
@@ -156,6 +159,9 @@ pub enum HandoverOutput {
     Granted,
     /// No more objects or lends remain to free before retirement.
     Refuse { shortfall: u64, retirement: bool },
+    /// The declared plan answered a `Describe` question from a plan that already ended (`End`);
+    /// dropped cleanly without failing the leaving epoch.
+    StalePlan,
     /// The declared plan violated monotonicity, held-bytes cap, non-zero bytes, or protocol order.
     Rejected,
 }
@@ -802,6 +808,9 @@ pub struct HandoverBook {
     declared: bool,
     /// Whether a `Describe` question is in flight awaiting `Declare`.
     asking: bool,
+    /// `Describe` questions from plans ended by [`HandoverInput::End`] whose `Declare` answers
+    /// have not yet arrived on the FIFO connection.
+    stale_describes: u32,
     /// Whether the plan covers every object the leaving epoch can release before it retires.
     complete: bool,
     /// The bytes the leaving epoch held alone on the GPU when its first plan was taken: no plan
@@ -870,6 +879,11 @@ impl HandoverBook {
         self.asking
     }
 
+    /// Number of unanswered `Describe` questions from ended plans awaiting stale `Declare` drop.
+    pub closed spec fn stale_describes_spec(self) -> u32 {
+        self.stale_describes
+    }
+
     /// Whether the plan covers every object the leaving epoch can release before it retires.
     pub closed spec fn complete_spec(self) -> bool {
         self.complete
@@ -904,6 +918,7 @@ impl HandoverBook {
             book.steps_spec().len() == 0,
             !book.is_declared_spec(),
             !book.is_asking_spec(),
+            book.stale_describes_spec() == 0,
             book.pending_spec().len() == 0,
     {
         Self {
@@ -915,6 +930,7 @@ impl HandoverBook {
             releasing: 0,
             declared: false,
             asking: false,
+            stale_describes: 0,
             complete: false,
             cap: 0,
             covered: 0,
@@ -937,6 +953,14 @@ impl HandoverBook {
             asking == self.is_asking_spec(),
     {
         self.asking
+    }
+
+    /// Whether any unanswered `Describe` question from an ended plan is still in flight.
+    pub fn has_stale_describes(&self) -> (stale: bool)
+        ensures
+            stale == (self.stale_describes_spec() > 0),
+    {
+        self.stale_describes > 0
     }
 
     /// Whether no demand waits, no `Describe` is in flight, and no command is outstanding.
@@ -1811,6 +1835,11 @@ impl HandoverBook {
                 HandoverInput::Declare { steps, complete, lends, held },
             ),
     {
+        if self.stale_describes > 0 {
+            self.stale_describes = self.stale_describes - 1;
+            self.pending.push(HandoverOutput::StalePlan);
+            return;
+        }
         if !self.asking || self.releasing > 0 {
             self.pending.push(HandoverOutput::Rejected);
             return;
@@ -1821,6 +1850,38 @@ impl HandoverBook {
         } else {
             self.pending.push(HandoverOutput::Rejected);
         }
+    }
+
+    /// Ends the current plan while retaining any in-flight `Describe` as a stale wire reply to
+    /// drop on arrival.
+    fn do_end(&mut self)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            !final(self).is_declared_spec(),
+            !final(self).is_asking_spec(),
+            final(self).steps_spec().len() == 0,
+            final(self).releasing_spec() == 0,
+            final(self).waiting_spec() == 0,
+            final(self).handing_spec().len() == 0,
+            Self::machine_step(*old(self), *final(self), HandoverInput::End),
+    {
+        if self.asking {
+            self.asking = false;
+            self.stale_describes = self.stale_describes.saturating_add(1);
+        }
+        self.steps = Vec::new();
+        self.lends = Vec::new();
+        self.lends_handed = Vec::new();
+        self.handing = Vec::new();
+        self.waiting = 0;
+        self.releasing = 0;
+        self.declared = false;
+        self.complete = false;
+        self.cap = 0;
+        self.covered = 0;
+        self.need = 0;
     }
 
     /// Specification step relation for [`Machine::spec_step`].
@@ -1852,11 +1913,20 @@ impl HandoverBook {
                 ))
             },
             HandoverInput::Declare { .. } => {
-                &&& ((!pre.is_asking_spec() || pre.releasing_spec() > 0) ==> (post.steps_spec()
-                    == pre.steps_spec() && post.is_declared_spec() == pre.is_declared_spec()
-                    && post.pending_spec() == pre.pending_spec().push(HandoverOutput::Rejected)))
-                &&& ((pre.is_asking_spec() && pre.releasing_spec() == 0) ==> (!post.is_asking_spec()
-                    && (pre.is_declared_spec() ==> measure_le(post.measure(), pre.measure()))))
+                if pre.stale_describes_spec() > 0 {
+                    &&& post.stale_describes_spec() == pre.stale_describes_spec() - 1
+                    &&& post.steps_spec() == pre.steps_spec()
+                    &&& post.is_declared_spec() == pre.is_declared_spec()
+                    &&& post.is_asking_spec() == pre.is_asking_spec()
+                    &&& post.pending_spec() == pre.pending_spec().push(HandoverOutput::StalePlan)
+                } else {
+                    &&& ((!pre.is_asking_spec() || pre.releasing_spec() > 0) ==> (post.steps_spec()
+                        == pre.steps_spec() && post.is_declared_spec() == pre.is_declared_spec()
+                        && post.pending_spec() == pre.pending_spec().push(HandoverOutput::Rejected)))
+                    &&& ((pre.is_asking_spec() && pre.releasing_spec() == 0) ==> (
+                        !post.is_asking_spec()
+                        && (pre.is_declared_spec() ==> measure_le(post.measure(), pre.measure()))))
+                }
             },
             HandoverInput::Released => {
                 &&& (pre.releasing_spec() > 0 ==> (post.releasing_spec() == pre.releasing_spec() - 1
@@ -1874,6 +1944,13 @@ impl HandoverBook {
                 &&& (pre.waiting_spec() > 0 ==> (post.waiting_spec() == pre.waiting_spec() - 1
                     && measure_lt(post.measure(), pre.measure())))
                 &&& (pre.waiting_spec() == 0 ==> post == pre)
+            },
+            HandoverInput::End => {
+                &&& !post.is_declared_spec()
+                &&& !post.is_asking_spec()
+                &&& post.steps_spec().len() == 0
+                &&& post.releasing_spec() == 0
+                &&& post.waiting_spec() == 0
             },
         }
     }
@@ -1911,6 +1988,9 @@ impl Machine for HandoverBook {
                 if self.waiting > 0 {
                     self.withdraw();
                 }
+            },
+            HandoverInput::End => {
+                self.do_end();
             },
         }
     }
@@ -2312,5 +2392,79 @@ mod tests {
             }]
         );
         assert!(book.is_settled());
+    }
+
+    #[test]
+    fn end_while_asking_drops_stale_declare_and_accepts_next_plan() {
+        let mut book = HandoverBook::new();
+        book.take(HandoverInput::Ask {
+            free: 0,
+            need: 2 * GIB,
+            retires: true,
+        });
+        assert_eq!(
+            crate::machine::drain(&mut book),
+            vec![HandoverOutput::Describe { need: 2 * GIB }]
+        );
+        assert!(book.is_asking());
+        assert!(!book.has_stale_describes());
+
+        // Demand lifts before the first Describe reply arrives: End marks the in-flight Describe
+        // as stale instead of losing track of it.
+        book.take(HandoverInput::End);
+        assert!(crate::machine::drain(&mut book).is_empty());
+        assert!(!book.is_asking());
+        assert!(!book.is_declared());
+        assert!(book.has_stale_describes());
+
+        // A new demand arrives before the stale reply arrives and sends a second Describe.
+        book.take(HandoverInput::Ask {
+            free: 0,
+            need: GIB,
+            retires: true,
+        });
+        assert_eq!(
+            crate::machine::drain(&mut book),
+            vec![HandoverOutput::Describe { need: GIB }]
+        );
+        assert!(book.is_asking());
+        assert!(book.has_stale_describes());
+
+        // First (stale) reply arrives: dropped cleanly as StalePlan while keeping the second
+        // Describe awaiting its own reply.
+        book.take(HandoverInput::Declare {
+            steps: vec![now(10, 2 * GIB)],
+            complete: false,
+            lends: Vec::new(),
+            held: 16 * GIB,
+        });
+        assert_eq!(
+            crate::machine::drain(&mut book),
+            vec![HandoverOutput::StalePlan]
+        );
+        assert!(book.is_asking());
+        assert!(!book.is_declared());
+        assert!(!book.has_stale_describes());
+
+        // Second (current) reply arrives and is accepted cleanly without rejection.
+        book.take(HandoverInput::Declare {
+            steps: vec![now(11, GIB)],
+            complete: true,
+            lends: Vec::new(),
+            held: 16 * GIB,
+        });
+        assert!(crate::machine::drain(&mut book).is_empty());
+        assert!(!book.is_asking());
+        assert!(book.is_declared());
+
+        book.take(HandoverInput::Ask {
+            free: 0,
+            need: GIB,
+            retires: true,
+        });
+        assert_eq!(
+            crate::machine::drain(&mut book),
+            vec![HandoverOutput::Release { objects: vec![11] }]
+        );
     }
 }

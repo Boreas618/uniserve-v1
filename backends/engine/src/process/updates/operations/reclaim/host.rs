@@ -34,13 +34,13 @@ use storage::runtime::{GroupId, HostAttachment, Medium, Open, Region};
 /// Per-group `(class, [(host, part)])` descriptors matching `HostAttachment::parts`.
 type GroupHostParts = (GroupId, Vec<(u8, Vec<(String, u32)>)>);
 
-use super::state::{AttachedSwitchHost, ReclaimState};
+use super::ReleaseContext;
+use super::state::{AttachedHost, ReclaimState};
 use crate::process::topology::binding::WeightBinding;
 use crate::process::updates::epoch::{self, ask};
 use crate::scheduler::{Message, Reservations};
 use crate::storage::client::StorageClient;
 use crate::storage::pool::CacheLayout;
-use crate::storage::pool::layout::{Class as ArenaClass, Part};
 
 /// One planned reservation of switch-time host region units for a context class: the attachment
 /// that binds the class to its canonical region, and the units the class's tail takes there, one
@@ -78,7 +78,6 @@ impl<'a> HostReservations<'a> {
 
     /// Takes over the reservations of `renewed`: each replaces this one's reservation of its
     /// class, which ends with the others when this one is dropped.
-    #[cfg(test)]
     fn adopt(&mut self, mut renewed: HostReservations<'a>) {
         for entry in std::mem::take(&mut renewed.by_class) {
             match self.by_class.iter_mut().find(|held| held.0 == entry.0) {
@@ -164,19 +163,6 @@ fn canonical_host_kv_name(
     format!("host kv {class} {short}")
 }
 
-/// Whether `class` is eligible for raw byte-for-byte host offload (skipping scaled E4M3 classes
-/// whose per-page scales lie outside the block bytes, matching `ranks::layout::host_copied`).
-fn class_supports_host_copy(cache_layout: Option<&CacheLayout>, class_idx: usize) -> bool {
-    let Some(layout) = cache_layout else {
-        return true;
-    };
-    match layout.classes.get(class_idx) {
-        Some(ArenaClass::Appended(appended)) => !appended.parts.iter().any(Part::scaled),
-        Some(ArenaClass::Overwritten(_)) => true,
-        None => false,
-    }
-}
-
 /// Builds per-group `(host, part)` descriptors matching `ranks::layout::text_layout` (falling back
 /// to parsing `group.memory` on synthetic rankless test layouts where `worker_groups` is empty).
 fn group_host_parts(config: &EngineConfig, open: &Open, class: u8) -> (u64, Vec<GroupHostParts>) {
@@ -227,9 +213,11 @@ fn group_host_parts(config: &EngineConfig, open: &Open, class: u8) -> (u64, Vec<
     (tensor, parts)
 }
 
-/// Plans, for every eligible context class whose tail needs host copies (`tail_by_class[c] > 0`)
-/// and that lacks a permanent `host_tier = true` host region, the reservation of its tail's units
-/// in the class's canonical switch-time host region.
+/// Plans, for every context class of `cache_layout` whose tail needs host copies
+/// (`tail_by_class[c] > 0`) and that lacks a permanent `host_tier = true` host region, the
+/// reservation of its tail's units in the class's canonical switch-time host region. A unit holds
+/// a block's host copy on one rank (`Class::host_bytes`: its pages, then the scales of the fields
+/// it stores in E4M3).
 ///
 /// The attachment binds the class to the region and grows nothing (its `units` are none): the
 /// units the reclaim's stores take are those the reservation states, and the Storage Server grows
@@ -238,10 +226,10 @@ fn group_host_parts(config: &EngineConfig, open: &Open, class: u8) -> (u64, Vec<
 /// region's address range cannot change once its parts exist.
 pub(super) fn build_switch_host_plans(
     config: &EngineConfig,
-    cache_layout: Option<&CacheLayout>,
+    cache_layout: &CacheLayout,
     open: &Open,
     tail_by_class: &[u32],
-    attached: &[AttachedSwitchHost],
+    attached: &[AttachedHost],
     budget: u64,
 ) -> Vec<SwitchHostPlan> {
     if config.kv_cache.host_tier || !config.kv_cache.prefix_caching {
@@ -257,20 +245,15 @@ pub(super) fn build_switch_host_plans(
         {
             continue;
         }
-        if !class_supports_host_copy(cache_layout, idx) {
-            continue;
-        }
         let units = tail_by_class.get(idx).copied().unwrap_or(0);
         if units == 0 {
             continue;
         }
 
-        let part_bytes: u64 = class_decl
-            .pages
-            .iter()
-            .map(|&(bytes, _)| bytes)
-            .fold(0u64, u64::saturating_add)
-            .max(1);
+        let Some(class_layout) = cache_layout.classes.get(idx) else {
+            continue;
+        };
+        let part_bytes = class_layout.host_bytes().max(1);
         let (tensor, parts) = group_host_parts(config, open, class);
         let unit_bytes = part_bytes.saturating_mul(tensor).max(1);
 
@@ -326,7 +309,7 @@ pub(in crate::process::updates::operations) struct HostContext<'a, 'b> {
 /// holds, in the region's units of `unit_bytes`.
 pub(super) fn budget_limit(
     budget: u64,
-    attached: &[AttachedSwitchHost],
+    attached: &[AttachedHost],
     class: u8,
     unit_bytes: u64,
 ) -> u32 {
@@ -351,7 +334,7 @@ pub(super) fn budget_limit(
 /// host bytes the tail lacks when some class's reservation cannot be held, having reserved
 /// nothing then: the reclaim demotes and preempts nothing for a tail it cannot keep.
 pub(super) fn reserve_switch_host<'a>(
-    ctx: &super::ReleaseContext<'a>,
+    ctx: &ReleaseContext<'a>,
     tail_by_class: &[u32],
 ) -> Result<std::result::Result<HostReservations<'a>, u64>> {
     let is_cancelled = || ctx.is_cancelled();
@@ -365,13 +348,22 @@ pub(super) fn reserve_switch_host<'a>(
         host_link_bps: ctx.host_link_bps,
         is_cancelled: &is_cancelled,
     };
-    reserve_switch_host_for(&host, tail_by_class)
+    reserve_switch_host_with_cache(&host, ctx.cache.as_deref(), tail_by_class)
 }
 
 /// [`reserve_switch_host`] over a borrowed [`HostContext`], shared by switch reclaim and the
 /// leaving epoch's request-granular hand over (`operations::handover`).
 pub(in crate::process::updates::operations) fn reserve_switch_host_for<'a>(
     ctx: &HostContext<'a, '_>,
+    tail_by_class: &[u32],
+) -> Result<std::result::Result<HostReservations<'a>, u64>> {
+    let cache = ctx.binding.cache_layout();
+    reserve_switch_host_with_cache(ctx, cache.as_deref(), tail_by_class)
+}
+
+fn reserve_switch_host_with_cache<'a>(
+    ctx: &HostContext<'a, '_>,
+    cache: Option<&CacheLayout>,
     tail_by_class: &[u32],
 ) -> Result<std::result::Result<HostReservations<'a>, u64>> {
     let mut reserved = HostReservations::none(ctx.head);
@@ -391,11 +383,17 @@ pub(in crate::process::updates::operations) fn reserve_switch_host_for<'a>(
 
     let (open, _) = epoch::session(ctx.head)?;
     let mut attached = lock(ctx.switch_host).attached_hosts();
-    let cache_layout = ctx.binding.cache_layout();
+    // Every rank of the deployment lays its cache out alike: a unit of a class's region holds
+    // one block's host copy as that layout states it.
+    let cache_layout = cache.ok_or_else(|| {
+        anyhow::anyhow!(
+            "the epoch states no cache layout, by which a switch-time host region holds its blocks"
+        )
+    })?;
     let budget = host_budget(ctx.config);
     let plans = build_switch_host_plans(
         ctx.config,
-        cache_layout.as_deref(),
+        cache_layout,
         &open,
         tail_by_class,
         &attached,
@@ -414,7 +412,7 @@ pub(in crate::process::updates::operations) fn reserve_switch_host_for<'a>(
     let mut newly_server_attached: Vec<String> = Vec::new();
     let mut grown_specs: Vec<HostAttachment> = Vec::new();
     let mut mapped_entries: Vec<(u8, String, u64, u8)> = Vec::new();
-    let mut committed_records: Vec<AttachedSwitchHost> = Vec::new();
+    let mut committed_records: Vec<AttachedHost> = Vec::new();
     let mut new_classes: Vec<u8> = Vec::new();
     let mut parts_attached = false;
     let mut scheduler_attempted = false;
@@ -474,7 +472,7 @@ pub(in crate::process::updates::operations) fn reserve_switch_host_for<'a>(
                     attached_units
                 }
             };
-            let record = AttachedSwitchHost {
+            let record = AttachedHost {
                 class,
                 name: name.clone(),
                 region_number,
@@ -563,9 +561,8 @@ pub(in crate::process::updates::operations) fn reserve_switch_host_for<'a>(
 /// ones are ([`reserve_switch_host`]); each replaces its class's in `reservations`, the replaced
 /// one ending with the others. Returns the host bytes lacking when the host cannot hold some
 /// class's units, having renewed nothing then.
-#[cfg(test)]
 pub(super) fn renew_switch_host<'a>(
-    ctx: &super::ReleaseContext<'a>,
+    ctx: &ReleaseContext<'a>,
     reservations: &mut HostReservations<'a>,
     needs: &[(u8, u32)],
 ) -> Result<std::result::Result<(), u64>> {

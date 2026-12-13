@@ -129,7 +129,6 @@ impl DecoderLayer {
             mesh,
             block,
             serves.then_some(Projection {
-                kind,
                 ranks: mesh.tensor.parts as usize,
             }),
         )?;
@@ -329,27 +328,29 @@ fn at(part: &str, error: Error) -> Error {
     Error::new(format!("{part}: {error}"))
 }
 
-/// Both decoders interleave gate and up projections in groups of sixteen rows.
-/// The delta kernel omits unused tail vectors. Indexed attention reads whole SW32 tiles.
+/// The routed experts of a fused layer, of either mixer, in the layout of the routed-expert kernel
+/// (`kernels/gdn/experts.cuh`), which the fused decode of both layer kinds and the prompt step
+/// run, on a tensor axis of `ranks` ranks.
+///
+/// The kernel takes an expert's intermediate channels in parts of 64 and, where a rank's channels
+/// are no multiple of 64, a last part of 32. The gate and up rows interleave in groups of 16 and
+/// are padded with zero rows to a multiple of 64; the down projection's columns are padded to
+/// whole parts of 32 channels (16 bytes of codes). Both store their codes in tiles of 128 rows by
+/// 32 bytes (one 64-value K step, or one part of 64 channels), each tile as strips of 16 bytes
+/// stored row after row: the up projection's tiles row tile by row tile, the down projection's
+/// column tile by column tile, so that one part's down columns are contiguous. The block scales
+/// use the 128x4 scale atom in the same tile orders.
 struct Projection {
-    kind: LayerType,
     ranks: usize,
 }
 
 impl Projection {
-    fn values(&self, down: bool) -> Tiles {
-        match self.kind {
-            LayerType::LinearAttention => Tiles::Blocked {
-                rows: 128,
-                columns: 32,
-                width: 16,
-                column_major: down,
-            },
-            LayerType::FullAttention => Tiles::Xor {
-                rows: 128,
-                width: 16,
-                period: 4,
-            },
+    fn values(down: bool) -> Tiles {
+        Tiles::Blocked {
+            rows: 128,
+            columns: 32,
+            width: 16,
+            column_major: down,
         }
     }
 }
@@ -357,24 +358,16 @@ impl Projection {
 impl Nvfp4Product for Projection {
     fn up_gate(&self) -> (Layout, Layout) {
         let rows = Rows::Interleaved { block: 16 };
-        let multiple = match self.kind {
-            LayerType::LinearAttention => 64,
-            LayerType::FullAttention => 128,
-        };
         (
-            Layout::new(rows, self.values(false)).padded(multiple, 1),
+            Layout::new(rows, Self::values(false)).padded(64, 1),
             Layout::new(rows, Tiles::Swizzled),
         )
     }
 
     fn down(&self) -> (Layout, Layout) {
-        let (multiple, scales) = match self.kind {
-            LayerType::LinearAttention => (16, Tiles::SwizzledK),
-            LayerType::FullAttention => (32, Tiles::Swizzled),
-        };
         (
-            Layout::new(Rows::Stored, self.values(true)).padded(1, multiple),
-            Layout::new(Rows::Stored, scales),
+            Layout::new(Rows::Stored, Self::values(true)).padded(1, 16),
+            Layout::new(Rows::Stored, Tiles::SwizzledK),
         )
     }
 
@@ -398,7 +391,6 @@ impl Nvfp4Product for Projection {
             weights: a.weights,
             live: a.live,
             ranks: self.ranks,
-            indexed: usize::from(matches!(self.kind, LayerType::FullAttention)),
             out: a.out,
         })
     }

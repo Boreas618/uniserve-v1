@@ -721,28 +721,60 @@ mod tests {
             }],
             schedulers: vec![vec![GroupId(0)]],
         };
+        use crate::buffer_pool::{Input as PoolInput, Output as PoolOutput};
+        use hlse_core::Machine;
+
         let client = 1;
-        pool.admit(client, &open).unwrap();
+        Machine::take(&mut pool, PoolInput::Admit { client, open });
+        assert!(matches!(
+            pool.next_response(),
+            Some(PoolOutput::Admitted(Ok(_)))
+        ));
         let queue = (client, 0);
-        pool.take(
-            queue,
-            RequestId(1),
-            PoolRequest::Attach {
-                owner: OwnerId(7),
-                group: GroupId(0),
+        Machine::take(
+            &mut pool,
+            PoolInput::Request {
+                queue,
+                id: RequestId(1),
+                request: PoolRequest::Attach {
+                    owner: OwnerId(7),
+                    group: GroupId(0),
+                },
+                budget: usize::MAX,
             },
         );
-        pool.take(
-            queue,
-            RequestId(2),
-            PoolRequest::Lend {
-                owner: OwnerId(7),
-                lease: 1_000_000,
-                after: Vec::new(),
+        Machine::take(
+            &mut pool,
+            PoolInput::Request {
+                queue,
+                id: RequestId(2),
+                request: PoolRequest::Lend {
+                    owner: OwnerId(7),
+                    lease: 1_000_000,
+                    after: Vec::new(),
+                },
+                budget: usize::MAX,
             },
         );
-        assert!(pool.borrow(10, client, OwnerId(7)).is_some());
-        let mut asked = pool.borrower_gone(10);
+        Machine::take(
+            &mut pool,
+            PoolInput::Borrow {
+                peer: 10,
+                client,
+                owner: OwnerId(7),
+            },
+        );
+        assert!(matches!(
+            pool.next_response(),
+            Some(PoolOutput::Borrowed(Some(_)))
+        ));
+        Machine::take(&mut pool, PoolInput::BorrowerGone { peer: 10 });
+        let mut asked = Vec::new();
+        while let Some(output) = pool.next_response() {
+            if let PoolOutput::Revoke(revoke) = output {
+                asked.push(revoke);
+            }
+        }
         assert_eq!(asked.len(), 1);
         asked.remove(0)
     }

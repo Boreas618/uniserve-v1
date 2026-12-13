@@ -25,6 +25,15 @@ use storage::{Quota, Scope};
 use crate::error::{Error, Result};
 use crate::parallel::HostGroup;
 
+/// What admits a load of storage on a device: the deployment's quota beside the device's free
+/// bytes, or the device's free bytes alone, which bound storage booked outside every quota
+/// (`QuotaClass::DeviceRoomOnly`, the sanitizer's).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Bound {
+    Quota,
+    Device,
+}
+
 /// The room one device has beside what it holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Room {
@@ -66,12 +75,33 @@ impl Room {
     /// pools a process gives back free the device and the quota alike, because a rank that serves
     /// reserves them in the quota and a suspension takes them out of it.
     pub(crate) fn holds(self, bytes: u64, given_back: u64) -> bool {
+        self.shortfall_after(bytes, given_back) == 0
+    }
+
+    /// The bytes of a load of `bytes` that do not fit here now: zero when it fits.
+    pub(crate) fn shortfall(self, bytes: u64) -> u64 {
+        self.shortfall_after(bytes, 0)
+    }
+
+    /// The bytes of a load of `bytes` admitted under `bound` that do not fit here now: past the
+    /// quota or the device's free bytes ([`Self::shortfall`]), or past the device's free bytes
+    /// alone for storage outside every quota.
+    pub(crate) fn shortfall_under(self, bytes: u64, bound: Bound) -> u64 {
+        match bound {
+            Bound::Quota => self.shortfall(bytes),
+            Bound::Device => bytes.saturating_sub(self.free),
+        }
+    }
+
+    /// The bytes of a load of `bytes` that do not fit here once `given_back` bytes of the device
+    /// leave: past what the quota leaves less its deficit, or past what the device has free.
+    fn shortfall_after(self, bytes: u64, given_back: u64) -> u64 {
         let quota = self
             .quota
             .saturating_add(given_back)
             .saturating_sub(self.quota_deficit);
         let free = self.free.saturating_add(given_back);
-        bytes <= quota.min(free)
+        bytes.saturating_sub(quota.min(free))
     }
 }
 
@@ -861,6 +891,13 @@ mod tests {
         let room = Room::of(&quota, 30 * GIB, 2);
         assert!(room.holds(12 * GIB, 0));
         assert!(!room.holds(12 * GIB + 1, 0));
+
+        // Storage outside every quota (the sanitizer's) is bounded by the device's free bytes
+        // alone: past the quota's 12 GiB it still fits the 30 GiB free, and lacks only what
+        // goes past them.
+        assert_eq!(room.shortfall_under(20 * GIB, Bound::Quota), 8 * GIB);
+        assert_eq!(room.shortfall_under(20 * GIB, Bound::Device), 0);
+        assert_eq!(room.shortfall_under(31 * GIB, Bound::Device), GIB);
     }
 
     #[test]

@@ -8,9 +8,8 @@
 //!   `PrimaryContext` with full physical SMs (no Green Context SM reduction) using hardware
 //!   least-priority streams (`Stream::with_sanitizer_priority`) and least-priority NCCL
 //!   collectives (`ops::Group::with_least_priority`), yielding on-device compute scheduling to
-//!   live serving (`serving` / `side` streams) and transfers (`transfer` streams). When disjoint
-//!   healthy idle GPUs with P2P access exist on the host, automatically offloads onto them with
-//!   zero-copy read-only P2P weight mapping.
+//!   live serving (`serving` / `side` streams) and transfers (`transfer` streams), and reusing
+//!   each serving rank's local HBM weights read-only zero-copy.
 //! - **Graphed replay & zero serving-stall teardown**: Captures decode and repeated replay
 //!   buckets into CUDA graphs launched under `GroupMode::GraphSubmit` (concurrent with live
 //!   serving `GraphSubmit`), isolates per-session streams (`StreamScope`), kernel sources
@@ -52,6 +51,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use hlse_core::Machine as _;
 use hlse_core::sanitizer::{RunKind, SanitizerInput, SanitizerMachine, SanitizerOutput, StartKind};
 use proto::config::{EngineArgs, GraphOptions, SanitizerConfig};
+use proto::replay::TARGET_CALIBRATION_ROWS;
 use serde::{Deserialize, Serialize};
 
 use crate::process::control::host::{CancelSignal, EpochContext};
@@ -87,17 +87,13 @@ pub(super) struct SanitizerSpec {
     /// Real captured serving batches from `ReplayBuffer` (strictly non-empty; zero synthetic
     /// fallback).
     pub(super) batches: Vec<ReplayBatch>,
-    /// Hard per-GPU byte cap enforced via the exact outside-quota ledger
-    /// (`sanitizer_config.memory_limit`).
-    pub(super) memory_limit: u64,
-    /// Bytes of `memory_limit` the replay content leaves free on every GPU for the candidate's
-    /// own storage (its modules, its model's derived storage, its activation region): the room
-    /// an earlier attempt of this verification measured the candidate to need
-    /// (`worker::Failure::room`), zero on the first attempt and for a session that verifies no
-    /// candidate.
-    pub(super) candidate_room: u64,
     /// Effective token budget (`sanitizer_config.replay_tokens`).
     pub(super) replay_tokens: usize,
+    /// Makes room in the serving epoch's own KV cache for a raise of the session's storage the
+    /// Storage Server refused for want of room: for a session that verifies a generation of the
+    /// serving epoch or publishes its reference, whose room no older epoch holds. `None` for an
+    /// epoch update's target, whose older epochs the Storage Server reclaims from by itself.
+    pub(super) room: Option<crate::storage::client::RoomMaker>,
     /// Pre-resolved `(Environment, Toolchain)` fallback when the process compiler is absent.
     pub(super) pre_resolved_env: Option<(builder::Environment, builder::Toolchain)>,
 }
@@ -133,8 +129,11 @@ pub(crate) struct MemberStart {
     pub engine_config: Box<proto::config::EngineConfig>,
     pub golden: Box<GraphOptions>,
     pub batches: Vec<ReplayBatch>,
-    pub memory_limit: u64,
     pub replay_tokens: usize,
+    /// Whether this sanitizer session takes room it lacks from its own epoch's KV cache (true for
+    /// a serving epoch's generation verify or reference publish, false for a starting epoch's
+    /// succession check whose Storage Server reclaims from the predecessor instead).
+    pub own_room: bool,
 }
 
 /// Starts and ends multi-host sanitizer members on peer hosts.
@@ -408,8 +407,13 @@ impl Sanitizer {
     /// non-`Publish` run (`Verify` or `Succeed`), publishes Gen 0 `GoldenRef` once on
     /// `replay_batches` if the epoch has not published one (an earlier update of the epoch did
     /// otherwise, and nothing is computed), transitions [`SanitizerMachine`] into `Held`, and
-    /// cancels/drains any other active run immediately.
-    pub(crate) fn hold(self: &Arc<Self>, replay_batches: Vec<ReplayBatch>) {
+    /// cancels/drains any other active run immediately. `room` makes room in the serving epoch's
+    /// own KV cache for what the publishing session lacks ([`SanitizerSpec::room`]).
+    pub(crate) fn hold(
+        self: &Arc<Self>,
+        replay_batches: Vec<ReplayBatch>,
+        room: Option<crate::storage::client::RoomMaker>,
+    ) {
         struct HoldCancelGuard<'a>(&'a Sanitizer);
         impl Drop for HoldCancelGuard<'_> {
             fn drop(&mut self) {
@@ -441,7 +445,7 @@ impl Sanitizer {
 
         if !replay_batches.is_empty()
             && !self.has_published()
-            && let Err(error) = self.publish_reference(replay_batches)
+            && let Err(error) = self.publish_reference(replay_batches, room)
         {
             tracing::warn!(
                 error = %format!("{error:#}"),
@@ -493,7 +497,12 @@ impl Sanitizer {
 
     /// Builds an in-memory [`SanitizerSpec`] carrying the parent engine's already-loaded module
     /// keys and pre-resolved compiler environment.
-    fn build_spec(&self, settings: &SanitizerConfig, batches: Vec<ReplayBatch>) -> SanitizerSpec {
+    fn build_spec(
+        &self,
+        settings: &SanitizerConfig,
+        batches: Vec<ReplayBatch>,
+        room: Option<crate::storage::client::RoomMaker>,
+    ) -> SanitizerSpec {
         let mut launch = service::lock(&self.launch).clone();
         merge_loaded_module_keys(&mut launch);
         SanitizerSpec {
@@ -502,9 +511,8 @@ impl Sanitizer {
             golden: self.golden.clone(),
             role: Role::Alone,
             batches,
-            memory_limit: settings.memory_limit,
-            candidate_room: 0,
             replay_tokens: settings.replay_tokens.get(),
+            room,
             pre_resolved_env: crate::modules::kernels::resolved_environment(),
         }
     }
@@ -635,7 +643,11 @@ impl Sanitizer {
     /// Runs an on-demand Gen 0 `GoldenRef` publish pass on real `ReplayBuffer` batches (followed
     /// immediately by orderly in-process teardown) if this epoch has not yet published a reference
     /// for cross-epoch comparison. No-op in `< 1 us` if already published.
-    pub(crate) fn publish_reference(self: &Arc<Self>, batches: Vec<ReplayBatch>) -> Result<()> {
+    pub(crate) fn publish_reference(
+        self: &Arc<Self>,
+        batches: Vec<ReplayBatch>,
+        room: Option<crate::storage::client::RoomMaker>,
+    ) -> Result<()> {
         if self.has_published() || batches.is_empty() {
             return Ok(());
         }
@@ -657,7 +669,7 @@ impl Sanitizer {
             }
         }
         self.acquire_run(RunKind::Publish, 0)?;
-        let spec = self.build_spec(&settings, batches);
+        let spec = self.build_spec(&settings, batches, room);
         let timeout = settings.timeout;
         let worker = match self.launch_and_ready(spec, timeout, None) {
             Ok(worker) => worker,
@@ -689,12 +701,14 @@ impl Sanitizer {
     /// Uses Tier 1 cryptographic option/source digest skip when the candidate is identical to an
     /// already-verified generation in this epoch, and otherwise runs full in-process least-priority
     /// graphed `NumericGate` verification bounded strictly by `sanitizer_config.timeout` +
-    /// [`CancelSignal`].
+    /// [`CancelSignal`]. `room` makes room in the serving epoch's own KV cache for what the
+    /// session lacks ([`SanitizerSpec::room`]).
     pub(crate) fn verify(
         self: &Arc<Self>,
         generation: u64,
         stated: GraphOptions,
         batches: Vec<ReplayBatch>,
+        room: Option<crate::storage::client::RoomMaker>,
     ) -> Result<VerifyOutcome> {
         let settings = self.settings();
         if !settings.enabled {
@@ -781,112 +795,64 @@ impl Sanitizer {
 
         let timeout = settings.timeout;
 
-        // One attempt of the verification, in a session of its own: the outcome, or the room the
-        // candidate's build lacked beside the session's replay content.
-        enum Attempt {
-            Verified(Box<VerifyOutcome>),
-            NoRoom { reason: String, room: u64 },
-        }
-
-        // The candidate's own storage is taken from the same `memory_limit` as the replay
-        // content, and is known only once the candidate is built. A build that is refused for
-        // room states the room it needs (`worker::Failure::room`); the verification then runs
-        // again in a session whose replay content leaves that room free. The stated room is the
-        // candidate's storage up to the refused request, so each attempt states more than the
-        // one before and the replay content strictly narrows; the attempts end when the
-        // candidate fits, or when the session finds no real batch within what is left and
-        // states the parts in bytes.
-        let mut candidate_room = 0_u64;
-        let result = loop {
-            let mut spec = self.build_spec(&settings, batches.clone());
-            spec.candidate_room = candidate_room;
-            let worker = match self.launch_and_ready(spec, timeout, Some(generation)) {
-                Ok(worker) => worker,
-                Err(error) => {
-                    self.complete_run(false, false, false);
-                    return Err(error);
-                }
-            };
-
-            let attempt = (|| -> Result<Attempt> {
-                let request = SanitizerRequest::Verify {
-                    generation,
-                    stated: Box::new(stated.clone()),
-                    golden: Box::new(self.golden.clone()),
-                    tolerance: settings.tolerance,
-                };
-                worker.send(request).with_context(|| {
-                    format!("asking sanitizer to verify generation {generation}")
-                })?;
-
-                let first = worker.recv(timeout).map_err(|error| {
-                    anyhow!(
-                        "sanitizer did not compile and load generation {generation}: {error:#}{}",
-                        worker.diagnosis(&error)
-                    )
-                })?;
-                let last = match first {
-                    WorkerEvent::Executing => worker.recv(timeout).map_err(|error| {
-                        anyhow!(
-                            "sanitizer replay of generation {generation} did not end: {error:#}{}",
-                            worker.diagnosis(&error)
-                        )
-                    })?,
-                    other => other,
-                };
-                match last {
-                    WorkerEvent::Verified(outcome) => Ok(Attempt::Verified(outcome)),
-                    WorkerEvent::Failed {
-                        reason,
-                        poisoned: true,
-                        ..
-                    } => Err(anyhow!(
-                        "sanitizer faulted on generation {generation}: {reason}"
-                    )),
-                    WorkerEvent::Failed {
-                        reason,
-                        poisoned: false,
-                        cancelled: true,
-                        ..
-                    } => Err(anyhow!(
-                        "sanitizer verification of generation {generation} cancelled: {reason}"
-                    )),
-                    WorkerEvent::Failed {
-                        reason,
-                        poisoned: false,
-                        cancelled: false,
-                        room,
-                    } if room > 0 => Ok(Attempt::NoRoom { reason, room }),
-                    WorkerEvent::Failed {
-                        reason,
-                        poisoned: false,
-                        cancelled: false,
-                        ..
-                    } => Err(Refused(reason).into()),
-                    other => bail!("sanitizer answered verification with {other:?}"),
-                }
-            })();
-            self.teardown_worker(worker, !matches!(attempt, Ok(Attempt::Verified(_))));
-
-            match attempt {
-                Ok(Attempt::Verified(outcome)) => break Ok(*outcome),
-                Ok(Attempt::NoRoom { reason, room }) if room > candidate_room => {
-                    tracing::info!(
-                        generation,
-                        room,
-                        earlier_room = candidate_room,
-                        reason,
-                        "the candidate's own storage found no room beside the sanitizer's replay \
-                         content; verifying again over replay content narrowed by that room"
-                    );
-                    candidate_room = room;
-                }
-                // A build that lacks no more room than its session already left free is not
-                // helped by narrowing the content further: the refusal stands.
-                Ok(Attempt::NoRoom { reason, .. }) => break Err(Refused(reason).into()),
-                Err(error) => break Err(error),
+        // The verification runs in a session of its own. The candidate's own storage is reserved
+        // at its exact size beside the replay content; a reservation the Storage Server refuses
+        // fails the verification with the bytes asked and what the GPU lacked.
+        let spec = self.build_spec(&settings, batches, room);
+        let worker = match self.launch_and_ready(spec, timeout, Some(generation)) {
+            Ok(worker) => worker,
+            Err(error) => {
+                self.complete_run(false, false, false);
+                return Err(error);
             }
         };
+        let result = (|| -> Result<VerifyOutcome> {
+            let request = SanitizerRequest::Verify {
+                generation,
+                stated: Box::new(stated.clone()),
+                golden: Box::new(self.golden.clone()),
+                tolerance: settings.tolerance,
+            };
+            worker
+                .send(request)
+                .with_context(|| format!("asking sanitizer to verify generation {generation}"))?;
+
+            let first = worker.recv(timeout).map_err(|error| {
+                anyhow!(
+                    "sanitizer did not compile and load generation {generation}: {error:#}{}",
+                    worker.diagnosis(&error)
+                )
+            })?;
+            let last = match first {
+                WorkerEvent::Executing => worker.recv(timeout).map_err(|error| {
+                    anyhow!(
+                        "sanitizer replay of generation {generation} did not end: {error:#}{}",
+                        worker.diagnosis(&error)
+                    )
+                })?,
+                other => other,
+            };
+            match last {
+                WorkerEvent::Verified(outcome) => Ok(*outcome),
+                WorkerEvent::Failed {
+                    reason,
+                    poisoned: true,
+                    ..
+                } => Err(anyhow!(
+                    "sanitizer faulted on generation {generation}: {reason}"
+                )),
+                WorkerEvent::Failed {
+                    reason,
+                    cancelled: true,
+                    ..
+                } => Err(anyhow!(
+                    "sanitizer verification of generation {generation} cancelled: {reason}"
+                )),
+                WorkerEvent::Failed { reason, .. } => Err(Refused(reason).into()),
+                other => bail!("sanitizer answered verification with {other:?}"),
+            }
+        })();
+        self.teardown_worker(worker, result.is_err());
 
         let admitted = matches!(&result, Ok(out) if matches!(out.verdict, Verdict::Admitted));
         if admitted && stated_opt_digest != [0; 32] {
@@ -1003,7 +969,8 @@ impl Sanitizer {
             )));
         }
 
-        let spec = self.build_spec(&settings, batches);
+        // The target is a newer epoch: the Storage Server reclaims its room from the older ones.
+        let spec = self.build_spec(&settings, batches, None);
         let timeout = settings.timeout;
         let worker = match self.launch_and_ready(spec, timeout, None) {
             Ok(worker) => worker,
@@ -1214,8 +1181,8 @@ impl Sanitizer {
             engine_config: Box::new(spec.launch.engine_config.clone()),
             golden: Box::new(spec.golden.clone()),
             batches: spec.batches.clone(),
-            memory_limit: spec.memory_limit,
             replay_tokens: spec.replay_tokens,
+            own_room: spec.room.is_some(),
         };
         spec.role = Role::Leader {
             instance,
@@ -1307,16 +1274,12 @@ pub(super) fn read_frame<T: for<'de> Deserialize<'de>>(stream: &mut impl Read) -
     service::msgpack::decode(&payload).context("decoding a sanitizer frame")
 }
 
-/// Minimum row count (`B/2 + B/2` with at least 2 rows per half) at which a pinned same-epoch
-/// Gen 0 `GoldenRef` batch is retained verbatim without upgrading when wider multi-row traffic
-/// arrives.
-const TARGET_CALIBRATION_ROWS: usize = 4;
-
 /// Chooses the real `ReplayBatch` list for [`Sanitizer::verify`].
 ///
 /// Reuses an already-published same-epoch Gen 0 batch verbatim once it already reaches
-/// [`TARGET_CALIBRATION_ROWS`] (avoiding batch drift and redundant `B/2` calibration across
-/// multi-generation updates) or when `fresh` offers no wider multi-row batch. If an earlier
+/// [`TARGET_CALIBRATION_ROWS`] rows, the rows the natural-noise bound is designed for (avoiding
+/// batch drift and redundant `B/2` calibration across multi-generation updates), or when `fresh`
+/// offers no wider multi-row batch. If an earlier
 /// single-row or undersized warmup published a `< TARGET_CALIBRATION_ROWS` baseline and live
 /// traffic now provides a strictly wider multi-row batch (`rows >= 2`), upgrades to `fresh` so
 /// self-calibration reflects real multi-row `B/2 + B/2` variance rather than staying trapped at

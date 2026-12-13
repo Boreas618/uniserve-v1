@@ -96,6 +96,13 @@ WORLD = 4
 HIDDEN, STREAMS, GATE_RANK, DOWN_ROWS = 2560, 4, 320, 336
 HEADS, HEAD, INDEX_HEADS, INDEX_HEAD = 6, 256, 4, 128
 EXPERTS, TOP, EXPERT_COLUMNS = 512, 10, 160
+#: The gated delta layer's shape at the same four ranks
+#: (`layers::ops::DeltaShape`), whose routed expert kernel the module runs.
+KEY_HEADS, VALUE_HEADS = 4, 12
+#: The routed expert kernel's parts of an expert's columns (64, 64, 32), and
+#: a row of its quantized input: 1280 bytes of E2M1 codes, 160 E4M3 scales.
+EXPERT_PARTS = -(-EXPERT_COLUMNS // 64)
+QUANTIZED_ROW = HIDDEN // 2 + HIDDEN // 16
 GATE_ROWS, PROJECTION_ROWS = 840, 4224
 COMPRESS, BLOCK_TOPK, SELECTION = 4, 512, 2052
 PAGE, RING, ROTARY, THETA = 64, 4, 64, 10_000_000.0
@@ -186,7 +193,13 @@ def _recorded_build(package: Path) -> tuple[list, list, dict]:
     )
     output = package / "metadata"
     output.mkdir(exist_ok=True)
-    shape = {"ranks": WORLD, "heads": HEADS, "columns": EXPERT_COLUMNS}
+    shape = {
+        "ranks": WORLD,
+        "heads": HEADS,
+        "columns": EXPERT_COLUMNS,
+        "key_heads": KEY_HEADS,
+        "value_heads": VALUE_HEADS,
+    }
     request = types.SimpleNamespace(
         package=package, output=output, field=shape.__getitem__
     )
@@ -1019,13 +1032,14 @@ def reference(step: Step) -> dict:
 # --------------------------------------------------------
 #
 # The model registers each rank's routed experts once, in the layouts the
-# sparse layer's products read (`Projection::up_gate` and `Projection::down`
-# of a full-attention layer, `src/layer.rs`), and every step hands the module
-# the four stacks (`ExpertWeights`, `kernels/qsa/fp4.h`). The functions below
-# state those layouts as `backends/weights/src/layout.rs` arranges a
-# row-major matrix into them: a row order, zero padding of the rows and
-# columns to whole multiples, then a tiling of the padded matrix. Positions
-# count stored elements: E2M1 pairs (one byte each) or E4M3 block scales.
+# routed expert kernel reads (`Projection::up_gate` and `Projection::down`,
+# `src/layer.rs`; both layers of the model hold their experts alike), and
+# every step hands the module the four stacks (`RoutedExperts`,
+# `kernels/qsa/experts.h`). The functions below state those layouts as
+# `backends/weights/src/layout.rs` arranges a row-major matrix into them: a
+# row order, zero padding of the rows and columns to whole multiples, then a
+# tiling of the padded matrix. Positions count stored elements: E2M1 pairs
+# (one byte each) or E4M3 block scales.
 
 
 def interleaved_rows(rows: int, block: int, device) -> torch.Tensor:
@@ -1043,31 +1057,34 @@ def interleaved_rows(rows: int, block: int, device) -> torch.Tensor:
     ) * block + within % block
 
 
-def xor_tiles(
+def blocked_tiles(
     row: torch.Tensor,
     column: torch.Tensor,
     rows: int,
     columns: int,
+    column_major: bool,
     height: int = 128,
-    width: int = 16,
-    period: int = 4,
+    width: int = 32,
+    run: int = 16,
 ) -> torch.Tensor:
-    """Where `Tiles::Xor` holds element (`row`, `column`) of a padded matrix.
+    """Where `Tiles::Blocked` holds element (`row`, `column`) of a padded
+    matrix.
 
-    `rows` x `columns` are the padded extents. Each band of `height` rows
-    holds its columns in pairs of `width`-element runs, pair after pair, and
-    every `period` rows swap the two runs of a pair.
-    """
+    `rows` x `columns` are the padded extents. The matrix is cut into tiles
+    of `height` rows and `width` columns (edge tiles as large as what is
+    left), placed along the rows or, `column_major`, down the columns; a
+    tile holds its runs of `run` columns one after the other, each run's rows
+    in order.
+    """  # noqa: D205
     top = row // height * height
+    left = column // width * width
     band = (rows - top).clamp(max=height)
-    pair = 2 * width
-    lane = ((column // width) & 1) ^ (((row - top) // period) & 1)
-    return (
-        top * columns
-        + (column // pair * band + row - top) * pair
-        + lane * width
-        + column % width
-    )
+    if column_major:
+        base = left * rows + top * (columns - left).clamp(max=width)
+    else:
+        base = top * columns + left * band
+    within = (column - left) // run * band + row - top
+    return base + within * run + column % run
 
 
 def swizzled_tiles(
@@ -1079,6 +1096,17 @@ def swizzled_tiles(
     atom's rows 32 apart interleaved in groups of four bytes.
     """
     atom = (row // 128) * -(-columns // 4) + column // 4
+    return atom * 512 + (row % 32) * 16 + ((row % 128) // 32) * 4 + column % 4
+
+
+def swizzled_k_tiles(
+    row: torch.Tensor, column: torch.Tensor, rows: int
+) -> torch.Tensor:
+    """Where `Tiles::SwizzledK` holds block scale (`row`, `column`): the same
+    atoms as `swizzled_tiles`, every row tile's atom of one four-column group
+    before the next group's.
+    """  # noqa: D205
+    atom = (column // 4) * -(-rows // 128) + row // 128
     return atom * 512 + (row % 32) * 16 + ((row % 128) // 32) * 4 + column % 4
 
 
@@ -1107,21 +1135,21 @@ def arranged(stack, held_rows, position, held_shape) -> torch.Tensor:
 def held_experts(w: dict) -> tuple[torch.Tensor, ...]:
     """A rank's routed experts in the layouts the module reads them in.
 
-    The one place this test states the experts' layout (`Projection` of a
-    full-attention layer, `src/layer.rs`), from the rank's generated shards:
-    `w13` `[E][2 ED][H / 2]` E2M1 pairs (each expert's ED gate rows, then its
-    ED up rows) with `w13_sf` `[E][2 ED][H / 16]` E4M3 block scales, and `w2`
-    `[E][H][ED / 2]` with `w2_sf` `[E][H][ED / 16]`. The model stacks an
-    expert's up rows before its gate rows (`experts.rs`'s `UP_GATE`), then:
+    The one place this test states the experts' layout (`Projection`,
+    `src/layer.rs`), from the rank's generated shards: `w13` `[E][2 ED][H /
+    2]` E2M1 pairs (each expert's ED gate rows, then its ED up rows) with
+    `w13_sf` `[E][2 ED][H / 16]` E4M3 block scales, and `w2` `[E][H][ED / 2]`
+    with `w2_sf` `[E][H][ED / 16]`. The model stacks an expert's up rows
+    before its gate rows (`experts.rs`'s `UP_GATE`), then:
 
-    - `up_gate` `[E][2 ED padded to 128][H / 2]`: rows interleaved in blocks
-      of 16, padded with zero rows, in `Tiles::Xor` of 128 rows, runs of 16
-      and a period of 4;
+    - `up_gate` `[E][2 ED padded to 64][H / 2]`: rows interleaved in blocks
+      of 16, padded with zero rows, in 128-row x 32-byte tiles of 16-byte
+      runs along the rows (`Tiles::Blocked`);
     - `up_gate_scales` `[E][2 ED padded to 128][H / 16]`: the same row order
       in 128 x 4 atoms (`Tiles::Swizzled`);
-    - `down` `[E][H][ED / 2 padded to 32]`: stored rows, zero columns, in the
-      same `Tiles::Xor`;
-    - `down_scales` `[E][H][ED / 16 padded to 4]`: `Tiles::Swizzled`.
+    - `down` `[E][H][ED / 2 padded to 16]`: stored rows, zero columns, in the
+      same tiles placed down the columns (`Tiles::Blocked`, column-major);
+    - `down_scales` `[E][H][ED / 16 padded to 4]`: `Tiles::SwizzledK`.
 
     Returns the four stacks, the scales as E4M3.
     """
@@ -1134,33 +1162,38 @@ def held_experts(w: dict) -> tuple[torch.Tensor, ...]:
     )
 
     stacked_rows = interleaved_rows(2 * ed, 16, device)
-    held_rows = -(-2 * ed // 128) * 128
+    value_rows = -(-2 * ed // 64) * 64
     values = arranged(
         up_gate,
         stacked_rows,
-        lambda row, column: xor_tiles(row, column, held_rows, HIDDEN // 2),
-        (held_rows, HIDDEN // 2),
+        lambda row, column: blocked_tiles(
+            row, column, value_rows, HIDDEN // 2, False
+        ),
+        (value_rows, HIDDEN // 2),
     )
+    scale_rows = -(-2 * ed // 128) * 128
     value_scales = arranged(
         up_gate_scales,
         stacked_rows,
         lambda row, column: swizzled_tiles(row, column, HIDDEN // 16),
-        (held_rows, HIDDEN // 16),
+        (scale_rows, HIDDEN // 16),
     )
 
     stored_rows = torch.arange(HIDDEN, device=device)
-    down_bytes = -(-(ed // 2) // 32) * 32
+    down_bytes = -(-(ed // 2) // 16) * 16
     down_scales = -(-(ed // 16) // 4) * 4
     down = arranged(
         w["w2"],
         stored_rows,
-        lambda row, column: xor_tiles(row, column, HIDDEN, down_bytes),
+        lambda row, column: blocked_tiles(
+            row, column, HIDDEN, down_bytes, True
+        ),
         (HIDDEN, down_bytes),
     )
     down_scale_tiles = arranged(
         w["w2_sf"],
         stored_rows,
-        lambda row, column: swizzled_tiles(row, column, ed // 16),
+        lambda row, column: swizzled_k_tiles(row, column, HIDDEN),
         (HIDDEN, down_scales),
     )
     return (
@@ -1244,8 +1277,10 @@ class Rank:
             # The routed experts as the model registers them, which every
             # step's expert products read in place.
             self.experts = held_experts(w)
+            # Each expert's gate and up output scales, then the input's and
+            # the intermediate's global scales (`kernels/qsa/pack.cuh`).
             self.first_scales = torch.empty(
-                EXPERTS + 2, dtype=torch.float32, device=self.device
+                2 * EXPERTS + 2, dtype=torch.float32, device=self.device
             )
             self.second_scales = torch.empty(
                 EXPERTS, dtype=torch.float32, device=self.device
@@ -1831,7 +1866,9 @@ def run(
     def experts(r, rank, s):
         dev = rank.device
         x = s["moe"]["mixed"]
-        routes, groups = rows * TOP, min(rows * TOP, EXPERTS)
+        choices = rows * TOP
+        # Up to 16 rows each choice's parts have their own slots.
+        parts = EXPERT_PARTS if rows <= 16 else 1
         t = {}
         if rows in (4, 32):
             t["logits"] = torch.empty(
@@ -1840,19 +1877,14 @@ def run(
         else:
             t["logits"] = gemm_f32(x, rank.gate)
         for name, shape, dtype in (
-            ("counts", (EXPERTS + 1,), torch.int32),
-            ("active", (EXPERTS,), torch.int32),
-            ("route_rows", (EXPERTS * rows,), torch.int32),
-            ("route_slots", (EXPERTS * rows,), torch.int32),
-            ("slot_experts", (routes,), torch.int32),
-            ("slot_indices", (routes,), torch.int32),
-            ("route_weights", (routes,), torch.float32),
-            ("route_scales", (routes,), torch.float32),
+            ("expert_counts", (EXPERTS + 1,), torch.int32),
+            ("expert_lists", (EXPERTS * 256 * 2,), torch.int32),
+            ("choice_experts", (choices,), torch.int32),
+            ("choice_weights", (choices,), torch.float32),
+            ("choice_scales", (choices * 2,), torch.float32),
             ("shared_mid", (rows, EXPERT_COLUMNS), torch.bfloat16),
-            ("quantized", (rows, HIDDEN // 2), torch.uint8),
-            ("quantized_scales", (rows, HIDDEN // 16), torch.uint8),
-            ("expert_partials", (groups * 2 * rows * 384,), torch.float32),
-            ("routed", (routes, HIDDEN), torch.float32),
+            ("quantized", (rows, QUANTIZED_ROW), torch.uint8),
+            ("routed", (choices * parts, HIDDEN), torch.float32),
         ):
             t[name] = torch.empty(shape, dtype=dtype, device=dev)
         module.launch(
@@ -1887,11 +1919,7 @@ def run(
             shared_mid=t["shared_mid"],
             shared_down=rank.w["shared_down"],
             routed=t["routed"],
-            route_weights=t["route_weights"],
-            route_scales=t["route_scales"],
             logits=t["logits"],
-            slot_experts=t["slot_experts"],
-            second_scales=rank.second_scales,
             combined=out,
         )
         s["block_out"] = out

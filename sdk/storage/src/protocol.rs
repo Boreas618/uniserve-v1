@@ -289,8 +289,18 @@ use crate::runtime::{Open, Opened};
 /// classes and parts and grows nothing ([`Request::AttachHost`]); the stores name their
 /// reservation on the session's queue pairs (buffer-pool runtime interface 23,
 /// `runtime::Request::Store::reservation`). A head of an older version attaches as before.
+/// In version 64 ([`UNNAMED_HOST_REGIONS`]) the host storage a server reports
+/// ([`HostStorage::unnamed`](crate::HostStorage::unnamed)) states the bytes the host
+/// regions no session names return as they retire for new host storage, which its room counts; a
+/// server states them only on a connection of version 64, so a peer of an older version reads the
+/// report as it always did.
+/// In version 65 ([`FOLLOW_BATCH_RANKS`]) a lender's [`Event::FollowBatch`] carries refreshed
+/// [`LentRank`] layouts whenever the lender's placed unit runs changed since
+/// [`Response::Following`] or the previous batch (for example when a dual arena grows or remaps
+/// segments mid-prefill), omitted when empty; a server sends `ranks` only on a connection of
+/// version 65 or later, so a peer of an older version reads the batch as before.
 ///
-/// In version 64 ([`RELEASE_PLANS`]) the server answers a demand of a deployment's epoch for
+/// In version 66 ([`RELEASE_PLANS`]) the server answers a demand of a deployment's epoch for
 /// device memory that a leaving epoch of the deployment holds with one of three answers, never by
 /// waiting to see what a reclaim pass frees: it asks the leaving epoch's head for a release plan
 /// of the GPU ([`Event::DescribeRelease`], [`Request::ReleasePlan`]); it grants the demand from
@@ -311,9 +321,18 @@ pub const TAIL_PAGES: u32 = 62;
 /// nothing ([`Request::AttachHost`]).
 pub const HOST_RESERVATIONS: u32 = 63;
 
+/// The protocol version from which the host storage a server reports states the bytes the host
+/// regions no session names return as they retire
+/// ([`HostStorage::unnamed`](crate::HostStorage::unnamed)).
+pub const UNNAMED_HOST_REGIONS: u32 = 64;
+
+/// The protocol version from which [`Event::FollowBatch`] carries refreshed lender [`LentRank`]
+/// layouts whenever the lender's placed unit runs changed while the follow stream is open.
+pub const FOLLOW_BATCH_RANKS: u32 = 65;
+
 /// The first version whose engine heads state release plans and whose servers answer a leaving
 /// epoch's part in a demand from them ([`Event::DescribeRelease`]).
-pub const RELEASE_PLANS: u32 = 64;
+pub const RELEASE_PLANS: u32 = 66;
 
 /// How long a server of another host may take to respond to a request it responds from what it holds
 /// (a hello, a borrow or return of a lend, a task's submission, a connector's
@@ -1671,6 +1690,11 @@ pub enum Event {
         session: u32,
         owner: u64,
         pages: Vec<(u8, u32, Vec<NamedPage>)>,
+        /// Refreshed lender rank layouts sent whenever the lender's placed unit runs changed
+        /// since [`Response::Following`] or the previous batch ([`FOLLOW_BATCH_RANKS`]); omitted
+        /// when unchanged or on connections before version 65.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ranks: Vec<LentRank>,
     },
     /// To a borrowing peer Storage Server (version 58): the followed running owner finished
     /// (`Lend`) or detached; no further [`Event::FollowBatch`] will follow for it.

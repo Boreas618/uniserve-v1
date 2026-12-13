@@ -280,35 +280,37 @@ fn a_layout_that_replicates_heads_states_host_regions_of_its_own_and_opens_besid
     previous.unwrap().close().unwrap();
 }
 
-/// A class with a field stored in E4M3 keeps its per-page scales beside the arena's pages, which
-/// a host copy of the pages would not carry: it has no host region, while the recurrent state,
-/// kept in its declared type, has one.
+/// A class with fields stored in E4M3 keeps a scale per page and field beside the arena's pages:
+/// its host region's unit holds a block whole on a rank, the block's pages and then the scales of
+/// its two layers' keys and values, four F32s padded to 256 bytes, which every rank of a group
+/// copies with. The recurrent state, kept in its declared type, takes its block's bytes.
 #[test]
-fn a_class_stored_in_e4m3_has_no_host_region() {
+fn a_class_stored_in_e4m3_has_a_host_region_of_its_pages_and_scales() {
     let launch = layout_launch(2, 1);
     let cache = rank_cache(2, DType::F8E4M3);
     let open = session(&launch, &cache, 2);
+    let regions = host_regions(&open, 2);
+    let blocks = block_bytes(&cache);
 
-    assert_eq!(
-        open.classes[0].host, None,
-        "the attention context's pages carry no scales"
-    );
-    let (region, _) = open.classes[1].host.expect("the state has a host region");
-    assert!(
-        open.regions[usize::from(region)]
-            .name
-            .starts_with("host kv 1 ")
-    );
-    assert!(open.groups[0].parts[0].is_empty());
+    // Two layers' pages of 64 positions of two E4M3 heads of 64 keys and as many values.
+    assert_eq!(blocks[0], 2 * 2 * 64 * 2 * 64);
+    assert_eq!(regions[0].part_bytes, blocks[0] + 256);
+    assert_eq!(regions[0].unit_bytes, 2 * (blocks[0] + 256));
+    assert!(regions[0].name.starts_with("host kv 0 "));
+    assert_eq!(regions[1].part_bytes, blocks[1]);
+    assert_eq!(open.groups[0].parts[0].len(), 2);
     assert_eq!(open.groups[0].parts[1].len(), 2);
 }
 
 /// The host tier's size: `host_ratio` times the deployment's device cache, every scheduler's
-/// arena counted, shared evenly by the classes; `host_gib` the tier's bytes over a block's on every
-/// rank. Either size is stated as the options give it: the layout never lowers it to a share of
-/// the host's memory, whose Storage Server admits or refuses the region's parts whole.
+/// arena counted, or `host_gib` over a block's bytes on every rank. Either is split over the
+/// classes by what a cached prefix stores of each: with the default checkpoint interval of one
+/// block, a block of the attention context and a checkpoint of the recurrent state per block, so
+/// both classes hold as many blocks; with an interval of two blocks, two attention blocks per
+/// checkpoint. Either size is stated as the options give it: the layout never lowers it to a share
+/// of the host's memory, whose Storage Server admits or refuses the region's parts whole.
 #[test]
-fn host_ratio_and_host_gib_size_the_host_regions() {
+fn host_ratio_and_host_gib_size_the_host_regions_by_what_a_prefix_stores() {
     let units = |open: &Open| -> Vec<u32> {
         host_regions(open, 2)
             .iter()
@@ -316,28 +318,26 @@ fn host_ratio_and_host_gib_size_the_host_regions() {
             .collect()
     };
     let cache = rank_cache(2, DType::BF16);
-    let bytes = block_bytes(&cache);
+    let (attention, state) = match block_bytes(&cache)[..] {
+        [attention, state] => (attention, state),
+        ref other => panic!("two classes, got {other:?}"),
+    };
     let arena = u64::from(UNITS) * UNIT;
+    let gib = 1u64 << 30;
 
-    // Two schedulers of TP2 groups, at the default ratio of 2: each class takes half of twice the
-    // blocks both arenas would hold of it.
+    // Two schedulers of TP2 groups, at the default ratio of 2: twice the blocks of a prefix both
+    // arenas hold, a block of each class per block of positions.
     let mut launch = layout_launch(2, 2);
     let ratio = launch.engine_config.kv_cache.host_ratio;
     let open = session(&launch, &cache, 2);
-    let expected: Vec<u32> = bytes
-        .iter()
-        .map(|bytes| ((arena / bytes * 2) as f64 * ratio / 2.0) as u32)
-        .collect();
-    assert_eq!(units(&open), expected);
+    let blocks = (arena as f64 * 2.0 / (attention + state) as f64 * ratio) as u32;
+    assert_eq!(units(&open), vec![blocks, blocks]);
 
-    // One GiB over the classes: each class takes its half over a block's bytes on both ranks.
+    // One GiB: the blocks of a prefix it holds, each block of both classes on both ranks.
     launch.engine_config.kv_cache.host_gib = Some(std::num::NonZeroU64::MIN);
     let stated = session(&launch, &cache, 2);
-    let expected: Vec<u32> = bytes
-        .iter()
-        .map(|bytes| ((1u64 << 30) / (bytes * 2 * 2)) as u32)
-        .collect();
-    assert_eq!(units(&stated), expected);
+    let blocks = (gib / ((attention + state) * 2)) as u32;
+    assert_eq!(units(&stated), vec![blocks, blocks]);
     assert_eq!(
         host_regions(&stated, 2)
             .iter()
@@ -348,6 +348,14 @@ fn host_ratio_and_host_gib_size_the_host_regions() {
             .map(|region| &region.name)
             .collect::<Vec<_>>(),
         "a region's name is no part of its size"
+    );
+
+    // A checkpoint every two blocks: a prefix stores two attention blocks per checkpoint.
+    launch.engine_config.kv_cache.checkpoint_interval = std::num::NonZeroU32::new(128).unwrap();
+    let periods = gib / ((2 * attention + state) * 2);
+    assert_eq!(
+        units(&session(&launch, &cache, 2)),
+        vec![(2 * periods) as u32, periods as u32]
     );
 }
 

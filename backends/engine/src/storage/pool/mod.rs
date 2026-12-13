@@ -79,6 +79,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use hlse_core::dual_pool::Subregion;
+use platform::private::PrivateReservation;
 use platform::{DeviceId, Event, Lease, Pending, Recording, Stream};
 use proto::config::WriteProtection;
 use tensor::{DType, Tensor};
@@ -589,15 +590,22 @@ impl KvStorage {
     /// the arena's addresses (`Arena::spare`), past every page the arena holds and in the same
     /// range, which a shape's forwards address through [`ShapePages::view`]. The pages are freed
     /// when the value drops. Unless `map`, nothing is mapped: the pages of a shape measured over
-    /// meta tensors, laid out where they would lie.
+    /// meta tensors, laid out where they would lie, whose [`ShapePages::bytes`] are the bytes
+    /// to book on the arena's device before the pages are mapped. Mapped pages take `reserved`,
+    /// that booking (`Arena::spare`).
     ///
     /// # Errors
     ///
-    /// The arena's refusal of a spare segment: none reserved or every one held, or storage the
-    /// device does not hold.
-    pub(crate) fn shape_pages(&self, counts: StepCounts, map: bool) -> Result<ShapePages> {
+    /// The arena's refusal of a spare segment: none reserved or every one held, pages mapped
+    /// without the storage reserved for them, or storage the device does not hold.
+    pub(crate) fn shape_pages(
+        &self,
+        counts: StepCounts,
+        map: bool,
+        reserved: Option<PrivateReservation>,
+    ) -> Result<ShapePages> {
         let bytes = StepPages::new(&self.config.layout, counts, 0).bytes();
-        let spare = self.arena.spare(bytes, map, counts.pages)?;
+        let spare = self.arena.spare(bytes, map, reserved, counts.pages)?;
         let pages = StepPages::new(&self.config.layout, counts, spare.offset());
         let view = self.arena.view_through(spare.offset() + spare.bytes());
         let spare = Arc::new(spare);

@@ -13,18 +13,22 @@ use proto::config::GraphOptions;
 use crate::package::PackageModel;
 use crate::process::control::host::CancelSignal;
 use crate::process::topology::binding::Target;
-use crate::process::topology::ranks::{ModelRunner, load_model_weights};
+use crate::process::topology::ranks::{ModelRunner, fewest_units, load_model_weights};
 use crate::runner::Forward;
-use crate::runner::buckets::Bucket;
+use crate::runner::buckets::{Bucket, Buckets};
 use crate::runner::step;
 use crate::storage::allocation::Storage;
+use crate::storage::pool::{CacheRegions, KvStorage, PageTable, PendingEntry};
 
 use super::super::group::Peers;
 use super::super::numeric_gate::OperatorCheck;
-use super::super::poison::POISON_WORD;
+use super::super::poison::{POISON_WORD, PoisonLayout, build_poison_layout, poison_tables};
 use super::super::replay::{ReplayPlan, SuiteOutputs};
 use super::Failure;
-use super::memory::{reserve_outside, sanitizer_comparison, settle_nvml_outside, vmm_granularity};
+use super::memory::{
+    SANITIZER_UNIT, reserve_outside, sanitizer_cache_config, sanitizer_comparison,
+    settle_sanitizer_outside, vmm_granularity,
+};
 use super::modules::compile_and_load;
 use super::rank::{GoldenRank, collect_rank_results, reset_region, spawn_rank};
 use super::replay::{StepSync, StepSyncGuard};
@@ -43,11 +47,49 @@ pub(super) type Replacement = (
     Vec<(weights::WeightKey, bool)>,
 );
 
+/// Temporary `PoisonPool` tables/layout (and optional dedicated [`KvStorage`] when the replay
+/// plan needs more arena bytes than `GoldenRank::cache` holds) owned by a remodeled candidate
+/// whose replay plan requires more pages per slot than `GoldenRank::tables`.
+pub(super) struct CandidatePool {
+    /// Dedicated `KvStorage` opened when `poison_layout.total_bytes > rank.cache.arena_held_bytes()`;
+    /// `None` when `tables` and `poison_layout` fit inside `rank.cache` and were synced in-place.
+    pub(super) cache: Option<Arc<Mutex<KvStorage>>>,
+    pub(super) tables: PageTable,
+    pub(super) poison_layout: PoisonLayout,
+    /// Extra `(slot, class, position)` entries synced into `rank.cache` beyond `rank.tables` that
+    /// must be cleared when restoring `rank.tables` in-place (`cache.is_none()`).
+    pub(super) extra_positions: Vec<(u32, u8, u32)>,
+}
+
+/// Returns `true` when `required` demands more slots or more pages on any slot than `held`.
+pub(super) fn needs_wider_pages(required: &[u32], held: &[u32]) -> bool {
+    required.len() > held.len() || required.iter().zip(held).any(|(need, have)| need > have)
+}
+
+/// Returns every `(slot, class, position)` active block present in `next` that is absent from
+/// `held`, in deterministic order so restoring `held` in-place clears all extra device table slots.
+pub(super) fn extra_block_positions(
+    next: &PoisonLayout,
+    held: &PoisonLayout,
+) -> Vec<(u32, u8, u32)> {
+    let existing: BTreeSet<(u32, u8, u32)> = held
+        .active_blocks
+        .iter()
+        .map(|&(slot, class, position, _)| (slot, class, position))
+        .collect();
+    next.active_blocks
+        .iter()
+        .map(|&(slot, class, position, _)| (slot, class, position))
+        .filter(|key| !existing.contains(key))
+        .collect()
+}
+
 pub(super) struct Candidate {
     pub(super) kernels: Arc<ops::Generation>,
     pub(super) changed: Vec<String>,
     pub(super) kernel_entries: BTreeSet<String>,
     pub(super) replacement: Option<Replacement>,
+    pub(super) pool: Option<CandidatePool>,
     pub(super) opens: u64,
 }
 
@@ -101,6 +143,11 @@ pub(super) struct StagedCandidate {
 
 pub(super) struct Build {
     pub(super) candidates: Vec<Candidate>,
+    /// `true` when the candidate has the exact same numerical model options (`same_model_options`)
+    /// and compiled Wasm module sections (`same_modules`) as pinned Gen 0 `GoldenRef`, even if
+    /// non-semantic manifest formatting (such as `[package.metadata.evoserve]` in `Cargo.toml`)
+    /// changed the raw `Package::digest`.
+    pub(super) same_golden_modules: bool,
 }
 
 type RankCompared = std::result::Result<(usize, f64, Option<String>), String>;
@@ -114,7 +161,6 @@ pub(super) fn build_replaced_candidates(
     compiler: &Arc<crate::modules::kernels::Compiler>,
     generation: u64,
     sources: &Arc<ops::compute::Sources>,
-    (memory_limit, offloaded): (u64, bool),
     cancel: &CancelSignal,
 ) -> std::result::Result<Vec<Candidate>, Failure> {
     if cancel.is_cancelled() {
@@ -158,12 +204,10 @@ pub(super) fn build_replaced_candidates(
                                 "sanitizer cancelled after compiling candidate modules",
                             ));
                         }
-                        let _ = settle_nvml_outside(
+                        let _ = settle_sanitizer_outside(
                             rank.client.as_deref(),
                             rank.device,
-                            offloaded,
                             "load_replaced_modules",
-                            memory_limit,
                         )
                         .map_err(|error| Failure::clean(format!("{error:#}")))?;
                         let launched = crate::process::updates::generation::sourced_modules(
@@ -183,6 +227,7 @@ pub(super) fn build_replaced_candidates(
                             changed: replaced_paths(&rank.keys, &replaced),
                             kernel_entries,
                             replacement: None,
+                            pool: None,
                             opens: 0,
                         })
                     },
@@ -212,10 +257,9 @@ pub(super) fn build_replaced_candidates(
 pub(super) fn build_remodeled_candidates(
     ranks: &mut [GoldenRank],
     compiler: &Arc<crate::modules::kernels::Compiler>,
-    buckets: &[Bucket],
+    (buckets, required_pages): (&[Bucket], Option<&[u32]>),
     generation: u64,
     (sources, stated): (&Arc<ops::compute::Sources>, &GraphOptions),
-    (memory_limit, offloaded): (u64, bool),
     cancel: &CancelSignal,
 ) -> std::result::Result<Vec<Candidate>, Failure> {
     if cancel.is_cancelled() {
@@ -239,11 +283,10 @@ pub(super) fn build_remodeled_candidates(
                 spawn_rank(scope, index, move || {
                     remodel_rank(
                         &compiler,
-                        buckets,
+                        (buckets, required_pages),
                         (&*rank, index),
                         generation,
                         (sources, stated),
-                        (memory_limit, offloaded),
                         cancel,
                     )
                 })
@@ -269,11 +312,13 @@ pub(super) fn build_remodeled_candidates(
         for (rank, outcome) in ranks.iter().zip(&mut outcomes) {
             match outcome {
                 Ok(candidate) => {
-                    let had_region =
-                        release_candidate_replacement(candidate.replacement.take(), |order| {
-                            forget_weights(rank, weights_beside(&order, &rank.golden_weights))
-                        })?;
-                    if had_region {
+                    let had_replacement = candidate.replacement.is_some();
+                    let had_pool = candidate.pool.is_some();
+                    let _ = release_candidate_replacement(candidate.replacement.take(), |order| {
+                        forget_weights(rank, weights_beside(&order, &rank.golden_weights))
+                    })?;
+                    restore_candidate_pool(rank, candidate.pool.take())?;
+                    if had_replacement || had_pool {
                         released_devices.push((rank.client.as_deref(), rank.device));
                     }
                 }
@@ -290,13 +335,7 @@ pub(super) fn build_remodeled_candidates(
             .unwrap_or_else(|| Failure::clean("remodeling failed"));
         let _ = platform::reclaim::flush();
         for (client, device) in released_devices {
-            let _ = settle_nvml_outside(
-                client,
-                device,
-                offloaded,
-                "abort_remodel_activation_region",
-                memory_limit,
-            );
+            let _ = settle_sanitizer_outside(client, device, "abort_remodel_activation_region");
         }
         given_back(ranks);
         return Err(failure);
@@ -309,11 +348,10 @@ pub(super) fn build_remodeled_candidates(
 /// (`Item::Sanitizer`, zero headroom, zero pre-allocated diagnostic comparison region).
 fn remodel_rank(
     compiler: &crate::modules::kernels::Compiler,
-    buckets: &[Bucket],
+    (buckets, required_pages): (&[Bucket], Option<&[u32]>),
     (rank, index): (&GoldenRank, usize),
     generation: u64,
     (sources, stated): (&Arc<ops::compute::Sources>, &GraphOptions),
-    (memory_limit, offloaded): (u64, bool),
     cancel: &CancelSignal,
 ) -> std::result::Result<Candidate, Failure> {
     if cancel.is_cancelled() {
@@ -377,7 +415,7 @@ fn remodel_rank(
 
     // Query exact plan-sized temporary workspaces (such as trtllm multi-CTA attention scratch) now
     // that candidate modules are loaded, without allocating GPU scratch or launching kernels.
-    let ((planned_peaks, planned_state), inputs_bytes, held_state) = {
+    let ((planned_peaks, planned_state), rank_inputs_bytes, held_state) = {
         let runner = service::lock(&rank.runner);
         let planned = runner
             .size_shadow_workspaces(&opened.model, &kernels, buckets, width)
@@ -390,64 +428,240 @@ fn remodel_rank(
     };
     let mut profiles = profile.profiles;
     profiles.plan_peaks(&planned_peaks, planned_state);
-    let planned_region = profiles.region_bytes(inputs_bytes).max(profile.peak);
+    let planned_region = profiles
+        .region_bytes(profile.inputs_bytes)
+        .max(profile.peak);
 
-    // Exact activation region allocation (zero headroom): reuse `GoldenRank`'s region when the
-    // candidate's planned peak fits and its calls keep no more device state than the block at
-    // the region's start holds (the candidate computes over that block, `Graphs::over`);
-    // otherwise book exact VMM-rounded peak in `DeviceStorage`.
+    // When replaying a predecessor's wider speculative steps demands more blocks per slot than
+    // `rank.tables` holds, prepare a `PoisonLayout` + `PageTable` covering `required_pages`:
+    // reuse `rank.cache`'s existing arena in-place whenever it fits (zero extra HBM), or open a
+    // temporary exact-sized `KvStorage` when `pred_poison.total_bytes` exceeds `arena_held`.
+    enum PlannedPool {
+        None,
+        InPlace {
+            tables: PageTable,
+            poison: PoisonLayout,
+            extra_positions: Vec<(u32, u8, u32)>,
+        },
+        Dedicated {
+            tables: PageTable,
+            poison: PoisonLayout,
+            config: crate::storage::pool::KvCacheConfig,
+            bytes: u64,
+        },
+    }
+    let planned_pool = match required_pages {
+        Some(pages) => {
+            let (rank_layout, arena_held) = {
+                let cache = service::lock(&rank.cache);
+                (Arc::clone(cache.layout()), cache.arena_held_bytes())
+            };
+            let pred_poison = build_poison_layout(&rank_layout, pages);
+            let pred_tables =
+                poison_tables(&rank_layout, pages, &pred_poison).map_err(|error| {
+                    Failure::clean(format!(
+                        "building predecessor-step PoisonPool tables: {error:#}"
+                    ))
+                })?;
+            if pred_poison.total_bytes <= arena_held {
+                let extra_positions = extra_block_positions(&pred_poison, &rank.poison_layout);
+                PlannedPool::InPlace {
+                    tables: pred_tables,
+                    poison: pred_poison,
+                    extra_positions,
+                }
+            } else {
+                let units = u32::try_from(pred_poison.total_bytes.div_ceil(SANITIZER_UNIT))
+                    .map_err(|_| {
+                        Failure::clean("predecessor-step PoisonPool exceeds arena unit limit")
+                    })?
+                    .max(fewest_units(&rank_layout, SANITIZER_UNIT));
+                let mut pred_config = rank
+                    .model_runner
+                    .step_config(opened.model.as_ref())
+                    .map_err(|error| {
+                        Failure::clean(format!("sizing predecessor-step config: {error:#}"))
+                    })?;
+                pred_config.buckets = Buckets::new(buckets.to_vec());
+                let step =
+                    step::ModelRunner::step_counts(&pred_config, !rank_layout.fields.is_empty());
+                let cache_config = sanitizer_cache_config(
+                    &rank.model_runner,
+                    Arc::clone(&rank_layout),
+                    (units, SANITIZER_UNIT),
+                    step,
+                );
+                let bytes = u64::from(units)
+                    .saturating_mul(SANITIZER_UNIT)
+                    .saturating_add(cache_config.fixed_bytes());
+                PlannedPool::Dedicated {
+                    tables: pred_tables,
+                    poison: pred_poison,
+                    config: cache_config,
+                    bytes,
+                }
+            }
+        }
+        None => PlannedPool::None,
+    };
+
+    // Exact activation region + shape-extra + optional dedicated pool allocation (zero headroom):
+    // reuse `GoldenRank`'s region when the candidate's planned peak, input block, and call state
+    // all fit; otherwise book exact VMM-rounded peak plus any shape-extra bytes (excluding spare
+    // step pages when a dedicated pool supplies its own natively-sized step pages) in
+    // `DeviceStorage`.
     let peak = (planned_region as usize).max(1);
     let client = rank.client.as_deref();
     let mut prior_outside: Option<u64> = None;
-    let fits = peak <= rank.region_bytes && profiles.state() <= held_state;
+    let fits = peak <= rank.region_bytes
+        && profiles.state() <= held_state
+        && profile.inputs_bytes <= rank_inputs_bytes;
+    let region_bytes = if fits {
+        0
+    } else {
+        let granularity =
+            vmm_granularity(rank.device).map_err(|error| Failure::clean(format!("{error:#}")))?;
+        peak.next_multiple_of(granularity)
+    };
+    let (shape_extra, pool_bytes) = match &planned_pool {
+        PlannedPool::Dedicated { bytes, .. } => (
+            profile.shape_bytes.saturating_sub(profile.shape_pages),
+            *bytes,
+        ),
+        PlannedPool::None | PlannedPool::InPlace { .. } => (profile.shape_bytes, 0),
+    };
+    let extra_bytes = (region_bytes as u64)
+        .checked_add(shape_extra)
+        .and_then(|total| total.checked_add(pool_bytes))
+        .ok_or_else(|| Failure::clean("sanitizer candidate reservation overflow"))?;
+    if extra_bytes > 0 {
+        let base = match client {
+            Some(client) => client
+                .sanitizer_usage(rank.device)
+                .map_err(|error| Failure::clean(format!("{error:#}")))?,
+            None => 0,
+        };
+        let next = base
+            .checked_add(extra_bytes)
+            .ok_or_else(|| Failure::clean("sanitizer activation reservation overflow"))?;
+        reserve_outside(client, rank.device, next)
+            .map_err(|error| Failure::clean(format!("{error:#}")))?;
+        prior_outside = Some(base);
+    }
     let (range, region) = match fits {
         true => (None, None),
         false => {
-            let granularity = vmm_granularity(rank.device)
-                .map_err(|error| Failure::clean(format!("{error:#}")))?;
-            let bytes = peak.next_multiple_of(granularity);
-            let base = match client {
-                Some(client) => client
-                    .sanitizer_usage(rank.device)
-                    .map_err(|error| Failure::clean(format!("{error:#}")))?,
-                None => 0,
-            };
-            let next = base
-                .checked_add(bytes as u64)
-                .ok_or_else(|| Failure::clean("sanitizer activation reservation overflow"))?;
-            reserve_outside(client, rank.device, next, memory_limit)
-                .map_err(|error| Failure::clean(format!("{error:#}")))?;
-            prior_outside = Some(base);
-            let region = Storage::linear(rank.device, bytes).map_err(|error| {
-                let _ = reserve_outside(client, rank.device, base, memory_limit);
+            let region = Storage::linear(rank.device, region_bytes).map_err(|error| {
+                if let Some(base) = prior_outside {
+                    let _ = reserve_outside(client, rank.device, base);
+                }
                 Failure::poisoned(format!("allocating candidate activation region: {error}"))
             })?;
-            (Some(region.lease()), Some((region, bytes)))
+            (Some(region.lease()), Some((region, region_bytes)))
+        }
+    };
+    let pool = match planned_pool {
+        PlannedPool::None => None,
+        PlannedPool::InPlace {
+            tables,
+            poison,
+            extra_positions,
+        } => {
+            service::lock(&rank.cache)
+                .sync_tables(&tables, Some(&rank.stream))
+                .and_then(|()| Ok(rank.stream.synchronize()?))
+                .map_err(|error| {
+                    if let Some(base) = prior_outside {
+                        let _ = reserve_outside(client, rank.device, base);
+                    }
+                    Failure::poisoned(format!(
+                        "syncing predecessor-step PoisonPool tables: {error}"
+                    ))
+                })?;
+            Some(CandidatePool {
+                cache: None,
+                tables,
+                poison_layout: poison,
+                extra_positions,
+            })
+        }
+        PlannedPool::Dedicated {
+            tables,
+            poison,
+            config,
+            ..
+        } => {
+            let local_storage = crate::storage::exclusive::LocalStorage::with_cancel(
+                client.and_then(|c| c.cancel().cloned()),
+            );
+            let classes = config.layout.classes.len();
+            let mut pred_cache = KvStorage::open(
+                config,
+                (rank.device, &[], super::super::SANITIZER_ENGINE_ID),
+                &local_storage,
+                &rank.stream,
+            )
+            .map_err(|error| {
+                if let Some(base) = prior_outside {
+                    let _ = reserve_outside(client, rank.device, base);
+                }
+                Failure::poisoned(format!(
+                    "opening predecessor-step PoisonPool arena: {error}"
+                ))
+            })?;
+            pred_cache
+                .set_regions(CacheRegions {
+                    arena: 0,
+                    arena_ro: None,
+                    host: vec![None; classes],
+                })
+                .and_then(|()| pred_cache.sync_tables(&tables, Some(&rank.stream)))
+                .and_then(|()| Ok(rank.stream.synchronize()?))
+                .map_err(|error| {
+                    if let Some(base) = prior_outside {
+                        let _ = reserve_outside(client, rank.device, base);
+                    }
+                    Failure::poisoned(format!(
+                        "initializing predecessor-step PoisonPool arena: {error}"
+                    ))
+                })?;
+            Some(CandidatePool {
+                cache: Some(Arc::new(Mutex::new(pred_cache))),
+                tables,
+                poison_layout: poison,
+                extra_positions: Vec::new(),
+            })
         }
     };
     rank.watch.phase("opening candidate runner");
-    let runner = service::lock(&rank.runner)
-        .remodel_shadow(
+    let remodeled = {
+        let dedicated_guard = pool
+            .as_ref()
+            .and_then(|pool| pool.cache.as_ref())
+            .map(|cache| service::lock(cache));
+        service::lock(&rank.runner).remodel_shadow(
             &opened.model,
             Arc::clone(&kernels),
+            (buckets, dedicated_guard.as_deref()),
             (range, profile.inputs.max(1)),
             &profiles,
             width,
         )
-        .map_err(|error| {
+    };
+    let runner = match remodeled {
+        Ok(runner) => runner,
+        Err(error) => {
+            let _ = restore_candidate_pool(rank, pool);
             if let Some(base) = prior_outside {
-                let _ = reserve_outside(client, rank.device, base, memory_limit);
+                let _ = reserve_outside(client, rank.device, base);
             }
-            Failure::poisoned(format!("opening candidate runner: {error}"))
-        })?;
-    let _ = settle_nvml_outside(
-        client,
-        rank.device,
-        offloaded,
-        "remodel_candidate",
-        memory_limit,
-    )
-    .map_err(|error| Failure::clean(format!("{error:#}")))?;
+            return Err(Failure::poisoned(format!(
+                "opening candidate runner: {error}"
+            )));
+        }
+    };
+    let _ = settle_sanitizer_outside(client, rank.device, "remodel_candidate")
+        .map_err(|error| Failure::clean(format!("{error:#}")))?;
 
     tracing::info!(
         generation,
@@ -468,6 +682,7 @@ fn remodel_rank(
         changed,
         kernel_entries,
         replacement: Some((opened.model, Arc::new(Mutex::new(*runner)), region, order)),
+        pool,
         opens: opened.opens,
     })
 }
@@ -550,7 +765,6 @@ pub(super) fn release_candidates(
     candidates: Vec<Candidate>,
     abandon: bool,
     phase: &str,
-    (memory_limit, offloaded): (u64, bool),
 ) -> std::result::Result<(), Failure> {
     let mut released_devices = Vec::new();
     for (rank, candidate) in ranks.iter().zip(candidates) {
@@ -558,10 +772,13 @@ pub(super) fn release_candidates(
         if candidate.replacement.is_none() {
             Forward::graphs(&*service::lock(&rank.runner)).evict_shadow_generation(gen_number);
         }
-        let had_region = release_candidate_replacement(candidate.replacement, |order| {
+        let had_replacement = candidate.replacement.is_some();
+        let had_pool = candidate.pool.is_some();
+        let _ = release_candidate_replacement(candidate.replacement, |order| {
             forget_weights(rank, weights_beside(&order, &rank.golden_weights))
         })?;
-        if had_region {
+        restore_candidate_pool(rank, candidate.pool)?;
+        if had_replacement || had_pool {
             released_devices.push((rank.client.as_deref(), rank.device));
         }
         if abandon {
@@ -571,7 +788,7 @@ pub(super) fn release_candidates(
     }
     release_unused_modules(compiler);
     for (client, device) in released_devices {
-        let _ = settle_nvml_outside(client, device, offloaded, phase, memory_limit);
+        let _ = settle_sanitizer_outside(client, device, phase);
     }
     Ok(())
 }
@@ -587,6 +804,44 @@ pub(super) fn release_unused_modules(compiler: &crate::modules::kernels::Compile
         released_modules,
         "sanitizer released unused intermediate modules"
     );
+}
+
+/// Restores `rank`'s `PoisonPool` device tables after a candidate's runner has been dropped:
+/// drops any dedicated temporary [`KvStorage`], or clears extra block positions and re-syncs
+/// `rank.tables` into `rank.cache` when the wider layout ran in-place.
+fn restore_candidate_pool(
+    rank: &GoldenRank,
+    pool: Option<CandidatePool>,
+) -> std::result::Result<(), Failure> {
+    let Some(pool) = pool else {
+        return Ok(());
+    };
+    if let Some(cache) = pool.cache {
+        drop(cache);
+        return Ok(());
+    }
+    let clears = pool
+        .extra_positions
+        .iter()
+        .map(|&(slot, class, position)| PendingEntry {
+            slot,
+            class,
+            position,
+            pages: &[],
+            writable: false,
+            reset: false,
+            imported: false,
+        });
+    let entries = clears.chain(rank.tables.pending());
+    service::lock(&rank.cache)
+        .sync_entries(entries, Some(&rank.stream))
+        .and_then(|()| Ok(rank.stream.synchronize()?))
+        .map_err(|error| {
+            Failure::poisoned(format!(
+                "restoring sanitizer rank PoisonPool tables: {error}"
+            ))
+        })?;
+    Ok(())
 }
 
 /// Enforces the mandatory drop-before-forget order for candidate replacements: `(runner, model,
@@ -647,7 +902,6 @@ pub(super) fn compare_operators_offline(
     compiler: &Arc<crate::modules::kernels::Compiler>,
     plan: &ReplayPlan,
     staged: &mut StagedCandidate,
-    memory_limit: u64,
     peers: &Peers,
 ) -> std::result::Result<Option<OperatorCheck>, Failure> {
     peers.check_cancelled()?;
@@ -772,7 +1026,6 @@ pub(super) fn compare_operators_offline(
                         candidate,
                         plan,
                         (step, slots),
-                        memory_limit,
                         (&sync, &cancel, peers),
                     )
                 })
@@ -872,7 +1125,6 @@ fn compare_rank_offline(
     candidate: &mut Candidate,
     plan: &ReplayPlan,
     (step, slots): (usize, &[u32]),
-    memory_limit: u64,
     (sync, cancel, peers): (&StepSync, &CancelSignal, &Peers),
 ) -> Result<ops::Compared> {
     if cancel.is_cancelled() {
@@ -893,7 +1145,6 @@ fn compare_rank_offline(
             rank.client.as_deref(),
             Forward::graphs(&*runner),
             std::slice::from_ref(target_bucket),
-            memory_limit,
         )?
     };
 
@@ -1125,7 +1376,7 @@ fn compare_rank_offline(
         let _ = platform::reclaim::flush();
     }
     if let Some(prior) = prior_outside {
-        let _ = reserve_outside(rank.client.as_deref(), rank.device, prior, memory_limit);
+        let _ = reserve_outside(rank.client.as_deref(), rank.device, prior);
     }
     outcome
 }

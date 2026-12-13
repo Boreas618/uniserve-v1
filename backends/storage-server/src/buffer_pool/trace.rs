@@ -43,7 +43,8 @@ pub(super) type Task = (QueueId, RequestId);
 // Retired kinds (never reused): 1, 2 (legacy unbudgeted CLOSE), 3 (legacy unbudgeted REQUEST),
 // 9, 11 (legacy unbudgeted ROLL_BACK), 14, 15, 17, 22 (a grant without the epoch it was made on
 // behalf of), 23 (a withdrawal without that epoch), 25, 29 (legacy unbudgeted RETIRE_REGION),
-// 31 (legacy unbudgeted DETACH_HOST).
+// 31 (legacy unbudgeted DETACH_HOST), 33 (a cross-host follow's announced blocks without the
+// request positions a lent block holds).
 pub(super) const IMAGE: u8 = 0;
 pub(super) const COMPLETED: u8 = 4;
 pub(super) const TICK: u8 = 5;
@@ -71,7 +72,6 @@ pub(super) const BORROWER_GONE: u8 = 27;
 pub(super) const REVOKED: u8 = 28;
 pub(super) const ATTACH_HOST: u8 = 30;
 pub(super) const BORROW_FOLLOW: u8 = 32;
-pub(super) const FOLLOW_REMOTE_BATCH: u8 = 33;
 pub(super) const FOLLOW_REMOTE_ENDED: u8 = 34;
 pub(super) const STEP_MAINTENANCE: u8 = 35;
 pub(super) const CLOSE: u8 = 36;
@@ -85,8 +85,9 @@ pub(super) const WITHDRAW: u8 = 42;
 pub(super) const RESERVE_HOST: u8 = 43;
 pub(super) const GROW_HOST: u8 = 44;
 pub(super) const END_RESERVATION: u8 = 45;
+pub(super) const FOLLOW_REMOTE_BATCH: u8 = 46;
 /// A lend transferred to the session that imports it.
-pub(super) const TRANSFER_LEND: u8 = 46;
+pub(super) const TRANSFER_LEND: u8 = 47;
 
 /// An input the buffer pool's thread acts on, as a trace records it.
 pub(crate) enum Input {
@@ -138,8 +139,10 @@ pub(crate) enum Input {
     Borrow(u64, ClientId, OwnerId),
     /// Another host's server, by its connection, opens a streaming follow of a running owner.
     BorrowFollow(u64, ClientId, OwnerId),
-    /// A cross-host streaming follow delivered newly committed positions for a receiver follow task.
-    FollowRemoteBatch(Task, Vec<(u8, u32)>),
+    /// A cross-host streaming follow delivered the blocks its lender newly committed for a
+    /// receiver follow task: `(class, position, positions)`, each block's position in the lender's
+    /// table and the request positions one lent block of its class holds.
+    FollowRemoteBatch(Task, Vec<(u8, u32, u32)>),
     /// A cross-host streaming follow ended for a receiver follow task.
     FollowRemoteEnded(Task),
     /// The lend of a session's owner ends, or the transfer of it to its importer ends.
@@ -308,9 +311,10 @@ impl Input {
                 body.extend_from_slice(&request.0.to_le_bytes());
                 let count = u32::try_from(positions.len()).map_err(io::Error::other)?;
                 body.extend_from_slice(&count.to_le_bytes());
-                for &(class, position) in positions {
+                for &(class, position, lent) in positions {
                     body.push(class);
                     body.extend_from_slice(&position.to_le_bytes());
+                    body.extend_from_slice(&lent.to_le_bytes());
                 }
                 FOLLOW_REMOTE_BATCH
             }
@@ -513,7 +517,8 @@ impl Input {
                 for _ in 0..count {
                     let class = field::<1>(body)?[0];
                     let position = u32::from_le_bytes(field(body)?);
-                    positions.push((class, position));
+                    let lent = u32::from_le_bytes(field(body)?);
+                    positions.push((class, position, lent));
                 }
                 Self::FollowRemoteBatch((queue, request), positions)
             }
@@ -878,7 +883,7 @@ mod tests {
             ),
             Input::Borrow(20, 2, OwnerId(21)),
             Input::BorrowFollow(20, 2, OwnerId(22)),
-            Input::FollowRemoteBatch(task, vec![(0, 1), (1, 2)]),
+            Input::FollowRemoteBatch(task, vec![(0, 1, 64), (1, 2, 32)]),
             Input::FollowRemoteEnded(task),
             Input::GiveBack(2, OwnerId(21)),
             Input::TransferLend(2, OwnerId(21), 3),

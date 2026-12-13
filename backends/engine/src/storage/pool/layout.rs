@@ -51,6 +51,14 @@
 //! scale plane of the part (`storage::protocol::ScalePlane`). A running request's pages and states
 //! move between replicas of any two layouts (another tensor-parallel degree, block size or cache
 //! element type) through a copy manifest built from it.
+//!
+//! A host copy of a block (a unit of its class's host region, [`Class::host_bytes`]) holds the
+//! block whole: the block's bytes as the arena holds them, then the F32 scale of every part stored
+//! in E4M3 (one per layer's page and field), in the order the copy manifest describes the parts
+//! (layer by layer, each layer's fields in order, [`Appended::host_scale`]), up to the next
+//! multiple of [`PART_ALIGN`]. A block loaded back from its host copy holds the pages and scales
+//! it was stored with, bit for bit, and a handoff reads a host copy's scales where this layout
+//! places them.
 
 use std::collections::BTreeMap;
 
@@ -277,6 +285,63 @@ impl Appended {
     pub fn layer_offset(&self, layer: u32) -> u64 {
         self.bytes * u64::from(layer)
     }
+
+    /// The fields a page keeps in E4M3, each by its index among [`Self::parts`]: every layer's
+    /// page of the block has one F32 scale of each, in the arena's scale plane of the field.
+    pub fn scaled(&self) -> impl Iterator<Item = usize> + '_ {
+        self.parts
+            .iter()
+            .enumerate()
+            .filter(|(_, part)| part.scaled())
+            .map(|(index, _)| index)
+    }
+
+    /// Where the scale of layer `layer`'s page of the `field`-th field stored in E4M3 (its rank
+    /// among [`Self::scaled`]) lies in a host copy of a block, in bytes from the copy's first: the
+    /// scales follow the block's bytes, one F32 each, layer by layer and each layer's scaled
+    /// fields in order, the order [`CacheLayout::paged`] describes the parts in. A field's scales
+    /// of consecutive layers lie `4 · fields` bytes apart, `fields` being how many fields are
+    /// stored in E4M3.
+    pub fn host_scale(&self, layer: u32, field: usize) -> u64 {
+        let fields = self.scaled().count() as u64;
+        self.block_bytes() + 4 * (u64::from(layer) * fields + field as u64)
+    }
+
+    /// The scales of the block at byte `block` of the arena (a multiple of [`Self::align`]) that
+    /// its host copy holds: per field stored in E4M3, one F32 row per layer, read from or written
+    /// to the field's scale plane at the index of each layer's page and the block's host copy at
+    /// [`Self::host_scale`]. A copy of these rows and of the block's bytes moves the block whole
+    /// between the arena and its host copy.
+    pub fn scale_rows(&self, block: u64) -> impl Iterator<Item = ScaleRows> + '_ {
+        let align = self.align.max(1);
+        let fields = self.scaled().count() as u64;
+        self.scaled()
+            .enumerate()
+            .map(move |(rank, part)| ScaleRows {
+                part,
+                // Layer `l`'s page lies at `block + l · bytes`, page index `(block + l · bytes) /
+                // align`: the bytes of a page are a multiple of its alignment.
+                plane: (block / align, self.bytes / align),
+                host: (self.host_scale(0, rank), 4 * fields),
+                rows: u64::from(self.layers),
+            })
+    }
+}
+
+/// The scales of one field stored in E4M3 of one block, as its host copy holds them
+/// ([`Appended::scale_rows`]): `rows` F32s, one per layer's page, in the field's scale plane from
+/// page index `plane.0` every `plane.1` indices, and in the host copy from byte `host.0` every
+/// `host.1` bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScaleRows {
+    /// The field, by its index among the page's parts.
+    pub part: usize,
+    /// The page index of the first layer's page in the plane, and the indices between layers'.
+    pub plane: (u64, u64),
+    /// The byte of the first layer's scale in the host copy, and the bytes between layers'.
+    pub host: (u64, u64),
+    /// The layers.
+    pub rows: u64,
 }
 
 /// One page of an overwritten context: one request's state of one field of one layer.
@@ -431,6 +496,22 @@ impl Class {
         match self {
             Self::Appended(appended) => vec![(appended.block_bytes(), appended.align)],
             Self::Overwritten(overwritten) => vec![(overwritten.bytes, overwritten.align)],
+        }
+    }
+
+    /// The bytes a host copy of one block takes on one rank, one unit of the class's host region:
+    /// the block's bytes, then the F32 scale of each layer's page of each field an appended class
+    /// stores in E4M3 ([`Appended::host_scale`]), which the arena keeps in its scale planes beside
+    /// the pages, up to the next multiple of [`PART_ALIGN`] so every unit of the region begins
+    /// where a page of the arena may. A class that stores no field in E4M3 takes its block's
+    /// bytes exactly.
+    pub fn host_bytes(&self) -> u64 {
+        match self {
+            Self::Appended(appended) => {
+                let scales = 4 * u64::from(appended.layers) * appended.scaled().count() as u64;
+                appended.block_bytes() + scales.next_multiple_of(PART_ALIGN)
+            }
+            Self::Overwritten(overwritten) => overwritten.bytes,
         }
     }
 
@@ -1139,6 +1220,98 @@ mod tests {
         assert_eq!(appended.align, 1024);
     }
 
+    /// A block's host copy holds it whole. Two layers of E4M3 keys and values beside BF16 index
+    /// keys take pages of 7168 bytes aligned at 1024, so a layer's page is seven page indices past
+    /// the one before in each scale plane; the copy holds the block's 14336 bytes, then the four
+    /// scales padded to 256 bytes. Stored from the arena's second block and loaded into its fourth,
+    /// as a copy of the block's bytes and of the rows [`Appended::scale_rows`] states, the fourth
+    /// block holds the second's bytes and each of its layer pages the second's scale of the same
+    /// layer and field, bit for bit, and no other index of a plane changes.
+    #[test]
+    fn a_block_loaded_from_its_host_copy_holds_its_pages_and_scales_bit_for_bit() {
+        let mut context = keys_values(2, 3, 64);
+        context.fields = vec![
+            vec![
+                field("keys", DType::BF16, &[3, 64]),
+                field("values", DType::BF16, &[3, 64]),
+                field("index", DType::BF16, &[100]),
+            ];
+            2
+        ];
+        context.strides = vec![1, 1, 4];
+        let layout = CacheLayout::new(&[context], 16, DType::F8E4M3).unwrap();
+        let Class::Appended(appended) = &layout.classes[0] else {
+            panic!("an appended class");
+        };
+        let (align, block) = (appended.align, appended.block_bytes());
+        assert_eq!((appended.bytes, align, block), (7168, 1024, 14336));
+        assert_eq!(layout.classes[0].host_bytes(), block + 256);
+
+        // An arena of four blocks; each scaled field's plane holds a distinct F32 at every index.
+        let arena_bytes = 4 * block;
+        let indices = (arena_bytes / align) as usize;
+        let mut arena: Vec<u8> = (0..arena_bytes)
+            .map(|byte| (byte * 31 % 251) as u8)
+            .collect();
+        let mut planes: Vec<Vec<u8>> = appended
+            .parts
+            .iter()
+            .enumerate()
+            .map(|(part, _)| {
+                (0..indices)
+                    .flat_map(|index| (1.5 + (part * indices + index) as f32).to_le_bytes())
+                    .collect()
+            })
+            .collect();
+        let before = planes.clone();
+
+        // A pitched copy of `rows` F32 rows from `source` (first byte, pitch) into `destination`.
+        let rows_copy = |source: (&[u8], u64, u64), destination: (&mut [u8], u64, u64), rows| {
+            for row in 0..rows {
+                let from = (source.1 + row * source.2) as usize;
+                let to = (destination.1 + row * destination.2) as usize;
+                destination.0[to..to + 4].copy_from_slice(&source.0[from..from + 4]);
+            }
+        };
+        let (stored, loaded) = (block, 3 * block);
+
+        let mut host = vec![0u8; layout.classes[0].host_bytes() as usize];
+        host[..block as usize].copy_from_slice(&arena[stored as usize..(stored + block) as usize]);
+        for rows in appended.scale_rows(stored) {
+            let source = (&planes[rows.part][..], 4 * rows.plane.0, 4 * rows.plane.1);
+            rows_copy(source, (&mut host[..], rows.host.0, rows.host.1), rows.rows);
+        }
+
+        let loaded_range = loaded as usize..(loaded + block) as usize;
+        arena[loaded_range.clone()].copy_from_slice(&host[..block as usize]);
+        for rows in appended.scale_rows(loaded) {
+            let plane = &mut planes[rows.part];
+            rows_copy(
+                (&host[..], rows.host.0, rows.host.1),
+                (&mut plane[..], 4 * rows.plane.0, 4 * rows.plane.1),
+                rows.rows,
+            );
+        }
+
+        assert_eq!(
+            arena[loaded_range],
+            arena[stored as usize..(stored + block) as usize]
+        );
+        let scaled: Vec<usize> = appended.scaled().collect();
+        assert_eq!(scaled, [0, 1]);
+        for (part, plane) in planes.iter().enumerate() {
+            let mut expected = before[part].clone();
+            if scaled.contains(&part) {
+                for layer in 0..appended.layers {
+                    let index = |block: u64| 4 * ((block + appended.layer_offset(layer)) / align);
+                    let (from, to) = (index(stored) as usize, index(loaded) as usize);
+                    expected.copy_within(from..from + 4, to);
+                }
+            }
+            assert_eq!(*plane, expected, "the plane of field {part}");
+        }
+    }
+
     /// A cache stored in E4M3 and one stored in BF16 hold the same content: their page identities,
     /// which seed the block keys, are equal, while their encodings differ, so a block one wrote is
     /// found under the same key by the other and only its representation tells them apart.
@@ -1355,7 +1528,7 @@ mod tests {
     fn cross_tp_indexed_attention_and_replicated_states_plan_without_absent_errors() {
         use hlse::context::Slice;
         use storage::Location;
-        use storage::manifest::pages::{Held, Piece};
+        use storage::manifest::pages::{PartEntries, Piece};
         use storage::manifest::{Binding, Epoch, Gpu, Manifest, Rank, Request};
         use storage::protocol::{Bandwidths, Key, Link, LinkBandwidth, LinkEnd};
 
@@ -1473,7 +1646,7 @@ mod tests {
                             } else {
                                 String::new()
                             };
-                            let held = Held {
+                            let held = PartEntries {
                                 first: 0,
                                 entries: part.per_page,
                                 extent: part.per_page,

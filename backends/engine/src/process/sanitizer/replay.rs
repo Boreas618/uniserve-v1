@@ -2,16 +2,19 @@
 //!
 //! The sanitizer never invents synthetic prompts or formula tokens. Every replay plan is built
 //! strictly from real [`ReplayBatch`] records captured from serving traffic (filtered by the
-//! sanitizer's token budget and exact KV memory limit).
+//! sanitizer's token budget and the replay shapes the deployment serves).
 //!
-//! For each real batch of `B` rows, [`CalibratedPlan::build`] constructs:
+//! For each real batch of `B` rows, [`CalibratedPlan::build`] constructs, with the rows in the
+//! canonical order of their content ([`into_canonical_order`]) so that the plans of a set of rows
+//! do not depend on the order its requests arrived in:
 //! - A **full-batch plan** (`B` rows): prefix reconstruction, the captured step, and
 //!   [`FOLLOWUP_DECODE_STEPS`] (`D = 4`) teacher-forced follow-up decode steps.
 //! - **Matched-sample bisections** ([`Bisection`]) executed on pinned Gen 0 `GoldenRef` to measure
 //!   natural floating-point / MoE-routing JSD noise (`eps_nat_max`, `eps_nat_mean`): the batch's
-//!   rows re-executed as two half-batches, once with even rows against odd rows and once with the
-//!   first `B/2` rows against the rest when `B >= 2`, or a `T/2 + T/2` real prefill split when
-//!   `B == 1`. Every bisection scores each row of the batch once more.
+//!   rows re-executed as two half-batches once for each bit of a row index ([`row_bit_halves`])
+//!   when `B >= 2`, so every two rows are replayed apart at least once and every row runs at two
+//!   positions within a batch when `B >= 3`, or a `T/2 + T/2` real prefill split when `B == 1`.
+//!   Every bisection scores each row of the batch once more.
 //!
 //! The pinned batch of a sanitizer session is the one [`select_fitting_batch`] chooses; the
 //! candidate comparison runs on it alone. Self-calibration also runs on the other real batches of
@@ -29,6 +32,7 @@ use anyhow::{Result, bail};
 use hlse::sampling::parameters::PARAMETER_COLUMNS;
 #[cfg(test)]
 pub(crate) use proto::replay::ReplayFilter;
+use proto::replay::TARGET_CALIBRATION_ROWS;
 pub(crate) use proto::replay::{ReplayBatch, ReplayKind, ReplayRow};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -36,9 +40,6 @@ use sha2::{Digest as _, Sha256};
 use crate::batch::philox::DrawAddress;
 use crate::batch::{Columns, Row, Rows, StepMode};
 use crate::runner::buckets::Bucket;
-use crate::storage::pool::CacheLayout;
-
-use super::poison;
 
 /// Number of teacher-forced follow-up decode steps replayed after the captured step (`D = 4`).
 pub(crate) const FOLLOWUP_DECODE_STEPS: usize = 4;
@@ -54,18 +55,45 @@ pub(crate) fn batch_digest(batch: &ReplayBatch) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update((batch.rows.len() as u64).to_le_bytes());
     for row in &batch.rows {
-        hasher.update([match row.kind {
-            ReplayKind::Prefill => 0,
-            ReplayKind::Decode => 1,
-        }]);
-        for slice in [&row.prefix_tokens, &row.step_tokens, &row.followup_tokens] {
-            hasher.update((slice.len() as u64).to_le_bytes());
-            for &token in slice {
-                hasher.update(token.to_le_bytes());
-            }
-        }
+        hash_row(&mut hasher, row);
     }
     hasher.finalize().into()
+}
+
+/// Feeds what a replay of `row` computes from into `hasher`: its kind and its prefix, step and
+/// follow-up tokens, each sequence preceded by its length. A row's request identity and sampling
+/// seed are not fed, because a replay runs greedily on the tokens alone.
+fn hash_row(hasher: &mut Sha256, row: &ReplayRow) {
+    hasher.update([match row.kind {
+        ReplayKind::Prefill => 0,
+        ReplayKind::Decode => 1,
+    }]);
+    for slice in [&row.prefix_tokens, &row.step_tokens, &row.followup_tokens] {
+        hasher.update((slice.len() as u64).to_le_bytes());
+        for &token in slice {
+            hasher.update(token.to_le_bytes());
+        }
+    }
+}
+
+/// Puts `rows` in the canonical order of their content: ascending by the SHA-256 digest of what
+/// a replay of each row computes from ([`hash_row`]).
+///
+/// A replay's numerics depend on where each row sits: the rows of a batched prefill are packed
+/// into chunks of the prefill size in row order, so the order decides where a row's tokens are
+/// split, which rows share a step, and the position of each row in every step. The order in
+/// which serving recorded the rows is the order requests happened to arrive in, so replaying in
+/// it would make the calibrated bound, and with it the verdict, depend on arrival order. In
+/// the canonical order the same rows give the same plans, whatever order they arrived in.
+///
+/// The sort is stable. Rows of equal digest carry the same replay content, so their relative
+/// order changes no plan.
+fn into_canonical_order(rows: &mut [ReplayRow]) {
+    rows.sort_by_cached_key(|row| {
+        let mut hasher = Sha256::new();
+        hash_row(&mut hasher, row);
+        <[u8; 32]>::from(hasher.finalize())
+    });
 }
 
 /// Pure host-RAM bounded ring buffer of real serving batches used by unit/behavioral tests
@@ -306,6 +334,49 @@ pub(crate) struct StepOutputs {
     /// Whether this step is scored by `NumericGate` (false for prefix-reconstruction chunks,
     /// true for the captured step and all `D = 4` follow-up decode steps).
     pub(crate) scored: bool,
+    /// What each logits row predicts, one entry per row in logits row order. Empty in a reference
+    /// published by a build that did not record places, which `NumericGate` then aligns with the
+    /// candidate by scored step order.
+    #[serde(default)]
+    pub(crate) places: Vec<RowPlace>,
+    /// The input token of each logits row (the token fed at `places[row].position - 1`), with
+    /// which a later replay teacher-forced onto these outputs feeds the same token at the same
+    /// position. Empty exactly when `places` is.
+    #[serde(default)]
+    pub(crate) inputs: Vec<u32>,
+}
+
+impl StepOutputs {
+    /// `(slot, position) -> token` for every row this step placed: the token the replay fed at
+    /// that position of that slot. `None` when the step records no places for its rows.
+    fn fed(&self) -> Option<impl Iterator<Item = ((u32, u32), u32)> + '_> {
+        let placed = self.places.len() == self.rows && self.inputs.len() == self.rows;
+        placed.then(|| {
+            self.places
+                .iter()
+                .zip(&self.inputs)
+                .map(|(place, &token)| ((place.slot, place.position.saturating_sub(1)), token))
+        })
+    }
+}
+
+/// What one logits row of a replay step predicts: the token at `position` of `slot`'s sequence,
+/// conditioned on the tokens that `context` digests.
+///
+/// Two rows of equal places computed the same prediction from the same inputs, whatever replay
+/// step structure produced them, so `NumericGate` pairs the rows of replays whose speculative
+/// stride or prefill chunking differ by place instead of by step order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RowPlace {
+    /// 1-based replay slot whose sequence the row continues.
+    pub(crate) slot: u32,
+    /// Absolute position of the token that the row's logits predict: the row's input position
+    /// plus one.
+    pub(crate) position: u32,
+    /// Digest of every input the row is conditioned on: the slot's tokens fed at positions
+    /// `0..position` (in a verification step, the drafts before the row included), together with
+    /// the commit length of every earlier verification step that rejected a draft of the slot.
+    pub(crate) context: u64,
 }
 
 /// Outputs of every executed step in one replay plan on one rank.
@@ -319,6 +390,17 @@ impl SuiteOutputs {
     /// chunks preceded them under a given `chunked_prefill_size`.
     pub(crate) fn scored_steps(&self) -> Vec<&StepOutputs> {
         self.steps.iter().filter(|step| step.scored).collect()
+    }
+
+    /// The token this replay fed at each `(slot, position)` where one of its logits rows takes
+    /// its input, across every step. `None` when a step that emitted rows records no places for
+    /// them (a reference published by a build that recorded none, or a forcing skeleton).
+    pub(crate) fn fed_tokens(&self) -> Option<BTreeMap<(u32, u32), u32>> {
+        let mut tokens = BTreeMap::new();
+        for step in self.steps.iter().filter(|step| step.rows > 0) {
+            tokens.extend(step.fed()?);
+        }
+        (!tokens.is_empty()).then_some(tokens)
     }
 }
 
@@ -347,6 +429,27 @@ impl ReplayStep {
             true => self.columns.rows.calls.len() * (bucket.stride() as usize),
             false => self.columns.rows.rows(),
         }
+    }
+
+    /// The input token of each logits row produced by this step, in logits row order, as `(slot,
+    /// token)` where `token` indexes the step's token columns (`columns.input_ids` and
+    /// `columns.rows.positions`): every token of a decode or verification step, and the last token
+    /// of each prefill row.
+    pub(crate) fn logits_inputs(&self, bucket: &Bucket) -> Vec<(u32, usize)> {
+        let rows = &self.columns.rows;
+        let offset = |row: u32| rows.query_offsets[row as usize] as usize;
+        let decode = bucket.is_decode();
+        rows.calls
+            .iter()
+            .flat_map(|call| {
+                let tokens: Vec<usize> = match decode {
+                    true => (offset(call.rows.start)..offset(call.rows.end)).collect(),
+                    // A prefill row emits its logits on its last token; a plan has no empty row.
+                    false => call.rows.clone().map(|row| offset(row + 1) - 1).collect(),
+                };
+                tokens.into_iter().map(move |token| (call.slot, token))
+            })
+            .collect()
     }
 
     /// The slot owning each logits row produced by this step.
@@ -407,7 +510,9 @@ impl ReplayPlan {
     }
 
     /// Builds a replay plan for `rows` (with their original indices in the full batch
-    /// `full_row_indices`). When `split_prefill_halves` is true (used only for the matched-sample
+    /// `full_row_indices`), executed in the order given: `full_row_indices` need not ascend, and
+    /// every row keeps the slot of its full-batch index whatever position it takes in the plan's
+    /// steps. When `split_prefill_halves` is true (used only for the matched-sample
     /// self-calibration halves on pinned Gen 0 `GoldenRef`), each multi-token prefix / prefill
     /// sequence is split at `T / 2` into two real chunked-prefill passes so self-calibration
     /// faithfully exercises real chunked-prefill GEMM / attention / recurrent-state FP variance
@@ -733,7 +838,8 @@ impl BisectionKind {
 }
 
 /// The row divisions a batch of `rows` rows (`rows >= 2`) is calibrated over: for each bit of
-/// a row index, the rows with the bit clear against the rows with it set, in index order.
+/// a row index, the rows with the bit clear against the rows with it set. Each half lists its
+/// rows in the order they execute: ascending index for an even bit, descending for an odd one.
 ///
 /// A row's logits vary with the rows it is batched with, so the natural noise of a row is
 /// measured by replaying it beside other rows. Two distinct indices differ in some bit, so for
@@ -742,6 +848,14 @@ impl BisectionKind {
 /// every pair, since `k` divisions tell at most `2^k` rows apart, and that count is the number
 /// of bits of the largest index. Every bit below that count has rows on both sides, so no half
 /// is empty.
+///
+/// A row's logits also vary with its position in a step, which decides where a batched prefill
+/// splits its tokens and which tile of a kernel computes it. The full batch runs row `i` at
+/// position `i`. With `rows >= 3` every row also runs at another position: row `i > 0` runs at
+/// position `i / 2` in its bit-0 half, and row 0, first in the full batch and in its bit-0
+/// half, runs last in the bit-1 half it shares with row 1. With `rows >= 5` the halves alone
+/// already run every row at two positions. A two-row batch has one-row halves, so its row 0
+/// runs only at position 0.
 pub(crate) fn row_bit_halves(rows: usize) -> Vec<[Vec<usize>; 2]> {
     let bits = match rows {
         0 | 1 => 0,
@@ -749,8 +863,12 @@ pub(crate) fn row_bit_halves(rows: usize) -> Vec<[Vec<usize>; 2]> {
     };
     (0..bits)
         .map(|bit| {
-            let (set, clear): (Vec<usize>, Vec<usize>) =
+            let (mut set, mut clear): (Vec<usize>, Vec<usize>) =
                 (0..rows).partition(|row| (row >> bit) & 1 == 1);
+            if bit % 2 == 1 {
+                set.reverse();
+                clear.reverse();
+            }
             [clear, set]
         })
         .collect()
@@ -770,7 +888,7 @@ pub(crate) struct Bisection {
 /// The full-batch plan of one real [`ReplayBatch`] and its matched-sample bisections.
 #[derive(Clone, Debug)]
 pub(crate) struct CalibratedPlan {
-    /// The real batch from `ReplayBuffer` this plan replays.
+    /// The real batch from `ReplayBuffer` this plan replays, with its rows in canonical order.
     pub(crate) batch: ReplayBatch,
     /// Full `B`-row plan executed on `GoldenRef` and on `Candidate`.
     pub(crate) full: ReplayPlan,
@@ -786,15 +904,34 @@ pub(crate) struct CalibratedPlan {
 
 impl CalibratedPlan {
     /// Builds the full-batch plan and the matched-sample bisections of one real `batch`.
+    ///
+    /// The plan replays the rows in their canonical order ([`into_canonical_order`]), and keeps
+    /// the first `shape.decode_rows` of that order when the batch has more, so the plan and the
+    /// [`Self::batch`] it publishes depend on the rows alone, not on the order of `batch.rows`.
+    ///
+    /// A batch of fewer real rows than the natural-noise bound is designed for
+    /// ([`TARGET_CALIBRATION_ROWS`]) places its rows again, cycling through them in canonical
+    /// order, until it is that wide (or as wide as the deployment's decode steps run): one real
+    /// row becomes four placements of it, two rows `A, B` become `A, B, A, B`. Each real row then
+    /// runs at several positions within a batch and beside different companions, in the full
+    /// batch and in the halves of its divisions, so the natural noise is measured over as many
+    /// placed rows as a batch of the design's width gives. [`Self::real_rows`] counts the real
+    /// rows apart from their placements.
     pub(crate) fn build(batch: &ReplayBatch, shape: &ReplayShape, page: u32) -> Result<Self> {
         if batch.rows.is_empty() {
             bail!("cannot build a calibrated sanitizer plan from an empty ReplayBatch");
         }
         let max_rows = shape.decode_rows.max(1) as usize;
-        let clamped_rows: Vec<ReplayRow> = batch.rows.iter().take(max_rows).cloned().collect();
+        let mut rows = batch.rows.clone();
+        into_canonical_order(&mut rows);
+        rows.truncate(max_rows);
+        let width = TARGET_CALIBRATION_ROWS.min(max_rows);
+        if rows.len() < width {
+            rows = rows.iter().cycle().take(width).cloned().collect();
+        }
         let batch = ReplayBatch {
             seq: batch.seq,
-            rows: clamped_rows,
+            rows,
         };
         let b = batch.rows.len();
         let full_indices: Vec<usize> = (0..b).collect();
@@ -841,6 +978,17 @@ impl CalibratedPlan {
             bisections,
             all_buckets,
         })
+    }
+
+    /// The real rows (requests) this plan replays: the distinct rows of [`Self::batch`], so a row
+    /// placed several times to reach the design width ([`Self::build`]) counts once, while two
+    /// real requests count twice even when their tokens agree.
+    pub(crate) fn real_rows(&self) -> usize {
+        let rows = &self.batch.rows;
+        rows.iter()
+            .enumerate()
+            .filter(|&(index, row)| !rows[..index].contains(row))
+            .count()
     }
 
     /// Reassembles the scored logits rows produced by the halves of `bisection` (one of
@@ -898,10 +1046,14 @@ impl CalibratedPlan {
         // Collect all scored rows and per-slot speculative state from each half, grouped into:
         // - per-row captured prefill outputs (for `Prefill` rows)
         // - batched captured decode + `D = 4` follow-up decode outputs (by decode step ordinal).
-        let mut prefill_by_row: Vec<Option<(Vec<f32>, u32)>> = vec![None; self.batch.rows.len()];
+        // Each scored row is kept as `(logits, chosen, place)`, where `place` is the row's place
+        // and input token, `None` for outputs that record no places (the reassembled step then
+        // records none either).
+        type RowOut = (Vec<f32>, u32, Option<(RowPlace, u32)>);
+        let mut prefill_by_row: Vec<Option<RowOut>> = vec![None; self.batch.rows.len()];
         let mut prefill_futures_by_row: Vec<Option<Vec<u32>>> = vec![None; self.batch.rows.len()];
         let mut prefill_lengths_by_row: Vec<Option<u32>> = vec![None; self.batch.rows.len()];
-        let mut decode_steps_by_ordinal: Vec<Vec<(usize, Vec<f32>, u32)>> = Vec::new();
+        let mut decode_steps_by_ordinal: Vec<Vec<(usize, RowOut)>> = Vec::new();
         let mut decode_futures_by_ordinal: Vec<BTreeMap<usize, Vec<u32>>> = Vec::new();
         let mut decode_lengths_by_ordinal: Vec<BTreeMap<usize, u32>> = Vec::new();
 
@@ -929,7 +1081,13 @@ impl CalibratedPlan {
                         let start = local_row * width;
                         let logits = out.logits[start..start + width].to_vec();
                         let chosen = out.chosen.get(local_row).copied().unwrap_or(0);
-                        decode_steps_by_ordinal[decode_ordinal].push((logical_row, logits, chosen));
+                        let place = out
+                            .places
+                            .get(local_row)
+                            .copied()
+                            .zip(out.inputs.get(local_row).copied());
+                        decode_steps_by_ordinal[decode_ordinal]
+                            .push((logical_row, (logits, chosen, place)));
                     }
                     for (slot_pos, &slot) in step.columns.slots.iter().enumerate() {
                         let full_row = half_plan.slot_full_row(slot)?;
@@ -947,7 +1105,12 @@ impl CalibratedPlan {
                         let start = local_row * width;
                         let logits = out.logits[start..start + width].to_vec();
                         let chosen = out.chosen.get(local_row).copied().unwrap_or(0);
-                        prefill_by_row[logical_row] = Some((logits, chosen));
+                        let place = out
+                            .places
+                            .get(local_row)
+                            .copied()
+                            .zip(out.inputs.get(local_row).copied());
+                        prefill_by_row[logical_row] = Some((logits, chosen, place));
                     }
                     for (slot_pos, &slot) in step.columns.slots.iter().enumerate() {
                         let full_row = half_plan.slot_full_row(slot)?;
@@ -1012,20 +1175,25 @@ impl CalibratedPlan {
                 decode_ordinal += 1;
                 // Reorder rows to match `step.logical_rows` 1-to-1 (handling stride > 1 where
                 // the same logical row appears `stride` consecutive times).
-                let mut per_row_queues: BTreeMap<usize, VecDeque<(Vec<f32>, u32)>> =
-                    BTreeMap::new();
-                for (logical_row, logits, chosen) in pool {
+                let mut per_row_queues: BTreeMap<usize, VecDeque<&RowOut>> = BTreeMap::new();
+                for (logical_row, row) in pool {
                     per_row_queues
                         .entry(*logical_row)
                         .or_default()
-                        .push_back((logits.clone(), *chosen));
+                        .push_back(row);
                 }
                 let mut logits = Vec::new();
                 let mut chosen = Vec::with_capacity(step.logical_rows.len());
+                let mut places = Some(Vec::with_capacity(step.logical_rows.len()));
                 for &logical_row in &step.logical_rows {
-                    let (row_logits, tok) = per_row_queues.get_mut(&logical_row)?.pop_front()?;
-                    logits.extend_from_slice(&row_logits);
-                    chosen.push(tok);
+                    let (row_logits, tok, place) =
+                        per_row_queues.get_mut(&logical_row)?.pop_front()?;
+                    logits.extend_from_slice(row_logits);
+                    chosen.push(*tok);
+                    places = places.zip(*place).map(|(mut places, place)| {
+                        places.push(place);
+                        places
+                    });
                 }
                 let (futures, lengths) = collect_slot_state(
                     &self.full,
@@ -1040,14 +1208,25 @@ impl CalibratedPlan {
                     futures,
                     lengths,
                     scored: true,
+                    places: places.as_ref().map_or_else(Vec::new, |rows| {
+                        rows.iter().map(|&(place, _)| place).collect()
+                    }),
+                    inputs: places.map_or_else(Vec::new, |rows| {
+                        rows.into_iter().map(|(_, token)| token).collect()
+                    }),
                 });
             } else {
                 let mut logits = Vec::new();
                 let mut chosen = Vec::with_capacity(step.logical_rows.len());
+                let mut places = Some(Vec::with_capacity(step.logical_rows.len()));
                 for &logical_row in &step.logical_rows {
-                    let (row_logits, tok) = prefill_by_row.get(logical_row)?.as_ref()?;
+                    let (row_logits, tok, place) = prefill_by_row.get(logical_row)?.as_ref()?;
                     logits.extend_from_slice(row_logits);
                     chosen.push(*tok);
+                    places = places.zip(*place).map(|(mut places, place)| {
+                        places.push(place);
+                        places
+                    });
                 }
                 let (futures, lengths) = collect_slot_state(
                     &self.full,
@@ -1062,6 +1241,12 @@ impl CalibratedPlan {
                     futures,
                     lengths,
                     scored: true,
+                    places: places.as_ref().map_or_else(Vec::new, |rows| {
+                        rows.iter().map(|&(place, _)| place).collect()
+                    }),
+                    inputs: places.map_or_else(Vec::new, |rows| {
+                        rows.into_iter().map(|(_, token)| token).collect()
+                    }),
                 });
             }
         }
@@ -1096,11 +1281,10 @@ pub(crate) fn shrink_row_counts(upper: usize) -> Vec<usize> {
 
 /// Monotonically decreasing power-of-two per-row prefix caps (`< max_len`, `>= max(page, 64)`)
 /// tried before halving batch row count `B` when a real batch exceeds
-/// `sanitizer_config.memory_limit`.
+/// `sanitizer_config.replay_tokens`.
 ///
 /// Preserving `B` (for example `B = 4` -> `B/2 = 2` instead of degrading to `B = 2` -> `B/2 = 1`)
-/// keeps matched-sample `B/2` self-calibration faithful on tighter layouts such as `TP2` without
-/// relaxing `memory_limit` or synthesizing tokens.
+/// keeps matched-sample `B/2` self-calibration faithful without synthesizing tokens.
 pub(crate) fn shrink_prefix_caps(max_len: usize, page: u32) -> Vec<usize> {
     let min_cap = (page as usize).max(64);
     if max_len <= min_cap {
@@ -1185,9 +1369,13 @@ pub(crate) fn is_verbatim_row_prefix(narrowed: &ReplayBatch, full: &ReplayBatch)
 /// The rows of `batch` a replay plan can be built from under `shape`: text-only rows whose
 /// captured length leaves room for the follow-up decode steps and whose tokens the model's
 /// vocabulary holds (every token when `shape.vocabulary` is not yet known).
+///
+/// The rows come in their canonical order ([`into_canonical_order`]). Every selection and
+/// narrowing of a batch takes a prefix of these rows, so which rows a sanitizer replays depends
+/// on the batch's rows alone, not on the order their requests arrived in.
 fn replayable_rows(batch: &ReplayBatch, shape: &ReplayShape) -> Vec<ReplayRow> {
     let max_captured = shape.max_captured_row_len() as usize;
-    batch
+    let mut rows: Vec<ReplayRow> = batch
         .rows
         .iter()
         .filter(|row| !row.has_multimodal)
@@ -1202,7 +1390,9 @@ fn replayable_rows(batch: &ReplayBatch, shape: &ReplayShape) -> Vec<ReplayRow> {
                     .all(|&token| token < shape.vocabulary)
         })
         .cloned()
-        .collect()
+        .collect();
+    into_canonical_order(&mut rows);
+    rows
 }
 
 /// Every form the replayable `rows` of one real batch may be narrowed to, widest first: at each
@@ -1311,11 +1501,13 @@ pub(crate) fn calibration_batches(
                 seq: batch.seq,
                 rows,
             };
-            if form.total_tokens() > left {
-                return None;
-            }
+            // The plan replays the form's rows as it places them ([`CalibratedPlan::build`]), so
+            // the budget holds the placed rows' tokens.
             let plan = CalibratedPlan::build(&form, shape, page).ok()?;
-            (slots_cover(&pinned.full, &plan.full) && activations_cover(&plan)).then_some(plan)
+            (plan.batch.total_tokens() <= left
+                && slots_cover(&pinned.full, &plan.full)
+                && activations_cover(&plan))
+            .then_some(plan)
         });
 
         if let Some(plan) = widest {
@@ -1326,98 +1518,85 @@ pub(crate) fn calibration_batches(
     plans
 }
 
-/// Selects the best real batch from `batches` that fits strictly inside `max_replay_tokens`,
-/// optional `max_rows_cap` (used on reclaim-and-retry after first-forward driver/cuBLASLt memory
-/// is measured), and `avail_bytes` using exact [`poison::build_poison_layout`] and
-/// `non_arena_bytes_for_plan(slots, all_buckets)` byte counts (zero estimation or headroom).
-///
-/// Prefers batches with larger row counts (`B >= 2` for `B/2 + B/2` self-calibration), trying
-/// verbatim rows at each `k` from [`shrink_row_counts`] first (preserving exact `batch_digest`
-/// whenever verbatim fits) and then shortening long per-row real prefixes via
-/// [`shrink_prefix_caps`] before halving `k` down to smaller row counts. Every emitted candidate
-/// matches a pre-profiled bucket from [`candidate_buckets`]. Returns `None` when no real row fits;
-/// never fabricates synthetic tokens.
 /// Budget and narrowing policy for [`select_fitting_batch`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BatchLimits {
+    /// The tokens one replay takes at most (`sanitizer_config.replay_tokens`).
     pub(crate) max_replay_tokens: usize,
-    pub(crate) max_rows_cap: Option<usize>,
-    pub(crate) avail_bytes: u64,
     /// When `true` (cross-epoch succession comparing against a predecessor's published
     /// `GoldenRef`), any verbatim row prefix strictly beats prefix trimming so
     /// `is_verbatim_row_prefix` holds and `NumericGate` comparison is preserved.
     pub(crate) prefer_verbatim: bool,
 }
 
-pub(crate) fn select_fitting_batch<F>(
+/// Selects the widest replayable form of the real `batches` within `limits.max_replay_tokens`
+/// and the decode rows the replay shapes serve (`shape.decode_rows`). No device memory budget
+/// narrows it: the sanitizer reserves exactly what the selected form takes.
+///
+/// Prefers batches with larger row counts (`B >= 2` for `B/2 + B/2` self-calibration), trying
+/// verbatim rows at each `k` from [`shrink_row_counts`] first (preserving exact `batch_digest`
+/// whenever verbatim fits) and then shortening long per-row real prefixes via
+/// [`shrink_prefix_caps`] before halving `k` down to smaller row counts; among forms of as many
+/// rows, verbatim before trimmed, then the one of fewer tokens. Every emitted candidate matches a
+/// pre-profiled bucket from [`candidate_buckets`]. Returns `None` when no real row fits; never
+/// fabricates synthetic tokens.
+pub(crate) fn select_fitting_batch(
     batches: &[ReplayBatch],
-    layout: &CacheLayout,
     shape: &ReplayShape,
+    page: u32,
     limits: BatchLimits,
-    non_arena_bytes_for_plan: F,
-) -> Option<ReplayBatch>
-where
-    F: Fn(u32, &[Bucket]) -> u64,
-{
+) -> Option<ReplayBatch> {
     let BatchLimits {
         max_replay_tokens,
-        max_rows_cap,
-        avail_bytes,
         prefer_verbatim,
     } = limits;
-    let page = layout.positions.max(1);
+    let page = page.max(1);
     let max_decode_rows = shape.decode_rows.max(1) as usize;
 
-    let fitting_bytes = |seq: u64, rows: &[ReplayRow]| -> Option<u64> {
+    let fits = |seq: u64, rows: &[ReplayRow]| -> bool {
         if rows.is_empty() || rows.len() > max_decode_rows {
-            return None;
+            return false;
         }
-        if max_rows_cap.is_some_and(|cap| rows.len() > cap) {
-            return None;
-        }
-        let total_tokens: usize = rows.iter().map(ReplayRow::total_tokens).sum();
-        if total_tokens == 0 || total_tokens > max_replay_tokens {
-            return None;
-        }
-        // Evaluate feasibility and rank candidates by their strictly monotonic compact minimum
-        // GPU footprint: `build_poison_layout` opportunistically upgrades to dense per-slot
-        // guards when the arena budget permits, so comparing dense-or-compact
-        // `placed.total_bytes` would penalize a lighter batch for affording dense guards over a
-        // heavier batch that fell back to compact guards.
-        let bytes = content_bytes(seq, rows, layout, shape, &non_arena_bytes_for_plan)?;
-        (bytes <= avail_bytes).then_some(bytes)
+        let form = ReplayBatch {
+            seq,
+            rows: rows.to_vec(),
+        };
+        // The plan replays the form's rows as it places them ([`CalibratedPlan::build`]), so the
+        // budget holds the placed rows' tokens.
+        CalibratedPlan::build(&form, shape, page).is_ok_and(|plan| {
+            let tokens = plan.batch.total_tokens();
+            tokens > 0 && tokens <= max_replay_tokens
+        })
     };
 
-    // Track `(batch, trimmed, total_bytes)`:
+    // Track `(batch, trimmed)`:
     // - When `prefer_verbatim` is `false` (initial calibration with no predecessor), prefer more
-    //   rows `k`, then verbatim over trimmed, then smaller exact GPU footprint and token count.
+    //   rows `k`, then verbatim over trimmed, then fewer tokens.
     // - When `prefer_verbatim` is `true` (cross-epoch succession comparing against a predecessor's
     //   published `GoldenRef`), any verbatim row prefix (`trimmed == false`, matching
     //   `is_verbatim_row_prefix`) strictly beats prefix trimming, which would change token streams
     //   and force `Uncompared("rebuilding GoldenRef")`.
-    let update_best = |slot: &mut Option<(ReplayBatch, bool, u64)>,
-                       candidate: ReplayBatch,
-                       trimmed: bool,
-                       total_bytes: u64| {
-        let better = match slot {
-            None => true,
-            Some((best, best_trimmed, best_bytes)) => {
-                if prefer_verbatim && trimmed != *best_trimmed {
-                    !trimmed
-                } else {
-                    candidate.rows.len() > best.rows.len()
-                        || (candidate.rows.len() == best.rows.len()
-                            && (trimmed, total_bytes, candidate.total_tokens())
-                                < (*best_trimmed, *best_bytes, best.total_tokens()))
+    let update_best =
+        |slot: &mut Option<(ReplayBatch, bool)>, candidate: ReplayBatch, trimmed: bool| {
+            let better = match slot {
+                None => true,
+                Some((best, best_trimmed)) => {
+                    if prefer_verbatim && trimmed != *best_trimmed {
+                        !trimmed
+                    } else {
+                        candidate.rows.len() > best.rows.len()
+                            || (candidate.rows.len() == best.rows.len()
+                                && (trimmed, candidate.total_tokens())
+                                    < (*best_trimmed, best.total_tokens()))
+                    }
                 }
+            };
+            if better {
+                *slot = Some((candidate, trimmed));
             }
         };
-        if better {
-            *slot = Some((candidate, trimmed, total_bytes));
-        }
-    };
-    let mut best_multi: Option<(ReplayBatch, bool, u64)> = None;
-    let mut fallback_single: Option<(ReplayBatch, bool, u64)> = None;
+    let mut best_multi: Option<(ReplayBatch, bool)> = None;
+    let mut fallback_single: Option<(ReplayBatch, bool)> = None;
 
     for batch in batches {
         let valid_rows = replayable_rows(batch, shape);
@@ -1425,48 +1604,31 @@ where
             continue;
         }
         let upper = valid_rows.len().min(max_decode_rows);
-        // Filter the pre-profiled `shrink_row_counts(upper)` schedule by `max_rows_cap` so every
-        // narrowed candidate is guaranteed to have pre-profiled buckets from `candidate_buckets`.
-        // At each `k`, try verbatim rows first so cross-epoch `batch_digest` / `is_verbatim_row_prefix`
-        // matches whenever it fits; when `prefer_verbatim` is `true`, keep descending `k` if only a
-        // trimmed candidate fit at the current `k` so a smaller verbatim row prefix can still win.
-        for k in shrink_row_counts(upper)
-            .into_iter()
-            .filter(|&k| max_rows_cap.is_none_or(|cap| k <= cap))
-        {
+        // At each `k` of the pre-profiled `shrink_row_counts(upper)` schedule, try verbatim rows
+        // first so cross-epoch `batch_digest` / `is_verbatim_row_prefix` matches whenever it fits;
+        // when `prefer_verbatim` is `true`, keep descending `k` if only a trimmed candidate fit at
+        // the current `k` so a smaller verbatim row prefix can still win.
+        for k in shrink_row_counts(upper) {
             let slice = &valid_rows[..k];
             let max_len = slice.iter().map(row_trimmable_len).max().unwrap_or(0);
-            let mut chosen_for_k: Option<(ReplayBatch, bool, u64)> = None;
-            if let Some(total_bytes) = fitting_bytes(batch.seq, slice) {
-                chosen_for_k = Some((
-                    ReplayBatch {
-                        seq: batch.seq,
-                        rows: slice.to_vec(),
-                    },
-                    false,
-                    total_bytes,
-                ));
+            let chosen_for_k = if fits(batch.seq, slice) {
+                Some((slice.to_vec(), false))
             } else {
-                for cap in shrink_prefix_caps(max_len, page) {
-                    let trimmed = trim_rows_to_cap(slice, cap);
-                    if let Some(total_bytes) = fitting_bytes(batch.seq, &trimmed) {
-                        chosen_for_k = Some((
-                            ReplayBatch {
-                                seq: batch.seq,
-                                rows: trimmed,
-                            },
-                            true,
-                            total_bytes,
-                        ));
-                        break;
-                    }
-                }
-            }
-            if let Some((candidate, trimmed, total_bytes)) = chosen_for_k {
+                shrink_prefix_caps(max_len, page)
+                    .into_iter()
+                    .map(|cap| trim_rows_to_cap(slice, cap))
+                    .find(|trimmed| fits(batch.seq, trimmed))
+                    .map(|trimmed| (trimmed, true))
+            };
+            if let Some((rows, trimmed)) = chosen_for_k {
+                let candidate = ReplayBatch {
+                    seq: batch.seq,
+                    rows,
+                };
                 if k >= 2 {
-                    update_best(&mut best_multi, candidate, trimmed, total_bytes);
+                    update_best(&mut best_multi, candidate, trimmed);
                 } else {
-                    update_best(&mut fallback_single, candidate, trimmed, total_bytes);
+                    update_best(&mut fallback_single, candidate, trimmed);
                 }
                 if !prefer_verbatim || !trimmed {
                     break;
@@ -1478,69 +1640,13 @@ where
     if prefer_verbatim
         && matches!(
             (&best_multi, &fallback_single),
-            (Some((_, true, _)), Some((_, false, _)))
+            (Some((_, true)), Some((_, false)))
         )
     {
-        return fallback_single.map(|(batch, _, _)| batch);
+        return fallback_single.map(|(batch, _)| batch);
     }
 
-    best_multi.or(fallback_single).map(|(batch, _, _)| batch)
-}
-
-/// Exact device bytes the replay content of `rows` (a form of the real batch `seq`) takes on a
-/// rank at its smallest: `non_arena_bytes_for_plan(slots, all_buckets)` and the `PoisonPool`
-/// arena of the compact guard layout, in whole arena units. `None` when no plan builds from
-/// `rows`.
-fn content_bytes<F>(
-    seq: u64,
-    rows: &[ReplayRow],
-    layout: &CacheLayout,
-    shape: &ReplayShape,
-    non_arena_bytes_for_plan: &F,
-) -> Option<u64>
-where
-    F: Fn(u32, &[Bucket]) -> u64,
-{
-    let page = layout.positions.max(1);
-    let sub = ReplayBatch {
-        seq,
-        rows: rows.to_vec(),
-    };
-    let plan = CalibratedPlan::build(&sub, shape, page).ok()?;
-    let non_arena = non_arena_bytes_for_plan(plan.full.slots + 1, &plan.all_buckets);
-
-    let compact = poison::build_compact_poison_layout(layout, &plan.full.pages);
-    let unit = crate::storage::pool::layout::MAX_ALIGN;
-    let compact_arena_bytes = compact.total_bytes.div_ceil(unit).saturating_mul(unit);
-    Some(non_arena.saturating_add(compact_arena_bytes))
-}
-
-/// The fewest exact device bytes any replay content [`select_fitting_batch`] can select from
-/// `batches` takes on a rank: the smallest [`content_bytes`] over the one-row forms of every
-/// batch (its first replayable row, verbatim and trimmed to each cap of [`shrink_prefix_caps`]).
-/// A session whose required storage leaves less than this has no replay content to select, and
-/// states this number beside what it holds. `None` when no batch has a replayable row.
-pub(crate) fn smallest_content_bytes<F>(
-    batches: &[ReplayBatch],
-    layout: &CacheLayout,
-    shape: &ReplayShape,
-    non_arena_bytes_for_plan: F,
-) -> Option<u64>
-where
-    F: Fn(u32, &[Bucket]) -> u64,
-{
-    let page = layout.positions.max(1);
-    batches
-        .iter()
-        .filter_map(|batch| {
-            let rows = replayable_rows(batch, shape);
-            narrowed_forms(&rows, 1, page)
-                .filter_map(|form| {
-                    content_bytes(batch.seq, &form, layout, shape, &non_arena_bytes_for_plan)
-                })
-                .min()
-        })
-        .min()
+    best_multi.or(fallback_single).map(|(batch, _)| batch)
 }
 
 type PrefillItem<'a> = (u32, usize, &'a [u32]);

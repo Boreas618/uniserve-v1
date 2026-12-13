@@ -187,6 +187,33 @@ impl BlockRanges {
         self.by_class.clear();
     }
 
+    /// The positions both `self` and `other` contain.
+    pub(in crate::scheduler) fn intersection(&self, other: &Self) -> Self {
+        let mut both = Self::default();
+        for (&class, ranges) in &self.by_class {
+            let Some(others) = other.by_class.get(&class) else {
+                continue;
+            };
+            // Both lists are sorted and disjoint: one merge walk over them finds every overlap.
+            let (mut i, mut j) = (0, 0);
+            while i < ranges.len() && j < others.len() {
+                let (start, end) = ranges[i];
+                let (other_start, other_end) = others[j];
+                let overlap_start = start.max(other_start);
+                let overlap_end = end.min(other_end);
+                if overlap_start < overlap_end {
+                    both.insert_range(class, overlap_start, overlap_end - overlap_start);
+                }
+                if end <= other_end {
+                    i += 1;
+                } else {
+                    j += 1;
+                }
+            }
+        }
+        both
+    }
+
     /// Whether `self` covers every block position contained in `target`.
     pub(in crate::scheduler) fn covers(&self, target: &Self) -> bool {
         target.by_class.iter().all(|(&class, ranges)| {

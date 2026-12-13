@@ -44,7 +44,7 @@ const PIDFD_SIGNAL_PROCESS_GROUP: libc::c_uint = 1 << 2;
 const NVML_PERIOD: Duration = Duration::from_millis(20);
 
 /// One process watched until it is out: it exited and no GPU of `gpus` lists it.
-struct Watched {
+struct ProcessWatch {
     pid: i32,
     pidfd: Arc<OwnedFd>,
     gpus: Vec<[u8; 16]>,
@@ -65,7 +65,7 @@ struct Watched {
     end: Option<bool>,
 }
 
-impl Watched {
+impl ProcessWatch {
     fn new(pid: i32, pidfd: Arc<OwnedFd>, gpus: Vec<[u8; 16]>, killed: bool) -> Self {
         Self {
             pid,
@@ -90,14 +90,14 @@ impl Watched {
 /// A fence the ledger asked for: its process, and the output its end answers.
 struct Fence {
     kill: Kill,
-    process: Watched,
+    process: ProcessWatch,
 }
 
 /// The processes of an engine whose main process's connection closed, followed until all are
 /// out, and the session close their end answers.
 struct Follow {
     close: Close,
-    processes: Vec<Watched>,
+    processes: Vec<ProcessWatch>,
 }
 
 /// A fence or a follow that ended.
@@ -168,7 +168,7 @@ impl ShootDowns {
         {
             tracing::warn!(pid, %error, "the storage server could not kill a previous writer");
         }
-        let mut process = Watched::new(pid, pidfd, gpus, true);
+        let mut process = ProcessWatch::new(pid, pidfd, gpus, true);
         if process.session {
             process.members = kill_session(pid, process.pidfd.as_fd());
         }
@@ -191,13 +191,13 @@ impl ShootDowns {
     ) {
         let processes = processes
             .into_iter()
-            .map(|(pid, pidfd)| Watched::new(pid, pidfd, gpus.clone(), false))
+            .map(|(pid, pidfd)| ProcessWatch::new(pid, pidfd, gpus.clone(), false))
             .collect();
         self.follows.push(Follow { close, processes });
         self.rearm();
     }
 
-    fn watched(&self) -> impl Iterator<Item = &Watched> {
+    fn watched(&self) -> impl Iterator<Item = &ProcessWatch> {
         self.fences
             .iter()
             .map(|fence| &fence.process)
@@ -217,14 +217,14 @@ impl ShootDowns {
     /// when it is to be asked again ([`Self::advance`]).
     pub(super) fn timer(&self) -> Option<BorrowedFd<'_>> {
         self.watched()
-            .any(Watched::polling)
+            .any(ProcessWatch::polling)
             .then(|| self.timer.as_fd())
     }
 
     /// Arms the timer while a shoot-down waits on NVML or its deadline, so the loop asks again.
     fn rearm(&mut self) {
         let _ = self.timer.fired();
-        if self.watched().any(Watched::polling)
+        if self.watched().any(ProcessWatch::polling)
             && let Err(error) = self.timer.arm(NVML_PERIOD)
         {
             tracing::error!(%error, "the shoot-downs' next question cannot be scheduled");
@@ -285,7 +285,7 @@ impl ShootDowns {
 
 /// Follows `watched` one step: whether it exited, then whether it left every GPU, or passed its
 /// deadline.
-fn step(watched: &mut Watched, deadline: Duration, nvml: &mut Option<Nvml>) {
+fn step(watched: &mut ProcessWatch, deadline: Duration, nvml: &mut Option<Nvml>) {
     if watched.end.is_some() {
         return;
     }
@@ -348,7 +348,7 @@ fn step(watched: &mut Watched, deadline: Duration, nvml: &mut Option<Nvml>) {
 /// Whether no GPU of `watched` lists its process or a process of its session, through the
 /// shoot-downs' NVML session; a failed question closes the session, so the next opens it again.
 /// A process that held no GPU is out once it exited.
-fn left_every_gpu(watched: &Watched, nvml: &mut Option<Nvml>) -> platform::Result<bool> {
+fn left_every_gpu(watched: &ProcessWatch, nvml: &mut Option<Nvml>) -> platform::Result<bool> {
     if watched.gpus.is_empty() {
         return Ok(true);
     }
@@ -648,9 +648,9 @@ mod tests {
 
         // Case 1: one process succeeded (`Some(true)`), sibling failed (`Some(false)`).
         let mut shoot_downs = ShootDowns::new(Duration::from_secs(30)).unwrap();
-        let mut ok_proc = Watched::new(raw_pid, Arc::clone(&pidfd), Vec::new(), false);
+        let mut ok_proc = ProcessWatch::new(raw_pid, Arc::clone(&pidfd), Vec::new(), false);
         ok_proc.end = Some(true);
-        let mut failed_proc = Watched::new(raw_pid, Arc::clone(&pidfd), Vec::new(), false);
+        let mut failed_proc = ProcessWatch::new(raw_pid, Arc::clone(&pidfd), Vec::new(), false);
         failed_proc.end = Some(false);
         shoot_downs.follows.push(Follow {
             close: close_of_a_session(),
@@ -667,9 +667,9 @@ mod tests {
         );
 
         // Case 2: one process still unexited (`None`), sibling already failed (`Some(false)`).
-        let mut still_running = Watched::new(raw_pid, Arc::clone(&pidfd), Vec::new(), false);
+        let mut still_running = ProcessWatch::new(raw_pid, Arc::clone(&pidfd), Vec::new(), false);
         still_running.end = None;
-        let mut failed_sibling = Watched::new(raw_pid, pidfd, Vec::new(), false);
+        let mut failed_sibling = ProcessWatch::new(raw_pid, pidfd, Vec::new(), false);
         failed_sibling.end = Some(false);
         shoot_downs.follows.push(Follow {
             close: close_of_a_session(),

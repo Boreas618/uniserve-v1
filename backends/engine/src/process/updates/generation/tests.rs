@@ -800,7 +800,7 @@ fn generation_kernels_runs_worker_prepare_inside_boundary_without_module_load() 
         &node.binding,
         None,
         Some(&markers),
-        &boundary,
+        (&boundary, &|_| Ok(())),
     )
     .unwrap();
 
@@ -852,7 +852,7 @@ fn a_generations_staging_states_whether_its_runners_compute_it_in_shapes_of_thei
         &node.binding,
         None,
         Some(&markers),
-        &boundary,
+        (&boundary, &|_| Ok(())),
     )
     .unwrap();
     assert!(!reshaped);
@@ -890,7 +890,7 @@ fn a_generations_staging_states_whether_its_runners_compute_it_in_shapes_of_thei
         &node.binding,
         None,
         None,
-        &boundary,
+        (&boundary, &|_| Ok(())),
     )
     .unwrap();
     assert!(reshaped);
@@ -1060,6 +1060,18 @@ fn generation_kernels_synchronizes_leader_and_peer_prepare_inside_one_boundary()
             .map_err(|e| {
                 crate::executor::messages::MainProcessResponseError::non_fatal(format!("{e:#}"))
             }),
+        DataOperation::AwaitRoom { generation } => op_modules
+            .await_room(generation)
+            .map(OperatedReply::Room)
+            .map_err(|e| {
+                crate::executor::messages::MainProcessResponseError::non_fatal(format!("{e:#}"))
+            }),
+        DataOperation::RoomMade { generation } => op_modules
+            .room_made(generation)
+            .map(|()| OperatedReply::Unit)
+            .map_err(|e| {
+                crate::executor::messages::MainProcessResponseError::non_fatal(format!("{e:#}"))
+            }),
         DataOperation::AwaitPrepare { generation } => op_modules
             .await_prepare(generation)
             .map(OperatedReply::Bool)
@@ -1137,7 +1149,7 @@ fn generation_kernels_synchronizes_leader_and_peer_prepare_inside_one_boundary()
                 &peer_binding,
                 Some(&peer_modules),
                 Some(&peer_markers),
-                &unused_boundary,
+                (&unused_boundary, &|_| Ok(())),
             )
         });
 
@@ -1172,7 +1184,7 @@ fn generation_kernels_synchronizes_leader_and_peer_prepare_inside_one_boundary()
             &leader_binding,
             None,
             Some(&leader_markers),
-            &boundary,
+            (&boundary, &|_| Ok(())),
         )
         .unwrap();
         peer_task.join().unwrap().unwrap();
@@ -1192,6 +1204,191 @@ fn generation_kernels_synchronizes_leader_and_peer_prepare_inside_one_boundary()
     remote.close();
     upstream.close();
     peer_worker.close_queue();
+}
+
+/// The shapes of a peer take room in its GPUs' quotas that only the scheduler node can make, since
+/// only it releases the epoch's KV segments. The scheduler node asks the peer for the bytes each
+/// of its GPUs needs, makes the room of its own GPUs and the peer's in one call, and the peer
+/// goes on to raise its quota only once that room is made. A room that cannot be made reaches
+/// the peer with the shortfall when the scheduler node cancels the generation, a peer that needs
+/// no room is not waited for, and a peer that failed before asking makes the scheduler node fail
+/// without giving back any of the KV cache.
+#[test]
+fn the_scheduler_node_makes_a_peers_room_with_its_own_before_the_peer_raises_its_quota() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use service::lock;
+
+    use crate::executor::Route;
+    use crate::executor::messages::{DataOperation, MainProcessResponseError, OperatedReply};
+    use crate::executor::peers::{Liveness, Remote, accept, register};
+    use crate::executor::upstream::{Operate, PeerCancelHooks, Upstream};
+    use crate::process::topology::binding::{Target, WeightBinding};
+
+    const MIB: u64 = 1 << 20;
+    let leader_gpu = [1; 16];
+    let peer_gpu = [2; 16];
+    let idle_gpu = [3; 16];
+
+    // A peer whose operations thread answers the room steps through its `PeerModules`, as
+    // `operations::operate` does.
+    let peer_modules = Arc::new(super::PeerModules::default());
+    let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = listener.endpoint().to_string();
+    let op_modules = Arc::clone(&peer_modules);
+    let peer_operate: Operate = Arc::new(move |operation| {
+        let reply = match operation {
+            DataOperation::AwaitRoom { generation } => {
+                op_modules.await_room(generation).map(OperatedReply::Room)
+            }
+            DataOperation::RoomMade { generation } => op_modules
+                .room_made(generation)
+                .map(|()| OperatedReply::Unit),
+            other => Err(anyhow::anyhow!("unexpected test data operation: {other:?}")),
+        };
+        reply.map_err(|e| MainProcessResponseError::non_fatal(format!("{e:#}")))
+    });
+    let cancel_modules = Arc::clone(&peer_modules);
+    let close_modules = Arc::clone(&peer_modules);
+    let hooks = PeerCancelHooks {
+        on_cancel_prepare: Some(Arc::new(move |generation, reason| {
+            cancel_modules.cancel(generation, reason);
+        })),
+        on_disconnect: Some(Arc::new(move |reason| {
+            close_modules.close(reason);
+        })),
+    };
+    let upstream_thread = std::thread::spawn(move || {
+        let channel = register(&address, 1, 1, Duration::from_secs(5)).unwrap();
+        let route = Arc::new(Route::new(Vec::new(), Vec::new(), Vec::new()).unwrap());
+        Upstream::serve(
+            channel,
+            route,
+            Liveness::new(Arc::new(|| {})),
+            peer_operate,
+            hooks,
+        )
+        .unwrap()
+    });
+    let (peer_rank, channel) = accept(&listener, 1, 1, Duration::from_secs(5))
+        .unwrap()
+        .pop()
+        .unwrap();
+    let remote = Remote::spawn(peer_rank, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+    let upstream = upstream_thread.join().unwrap();
+
+    let config = testkit::serving::launch().engine_config;
+    let leader_binding = WeightBinding::new(
+        Vec::new(),
+        Target::of(&config, BTreeMap::new()),
+        vec![(vec![crate::executor::tests::GROUP], Arc::clone(&remote))],
+    );
+    let peer_binding =
+        WeightBinding::new(Vec::new(), Target::of(&config, BTreeMap::new()), Vec::new());
+    let peer_never_makes_room =
+        |_: BTreeMap<[u8; 16], u64>| -> anyhow::Result<()> { anyhow::bail!("a peer made room") };
+
+    // Generation 2: the peer's GPU needs 6 MiB and its other GPU none; the scheduler node's GPU
+    // needs 4 MiB. One room is made for both GPUs that need it, before the peer goes on.
+    let raised = AtomicBool::new(false);
+    let rooms = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        let peer = scope.spawn(|| {
+            let needed = BTreeMap::from([(peer_gpu, 6 * MIB), (idle_gpu, 0)]);
+            let made = super::make_room(
+                &peer_binding,
+                Some(&peer_modules),
+                2,
+                needed,
+                &peer_never_makes_room,
+            );
+            raised.store(true, Ordering::SeqCst);
+            made
+        });
+        let room = |needed: BTreeMap<[u8; 16], u64>| -> anyhow::Result<()> {
+            assert!(
+                !raised.load(Ordering::SeqCst),
+                "the peer must not raise its quota before its room is made"
+            );
+            lock(&rooms).push(needed);
+            Ok(())
+        };
+        let needed = BTreeMap::from([(leader_gpu, 4 * MIB)]);
+        super::make_room(&leader_binding, None, 2, needed, &room).unwrap();
+        peer.join().unwrap().unwrap();
+    });
+    assert_eq!(
+        *lock(&rooms),
+        vec![BTreeMap::from([(leader_gpu, 4 * MIB), (peer_gpu, 6 * MIB)])]
+    );
+
+    // Generation 3: the epoch's KV cache cannot give the peer's GPU its room. The scheduler node
+    // fails with the shortfall and gives the generation back, which cancels the peer with it.
+    std::thread::scope(|scope| {
+        let peer = scope.spawn(|| {
+            let needed = BTreeMap::from([(peer_gpu, 6 * MIB)]);
+            super::make_room(
+                &peer_binding,
+                Some(&peer_modules),
+                3,
+                needed,
+                &peer_never_makes_room,
+            )
+        });
+        let refuse = |_: BTreeMap<[u8; 16], u64>| -> anyhow::Result<()> {
+            anyhow::bail!("device 02 still lacks {} bytes", 2 * MIB)
+        };
+        let refused = super::make_room(&leader_binding, None, 3, BTreeMap::new(), &refuse)
+            .expect_err("a room that cannot be made fails the generation");
+        let shortfall = format!("still lacks {} bytes", 2 * MIB);
+        assert!(format!("{refused:#}").contains(&shortfall), "{refused:#}");
+        leader_binding.cancel_peer_prepare(3, &format!("{refused:#}"));
+        let cancelled = peer
+            .join()
+            .unwrap()
+            .expect_err("the peer raises nothing once its room is refused");
+        assert!(
+            format!("{cancelled:#}").contains(&shortfall),
+            "{cancelled:#}"
+        );
+    });
+
+    // Generation 4: neither side needs room, so the peer goes on at once and no KV cache is
+    // given back.
+    let needed = BTreeMap::from([(peer_gpu, 0)]);
+    super::make_room(
+        &peer_binding,
+        Some(&peer_modules),
+        4,
+        needed,
+        &peer_never_makes_room,
+    )
+    .unwrap();
+    let no_room = |needed: BTreeMap<[u8; 16], u64>| -> anyhow::Result<()> {
+        panic!("no device needs room, yet {needed:?} was asked")
+    };
+    super::make_room(&leader_binding, None, 4, BTreeMap::new(), &no_room).unwrap();
+
+    // Generation 5: the peer failed after loading its modules and before asking for room. The
+    // scheduler node fails with the peer's reason and gives back none of the KV cache.
+    peer_modules.finish_room_early(5, Err("loading the generation's model failed".to_owned()));
+    let failed = super::make_room(
+        &leader_binding,
+        None,
+        5,
+        BTreeMap::from([(leader_gpu, 4 * MIB)]),
+        &no_room,
+    )
+    .expect_err("a peer that failed fails the generation");
+    assert!(
+        format!("{failed:#}").contains("loading the generation's model failed"),
+        "{failed:#}"
+    );
+
+    remote.close();
+    upstream.close();
 }
 
 /// Reproduces `HANDOFF.md:210-217`: when the leader drops the peer link while a peer's prepare

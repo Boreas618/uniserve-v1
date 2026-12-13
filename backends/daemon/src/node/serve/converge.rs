@@ -12,6 +12,11 @@ pub(super) struct Followed {
     /// How many times its engines opened a model to prepare its generation
     /// (`proto::admin::UpdateReport::opens`).
     pub(super) opens: u64,
+    /// The sample its engines' sanitizers calibrated the bounds they admitted it under on,
+    /// `(rows, placements)` (`proto::admin::UpdateReport::calibration_rows`,
+    /// `proto::admin::UpdateReport::calibration_placements`), which its revision's record
+    /// states.
+    pub(super) calibration: Option<(u64, u64)>,
 }
 
 impl Node {
@@ -448,14 +453,14 @@ impl Node {
         };
 
         match outcome {
-            crate::supervision::SwitchoverOutcome::Refused(reason) => {
+            crate::supervision::SwitchoverDecision::Refused(reason) => {
                 // `Leadership.tla::Resume`: target confirmed it did not take `number`.
                 let revisions = Arc::clone(&self.revisions);
                 let _ = revised(move || revisions.clear_switching()).await;
                 drop(guards);
                 rollback(reason).await
             }
-            crate::supervision::SwitchoverOutcome::Taken {
+            crate::supervision::SwitchoverDecision::Taken {
                 requests,
                 process,
                 join,
@@ -545,7 +550,8 @@ impl Node {
                             update.change == proto::admin::ChangeForm::Program
                         }),
                         switched,
-                        opens: status.map_or(0, |update| update.opens),
+                        opens: status.as_ref().map_or(0, |update| update.opens),
+                        calibration: status.and_then(|update| update.calibration()),
                     };
                     // The change converges only once the update ended: its committed phase
                     // still runs the cleanup that retires what it replaced (a generation

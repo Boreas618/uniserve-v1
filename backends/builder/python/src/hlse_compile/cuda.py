@@ -275,8 +275,7 @@ def compile_command(
         command.append(f"--diag-suppress={numbers}")
     if form == "object":
         # Disable STB_GNU_UNIQUE so static locals in header-only C++ templates
-        # stay isolated per dlopen'd module across live-update generations and
-        # do not pin unloaded libraries with implicit NODELETE.
+        # stay isolated per dlopen'd module across live-update generations.
         command += ["-Xcompiler", "-fPIC,-fno-gnu-unique"]
         if not unit.host_contraction:
             command += ["-Xcompiler", "-ffp-contract=off"]

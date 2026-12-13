@@ -9,10 +9,13 @@
 //!    - Measure natural FP / 256-expert MoE Top-8 routing JSD baseline `eps_nat_max` and
 //!      `eps_nat_mean` (in nats) on pinned Gen 0 `GoldenRef` by re-running the exact same rows of
 //!      real traffic in different batch compositions: every real batch of the session that the
-//!      sanitizer's memory holds, each split `B/2 + B/2` twice (even rows against odd rows, and
-//!      the first half of the rows against the second; a `T/2 + T/2` real prefill split when
+//!      sanitizer's memory holds, with its rows in the canonical order of their content, split
+//!      `B/2 + B/2` once for each bit of a row index (the rows with the bit clear against the
+//!      rows with it set, so every two rows are replayed apart at least once and every row runs
+//!      at two positions within a batch when `B >= 3`; a `T/2 + T/2` real prefill split when
 //!      `B == 1`). `eps_nat_max` is the largest and `eps_nat_mean` the mean divergence over every
-//!      scored row of every batch and split; [`CalibrationBaseline`] states the sample.
+//!      scored row of every batch and split; [`CalibrationBaseline`] states the sample. The same
+//!      rows give the same baseline whatever order their requests arrived in.
 //!    - Admit candidate iff:
 //!      - `d_max <= alpha * max(eps_nat_max, 1e-4)` AND `d_max <= 0.25`
 //!      - `d_mean <= alpha * max(eps_nat_mean, 1e-4)` AND `d_mean <= 0.25`
@@ -22,12 +25,12 @@
 //!      such as Qwen3.6 `route_lin` pass naturally). It runs only offline AFTER a rejection to
 //!      identify the worst-diverging operator for debugging.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
 use super::poison::PoisonTampering;
-use super::replay::{ReplayPlan, SuiteOutputs};
+use super::replay::{ReplayPlan, ReplayStep, StepOutputs, SuiteOutputs};
 
 /// Minimum natural noise floor (`1e-4` nats) below which `eps_nat` is clamped before multiplying
 /// by `sanitizer_config.tolerance`. Internal invariant (never exposed in TOML).
@@ -57,6 +60,18 @@ pub(crate) struct CalibrationBaseline {
     /// that did not record it.
     #[serde(default)]
     pub(crate) bisections: usize,
+    /// Real requests (distinct real rows) in the widest real batch the calibration split: the
+    /// rows a verdict states its bound was calibrated on
+    /// ([`proto::replay::calibration_statement`]). Zero in a reference published by a build that
+    /// did not record it.
+    #[serde(default)]
+    pub(crate) requests: usize,
+    /// Rows the widest batch placed its real requests in: `requests` itself, or the design width
+    /// when fewer real requests were each placed more than once
+    /// ([`super::replay::CalibratedPlan::build`]). Zero in a reference published by a build that
+    /// did not record it.
+    #[serde(default)]
+    pub(crate) placements: usize,
     pub(crate) non_finite_rows: usize,
 }
 
@@ -71,6 +86,13 @@ pub(crate) struct GateMetrics {
     pub(crate) eps_nat_max: f64,
     /// Self-calibrated natural mean JSD baseline measured on Gen 0 `GoldenRef` (nats).
     pub(crate) eps_nat_mean: f64,
+    /// Real requests in the widest real batch the bounds' calibration split
+    /// ([`CalibrationBaseline::requests`]); zero when no calibration ran, as for a candidate that
+    /// matched its reference exactly.
+    pub(crate) calibration_requests: usize,
+    /// Rows the bounds' calibration placed those requests in
+    /// ([`CalibrationBaseline::placements`]); zero when no calibration ran.
+    pub(crate) calibration_placements: usize,
     /// Effective upper bound applied to `d_max`: `min(alpha * max(eps_nat_max, 1e-4), 0.25)`.
     pub(crate) max_bound: f64,
     /// Effective upper bound applied to `d_mean`: `min(alpha * max(eps_nat_mean, 1e-4), 0.25)`.
@@ -101,6 +123,19 @@ pub(crate) struct GateMetrics {
     pub(crate) worst_step: Option<(usize, String, f64)>,
 }
 
+impl GateMetrics {
+    /// How the verdict states the rows its bounds were calibrated on
+    /// ([`proto::replay::calibration_statement`]), or `None` when no calibration ran.
+    pub(crate) fn calibration(&self) -> Option<String> {
+        (self.calibration_requests > 0).then(|| {
+            proto::replay::calibration_statement(
+                self.calibration_requests as u64,
+                self.calibration_placements as u64,
+            )
+        })
+    }
+}
+
 /// Per-row comparison between two logit vectors of equal vocabulary width.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct RowComparison {
@@ -121,6 +156,153 @@ struct RowScratch {
 /// Evaluates one logits row pair `(reference, candidate)` with reusable `scratch`, returning the
 /// row's relative difference (`f64::NAN` on non-finite or mismatched lengths) and distribution
 /// comparison (`None` on empty, mismatched lengths, or any non-finite logit).
+/// A pair of logits rows a tally compares: the reference's, then the candidate's.
+type RowPair<'a> = (&'a [f32], &'a [f32]);
+
+/// A reference's logits rows by slot and absolute position: for each, every context the
+/// reference computed it in, with the row ([`placed_rows`]).
+type PlacedRows<'a> = BTreeMap<(u32, u32), Vec<(u64, &'a [f32])>>;
+
+/// One scored step of a gate tally, in `(rank, step)` order: malformed, or its compared rows, a
+/// range of the tally's row comparisons.
+struct StepWork {
+    index: usize,
+    label: String,
+    kind: StepKind,
+}
+
+enum StepKind {
+    Malformed,
+    Rows { start: usize, len: usize },
+}
+
+/// Pairs `reference`'s scored steps with `plan`'s in order, for a reference that states no
+/// places of its rows ([`StepOutputs::places`]), as a build before them published, or no
+/// speculative decoding, whose places are dropped as it is read: the `n`-th scored step of the
+/// one with the `n`-th of the other, row by row. A slot whose committed length differs between the two
+/// after a step diverged, and its later rows are not compared. This holds only when both
+/// replayed the same steps: a reference whose scored steps differ in number or rows (another
+/// speculative stride) is refused as such.
+fn by_step_order<'a>(
+    (plan, plan_scored): (&ReplayPlan, &[(usize, &ReplayStep)]),
+    (ref_scored, candidate): (&[&'a StepOutputs], &'a SuiteOutputs),
+    tally: &mut GateTally,
+    (step_works, row_tasks): (&mut Vec<StepWork>, &mut Vec<RowPair<'a>>),
+) {
+    let other_steps = "the predecessor's reference states no speculative decoding and replayed \
+                       other steps than the target (another speculative configuration): update \
+                       the predecessor to a build that states it first";
+    if ref_scored.len() != plan_scored.len() {
+        step_works.push(StepWork {
+            index: 0,
+            label: other_steps.into(),
+            kind: StepKind::Malformed,
+        });
+        return;
+    }
+    let mut diverged = BTreeSet::new();
+    for (&(index, step), &kept) in plan_scored.iter().zip(ref_scored) {
+        let expected_rows = step.active_logits_rows(&plan.buckets[step.bucket]);
+        tally.expected_rows += expected_rows;
+        let next = &candidate.steps[index];
+        if kept.rows != expected_rows {
+            step_works.push(StepWork {
+                index,
+                label: other_steps.into(),
+                kind: StepKind::Malformed,
+            });
+            continue;
+        }
+        let valid_shape = expected_rows > 0
+            && next.rows == expected_rows
+            && next.logits.len() == kept.logits.len()
+            && !kept.logits.is_empty()
+            && kept.logits.len().is_multiple_of(expected_rows);
+        if !valid_shape {
+            step_works.push(StepWork {
+                index,
+                label: step.label.clone(),
+                kind: StepKind::Malformed,
+            });
+            continue;
+        }
+        let width = kept.logits.len() / expected_rows;
+
+        let slots = step.logits_slots(&plan.buckets[step.bucket]);
+        let compared = |row: usize| slots.get(row).is_none_or(|slot| !diverged.contains(slot));
+        let rows: Vec<usize> = (0..kept.rows).filter(|&row| compared(row)).collect();
+        tally.diverged_rows += kept.rows - rows.len();
+
+        let start = row_tasks.len();
+        for &row_idx in &rows {
+            let lo = row_idx * width;
+            let hi = (row_idx + 1) * width;
+            row_tasks.push((&kept.logits[lo..hi], &next.logits[lo..hi]));
+        }
+        step_works.push(StepWork {
+            index,
+            label: step.label.clone(),
+            kind: StepKind::Rows {
+                start,
+                len: rows.len(),
+            },
+        });
+
+        // Count draft mismatches on speculative deployments when compared rows agree.
+        let step_slots = &step.columns.slots[..];
+        let alike = rows
+            .iter()
+            .all(|&row| kept.chosen.get(row) == next.chosen.get(row));
+        if alike {
+            tally.draft_mismatches += step_slots
+                .iter()
+                .zip(kept.futures.iter().zip(&next.futures))
+                .filter(|(slot, _)| !diverged.contains(&(**slot as u32)))
+                .map(|(_, (kept, next))| {
+                    kept.iter()
+                        .zip(next)
+                        .skip(1)
+                        .filter(|(a, b)| a != b)
+                        .count()
+                })
+                .sum::<usize>();
+        }
+        for (slot, (kept_len, next_len)) in step_slots
+            .iter()
+            .zip(kept.lengths.iter().zip(&next.lengths))
+        {
+            if kept_len != next_len {
+                diverged.insert(*slot as u32);
+            }
+        }
+    }
+}
+
+/// The logits rows of `steps` (a reference's scored steps) by what each predicts
+/// ([`RowPlace`](super::replay::RowPlace)): for each slot
+/// and absolute position, every context the reference computed it in, with its logits row.
+/// `None` when a step states no place for some of its rows, or logits that its rows do not
+/// divide.
+fn placed_rows<'a>(steps: &[&'a StepOutputs]) -> Option<PlacedRows<'a>> {
+    let mut rows = PlacedRows::new();
+    for step in steps {
+        if step.rows == 0
+            || step.places.len() != step.rows
+            || step.logits.is_empty()
+            || !step.logits.len().is_multiple_of(step.rows)
+        {
+            return None;
+        }
+        let width = step.logits.len() / step.rows;
+        for (place, logits) in step.places.iter().zip(step.logits.chunks_exact(width)) {
+            rows.entry((place.slot, place.position))
+                .or_default()
+                .push((place.context, logits));
+        }
+    }
+    Some(rows)
+}
+
 fn eval_row(
     reference: &[f32],
     candidate: &[f32],
@@ -289,21 +471,10 @@ impl GateTally {
         references: &[Option<&SuiteOutputs>],
         candidates: &[Option<&SuiteOutputs>],
     ) -> Self {
-        struct StepWork {
-            index: usize,
-            label: String,
-            kind: StepKind,
-        }
-
-        enum StepKind {
-            Malformed,
-            Rows { start: usize, len: usize },
-        }
-
         let mut tally = Self::default();
         let mut step_works: Vec<StepWork> = Vec::new();
-        let mut row_tasks: Vec<(&[f32], &[f32])> = Vec::new();
-        let plan_scored: Vec<(usize, &super::replay::ReplayStep)> = plan
+        let mut row_tasks: Vec<RowPair<'_>> = Vec::new();
+        let plan_scored: Vec<(usize, &ReplayStep)> = plan
             .steps
             .iter()
             .enumerate()
@@ -330,18 +501,20 @@ impl GateTally {
                     continue;
                 }
             };
-            // `candidate` was executed against `plan`, so its steps must match `plan` 1-to-1;
-            // `reference` may originate from a predecessor epoch with a different
-            // `chunked_prefill_size` (different number of leading unscored prefill chunks) and is
-            // aligned semantically by scored steps.
+            // `candidate` was executed against `plan`, so its steps must match `plan` 1-to-1.
+            // `reference` may come from a predecessor epoch whose replay ran other steps: another
+            // `chunked_prefill_size` splits the prefill into other chunks, and another
+            // speculative stride verifies other numbers of positions per decode step and so takes
+            // other numbers of steps. Its rows are therefore paired with the candidate's by what
+            // each row's logits predict (`replay::RowPlace`): the slot, the absolute position, and the
+            // context the row is conditioned on, never by step order.
             let candidate_matches_plan = candidate.steps.len() == plan.steps.len()
                 && candidate
                     .steps
                     .iter()
                     .zip(&plan.steps)
                     .all(|(out, step)| out.scored == step.scored);
-            let ref_scored = reference.scored_steps();
-            if !candidate_matches_plan || ref_scored.len() != plan_scored.len() {
+            if !candidate_matches_plan {
                 step_works.push(StepWork {
                     index: 0,
                     label: "suite length mismatch".into(),
@@ -349,18 +522,37 @@ impl GateTally {
                 });
                 continue;
             }
-            let mut diverged = BTreeSet::new();
-            for (&(index, step), &kept) in plan_scored.iter().zip(&ref_scored) {
-                let expected_rows = step.active_logits_rows(&plan.buckets[step.bucket]);
-                tally.expected_rows += expected_rows;
+            let ref_scored = reference.scored_steps();
+            if ref_scored.iter().all(|step| step.places.is_empty()) {
+                // A reference published before rows stated their places is aligned by step
+                // order, which holds only for replays of the same steps.
+                by_step_order(
+                    (plan, &plan_scored),
+                    (&ref_scored, candidate),
+                    &mut tally,
+                    (&mut step_works, &mut row_tasks),
+                );
+                continue;
+            }
+            let Some(kept_rows) = placed_rows(&ref_scored) else {
+                step_works.push(StepWork {
+                    index: 0,
+                    label: "reference rows whose places or logits its rows do not match".into(),
+                    kind: StepKind::Malformed,
+                });
+                continue;
+            };
+
+            for (ordinal, &(index, step)) in plan_scored.iter().enumerate() {
+                let active = step.active_logits_rows(&plan.buckets[step.bucket]);
                 let next = &candidate.steps[index];
-                let valid_shape = expected_rows > 0
-                    && kept.rows == expected_rows
-                    && next.rows == expected_rows
-                    && next.logits.len() == kept.logits.len()
-                    && !kept.logits.is_empty()
-                    && kept.logits.len().is_multiple_of(expected_rows);
+                let valid_shape = active > 0
+                    && next.rows == active
+                    && next.places.len() == active
+                    && !next.logits.is_empty()
+                    && next.logits.len().is_multiple_of(active);
                 if !valid_shape {
+                    tally.expected_rows += active;
                     step_works.push(StepWork {
                         index,
                         label: step.label.clone(),
@@ -368,40 +560,54 @@ impl GateTally {
                     });
                     continue;
                 }
-                let width = kept.logits.len() / expected_rows;
+                let width = next.logits.len() / active;
 
-                let slots = step.logits_slots(&plan.buckets[step.bucket]);
-                let compared =
-                    |row: usize| slots.get(row).is_none_or(|slot| !diverged.contains(slot));
-                let rows: Vec<usize> = (0..kept.rows).filter(|&row| compared(row)).collect();
-                tally.diverged_rows += kept.rows - rows.len();
-
+                // A row the reference computed at the same slot and position is expected; it is
+                // compared when the reference computed it in the same context, and diverged
+                // otherwise (an earlier token of the slot differs). A row at a position the
+                // reference never computed is no row of the comparison.
                 let start = row_tasks.len();
-                for &row_idx in &rows {
-                    let lo = row_idx * width;
-                    let hi = (row_idx + 1) * width;
-                    row_tasks.push((&kept.logits[lo..hi], &next.logits[lo..hi]));
+                let mut compared = 0;
+                for (row, place) in next.places.iter().enumerate() {
+                    let Some(kept) = kept_rows.get(&(place.slot, place.position)) else {
+                        continue;
+                    };
+                    tally.expected_rows += 1;
+                    match kept.iter().find(|(context, _)| *context == place.context) {
+                        Some(&(_, logits)) if logits.len() == width => {
+                            let lo = row * width;
+                            row_tasks.push((logits, &next.logits[lo..lo + width]));
+                            compared += 1;
+                        }
+                        Some(_) => {
+                            // The same prediction with logits of another width: malformed.
+                            row_tasks.push((&[], &next.logits[row * width..(row + 1) * width]));
+                            compared += 1;
+                        }
+                        None => tally.diverged_rows += 1,
+                    }
                 }
                 step_works.push(StepWork {
                     index,
                     label: step.label.clone(),
                     kind: StepKind::Rows {
                         start,
-                        len: rows.len(),
+                        len: compared,
                     },
                 });
 
-                // Count draft mismatches on speculative deployments when compared rows agree.
-                let step_slots = &step.columns.slots[..];
-                let alike = rows
-                    .iter()
-                    .all(|&row| kept.chosen.get(row) == next.chosen.get(row));
-                if alike {
-                    tally.draft_mismatches += step_slots
+                // Draft mismatches, where the reference ran this very step (the same predictions
+                // in the same order) and its chosen tokens agree: a speculative deployment's
+                // proposals for the slots' next steps.
+                if let Some(kept) = ref_scored.get(ordinal)
+                    && kept.places == next.places
+                    && kept.chosen == next.chosen
+                {
+                    tally.draft_mismatches += kept
+                        .futures
                         .iter()
-                        .zip(kept.futures.iter().zip(&next.futures))
-                        .filter(|(slot, _)| !diverged.contains(&(**slot as u32)))
-                        .map(|(_, (kept, next))| {
+                        .zip(&next.futures)
+                        .map(|(kept, next)| {
                             kept.iter()
                                 .zip(next)
                                 .skip(1)
@@ -409,14 +615,6 @@ impl GateTally {
                                 .count()
                         })
                         .sum::<usize>();
-                }
-                for (slot, (kept_len, next_len)) in step_slots
-                    .iter()
-                    .zip(kept.lengths.iter().zip(&next.lengths))
-                {
-                    if kept_len != next_len {
-                        diverged.insert(*slot as u32);
-                    }
                 }
             }
         }
@@ -642,14 +840,20 @@ impl GateTally {
         hlse_core::sanitizer::may_skip_calibration(&summary)
     }
 
-    /// Reduces a `GoldenRef` full-vs-half tally over `batches` real batches and `bisections`
-    /// bisections into a [`CalibrationBaseline`]: the maximum and the mean of every scored row's
-    /// divergence.
+    /// Reduces a `GoldenRef` full-vs-half tally over `batches` real batches, `bisections`
+    /// bisections and a widest batch of `requests` real requests into a
+    /// [`CalibrationBaseline`]: the maximum and the mean of every scored row's divergence.
     ///
     /// Never records a 0-row or incomplete calibration as `0.0` noise: missing ranks, truncated
     /// rows, or zero compared rows produce `NaN` so both `Session::ensure_calibrated` and
     /// [`evaluate_gate`] fail cleanly.
-    pub(crate) fn into_calibration(self, batches: usize, bisections: usize) -> CalibrationBaseline {
+    pub(crate) fn into_calibration(
+        self,
+        batches: usize,
+        bisections: usize,
+        requests: usize,
+        placements: usize,
+    ) -> CalibrationBaseline {
         let rows = self.js.len();
         let incomplete =
             rows == 0 || (self.expected_rows > 0 && rows + self.diverged_rows < self.expected_rows);
@@ -668,6 +872,8 @@ impl GateTally {
             rows,
             batches,
             bisections,
+            requests,
+            placements,
             non_finite_rows: self.non_finite_rows,
         }
     }
@@ -703,6 +909,8 @@ impl GateTally {
             d_mean,
             eps_nat_max: calibration.eps_nat_max,
             eps_nat_mean: calibration.eps_nat_mean,
+            calibration_requests: calibration.requests,
+            calibration_placements: calibration.placements,
             max_bound,
             mean_bound,
             l_inf: self.l_inf,

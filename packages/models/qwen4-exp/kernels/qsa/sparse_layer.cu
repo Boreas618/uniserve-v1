@@ -38,7 +38,7 @@
 
 #include <hlse_device.h>
 
-#include "fp4.h"
+#include "experts.h"
 #include "sparse_layer.h"
 #include "vendor/vllm/topk_histogram_4096.cuh"
 #include "vendor/vllm/topk_histogram_4096_overflow.cuh"
@@ -116,7 +116,7 @@ struct Attributes {
 };
 
 /// Sets every attribute this unit's kernels launch with, where the device's function does not
-/// already hold it, and has the NVFP4 units set theirs. Setting an attribute waits for the
+/// already hold it, and has the routed experts' unit set its own (`experts.cu`). Setting an attribute waits for the
 /// device to drain, and the first set of a kernel's attribute takes a lock of the whole process
 /// (`ops::collective::wait_unless_captured`), which a stream capture open meanwhile can deadlock
 /// against, so it must never run behind a kernel this module already launched nor inside a
@@ -175,8 +175,7 @@ cudaError_t set_attributes() {
                 return status;
         }
     }
-    if (cudaError_t status = qsa_first_split_attributes()) return status;
-    return qsa_expert_fused_attributes();
+    return routed_experts_attributes();
 }
 
 /// Sets the unit's attributes on the current device once (`set_attributes`). They are constants
@@ -588,23 +587,21 @@ int attend(Call* call, cudaStream_t stream) {
     return 0;
 }
 
+/// The MoE block's routing and routed experts: the router's product (here for four and 32 rows,
+/// else the runtime's GEMM before this stage), the routes, the quantized input and the shared
+/// expert's activation in one or two kernels, then the routed experts (`experts.h`).
 int experts(Call* call, cudaStream_t stream) {
     int rows = int(call->rows);
-    int groups = rows * TOP < EXPERTS ? rows * TOP : EXPERTS;
     const bf16* x = as<bf16>(call->block_input);
     const uint4* gate_tiles = as<uint4>(call->gate_tiles);
     float* logits = as<float>(call->logits);
-    int* counts = as<int>(call->counts);
-    int* active = as<int>(call->active);
-    int* route_rows = as<int>(call->route_rows);
-    int* route_slots = as<int>(call->route_slots);
-    int* slot_experts = as<int>(call->slot_experts);
-    int* slot_indices = as<int>(call->slot_indices);
-    float* route_weights = as<float>(call->route_weights);
-    float* route_scales = as<float>(call->route_scales);
+    uint32_t* counts = as<uint32_t>(call->expert_counts);
+    uint2* lists = as<uint2>(call->expert_lists);
+    int32_t* sel = as<int32_t>(call->choice_experts);
+    float* selw = as<float>(call->choice_weights);
+    float2* sela = as<float2>(call->choice_scales);
     bf16* shared_mid = as<bf16>(call->shared_mid);
     uint8_t* quantized = as<uint8_t>(call->quantized);
-    fp8* quantized_scales = as<fp8>(call->quantized_scales);
     const float* first_scales = as<float>(call->first_scales);
     const float* second_scales = as<float>(call->second_scales);
     if (call->fuse_router != 0) {
@@ -612,45 +609,42 @@ int experts(Call* call, cudaStream_t stream) {
             return refuse(call, "sparse_layer: fused router requires gate_tiles");
         if (rows == 4) {
             CHECKED(launch(gate_route_quantize_four_kernel, dim3(GATE_FOUR_BLOCKS), dim3(256), 0,
-                stream, true, true, x, gate_tiles, logits, counts, route_rows, route_slots,
-                route_weights, active, slot_experts, slot_indices, shared_mid, quantized,
-                quantized_scales, first_scales));
+                stream, true, true, x, gate_tiles, logits, counts, lists, sel, selw, sela,
+                first_scales, second_scales, shared_mid, quantized));
         } else if (rows == 32) {
             CHECKED(launch(gate_route_quantize_thirtytwo_kernel, dim3(GATE_TILES, 4), dim3(256), 0,
-                stream, true, true, x, gate_tiles, logits, counts, route_rows, route_slots,
-                route_weights, active, slot_experts, slot_indices, shared_mid, quantized,
-                quantized_scales, first_scales, second_scales, route_scales));
+                stream, true, true, x, gate_tiles, logits, counts, lists, sel, selw, sela,
+                first_scales, second_scales, shared_mid, quantized));
         } else {
             return refuse(call, "sparse_layer: fused router supports 4 or 32 rows, not %d", rows);
         }
     } else {
         // The router's product is the runtime's GEMM, which the package ran before this stage.
-        // Quantize `x` and clear `counts` in one PDL launch so `route_cutoff_kernel` and
-        // `expert_fused_kernel` chain directly via PDL without a `cudaMemsetAsync` barrier.
-        CHECKED(launch(route_quantize_kernel, dim3(rows, H / 256), dim3(256), 0, stream, false,
-            true, x, first_scales, quantized, quantized_scales, counts));
+        // Quantize `x` and clear the counts in one PDL launch so `route_cutoff_kernel` follows
+        // directly via PDL without a `cudaMemsetAsync` barrier.
+        CHECKED(launch(quantize_kernel, dim3(rows), dim3(H / 16), 0, stream, false, true, x,
+            first_scales, quantized, counts));
         CHECKED(launch(qsa_routing::route_cutoff_kernel, dim3(rows), dim3(256), 0, stream, false,
-            true, logits, counts, route_rows, route_slots, route_weights, active, slot_experts,
-            slot_indices, shared_mid, rows, GATE_ROWS, second_scales, route_scales));
+            true, logits, counts, lists, sel, selw, sela,
+            reinterpret_cast<const float2*>(first_scales), second_scales, shared_mid, GATE_ROWS));
     }
-    const uint8_t* a = quantized;
-    const uint8_t* sfa = reinterpret_cast<const uint8_t*>(quantized_scales);
-    float* routed = as<float>(call->routed);
-    const ExpertWeights experts{as<uint8_t>(call->up_gate), as<uint8_t>(call->up_gate_scales),
-        as<uint8_t>(call->down), as<uint8_t>(call->down_scales)};
-    if (rows == 4) {
-        if (call->expert_partials == nullptr)
-            return refuse(call, "sparse_layer: four-row experts require expert_partials");
-        CHECKED(qsa_first_split_partials(a, sfa, experts, counts, active,
-            groups, route_rows, rows, as<float>(call->expert_partials),
-            stream));
-        CHECKED(qsa_down_from_partials(as<float>(call->expert_partials),
-            experts, counts, active, first_scales, groups, route_slots,
-            rows, routed, stream));
-    } else {
-        CHECKED(qsa_expert_fused(a, sfa, experts, counts, active, first_scales, groups, route_rows,
-            route_slots, rows, routed, stream));
-    }
+    RoutedExperts step{};
+    step.up_gate = as<uint8_t>(call->up_gate);
+    step.up_gate_scales = as<uint8_t>(call->up_gate_scales);
+    step.down = as<uint8_t>(call->down);
+    step.down_scales = as<uint8_t>(call->down_scales);
+    step.first_scales = first_scales;
+    step.second_scales = second_scales;
+    step.counts = counts;
+    step.lists = lists;
+    step.choice_experts = sel;
+    step.choice_weights = selw;
+    step.choice_scales = sela;
+    step.quantized = quantized;
+    step.routed = as<float>(call->routed);
+    step.rows = rows;
+    step.multiprocessors = int(call->multiprocessors);
+    CHECKED(routed_experts(step, stream));
     return 0;
 }
 
@@ -712,18 +706,21 @@ int collective(Call* call, cudaStream_t stream) {
         if (rows == 4) {
             CHECKED(launch(expert_reduce_shared_four_kernel, dim3(H / 4), dim3(32), 0, stream, true,
                 true, as<bf16>(call->shared_mid), as<bf16>(call->shared_down),
-                as<float>(call->routed), as<float>(call->route_weights), as<float>(call->logits),
-                as<int>(call->slot_experts), as<float>(call->second_scales),
+                as<float>(call->routed), as<float>(call->logits),
                 as<bf16>(call->combined), GATE_ROWS, multicast, unicast, state, stride, rank, rows));
         } else {
             int desired_yt = rows <= 32 ? 1 : (rows <= 64 ? 2 : 4);
             int max_yt = int((call->multiprocessors * 5) / (H / 16));
             if (max_yt < 1) max_yt = 1;
             int yt = desired_yt < max_yt ? desired_yt : max_yt;
-            CHECKED(launch(expert_reduce_shared_packed_collective_kernel, dim3(H / 16, yt),
+            // A choice's routed slots: every part's up to 16 rows, one past that (`routed_parts`).
+            auto kernel = routed_parts(rows) > 1
+                ? expert_reduce_shared_packed_collective_kernel<gdn::NPART>
+                : expert_reduce_shared_packed_collective_kernel<1>;
+            CHECKED(launch(kernel, dim3(H / 16, yt),
                 dim3(128), 0, stream, true, true, as<bf16>(call->shared_mid),
-                as<bf16>(call->shared_down), as<float>(call->routed), as<float>(call->route_weights),
-                as<float>(call->logits), as<float>(call->route_scales), as<uint4>(call->combined),
+                as<bf16>(call->shared_down), as<float>(call->routed),
+                as<float>(call->logits), as<uint4>(call->combined),
                 rows, GATE_ROWS, multicast, unicast, state, stride, rank));
         }
         return 0;

@@ -213,7 +213,7 @@ impl BufferPool {
         self.outbox.asked.pop_front()
     }
 
-    /// The next control response produced by [`crate::Machine::take`], in order.
+    /// The next control response produced by [`Machine::take`], in order.
     pub fn next_response(&mut self) -> Option<Output>
         requires
             old(self).inv(),

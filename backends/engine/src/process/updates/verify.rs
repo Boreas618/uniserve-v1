@@ -20,7 +20,8 @@ use crate::process::sanitizer;
 /// verifies through the member the peer holds. Returns what of the generation went unverified,
 /// with the reason: the whole generation for an engine that runs no sandbox (its weights are no
 /// checkpoint's, or it computes on no device), which the `Prepared` report states, and the opens
-/// of a model the sandbox took to verify it.
+/// of a model the sandbox took to verify it. The sandbox takes the room a refused raise of its
+/// storage lacks from the serving epoch's own KV cache through `room`.
 ///
 /// # Errors
 ///
@@ -30,7 +31,10 @@ use crate::process::sanitizer;
 pub(super) fn verify(
     verifier: &Verifier,
     (generation, options): (u64, Option<&generation::Options>),
-    replay_batches: Vec<proto::replay::ReplayBatch>,
+    (replay_batches, room): (
+        Vec<proto::replay::ReplayBatch>,
+        Option<crate::storage::client::RoomMaker>,
+    ),
     (serving, config): (&proto::config::GraphOptions, &proto::config::EngineConfig),
     (probing, store, egress): (
         Option<&crate::probes::Probing>,
@@ -47,23 +51,21 @@ pub(super) fn verify(
     };
     let Some(sanitizer) = sandbox else {
         return Ok(Verification {
-            admitted: false,
             uncompared: vec![format!(
                 "generation {generation}: the engine runs no sanitizer to verify it in"
             )],
-            opens: 0,
+            ..Verification::default()
         });
     };
     if !config.sanitizer.enabled {
         return Ok(Verification {
-            admitted: false,
             uncompared: vec![format!(
                 "generation {generation}: sanitizer disabled (`sanitizer_config.enabled = false`)"
             )],
-            opens: 0,
+            ..Verification::default()
         });
     }
-    let outcome = sanitizer.verify(generation, options.stated.clone(), replay_batches)?;
+    let outcome = sanitizer.verify(generation, options.stated.clone(), replay_batches, room)?;
     let metrics = &outcome.metrics;
     let (worst_step, step_difference) = metrics
         .worst_step
@@ -81,6 +83,7 @@ pub(super) fn verify(
         eps_nat_mean = metrics.eps_nat_mean,
         max_bound = metrics.max_bound,
         mean_bound = metrics.mean_bound,
+        calibration = metrics.calibration().as_deref().unwrap_or("no bound calibrated"),
         poison_tampered_bytes = metrics.poison_tampered_bytes,
         non_finite_rows = metrics.non_finite_rows,
         l_inf = metrics.l_inf,
@@ -120,7 +123,7 @@ pub(super) fn verify(
             "the sanitizer refused generation {generation}: {reason}; replay step {worst_step} \
              differed most, by {step_difference} (d_max={}, max_bound={}, d_mean={}, \
              mean_bound={}, eps_nat_max={}, eps_nat_mean={}, poison_tampered_bytes={}, \
-             non_finite_rows={}){operator}",
+             non_finite_rows={}){}{operator}",
             metrics.d_max,
             metrics.max_bound,
             metrics.d_mean,
@@ -128,7 +131,8 @@ pub(super) fn verify(
             metrics.eps_nat_max,
             metrics.eps_nat_mean,
             metrics.poison_tampered_bytes,
-            metrics.non_finite_rows
+            metrics.non_finite_rows,
+            calibration_clause(metrics)
         );
     }
     if let Err(error) = judge(serving, config, &outcome, store, egress) {
@@ -139,7 +143,37 @@ pub(super) fn verify(
         admitted: matches!(outcome.verdict, sanitizer::Verdict::Admitted),
         uncompared: Vec::new(),
         opens: outcome.opens,
+        calibration: calibration_sample(metrics),
     })
+}
+
+/// The sample the bounds of a verdict with `metrics` were calibrated on, as a `Prepared` or
+/// `Parked` report states it (`calibration_rows`, `calibration_placements`); `None` when no
+/// calibration ran.
+pub(crate) fn calibration_sample(metrics: &sanitizer::GateMetrics) -> Option<CalibrationSample> {
+    (metrics.calibration_requests > 0).then_some(CalibrationSample {
+        rows: metrics.calibration_requests as u64,
+        placements: metrics.calibration_placements as u64,
+    })
+}
+
+/// The sample the sanitizer calibrated the bounds it admitted a candidate under on
+/// (`proto::replay::calibration_statement`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CalibrationSample {
+    /// The distinct real rows (real requests) of the widest batch the calibration split.
+    pub(crate) rows: u64,
+    /// The rows that batch replayed once its real rows were placed to the width the
+    /// calibration is designed for: a real row placed at several positions counts once for each.
+    pub(crate) placements: u64,
+}
+
+/// The clause a refusal appends to state the rows its bounds were calibrated on
+/// ([`sanitizer::GateMetrics::calibration`]); empty when no calibration ran.
+fn calibration_clause(metrics: &sanitizer::GateMetrics) -> String {
+    metrics
+        .calibration()
+        .map_or_else(String::new, |calibration| format!("; {calibration}"))
 }
 
 /// Resolves the effective [`Numerics`] of a prepared generation.
@@ -187,6 +221,9 @@ pub(super) struct Verification {
     /// How many times the sanitizer opened a model to verify the generation
     /// ([`sanitizer::VerifyOutcome::opens`]).
     pub(super) opens: u64,
+    /// The sample the sanitizer calibrated the bounds it admitted the generation under on
+    /// ([`calibration_sample`]); `None` when it calibrated none.
+    pub(super) calibration: Option<CalibrationSample>,
 }
 
 /// Formats a cross-epoch sanitizer refusal identically for both overlapped (`start::start`) and
@@ -208,7 +245,7 @@ pub(crate) fn format_succession_refusal(
         "the sanitizer refused the epoch update's target against epoch {predecessor}: \
          {reason}; replay step {worst_step} differed most, by {step_difference} \
          (d_max={}, max_bound={}, d_mean={}, mean_bound={}, eps_nat_max={}, \
-         eps_nat_mean={}, poison_tampered_bytes={}, non_finite_rows={}){layouts}",
+         eps_nat_mean={}, poison_tampered_bytes={}, non_finite_rows={}){}{layouts}",
         metrics.d_max,
         metrics.max_bound,
         metrics.d_mean,
@@ -216,7 +253,8 @@ pub(crate) fn format_succession_refusal(
         metrics.eps_nat_max,
         metrics.eps_nat_mean,
         metrics.poison_tampered_bytes,
-        metrics.non_finite_rows
+        metrics.non_finite_rows,
+        calibration_clause(metrics)
     )
 }
 

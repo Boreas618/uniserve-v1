@@ -1526,6 +1526,7 @@ pub(crate) mod wiring {
     use std::sync::{Arc, Mutex};
 
     use platform::Stream;
+    use platform::private::PrivateReservation;
     use storage::runtime::Page;
     use tensor::{DType, Tensor};
 
@@ -1648,18 +1649,25 @@ pub(crate) mod wiring {
         /// when `device` and laid out alone for a shape measured over meta tensors. `None` for a model
         /// that keeps no recurrent state.
         ///
+        /// Step pages mapped on the device take `reserved`, the storage booked for them on the
+        /// device before the runner's worker was held for the preparation
+        /// ([`crate::runner::Measure::pages`] states its bytes): this call runs at a batch
+        /// boundary, where a raise of the device's quota would wait for memory the held rank
+        /// cannot give back. A shape that steps through the arena's pages gives `reserved` back.
+        ///
         /// A runner built over an arena it does not share ([`ModelRunner::over`]) has no arena to take
         /// pages from: its shapes step through what it was lent.
         ///
         /// # Errors
         ///
-        /// The arena's refusal of step pages past its own (no spare segment free, or a device
-        /// without the room), the device's refusal of the constants; for a runner over an arena it
-        /// does not share, a shape that steps through more than it was lent.
+        /// The arena's refusal of step pages past its own (no spare segment free, or pages mapped
+        /// with no storage reserved for them), the device's refusal of the constants; for a runner
+        /// over an arena it does not share, a shape that steps through more than it was lent.
         pub(in crate::runner::step) fn shape_state(
             &self,
             config: &StepConfig,
             device: bool,
+            reserved: Option<PrivateReservation>,
         ) -> Result<Option<State>> {
             let stream = if device { self.stream.as_ref() } else { None };
             let Some(arena) = &self.arena else {
@@ -1678,7 +1686,7 @@ pub(crate) mod wiring {
             let needed = Self::step_counts(config, true);
             let laid = cache.step_counts();
             let pages = match cache.state_table()?.is_some() && needed.pages > laid.pages {
-                true => Some(cache.shape_pages(needed, device)?),
+                true => Some(cache.shape_pages(needed, device, reserved)?),
                 false => None,
             };
             state(&cache, config, stream, pages)
@@ -1693,7 +1701,7 @@ pub(crate) mod wiring {
     /// # Errors
     ///
     /// Step pages of fewer spare pages than the request slots' state rings take.
-    fn state(
+    pub(in crate::runner::step) fn state(
         cache: &KvStorage,
         config: &StepConfig,
         stream: Option<&Stream>,
@@ -1819,8 +1827,13 @@ pub(crate) mod wiring {
                 .flatten()
                 .map(|tensor| tensor.dims().iter().product::<usize>() * 8)
                 .sum();
-            let pages = self.pages.as_ref().map_or(0, ShapePages::bytes);
-            constants as u64 + pages
+            constants as u64 + self.pages()
+        }
+
+        /// The bytes of storage the step pages the state holds of its own take
+        /// (`ShapePages::bytes`); zero for a state that steps through the arena's.
+        pub(in crate::runner::step) fn pages(&self) -> u64 {
+            self.pages.as_ref().map_or(0, ShapePages::bytes)
         }
     }
 

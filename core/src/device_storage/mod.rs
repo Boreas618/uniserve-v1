@@ -111,6 +111,7 @@ mod ops;
 mod procs;
 mod queries;
 mod reclaim;
+mod reclaim_control;
 #[cfg(verus_keep_ghost)]
 pub mod refinement;
 mod retention;
@@ -130,7 +131,10 @@ mod tests;
 mod transfer_spec;
 mod types;
 
-pub use credit::Credit;
+pub use credit::{
+    Credit, CreditBook, CreditImage, CreditInput, CreditOutput, DeploymentEpochs, EpochDelta,
+    GivenUp, Handover, HandoverEndReason,
+};
 pub use handover::{
     Answer, Decision, HandoverBook, HandoverInput, HandoverOutput, Holder, ReleaseStep, RequestKey,
 };
@@ -145,6 +149,7 @@ pub use reclaim::{
     OverrunEntry, PendingEntry, PendingId, ReclaimDemand, ReclaimImage, ReclaimInput,
     ReclaimOutput, ReclaimQueue, ReclaimRefusal, WindowOwner,
 };
+pub use reclaim_control::{ReclaimCoordinator, ReclaimCoordinatorImage, ReclaimEvent, ReclaimStep};
 #[cfg(verus_keep_ghost)]
 pub use spec::*;
 pub use types::*;

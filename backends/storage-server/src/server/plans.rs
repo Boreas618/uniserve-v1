@@ -29,7 +29,6 @@ use hlse_core::device_storage::{
     DeploymentId, HandoverBook, HandoverInput, HandoverOutput, LocationId,
 };
 
-use super::reclaim::leaving;
 use super::{ClientId, Handling, Server};
 use crate::control::invalid;
 
@@ -56,25 +55,64 @@ pub(super) struct Plans {
 }
 
 impl Plans {
-    /// Whether no command is outstanding. A plan itself does not cross a server handover: the
-    /// next demand asks for it again.
+    /// Whether no command or in-flight `DescribeRelease` reply is outstanding. A plan itself does
+    /// not cross a server handover: the next demand asks for it again.
     pub(super) fn is_quiet(&self) -> bool {
         self.commands.is_empty()
+            && self
+                .plans
+                .values()
+                .all(|book| !book.is_asking() && !book.has_stale_describes())
     }
 
-    /// Whether a leaving epoch of `deployment` answers demands on `gpu` by its plan.
+    /// Whether a leaving epoch of `deployment` actively answers demands on `gpu` by its plan
+    /// (excluding idle tombstones kept only to drop stale `ReleasePlan` replies).
     pub(super) fn answers_on(&self, gpu: LocationId, deployment: DeploymentId) -> bool {
         self.plans
             .range((gpu, deployment, 0)..=(gpu, deployment, u64::MAX))
-            .next()
-            .is_some()
+            .any(|(_, book)| book.is_declared() || book.is_asking())
     }
 
-    /// Ends the plan of `leaving` and the commands not yet done for it.
+    /// Ends the active plan of `leaving` and the commands not yet done for it.
+    ///
+    /// If a `DescribeRelease` question was already in flight to the leaving epoch's head, the
+    /// book stays in `self.plans` until the stale `ReleasePlan` arrives (or the epoch retires /
+    /// head disconnects) so a subsequent demand's `HandoverBook` drops the stale reply in FIFO
+    /// order instead of treating it as a malformed plan.
     fn end(&mut self, leaving: Leaving) -> bool {
         self.commands
             .retain(|_, command| command.leaving != leaving);
-        self.plans.remove(&leaving).is_some()
+        let Some(book) = self.plans.get_mut(&leaving) else {
+            return false;
+        };
+        book.take(HandoverInput::End);
+        while book.next().is_some() {}
+        if !book.has_stale_describes() {
+            self.plans.remove(&leaving);
+        }
+        true
+    }
+
+    /// Removes every plan and outstanding command for `(deployment, epoch)` once the epoch has
+    /// retired and can send no further `ReleasePlan` or `CommandDone`.
+    pub(super) fn drop_epoch(&mut self, deployment: DeploymentId, epoch: u64) {
+        self.commands
+            .retain(|_, command| command.leaving.1 != deployment || command.leaving.2 != epoch);
+        self.plans
+            .retain(|&(_, dep, ep), _| dep != deployment || ep != epoch);
+    }
+
+    /// Removes the plan (including any stale-describe tombstone) and outstanding commands for
+    /// `leaving` once its head connection is gone and can send no further replies.
+    pub(super) fn drop_leaving(&mut self, leaving: Leaving) {
+        self.commands
+            .retain(|_, command| command.leaving != leaving);
+        self.plans.remove(&leaving);
+    }
+
+    /// Keys of all tracked plans (including stale-describe tombstones).
+    pub(super) fn keys(&self) -> Vec<Leaving> {
+        self.plans.keys().copied().collect()
     }
 }
 
@@ -91,7 +129,7 @@ impl Server {
             .clients
             .get(&head)
             .is_some_and(|client| client.version >= RELEASE_PLANS)
-            && leaving(&self.store, self.reclaim.departing(), deployment, epoch)
+            && self.reclaim.leaving(&self.store, deployment, epoch)
     }
 
     /// Asks the head `head` of a leaving epoch for `bytes` on `gpu` through its release plan:
@@ -200,7 +238,7 @@ impl Server {
                     );
                     let _ = self.note_plan_progress(head, gpu, true);
                 }
-                HandoverOutput::Rejected => {}
+                HandoverOutput::StalePlan | HandoverOutput::Rejected => {}
             }
         }
     }
@@ -220,7 +258,7 @@ impl Server {
         let mut staying = dep.epochs.iter().copied().filter(|&other| {
             other != epoch
                 && !dep.discarded.contains(&other)
-                && !leaving(&self.store, self.reclaim.departing(), deployment, other)
+                && !self.reclaim.leaving(&self.store, deployment, other)
         });
         let first = staying.next()?;
         staying.next().is_none().then_some(first)
@@ -309,7 +347,7 @@ impl Server {
         };
         let key = (gpu, deployment, epoch);
         let held = self.plannable_bytes(key);
-        let (rejected, need) = {
+        let (stale, rejected, need, remove_idle) = {
             let Some(book) = self.reclaim.plans.plans.get_mut(&key) else {
                 // The demand lifted while the plan was on its way.
                 return Ok(Handling::ok(Response::ReclaimNoted));
@@ -321,13 +359,22 @@ impl Server {
                 held,
             });
             let outputs = hlse_core::machine::drain(book);
-            (
-                outputs
-                    .iter()
-                    .any(|output| matches!(output, HandoverOutput::Rejected)),
-                book.need(),
-            )
+            let stale = outputs
+                .iter()
+                .any(|output| matches!(output, HandoverOutput::StalePlan));
+            let rejected = outputs
+                .iter()
+                .any(|output| matches!(output, HandoverOutput::Rejected));
+            let remove_idle =
+                stale && !book.is_declared() && !book.is_asking() && !book.has_stale_describes();
+            (stale, rejected, book.need(), remove_idle)
         };
+        if stale {
+            if remove_idle {
+                self.reclaim.plans.plans.remove(&key);
+            }
+            return Ok(Handling::ok(Response::ReclaimNoted));
+        }
         if rejected {
             let reason = "the release plan does not extend the plan before it, covers more than \
                           the epoch holds alone, or names an object of no bytes";

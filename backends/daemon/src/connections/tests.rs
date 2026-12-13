@@ -27,7 +27,12 @@ fn answering(body: &'static str) -> ByteConsumer {
 /// settled, every reader and writer stopped.
 async fn checkpoint_manager(
     manager: &Arc<ConnectionManager>,
-) -> (ConnectionsSnapshot, service::FdTable, Held, AcceptStop) {
+) -> (
+    ConnectionsSnapshot,
+    service::FdTable,
+    FrozenConnections,
+    AcceptStop,
+) {
     let accepting = manager.stop_accepting().await;
     let mut fds = service::FdTable::new();
     let (snap, held) = manager.checkpoint(&mut fds).await.unwrap();
@@ -36,7 +41,7 @@ async fn checkpoint_manager(
 
 /// The previous process as succession leaves it: ended without running a destructor, so the
 /// held connections are never given back to it.
-fn replaced(held: Held, accepting: AcceptStop) {
+fn replaced(held: FrozenConnections, accepting: AcceptStop) {
     let _replaced = std::mem::ManuallyDrop::new((held, accepting));
 }
 

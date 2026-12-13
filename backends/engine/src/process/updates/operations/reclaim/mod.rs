@@ -21,6 +21,15 @@
 //!    No wait of a pass has a deadline: a bound ends when its region reaches it, when the pool's
 //!    shrink stops short with nothing more to free, or when a lift or drain cancels it.
 //!
+//!    No wait of either pass has a deadline. Every `Message::Bound` the pass sends is a reclaim
+//!    bound (`BoundMode::Reclaim`), which the scheduler answers by events alone: the `Resized`
+//!    that puts the region within the bound, or, as soon as no release the bound issued (a host
+//!    store of the yield or of a block that lost its last holder, the preemption of a request
+//!    that gives way, a `Resize` in flight) can move the region further, the units it holds and
+//!    the running requests that keep it past the bound ([`Bounded::Held`]). The pass therefore
+//!    waits only for releases already under way, and a bound that nothing issued can advance is
+//!    answered at once with the exact gap.
+//!
 //!    A pass ends in one of three ways, which its report keeps apart ([`Reclaimed`]): it freed
 //!    bytes, or what remains is held now by running requests or by handles the peer subregion
 //!    maps (`Request::Reclaimed { exhausted: false }`); nothing on the GPU can be given back
@@ -47,7 +56,7 @@ use std::collections::BTreeSet;
 use std::sync::Mutex;
 
 use anyhow::Result;
-use crossbeam_channel::Sender;
+use crossbeam_channel::{Select, Sender};
 use proto::config::EngineConfig;
 use service::lock;
 
@@ -102,14 +111,7 @@ pub(crate) fn lift_reclaim(
 ) -> Result<bool> {
     let (should_grow, workers) = {
         let mut state = lock(switch_host);
-        if !state.is_current_lift(gpu, lift_gen) {
-            return Ok(false);
-        }
-        state.active_gpus.remove(&gpu);
-        (
-            state.active_gpus.is_empty() && state.pending_reclaim.is_empty(),
-            state.worker_tracker(),
-        )
+        (state.confirm_lift(gpu, lift_gen), state.worker_tracker())
     };
     if !should_grow {
         return Ok(false);
@@ -119,8 +121,8 @@ pub(crate) fn lift_reclaim(
     {
         let state = lock(switch_host);
         if !state.is_current_lift(gpu, lift_gen)
-            || !state.active_gpus.is_empty()
-            || !state.pending_reclaim.is_empty()
+            || state.has_active_reclaim()
+            || state.has_pending_reclaim()
         {
             return Ok(false);
         }
@@ -195,6 +197,10 @@ pub(super) struct ReleaseContext<'a> {
     pub(super) schedulers: &'a [Sender<Message>],
     pub(super) head: &'a StorageClient,
     pub(super) binding: &'a WeightBinding,
+    /// How the epoch's ranks lay their caches out, which every rank of the deployment states
+    /// alike: what a unit of a switch-time host region holds (`host::build_switch_host_plans`).
+    /// `None` when no rank of this process holds a cache.
+    pub(super) cache: Option<std::sync::Arc<crate::storage::pool::CacheLayout>>,
     pub(super) switch_host: &'a Mutex<ReclaimState>,
     pub(super) config: &'a EngineConfig,
     pub(super) gpu: [u8; 16],
@@ -219,22 +225,23 @@ impl ReleaseContext<'_> {
     /// Sends a non-preempting `Message::Bound` to `inbox` and blocks via
     /// `crossbeam_channel::select!` on both the scheduler reply and the event-driven cancellation
     /// channel registered in [`ReclaimState`], sending `Message::LiftBound` immediately if
-    /// cancelled. The bound has no deadline: the scheduler answers it when the region reaches
-    /// it, when the pool's shrink stops short with nothing more to free, or when a drain or a
-    /// later quota of the region ends it. The stores of the blocks that lose their last holder
-    /// while the bound waits take their units from `reservations`, the tail's.
+    /// cancelled. The bound carries no deadline: the scheduler answers it once the region reached
+    /// it, or at once with the gap ([`Bounded::Held`]) when no release it has issued can move the
+    /// region further. The stores of the blocks that lose their last holder while the bound waits
+    /// take their units from `reservations`, the tail's.
     pub(super) fn ask_bound(
         &self,
         inbox: &Sender<Message>,
         scheduler: usize,
         region: u8,
         kept: u32,
+        tail: std::sync::Arc<[storage::Key]>,
         reservations: Reservations,
     ) -> Result<Option<Bounded>> {
         ask_bound_event_driven(
             inbox,
             (scheduler, region, kept),
-            (self.switch_host, reservations),
+            (self.switch_host, tail, reservations),
             (self.gpu, self.start_lift_epoch, self.active_group),
         )
     }
@@ -252,7 +259,11 @@ pub(super) fn ask_bound_with_state(
     ask_bound_event_driven(
         inbox,
         (scheduler, region, kept),
-        (switch_host, Reservations::default()),
+        (
+            switch_host,
+            std::sync::Arc::from([]),
+            Reservations::default(),
+        ),
         (gpu, start_lift_epoch, None),
     )
 }
@@ -260,7 +271,11 @@ pub(super) fn ask_bound_with_state(
 fn ask_bound_event_driven(
     inbox: &Sender<Message>,
     (scheduler, region, kept): (usize, u8, u32),
-    (switch_host, reservations): (&Mutex<ReclaimState>, Reservations),
+    (switch_host, tail, reservations): (
+        &Mutex<ReclaimState>,
+        std::sync::Arc<[storage::Key]>,
+        Reservations,
+    ),
     (gpu, start_lift_epoch, active_group): ([u8; 16], u64, Option<u64>),
 ) -> Result<Option<Bounded>> {
     let Some((waiter_id, cancel_rx)) =
@@ -275,7 +290,8 @@ fn ask_bound_event_driven(
             kept,
             None,
             BoundMode::Reclaim {
-                yields: None,
+                tail,
+                yields: false,
                 reservations,
             },
             reply_tx,
@@ -463,25 +479,25 @@ pub(super) fn tail_plan(
     Some((first, start.saturating_sub(reserved)))
 }
 
-/// Runs one reclaim pass for `bytes` on `gpu` directly, with the default launch configuration,
-/// as a queued `Event::Reclaim` would without coalescing sibling GPUs.
+/// Runs one reclaim pass for `bytes` on `gpu` directly as a queued `Event::Reclaim` would,
+/// without coalescing sibling GPUs.
 #[cfg(test)]
 pub(crate) fn reclaim_gpu(
     schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
     switch_host: &Mutex<ReclaimState>,
+    config: &EngineConfig,
     gpu: [u8; 16],
     bytes: u64,
 ) -> Result<()> {
-    let config = testkit::serving::launch().engine_config;
     let start_lift_epoch = lock(switch_host).enter_direct_reclaim(gpu);
     reclaim_gpu_inner(
         schedulers,
         head,
         binding,
         switch_host,
-        &config,
+        config,
         (gpu, bytes, start_lift_epoch),
         false,
     )
@@ -499,41 +515,10 @@ fn reclaim_gpu_inner(
     if lock(switch_host).is_reclaim_cancelled(gpu, start_lift_epoch) {
         return Ok(());
     }
-    let mut touches_gpu = false;
-    let mut saw_kv_region = false;
-    let mut matching_regions = Vec::new();
-    {
-        let (open, opened) = epoch::session(head)?;
-        for index in epoch::kv_regions(&open) {
-            let (Some(stated), Some(&(number, _))) =
-                (open.regions.get(index), opened.regions.get(index))
-            else {
-                continue;
-            };
-            saw_kv_region = true;
-            let groups = epoch::groups_of(&open, index);
-            let rooms = binding.device_rooms(&groups, number)?;
-            let unit_bytes = if rooms.is_empty() {
-                touches_gpu = true;
-                stated.part_bytes
-            } else {
-                let Some(&(_, _, ub)) = rooms.iter().find(|(uuid, _, _)| *uuid == gpu) else {
-                    continue;
-                };
-                touches_gpu = true;
-                ub
-            };
-            let touched_gpus: Vec<[u8; 16]> = rooms.iter().map(|(uuid, _, _)| *uuid).collect();
-            matching_regions.push((index, number, groups, unit_bytes, touched_gpus));
-        }
-    }
-    if !saw_kv_region {
-        touches_gpu = binding.serves_gpu_or_rankless(gpu);
-    }
-    if !touches_gpu {
+    let Some(matching_regions) = matching_regions(head, binding, gpu)? else {
         lock(switch_host).clear_foreign_gpu(gpu, start_lift_epoch);
         return Ok(());
-    }
+    };
 
     let active_group = if coalesce_shared_regions && !matching_regions.is_empty() {
         let region_numbers: Vec<u8> = matching_regions
@@ -571,6 +556,7 @@ fn reclaim_gpu_inner(
         binding,
         (switch_host, config),
         (gpu, bytes, start_lift_epoch, active_group),
+        false,
         matching_regions,
     );
     finish_pass(
@@ -580,6 +566,102 @@ fn reclaim_gpu_inner(
         (gpu, bytes, start_lift_epoch, active_group),
         outcome,
     )
+}
+
+/// Gives back this epoch's own KV cache tail on `gpu` for `bytes` its own kernel generation is
+/// about to map there (`operations::make_own_room`), as a reclaim pass does for a Storage
+/// Server demand: parked storage first, then the tails past every running request's pages,
+/// whose cached blocks no request holds are stored to the host first (the host tier, or a
+/// switch-time host region the epoch attaches) and released with the tail, and then, while the
+/// tail still holds too little, the tails running requests hold: their blocks are stored to the
+/// host under the pass's host reservation and the requests give way (`BoundMode::Reclaim`)
+/// through the same event-driven wait a Storage Server demand uses (no deadline; waiting only on
+/// the releases the pass issued). This is the hand over of a request within one epoch: a request
+/// that gave way is admitted again from its host copy once the update ends and the KV cache grows
+/// back. The pass then lifts the bounds it set, as a lifted Storage Server demand does, and
+/// reports nothing to the Storage Server, which asked for nothing. A pass that frees nothing more
+/// ends [`Reclaimed::Exhausted`].
+///
+/// # Errors
+///
+/// A host that cannot keep the blocks of the smallest releasable tail, with the additional host
+/// bytes it needs, or a failed release.
+pub(crate) fn reclaim_own(
+    schedulers: &[Sender<Message>],
+    head: &StorageClient,
+    binding: &WeightBinding,
+    (switch_host, config): (&Mutex<ReclaimState>, &EngineConfig),
+    (gpu, bytes): ([u8; 16], u64),
+) -> Result<Reclaimed> {
+    let _worker_guard = lock(switch_host).enter_worker();
+    let start_lift_epoch = lock(switch_host).enter_direct_reclaim(gpu);
+    let mut bounded = Vec::new();
+    let reclaimed = (|| {
+        let Some(regions) = matching_regions(head, binding, gpu)? else {
+            return Ok(Reclaimed::Exhausted);
+        };
+        bounded.extend(regions.iter().map(|&(_, number, _, _, _)| number));
+        let outcome = reclaim_claimed_regions(
+            schedulers,
+            head,
+            binding,
+            (switch_host, config),
+            (gpu, bytes, start_lift_epoch, None),
+            true,
+            regions,
+        )?;
+        Ok(outcome.map_or(Reclaimed::Freed { bytes: 0 }, |(reclaimed, _)| reclaimed))
+    })();
+    // The tail is released: the bounds that held the regions to it end, so the schedulers
+    // admit within what is left and the requests that gave way wait for room there.
+    for number in bounded {
+        for inbox in schedulers {
+            let _ = inbox.send(Message::LiftBound(Some(number)));
+        }
+    }
+    lock(switch_host).clear_foreign_gpu(gpu, start_lift_epoch);
+    reclaimed
+}
+
+/// The KV regions of this epoch's session that place pages on `gpu`, with their numbers, groups,
+/// unit bytes on `gpu` and the GPUs they touch; `None` when the epoch serves nothing on `gpu`.
+fn matching_regions(
+    head: &StorageClient,
+    binding: &WeightBinding,
+    gpu: [u8; 16],
+) -> Result<Option<Vec<MatchingRegion>>> {
+    let mut touches_gpu = false;
+    let mut saw_kv_region = false;
+    let mut matching_regions = Vec::new();
+    {
+        let (open, opened) = epoch::session(head)?;
+        for index in epoch::kv_regions(&open) {
+            let (Some(stated), Some(&(number, _))) =
+                (open.regions.get(index), opened.regions.get(index))
+            else {
+                continue;
+            };
+            saw_kv_region = true;
+            let groups = epoch::groups_of(&open, index);
+            let rooms = binding.device_rooms(&groups, number)?;
+            let unit_bytes = if rooms.is_empty() {
+                touches_gpu = true;
+                stated.part_bytes
+            } else {
+                let Some(&(_, _, ub)) = rooms.iter().find(|(uuid, _, _)| *uuid == gpu) else {
+                    continue;
+                };
+                touches_gpu = true;
+                ub
+            };
+            let touched_gpus: Vec<[u8; 16]> = rooms.iter().map(|(uuid, _, _)| *uuid).collect();
+            matching_regions.push((index, number, groups, unit_bytes, touched_gpus));
+        }
+    }
+    if !saw_kv_region {
+        touches_gpu = binding.serves_gpu_or_rankless(gpu);
+    }
+    Ok(touches_gpu.then_some(matching_regions))
 }
 
 /// Releases region ownership before reporting to storage. The server can issue another
@@ -594,8 +676,7 @@ fn finish_pass(
     let (reported_peers, interrupted) = {
         let mut state = lock(switch_host);
         if let Some(gid) = active_group {
-            let interrupted = state.is_group_cancelled(gid);
-            (state.finish_group(gid), interrupted)
+            state.finish_group(gid)
         } else if state.is_reclaim_cancelled(gpu, start_lift_epoch) {
             (Vec::new(), true)
         } else {
@@ -688,6 +769,7 @@ fn reclaim_claimed_regions(
     binding: &WeightBinding,
     (switch_host, config): (&Mutex<ReclaimState>, &EngineConfig),
     (gpu, bytes, start_lift_epoch, active_group): ([u8; 16], u64, u64, Option<u64>),
+    own: bool,
     matching_regions: Vec<MatchingRegion>,
 ) -> Result<Option<ReclaimOutcome>> {
     let is_cancelled = || {
@@ -866,6 +948,7 @@ fn reclaim_claimed_regions(
         schedulers,
         head,
         binding,
+        cache: binding.cache_layout(),
         switch_host,
         config,
         gpu,
@@ -877,10 +960,14 @@ fn reclaim_claimed_regions(
     };
 
     let mut freed_bytes: u64 = pre_slab_freed;
+    // Candidates whose running requests hold a releasable tail: collected only when `own` is set
+    // (`reclaim_own`, making room for this epoch's own generation/sanitizer), whose Stage 2 has
+    // those requests give way to the host.
+    let mut pinned: Vec<ReclaimCandidate> = Vec::new();
     // Whether a later pass may still free a tail without waiting for any request: a retained
     // (`kv_ro`) region of this pass kept a tail its running requests do not hold. Running requests
-    // never give way to a demand that reaches this pass, so what only they hold is not a reason to
-    // keep the demand waiting.
+    // never give way to a Storage Server `Event::Reclaim`, so what only they hold is not a reason
+    // to keep the demand waiting.
     let mut releasable_later = false;
     let mut any_unshared = false;
     let has_unshared_tail = |table: &[(storage::Segment, u32, u32)], retained: bool| -> bool {
@@ -947,9 +1034,24 @@ fn reclaim_claimed_regions(
 
         let dual_info = match return_peer_borrowed_segments(&release_ctx, &mut candidate)? {
             PeerReturn::Ready(info) => info,
-            // The peer subregion's running requests hold the handles this tail lent it: nothing
-            // of the tail is releasable without them, in this pass or a later one.
-            PeerReturn::Held | PeerReturn::HeldWritable => {
+            // For `own` (`reclaim_own`), a retained borrowing peer that still holds borrowed
+            // handles defers to Stage 2 so running requests can give way; for `Event::Reclaim`
+            // (`!own`), nothing of the tail is releasable without them.
+            PeerReturn::Held => {
+                if had_retained {
+                    retained_unpinned_remaining = retained_unpinned_remaining.saturating_sub(1);
+                    if !own {
+                        retained_releasable = retained_releasable.saturating_sub(1);
+                    }
+                }
+                if own {
+                    pinned.push(candidate);
+                }
+                continue;
+            }
+            // The writable peer subregion's running requests hold the handles this tail lent it:
+            // `NoStarveWriteArena` forbids starving `kv_rw`.
+            PeerReturn::HeldWritable => {
                 if had_retained {
                     retained_unpinned_remaining = retained_unpinned_remaining.saturating_sub(1);
                     retained_releasable = retained_releasable.saturating_sub(1);
@@ -1031,6 +1133,7 @@ fn reclaim_claimed_regions(
                         candidate.scheduler,
                         candidate.number,
                         partial_kept,
+                        std::sync::Arc::from([]),
                         Reservations::default(),
                     )?;
                     match outcome {
@@ -1164,8 +1267,8 @@ fn reclaim_claimed_regions(
                         let Some(SavedTail {
                             first: pos,
                             kept: unpinned_kept,
+                            blocks,
                             reservations,
-                            ..
                         }) = offload_tail_unheld(
                             &release_ctx,
                             inbox,
@@ -1187,6 +1290,7 @@ fn reclaim_claimed_regions(
                             candidate.scheduler,
                             candidate.number,
                             unpinned_kept,
+                            blocks,
                             reservations.reservations(),
                         )?;
                         // The bound replied: its stores ended, and so do the tail's reservations.
@@ -1260,7 +1364,26 @@ fn reclaim_claimed_regions(
                     retained_releasable = retained_releasable.saturating_sub(1);
                 }
             }
-            if retained_releasable > 0 {
+            if own {
+                if let Some((_, exact_kept)) = tail_plan(
+                    &candidate.table,
+                    region_shared,
+                    candidate.reserved,
+                    candidate.unit_bytes,
+                    bytes.saturating_sub(freed_bytes),
+                ) {
+                    let exact_kept_bytes =
+                        u64::from(exact_kept).saturating_mul(candidate.part_bytes.max(1));
+                    if hlse_core::buffer_pool::allows_switch_reclaim_bound(
+                        candidate.retained,
+                        retained_releasable > 0,
+                        running_reach_bytes,
+                        exact_kept_bytes,
+                    ) {
+                        pinned.push(candidate);
+                    }
+                }
+            } else if retained_releasable > 0 {
                 releasable_later = true;
             }
             continue;
@@ -1281,8 +1404,8 @@ fn reclaim_claimed_regions(
         let Some(SavedTail {
             first,
             kept,
+            blocks,
             reservations,
-            ..
         }) = offload_tail_unheld(
             &release_ctx,
             inbox,
@@ -1304,6 +1427,7 @@ fn reclaim_claimed_regions(
             candidate.scheduler,
             candidate.number,
             kept,
+            blocks,
             reservations.reservations(),
         )?;
         // The bound replied: its stores ended, and so do the tail's reservations.
@@ -1345,15 +1469,31 @@ fn reclaim_claimed_regions(
                     }
                 }
                 // Pages still lie past the bound: running requests own them, map cached
-                // blocks there, or an import still reads them. Running requests keep theirs;
-                // what else holds them (an import reading a lend) lets them go by itself.
-                let held_past = reach > kept;
-                if requests > 0 {
-                    if retained_releasable > 0 {
-                        releasable_later = true;
+                // blocks there, or an import still reads them. For `own`, running requests give
+                // way in Stage 2; for `Event::Reclaim`, running requests keep theirs while
+                // non-request holders (e.g. an import reading a lend) let them go by themselves.
+                if own {
+                    let allows_wait = requests > 0
+                        && bytes > freed_bytes
+                        && !candidate.left()
+                        && hlse_core::buffer_pool::allows_switch_reclaim_bound(
+                            candidate.retained,
+                            retained_releasable > 0,
+                            u64::from(reach).saturating_mul(candidate.part_bytes.max(1)),
+                            kept_bytes,
+                        );
+                    if allows_wait {
+                        pinned.push(candidate);
                     }
-                } else if held_past {
-                    tally.held_past = true;
+                } else {
+                    let held_past = reach > kept;
+                    if requests > 0 {
+                        if retained_releasable > 0 {
+                            releasable_later = true;
+                        }
+                    } else if held_past {
+                        tally.held_past = true;
+                    }
                 }
                 continue;
             }
@@ -1380,16 +1520,334 @@ fn reclaim_claimed_regions(
         }
     }
 
+    // Stage 2 runs only for the epoch's own generation/sanitizer (`own`, via `reclaim_own`):
+    // within one epoch there is no successor to hand running requests to, so the tails covering
+    // the remaining deficit preserve their holders' blocks on the host and let those requests give
+    // way until the update ends. Storage Server `Event::Reclaim` (`!own`) leaves running requests
+    // untouched; epoch updates hand them over via `operations::handover`.
+    if own && !is_cancelled() && freed_bytes < bytes && !pinned.is_empty() {
+        /// A yielding bound under way: its candidate, the first segment and units it keeps, the
+        /// peer of a dual region, its reply, the reservations its stores take, which end once the
+        /// bound replied or was lifted, the published blocks past it, and whether it yields.
+        type BoundEntry<'r> = (
+            ReclaimCandidate,
+            usize,
+            u32,
+            Option<u8>,
+            crossbeam_channel::Receiver<Bounded>,
+            host::HostReservations<'r>,
+            std::sync::Arc<[storage::Key]>,
+            bool,
+        );
+
+        /// RAII guard lifting `Message::Bound` for every still-waiting candidate on any exit path
+        /// (cancellation, error `?`, disconnected reply, or normal exit); the reservations of a
+        /// lifted bound end after its lift was sent.
+        struct BoundWaiters<'a> {
+            schedulers: &'a [Sender<Message>],
+            entries: Vec<BoundEntry<'a>>,
+        }
+
+        impl Drop for BoundWaiters<'_> {
+            fn drop(&mut self) {
+                for (c, ..) in &self.entries {
+                    if let Some(inbox) = self.schedulers.get(c.scheduler) {
+                        let _ = inbox.send(Message::LiftBound(Some(c.number)));
+                    }
+                }
+            }
+        }
+
+        /// RAII guard unregistering a Stage-2 `ReclaimState::cancel_waiters` entry on every
+        /// exit path, including `?` errors and disconnected scheduler channels.
+        struct CancelRegistration<'a> {
+            switch_host: &'a Mutex<ReclaimState>,
+            waiter_id: u64,
+        }
+
+        impl Drop for CancelRegistration<'_> {
+            fn drop(&mut self) {
+                lock(self.switch_host).unregister_cancel_waiter(self.waiter_id);
+            }
+        }
+
+        let mut waiting = BoundWaiters {
+            schedulers,
+            entries: Vec::with_capacity(pinned.len()),
+        };
+        let mut promised = 0u64;
+        for mut candidate in pinned {
+            if is_cancelled() {
+                return Ok(None);
+            }
+            let remaining = bytes.saturating_sub(freed_bytes).saturating_sub(promised);
+            if remaining == 0 {
+                break;
+            }
+            let region_shared = if candidate.retained {
+                &shared_segments
+            } else {
+                &empty_shared
+            };
+            let inbox = schedulers
+                .get(candidate.scheduler)
+                .ok_or_else(|| stopped(candidate.scheduler))?;
+            let dual_info = match return_peer_borrowed_segments(&release_ctx, &mut candidate)? {
+                PeerReturn::Ready(info) => info,
+                PeerReturn::Held | PeerReturn::HeldWritable => continue,
+                PeerReturn::Cancelled => return Ok(None),
+            };
+            let dual_peer = dual_info.as_ref().map(|info| info.peer_region);
+            if let Some(info) = dual_info {
+                let parked_released = release_parked_owned_tail(
+                    &release_ctx,
+                    inbox,
+                    &mut candidate,
+                    info,
+                    region_shared,
+                    remaining,
+                    &mut tally,
+                )?;
+                freed_bytes = freed_bytes.saturating_add(parked_released);
+            }
+            let remaining = bytes.saturating_sub(freed_bytes).saturating_sub(promised);
+            if remaining == 0 {
+                break;
+            }
+            let Some((first, kept)) = tail_plan(
+                &candidate.table,
+                region_shared,
+                candidate.reserved,
+                candidate.unit_bytes,
+                remaining,
+            ) else {
+                continue;
+            };
+            let tail = inspect_candidate_tail(inbox, &candidate, kept)?;
+            let running_reach_bytes = tail.as_ref().map_or(0, |state| {
+                u64::from(state.running_reach).saturating_mul(candidate.part_bytes.max(1))
+            });
+            let kept_bytes = u64::from(kept).saturating_mul(candidate.part_bytes.max(1));
+            if !hlse_core::buffer_pool::allows_switch_reclaim_bound(
+                candidate.retained,
+                retained_releasable > 0,
+                running_reach_bytes,
+                kept_bytes,
+            ) {
+                continue;
+            }
+            let Some(SavedTail {
+                first,
+                kept,
+                blocks,
+                reservations,
+            }) = offload_tail_unheld(
+                &release_ctx,
+                inbox,
+                &candidate,
+                (first, kept),
+                tail.as_ref(),
+                &mut tally,
+            )?
+            else {
+                continue;
+            };
+            // The running requests that hold the blocks past the bound give way once the host
+            // keeps them, their stores taking the units the tail reserved; the scheduler learns
+            // which they are from the blocks themselves (read-only published blocks carry no
+            // `OwnerLedger` owner, so `past_running` is 0 even when running requests hold them).
+            let yields =
+                tail.as_ref().is_some_and(|state| state.past_running > 0) || !blocks.is_empty();
+            for &(_, _, units) in &candidate.table[first..] {
+                promised =
+                    promised.saturating_add(u64::from(units).saturating_mul(candidate.unit_bytes));
+            }
+            let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+            inbox
+                .send(Message::Bound(
+                    candidate.number,
+                    kept,
+                    None,
+                    BoundMode::Reclaim {
+                        tail: std::sync::Arc::clone(&blocks),
+                        yields,
+                        reservations: reservations.reservations(),
+                    },
+                    reply_tx,
+                ))
+                .map_err(|_| stopped(candidate.scheduler))?;
+            waiting.entries.push((
+                candidate,
+                first,
+                kept,
+                dual_peer,
+                reply_rx,
+                reservations,
+                blocks,
+                yields,
+            ));
+        }
+
+        if !waiting.entries.is_empty() && freed_bytes < bytes {
+            let Some((waiter_id, cancel_rx)) =
+                lock(switch_host).register_cancel_waiter(gpu, start_lift_epoch, active_group)
+            else {
+                return Ok(None);
+            };
+            let _cancel_guard = CancelRegistration {
+                switch_host,
+                waiter_id,
+            };
+            let mut cancelled = false;
+            while !waiting.entries.is_empty() && freed_bytes < bytes {
+                let chosen = {
+                    let mut select = Select::new();
+                    let cancel_idx = select.recv(&cancel_rx);
+                    for (_, _, _, _, rx, _, _, _) in &waiting.entries {
+                        select.recv(rx);
+                    }
+                    let oper = select.select();
+                    let idx = oper.index();
+                    if idx == cancel_idx {
+                        let _ = oper.recv(&cancel_rx);
+                        None
+                    } else {
+                        let pos = idx - 1;
+                        let outcome = oper.recv(&waiting.entries[pos].4).ok();
+                        Some((pos, outcome))
+                    }
+                };
+                let Some((pos, outcome)) = chosen else {
+                    cancelled = true;
+                    break;
+                };
+                // The bound replied: its stores ended, and its reservations end with this entry,
+                // unless it found them short and is bound again with renewed ones.
+                let (mut candidate, first, kept, dual_peer, _, mut reservations, blocks, yields) =
+                    waiting.entries.remove(pos);
+                let inbox = schedulers
+                    .get(candidate.scheduler)
+                    .ok_or_else(|| stopped(candidate.scheduler))?;
+                match outcome {
+                    Some(Bounded::Reached(reached_units)) => {
+                        let bounded = epoch::bounded_mapped_segments(
+                            &candidate.table,
+                            candidate.reserved,
+                            reached_units,
+                        );
+                        let release_from = first.max(bounded as usize);
+                        if release_from < candidate.table.len() {
+                            let released = release_region_tail(
+                                &release_ctx,
+                                inbox,
+                                &mut candidate,
+                                (release_from, bounded),
+                                dual_peer,
+                                "wait",
+                                &mut tally,
+                            )?;
+                            freed_bytes = freed_bytes.saturating_add(released);
+                        }
+                    }
+                    None => return Err(stopped(candidate.scheduler)),
+                    Some(Bounded::Held { units, reach, .. }) => {
+                        if let Some((pos, bounded)) =
+                            partial_release_from(inbox, &candidate, kept, units, reach)?
+                        {
+                            let released = release_region_tail(
+                                &release_ctx,
+                                inbox,
+                                &mut candidate,
+                                (pos, bounded),
+                                dual_peer,
+                                "wait_partial",
+                                &mut tally,
+                            )?;
+                            freed_bytes = freed_bytes.saturating_add(released);
+                        }
+                    }
+                    Some(Bounded::Ended(_)) => {
+                        cancelled = true;
+                        break;
+                    }
+                    Some(Bounded::Unkept { requests, failure }) => {
+                        anyhow::bail!(
+                            "the host could not preserve the KV of {requests} requests blocking \
+                             region {}: {failure}",
+                            candidate.number
+                        );
+                    }
+                    Some(Bounded::Short { needs }) => {
+                        // The bound preempted nothing and stored nothing: its stores need more
+                        // units than the tail's reservations hold. Reserve exactly what they need
+                        // and bound again, or leave the tail with the host bytes it lacks.
+                        match host::renew_switch_host(&release_ctx, &mut reservations, &needs)? {
+                            Ok(()) => {
+                                let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+                                inbox
+                                    .send(Message::Bound(
+                                        candidate.number,
+                                        kept,
+                                        None,
+                                        BoundMode::Reclaim {
+                                            tail: std::sync::Arc::clone(&blocks),
+                                            yields,
+                                            reservations: reservations.reservations(),
+                                        },
+                                        reply_tx,
+                                    ))
+                                    .map_err(|_| stopped(candidate.scheduler))?;
+                                waiting.entries.push((
+                                    candidate,
+                                    first,
+                                    kept,
+                                    dual_peer,
+                                    reply_rx,
+                                    reservations,
+                                    blocks,
+                                    yields,
+                                ));
+                            }
+                            Err(missing) => {
+                                tracing::info!(
+                                    gpu = %platform::DeviceUuid(release_ctx.gpu),
+                                    region = candidate.number,
+                                    ?needs,
+                                    missing,
+                                    "the host cannot hold the units a yielding bound's stores need"
+                                );
+                                tally.host_shortfall = Some(
+                                    tally
+                                        .host_shortfall
+                                        .map_or(missing, |prior| prior.min(missing)),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            drop(_cancel_guard);
+            drop(waiting);
+            if cancelled || is_cancelled() {
+                return Ok(None);
+            }
+        }
+    }
+
     if is_cancelled() {
         return Ok(None);
     }
     // A pass that freed nothing ends exhausted unless a later pass can free something without
-    // any request giving way: a retained region kept a tail its running requests do not hold, a
-    // tail was left because its peer subregion maps it, or a bound was held by pages something
-    // other than a running request keeps. Memory only running requests hold is not given to such
-    // a demand, which the Storage Server then refuses with the exact shortfall instead of asking
-    // again.
-    let held_now = (releasable_later && any_unshared) || tally.borrowed || tally.held_past;
+    // any request giving way (for `Event::Reclaim`): a retained region kept a tail its running
+    // requests do not hold, a tail was left because its peer subregion maps it, or a bound was
+    // held by pages something other than a running request keeps. For the epoch's own generation
+    // (`own`), running requests already gave way in Stage 2 and no later pass is asked, so only a
+    // peer-borrowed tail keeps the pass non-exhausted.
+    let held_now = if own {
+        tally.borrowed
+    } else {
+        (releasable_later && any_unshared) || tally.borrowed || tally.held_past
+    };
     if freed_bytes == 0
         && let Some(missing) = tally.host_shortfall
     {

@@ -3647,7 +3647,7 @@ fn kv_rank(side: u8, rank: u64, ranks: u64, per_page: u64, e4m3: bool) -> Vec<St
                     .collect(),
                 false => Vec::new(),
             };
-            let held = pages::Held {
+            let held = pages::PartEntries {
                 extent: 4096,
                 first: 0,
                 entries: TOKENS,
@@ -3691,10 +3691,16 @@ fn kv_request(from: (u64, u64, bool), to: (u64, u64, bool)) -> Request {
     }
 }
 
-/// The logical elements an epoch's fields hold, as their canonical forms
-/// read them (an E4M3 page's decoded values), by tensor and index.
+/// The logical elements an epoch's fields hold as loading writes them, as
+/// their canonical forms read them (an E4M3 page's decoded values), by
+/// tensor and index.
 fn held_values(epoch: &Epoch) -> BTreeMap<(String, Vec<u64>), Vec<u8>> {
-    let images = image(epoch);
+    held_values_in(epoch, &image(epoch))
+}
+
+/// The logical elements an epoch's fields hold in the storages `images`, as
+/// their canonical forms read them, by tensor and index.
+fn held_values_in(epoch: &Epoch, images: &[Vec<Vec<u8>>]) -> BTreeMap<(String, Vec<u64>), Vec<u8>> {
     let mut values = BTreeMap::new();
     for (rank, held) in epoch.ranks.iter().enumerate() {
         for (storage, held) in held.storages.iter().enumerate() {
@@ -3830,9 +3836,10 @@ fn bfloat16_pages_quantize_into_e4m3_pages_by_their_page_scale() {
 }
 
 /// E4M3 pages become bfloat16 pages holding their decoded values, and E4M3
-/// pages of another page size or layout holding those values quantized
-/// anew over their own pages; E4M3 pages of the same layout copy their
-/// bytes, scales included, as they are.
+/// pages that gather tokens or heads of several source pages (a larger page
+/// size, fewer tensor-parallel ranks) hold those values quantized anew over
+/// their own pages; E4M3 pages of the same layout copy their bytes, scales
+/// included, as they are.
 #[test]
 fn e4m3_pages_convert_through_their_decoded_values() {
     let request = kv_request((1, 16, true), (2, 64, false));
@@ -3858,6 +3865,124 @@ fn e4m3_pages_convert_through_their_decoded_values() {
                 applied[rank][plane][bytes.clone()],
                 source[rank][plane][bytes]
             );
+        }
+    }
+}
+
+/// Every logical element the E4M3 page fields of an epoch hold in the
+/// storages `images`, by tensor and index: its stored E4M3 byte and the
+/// four bytes of the scale of the page holding it.
+fn e4m3_held(
+    epoch: &Epoch,
+    images: &[Vec<Vec<u8>>],
+) -> BTreeMap<(String, Vec<u64>), (u8, [u8; 4])> {
+    let mut held = BTreeMap::new();
+    for (rank, storages) in epoch.ranks.iter().enumerate() {
+        for (storage, stored) in storages.storages.iter().enumerate() {
+            for field in &stored.layout.fields {
+                let Encoding::Encoded {
+                    name,
+                    canonical: Some(canonical),
+                    ..
+                } = &field.encoding
+                else {
+                    continue;
+                };
+                assert_eq!(name, pages::E4M3_PAGES);
+                let per_page =
+                    serde_json::from_value::<pages::PageScale>(canonical.parameters.clone())
+                        .unwrap()
+                        .entries;
+                let values: u64 = canonical.shape.iter().product();
+                let bytes = &images[rank][storage];
+                let mut index = vec![0_u64; canonical.shape.len()];
+                for flat in 0..values {
+                    let logical: Option<Vec<u64>> = index
+                        .iter()
+                        .enumerate()
+                        .map(|(dim, local)| {
+                            canonical.logical.segments[dim].iter().find_map(|segment| {
+                                segment
+                                    .locals()
+                                    .contains(local)
+                                    .then(|| segment.span.index(local - segment.local))
+                            })
+                        })
+                        .collect();
+                    if let Some(logical) = logical {
+                        // The values are row-major, one byte an element; the
+                        // scales follow them, one a page.
+                        let byte = bytes[(field.offset + flat) as usize];
+                        let at = (field.offset + values + 4 * (index[0] / per_page)) as usize;
+                        let scale: [u8; 4] = bytes[at..at + 4].try_into().unwrap();
+                        let previous = held.insert((field.tensor.clone(), logical), (byte, scale));
+                        assert!(
+                            previous.is_none_or(|previous| previous == (byte, scale)),
+                            "replicas of {} hold other bytes",
+                            field.tensor
+                        );
+                    }
+                    for dim in (0..index.len()).rev() {
+                        index[dim] += 1;
+                        if index[dim] < canonical.shape[dim] {
+                            break;
+                        }
+                        index[dim] = 0;
+                    }
+                }
+            }
+        }
+    }
+    held
+}
+
+/// E4M3 pages cut from pages of the source (a smaller page size, more
+/// tensor-parallel ranks splitting or replicating the heads, both, or
+/// neither) are plain copies, the last page of each partial: no conversion
+/// runs, and every token and head a target page holds has the source's E4M3
+/// byte under the scale of the source page holding it, so the target's
+/// pages decode to the source's values bit for bit.
+#[test]
+fn e4m3_pages_cut_from_one_source_page_copy_its_bytes_and_scale() {
+    for (from, to) in [
+        ((1, 64), (1, 32)),
+        ((1, 64), (2, 64)),
+        ((1, 64), (2, 32)),
+        ((2, 32), (4, 16)),
+        ((4, 64), (8, 16)),
+        ((2, 32), (2, 32)),
+    ] {
+        let request = kv_request((from.0, from.1, true), (to.0, to.1, true));
+        let manifest = Manifest::compute(&request).unwrap();
+        assert!(manifest.missing.is_empty(), "{from:?} into {to:?}");
+        assert!(
+            manifest.stagings.is_empty()
+                && manifest.encodes.is_empty()
+                && manifest.decodes.is_empty(),
+            "{from:?} into {to:?} converts"
+        );
+
+        let source = image(&request.source);
+        let applied = apply(&request, &manifest);
+        let lent = e4m3_held(&request.source, &source);
+        let copied = e4m3_held(&request.target, &applied);
+        // The target ranks together hold every token of every head of both
+        // planes, replicas of a head holding the same bytes.
+        assert_eq!(
+            copied.len() as u64,
+            2 * TOKENS * KV_HEADS * HEAD_DIM,
+            "{from:?} into {to:?}"
+        );
+        for (element, bytes) in &copied {
+            assert_eq!(
+                Some(bytes),
+                lent.get(element),
+                "{from:?} into {to:?}: {element:?}"
+            );
+        }
+        let decoded = held_values(&request.source);
+        for (element, value) in held_values_in(&request.target, &applied) {
+            assert_eq!(Some(&value), decoded.get(&element), "{from:?} into {to:?}");
         }
     }
 }

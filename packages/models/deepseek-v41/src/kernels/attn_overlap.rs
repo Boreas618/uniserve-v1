@@ -177,7 +177,7 @@ pub fn start_compress(a: AttnOverlapCompressArgs<'_>) -> Result<Option<Started<'
 }
 
 /// The arguments of [`start_select_topk_full_blkmax`].
-pub struct AttnOverlapSelectTopkFullBlkmaxArgs<'a> {
+pub struct AttnOverlapSelectTopkFullBlockMaxArgs<'a> {
     pub scores: &'a Tensor,
     pub blk_max: &'a Tensor,
     pub slots: &'a Tensor,
@@ -194,7 +194,7 @@ pub struct AttnOverlapSelectTopkFullBlkmaxArgs<'a> {
 
 /// Starts the non-TMEM block-max full top-k selector beside the forward. `None` for no queries.
 pub fn start_select_topk_full_blkmax(
-    a: AttnOverlapSelectTopkFullBlkmaxArgs<'_>,
+    a: AttnOverlapSelectTopkFullBlockMaxArgs<'_>,
 ) -> Result<Option<Started<'_>>> {
     if a.q_count == 0 {
         return Ok(None);
@@ -286,7 +286,7 @@ pub fn start_select_topk_candidates(
 }
 
 /// The arguments of [`start_select_candidate_blocks_blkmax`].
-pub struct AttnOverlapSelectCandidateBlocksBlkmaxArgs<'a> {
+pub struct AttnOverlapSelectCandidateBlocksBlockMaxArgs<'a> {
     pub blk_max: &'a Tensor,
     pub slots: &'a Tensor,
     pub positions: &'a Tensor,
@@ -304,7 +304,7 @@ pub struct AttnOverlapSelectCandidateBlocksBlkmaxArgs<'a> {
 /// Starts the non-TMEM layer-20 candidate block selector beside the forward. `None` for no
 /// queries.
 pub fn start_select_candidate_blocks_blkmax(
-    a: AttnOverlapSelectCandidateBlocksBlkmaxArgs<'_>,
+    a: AttnOverlapSelectCandidateBlocksBlockMaxArgs<'_>,
 ) -> Result<Option<Started<'_>>> {
     if a.q_count == 0 {
         return Ok(None);

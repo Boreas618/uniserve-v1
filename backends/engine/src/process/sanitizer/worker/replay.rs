@@ -33,7 +33,8 @@ use super::super::numeric_gate::{
 use super::super::poison::{POISON_WORD, PoisonLayout, PoisonTampering, verify_poison_slice};
 use super::super::progress::Watch;
 use super::super::replay::{
-    CalibratedPlan, ReplayBatch, ReplayPlan, ReplayShape, ReplayStep, StepOutputs, SuiteOutputs,
+    CalibratedPlan, ReplayBatch, ReplayPlan, ReplayShape, ReplayStep, RowPlace, StepOutputs,
+    SuiteOutputs,
 };
 use super::candidate::Candidate;
 use super::rank::{GoldenRank, PinnedReadback, reset_region, spawn_rank};
@@ -111,9 +112,10 @@ fn peer_asks(parts: &[HostOverlapReport]) -> Vec<PeerAsk> {
 
 /// How one sanitizer GPU step is launched, decided once for all ranks of every host.
 enum HostDispatchOutcome {
-    /// No live serving route shares a GPU with the sanitizer on any host (idle or offloaded
-    /// GPUs): no serving step exists to order the step against, so each rank launches on its own
-    /// thread under the step's host-shared hold.
+    /// No live serving route shares a GPU with the sanitizer on any host (e.g., an epoch target
+    /// placed on non-overlapping GPUs or post-commit mid-switch handoff): no serving step exists
+    /// to order the step against, so each rank launches on its own thread under the step's
+    /// host-shared hold.
     Direct {
         actions: Vec<Option<SanitizerSlotAction>>,
         hold: Option<Arc<StepHold>>,
@@ -782,70 +784,139 @@ fn capture_shadow_buckets(
 
     let cancel = peers.cancel_signal();
     let mut candidate_iter = candidates.map(|slice| slice.iter_mut());
-    let per_rank: Vec<BTreeSet<usize>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = ranks
-            .iter_mut()
+    let targets: Vec<_> = ranks
+        .iter_mut()
+        .map(
+            |rank| match candidate_iter.as_mut().and_then(Iterator::next) {
+                Some(candidate) => {
+                    let kernels = Arc::clone(&candidate.kernels);
+                    match candidate.replacement.as_ref() {
+                        Some((_, runner, _, _)) => (Arc::clone(runner), kernels),
+                        None => (Arc::clone(&rank.runner), kernels),
+                    }
+                }
+                None => (Arc::clone(&rank.runner), Arc::clone(&rank.kernels)),
+            },
+        )
+        .collect();
+
+    // Phase 1: plan every uncached bucket across all local ranks before any rank opens a stream
+    // capture. Kernel `hlse_plan` entries call `cudaFuncSetAttribute`, which acquires a
+    // process-wide CUDA driver lock that deadlocks against an open stream capture on another
+    // thread in the same process.
+    let planned_per_rank: Vec<(BTreeSet<usize>, Vec<usize>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = targets
+            .iter()
             .enumerate()
-            .map(|(index, rank)| {
-                let candidate = candidate_iter.as_mut().and_then(Iterator::next);
+            .map(|(index, (runner_arc, kernels))| {
+                let runner_arc = Arc::clone(runner_arc);
+                let kernels = Arc::clone(kernels);
                 let wanted = &wanted;
                 let cancel = Arc::clone(cancel);
                 spawn_rank(scope, index, move || {
-                    let (runner_arc, kernels) = match candidate {
-                        Some(candidate) => {
-                            let kernels = Arc::clone(&candidate.kernels);
-                            match candidate.replacement.as_ref() {
-                                Some((_, runner, _, _)) => (Arc::clone(runner), kernels),
-                                None => (Arc::clone(&rank.runner), kernels),
-                            }
-                        }
-                        None => (Arc::clone(&rank.runner), Arc::clone(&rank.kernels)),
-                    };
                     let runner = service::lock(&runner_arc);
                     let graphs = Forward::graphs(&*runner);
-                    let mut captured = BTreeSet::new();
+                    let mut cached = BTreeSet::new();
+                    let mut planned = Vec::new();
                     for &bucket_idx in wanted {
                         if cancel.is_cancelled() {
                             break;
                         }
                         let bucket = &plan.buckets[bucket_idx];
                         if graphs.has_shadow_graph(bucket, kernels.number()) {
-                            captured.insert(bucket_idx);
+                            cached.insert(bucket_idx);
                             continue;
                         }
-                        // The capture records the native calls' launches, not their host work:
-                        // the bucket is planned first, as a serving bucket is before its capture.
-                        let captured_bucket = graphs
-                            .plan_shadow_bucket(&*runner, bucket, &kernels, || {
-                                runner.shadow_forward(bucket).map(drop)
-                            })
-                            .and_then(|_| {
-                                graphs.capture_shadow_bucket(
-                                    &*runner,
-                                    bucket,
-                                    Arc::clone(&kernels),
-                                    |block| runner.idle_inputs(bucket, block),
-                                    || runner.shadow_forward(bucket),
-                                )
-                            });
-                        match captured_bucket {
-                            Ok(()) => {
-                                captured.insert(bucket_idx);
-                            }
+                        match graphs.plan_shadow_bucket(&*runner, bucket, &kernels, || {
+                            runner.shadow_forward(bucket).map(drop)
+                        }) {
+                            Ok(_) => planned.push(bucket_idx),
                             Err(error) => {
                                 tracing::info!(
                                     rank = index,
                                     %bucket,
                                     generation = kernels.number(),
                                     %error,
-                                    "sanitizer bucket graph capture skipped; using eager replay"
+                                    "sanitizer bucket graph planning skipped; using eager replay"
                                 );
                             }
                         }
                     }
-                    captured
+                    (cached, planned)
                 })
             })
+            .collect();
+        handles
+            .into_iter()
+            .enumerate()
+            .map(|(index, spawned)| {
+                let handle = spawned
+                    .with_context(|| format!("starting sanitizer rank {index}'s plan thread"))?;
+                handle
+                    .join()
+                    .map_err(|_| anyhow!("a sanitizer rank's graph planning panicked"))
+            })
+            .collect::<Result<Vec<_>>>()
+    })?;
+    peers
+        .check_cancelled()
+        .map_err(|failure| anyhow!(failure.reason))?;
+
+    // Only capture buckets that every local rank either already cached or planned cleanly.
+    let mut local_ready: BTreeSet<usize> = wanted.iter().copied().collect();
+    for (cached, planned) in &planned_per_rank {
+        local_ready.retain(|idx| cached.contains(idx) || planned.contains(idx));
+    }
+
+    // Phase 2: now that all local ranks have completed `hlse_plan`, capture and instantiate the
+    // planned buckets in parallel.
+    let per_rank: Vec<BTreeSet<usize>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = targets
+            .iter()
+            .zip(planned_per_rank)
+            .enumerate()
+            .map(
+                |(index, ((runner_arc, kernels), (mut captured, planned)))| {
+                    let runner_arc = Arc::clone(runner_arc);
+                    let kernels = Arc::clone(kernels);
+                    let local_ready = &local_ready;
+                    let cancel = Arc::clone(cancel);
+                    spawn_rank(scope, index, move || {
+                        let runner = service::lock(&runner_arc);
+                        let graphs = Forward::graphs(&*runner);
+                        for bucket_idx in planned {
+                            if cancel.is_cancelled() {
+                                break;
+                            }
+                            if !local_ready.contains(&bucket_idx) {
+                                continue;
+                            }
+                            let bucket = &plan.buckets[bucket_idx];
+                            match graphs.capture_shadow_bucket(
+                                &*runner,
+                                bucket,
+                                Arc::clone(&kernels),
+                                |block| runner.idle_inputs(bucket, block),
+                                || runner.shadow_forward(bucket),
+                            ) {
+                                Ok(()) => {
+                                    captured.insert(bucket_idx);
+                                }
+                                Err(error) => {
+                                    tracing::info!(
+                                        rank = index,
+                                        %bucket,
+                                        generation = kernels.number(),
+                                        %error,
+                                        "sanitizer bucket graph capture skipped; using eager replay"
+                                    );
+                                }
+                            }
+                        }
+                        captured
+                    })
+                },
+            )
             .collect();
         handles
             .into_iter()
@@ -1001,17 +1072,36 @@ fn run_replay_suite(
     run: ReplayRun,
     (sync, cancel, graphed_buckets, peers): (&StepSync, &CancelSignal, &BTreeSet<usize>, &Peers),
 ) -> Result<RankSuiteResult> {
-    let (runner, union_owner, region, kernels) = match candidate {
+    let (runner, union_owner, region, kernels, cache, tables, poison_layout) = match candidate {
         Some(candidate) => {
             let kernels = Arc::clone(&candidate.kernels);
+            let (cache, tables, poison_layout) = match candidate.pool.as_ref() {
+                Some(pool) => (
+                    pool.cache.as_deref().unwrap_or(&rank.cache),
+                    &pool.tables,
+                    &pool.poison_layout,
+                ),
+                None => (&*rank.cache, &rank.tables, &rank.poison_layout),
+            };
             match candidate.replacement.as_ref() {
                 Some((_, runner, region, _)) => (
                     Arc::clone(runner),
                     Some(Arc::clone(&rank.runner)),
                     region.as_ref().map_or(&rank.region, |(region, _)| region),
                     kernels,
+                    cache,
+                    tables,
+                    poison_layout,
                 ),
-                None => (Arc::clone(&rank.runner), None, &rank.region, kernels),
+                None => (
+                    Arc::clone(&rank.runner),
+                    None,
+                    &rank.region,
+                    kernels,
+                    cache,
+                    tables,
+                    poison_layout,
+                ),
             }
         }
         None => (
@@ -1019,16 +1109,19 @@ fn run_replay_suite(
             None,
             &rank.region,
             Arc::clone(&rank.kernels),
+            &*rank.cache,
+            &rank.tables,
+            &rank.poison_layout,
         ),
     };
     let mut side = RankSide {
         runner,
         union_owner,
         device: rank.device,
-        cache: &rank.cache,
-        poison_layout: &rank.poison_layout,
+        cache,
+        poison_layout,
         region,
-        tables: &rank.tables,
+        tables,
         stream: &rank.stream,
         readback: &mut rank.readback,
         kernels,
@@ -1327,6 +1420,198 @@ impl ReplaySide for RankSide<'_> {
     }
 }
 
+/// Digest of an empty context.
+const EMPTY_CONTEXT: u64 = 0;
+
+/// Bit above every token id (token ids are `u32`) that marks a value mixed into a context digest
+/// as a commit length, so a rejection mark never digests like a token.
+const COMMIT_MARK: u64 = 1 << 32;
+
+/// Extends the context digest `parent` by `value` with the SplitMix64 finalizer (Steele, Lea and
+/// Flood, 2014), a fixed bijective 64-bit mix: the same inputs digest alike on every build and
+/// host, so the places of a reference published by one epoch pair with the rows another epoch
+/// replays.
+fn extend_context(parent: u64, value: u64) -> u64 {
+    let mut z = (parent ^ value).wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Host mirror of what one replay run fed each slot, from which [`RowPlace`]s of the run's logits
+/// rows are derived.
+///
+/// A replay step's positions are fixed by its plan, so a verification step writes every position
+/// it verifies, rejected drafts included, and the next step continues after them. A row's context
+/// is therefore the tokens fed at every earlier position of its slot. Recurrent state is in
+/// addition rolled back to the commit length of a step that rejected a draft, so the mirror mixes
+/// that commit length into the slot's digest: every later row of the slot pairs only with a replay
+/// that rejected at the same position, and never with a replay that committed every position.
+#[derive(Default)]
+struct Feed {
+    slots: BTreeMap<u32, SlotFeed>,
+}
+
+#[derive(Default)]
+struct SlotFeed {
+    /// `contexts[p]`: digest of the inputs of the slot's row at position `p`, through its token.
+    contexts: Vec<u64>,
+    /// `tokens[p]`: the token fed at position `p`.
+    tokens: Vec<u32>,
+    /// The slot's next inputs `[token, draft_1, ...]` as the device's `Slots::future` row holds
+    /// them, which a decode or verification step reads as its tokens.
+    next: Vec<u32>,
+}
+
+impl Feed {
+    /// Mirrors `updates` written into the slots' future rows: each overwrites the leading inputs.
+    fn force(&mut self, updates: &[(u32, &[u32])]) {
+        for &(slot, tokens) in updates {
+            let next = &mut self.slots.entry(slot).or_default().next;
+            if next.len() < tokens.len() {
+                next.resize(tokens.len(), 0);
+            }
+            next[..tokens.len()].copy_from_slice(tokens);
+        }
+    }
+
+    /// The next inputs that make `step` (a decode or verification step) feed `tokens`' token at
+    /// each `(slot, position)` it covers, for every slot whose mirrored next inputs differ: each
+    /// slot's leading positions that `tokens` covers, up to the first it does not.
+    fn follow(
+        &self,
+        step: &ReplayStep,
+        tokens: &BTreeMap<(u32, u32), u32>,
+    ) -> Vec<(u32, Vec<u32>)> {
+        let rows = &step.columns.rows;
+        rows.calls
+            .iter()
+            .filter_map(|call| {
+                let first = rows.query_offsets[call.rows.start as usize] as usize;
+                let end = rows.query_offsets[call.rows.end as usize] as usize;
+                let followed: Vec<u32> = rows.positions[first..end]
+                    .iter()
+                    .map_while(|&at| {
+                        let at = u32::try_from(at).ok()?;
+                        tokens.get(&(call.slot, at)).copied()
+                    })
+                    .collect();
+                let next = self
+                    .slots
+                    .get(&call.slot)
+                    .map_or(&[][..], |fed| &fed.next[..]);
+                (!followed.is_empty() && !next.starts_with(&followed))
+                    .then_some((call.slot, followed))
+            })
+            .collect()
+    }
+
+    /// Records the tokens `step` (of `bucket`) fed, returns the place and the input token of each
+    /// of its logits rows, and mirrors the next inputs and commit lengths of its `outputs`.
+    ///
+    /// # Errors
+    ///
+    /// A decode token beyond the slot's known next inputs, or a token at a position that does not
+    /// continue its slot's fed positions: either means the run fed inputs the mirror cannot know.
+    fn step(
+        &mut self,
+        step: &ReplayStep,
+        bucket: &Bucket,
+        outputs: &StepOutputs,
+    ) -> Result<(Vec<RowPlace>, Vec<u32>)> {
+        let columns = &step.columns;
+        let rows = &columns.rows;
+        let position = |token: usize| -> Result<usize> {
+            let at = rows.positions.get(token).copied();
+            at.and_then(|at| usize::try_from(at).ok())
+                .with_context(|| format!("replay token {token} has no position"))
+        };
+
+        // Tokens: a prefill row's are its column ids; a decode or verification row reads its
+        // slot's next inputs, `-1` in the columns.
+        for call in &rows.calls {
+            let first = rows.query_offsets[call.rows.start as usize] as usize;
+            let end = rows.query_offsets[call.rows.end as usize] as usize;
+            let slot = self.slots.entry(call.slot).or_default();
+            for token in first..end {
+                let id = columns.input_ids.get(token).copied().unwrap_or(-1);
+                let id = match u32::try_from(id) {
+                    Ok(id) => id,
+                    Err(_) => *slot.next.get(token - first).with_context(|| {
+                        format!(
+                            "slot {} feeds {} tokens from {} known next inputs",
+                            call.slot,
+                            end - first,
+                            slot.next.len()
+                        )
+                    })?,
+                };
+                let at = position(token)?;
+                slot.contexts.truncate(at);
+                slot.tokens.truncate(at);
+                if slot.contexts.len() != at {
+                    bail!(
+                        "slot {} is fed position {at} after {} positions",
+                        call.slot,
+                        slot.contexts.len()
+                    );
+                }
+                let parent = slot.contexts.last().copied().unwrap_or(EMPTY_CONTEXT);
+                slot.contexts.push(extend_context(parent, u64::from(id)));
+                slot.tokens.push(id);
+            }
+        }
+
+        let inputs = step.logits_inputs(bucket);
+        let (places, row_ids): (Vec<RowPlace>, Vec<u32>) = inputs
+            .iter()
+            .map(|&(slot, token)| {
+                let at = position(token)?;
+                let fed = self.slots.get(&slot);
+                let (Some(&context), Some(&input)) = (
+                    fed.and_then(|fed| fed.contexts.get(at)),
+                    fed.and_then(|fed| fed.tokens.get(at)),
+                ) else {
+                    bail!("slot {slot} has no input at position {at}");
+                };
+                let position = u32::try_from(at + 1).context("a replay position past u32")?;
+                let place = RowPlace {
+                    slot,
+                    position,
+                    context,
+                };
+                Ok((place, input))
+            })
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .unzip();
+
+        // Next inputs: a speculative step reads back each slot's future row; otherwise the device
+        // feeds the token chosen on the slot's last logits row.
+        for (index, &slot) in columns.slots.iter().enumerate() {
+            let slot = u32::try_from(slot).context("a replay slot past u32")?;
+            let fed = self.slots.entry(slot).or_default();
+            fed.next = match outputs.futures.get(index) {
+                Some(future) => future.clone(),
+                None => inputs
+                    .iter()
+                    .rposition(|&(owner, _)| owner == slot)
+                    .and_then(|row| outputs.chosen.get(row))
+                    .map(|&token| vec![token])
+                    .unwrap_or_default(),
+            };
+            // A commit short of the fed positions rejected a draft (see the type's description).
+            if let Some(&committed) = outputs.lengths.get(index)
+                && (committed as usize) < fed.contexts.len()
+                && let Some(last) = fed.contexts.last_mut()
+            {
+                *last = extend_context(*last, COMMIT_MARK | u64::from(committed));
+            }
+        }
+        Ok((places, row_ids))
+    }
+}
+
 /// Runs every step of `plan` on `side`, injecting explicit `force_before` inputs (captured real
 /// tokens / observed follow-ups) and teacher-forcing onto `reference` outputs when provided.
 ///
@@ -1354,8 +1639,18 @@ pub(crate) fn run_replay_steps(
     // feeds every scored decode/prefill step in exact semantic order.
     let ref_scored = reference.map(SuiteOutputs::scored_steps);
     let mut scored_ordinal = 0_usize;
+    // What this run fed each slot, from which each logits row's place is derived.
+    let mut feed = Feed::default();
+    // The token `reference` fed at each `(slot, position)`. Each decode or verification step is
+    // fed the reference's token at every position it covers, so every row shares its context with
+    // the reference row of the same place whatever speculative stride either replay ran, and the
+    // reference's choices are followed exactly where the reference ran the same steps. A
+    // reference that records no places is followed by scored step order instead, which pairs
+    // the right positions only when both replays ran the same steps.
+    let reference_tokens = reference.and_then(SuiteOutputs::fed_tokens);
     for index in 0..plan.steps.len() {
         let step = &plan.steps[index];
+        let bucket = &plan.buckets[step.bucket];
         if !step.force_before.is_empty() {
             let updates: Vec<(u32, &[u32])> = step
                 .force_before
@@ -1363,8 +1658,22 @@ pub(crate) fn run_replay_steps(
                 .map(|(slot, futures)| (*slot, futures.as_slice()))
                 .collect();
             side.force_batch(&updates)?;
+            feed.force(&updates);
         }
-        let Some(outputs) = side
+        if let Some(tokens) = &reference_tokens
+            && bucket.is_decode()
+        {
+            let followed = feed.follow(step, tokens);
+            if !followed.is_empty() {
+                let updates: Vec<(u32, &[u32])> = followed
+                    .iter()
+                    .map(|(slot, tokens)| (*slot, tokens.as_slice()))
+                    .collect();
+                side.force_batch(&updates)?;
+                feed.force(&updates);
+            }
+        }
+        let Some(mut outputs) = side
             .step(plan, index)
             .with_context(|| format!("replay step {index} ({})", step.label))?
         else {
@@ -1372,15 +1681,18 @@ pub(crate) fn run_replay_steps(
             silent_steps += 1;
             continue;
         };
+        (outputs.places, outputs.inputs) = feed
+            .step(step, bucket, &outputs)
+            .with_context(|| format!("placing the rows of replay step {index} ({})", step.label))?;
 
-        // Teacher-force subsequent steps onto `reference`'s next inputs whenever present.
-        if step.scored {
+        // Without the reference's tokens by position, teacher-force the next step onto the
+        // reference's next inputs of the same scored step ordinal.
+        if step.scored && reference_tokens.is_none() {
             let kept = ref_scored
                 .as_ref()
                 .and_then(|scored| scored.get(scored_ordinal).copied());
             scored_ordinal += 1;
             if let Some(kept) = kept {
-                let bucket = &plan.buckets[step.bucket];
                 if plan.speculates() && !kept.futures.is_empty() {
                     let mut updates = Vec::new();
                     let futures = step.columns.slots.iter().zip(&outputs.futures);
@@ -1393,6 +1705,7 @@ pub(crate) fn run_replay_steps(
                     }
                     if !updates.is_empty() {
                         side.force_batch(&updates)?;
+                        feed.force(&updates);
                     }
                 } else {
                     let forced_tokens: Vec<(u32, [u32; 1])> =
@@ -1407,6 +1720,7 @@ pub(crate) fn run_replay_steps(
                             .map(|(slot, tok)| (*slot, tok.as_slice()))
                             .collect();
                         side.force_batch(&updates)?;
+                        feed.force(&updates);
                     }
                 }
             }
@@ -1443,6 +1757,17 @@ pub(in crate::process::sanitizer) fn needs_forced_rerun(
             .all(|(out, step)| out.scored == step.scored)
     {
         return true;
+    }
+    // A predecessor that records the token it fed at each position is followed by position
+    // ([`run_replay_steps`]), so a forced re-run feeds otherwise only where `own` fed another
+    // token at a position the predecessor fed too.
+    if let Some(theirs) = predecessor.fed_tokens() {
+        let Some(ours) = own.fed_tokens() else {
+            return true;
+        };
+        return theirs
+            .iter()
+            .any(|(at, token)| ours.get(at).is_some_and(|own| own != token));
     }
     let plan_scored: Vec<usize> = plan
         .steps
@@ -1577,6 +1902,7 @@ pub(in crate::process::sanitizer) fn project_forced_for_half(
                 }
             }
             decode_ordinal += 1;
+            // A teacher-forcing reference holds no logits rows, so no places either.
             steps.push(StepOutputs {
                 rows: chosen.len(),
                 chosen,
@@ -1584,6 +1910,8 @@ pub(in crate::process::sanitizer) fn project_forced_for_half(
                 futures,
                 lengths: Vec::new(),
                 scored: true,
+                places: Vec::new(),
+                inputs: Vec::new(),
             });
         } else {
             let chosen: Vec<u32> = step
@@ -1607,6 +1935,8 @@ pub(in crate::process::sanitizer) fn project_forced_for_half(
                 futures,
                 lengths: Vec::new(),
                 scored: true,
+                places: Vec::new(),
+                inputs: Vec::new(),
             });
         }
     }
@@ -1615,8 +1945,13 @@ pub(in crate::process::sanitizer) fn project_forced_for_half(
 
 /// Per-row predecessor output slice extracted from one scored step for
 /// [`project_published_row_prefix`]:
-/// `(per_position_(chosen, logits), futures, optional_accepted_length)`.
-type RowStepProjection<'a> = (Vec<(u32, &'a [f32])>, Vec<u32>, Option<u32>);
+/// `(per_position_(chosen, logits, place), futures, optional_accepted_length)`, where `place` is
+/// the row's place and input token, `None` in a reference that records no places.
+type RowStepProjection<'a> = (
+    Vec<(u32, &'a [f32], Option<(RowPlace, u32)>)>,
+    Vec<u32>,
+    Option<u32>,
+);
 
 /// Projects a predecessor epoch's published `GoldenRef` [`SuiteOutputs`] onto `target_plan` when
 /// `target_plan` was built from a strict verbatim row-prefix subset `0..k` of `pred_batch`
@@ -1668,7 +2003,18 @@ pub(in crate::process::sanitizer) fn project_published_row_prefix(
         for (idx, &full_row) in step.logical_rows.iter().enumerate() {
             let tok = out.chosen[idx];
             let slice = &out.logits[idx * step_vocab..(idx + 1) * step_vocab];
-            per_row.entry(full_row).or_default().0.push((tok, slice));
+            // The narrowed plan keeps every kept row's slot (`full_row + 1`), so a row's place
+            // carries over unchanged.
+            let place = out
+                .places
+                .get(idx)
+                .copied()
+                .zip(out.inputs.get(idx).copied());
+            per_row
+                .entry(full_row)
+                .or_default()
+                .0
+                .push((tok, slice, place));
         }
         for (slot_pos, &slot) in step.columns.slots.iter().enumerate() {
             let full_row = slot_full_row(&pred_plan, slot)?;
@@ -1712,14 +2058,19 @@ pub(in crate::process::sanitizer) fn project_published_row_prefix(
 
         let mut chosen = Vec::with_capacity(step.logical_rows.len());
         let mut logits = Vec::with_capacity(step.logical_rows.len().checked_mul(vocab)?);
+        let mut places = Some(Vec::with_capacity(step.logical_rows.len()));
         let mut cursors: BTreeMap<usize, usize> = BTreeMap::new();
         for &full_row in &step.logical_rows {
             let (positions, _, _) = source.get(&full_row)?;
             let cursor = cursors.entry(full_row).or_default();
-            let &(tok, slice) = positions.get(*cursor)?;
+            let &(tok, slice, place) = positions.get(*cursor)?;
             *cursor += 1;
             chosen.push(tok);
             logits.extend_from_slice(slice);
+            places = places.zip(place).map(|(mut places, place)| {
+                places.push(place);
+                places
+            });
         }
 
         let mut futures = Vec::with_capacity(step.columns.slots.len());
@@ -1754,6 +2105,12 @@ pub(in crate::process::sanitizer) fn project_published_row_prefix(
             futures,
             lengths,
             scored: true,
+            places: places.as_ref().map_or_else(Vec::new, |rows| {
+                rows.iter().map(|&(place, _)| place).collect()
+            }),
+            inputs: places.map_or_else(Vec::new, |rows| {
+                rows.into_iter().map(|(_, token)| token).collect()
+            }),
         });
     }
 
@@ -1775,8 +2132,8 @@ fn max_propagating_nan(a: f64, b: f64) -> f64 {
 
 /// Merges [`CalibrationBaseline`] observations (of the hosts of one session, or of a predecessor
 /// epoch and its successor) by taking the conservative element-wise maximum of `eps_nat_max`,
-/// `eps_nat_mean`, and the sample counts `rows`, `batches` and `bisections`, summing non-finite
-/// rows, and propagating `NaN`.
+/// `eps_nat_mean`, and the sample counts `rows`, `batches`, `bisections`, `requests` and
+/// `placements`, summing non-finite rows, and propagating `NaN`.
 pub(crate) fn merge_calibration_baselines(
     parts: impl IntoIterator<Item = CalibrationBaseline>,
 ) -> CalibrationBaseline {
@@ -1787,6 +2144,8 @@ pub(crate) fn merge_calibration_baselines(
         cal.rows = cal.rows.max(part.rows);
         cal.batches = cal.batches.max(part.batches);
         cal.bisections = cal.bisections.max(part.bisections);
+        cal.requests = cal.requests.max(part.requests);
+        cal.placements = cal.placements.max(part.placements);
         cal.non_finite_rows += part.non_finite_rows;
     }
     cal
@@ -1877,12 +2236,17 @@ pub(in crate::process::sanitizer) fn tally_against_predecessor(
 const CALIBRATION_FULL_PHASE: &str = "golden_calibration_full";
 
 /// Local sample and tally of one `GoldenRef` self-calibration: how many real batches and
-/// bisections were replayed, and every scored row's divergence between a full batch and its
-/// halves on this host's ranks.
+/// bisections were replayed, the real requests of the widest batch and the rows it placed
+/// them in, and every scored row's divergence between a full batch and its halves on this host's ranks.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(in crate::process::sanitizer) struct CalibrationTally {
     pub(in crate::process::sanitizer) batches: usize,
     pub(in crate::process::sanitizer) bisections: usize,
+    /// Real requests (distinct real rows) of the widest batch replayed.
+    pub(in crate::process::sanitizer) requests: usize,
+    /// Rows the widest batch replayed its real requests in: as many as `requests`, or the
+    /// design width when a request was placed more than once ([`CalibratedPlan::build`]).
+    pub(in crate::process::sanitizer) placements: usize,
     pub(in crate::process::sanitizer) rows: GateTally,
 }
 
@@ -1891,12 +2255,19 @@ impl CalibrationTally {
     pub(in crate::process::sanitizer) fn merge(&mut self, later: Self) {
         self.batches = self.batches.max(later.batches);
         self.bisections = self.bisections.max(later.bisections);
+        self.requests = self.requests.max(later.requests);
+        self.placements = self.placements.max(later.placements);
         self.rows.merge(later.rows);
     }
 
     /// Reduces the tally into the [`CalibrationBaseline`] of its sample.
     pub(in crate::process::sanitizer) fn into_calibration(self) -> CalibrationBaseline {
-        self.rows.into_calibration(self.batches, self.bisections)
+        self.rows.into_calibration(
+            self.batches,
+            self.bisections,
+            self.requests,
+            self.placements,
+        )
     }
 }
 
@@ -1974,6 +2345,7 @@ fn calibrate_batch<E>(
     tracing::info!(
         batch_seq = plan.batch.seq,
         batch_rows = plan.batch.rows.len(),
+        real_rows = plan.real_rows(),
         batch_tokens = plan.batch.total_tokens(),
         bisections = plan.bisections.len(),
         scored_rows = batch_rows.js.len(),
@@ -1982,6 +2354,8 @@ fn calibrate_batch<E>(
     );
     tally.batches += 1;
     tally.bisections += plan.bisections.len();
+    tally.requests = tally.requests.max(plan.real_rows());
+    tally.placements = tally.placements.max(plan.batch.rows.len());
     tally.rows.merge(batch_rows);
     Ok(())
 }
@@ -2206,6 +2580,9 @@ fn decode_probe_readback(
         futures,
         lengths,
         scored,
+        // Placed by `run_replay_steps`, which mirrors what the run fed each slot.
+        places: Vec::new(),
+        inputs: Vec::new(),
     })
 }
 

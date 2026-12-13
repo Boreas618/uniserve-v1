@@ -331,6 +331,11 @@ impl Connections {
         }
     }
 
+    /// The protocol version agreed on at `Hello` for `client`, or `0` if unknown / not connected.
+    pub(super) fn version(&self, client: ClientId) -> u32 {
+        self.clients.get(&client).map_or(0, |c| c.version)
+    }
+
     /// Queues an outbound event for `client`.
     pub(super) fn push_event(
         &mut self,

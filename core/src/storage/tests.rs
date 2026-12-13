@@ -164,6 +164,8 @@ fn arena_records_round_trip() {
         },
         Request::Instance,
         Request::Lease { arena: 3 },
+        Request::Admission { open: false },
+        Request::Admission { open: true },
         Request::SetTarget {
             arena: 3,
             bytes: 8_523_776_000,
@@ -357,12 +359,13 @@ fn wire_codec_validates_group_id_store_tier_and_transport_symmetrically() {
     bad_transport[transport_idx] = MAX_TRANSPORT_CODE + 1;
     assert!(Request::decode(&bad_transport).is_err());
 
-    // Unknown request tag reports the newest version of the runtime interface (23).
+    // Unknown request tag reports the newest version of the runtime interface.
     let mut bad_tag = Vec::new();
     bad_tag.extend_from_slice(&1u64.to_le_bytes());
     bad_tag.push(200);
     let err = Request::decode(&bad_tag).unwrap_err();
-    assert!(err.0.contains("23"), "unexpected error: {}", err.0);
+    let newest = crate::storage::VERSIONS.newest().to_string();
+    assert!(err.0.contains(&newest), "unexpected error: {}", err.0);
 
     // Completion::Followed round-trips both incremental (`done: false`) and terminal (`done: true`).
     for done in [false, true] {

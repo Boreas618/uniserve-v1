@@ -408,7 +408,7 @@ impl Scheduler {
         }
         if let Some(grow) = entry
             .owner
-            .and_then(|(owner, _)| self.exec.growing.get(&owner))
+            .and_then(|(owner, _)| self.control.growing(owner.0))
         {
             let (base, top) = grow.positions();
             let bound = top.saturating_sub(base);
@@ -751,7 +751,14 @@ impl Scheduler {
     /// unplaced, so it keeps their cells until the pool's answer, then releases them and asks
     /// their requests again.
     pub(super) fn invalidate_answers(&mut self) {
-        let placed = std::mem::take(&mut self.exec.deferred_places);
+        self.control
+            .take(hlse_core::serving::ControlInput::TakeDeferredPlaces);
+        let mut placed = Vec::new();
+        while let Some(out) = self.control.next() {
+            if let hlse_core::serving::ControlOutput::DeliverPlace(grow) = out {
+                placed.push(grow);
+            }
+        }
 
         let held: Vec<RequestId> = self
             .requests
@@ -951,7 +958,11 @@ impl Scheduler {
                 Some((.., items)) => items.push((owner, reaches)),
                 None => steps.push((group, stamp, vec![(owner, reaches)])),
             }
-            self.exec.growing.insert(owner, grow);
+            self.control
+                .take(hlse_core::serving::ControlInput::TrackGrow {
+                    owner: owner.0,
+                    grow,
+                });
             self.exec.grow_asked.insert(owner, service::span::now());
         }
         for (group, stamp, items) in steps {
@@ -965,9 +976,8 @@ impl Scheduler {
             return;
         };
         let trace = self
-            .exec
-            .growing
-            .get(&owner)
+            .control
+            .growing(owner.0)
             .and_then(|grow| self.requests.get(&grow.request()))
             .map_or(0, |entry| entry.input.trace);
         super::spans::grown(trace, asked);
@@ -978,7 +988,7 @@ impl Scheduler {
     /// and each item is placed, short or refused on its own.
     fn grow_alone(&mut self, group: GroupId, stamp: u64, items: &[GrowItem]) {
         for item in items {
-            if self.exec.growing.contains_key(&item.0) {
+            if self.control.growing_contains(item.0.0) {
                 self.pair.submit(runtime::Request::Grow {
                     group,
                     stamp,
@@ -1180,7 +1190,10 @@ impl Scheduler {
             };
             group.in_flight += 1;
             self.record_batches_in_flight();
-            self.exec.pending_carriers.remove(&batch.group);
+            self.control
+                .take(hlse_core::serving::ControlInput::ClearCarrier {
+                    group: u32::from(batch.group.0),
+                });
             if let Some(formed) = self.exec.queued_at.remove(&batch.id.0) {
                 super::spans::submitted(batch.id.0, formed);
             }
@@ -1468,7 +1481,8 @@ impl Scheduler {
     fn forget(&mut self, forget: &Forget) {
         let id = forget.request();
         self.obs.shortage_warned.remove(&id);
-        self.exec.lacked.remove(&id);
+        self.control
+            .take(hlse_core::serving::ControlInput::ClearLacked { request: id });
         let home = self.requests.homes.remove(&id);
         let Some(entry) = self.remove_entry(id) else {
             let _ = self.cleanup_request_import(id, None);
@@ -1522,14 +1536,20 @@ impl Scheduler {
         }
         match entry.owner {
             Some((owner, _)) if entry.handoff.lent.is_none() => {
-                self.exec.clear_owner_inflight(owner);
+                self.control
+                    .take(hlse_core::serving::ControlInput::ClearOwnerInflight { owner: owner.0 });
+                self.exec.grow_asked.remove(&owner);
                 self.pair.submit(runtime::Request::Detach {
                     owner,
                     after: Vec::new(),
                 });
                 match home {
                     Some(home) => {
-                        self.exec.detaching.insert(owner, home);
+                        self.control
+                            .take(hlse_core::serving::ControlInput::StartDetach {
+                                owner: owner.0,
+                                home,
+                            });
                     }
                     None => self.unhold(home),
                 }
@@ -1616,7 +1636,6 @@ impl Scheduler {
         // The pool freed the owner's pages or published them as cached blocks: none is the
         // owner's any more.
         self.allocator.forget_owner(owner);
-        let home = self.exec.detaching.remove(&owner);
         self.handoff.in_place.remove(&owner);
         self.handoff.adoptions_done.remove(&owner);
         let waits: Vec<(usize, u64)> = after
@@ -1626,9 +1645,15 @@ impl Scheduler {
                 (self.groups[index].returned() < stamp).then_some((index, stamp))
             })
             .collect();
-        match home {
-            Some(home) if !waits.is_empty() => self.exec.retiring.push((home, waits)),
-            _ => self.unhold(home),
+        self.control
+            .take(hlse_core::serving::ControlInput::Detached {
+                owner: owner.0,
+                waits,
+            });
+        while let Some(out) = self.control.next() {
+            if let hlse_core::serving::ControlOutput::UnholdSlot { home } = out {
+                self.unhold(home);
+            }
         }
     }
 
@@ -1638,17 +1663,50 @@ impl Scheduler {
         let Some(returned) = self.groups.get(index).map(WorkerGroup::returned) else {
             return;
         };
+        self.control
+            .take(hlse_core::serving::ControlInput::GroupReturned {
+                group: index,
+                stamp: returned,
+            });
         let mut freed = Vec::new();
-        self.exec.retiring.retain_mut(|(home, waits)| {
-            waits.retain(|&(of, stamp)| of != index || stamp > returned);
-            if waits.is_empty() {
-                freed.push(*home);
+        while let Some(out) = self.control.next() {
+            if let hlse_core::serving::ControlOutput::UnholdSlot { home: Some(home) } = out {
+                freed.push(home);
             }
-            !waits.is_empty()
-        });
+        }
         for home in freed {
             self.unhold(Some(home));
         }
+        if let Some(group) = self.groups.get_mut(index)
+            && group.deferred_until > 0
+            && returned >= group.deferred_until
+        {
+            group.deferred_until = 0;
+            if !self.arenas.bounds.is_empty() {
+                self.approach_bounds(None);
+            }
+        }
+    }
+
+    /// Records that a pool `Release`, `Detach`, or `Finish` answer deferred releasing its pages
+    /// or block pins behind `after`'s in-flight batches (`BufferPool::retire`). Bounds wait for
+    /// these batches to return before sending `SetTarget` or settling `Bounded::Held`.
+    pub(in crate::scheduler) fn note_deferred_retire(&mut self, after: &[(GroupId, u64)]) {
+        for &(group, stamp) in after {
+            if let Some(index) = self.group_index(group)
+                && self.groups[index].returned() < stamp
+            {
+                self.groups[index].deferred_until = self.groups[index].deferred_until.max(stamp);
+            }
+        }
+    }
+
+    /// Whether any group still has a batch in flight behind a deferred `Release`, `Detach`, or
+    /// `Finish` stamp whose pages or block pins `BufferPool::advance` has not yet released.
+    pub(in crate::scheduler) fn has_deferred_retires(&self) -> bool {
+        self.groups
+            .iter()
+            .any(|group| group.returned() < group.deferred_until)
     }
 }
 
@@ -1762,20 +1820,21 @@ impl Scheduler {
                             .map(|(class, at, _)| (*class, *at)),
                     );
                 }
-                self.exec.credited.remove(&owner);
                 if let Some(id) = self.request_of(owner) {
                     // Its step is placed: the group owes it nothing any more.
-                    self.exec.lacked.remove(&id);
+                    self.control
+                        .take(hlse_core::serving::ControlInput::ClearLacked { request: id });
                 }
                 self.grown(owner);
-                if let Some(grow) = self.exec.growing.remove(&owner) {
-                    // The placement launches the answer once every reservation is placed: a
-                    // paused scheduler forms no batch, so it gives the machine the placement at
-                    // `Resume`.
-                    if self.lifecycle.paused {
-                        self.exec.deferred_places.push(grow);
-                        return;
+                self.control
+                    .take(hlse_core::serving::ControlInput::GrowPlaced { owner: owner.0 });
+                let mut deliver = Vec::new();
+                while let Some(out) = self.control.next() {
+                    if let hlse_core::serving::ControlOutput::DeliverPlace(grow) = out {
+                        deliver.push(grow);
                     }
+                }
+                for grow in deliver {
                     self.requests.mark_record_dirty(grow.request());
                     self.take(grow.placed());
                     self.perform();
@@ -1791,18 +1850,24 @@ impl Scheduler {
                 let owner = owner.or_else(|| items.first().map(|(owner, _)| *owner));
                 if let Some(owner) = owner {
                     self.grown(owner);
-                }
-                if let Some(owner) = owner
-                    && let Some(grow) = self.exec.growing.remove(&owner)
-                {
-                    let credited = self.exec.credited.remove(&owner).unwrap_or_default();
-                    let (_, top) = grow.positions();
-                    let index = grow.group() as usize;
-                    let id = grow.request();
-                    self.requests.mark_record_dirty(id);
-                    self.take(grow.short());
-                    self.perform();
-                    self.relieve(id, index, top, credited, "shortage");
+                    self.control
+                        .take(hlse_core::serving::ControlInput::GrowShort { owner: owner.0 });
+                    let mut shorted = Vec::new();
+                    while let Some(out) = self.control.next() {
+                        if let hlse_core::serving::ControlOutput::GrowShort { grow, credited } = out
+                        {
+                            shorted.push((grow, Places::from_page_places(&credited)));
+                        }
+                    }
+                    for (grow, credited) in shorted {
+                        let (_, top) = grow.positions();
+                        let index = grow.group() as usize;
+                        let id = grow.request();
+                        self.requests.mark_record_dirty(id);
+                        self.take(grow.short());
+                        self.perform();
+                        self.relieve(id, index, top, credited, "shortage");
+                    }
                 }
             }
             (
@@ -1819,8 +1884,16 @@ impl Scheduler {
                 let mut short = Vec::new();
                 for (owner, _) in items {
                     self.grown(*owner);
-                    if let Some(grow) = self.exec.growing.remove(owner) {
-                        let credited = self.exec.credited.remove(owner).unwrap_or_default();
+                    self.control
+                        .take(hlse_core::serving::ControlInput::GrowShort { owner: owner.0 });
+                    let mut got = None;
+                    while let Some(out) = self.control.next() {
+                        if let hlse_core::serving::ControlOutput::GrowShort { grow, credited } = out
+                        {
+                            got = Some((grow, Places::from_page_places(&credited)));
+                        }
+                    }
+                    if let Some((grow, credited)) = got {
                         let id = grow.request();
                         let (_, top) = grow.positions();
                         let index = grow.group() as usize;
@@ -1985,7 +2058,7 @@ impl Scheduler {
                     // routes its continuation as a drain's; a P/D lend hands it off.
                     let cause = if lend.drains() || self.lends_for_hand(id) {
                         self.lifecycle
-                            .draining
+                            .drain
                             .as_ref()
                             .map_or(proto::request::MigrationCause::Drain, |drain| drain.cause)
                     } else {
@@ -2028,16 +2101,19 @@ impl Scheduler {
                     // rollback `Resume` already cancelled the drain while this `Request::Lend` was
                     // in flight, the lend ends at once, so that its pages and its slot row never
                     // stand under `kv_cache_config.lease == None`.
-                    let cancelled_drain_lend = if lend.drains() {
-                        if let Some(drain) = self.lifecycle.draining.as_mut() {
-                            drain.lent.insert(*owner, id);
-                            false
-                        } else {
-                            true
+                    let mut cancelled_drain_lend = false;
+                    if lend.drains() {
+                        self.control
+                            .take(hlse_core::serving::ControlInput::RecordDrainLent {
+                                owner: owner.0,
+                                request: id,
+                            });
+                        while let Some(out) = self.control.next() {
+                            if matches!(out, hlse_core::serving::ControlOutput::EndOwnLend { .. }) {
+                                cancelled_drain_lend = true;
+                            }
                         }
-                    } else {
-                        false
-                    };
+                    }
                     self.pair.lent(*owner);
                     if cancelled_drain_lend {
                         self.end_own_lend(*owner);
@@ -2148,7 +2224,12 @@ impl Scheduler {
                                     self.perform();
                                 }
                                 AfterReturn::Detach(_) => {
-                                    self.exec.detaching.insert(*owner, pending.home);
+                                    self.control.take(
+                                        hlse_core::serving::ControlInput::StartDetach {
+                                            owner: owner.0,
+                                            home: pending.home,
+                                        },
+                                    );
                                     self.pair.submit(runtime::Request::Detach {
                                         owner: *owner,
                                         after: Vec::new(),
@@ -2253,9 +2334,10 @@ impl Scheduler {
                 self.resized(*arena, bytes, given);
             }
             (
-                runtime::Request::Release { .. } | runtime::Request::Detach { .. },
+                runtime::Request::Release { after, .. } | runtime::Request::Detach { after, .. },
                 Completion::Done,
             ) => {
+                self.note_deferred_retire(after);
                 self.handle_release_done();
             }
             (runtime::Request::SetTarget { arena, bytes }, Completion::Refused { cause }) => {
@@ -2285,6 +2367,9 @@ impl Scheduler {
                 arena,
             } => {
                 let read = service::span::now();
+                let migrate_instance = (migrate && demands.is_empty())
+                    .then(|| self.allocator.upcall_instance(arena, &demands, &held))
+                    .flatten();
                 // An empty periodic `migrate(&[])` that moves nothing is answered without
                 // snapshotting all request records and indexing owners on every step completion.
                 let answers = if migrate
@@ -2333,6 +2418,11 @@ impl Scheduler {
                     }
                 };
                 super::spans::answered(question, &demands, read);
+                if let Ok(ref reqs) = answers
+                    && migrate_instance.is_some()
+                {
+                    self.note_compact_migrate_answer(migrate_instance, reqs);
+                }
                 // When an `allocate` answer leaves demands unplaced in either half of a dual-arena
                 // pair (`[rw, ro]`), trigger free-pool expansion, same-side LRU eviction in `ro`,
                 // or cross-frontier migration immediately.
@@ -2381,6 +2471,7 @@ impl Scheduler {
             }
             Completion::Move { page, to, .. } => {
                 self.allocator.moving(&page, &to);
+                self.note_compact_move(&page, &to);
                 Ok(Vec::new())
             }
             // The pool states places fixed before the question that follows them on the same
@@ -2451,10 +2542,9 @@ impl Scheduler {
             .arrived(pages.iter().map(|page| (page.arena, page.bytes)));
         // A shrinking drain gives back, and each bound shrinks its region toward it, what the
         // freed places leave unheld.
-        if !pages.is_empty()
-            && let Some(drain) = self.lifecycle.draining.as_mut()
-        {
-            drain.lent_shrunk = false;
+        if !pages.is_empty() && self.control.is_draining() {
+            self.control
+                .take(hlse_core::serving::ControlInput::DrainFreedPages);
         }
         if !pages.is_empty() {
             self.check_relocate_waits(pages);
@@ -2463,6 +2553,7 @@ impl Scheduler {
         }
         self.respond_to_drain();
         self.give_back();
+        self.note_compact_freed(pages);
         self.approach_bounds(Some(pages));
         if !pages.is_empty() {
             self.retry_drain_shrink();

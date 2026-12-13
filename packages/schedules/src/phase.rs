@@ -1,5 +1,5 @@
 //! Shared running-request partitioning, latency/budget-derived phase cadence, and work-aware
-//! mixed-group turn scheduling for `Arrival`, `LatencySplit`, and `DemandSplit`.
+//! mixed-group turn scheduling for `Fcfs`, `LatencySplit`, and `DemandSplit`.
 //!
 //! Pure decode groups execute decodes every step and pure prefill groups execute prompts every
 //! step. Any group holding both running decodes and running prompts alternates homogeneous decode
@@ -213,7 +213,7 @@ checkpoint_state! {
     pub(crate) struct PhaseTurn {
         /// Accumulated prefill deficit in fixed-point units of [`DEFICIT_SCALE`].
         pub(crate) scaled_deficit: i64,
-        /// Whether the very first mixed step opens with prefill (`true` for `Arrival`, `false`
+        /// Whether the very first mixed step opens with prefill (`true` for `Fcfs`, `false`
         /// for `LatencySplit` and `DemandSplit`).
         pub(crate) start_prefill: bool,
     }

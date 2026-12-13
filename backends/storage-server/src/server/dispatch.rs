@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use ::storage::protocol::{
     Child, Claim, ClientMessage, ErrorKind, Hello, Refusal, Request, Response, Role, ServerMessage,
-    Usage, VERSIONS, Welcome,
+    Usage, Welcome,
 };
 use hlse_core::device_storage::ProcIdentity;
 use service::Connection;
@@ -94,10 +94,12 @@ impl Server {
 
     /// Answer a client's hello: admit its role in the newest version of the protocol both speak,
     /// or refuse it; a connection from another host, which must prove its deployment's peer
-    /// secret first, is challenged instead ([`peers`]).
+    /// secret first, is challenged instead ([`peers`]). The server speaks its window of the
+    /// protocol up to the version it holds to for its predecessor's build until an update
+    /// commits ([`Server::protocol`]).
     fn welcome(&mut self, id: ClientId, hello: Hello) -> ServerMessage {
         let refused = |refusal| ServerMessage::Welcome(Welcome::Refused { refusal });
-        let version = match hello.agree(VERSIONS) {
+        let version = match hello.agree(self.protocol()) {
             Ok(version) => version,
             Err(refusal) => return refused(refusal),
         };
@@ -333,6 +335,7 @@ impl Server {
             return StepQueue::Stopped;
         };
         let started = std::time::Instant::now();
+        let cpu_started = ::service::thread_cpu_us();
         // The storages this request frees are collected apart from those of a request whose
         // handling serves this one's queue (a device allocation's end serves the worker's).
         let outer = self.transfers.in_flight.freeing.replace(Vec::new());
@@ -340,6 +343,25 @@ impl Server {
         let freeing =
             std::mem::replace(&mut self.transfers.in_flight.freeing, outer).unwrap_or_default();
         let handled = started.elapsed();
+        // A slow turn of the server names the request that held it and the client that sent it,
+        // which the turn's own report cannot.
+        let handled_us = u64::try_from(handled.as_micros()).unwrap_or(u64::MAX);
+        if handled_us >= ::service::loop_stall_threshold_us() {
+            let role = self
+                .connections
+                .clients
+                .get(&id)
+                .and_then(|client| client.role.as_ref())
+                .map(|role| format!("{role:?}"))
+                .unwrap_or_default();
+            ::service::warn_slow_loop(
+                "storage-server",
+                <&'static str>::from(&request),
+                handled_us,
+                ::service::thread_cpu_us().saturating_sub(cpu_started),
+                format_args!("client={id} role={role}"),
+            );
+        }
         if self.trace.on() {
             let status = self.trace.status(&result);
             self.trace_request(id, &request, status);
@@ -485,7 +507,7 @@ impl Server {
                     .unwrap_or_default();
                 return Ok(Handling::ok(Response::Usage(Usage {
                     quotas,
-                    host: self.host_storage().map_err(resource)?,
+                    host: self.host_report(id).map_err(resource)?,
                     tasks,
                 })));
             }

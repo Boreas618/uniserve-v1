@@ -447,9 +447,10 @@ pub(crate) fn expand_arena(
     request: ExpandRequest,
 ) -> Result<()> {
     // The expansion reads the pair's layouts and moves segments across the frontier from what it
-    // read; its scheduler round-trips are immediate (`TailWait::Immediate`), so it holds the
-    // structural lock throughout.
-    let _held = binding.restructuring();
+    // read. A read-only donor shrink (`TailWait::Compact`) waits across scheduler steps while
+    // below-bound evictions and tail compaction run, so it drops the structural lock for that
+    // wait and re-validates the layout before migrating.
+    let mut held = binding.restructuring();
     let ExpandRequest {
         target,
         donor,
@@ -818,13 +819,39 @@ pub(crate) fn expand_arena(
     let bound_segs = cur_donor_segs
         .saturating_sub(effective_want_segs)
         .max(MIN_DONOR_SEGS);
-    let bounded = bound_region_tail(
-        inbox,
-        0,
-        (donor, donor_reserved, seg_units),
-        (cur_donor_segs, bound_segs),
-        TailWait::Immediate,
-    )?;
+    let bounded = if target_is_ro {
+        bound_region_tail(
+            inbox,
+            0,
+            (donor, donor_reserved, seg_units),
+            (cur_donor_segs, bound_segs),
+            TailWait::Immediate,
+        )?
+    } else {
+        let outcome = held.unlocked(|| {
+            bound_region_tail(
+                inbox,
+                0,
+                (donor, donor_reserved, seg_units),
+                (cur_donor_segs, bound_segs),
+                TailWait::Compact,
+            )
+        })?;
+        // Re-validate that no other structural operation changed the dual-arena mappings while the
+        // lock was released during compaction.
+        let Some(after) = binding.dual_pool_units_versioned(&groups, target)? else {
+            cancel_local(None, false);
+            return Ok(());
+        };
+        if after.ro_units != ro_units || after.rw_units != rw_units {
+            if matches!(outcome, TailBound::Reached { .. }) {
+                let _ = send_resize(donor, after.ro_units.saturating_sub(donor_reserved))?;
+            }
+            cancel_local(Some((after.free_units, after.version)), false);
+            return Ok(());
+        }
+        outcome
+    };
     let (keep_donor_segs, new_donor_units, donor_resized) = match bounded {
         TailBound::Reached { kept_segs, units } => (
             kept_segs.max(MIN_DONOR_SEGS),
@@ -836,11 +863,28 @@ pub(crate) fn expand_arena(
             units,
             resized,
             ..
-        } => (
-            kept_segs.max(MIN_DONOR_SEGS),
-            units.saturating_add(donor_reserved),
-            resized,
-        ),
+        } => {
+            let mut keep = kept_segs.max(MIN_DONOR_SEGS);
+            let mut actual_units = units.saturating_add(donor_reserved);
+            let mut actual_resized = resized;
+            // A compacting bound may have evacuated part of the tail (at least one whole segment)
+            // even though it could not reach `bound_segs`: shrink the donor in the buffer pool to
+            // that achieved segment ceiling before withdrawing segments for migration.
+            if !resized && keep < cur_donor_segs {
+                let partial_target = keep
+                    .saturating_mul(seg_units)
+                    .saturating_sub(donor_reserved);
+                let reached = send_resize(donor, partial_target)?;
+                keep = donor_reserved
+                    .saturating_add(reached)
+                    .div_ceil(seg_units)
+                    .max(keep)
+                    .min(cur_donor_segs);
+                actual_units = reached.saturating_add(donor_reserved);
+                actual_resized = true;
+            }
+            (keep, actual_units, actual_resized)
+        }
         TailBound::Ended { units } => (cur_donor_segs, units.saturating_add(donor_reserved), false),
         TailBound::Unkept { .. } => (cur_donor_segs, cur_donor, false),
     };
@@ -1081,6 +1125,10 @@ pub(in crate::process::updates) enum TailWait<'a> {
     /// Immediate scheduler-driven shrink with zero empirical wait: inspects live `running_reach`
     /// via `Message::InspectTail` and shrinks only the unpinned tail via `Message::Resize`.
     Immediate,
+    /// Non-preempting donor shrink (`BoundMode::Compact`, no deadline): evicts unheld blocks below
+    /// the bound and compacts movable held tail pages below it, answering `Held` as soon as
+    /// neither eviction nor compaction can progress further.
+    Compact,
     /// Caller-governed `Message::Bound` wait (with explicit operator/watchdog deadline and
     /// optional `Message::Demote` / yielding preemption).
     Bound {
@@ -1150,6 +1198,15 @@ pub(in crate::process::updates) fn bound_region_tail(
                 .div_ceil(seg_units);
             let achievable_segs = target_segs.max(pinned_segs).min(current_segs);
             if achievable_segs >= current_segs {
+                tracing::debug!(
+                    region,
+                    current_segs,
+                    target_segs,
+                    reserved,
+                    seg_units,
+                    ?tail,
+                    "a running request's pages reach every segment past a tail bound"
+                );
                 let current_units = current_segs
                     .saturating_mul(seg_units)
                     .saturating_sub(reserved);
@@ -1192,6 +1249,16 @@ pub(in crate::process::updates) fn bound_region_tail(
                     units: reached,
                 })
             } else {
+                tracing::debug!(
+                    region,
+                    current_segs,
+                    target_segs,
+                    achievable_units,
+                    reached,
+                    kept_segs,
+                    ?tail,
+                    "the pool kept a region's pages past a tail bound's resize"
+                );
                 Ok(TailBound::Held {
                     kept_segs,
                     units: reached,
@@ -1199,6 +1266,54 @@ pub(in crate::process::updates) fn bound_region_tail(
                     requests: tail.past_running,
                     resized: true,
                 })
+            }
+        }
+        TailWait::Compact => {
+            let (bound_tx, bound_rx) = crossbeam_channel::bounded(1);
+            inbox
+                .send(Message::Bound(
+                    region,
+                    target_units,
+                    None,
+                    scheduler::BoundMode::Compact,
+                    bound_tx,
+                ))
+                .map_err(|_| stopped(scheduler))?;
+            match receive(bound_rx)?.ok_or_else(|| stopped(scheduler))? {
+                scheduler::Bounded::Reached(units) => {
+                    let kept_segs = reserved
+                        .saturating_add(units)
+                        .div_ceil(seg_units)
+                        .max(target_segs)
+                        .min(current_segs);
+                    Ok(TailBound::Reached { kept_segs, units })
+                }
+                scheduler::Bounded::Held {
+                    units,
+                    reach,
+                    requests,
+                } => {
+                    let kept_segs = reserved
+                        .saturating_add(reach)
+                        .div_ceil(seg_units)
+                        .max(target_segs)
+                        .min(current_segs);
+                    Ok(TailBound::Held {
+                        kept_segs,
+                        units,
+                        reach,
+                        requests,
+                        resized: false,
+                    })
+                }
+                scheduler::Bounded::Ended(units) => Ok(TailBound::Ended { units }),
+                scheduler::Bounded::Unkept { requests, failure } => {
+                    Ok(TailBound::Unkept { requests, failure })
+                }
+                scheduler::Bounded::Short { needs } => Err(anyhow::anyhow!(
+                    "the host reservations of a dual region's tail hold fewer units than its \
+                     requests need per class: {needs:?}"
+                )),
             }
         }
         TailWait::Bound {
@@ -2653,9 +2768,21 @@ mod tests {
         let resizes_bg = Arc::clone(&resizes);
         let cancels = Arc::new(AtomicU32::new(0));
         let cancels_bg = Arc::clone(&cancels);
+        let bounds = Arc::new(Mutex::new(Vec::<(u8, u32)>::new()));
+        let bounds_bg = Arc::clone(&bounds);
         let scheduler_thread = std::thread::spawn(move || {
             while let Ok(msg) = rx.recv() {
                 match msg {
+                    Message::Bound(
+                        region,
+                        units,
+                        None,
+                        crate::scheduler::BoundMode::Compact,
+                        reply,
+                    ) => {
+                        bounds_bg.lock().unwrap().push((region, units));
+                        let _ = reply.send(crate::scheduler::Bounded::Reached(units));
+                    }
                     Message::InspectTail(_region, _target, reply) => {
                         let _ = reply.send(TailState {
                             reach: 3 * SEG_UNITS - 1,
@@ -2697,14 +2824,17 @@ mod tests {
             crate::error::has_partial_unmap(&err),
             "peer fatal partial unmap must preserve has_partial_unmap(&err): {err:#}"
         );
-        // Donor was shrunk via `TailWait::Immediate` (`InspectTail` + `Resize(2*SEG_UNITS - 1)`)
-        // before migration, and NEVER restored via a second `Resize(3*SEG_UNITS - 1)` after
-        // partial VMM unmap divergence!
+        // Donor was shrunk via `TailWait::Compact` (`Bound(2*SEG_UNITS - 1)`) before migration,
+        // and NEVER restored via a `Resize(3*SEG_UNITS - 1)` after partial VMM unmap divergence!
         assert_eq!(
-            *resizes.lock().unwrap(),
+            *bounds.lock().unwrap(),
             vec![(ro_num, 2 * SEG_UNITS - 1)],
-            "donor resize must ONLY shrink before migration and NEVER restore after partial VMM \
-             unmap divergence: {:?}",
+            "read-only donor must shrink via BoundMode::Compact before migration: {:?}",
+            *bounds.lock().unwrap()
+        );
+        assert!(
+            resizes.lock().unwrap().is_empty(),
+            "donor must NEVER be restored via Resize after partial VMM unmap divergence: {:?}",
             *resizes.lock().unwrap()
         );
         assert_eq!(

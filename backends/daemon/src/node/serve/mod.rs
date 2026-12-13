@@ -22,7 +22,7 @@ use super::bridge::{Bridge, service_unavailable};
 use super::checkpoint::{self, Change, ExecContext, Next, StreamSnapshot, Submitted};
 use super::responses::ActiveStreams;
 use super::status::{self, NodeState};
-use crate::config::{AdminConfig, Config, ServerConfig, Stated};
+use crate::config::{AdminConfig, Config, ExplicitKeys, ServerConfig};
 use crate::connections::command;
 use crate::connections::listener::{Listener, ListenerSnapshot};
 use crate::connections::ready::{Ready, create_instance};
@@ -33,7 +33,7 @@ use crate::observation::format;
 use crate::observation::record::Recorder;
 use crate::package::Package;
 use crate::package::revision::{
-    KEPT, Record, Revisions, Status, Switching, SwitchoverAnswer, SwitchoverOutcome,
+    KEPT, Record, Revisions, Status, Switching, SwitchoverAnswer, SwitchoverDecision,
 };
 use crate::package::trace::Trace;
 use crate::supervision::{Daemon, IncomingSwitchover, MemberEnded, Starting};
@@ -72,14 +72,14 @@ enum Serving {
 struct LiveDeployment {
     leader: Arc<Leader>,
     daemon: Arc<Mutex<Option<Daemon>>>,
-    stated: Stated,
+    stated: ExplicitKeys,
     status_stop: CancellationToken,
 }
 
 /// A deployment brought up and not yet served.
 pub(crate) struct Deployment {
     pub(crate) config: Config,
-    pub(crate) stated: Stated,
+    pub(crate) stated: ExplicitKeys,
     pub(crate) leader: Arc<Leader>,
     pub(crate) daemon: Option<Daemon>,
     pub(crate) streams: Vec<StreamSnapshot>,
@@ -729,7 +729,7 @@ impl Node {
         match Box::pin(self.bring(&package, &checkpoints, number, join)).await {
             Ok(Some(brought)) => {
                 self.revisions
-                    .converged(number, began.elapsed().as_secs_f64(), None)?;
+                    .converged(number, began.elapsed().as_secs_f64(), (None, None))?;
                 self.revisions.prune(KEPT)?;
                 self.recorder.serve(number, brought.leader.replicas().len());
                 self.observe_revision(number);
@@ -867,7 +867,7 @@ impl Node {
     async fn bring_up(
         &self,
         config: Config,
-        stated: Stated,
+        stated: ExplicitKeys,
         checkpoints: &crate::leader::prepare::Checkpoints,
         revision: u64,
         join: Option<(::service::Listener, ::service::Endpoint)>,
@@ -1857,6 +1857,7 @@ impl Node {
         if let Some(Followed {
             switched: Some(switched),
             opens,
+            calibration,
             ..
         }) = &followed
         {
@@ -1865,14 +1866,18 @@ impl Node {
                 begin_to_switch_s = switched.saturating_duration_since(began).as_secs_f64(),
                 switch_to_converged_s = switched.elapsed().as_secs_f64(),
                 opens,
+                calibration_rows = calibration.map(|(rows, _)| rows),
+                calibration_placements = calibration.map(|(_, placements)| placements),
                 "an update committed"
             );
         }
+        // The sample the update's bounds were calibrated on, which the revision's record states.
+        let calibration = followed.as_ref().and_then(|followed| followed.calibration);
         let revisions = Arc::clone(&self.revisions);
         let refused = ended.as_ref().err().map(|refused| refused.message.clone());
         revised(move || match refused {
             None => service::logging::timed("converged", || {
-                revisions.converged(number, seconds, modules)
+                revisions.converged(number, seconds, (modules, calibration))
             }),
             Some(reason) => revisions.ended(number, Status::RolledBack, reason, seconds),
         })
