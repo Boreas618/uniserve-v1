@@ -165,6 +165,10 @@ impl DeviceTable {
         )
     }
 
+    pub(crate) fn existing_device(&self, device: DeviceId) -> Option<Arc<DeviceState>> {
+        lock(&self.devices).get(&device).cloned()
+    }
+
     pub(crate) fn all_devices(&self) -> Vec<Arc<DeviceState>> {
         lock(&self.devices).values().cloned().collect()
     }

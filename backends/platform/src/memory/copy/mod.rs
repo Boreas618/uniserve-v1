@@ -626,17 +626,28 @@ fn coalesce_copy_pairs(pairs: &[(CopyDst, Lease)]) -> Vec<(CopyDst, Lease)> {
     let mut sorted = pairs.to_vec();
     sorted.sort_unstable_by_key(|(to, from)| (to.address(), from.address()));
     let mut merged: Vec<(CopyDst, Lease)> = Vec::with_capacity(sorted.len());
+    let mut prev_to_region: crate::memory::lease::CachedRegionBounds = None;
+    let mut prev_from_region: crate::memory::lease::CachedRegionBounds = None;
     for (to, from) in sorted {
         if let Some((prev_to, prev_from)) = merged.last_mut()
-            && let (Some(merged_to), Some(merged_from)) = (
-                prev_to.merge_contiguous(&to),
-                prev_from.merge_contiguous(&from),
-            )
+            && prev_to
+                .address()
+                .checked_add(prev_to.bytes())
+                .is_some_and(|end| end == to.address())
+            && prev_from
+                .raw_address()
+                .checked_add(prev_from.bytes())
+                .is_some_and(|end| end == from.raw_address())
+            && let Some(merged_to) = prev_to.merge_contiguous_cached(&to, &mut prev_to_region)
+            && let Some(merged_from) =
+                prev_from.merge_contiguous_cached(&from, None, &mut prev_from_region)
         {
             *prev_to = merged_to;
             *prev_from = merged_from;
             continue;
         }
+        prev_to_region = None;
+        prev_from_region = None;
         merged.push((to, from));
     }
     merged

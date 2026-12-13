@@ -183,6 +183,26 @@ pub(crate) fn lookup(address: u64) -> Option<(u64, u64, RegionAccess)> {
     None
 }
 
+/// Looks up the active region covering `address`, checking `hint`'s [`PermissionMap`] first
+/// before falling back to any other device in the active device table.
+pub(crate) fn lookup_hint(hint: DeviceId, address: u64) -> Option<(u64, u64, RegionAccess)> {
+    let table = crate::context::active_table();
+    if let Some(state) = table.existing_device(hint)
+        && let Some(found) = state.regions().find_address(address)
+    {
+        return Some(found);
+    }
+    for state in table.all_devices() {
+        if state.regions().device == hint {
+            continue;
+        }
+        if let Some(found) = state.regions().find_address(address) {
+            return Some(found);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 fn lookup_on(device: DeviceId, address: u64) -> Option<(u64, u64, RegionAccess)> {
     crate::context::device_state(device)
