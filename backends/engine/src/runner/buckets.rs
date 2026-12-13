@@ -443,24 +443,32 @@ pub(crate) enum WarmupProfile {
     /// join buckets) without pre-capturing prefill, scored, or sampled combinations.
     Cold,
     /// Co-resident epoch replacement succeeding a live predecessor: bounds warmed decode/verify
-    /// rows to the smallest tier holding `active_rows` (all tiers when `0`) and includes sampled
-    /// decode/verify tiers in that same active window when `warm_sampled` is true.
+    /// rows to the smallest tier holding `active_rows` (all tiers when `0`), includes sampled
+    /// decode/verify tiers in that same active window when `warm_sampled` is true, and when
+    /// `active_rows > 0 && block_tokens > 1`, pre-captures the compact continuation-tail prefill
+    /// buckets (`tokens <= active_rows * (block_tokens - 1)`) at the active row tier so migrated
+    /// requests' uncheckpointed sub-block tails execute via CUDA graphs on step 1 instead of
+    /// falling back to eager + background capture during the switchover pause window.
     Replace {
         warm_sampled: bool,
         active_rows: u32,
+        block_tokens: u32,
     },
 }
 
 impl WarmupProfile {
-    /// Derives the startup warmup profile from an optional predecessor descriptor.
+    /// Derives the startup warmup profile from an optional predecessor descriptor and KV block
+    /// token size (`kv_cache.block_tokens()`).
     pub(crate) fn from_predecessor(
         predecessor: Option<&proto::request::wire::Predecessor>,
+        block_tokens: u32,
     ) -> Self {
         match predecessor {
             None => Self::Cold,
             Some(predecessor) => Self::Replace {
                 warm_sampled: predecessor.warm_sampled,
                 active_rows: predecessor.active_rows,
+                block_tokens,
             },
         }
     }
@@ -481,12 +489,13 @@ impl WarmupProfile {
 ///
 /// Preserves the relative order of `buckets`.
 pub(crate) fn hot_startup_buckets(buckets: &[Bucket], profile: WarmupProfile) -> Vec<Bucket> {
-    let (warm_sampled, active_rows) = match profile {
-        WarmupProfile::Cold => (false, 0),
+    let (warm_sampled, active_rows, block_tokens) = match profile {
+        WarmupProfile::Cold => (false, 0, 0),
         WarmupProfile::Replace {
             warm_sampled,
             active_rows,
-        } => (warm_sampled, active_rows),
+            block_tokens,
+        } => (warm_sampled, active_rows, block_tokens),
     };
 
     let mut selected = BTreeSet::new();
@@ -559,6 +568,70 @@ pub(crate) fn hot_startup_buckets(buckets: &[Bucket], profile: WarmupProfile) ->
                 .or_else(|| group.iter().copied().max_by_key(|b| (b.tokens, b.rows)));
             if let Some(bucket) = prefill_widest {
                 selected.insert(bucket.clone());
+            }
+        }
+    }
+
+    // On a live replacement (`active_rows > 0`) with multi-token KV blocks (`block_tokens > 1`),
+    // each migrated request carries up to `block_tokens - 1` uncheckpointed tail tokens past its
+    // last full block boundary. Pre-capturing the compact continuation-tail prefill buckets at the
+    // active row tier (`tokens <= active_rows * (block_tokens - 1)`) eliminates first-step eager
+    // fallback and concurrent background graph capture during the switchover pause window.
+    if active_rows > 0 && block_tokens > 1 {
+        let tail_budget = active_rows.saturating_mul(block_tokens - 1);
+        let mut tail_groups: std::collections::BTreeMap<
+            (&str, StepMode, u32, u32, BatchExtent),
+            Vec<&Bucket>,
+        > = std::collections::BTreeMap::new();
+        for bucket in buckets {
+            if !bucket.is_prefill() {
+                continue;
+            }
+            let tail_mode = bucket.mode == StepMode::PREFILL_WRITE
+                || bucket.mode == StepMode::PREFILL_GREEDY
+                || (warm_sampled && bucket.mode == StepMode::PREFILL_OUTPUT);
+            if !tail_mode {
+                continue;
+            }
+            if bucket.capacity > tail_budget {
+                continue;
+            }
+            tail_groups
+                .entry((
+                    bucket.function.as_ref(),
+                    bucket.mode,
+                    bucket.capacity,
+                    bucket.microbatches,
+                    bucket.extent,
+                ))
+                .or_default()
+                .push(bucket);
+        }
+        for group in tail_groups.into_values() {
+            let Some(row_cap) = group
+                .iter()
+                .map(|b| b.rows)
+                .filter(|&rows| rows >= active_rows)
+                .min()
+                .or_else(|| group.iter().map(|b| b.rows).max())
+            else {
+                continue;
+            };
+            let mut matched_any = false;
+            for &bucket in group
+                .iter()
+                .filter(|b| b.rows == row_cap && b.tokens <= tail_budget)
+            {
+                selected.insert(bucket.clone());
+                matched_any = true;
+            }
+            if !matched_any
+                && let Some(&smallest) = group
+                    .iter()
+                    .filter(|b| b.rows == row_cap)
+                    .min_by_key(|b| b.tokens)
+            {
+                selected.insert(smallest.clone());
             }
         }
     }
@@ -1314,12 +1387,14 @@ mod tests {
         );
         assert!(!cold_hot.iter().any(Bucket::is_prefill));
 
-        // Co-resident greedy replacement at concurrency 16 bounds decode tiers to <= 16.
+        // Co-resident greedy replacement at concurrency 16 with `block_tokens = 0` bounds decode
+        // tiers to <= 16 without prefill.
         let greedy_replace = hot_startup_buckets(
             &all,
             WarmupProfile::Replace {
                 warm_sampled: false,
                 active_rows: 16,
+                block_tokens: 0,
             },
         );
         assert_eq!(greedy_replace.len(), 3);
@@ -1330,12 +1405,35 @@ mod tests {
         assert!(!greedy_replace.contains(&Bucket::decode(64, true)));
         assert!(!greedy_replace.iter().any(Bucket::is_prefill));
 
+        // Co-resident greedy replacement at concurrency 16 with `block_tokens = 16` warms the same
+        // decode tiers plus compact continuation-tail prefill buckets (`rows == 16`,
+        // `tokens <= 16 * 15 = 240`, `PREFILL_WRITE` and `PREFILL_GREEDY` only).
+        let tail_replace = hot_startup_buckets(
+            &all,
+            WarmupProfile::Replace {
+                warm_sampled: false,
+                active_rows: 16,
+                block_tokens: 16,
+            },
+        );
+        for rows in [1, 8, 16] {
+            assert!(tail_replace.contains(&Bucket::decode(rows, true)));
+        }
+        for tokens in [32, 64, 128] {
+            assert!(tail_replace.contains(&Bucket::prefill(16, tokens, StepMode::PREFILL_WRITE)));
+            assert!(tail_replace.contains(&Bucket::prefill(16, tokens, StepMode::PREFILL_GREEDY)));
+        }
+        assert!(!tail_replace.contains(&Bucket::prefill(16, 256, StepMode::PREFILL_GREEDY)));
+        assert!(!tail_replace.contains(&Bucket::prefill(16, 64, StepMode::PREFILL_OUTPUT)));
+        assert!(!tail_replace.contains(&Bucket::prefill(16, 64, StepMode::PREFILL_SCORED)));
+
         // Idle sampled replacement warms both greedy and sampled decode tiers without prefill.
         let hot = hot_startup_buckets(
             &all,
             WarmupProfile::Replace {
                 warm_sampled: true,
                 active_rows: 0,
+                block_tokens: 16,
             },
         );
         assert_eq!(hot.len(), 10);
@@ -1384,6 +1482,7 @@ mod tests {
             WarmupProfile::Replace {
                 warm_sampled: false,
                 active_rows: 16,
+                block_tokens: 0,
             },
         );
         // Every independent decode/prefill tier is still pre-planned even when `hot_startup_buckets`
@@ -1465,12 +1564,13 @@ mod tests {
         }
         assert!(!cold_hot.iter().any(Bucket::is_prefill));
 
-        // Co-resident greedy replacement at active_rows=16 warms [1, 2, 4, 8, 16] only.
+        // Co-resident greedy replacement at active_rows=16 with block_tokens=0 warms [1, 2, 4, 8, 16] only.
         let greedy_c16 = hot_startup_buckets(
             &all,
             WarmupProfile::Replace {
                 warm_sampled: false,
                 active_rows: 16,
+                block_tokens: 0,
             },
         );
         assert_eq!(greedy_c16.len(), 5);
@@ -1481,12 +1581,13 @@ mod tests {
             assert!(!greedy_c16.contains(&verify(rows, true)));
         }
 
-        // Co-resident sampled replacement at active_rows=8 warms both greedy and sampled <= 8.
+        // Co-resident sampled replacement at active_rows=8 with block_tokens=0 warms both greedy and sampled <= 8.
         let sampled_c8 = hot_startup_buckets(
             &all,
             WarmupProfile::Replace {
                 warm_sampled: true,
                 active_rows: 8,
+                block_tokens: 0,
             },
         );
         assert_eq!(sampled_c8.len(), 8);
@@ -1508,6 +1609,7 @@ mod tests {
             WarmupProfile::Replace {
                 warm_sampled: true,
                 active_rows: 8,
+                block_tokens: 0,
             },
         );
         assert_eq!(planned_c8.len(), 41);

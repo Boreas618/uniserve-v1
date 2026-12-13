@@ -769,7 +769,7 @@ fn open_rank(
         .collect();
     let (_, fraction) = model_runner.fractions()?;
     let peers = model_runner.peers(device)?;
-    let kv_peers = model_runner.kv_peers(device)?;
+    let kv_peers = model_runner.kv_peers(device, client.runtime().map(|r| r.as_ref()))?;
     check_open_alive()?;
     let pool = GraphPool::open(
         background,
