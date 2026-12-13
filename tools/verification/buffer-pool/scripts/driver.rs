@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use hlse_core::buffer_pool::model::SessionNames;
-use hlse_core::buffer_pool::{BufferPool, ClientId, Memories, Output, QueueId, Revoke};
+use hlse_core::buffer_pool::{BufferPool, ClientId, Input, Memories, Output, QueueId, Revoke};
 use hlse_core::key::Key;
 use hlse_core::machine::Machine;
 use hlse_core::replay::{JsonValue, ReplayDriver, StepAction, TraceReplay, TraceStep};
@@ -477,9 +477,13 @@ impl Driver {
                 schedulers: vec![stated_groups.iter().map(|g| g.id).collect()],
                 groups: stated_groups,
             };
-            let numbers = pool
-                .admit(client, &open)
-                .unwrap_or_else(|err| panic!("admitting epoch {ep}: {err}"));
+            Machine::take(&mut pool, Input::Admit { client, open });
+            let numbers = match pool.next_response() {
+                Some(Output::Admitted(res)) => {
+                    res.unwrap_or_else(|err| panic!("admitting epoch {ep}: {err}"))
+                }
+                other => panic!("expected Admitted, got {other:?}"),
+            };
             for (region, (number, _)) in regions.iter().zip(numbers) {
                 region_ids.insert(region.name.clone(), number);
             }
@@ -490,7 +494,14 @@ impl Driver {
         for (name, (tier, space, init, all)) in &stated {
             if *tier == Medium::Device && space != "kv" && init < all {
                 let idx = spaces.iter().position(|s| s == space).expect("space") as u8;
-                pool.grant(idx, u64::from(*init) * UNIT_BYTES, u64::from(all - init) * UNIT_BYTES);
+                Machine::take(
+                    &mut pool,
+                    Input::Grant {
+                        space: idx,
+                        offset: u64::from(*init) * UNIT_BYTES,
+                        bytes: u64::from(all - init) * UNIT_BYTES,
+                    },
+                );
             }
             let _ = name;
         }
@@ -603,6 +614,18 @@ impl Driver {
         (self.epoch_to_client[ep], 0)
     }
 
+    fn take_request(&mut self, queue: QueueId, id: RequestId, request: Request) {
+        Machine::take(
+            &mut self.pool,
+            Input::Request {
+                queue,
+                id,
+                request,
+                budget: usize::MAX,
+            },
+        );
+    }
+
     /// Once the session of `client` is gone, every KV arena its scheduler held the lease of
     /// passes to the open session that maps it, as an engine takes the lease when it is promoted
     /// (`Lease`): its allocator answers that arena's questions from now on.
@@ -620,7 +643,7 @@ impl Driver {
             if let Some(heir) = heir {
                 let q = (heir, 0);
                 let rid = self.alloc_req(q);
-                self.pool.take(q, rid, Request::Lease { arena: u32::from(kr.region_id) });
+                self.take_request(q, rid, Request::Lease { arena: u32::from(kr.region_id) });
                 self.drain_outputs();
                 self.exp_completions.push((q, rid, Completion::Done));
                 self.lessees.insert(kr.region_id, heir);
@@ -834,7 +857,14 @@ impl Driver {
                     let pre_c = tla_completed_of(prev, &gm.name);
                     let post_c = tla_completed_of(post, &gm.name);
                     if post_c > pre_c {
-                        self.pool.advance(gm.client, gm.gid, post_c);
+                        Machine::take(
+                            &mut self.pool,
+                            Input::Advance {
+                                client: gm.client,
+                                group: gm.gid,
+                                completed: post_c,
+                            },
+                        );
                         self.drain_outputs();
                     }
                 }
@@ -850,7 +880,7 @@ impl Driver {
                 self.next_owner_num += 1;
                 self.tla_owner_to_rust.insert(o.to_owned(), oid);
 
-                self.pool.take(q, rid, Request::Attach { owner: oid, group: gm.gid });
+                self.take_request(q, rid, Request::Attach { owner: oid, group: gm.gid });
                 self.drain_outputs();
 
                 let tla_slot = post.get("oslot").tla_fn_get(o).as_str();
@@ -876,7 +906,7 @@ impl Driver {
                 // `Grow` of the owner's KV context through the position: one block, whose page
                 // the allocator places at the unit the model took (`Obtain`: a free one).
                 let stamp = self.pool.group_completed(gm.client, gm.gid).unwrap_or(0) + 1;
-                self.pool.take(
+                self.take_request(
                     q,
                     rid,
                     Request::Grow {
@@ -912,7 +942,7 @@ impl Driver {
                 let at = pos_index(&self.cfg, p);
                 let key = key_for_tla(k);
 
-                self.pool.take(
+                self.take_request(
                     q,
                     rid,
                     Request::Pin {
@@ -948,7 +978,7 @@ impl Driver {
                 let at = pos_index(&self.cfg, p);
                 let key = key_for_tla(k);
 
-                self.pool.take(
+                self.take_request(
                     q,
                     rid,
                     Request::Clone {
@@ -1014,7 +1044,7 @@ impl Driver {
                 let at = pos_index(&self.cfg, p);
                 let key = key_for_tla(k);
 
-                self.pool.take(
+                self.take_request(
                     q,
                     rid,
                     Request::Load {
@@ -1081,7 +1111,7 @@ impl Driver {
                 let rid = self.alloc_req(q);
                 let key = key_for_tla(k);
 
-                self.pool.take(
+                self.take_request(
                     q,
                     rid,
                     Request::Store {
@@ -1154,7 +1184,7 @@ impl Driver {
                 let oid = self.tla_owner_to_rust[o];
                 let key = key_for_tla(k);
 
-                self.pool.take(
+                self.take_request(
                     q,
                     rid,
                     Request::Save {
@@ -1224,7 +1254,7 @@ impl Driver {
                 let oid = self.tla_owner_to_rust[o];
                 let key = key_for_tla(k);
 
-                self.pool.take(q, rid, Request::Restore { owner: oid, key });
+                self.take_request(q, rid, Request::Restore { owner: oid, key });
                 self.drain_outputs();
 
                 let added = jval_set_diff(post.get("copies").as_tla_set(), prev.get("copies").as_tla_set());
@@ -1280,7 +1310,7 @@ impl Driver {
                     .expect("no open session for SimEvict");
                 let q = self.queue_of_epoch(&open_ep);
                 let rid = self.alloc_req(q);
-                self.pool.take(q, rid, Request::Evict { keys: vec![key] });
+                self.take_request(q, rid, Request::Evict { keys: vec![key] });
                 self.drain_outputs();
                 self.exp_completions
                     .push((q, rid, Completion::Evicted { keys: vec![key] }));
@@ -1311,7 +1341,7 @@ impl Driver {
                         .iter()
                         .all(|p| prev.get("table").tla_fn_get(o).tla_fn_get(p.as_str()).get("k").as_str() != "none");
 
-                self.pool.take(
+                self.take_request(
                     q,
                     rid,
                     Request::Release {
@@ -1391,7 +1421,7 @@ impl Driver {
                     jval_set_diff(post.get("deferred").as_tla_set(), prev.get("deferred").as_tla_set());
                 let accepted = !added_def.is_empty();
 
-                self.pool.take(
+                self.take_request(
                     q,
                     rid,
                     Request::Commit {
@@ -1444,7 +1474,7 @@ impl Driver {
                     _ => RequestId(900_000 + cid as u64),
                 };
 
-                self.pool.take(
+                self.take_request(
                     q,
                     rid,
                     Request::Finish {
@@ -1483,7 +1513,7 @@ impl Driver {
                     jval_set_diff(post.get("deferred").as_tla_set(), prev.get("deferred").as_tla_set());
                 let accepted = !added_def.is_empty();
 
-                self.pool.take(
+                self.take_request(
                     q,
                     rid,
                     Request::Lend {
@@ -1559,7 +1589,7 @@ impl Driver {
                 let added_def =
                     jval_set_diff(post.get("deferred").as_tla_set(), prev.get("deferred").as_tla_set());
 
-                self.pool.take(
+                self.take_request(
                     q,
                     rid,
                     Request::Replicate {
@@ -1781,7 +1811,7 @@ impl Driver {
                     }
                 };
 
-                self.pool.take(
+                self.take_request(
                     q,
                     rid,
                     Request::Import {
@@ -1839,7 +1869,18 @@ impl Driver {
                 let oid = self.tla_owner_to_rust[o];
                 let peer = self.next_peer_id;
                 self.next_peer_id += 1;
-                let res = self.pool.borrow(peer, client, oid);
+                Machine::take(
+                    &mut self.pool,
+                    Input::Borrow {
+                        peer,
+                        client,
+                        owner: oid,
+                    },
+                );
+                let res = match self.pool.next_response() {
+                    Some(Output::Borrowed(lent)) => lent,
+                    other => panic!("expected Borrowed, got {other:?}"),
+                };
                 assert!(res.is_some(), "step {step_idx} SimBorrow({o}) returned None");
                 self.active_borrows.insert((o.to_owned(), units), peer);
                 self.drain_outputs();
@@ -1852,7 +1893,14 @@ impl Driver {
                 let ep = &self.cfg.owner_epoch[o];
                 let client = self.epoch_to_client[ep];
                 let oid = self.tla_owner_to_rust[o];
-                let changed = self.pool.give_back(client, oid);
+                Machine::take(
+                    &mut self.pool,
+                    Input::GiveBack { client, owner: oid },
+                );
+                let changed = match self.pool.next_response() {
+                    Some(Output::Changed(changed)) => changed,
+                    other => panic!("expected Changed, got {other:?}"),
+                };
                 assert!(changed, "step {step_idx} SimGiveBack({o}) returned false");
                 self.drain_outputs();
 
@@ -1884,7 +1932,17 @@ impl Driver {
                     .active_borrows
                     .remove(&(o.to_owned(), units))
                     .unwrap_or_else(|| panic!("missing active borrow for {o} at step {step_idx}"));
-                let changed = self.pool.release_borrows(peer, (client, oid));
+                Machine::take(
+                    &mut self.pool,
+                    Input::ReleaseBorrows {
+                        peer,
+                        lend: (client, oid),
+                    },
+                );
+                let changed = match self.pool.next_response() {
+                    Some(Output::Changed(changed)) => changed,
+                    other => panic!("expected Changed, got {other:?}"),
+                };
                 assert!(changed, "step {step_idx} SimReleaseBorrow({o}) returned false");
                 self.drain_outputs();
             }
@@ -1915,7 +1973,14 @@ impl Driver {
                     .unwrap_or_else(|| panic!("missing active borrow for {o} at step {step_idx}"));
                 // R9: the pool keeps the borrow's blocks and asks for its revocation, one per
                 // borrow of the closed connection.
-                let asked = self.pool.borrower_gone(peer);
+                Machine::take(&mut self.pool, Input::BorrowerGone { peer });
+                let mut asked = Vec::new();
+                while let Some(out) = self.pool.next_response() {
+                    match out {
+                        Output::Revoke(revoke) => asked.push(revoke),
+                        other => panic!("expected Revoke, got {other:?}"),
+                    }
+                }
                 assert_eq!(asked.len(), 1, "step {step_idx} SimBorrowerGone({o}): one revocation asked");
                 self.revokes.entry(key).or_default().extend(asked);
                 self.drain_outputs();
@@ -1939,7 +2004,11 @@ impl Driver {
                     .unwrap_or_else(|| panic!("missing revocation for {o} at step {step_idx}"));
                 // Every connection's borrow the model's one expired record stands for is let go.
                 for revoke in asked {
-                    let released = self.pool.revoked(revoke.revoked());
+                    Machine::take(&mut self.pool, Input::Revoked(revoke.revoked()));
+                    let released = match self.pool.next_response() {
+                        Some(Output::Changed(released)) => released,
+                        other => panic!("expected Changed, got {other:?}"),
+                    };
                     assert!(released, "step {step_idx} SimRevoked({o}) released nothing");
                 }
                 self.drain_outputs();
@@ -1972,7 +2041,14 @@ impl Driver {
                     post.get("table").tla_fn_get(o).tla_fn_get(p0).get("k").as_str() == "private"
                 };
 
-                self.pool.ended((q, rid), ok);
+                Machine::take(
+                    &mut self.pool,
+                    Input::Ended {
+                        queue: q,
+                        request: rid,
+                        ok,
+                    },
+                );
                 self.drain_outputs();
 
                 if o_live {
@@ -2016,7 +2092,14 @@ impl Driver {
                     .iter()
                     .any(|m| m.as_str() == to_mem.as_str());
 
-                self.pool.ended((q, rid), ok);
+                Machine::take(
+                    &mut self.pool,
+                    Input::Ended {
+                        queue: q,
+                        request: rid,
+                        ok,
+                    },
+                );
                 self.drain_outputs();
 
                 let o_open = self.pool.has_session(q.0);
@@ -2039,7 +2122,7 @@ impl Driver {
             "SimCommitUpdate" => {
                 let ep = args[0].as_str();
                 let epoch_num = self.epoch_to_num[ep];
-                self.pool.commit_update(epoch_num);
+                Machine::take(&mut self.pool, Input::CommitUpdate(epoch_num));
                 self.drain_outputs();
             }
 
@@ -2047,8 +2130,20 @@ impl Driver {
                 let ep = args[0].as_str();
                 let client = self.epoch_to_client[ep];
                 let epoch_num = self.epoch_to_num[ep];
-                self.pool.close(client);
-                self.pool.roll_back(epoch_num);
+                Machine::take(
+                    &mut self.pool,
+                    Input::Close {
+                        client,
+                        budget: usize::MAX,
+                    },
+                );
+                Machine::take(
+                    &mut self.pool,
+                    Input::RollBack {
+                        epoch: epoch_num,
+                        budget: usize::MAX,
+                    },
+                );
                 self.names.update(&self.pool.open_sessions());
                 self.drain_outputs();
             }
@@ -2080,7 +2175,7 @@ impl Driver {
                 };
 
                 let rid = self.alloc_req(q);
-                self.pool.take(
+                self.take_request(
                     q,
                     rid,
                     Request::Resize {
@@ -2128,7 +2223,7 @@ impl Driver {
                     .copied()
                     .unwrap_or(HUGE_DEADLINE);
 
-                self.pool.take(
+                self.take_request(
                     q,
                     rid,
                     Request::Prefetch {
@@ -2176,9 +2271,15 @@ impl Driver {
                     .copied()
                     .unwrap_or(HUGE_DEADLINE);
                 let put_dur = deadline.saturating_sub(self.pool.now());
-                self.pool.set_deadlines_ns(HUGE_DEADLINE, put_dur);
+                Machine::take(
+                    &mut self.pool,
+                    Input::SetDeadlines {
+                        transfer_ns: HUGE_DEADLINE,
+                        put_ns: put_dur,
+                    },
+                );
 
-                self.pool.take(
+                self.take_request(
                     q,
                     rid,
                     Request::Store {
@@ -2203,7 +2304,11 @@ impl Driver {
                 let tkey = tla_task_key(t);
                 let (q, rid, _) = self.active_tasks[&tkey].clone();
                 let target_now = 1_000_000 + (step_idx as u64) * 10;
-                let changed = self.pool.tick(target_now);
+                Machine::take(&mut self.pool, Input::Tick(target_now));
+                let changed = match self.pool.next_response() {
+                    Some(Output::Changed(changed)) => changed,
+                    other => panic!("expected Changed, got {other:?}"),
+                };
                 assert!(changed, "step {step_idx} SimDeadline tick({target_now}) returned false");
                 self.drain_outputs();
 
@@ -2230,7 +2335,14 @@ impl Driver {
                 let found = !expired && post.get("hcache").tla_fn_get(k).as_str() == t.get("h").as_str();
 
                 if found {
-                    self.pool.done((q, rid), 1);
+                    Machine::take(
+                        &mut self.pool,
+                        Input::Done {
+                            queue: q,
+                            request: rid,
+                            tokens: 1,
+                        },
+                    );
                     self.drain_outputs();
                     self.exp_completions.push((
                         q,
@@ -2238,7 +2350,14 @@ impl Driver {
                         Completion::Prefetched { found: 1 },
                     ));
                 } else {
-                    self.pool.ended((q, rid), false);
+                    Machine::take(
+                        &mut self.pool,
+                        Input::Ended {
+                            queue: q,
+                            request: rid,
+                            ok: false,
+                        },
+                    );
                     self.drain_outputs();
                     if !expired {
                         self.exp_completions.push((
@@ -2269,7 +2388,14 @@ impl Driver {
                         .any(|v| v.as_str() == k);
 
                 if stored {
-                    self.pool.done((q, rid), 0);
+                    Machine::take(
+                        &mut self.pool,
+                        Input::Done {
+                            queue: q,
+                            request: rid,
+                            tokens: 0,
+                        },
+                    );
                     self.drain_outputs();
                     self.exp_completions.push((
                         q,
@@ -2279,7 +2405,14 @@ impl Driver {
                         },
                     ));
                 } else {
-                    self.pool.ended((q, rid), false);
+                    Machine::take(
+                        &mut self.pool,
+                        Input::Ended {
+                            queue: q,
+                            request: rid,
+                            ok: false,
+                        },
+                    );
                     self.drain_outputs();
                     if !expired {
                         self.exp_completions
@@ -2325,7 +2458,13 @@ impl Driver {
                 self.lent.retain(|_, q| q.0 != client);
                 self.pending_replicates.retain(|(_, _, _, q, _)| q.0 != client);
 
-                self.pool.close(client);
+                Machine::take(
+                    &mut self.pool,
+                    Input::Close {
+                        client,
+                        budget: usize::MAX,
+                    },
+                );
                 self.names.update(&self.pool.open_sessions());
                 self.drain_outputs();
                 self.promote_lessees(client);

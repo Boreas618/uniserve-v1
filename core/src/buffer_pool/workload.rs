@@ -1934,7 +1934,8 @@ impl BufferPool {
     ///
     /// Delegates to [`Self::take_budgeted`] with `usize::MAX` so synchronous and bounded-step
     /// execution share one unified path.
-    pub fn take(&mut self, queue: QueueId, id: RequestId, request: Request)
+    #[cfg(any(verus_keep_ghost, test))]
+    pub(crate) fn take(&mut self, queue: QueueId, id: RequestId, request: Request)
         requires
             old(self).safe_inv(),
         ensures

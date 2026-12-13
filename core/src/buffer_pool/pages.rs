@@ -414,10 +414,10 @@ pub(crate) struct Paging {
     /// entire `unpublished` map (`#1433` A2). Stale keys removed from `unpublished` are lazily
     /// skipped on pop. Rebuilt from `unpublished` on snapshot restore (`FORMATS` stays 17).
     pub(crate) unpublished_queues: DenseMap<u32, FifoQueue<UnpublishedKey>>,
-    /// The ends of moves carried out whose block a copy of the pool still reads, in the order
-    /// they came ([`BufferPool::answered`]): each move stays in flight, its old place the block's
-    /// page, until no copy reads the block, and its ledger takes the end then
-    /// ([`BufferPool::answer_held_ends`]).
+    /// The ends of moves carried out whose block a copy or cross-host borrow of the pool still
+    /// reads, in the order they came ([`BufferPool::answered`]): each move stays in flight, its old
+    /// place the block's page, until no copy or borrow reads the block, and its ledger takes the
+    /// end then ([`BufferPool::answer_held_ends`]).
     pub(crate) held_ends: Vec<HeldEnd>,
 }
 
@@ -7094,13 +7094,13 @@ impl BufferPool {
             }
     }
 
-    /// Whether any block read by one copy (`reads`) has page set `set`.
-    pub(crate) open spec fn copy_reads_set(
+    /// Whether any block in `list` has page set `set`.
+    pub(crate) open spec fn block_list_has_set(
         blocks: Seq<Option<super::Block>>,
-        reads: Seq<BlockId>,
+        list: Seq<BlockId>,
         set: BlockId,
     ) -> bool {
-        exists|r: int| 0 <= r < reads.len() && Self::block_has_set(blocks, #[trigger] reads[r], set)
+        exists|r: int| 0 <= r < list.len() && Self::block_has_set(blocks, #[trigger] list[r], set)
     }
 
     /// Whether any copy of one task (`copies`) reads a block with page set `set`.
@@ -7111,11 +7111,12 @@ impl BufferPool {
     ) -> bool {
         exists|c: int|
             0 <= c < copies.len()
-                && Self::copy_reads_set(blocks, (#[trigger] copies[c]).reads@, set)
+                && Self::block_list_has_set(blocks, (#[trigger] copies[c]).reads@, set)
     }
 
     /// Whether any live copy of the pool reads a block whose pages are page set `set`.
-    pub(crate) open spec fn spec_reads_set(&self, set: BlockId) -> bool {
+    #[verifier::opaque]
+    pub(crate) open spec fn spec_copies_read_set(&self, set: BlockId) -> bool {
         exists|t: int|
             0 <= t < self.workload.copies.keys_spec().len()
                 && Self::task_copies_read_set(
@@ -7125,8 +7126,28 @@ impl BufferPool {
                 )
     }
 
-    /// Whether a live copy of the pool reads the block of the in-flight move numbered `id` in
-    /// `ledger`.
+    /// Whether any standing cross-host borrow (active or awaiting revocation) holds a block whose
+    /// pages are page set `set`.
+    #[verifier::opaque]
+    pub(crate) open spec fn spec_borrows_read_set(&self, set: BlockId) -> bool {
+        exists|b: int|
+            0 <= b < self.handoffs.borrows.keys_spec().len()
+                && Self::block_list_has_set(
+                    self.store.blocks@,
+                    (#[trigger] self.handoffs.borrows.vals_spec()[b])@,
+                    set,
+                )
+    }
+
+    /// Whether any live copy or cross-host borrow of the pool reads a block whose pages are page
+    /// set `set`.
+    #[verifier::opaque]
+    pub(crate) open spec fn spec_reads_set(&self, set: BlockId) -> bool {
+        self.spec_copies_read_set(set) || self.spec_borrows_read_set(set)
+    }
+
+    /// Whether a live copy or cross-host borrow of the pool reads the block of the in-flight move
+    /// numbered `id` in `ledger`.
     pub(crate) open spec fn spec_reads_moving(&self, ledger: LedgerId, id: u64) -> bool {
         self.paging.ledgers.dom_spec().contains(ledger)
             && match self.paging.ledgers.map_view()[ledger].spec_flight_set(id) {
@@ -7135,7 +7156,8 @@ impl BufferPool {
             }
     }
 
-    /// Whether `answer` is the successful end of a move whose block a live copy of `self` reads.
+    /// Whether `answer` is the successful end of a move whose block a live copy or cross-host
+    /// borrow of `self` reads.
     pub open(in crate::buffer_pool::pages) spec fn spec_holds_move_end(
         &self,
         answer: Reply,
@@ -7159,11 +7181,11 @@ impl BufferPool {
     /// The end of an allocator's question or of a move, made by consuming its token: given to
     /// the ledger of the queue pair whose allocator was asked.
     ///
-    /// The end of a move its workers carried out while a copy of the pool reads the moved block
-    /// is held instead ([`HeldEnd`]): the copy reads the block's old place, which the end would
-    /// retire, so the move stays in flight and the old place the block's page until no copy reads
-    /// the block ([`Self::answer_held_ends`]).
-    pub fn answered(&mut self, answer: Reply)
+    /// The end of a move its workers carried out while a copy or cross-host borrow of the pool
+    /// reads the moved block is held instead ([`HeldEnd`]): the reader reads the block's old place,
+    /// which the end would retire, so the move stays in flight and the old place the block's page
+    /// until no copy or borrow reads the block ([`Self::answer_held_ends`]).
+    pub(crate) fn answered(&mut self, answer: Reply)
         requires
             old(self).inv(),
         ensures
@@ -7202,19 +7224,25 @@ impl BufferPool {
         self.settle();
     }
 
-    /// Gives each held end of a move whose block no copy of the pool reads any more to its
-    /// ledger, in the order the ends came, as the ledger would have taken it when the move's
-    /// workers ended it ([`Self::answered`]); an end whose block a copy still reads stays held.
-    /// Called once an input may have ended copies.
+    /// Gives each held end of a move whose block no copy or cross-host borrow of the pool reads any
+    /// more to its ledger, in the order the ends came, as the ledger would have taken it when the
+    /// move's workers ended it ([`Self::answered`]); an end whose block a copy or borrow still
+    /// reads stays held. Called by [`Self::return_due`] once an input may have ended copies or
+    /// borrows.
     pub(crate) fn answer_held_ends(&mut self)
         requires
             old(self).inv(),
         ensures
             final(self).inv(),
-            super::keeps_held(*old(self), *final(self)),
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            held_eq(final(self)._ghost_priv@, old(self)._ghost_priv@),
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now_spec() == old(self).now_spec(),
-            final(self).num_regions_spec() == old(self).num_regions_spec(),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).topology.sessions == old(self).topology.sessions,
+            super::regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
+            super::reclaim_frame(*old(self), *final(self)),
     {
         if self.paging.held_ends.len() == 0 {
             return;
@@ -7227,10 +7255,15 @@ impl BufferPool {
         while held.len() > 0
             invariant
                 self.inv(),
-                super::keeps_held(*old(self), *self),
+                held_eq(self._ghost_held@, old(self)._ghost_held@),
+                held_eq(self._ghost_priv@, old(self)._ghost_priv@),
+                self._ghost_commit@ == old(self)._ghost_commit@,
                 keeps_outputs(*old(self), *self),
-                self.now_spec() == old(self).now_spec(),
-                self.num_regions_spec() == old(self).num_regions_spec(),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
+                self.topology.sessions == old(self).topology.sessions,
+                super::regions_units_le(old(self).topology.regions@, self.topology.regions@),
+                super::reclaim_frame(*old(self), *self),
             decreases held@.len(),
         {
             let Some(end) = held.pop() else {
@@ -7243,23 +7276,25 @@ impl BufferPool {
                 None => false,
             };
             if flying {
-                let ghost mid = *self;
-                self.answered(Reply {
-                    ledger: end.ledger,
-                    owner: end.owner,
-                    input: arena::Input::Finished(arena::Finished::carried(end.id, end.after)),
-                    vacated: Vec::new(),
-                });
-                proof {
-                    super::invariants::lemma_keeps_held_trans(*old(self), mid, *self);
-                    super::invariants::lemma_keeps_outputs_trans(*old(self), mid, *self);
+                if self.reads_moving(end.ledger, end.id) {
+                    self.paging.held_ends.push(end);
+                } else {
+                    let ghost mid = *self;
+                    let effects = self.ledger_take(
+                        end.ledger,
+                        arena::Input::Finished(arena::Finished::carried(end.id, end.after)),
+                    );
+                    self.apply(effects);
+                    proof {
+                        super::invariants::lemma_keeps_outputs_trans(*old(self), mid, *self);
+                    }
                 }
             }
         }
     }
 
-    /// Whether a copy of the pool reads the block of the move numbered `id` in the ledger of
-    /// `ledger`, while that move is in flight.
+    /// Whether a copy or cross-host borrow of the pool reads the block of the move numbered `id` in
+    /// the ledger of `ledger`, while that move is in flight.
     fn reads_moving(&self, ledger: LedgerId, id: u64) -> (yes: bool)
         requires
             self.inv(),
@@ -7276,18 +7311,28 @@ impl BufferPool {
         self.reads_set(set)
     }
 
-    /// Whether a copy of the pool reads a block whose pages are page set `set`: the copies
-    /// read the pages their blocks stated when they were planned.
+    /// Whether a copy or cross-host borrow of the pool reads a block whose pages are page set
+    /// `set`: local copies and remote borrowers read the pages their blocks stated when planned or
+    /// borrowed.
+    #[verifier::spinoff_prover]
     fn reads_set(&self, set: BlockId) -> (yes: bool)
         requires
             self.inv(),
         ensures
             yes == self.spec_reads_set(set),
     {
+        proof {
+            reveal(BufferPool::spec_reads_set);
+            reveal(BufferPool::spec_copies_read_set);
+            reveal(BufferPool::spec_borrows_read_set);
+            self.workload.copies.lemma_wf_lens();
+            self.handoffs.borrows.lemma_wf_lens();
+        }
         let mut t: usize = 0;
         while t < self.workload.copies.len()
             invariant
                 self.inv(),
+                self.workload.copies.vals_spec().len() == self.workload.copies.keys_spec().len(),
                 0 <= t <= self.workload.copies.keys_spec().len(),
                 forall|k: int|
                     0 <= k < t ==> !Self::task_copies_read_set(
@@ -7302,11 +7347,12 @@ impl BufferPool {
             while c < copies.len()
                 invariant
                     self.inv(),
+                    self.workload.copies.vals_spec().len() == self.workload.copies.keys_spec().len(),
                     0 <= t < self.workload.copies.keys_spec().len(),
                     *copies == self.workload.copies.vals_spec()[t as int],
                     0 <= c <= copies@.len(),
                     forall|k: int|
-                        0 <= k < c ==> !Self::copy_reads_set(
+                        0 <= k < c ==> !Self::block_list_has_set(
                             self.store.blocks@,
                             (#[trigger] copies@[k]).reads@,
                             set,
@@ -7318,6 +7364,8 @@ impl BufferPool {
                 while r < reads.len()
                     invariant
                         self.inv(),
+                        self.workload.copies.vals_spec().len()
+                            == self.workload.copies.keys_spec().len(),
                         0 <= t < self.workload.copies.keys_spec().len(),
                         *copies == self.workload.copies.vals_spec()[t as int],
                         0 <= c < copies@.len(),
@@ -7337,12 +7385,14 @@ impl BufferPool {
                             if let Some(paged) = &read.paged {
                                 if paged.set == set {
                                     proof {
+                                        reveal(BufferPool::spec_reads_set);
+                                        reveal(BufferPool::spec_copies_read_set);
                                         assert(Self::block_has_set(
                                             self.store.blocks@,
                                             reads@[r as int],
                                             set,
                                         ));
-                                        assert(Self::copy_reads_set(
+                                        assert(Self::block_list_has_set(
                                             self.store.blocks@,
                                             copies@[c as int].reads@,
                                             set,
@@ -7352,6 +7402,7 @@ impl BufferPool {
                                             self.workload.copies.vals_spec()[t as int]@,
                                             set,
                                         ));
+                                        assert(self.spec_copies_read_set(set));
                                     }
                                     return true;
                                 }
@@ -7363,6 +7414,69 @@ impl BufferPool {
                 c = c + 1;
             }
             t = t + 1;
+        }
+        let mut b: usize = 0;
+        while b < self.handoffs.borrows.len()
+            invariant
+                self.inv(),
+                self.handoffs.borrows.vals_spec().len() == self.handoffs.borrows.keys_spec().len(),
+                !self.spec_copies_read_set(set),
+                0 <= b <= self.handoffs.borrows.keys_spec().len(),
+                forall|k: int|
+                    0 <= k < b ==> !Self::block_list_has_set(
+                        self.store.blocks@,
+                        (#[trigger] self.handoffs.borrows.vals_spec()[k])@,
+                        set,
+                    ),
+            decreases self.handoffs.borrows.keys_spec().len() - b,
+        {
+            let borrowed = self.handoffs.borrows.val_at(b);
+            let mut r: usize = 0;
+            while r < borrowed.len()
+                invariant
+                    self.inv(),
+                    self.handoffs.borrows.vals_spec().len()
+                        == self.handoffs.borrows.keys_spec().len(),
+                    !self.spec_copies_read_set(set),
+                    0 <= b < self.handoffs.borrows.keys_spec().len(),
+                    *borrowed == self.handoffs.borrows.vals_spec()[b as int],
+                    0 <= r <= borrowed@.len(),
+                    forall|k: int|
+                        0 <= k < r ==> !Self::block_has_set(
+                            self.store.blocks@,
+                            #[trigger] borrowed@[k],
+                            set,
+                        ),
+                decreases borrowed@.len() - r,
+            {
+                let block = borrowed[r];
+                if block < self.store.blocks.len() {
+                    if let Some(read) = &self.store.blocks[block] {
+                        if let Some(paged) = &read.paged {
+                            if paged.set == set {
+                                proof {
+                                    reveal(BufferPool::spec_reads_set);
+                                    reveal(BufferPool::spec_borrows_read_set);
+                                    assert(Self::block_has_set(
+                                        self.store.blocks@,
+                                        borrowed@[r as int],
+                                        set,
+                                    ));
+                                    assert(Self::block_list_has_set(
+                                        self.store.blocks@,
+                                        self.handoffs.borrows.vals_spec()[b as int]@,
+                                        set,
+                                    ));
+                                    assert(self.spec_borrows_read_set(set));
+                                }
+                                return true;
+                            }
+                        }
+                    }
+                }
+                r = r + 1;
+            }
+            b = b + 1;
         }
         false
     }
@@ -7766,6 +7880,9 @@ impl BufferPool {
             super::regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
             super::reclaim_frame(*old(self), *final(self)),
     {
+        // Release any held move ends whose last reading copy or cross-host borrow just ended
+        // before flushing dirty ledgers so their retired pages return in the same step.
+        self.answer_held_ends();
         let dirty = self.flush_dirty_ledgers(false);
         let mut shrink_targets: Vec<(u8, u64, u32)> = Vec::new();
         let mut ri: usize = 0;

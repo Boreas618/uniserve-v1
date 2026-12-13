@@ -846,7 +846,7 @@ impl BufferPool {
     /// releases it, every stamp it waited for being reached, and the queue pair that lent it is
     /// told so ([`Completion::Returned`], under request number 0). What still reads its blocks
     /// keeps them (R9). Returns whether such a lend stood.
-    pub fn give_back(&mut self, client: ClientId, owner: OwnerId) -> (changed: bool)
+    pub(crate) fn give_back(&mut self, client: ClientId, owner: OwnerId) -> (changed: bool)
         requires
             old(self).inv(),
         ensures
@@ -1635,7 +1635,7 @@ impl BufferPool {
     /// may still read them is answered ([`Self::revoked`]); a held block is a holder like any
     /// other (R2). Returns the blocks and the memory their group addresses; `None` when no such
     /// lend stands, or for a peer numbered at or above [`REVOKING`].
-    pub fn borrow(&mut self, peer: u64, client: ClientId, owner: OwnerId) -> (res: Option<LentBlocks>)
+    pub(crate) fn borrow(&mut self, peer: u64, client: ClientId, owner: OwnerId) -> (res: Option<LentBlocks>)
         requires
             old(self).inv(),
         ensures
@@ -1824,6 +1824,8 @@ impl BufferPool {
             proof {
                 assert(prev@.subrange(0, prev@.len() as int) =~= prev@);
             }
+            self.sweep();
+            self.return_due();
         }
         let mut stated: Vec<(u8, u32, Vec<NamedPage>)> = Vec::with_capacity(blocks.len());
         let mut j: usize = 0;
@@ -1831,9 +1833,11 @@ impl BufferPool {
             invariant
                 self.inv(),
                 held_eq(self._ghost_held@, old(self)._ghost_held@),
-                self._ghost_priv@ == old(self)._ghost_priv@,
+                held_eq(self._ghost_priv@, old(self)._ghost_priv@),
                 self._ghost_commit@ == old(self)._ghost_commit@,
                 super::keeps_outputs(*old(self), *self),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
                 0 <= j <= blocks@.len(),
             decreases blocks@.len() - j,
         {
@@ -1853,7 +1857,7 @@ impl BufferPool {
     /// it: its import ended, and its host read the lent blocks for the last time. What nothing
     /// else holds is reclaimed. Returns whether such a borrow stood; a borrow whose connection
     /// closed is not returned so, but revoked ([`Self::borrower_gone`]).
-    pub fn release_borrows(
+    pub(crate) fn release_borrows(
         &mut self,
         peer: u64,
         (client, owner): (ClientId, OwnerId),
@@ -1885,7 +1889,7 @@ impl BufferPool {
     /// Each is held from now on by its revocation, which the returned [`Revoke`] asks the
     /// backend for, one per borrow, and released once the backend answers it
     /// ([`Self::revoked`]). A peer numbered at or above [`REVOKING`] holds no borrow.
-    pub fn borrower_gone(&mut self, peer: u64) -> (asked: Vec<Revoke>)
+    pub(crate) fn borrower_gone(&mut self, peer: u64) -> (asked: Vec<Revoke>)
         requires
             old(self).inv(),
         ensures
@@ -2185,7 +2189,7 @@ impl BufferPool {
     /// read the borrowed blocks any more, and what nothing else holds is reclaimed. Returns
     /// whether the borrow was still held by its revocation; an answer the pool holds no such
     /// borrow for changes nothing.
-    pub fn revoked(&mut self, answer: Revoked) -> (released: bool)
+    pub(crate) fn revoked(&mut self, answer: Revoked) -> (released: bool)
         requires
             old(self).inv(),
         ensures
@@ -6600,7 +6604,7 @@ impl BufferPool {
     /// under `(peer, client, owner)` and registers a [`PeerFollow`] so subsequent commits push
     /// `Output::FollowBatch` under the same borrow until `Lend`/`Detach`/`Close` emits
     /// `Output::FollowEnded`. Returns `None` if `peer >= REVOKING` or the owner is not running.
-    pub fn borrow_follow(
+    pub(crate) fn borrow_follow(
         &mut self,
         peer: u64,
         client: ClientId,
@@ -6771,6 +6775,8 @@ impl BufferPool {
             proof {
                 assert(prev@.subrange(0, prev@.len() as int) =~= prev@);
             }
+            self.sweep();
+            self.return_due();
         }
         self.peer_follows_insert((peer, client, owner), PeerFollow { sent });
         let mut stated: Vec<(u8, u32, Vec<NamedPage>)> = Vec::with_capacity(blocks.len());
@@ -6779,9 +6785,11 @@ impl BufferPool {
             invariant
                 self.inv(),
                 held_eq(self._ghost_held@, old(self)._ghost_held@),
-                self._ghost_priv@ == old(self)._ghost_priv@,
+                held_eq(self._ghost_priv@, old(self)._ghost_priv@),
                 self._ghost_commit@ == old(self)._ghost_commit@,
                 super::keeps_outputs(*old(self), *self),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
                 0 <= j <= blocks@.len(),
             decreases blocks@.len() - j,
         {
@@ -7079,7 +7087,7 @@ impl BufferPool {
     /// immediately advances it if idle: `(class, position, positions)`, each block's position in
     /// the lender's table and the request positions one lent block of its class covers, as the
     /// lender's layout states them. A block announced twice is kept once.
-    pub fn follow_remote_batch(
+    pub(crate) fn follow_remote_batch(
         &mut self,
         task: (QueueId, RequestId),
         positions: Vec<(u8, u32, u32)>,
@@ -7119,7 +7127,7 @@ impl BufferPool {
     /// Marks receiver-side remote follow `task` as closed (lender ended streaming or peer
     /// connection dropped), advancing it to emit `Followed { done: true }` + `StopFollowRemote`
     /// once no batch is in flight.
-    pub fn follow_remote_ended(&mut self, task: (QueueId, RequestId))
+    pub(crate) fn follow_remote_ended(&mut self, task: (QueueId, RequestId))
         requires
             old(self).inv(),
         ensures
