@@ -595,7 +595,7 @@ impl Scheduler {
         // and slot-contention checks prevents head-of-line deadlocks where a non-adopting request
         // (such as `WarmUp` or a new client arrival) occupies `waiting[0]` while every mapped slot
         // is held by pre-copy/follow holders waiting for their continuations behind it.
-        if !(self.lists_first() && !self.tier.listing.is_empty()) {
+        if !(self.lists_first() && self.tier.has_pending_listings()) {
             let waiting: Vec<RequestId> = self.requests.waiting.iter().copied().collect();
             for id in waiting {
                 if self.control.is_stopped() {
@@ -942,7 +942,7 @@ impl Scheduler {
         // After a drain, the first arrival asks the pool for its catalogue
         // (`Arrival::continues`); the others wait for that answer, so that none maps a block
         // another session evicted while this scheduler did not serve.
-        if self.lists_first() && !self.tier.listing.is_empty() {
+        if self.lists_first() && self.tier.has_pending_listings() {
             return Entering::Waits;
         }
         if !self.requests.contains_key(&id) {
@@ -1394,11 +1394,29 @@ impl Scheduler {
     ///
     /// Whether the schedule was asked: a step that has nothing to decide, or whose machine still
     /// waits for an earlier answer, asks it nothing.
+    #[cfg(test)]
     pub(in crate::scheduler) fn dispatch(&mut self) -> bool {
+        self.dispatch_budgeted(None, false).0
+    }
+
+    /// Runs one scheduling decision with an optional online step-time deadline for bulk
+    /// `preempt_yielding` and `readmit` loops. Returns `(asked, more_work)` where `more_work` is
+    /// `true` when additional immediately actionable preemptions or readmissions remain for the
+    /// next scheduler step.
+    pub(in crate::scheduler) fn dispatch_budgeted(
+        &mut self,
+        deadline: Option<Instant>,
+        already_preempted: bool,
+    ) -> (bool, bool) {
         if self.control.is_paused() || self.serving.deciding() {
-            return false;
+            return (false, false);
         }
-        self.preempt_yielding();
+        let mut more_work =
+            if already_preempted && deadline.is_some_and(|limit| Instant::now() >= limit) {
+                false
+            } else {
+                self.preempt_yielding(deadline)
+            };
         self.take(Input::Tick {
             now: self.control.step(),
         });
@@ -1415,7 +1433,7 @@ impl Scheduler {
         self.perform();
         if self.serving.deciding() {
             self.answer_opened();
-            return false;
+            return (false, more_work);
         }
         // Break a mutual shortage-wait stall per DP group before asking `Serving` for ready
         // candidates, so active traffic on another DP group never masks a stalled group.
@@ -1468,7 +1486,7 @@ impl Scheduler {
                     Ok(v) => v,
                     Err(error) => {
                         self.fail(error);
-                        return false;
+                        return (false, false);
                     }
                 };
                 if below {
@@ -1481,7 +1499,7 @@ impl Scheduler {
                         Ok(v) => v,
                         Err(error) => {
                             self.fail(error);
-                            return false;
+                            return (false, false);
                         }
                     };
                     if !fits_now {
@@ -1504,14 +1522,14 @@ impl Scheduler {
                 Ok(arrivals) => arrivals,
                 Err(error) => {
                     self.fail(error);
-                    return false;
+                    return (false, false);
                 }
             }
         };
         if (active_requests.is_empty() && preempted.is_empty() && arrivals.is_empty())
             || groups.is_empty()
         {
-            return false;
+            return (false, more_work);
         }
         let reached = |serving: &hlse_core::serving::Serving, id: RequestId| {
             serving
@@ -1541,7 +1559,7 @@ impl Scheduler {
                 Ok(positions) => positions,
                 Err(error) => {
                     self.fail(error);
-                    return false;
+                    return (false, false);
                 }
             };
             frees.insert(group, free);
@@ -1677,7 +1695,10 @@ impl Scheduler {
         self.answer_opened();
         super::super::spans::scheduled(first_batch..self.exec.next_batch_raw(), called, answered);
         if accepted && !faulted {
-            self.readmit(admitted);
+            let more_readmit = self.readmit(admitted, deadline);
+            if more_readmit && !self.serving.deciding() {
+                more_work = true;
+            }
             self.enter_named(entering);
         }
 
@@ -1719,7 +1740,7 @@ impl Scheduler {
                 self.perform();
             }
         }
-        asked
+        (asked, more_work)
     }
 
     /// The starvation bound (`starvation_timeout`): a ready request every decision has passed

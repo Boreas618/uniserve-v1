@@ -755,11 +755,17 @@ impl BufferPool {
         if id < self.store.blocks.len() {
             self.clear_block_unheld(id);
             let ghost pre_blocks_vec = self.store.blocks;
-        let ghost pre_blocks = self.store.blocks@;
+            let ghost pre_blocks = self.store.blocks@;
             let ghost pre_gh = self._ghost_held@;
+            let ghost pre_read_sets = self.read_sets;
+            let ghost pre_ui = self.read_sets.unheld_imported;
             let mut slot = self.store.blocks[id].take();
             let ghost mut retained = false;
+            let mut was_one = false;
+            let mut reg: u8 = 0;
             if let Some(mut b) = slot {
+                was_one = b.refs == 1;
+                reg = b.region();
                 b.refs = sat_add_u32(b.refs, 1);
                 slot = Some(b);
                 proof {
@@ -767,15 +773,76 @@ impl BufferPool {
                 }
             }
             self.store.blocks.set(id, slot);
+            let ghost mut removed_imp_key: Option<ImportSourceKey> = None;
+            if was_one {
+                proof {
+                    reveal(imported_by_block_wf);
+                    reveal(read_sets_inv_fields);
+                    reveal(unheld_imported_sound);
+                }
+                if let Some(key_ref) = self.handoffs.imported_by_block.get(&id) {
+                    let key = *key_ref;
+                    self.read_sets.unheld_imported_remove((key.client, reg), &key);
+                    proof {
+                        removed_imp_key = Some(key);
+                    }
+                }
+            }
             proof {
                 lemma_free_blocks_same_slots(self.store.free_blocks@, pre_blocks, self.store.blocks@);
-                lemma_read_sets_inv_blocks_same_set(
+                reveal(read_sets_inv_fields);
+                reveal(unheld_imported_sound);
+                reveal(imported_by_block_wf);
+                assert(unheld_imported_sound(
+                    self.store.blocks@,
+                    self.handoffs.imported_sources,
+                    self.read_sets.unheld_imported,
+                )) by {
+                    assert forall|k2: ImportSourceKey|
+                        #[trigger] self.handoffs.imported_sources.dom_spec().contains(k2)
+                    implies {
+                        let b2 = self.handoffs.imported_sources.map_view()[k2];
+                        ((b2 as int) < self.store.blocks@.len()
+                            && self.store.blocks@[b2 as int].is_some()
+                            && self.store.blocks@[b2 as int].unwrap().refs == 1)
+                            ==> unheld_imported_has(
+                                self.read_sets.unheld_imported,
+                                (k2.client, self.store.blocks@[b2 as int].unwrap().region_spec()),
+                                k2,
+                            )
+                    } by {
+                        let b2 = self.handoffs.imported_sources.map_view()[k2];
+                        if (b2 as int) < self.store.blocks@.len()
+                            && self.store.blocks@[b2 as int].is_some()
+                            && self.store.blocks@[b2 as int].unwrap().refs == 1
+                        {
+                            if b2 == id {
+                                assert(pre_blocks[id as int].unwrap().wf(self.topology.regions@));
+                                assert(pre_blocks[id as int].unwrap().refs > 0);
+                                assert(self.store.blocks@[id as int].unwrap().refs >= 2);
+                                assert(false);
+                            }
+                            assert(self.store.blocks@[b2 as int] == pre_blocks[b2 as int]);
+                            let bk2 = (k2.client, pre_blocks[b2 as int].unwrap().region_spec());
+                            assert(unheld_imported_has(pre_ui, bk2, k2));
+                            if let Some(key) = removed_imp_key {
+                                assert(self.handoffs.imported_by_block.dom_spec().contains(id));
+                                assert(self.handoffs.imported_by_block.map_view()[id] == key);
+                                assert(self.handoffs.imported_sources.map_view()[key] == id);
+                                assert(k2 != key);
+                            }
+                        }
+                    };
+                };
+                lemma_read_sets_inv_blocks_same_set_imp(
                     pre_blocks_vec,
                     self.store.blocks,
                     self.workload.copies,
                     self.handoffs.borrows,
                     self.paging.held_ends,
                     self.paging.ledgers,
+                    self.handoffs.imported_sources,
+                    pre_read_sets,
                     self.read_sets,
                 );
                 if retained {
@@ -931,6 +998,7 @@ impl BufferPool {
                     self.handoffs.borrows,
                     self.paging.held_ends,
                     self.paging.ledgers,
+                    self.handoffs.imported_sources,
                     self.read_sets,
                 );
                 assert forall|bid: BlockId| #[trigger] block_refs_ok_fields(
@@ -1055,6 +1123,7 @@ impl BufferPool {
                     self.handoffs.borrows,
                     self.paging.held_ends,
                     self.paging.ledgers,
+                    self.handoffs.imported_sources,
                     self.read_sets,
                 );
                 assert forall|bid: BlockId| #[trigger] block_refs_ok_fields(
@@ -1185,6 +1254,7 @@ impl BufferPool {
                     self.handoffs.borrows,
                     self.paging.held_ends,
                     self.paging.ledgers,
+                    self.handoffs.imported_sources,
                     self.read_sets,
                 );
                 assert forall|bid: BlockId| #[trigger] block_refs_ok_fields(
@@ -1577,6 +1647,7 @@ impl BufferPool {
                         self.handoffs.borrows,
                         self.paging.held_ends,
                         self.paging.ledgers,
+                        self.handoffs.imported_sources,
                         self.read_sets,
                     );
                 }
@@ -1739,6 +1810,7 @@ impl BufferPool {
                         self.handoffs.borrows,
                         self.paging.held_ends,
                         self.paging.ledgers,
+                        self.handoffs.imported_sources,
                         self.read_sets,
                     );
                 }
@@ -1893,6 +1965,7 @@ impl BufferPool {
                         self.handoffs.borrows,
                         self.paging.held_ends,
                         self.paging.ledgers,
+                        self.handoffs.imported_sources,
                         self.read_sets,
                     );
                 }
@@ -1919,7 +1992,7 @@ impl BufferPool {
             regions_covered(old(self).topology.regions@, old(self).store.blocks@)
                 ==> regions_covered(final(self).topology.regions@, final(self).store.blocks@),
             old(self).roles_inv() ==> final(self).roles_inv(),
-            old(self).read_sets_inv() ==> final(self).read_sets_inv(),
+            final(self).read_sets == old(self).read_sets,
             final(self)._ghost_held@ == old(self)._ghost_held@,
             final(self)._ghost_priv@ == old(self)._ghost_priv@,
             final(self)._ghost_commit@ == old(self)._ghost_commit@,
@@ -1951,8 +2024,7 @@ impl BufferPool {
             },
     {
         if id < self.store.blocks.len() {
-            let ghost pre_blocks_vec = self.store.blocks;
-        let ghost pre_blocks = self.store.blocks@;
+            let ghost pre_blocks = self.store.blocks@;
             let mut slot = self.store.blocks[id].take();
             if let Some(mut b) = slot {
                 b.refs = refs;
@@ -1984,23 +2056,109 @@ impl BufferPool {
                         self.topology.sessions.map_view(),
                     );
                 }
-                if old(self).read_sets_inv() {
-                    lemma_read_sets_inv_blocks_same_set(
-                        pre_blocks_vec,
-                        self.store.blocks,
-                        self.workload.copies,
-                        self.handoffs.borrows,
-                        self.paging.held_ends,
-                        self.paging.ledgers,
-                        self.read_sets,
-                    );
-                }
             }
         }
         proof {
             if old(self).roles_inv() {
                 super::swap::lemma_host_lent_meta(*old(self), *self);
             }
+        }
+    }
+
+    /// Decrements `refs` of live block `id` from `refs` (`> 1`) to `refs - 1` and, when `refs == 2`
+    /// and `id` is in `handoffs.imported_by_block`, adds it to `read_sets.unheld_imported` in O(1)
+    /// so `reclaim_with` preserves [`Self::read_sets_inv`] without exposing index quantifiers.
+    fn dec_refs_for_reclaim(&mut self, id: BlockId, refs: u32)
+        requires
+            old(self).inv(),
+            refs > 1,
+            (id as int) < old(self).store.blocks@.len(),
+            old(self).store.blocks@[id as int].is_some(),
+        ensures
+            final(self).handoffs.lends == old(self).handoffs.lends,
+            forall|b: BlockId| #[trigger] final(self).on_host_spec(b) == old(self).on_host_spec(b),
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).struct_inv(),
+            regions_covered(final(self).topology.regions@, final(self).store.blocks@),
+            final(self).roles_inv(),
+            final(self).read_sets_inv(),
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
+            same_state(*old(self), *final(self)),
+            keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).store.cache == old(self).store.cache,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).store.holds == old(self).store.holds,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).handoffs.imported_by_block == old(self).handoffs.imported_by_block,
+            final(self).paging.ledgers == old(self).paging.ledgers,
+            final(self).paging.places == old(self).paging.places,
+            final(self).store.blocks@.len() == old(self).store.blocks@.len(),
+            forall|b: int| 0 <= b < final(self).store.blocks@.len() && b != id as int ==>
+                final(self).store.blocks@[b] == old(self).store.blocks@[b],
+            final(self).store.blocks@[id as int].is_some(),
+            final(self).store.blocks@[id as int].unwrap().refs == refs - 1,
+            final(self).store.blocks@[id as int].unwrap().valid
+                == old(self).store.blocks@[id as int].unwrap().valid,
+            final(self).store.blocks@[id as int].unwrap().runs@
+                == old(self).store.blocks@[id as int].unwrap().runs@,
+            final(self).store.blocks@[id as int].unwrap().paged
+                == old(self).store.blocks@[id as int].unwrap().paged,
+    {
+        let ghost pre_blocks_vec = self.store.blocks;
+        let ghost pre_read_sets = self.read_sets;
+        self.set_block_refs(id, refs - 1);
+        if refs == 2 {
+            proof {
+                reveal(imported_by_block_wf);
+                lemma_read_sets_inv_unheld_wf(
+                    pre_blocks_vec,
+                    self.workload.copies,
+                    self.handoffs.borrows,
+                    self.paging.held_ends,
+                    self.paging.ledgers,
+                    self.handoffs.imported_sources,
+                    pre_read_sets,
+                );
+            }
+            if let Some(key_ref) = self.handoffs.imported_by_block.get(&id) {
+                let key = *key_ref;
+                let reg = self.store.region(id);
+                self.read_sets.unheld_imported_add((key.client, reg), key);
+            }
+        }
+        proof {
+            lemma_read_sets_inv_unheld_wf(
+                pre_blocks_vec,
+                self.workload.copies,
+                self.handoffs.borrows,
+                self.paging.held_ends,
+                self.paging.ledgers,
+                self.handoffs.imported_sources,
+                pre_read_sets,
+            );
+            lemma_read_sets_inv_reclaim_dec(
+                pre_blocks_vec,
+                self.store.blocks,
+                id,
+                refs,
+                self.workload.copies,
+                self.handoffs.borrows,
+                self.paging.held_ends,
+                self.paging.ledgers,
+                self.handoffs.imported_sources,
+                self.handoffs.imported_by_block,
+                pre_read_sets,
+                self.read_sets,
+            );
         }
     }
 
@@ -2118,6 +2276,7 @@ impl BufferPool {
                 self.handoffs.borrows,
                 self.paging.held_ends,
                 self.paging.ledgers,
+                self.handoffs.imported_sources,
                 self.read_sets,
             );
             assert(regions_covered(self.topology.regions@, self.store.blocks@)) by {
@@ -2621,13 +2780,63 @@ impl BufferPool {
                 self.store.cache.vals_spec(),
                 self.handoffs.imported_by_block.dom_spec(),
             );
-            lemma_read_sets_inv_blocks_same_set(
+            reveal(read_sets_inv_fields);
+            reveal(unheld_imported_sound);
+            reveal(imported_sources_wf);
+            self.handoffs.imported_sources.lemma_wf_lens();
+            assert(unheld_imported_sound(
+                self.store.blocks@,
+                self.handoffs.imported_sources,
+                self.read_sets.unheld_imported,
+            )) by {
+                assert forall|k2: ImportSourceKey|
+                    #[trigger] self.handoffs.imported_sources.dom_spec().contains(k2)
+                implies {
+                    let b2 = self.handoffs.imported_sources.map_view()[k2];
+                    ((b2 as int) < self.store.blocks@.len()
+                        && self.store.blocks@[b2 as int].is_some()
+                        && self.store.blocks@[b2 as int].unwrap().refs == 1)
+                        ==> unheld_imported_has(
+                            self.read_sets.unheld_imported,
+                            (k2.client, self.store.blocks@[b2 as int].unwrap().region_spec()),
+                            k2,
+                        )
+                } by {
+                    let b2 = self.handoffs.imported_sources.map_view()[k2];
+                    if (b2 as int) < self.store.blocks@.len()
+                        && self.store.blocks@[b2 as int].is_some()
+                        && self.store.blocks@[b2 as int].unwrap().refs == 1
+                    {
+                        if b2 == id {
+                            let j = choose|j: int|
+                                0 <= j < self.handoffs.imported_sources.keys_spec().len()
+                                    && self.handoffs.imported_sources.keys_spec()[j] == k2;
+                            self.handoffs.imported_sources.lemma_map_view_at(j);
+                            assert(imported_entry_wf(
+                                k2,
+                                b2,
+                                old_blocks,
+                                self.workload.owners.map_view(),
+                                self.topology.sessions.map_view(),
+                            ));
+                            assert(old_blocks[id as int].unwrap().has_storage_spec());
+                            assert(self.store.blocks@[id as int].unwrap().region_spec()
+                                == old_blocks[id as int].unwrap().region_spec());
+                        } else {
+                            assert(self.store.blocks@[b2 as int] == old_blocks[b2 as int]);
+                        }
+                    }
+                };
+            };
+            lemma_read_sets_inv_blocks_same_set_imp(
                 old(self).store.blocks,
                 self.store.blocks,
                 self.workload.copies,
                 self.handoffs.borrows,
                 self.paging.held_ends,
                 self.paging.ledgers,
+                self.handoffs.imported_sources,
+                self.read_sets,
                 self.read_sets,
             );
             assert(run.unit_set().subset_of(old_regions[r_idx as int].free_set()));
@@ -3002,10 +3211,9 @@ impl BufferPool {
             return;
         }
         if refs > 1 {
-            let ghost pre_blocks_vec = self.store.blocks;
-        let ghost pre_blocks = self.store.blocks@;
+            let ghost pre_blocks = self.store.blocks@;
             let ghost pre_gh = self._ghost_held@;
-            self.set_block_refs(id, refs - 1);
+            self.dec_refs_for_reclaim(id, refs);
             proof {
                 self._ghost_held = Ghost(held_dec(pre_gh, id, 1));
                 lemma_extents_unheld_sound_blocks_monotone(
@@ -3172,6 +3380,7 @@ impl BufferPool {
                 self.handoffs.borrows,
                 self.paging.held_ends,
                 self.paging.ledgers,
+                self.handoffs.imported_sources,
                 self.read_sets,
             );
             self._ghost_held = Ghost(held_dec(pre_gh, id, 1));

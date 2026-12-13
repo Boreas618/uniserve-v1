@@ -316,6 +316,17 @@ impl ArenaState {
         self.expand.is_expanding(arena)
     }
 
+    /// Whether `arena` or its dual-arena partner currently has an in-flight conversion in the
+    /// verified [`DualExpandPolicy`] (which serializes conversions per pair via
+    /// `ExpandRule::InFlight`).
+    pub(super) fn is_pair_expanding(&self, arena: u32) -> bool {
+        self.is_expanding(arena)
+            || self.expand.dual_pair(arena).is_some_and(|(rw, ro)| {
+                let partner = if arena == rw { ro } else { rw };
+                self.is_expanding(partner)
+            })
+    }
+
     /// Feeds one control input into the verified [`DualExpandPolicy`] and checks its outcome:
     /// - returns `Ok(false)` when [`ExpandRule::StaleVersion`] rejects an out-of-order receipt or
     ///   unmatched `flight_id`;
@@ -464,9 +475,7 @@ impl Scheduler {
             donor_pinned,
         })?;
         if was_expanding && !self.arenas.is_expanding(arena) {
-            self.wake_short_imports();
-            self.submit_roomed_imports();
-            self.load_room();
+            self.wake_after_expand_settled(arena);
         }
         Ok(())
     }
@@ -608,6 +617,24 @@ impl Scheduler {
         );
     }
 
+    /// Wakes waiters deferred while a dual-arena conversion on `arena` was in flight or while
+    /// `arena` was marked `DonorPinned`, including partner-arena shortages serialized behind
+    /// `ExpandRule::InFlight`. Captures live partner shortage before `wake_short_imports` clears
+    /// `is_shortage_waiting` flags.
+    fn wake_after_expand_settled(&mut self, arena: u32) {
+        let partner_shortage = self.dual_pair(arena).and_then(|(rw, ro)| {
+            let partner = if arena == ro { rw } else { ro };
+            let lacking = self.deferred_shortage_bytes(partner);
+            (lacking > 0).then_some((partner, lacking))
+        });
+        self.wake_short_imports();
+        self.submit_roomed_imports();
+        self.load_room();
+        if let Some((partner, lacking)) = partner_shortage {
+            let _ = self.expand_arena(partner, lacking);
+        }
+    }
+
     /// Deterministic wake event: pages or cached blocks were freed/unheld in `arena`, clearing
     /// its pinned-donor bit inside [`DualExpandPolicy`] without wall-clock timers. When this
     /// transitions `arena` from pinned to unpinned, wakes shortage-stalled imports, host loads,
@@ -622,16 +649,7 @@ impl Scheduler {
             return;
         }
         if was_pinned && !self.arenas.expand.donor_pinned(arena) {
-            self.wake_short_imports();
-            self.submit_roomed_imports();
-            self.load_room();
-            if let Some((rw, ro)) = self.dual_pair(arena) {
-                let partner = if arena == ro { rw } else { ro };
-                let lacking = self.live_shortage_bytes(partner);
-                if lacking > 0 {
-                    let _ = self.expand_arena(partner, lacking);
-                }
-            }
+            self.wake_after_expand_settled(arena);
         }
     }
 
@@ -1071,9 +1089,7 @@ impl Scheduler {
             return;
         }
         if was_expanding && !self.arenas.is_expanding(arena) {
-            self.wake_short_imports();
-            self.submit_roomed_imports();
-            self.load_room();
+            self.wake_after_expand_settled(arena);
         }
         if let Some(reply) = pending.reply {
             let _ = reply.send(cur_units);
@@ -1184,7 +1200,9 @@ impl Scheduler {
             self.fail(error);
             return;
         }
-        if bytes > given || (was_expanding && !self.arenas.is_expanding(arena)) {
+        if was_expanding && !self.arenas.is_expanding(arena) {
+            self.wake_after_expand_settled(arena);
+        } else if bytes > given {
             self.wake_short_imports();
         }
 

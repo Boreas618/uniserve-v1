@@ -1048,6 +1048,7 @@ impl BufferPool {
                         self.paging.held_ends,
                         pre_ledgers,
                         self.paging.ledgers,
+                        self.handoffs.imported_sources,
                         self.read_sets,
                     );
                 }
@@ -1371,6 +1372,7 @@ impl BufferPool {
                             self.paging.held_ends,
                             pre_ledgers,
                             self.paging.ledgers,
+                            self.handoffs.imported_sources,
                             self.read_sets,
                         );
                         reveal(super::extents_unheld_sound);
@@ -2036,6 +2038,7 @@ impl BufferPool {
                             self.paging.held_ends,
                             pre_ledgers_map,
                             self.paging.ledgers,
+                            self.handoffs.imported_sources,
                             self.read_sets,
                         );
                     }
@@ -2092,6 +2095,7 @@ impl BufferPool {
                         self.paging.held_ends,
                         pre_ledgers_map,
                         self.paging.ledgers,
+                        self.handoffs.imported_sources,
                         self.read_sets,
                     );
                 }
@@ -2188,6 +2192,7 @@ impl BufferPool {
                         self.paging.held_ends,
                         pre_ledgers_map,
                         self.paging.ledgers,
+                        self.handoffs.imported_sources,
                         self.read_sets,
                     );
                 }
@@ -3162,6 +3167,7 @@ impl BufferPool {
                 self.handoffs.borrows,
                 self.paging.held_ends,
                 self.paging.ledgers,
+                self.handoffs.imported_sources,
                 self.read_sets,
             );
             reveal(super::extents_unheld_sound);
@@ -3383,6 +3389,7 @@ impl BufferPool {
                 self.paging.held_ends,
                 pre_ledgers_map,
                 self.paging.ledgers,
+                self.handoffs.imported_sources,
                 self.read_sets,
             );
         }
@@ -3664,13 +3671,75 @@ impl BufferPool {
                 self.workload.owners.map_view(),
                 self.topology.sessions.map_view(),
             );
-            super::lemma_read_sets_inv_blocks_same_set(
+            reveal(super::read_sets_inv_fields);
+            reveal(super::unheld_imported_sound);
+            assert(super::unheld_imported_sound(
+                self.store.blocks@,
+                self.handoffs.imported_sources,
+                self.read_sets.unheld_imported,
+            )) by {
+                crate::collections::lemma_seq_sum_at(
+                    self.store.cache.vals_spec()[_cidx as int].device@,
+                    _d0 as int,
+                    super::f_device_refs(bid),
+                );
+                crate::collections::lemma_seq_sum_at(
+                    self.store.cache.vals_spec(),
+                    _cidx as int,
+                    super::f_entry_device_refs(bid),
+                );
+                assert(block_roles_ok_fields(
+                    self.store.cache.vals_spec(),
+                    self.workload.owners.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
+                    self._ghost_held@,
+                    self._ghost_priv@,
+                    self._ghost_commit@,
+                    bid,
+                ));
+                assert(seq_sum(self.handoffs.imported_sources.vals_spec(), f_bid_count(bid)) == 0);
+                self.handoffs.imported_sources.lemma_wf_lens();
+                assert forall|k2: super::ImportSourceKey|
+                    #[trigger] self.handoffs.imported_sources.dom_spec().contains(k2)
+                implies {
+                    let b2 = self.handoffs.imported_sources.map_view()[k2];
+                    ((b2 as int) < self.store.blocks@.len()
+                        && self.store.blocks@[b2 as int].is_some()
+                        && self.store.blocks@[b2 as int].unwrap().refs == 1)
+                        ==> super::unheld_imported_has(
+                            self.read_sets.unheld_imported,
+                            (k2.client, self.store.blocks@[b2 as int].unwrap().region_spec()),
+                            k2,
+                        )
+                } by {
+                    let b2 = self.handoffs.imported_sources.map_view()[k2];
+                    let j = choose|j: int|
+                        0 <= j < self.handoffs.imported_sources.keys_spec().len()
+                            && self.handoffs.imported_sources.keys_spec()[j] == k2;
+                    self.handoffs.imported_sources.lemma_map_view_at(j);
+                    crate::collections::lemma_seq_sum_at(
+                        self.handoffs.imported_sources.vals_spec(),
+                        j,
+                        f_bid_count(bid),
+                    );
+                    assert(b2 != bid);
+                    if (b2 as int) < self.store.blocks@.len() {
+                        assert(self.store.blocks@[b2 as int] == pre_blocks[b2 as int]);
+                    }
+                };
+            };
+            super::lemma_read_sets_inv_blocks_same_set_imp(
                 pre_blocks_vec,
                 self.store.blocks,
                 self.workload.copies,
                 self.handoffs.borrows,
                 self.paging.held_ends,
                 self.paging.ledgers,
+                self.handoffs.imported_sources,
+                self.read_sets,
                 self.read_sets,
             );
             reveal(super::extents_unheld_sound);
@@ -3938,6 +4007,7 @@ impl BufferPool {
                 self.handoffs.borrows,
                 self.paging.held_ends,
                 self.paging.ledgers,
+                self.handoffs.imported_sources,
                 self.read_sets,
             );
         }

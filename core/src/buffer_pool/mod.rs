@@ -291,8 +291,8 @@ impl BufferPool {
             #[trigger] self.topology.sessions.dom_spec().contains(c) ==> self.topology.sessions.map_view()[c] != epoch
     }
 
-    /// Soundness of the O(1) read-set refcount indices and held-move-end recheck gate
-    /// ([`ReadSets`]).
+    /// Soundness of the O(1) read-set refcount indices, held-move-end recheck gate, and unheld
+    /// imported-source index ([`ReadSets`]).
     pub open(crate) spec fn read_sets_inv(&self) -> bool {
         read_sets_inv_fields(
             self.store.blocks,
@@ -300,6 +300,7 @@ impl BufferPool {
             self.handoffs.borrows,
             self.paging.held_ends,
             self.paging.ledgers,
+            self.handoffs.imported_sources,
             self.read_sets,
         )
     }
@@ -432,6 +433,7 @@ impl BufferPool {
             reveal(read_set_map_pos);
             reveal(read_sets_sound);
             reveal(held_ends_sound);
+            reveal(unheld_imported_sound);
             res.lemma_new_refines_spec_safety();
         }
         res

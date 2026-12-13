@@ -4048,56 +4048,7 @@ impl BufferPool {
                 (Completion::Restored, false)
             }
             Target::Swap { owner, class, at, key } => {
-                // The swap's copy landed: the host block holds the device block's bytes in the
-                // host parts the copy wrote, and the lent owner's position names it from now on,
-                // the session's one host copy of a shared block or the owner's own of a private
-                // one; the position's device block goes with the reference the position held. An
-                // owner whose lend ended meanwhile is gone, and the host block goes with the copy.
-                if memory.0 != 0
-                    && self.lies_on_host(cp.write)
-                    && self.handoffs.lends.contains_key(&(client, owner))
-                    && self.topology.sessions_find(client).is_some()
-                {
-                    proof {
-                        assert(copy_is_priv_write(*cp));
-                        assert(block_roles_ok_fields(
-                            self.store.cache.vals_spec(),
-                            self.workload.owners.vals_spec(),
-                            self.workload.groups.vals_spec(),
-                            self.store.holds.vals_spec(),
-                            self.workload.copies.vals_spec(),
-                            self.handoffs.imported_sources.vals_spec(),
-                            self._ghost_held@,
-                            self._ghost_priv@,
-                            self._ghost_commit@,
-                            cp.write,
-                        ));
-                    }
-                    self.set_block_valid(cp.write, Validity::In(memory));
-                    let held = match key {
-                        Some(source) if source.client == client => {
-                            Held::Shared(self.swap_source(source, cp.write))
-                        }
-                        _ => {
-                            if cp.reads.len() > 0 && self.store.committed(cp.reads[0]) {
-                                self.set_block_committed(cp.write);
-                            }
-                            Held::Private(cp.write)
-                        }
-                    };
-                    self.attach_finished_held(client, owner, class, at, held);
-                }
-                proof {
-                    assert forall|b: BlockId| #[trigger] held_at(self._ghost_held@, b) >= 1 implies {
-                        &&& (b as int) < self.store.blocks@.len()
-                        &&& self.store.blocks@[b as int].is_some()
-                        &&& old(self).store.blocks@[b as int].is_some()
-                    } by {
-                        old(self).lemma_held_is_live(b);
-                        self.lemma_held_is_live(b);
-                    };
-                }
-                (Completion::Done, duplicate)
+                self.finish_swap_copy((client, owner), (class, at), cp, duplicate, key)
             }
             Target::Entry { remote: true, .. }
             | Target::Import { .. }
@@ -4114,6 +4065,121 @@ impl BufferPool {
                 (Completion::Done, false)
             }
         }
+    }
+
+    /// Completes the `Target::Swap` branch of [`Self::finish_one_copy`] in its own solver query.
+    #[verifier::spinoff_prover]
+    fn finish_swap_copy(
+        &mut self,
+        (client, owner): (ClientId, OwnerId),
+        (class, at): (u8, u32),
+        cp: &Copy,
+        duplicate: bool,
+        key: Option<super::ImportSourceKey>,
+    ) -> (res: (Completion, bool))
+        requires
+            old(self).inv(),
+            (cp.write as int) < old(self).store.blocks@.len(),
+            old(self).store.blocks@[cp.write as int].is_some(),
+            cp.to == (Target::Swap { owner, class, at, key }),
+            !cp.fill,
+            copy_is_priv_write(*cp) ==> held_at(old(self)._ghost_priv@, cp.write) == 1,
+        ensures
+            final(self).topology.sessions == old(self).topology.sessions,
+            forall|b: BlockId| (b != cp.write || !copy_is_priv_write(*cp)) ==> #[trigger] super::device_copies_kept(
+                old(self).store.cache.map_view(),
+                final(self).store.cache.map_view(),
+                b,
+            ),
+            final(self).inv(),
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
+            keeps_pending_commits(*old(self), *final(self)),
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
+            super::blocks_runs_monotone_free(old(self).store.blocks@, final(self).store.blocks@),
+            final(self).store.blocks@.len() == old(self).store.blocks@.len(),
+            forall|b: BlockId| b != cp.write ==>
+                held_at(final(self)._ghost_priv@, b) == held_at(old(self)._ghost_priv@, b),
+            held_at(final(self)._ghost_priv@, cp.write) <= held_at(old(self)._ghost_priv@, cp.write),
+            !copy_is_priv_write(*cp) ==>
+                held_at(final(self)._ghost_priv@, cp.write) == held_at(old(self)._ghost_priv@, cp.write),
+            forall|b: BlockId| #[trigger] held_at(final(self)._ghost_held@, b) >= 1 ==> {
+                &&& (b as int) < final(self).store.blocks@.len()
+                &&& final(self).store.blocks@[b as int].is_some()
+                &&& old(self).store.blocks@[b as int].is_some()
+                &&& final(self).store.blocks@[b as int].unwrap().runs@
+                    == old(self).store.blocks@[b as int].unwrap().runs@
+                &&& final(self).store.blocks@[b as int].unwrap().paged
+                    == old(self).store.blocks@[b as int].unwrap().paged
+                &&& ((b != cp.write || cp.fill || !copy_is_priv_write(*cp)) ==> {
+                    &&& seq_sum(final(self).store.cache.vals_spec(), f_entry_device_refs(b))
+                        == seq_sum(old(self).store.cache.vals_spec(), f_entry_device_refs(b))
+                    &&& seq_sum(final(self).store.cache.vals_spec(), f_entry_host_refs(b))
+                        == seq_sum(old(self).store.cache.vals_spec(), f_entry_host_refs(b))
+                })
+            },
+    {
+        proof {
+            super::lemma_kept_refl(self.store.cache.map_view());
+        }
+        let memory = cp.memory;
+        // The swap's copy landed: the host block holds the device block's bytes in the
+        // host parts the copy wrote, and the lent owner's position names it from now on,
+        // the session's one host copy of a shared block or the owner's own of a private
+        // one; the position's device block goes with the reference the position held. An
+        // owner whose lend ended meanwhile is gone, and the host block goes with the copy.
+        if memory.0 != 0
+            && self.lies_on_host(cp.write)
+            && self.handoffs.lends.contains_key(&(client, owner))
+            && self.topology.sessions_find(client).is_some()
+        {
+            proof {
+                assert(copy_is_priv_write(*cp));
+                assert(block_roles_ok_fields(
+                    self.store.cache.vals_spec(),
+                    self.workload.owners.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
+                    self._ghost_held@,
+                    self._ghost_priv@,
+                    self._ghost_commit@,
+                    cp.write,
+                ));
+            }
+            self.set_block_valid(cp.write, Validity::In(memory));
+            let held = match key {
+                Some(source) if source.client == client => {
+                    Held::Shared(self.swap_source(source, cp.write))
+                }
+                _ => {
+                    if cp.reads.len() > 0 && self.store.committed(cp.reads[0]) {
+                        self.set_block_committed(cp.write);
+                    }
+                    Held::Private(cp.write)
+                }
+            };
+            self.attach_finished_held(client, owner, class, at, held);
+        }
+        proof {
+            assert forall|b: BlockId| #[trigger] held_at(self._ghost_held@, b) >= 1 implies {
+                &&& (b as int) < self.store.blocks@.len()
+                &&& self.store.blocks@[b as int].is_some()
+                &&& old(self).store.blocks@[b as int].is_some()
+            } by {
+                old(self).lemma_held_is_live(b);
+                self.lemma_held_is_live(b);
+            };
+        }
+        (Completion::Done, duplicate)
     }
 
     /// Inserts `held` into `(client, owner)`'s `class` table at `at`, reclaiming any displaced entry.

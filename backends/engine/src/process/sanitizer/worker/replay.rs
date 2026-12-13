@@ -2669,6 +2669,7 @@ fn calibrate_batch_with_teacher<E: CalibrationError>(
         bisections = plan.bisections.len(),
         scored_rows = batch_rows.js.len(),
         diverged_rows = batch_rows.diverged_rows,
+        rejected_draft_rows = batch_rows.rejected_draft_rows,
         local_eps_nat_max = batch_rows.js.iter().copied().fold(0.0, f64::max),
         "sanitizer self-calibrated pinned Gen 0 GoldenRef on one real batch"
     );

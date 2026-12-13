@@ -1703,3 +1703,140 @@ fn wider_predecessor_pages_trigger_pool_rebuilding_and_exact_extra_position_clea
     let extra = extra_block_positions(&pred_poison, &held_poison);
     assert_eq!(extra, vec![(1, 0, 8), (2, 0, 8)]);
 }
+
+/// Regression for cancelled sanitizer startup (`E03` `materialize_pending` returning
+/// `epoch shutting down`): `isolated_sanitizer_context` must own an accounting scope detached
+/// from the serving epoch so sanitizer `AccountingGuard`s registered during `load_rank` are
+/// never dropped unretired on early `?` unwind, are retired cleanly before failure exits, and
+/// never interfere with the co-resident serving epoch's accounting scope.
+#[test]
+fn isolated_sanitizer_context_retires_kept_accounting_guards_on_startup_unwind_without_affecting_serving_epoch()
+ {
+    use platform::DeviceId;
+    use platform::private::NvmlPresence;
+    use storage::{Claimant, Client, Role, Scope};
+    use testkit::serving::{DEPLOYMENT, StorageServer};
+
+    use crate::process::control::host::{CancelSignal, EpochContext};
+    use crate::storage::client::AccountingGuard;
+
+    const MIB: u64 = 1024 * 1024;
+    const GPU_TOTAL: u64 = 128 * MIB;
+
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let server = StorageServer::start();
+        let mut head = Client::connect(
+            &server.socket,
+            Role::Head {
+                deployment: DEPLOYMENT.into(),
+                epoch: 43,
+                generation: 1,
+                claim: None,
+            },
+        )
+        .expect("head connects");
+
+        let scopes: Vec<Scope> = (0..4)
+            .map(|rank| Scope {
+                deployment: DEPLOYMENT.into(),
+                group: "model-0".into(),
+                rank,
+            })
+            .collect();
+        let claim = head
+            .claim(Claimant::Head, 43, scopes.clone(), Vec::new())
+            .expect("head claims");
+
+        let connect_worker = |rank: usize| {
+            Client::connect(
+                &server.socket,
+                Role::Worker {
+                    scope: scopes[rank].clone(),
+                    generation: 2,
+                    claim,
+                    epoch: 43,
+                },
+            )
+            .expect("worker connects")
+        };
+
+        // Enclosing serving epoch owns its own accounting scope and private scope.
+        let mut serving_ctx = EpochContext::default().with_checkpoint_scope();
+        serving_ctx.private_scope = Some(platform::private::PrivateScope::serving());
+        let _serving_entered = serving_ctx.enter();
+        let _serving_retire = serving_ctx.retire_accounting_on_drop(background);
+
+        let serving_dev = DeviceId(9_500);
+        let serving_guard = Arc::new(AccountingGuard::register_sanitizer_for_test(
+            serving_dev,
+            [0xA0_u8; 16],
+            GPU_TOTAL,
+            connect_worker(0),
+        ));
+        assert!(EpochContext::keep_accounting(&serving_guard));
+
+        // Build an isolated sanitizer context from the serving epoch's current context and
+        // simulate 4 sanitizer ranks unwinding early during startup cancellation.
+        let cancel = Arc::new(CancelSignal::default());
+        let sanitizer_guards: Vec<(DeviceId, Arc<AccountingGuard>)> = {
+            let sanitizer_ctx = super::isolated_sanitizer_context(EpochContext::current(), cancel);
+            let _sanitizer_entered = sanitizer_ctx.enter();
+            let _sanitizer_retire = sanitizer_ctx.retire_accounting_on_drop(background);
+
+            let mut observed = Vec::with_capacity(4);
+            let startup: anyhow::Result<()> = (|| {
+                for rank in 0..4_usize {
+                    let dev = DeviceId(9_510 + rank as i32);
+                    let mut gpu = [0xC0_u8; 16];
+                    gpu[15] = rank as u8;
+                    let guard = Arc::new(AccountingGuard::register_sanitizer_for_test(
+                        dev,
+                        gpu,
+                        GPU_TOTAL,
+                        connect_worker(rank),
+                    ));
+                    assert!(
+                        EpochContext::keep_accounting(&guard),
+                        "isolated sanitizer context must keep rank accounting guard"
+                    );
+                    let reservation =
+                        platform::private::reserve(dev, 4 * MIB, NvmlPresence::Counted)
+                            .expect("sanitizer reservation books under isolated scope");
+                    drop(reservation);
+                    observed.push((dev, Arc::clone(&guard)));
+                }
+                anyhow::bail!("materializing fabric multicast arena: epoch shutting down");
+            })();
+            assert!(startup.is_err());
+
+            // Local rank references dropped during `?` unwind without dropping the guards
+            // unretired because the sanitizer scope still owns them until retirement runs.
+            for (dev, guard) in &observed {
+                assert!(!guard.is_retired());
+                assert!(platform::private::is_registered(*dev));
+            }
+
+            // Explicit retirement on `Session::load` failure (matching `run_leader_loop` /
+            // `run_member_loop`) clears all 4 guards before failure exits.
+            EpochContext::current().retire_accounting(background);
+            for (dev, guard) in &observed {
+                assert!(
+                    guard.is_retired(),
+                    "sanitizer accounting guard must be retired after startup unwind"
+                );
+                assert!(!platform::private::is_registered(*dev));
+            }
+            observed
+        };
+
+        for (_, guard) in sanitizer_guards {
+            assert!(guard.is_retired());
+        }
+        // Serving epoch's accounting guard must remain untouched by sanitizer retirement.
+        assert!(
+            !serving_guard.is_retired(),
+            "retiring sanitizer accounting scope must not retire the serving epoch's guards"
+        );
+        assert!(platform::private::is_registered(serving_dev));
+    });
+}

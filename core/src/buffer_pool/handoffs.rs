@@ -38,10 +38,6 @@ pub(crate) struct Handoffs {
     /// O(1) reverse index of [`Self::imported_sources`], mapping each indexed [`BlockId`] back
     /// to its unique [`ImportSourceKey`] (guaranteed unique by `imp <= 1`).
     pub(crate) imported_by_block: DenseMap<BlockId, ImportSourceKey>,
-    /// Secondary index of [`Self::imported_sources`] keyed by `(client, region)` so per-session
-    /// region reclamation runs in `O(|entries in (client, region)|)` instead of scanning the full
-    /// `imported_sources` table.
-    pub(crate) imported_by_client_region: DenseMap<(ClientId, u8), Vec<ImportSourceKey>>,
     /// The blocks of a lend another host's Storage Server borrowed.
     pub(crate) borrows: DenseMap<(u64, ClientId, OwnerId), Vec<BlockId>>,
     /// Active streaming follow imports keyed by their request `(queue, request)`.
@@ -71,7 +67,6 @@ impl Handoffs {
             self.imported_sources.map_view(),
             self.imported_by_block,
         )
-        &&& self.imported_by_client_region.wf()
         &&& self.borrows.wf()
         &&& self.follows.wf()
         &&& self.peer_follows.wf()
@@ -100,7 +95,6 @@ impl Handoffs {
             imports: DenseMap::new(),
             imported_sources: DenseMap::new(),
             imported_by_block: DenseMap::new(),
-            imported_by_client_region: DenseMap::new(),
             borrows: DenseMap::new(),
             follows: DenseMap::new(),
             peer_follows: DenseMap::new(),
@@ -426,21 +420,67 @@ impl BufferPool {
                 assert(false);
             }
         }
+        let ghost pre_ui = self.read_sets.unheld_imported;
         let _ = self.handoffs.imported_sources.insert(key, bid);
         let _ = self.handoffs.imported_by_block.insert(bid, key);
         let region = self.store.region(bid);
-        let bucket_key = (key.client, region);
-        let mut bucket = match self.handoffs.imported_by_client_region.remove(&bucket_key) {
-            Some(v) => v,
-            None => Vec::new(),
-        };
-        bucket.push(key);
-        let _ = self.handoffs.imported_by_client_region.insert(bucket_key, bucket);
+        let is_unheld = self.store.refs(bid) == 1;
+        proof {
+            reveal(read_sets_inv_fields);
+            reveal(unheld_imported_sound);
+        }
+        if is_unheld {
+            self.read_sets.unheld_imported_add((key.client, region), key);
+        }
         proof {
             reveal(crate::collections::dense_insert_vals_spec);
             reveal(imported_by_block_wf);
             assert(self.handoffs.imported_sources.map_view() =~= pre_fwd.insert(key, bid));
             assert(self.handoffs.imported_by_block.map_view() =~= pre_rev.insert(bid, key));
+            assert(unheld_imported_sound(
+                self.store.blocks@,
+                self.handoffs.imported_sources,
+                self.read_sets.unheld_imported,
+            )) by {
+                assert forall|k2: ImportSourceKey|
+                    #[trigger] self.handoffs.imported_sources.dom_spec().contains(k2)
+                implies {
+                    let b2 = self.handoffs.imported_sources.map_view()[k2];
+                    ((b2 as int) < self.store.blocks@.len()
+                        && self.store.blocks@[b2 as int].is_some()
+                        && self.store.blocks@[b2 as int].unwrap().refs == 1)
+                        ==> unheld_imported_has(
+                            self.read_sets.unheld_imported,
+                            (k2.client, self.store.blocks@[b2 as int].unwrap().region_spec()),
+                            k2,
+                        )
+                } by {
+                    if k2 == key {
+                        if self.store.blocks@[bid as int].unwrap().refs == 1 {
+                            assert(is_unheld);
+                            assert(region == self.store.blocks@[bid as int].unwrap().region_spec());
+                            assert(unheld_imported_has(
+                                self.read_sets.unheld_imported,
+                                (key.client, region),
+                                key,
+                            ));
+                        }
+                    } else {
+                        assert(pre_fwd.dom().contains(k2));
+                        let b2 = pre_fwd[k2];
+                        if (b2 as int) < self.store.blocks@.len()
+                            && self.store.blocks@[b2 as int].is_some()
+                            && self.store.blocks@[b2 as int].unwrap().refs == 1
+                        {
+                            assert(unheld_imported_has(
+                                pre_ui,
+                                (k2.client, self.store.blocks@[b2 as int].unwrap().region_spec()),
+                                k2,
+                            ));
+                        }
+                    }
+                };
+            };
             assert(imported_by_block_wf(
                 self.handoffs.imported_sources.map_view(),
                 self.handoffs.imported_by_block,
@@ -627,6 +667,7 @@ impl BufferPool {
             reveal(imported_by_block_wf);
             self.handoffs.imported_sources.lemma_map_view_at(_idx as int);
         }
+        let ghost pre_ui = self.read_sets.unheld_imported;
         let bid = match self.handoffs.imported_sources.remove(key) {
             Some(b) => b,
             None => return None,
@@ -634,33 +675,49 @@ impl BufferPool {
         let _ = self.handoffs.imported_by_block.remove(&bid);
         let region = self.store.region(bid);
         let bucket_key = (key.client, region);
-        if let Some(mut bucket) = self.handoffs.imported_by_client_region.remove(&bucket_key) {
-            let mut bi: usize = 0;
-            while bi < bucket.len()
-                invariant
-                    0 <= bi <= bucket@.len(),
-                decreases bucket@.len() - bi,
-            {
-                if bucket[bi] == *key {
-                    let last = bucket.len() - 1;
-                    if bi < last {
-                        let tail = bucket[last];
-                        bucket.set(bi, tail);
-                    }
-                    let _ = bucket.pop();
-                    break;
-                }
-                bi = bi + 1;
-            }
-            if bucket.len() > 0 {
-                let _ = self.handoffs.imported_by_client_region.insert(bucket_key, bucket);
-            }
+        proof {
+            reveal(read_sets_inv_fields);
+            reveal(unheld_imported_sound);
         }
+        self.read_sets.unheld_imported_remove(bucket_key, key);
         proof {
             reveal(crate::collections::dense_remove_vals_spec);
             assert(self.handoffs.imported_sources.map_view() =~= pre_fwd.remove(*key));
             assert(self.handoffs.imported_by_block.map_view() =~= pre_rev.remove(bid));
             assert(bid == target_bid);
+            assert(unheld_imported_sound(
+                self.store.blocks@,
+                self.handoffs.imported_sources,
+                self.read_sets.unheld_imported,
+            )) by {
+                assert forall|k2: ImportSourceKey|
+                    #[trigger] self.handoffs.imported_sources.dom_spec().contains(k2)
+                implies {
+                    let b2 = self.handoffs.imported_sources.map_view()[k2];
+                    ((b2 as int) < self.store.blocks@.len()
+                        && self.store.blocks@[b2 as int].is_some()
+                        && self.store.blocks@[b2 as int].unwrap().refs == 1)
+                        ==> unheld_imported_has(
+                            self.read_sets.unheld_imported,
+                            (k2.client, self.store.blocks@[b2 as int].unwrap().region_spec()),
+                            k2,
+                        )
+                } by {
+                    assert(k2 != *key);
+                    assert(pre_fwd.dom().contains(k2));
+                    let b2 = pre_fwd[k2];
+                    if (b2 as int) < self.store.blocks@.len()
+                        && self.store.blocks@[b2 as int].is_some()
+                        && self.store.blocks@[b2 as int].unwrap().refs == 1
+                    {
+                        assert(unheld_imported_has(
+                            pre_ui,
+                            (k2.client, self.store.blocks@[b2 as int].unwrap().region_spec()),
+                            k2,
+                        ));
+                    }
+                };
+            };
             super::lemma_extents_unheld_sound_imported_remove(
                 self.paging.ledgers.map_view(),
                 self.paging.places.map_view(),
@@ -1037,6 +1094,73 @@ impl BufferPool {
         }
     }
 
+    /// Removes a stale `(bucket_key, key)` entry from `self.read_sets.unheld_imported` in O(1)
+    /// when `key` is no longer an unheld (`refs == 1`) `imported_sources` entry in `bucket_key`.
+    fn prune_unheld_imported(&mut self, bucket_key: (ClientId, u8), key: &ImportSourceKey)
+        requires
+            old(self).inv(),
+            old(self).handoffs.imported_sources.dom_spec().contains(*key) ==> {
+                let bid = old(self).handoffs.imported_sources.map_view()[*key];
+                !((bid as int) < old(self).store.blocks@.len()
+                    && old(self).store.blocks@[bid as int].is_some()
+                    && old(self).store.blocks@[bid as int].unwrap().refs == 1
+                    && (key.client, old(self).store.blocks@[bid as int].unwrap().region_spec())
+                        == bucket_key)
+            },
+        ensures
+            final(self).inv(),
+            final(self).store == old(self).store,
+            final(self).topology == old(self).topology,
+            final(self).workload == old(self).workload,
+            final(self).handoffs == old(self).handoffs,
+            final(self).paging == old(self).paging,
+            final(self).outbox == old(self).outbox,
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
+            final(self)._ghost_closing@ == old(self)._ghost_closing@,
+    {
+        let ghost pre_ui = self.read_sets.unheld_imported;
+        proof {
+            reveal(read_sets_inv_fields);
+            reveal(unheld_imported_sound);
+        }
+        self.read_sets.unheld_imported_remove(bucket_key, key);
+        proof {
+            assert(unheld_imported_sound(
+                self.store.blocks@,
+                self.handoffs.imported_sources,
+                self.read_sets.unheld_imported,
+            )) by {
+                assert forall|k2: ImportSourceKey|
+                    #[trigger] self.handoffs.imported_sources.dom_spec().contains(k2)
+                implies {
+                    let b2 = self.handoffs.imported_sources.map_view()[k2];
+                    ((b2 as int) < self.store.blocks@.len()
+                        && self.store.blocks@[b2 as int].is_some()
+                        && self.store.blocks@[b2 as int].unwrap().refs == 1)
+                        ==> unheld_imported_has(
+                            self.read_sets.unheld_imported,
+                            (k2.client, self.store.blocks@[b2 as int].unwrap().region_spec()),
+                            k2,
+                        )
+                } by {
+                    let b2 = self.handoffs.imported_sources.map_view()[k2];
+                    if (b2 as int) < self.store.blocks@.len()
+                        && self.store.blocks@[b2 as int].is_some()
+                        && self.store.blocks@[b2 as int].unwrap().refs == 1
+                    {
+                        let bk2 = (k2.client, self.store.blocks@[b2 as int].unwrap().region_spec());
+                        assert(unheld_imported_has(pre_ui, bk2, k2));
+                        if k2 == *key {
+                            assert(bk2 != bucket_key);
+                        }
+                    }
+                };
+            };
+        }
+    }
+
     /// Reclaims unpinned (`refs == 1`) `imported_sources` entries owned by `client` whose blocks
     /// reside in `region` when an allocation in `region` hits `Shortage`.
     ///
@@ -1064,22 +1188,31 @@ impl BufferPool {
             final(self).handoffs.imports == old(self).handoffs.imports,
             reclaim_frame(*old(self), *final(self)),
     {
+        let bucket_key = (client, region);
+        proof {
+            reveal(read_sets_inv_fields);
+            reveal(unheld_imported_sound);
+        }
+        let bidx = match self.read_sets.unheld_imported.find(&bucket_key) {
+            Some(i) => i,
+            None => return,
+        };
         let mut stale: Vec<ImportSourceKey> = Vec::new();
-        if let Some(bucket) = self.handoffs.imported_by_client_region.get(&(client, region)) {
+        {
+            proof {
+                self.read_sets.unheld_imported.lemma_map_view_at(bidx as int);
+            }
+            let bucket = self.read_sets.unheld_imported.val_at(bidx);
+            let n = bucket.len();
             let mut i: usize = 0;
-            while i < bucket.len()
+            while i < n
                 invariant
-                    self.inv(),
-                    0 <= i <= bucket@.len(),
-                decreases bucket@.len() - i,
+                    bucket.wf(),
+                    n == bucket.keys_spec().len(),
+                    0 <= i <= n,
+                decreases n - i,
             {
-                let key = bucket[i];
-                if let Some(idx) = self.handoffs.imported_sources_find(&key) {
-                    let bid = *self.handoffs.imported_sources.val_at(idx);
-                    if self.store.refs(bid) == 1 && self.store.region(bid) == region {
-                        stale.push(key);
-                    }
-                }
+                stale.push(*bucket.key_at(i));
                 i = i + 1;
             }
         }
@@ -1105,36 +1238,61 @@ impl BufferPool {
             decreases stale@.len() - k,
         {
             let key = stale[k];
-            if let Some(idx) = self.handoffs.imported_sources_find(&key) {
-                let bid = *self.handoffs.imported_sources.val_at(idx);
-                if self.store.refs(bid) == 1 {
-                    proof {
-                        lemma_seq_sum_at(self.handoffs.imported_sources.vals_spec(), idx as int, f_bid_count(bid));
-                        assert(block_refs_ok_fields(
-                            self.store.blocks@,
-                            self._ghost_held@,
-                            self.store.cache.vals_spec(),
-                            self.workload.owners.vals_spec(),
-                            self.workload.groups.vals_spec(),
-                            self.store.holds.vals_spec(),
-                            self.handoffs.borrows.vals_spec(),
-                            self.paging.placing.vals_spec(),
-                            self.workload.copies.vals_spec(),
-                            self.handoffs.imported_sources.vals_spec(),
-                            bid,
-                        ));
-                        lemma_subcounts_from_principal_refs(
-                            self.store.cache.vals_spec(),
-                            self.workload.owners.vals_spec(),
-                            self.workload.groups.vals_spec(),
-                            self.workload.copies.vals_spec(),
-                            bid,
-                        );
-                        assert(seq_sum(self.workload.owners.vals_spec(), f_owner_shared_refs(bid)) == 0);
+            match self.handoffs.imported_sources_find(&key) {
+                Some(idx) => {
+                    let bid = *self.handoffs.imported_sources.val_at(idx);
+                    let r = self.store.refs(bid);
+                    let reg = self.store.region(bid);
+                    if r == 1 && reg == region {
+                        proof {
+                            lemma_seq_sum_at(
+                                self.handoffs.imported_sources.vals_spec(),
+                                idx as int,
+                                f_bid_count(bid),
+                            );
+                            assert(block_refs_ok_fields(
+                                self.store.blocks@,
+                                self._ghost_held@,
+                                self.store.cache.vals_spec(),
+                                self.workload.owners.vals_spec(),
+                                self.workload.groups.vals_spec(),
+                                self.store.holds.vals_spec(),
+                                self.handoffs.borrows.vals_spec(),
+                                self.paging.placing.vals_spec(),
+                                self.workload.copies.vals_spec(),
+                                self.handoffs.imported_sources.vals_spec(),
+                                bid,
+                            ));
+                            lemma_subcounts_from_principal_refs(
+                                self.store.cache.vals_spec(),
+                                self.workload.owners.vals_spec(),
+                                self.workload.groups.vals_spec(),
+                                self.workload.copies.vals_spec(),
+                                bid,
+                            );
+                            assert(seq_sum(self.workload.owners.vals_spec(), f_owner_shared_refs(bid)) == 0);
+                        }
+                        if let Some(rm) = self.imported_sources_remove(&key) {
+                            self.reclaim(rm);
+                        }
+                    } else {
+                        proof {
+                            self.handoffs.imported_sources.lemma_map_view_at(idx as int);
+                            assert(self.handoffs.imported_sources.map_view()[key] == bid);
+                            if (bid as int) < self.store.blocks@.len()
+                                && self.store.blocks@[bid as int].is_some()
+                            {
+                                assert(r == self.store.blocks@[bid as int].unwrap().refs);
+                                assert(reg == self.store.blocks@[bid as int].unwrap().region_spec());
+                                assert(r != 1 || reg != region);
+                                assert(r != 1 || (key.client, reg) != (client, region));
+                            }
+                        }
+                        self.prune_unheld_imported((client, region), &key);
                     }
-                    if let Some(rm) = self.imported_sources_remove(&key) {
-                        self.reclaim(rm);
-                    }
+                }
+                None => {
+                    self.prune_unheld_imported((client, region), &key);
                 }
             }
             k = k + 1;

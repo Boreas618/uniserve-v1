@@ -697,7 +697,7 @@ impl Scheduler {
         // answered, preempt it immediately without waiting for other owners' commits.
         if self.blocks.pins.has_pending_for(id) {
             if self.control.is_yielding(id) && !self.has_in_flight_pins(id) {
-                self.preempt_yielding();
+                self.preempt_yielding_one(id);
             }
             return;
         }
@@ -707,7 +707,7 @@ impl Scheduler {
         };
         if missing.is_empty() {
             if self.control.is_yielding(id) && !self.has_in_flight_pins(id) {
-                self.preempt_yielding();
+                self.preempt_yielding_one(id);
                 return;
             }
             if self
@@ -1880,7 +1880,7 @@ impl Scheduler {
             || self.demanding(needs)
             || needs.keys().any(|&arena| {
                 self.resizing(arena)
-                    || self.arenas.is_expanding(arena)
+                    || self.arenas.is_pair_expanding(arena)
                     || self
                         .dual_pair(arena)
                         .is_some_and(|(rw, ro)| self.resizing(rw) || self.resizing(ro))
@@ -2565,7 +2565,9 @@ impl Scheduler {
         for (rw, deficit) in deficits {
             self.expand_arena(rw, deficit);
         }
-        needs.keys().any(|&arena| self.arenas.is_expanding(arena))
+        needs
+            .keys()
+            .any(|&arena| self.arenas.is_pair_expanding(arena))
     }
 
     /// The pool answered the import of `owner` short of room for its pages, which it gave up
