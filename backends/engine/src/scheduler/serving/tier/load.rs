@@ -560,10 +560,11 @@ impl Scheduler {
                 true,
                 Some("the buffer pool had no room for the copy of the request's tail".to_owned()),
             ),
-            (Some(runtime::Request::Finish { copy, .. }), completion) => {
+            (Some(runtime::Request::Finish { copy, after, .. }), completion) => {
                 let Some(tail) = self.blocks.cloning.remove(&copy.0) else {
                     return;
                 };
+                self.note_bound_clone_finished(copy.0, after);
                 // Releasing the clone's read lock on the source page lets any deferred eviction
                 // of that key proceed now and wakes any compact bound or pinned-donor expansion
                 // waiting on the read-only source arena.

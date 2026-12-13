@@ -1070,7 +1070,19 @@ impl Scheduler {
                 self.obs.flush_outbox();
                 spans::applied(id, started);
             }
-            Message::Submit(requests) => self.pair.stamped(requests),
+            Message::Submit(requests) => {
+                let moved: Vec<(u64, Vec<(runtime::GroupId, u64)>)> = requests
+                    .iter()
+                    .filter_map(|request| match request {
+                        runtime::Request::Moved { id, after, .. } => Some((*id, after.clone())),
+                        _ => None,
+                    })
+                    .collect();
+                self.pair.stamped(requests);
+                if !moved.is_empty() {
+                    self.note_compact_moved(&moved);
+                }
+            }
             Message::Observed(forward) => self.count_forward_stats(&forward),
             Message::Failed(error) => self.fail(error),
             Message::Pause(reply) => {
