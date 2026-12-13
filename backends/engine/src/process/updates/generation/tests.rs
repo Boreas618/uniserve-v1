@@ -610,11 +610,8 @@ impl crate::runner::Runner for SourceCheckRunner {
         )
     }
 
-    fn copy(
-        &mut self,
-        _: &[crate::storage::pool::BlockCopy],
-    ) -> platform::Event<platform::Pending, crate::worker::Result<()>> {
-        platform::Event::pending(Ok(()), Vec::new(), Vec::new())
+    fn copy(&mut self, _: &[crate::storage::pool::BlockCopy]) -> crate::runner::CopyWork {
+        crate::runner::CopyWork::immediate(platform::Event::pending(Ok(()), Vec::new(), Vec::new()))
     }
 
     fn maps(&mut self, _: u8) -> bool {

@@ -548,7 +548,7 @@ impl Runner for LoggingRunner {
         }
     }
 
-    fn copy(&mut self, copies: &[BlockCopy]) -> platform::Event<platform::Pending, Result<()>> {
+    fn copy(&mut self, copies: &[BlockCopy]) -> crate::runner::CopyWork {
         let copies: Vec<(u64, Vec<(Run, Run)>)> = copies
             .iter()
             .map(|copy| {
@@ -562,10 +562,11 @@ impl Runner for LoggingRunner {
         self.state(format!("copy {copies:?}"));
         // The runner holds no device: its copies are issued on no stream, and end as issued
         // unless the test holds the device's progress on them.
-        match &self.copy_gate {
+        let pending = match &self.copy_gate {
             Some(gate) => gate.pending(),
             None => platform::Event::pending(Ok(()), Vec::new(), Vec::new()),
-        }
+        };
+        crate::runner::CopyWork::immediate(pending)
     }
 
     fn settle_slot(&mut self, slot: Option<u32>) -> Result<platform::Event<platform::Pending>> {

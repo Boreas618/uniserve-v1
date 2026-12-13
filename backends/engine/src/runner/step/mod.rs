@@ -239,10 +239,14 @@ pub enum PageWork<'a> {
         &'a mut Option<Event<platform::Pending>>,
     ),
     /// The copies of blocks that start with the next batch ([`PageTable::start_copy`]): each
-    /// from its first page to its second. The hook joins the pending work of every copy it
-    /// issued (their leases and the points behind them) into the given pending work, also when
-    /// it fails after issuing part of them.
-    Copies(&'a [BlockCopy], &'a mut Event<platform::Pending>),
+    /// from its first page to its second. Intra-arena device copies issue immediately into the
+    /// given pending work; host-tier copies may be handed off as [`crate::runner::DeferredCopy`]
+    /// closures to execute off `hlse.worker.execute` on the rank's copy lander.
+    Copies(
+        &'a [BlockCopy],
+        &'a mut Event<platform::Pending>,
+        &'a mut Vec<crate::runner::DeferredCopy>,
+    ),
     /// What the forward of the batch reads: its state restores are resolved through the tables,
     /// each a checkpoint's pages and the live pages of the request that continues from it, and
     /// refused where an entry is missing or the live pages are read-only; each checkpoint is

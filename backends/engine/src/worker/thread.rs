@@ -67,30 +67,44 @@ struct StampLanding {
 }
 
 /// The block copies a batch started, for the rank's copy lander to observe ([`Thread::copy_lander`]):
-/// the number of the batch they started with, which names the set, and their pending work.
+/// the number of the batch they started with, which names the set, any immediate pending device
+/// work, and any off-thread host-tier submission tasks to run before observing completion.
 struct CopyLanding {
     set: u64,
     copied: Event<Pending>,
+    deferred: Vec<crate::runner::DeferredCopy>,
     ends: Arc<CopyEnds>,
     queue: Arc<Queue>,
 }
 
 impl CopyLanding {
-    /// Waits until the device ran the set's copies, publishes its end, and resumes every job
-    /// parked for it.
-    fn land(self) {
-        let ok = match self.copied.wait() {
-            Ok(_) => true,
-            Err(error) => {
-                tracing::error!(
-                    set = self.set,
-                    %error,
-                    "the block copies that started with a batch did not end on the device; they \
-                     are reported failed"
-                );
-                false
+    /// Submits any deferred host-tier copies off `hlse.worker.execute`, waits until the device
+    /// ran the set's copies, publishes its end, and resumes every job parked for it.
+    fn land(mut self) {
+        let mut ok = true;
+        for submit in self.deferred {
+            match submit() {
+                Ok(pending) => self.copied.join(pending),
+                Err(error) => {
+                    tracing::warn!(
+                        set = self.set,
+                        %error,
+                        "deferred host-tier block copies could not be issued; the set is reported \
+                         failed"
+                    );
+                    ok = false;
+                }
             }
-        };
+        }
+        if let Err(error) = self.copied.wait() {
+            tracing::error!(
+                set = self.set,
+                %error,
+                "the block copies that started with a batch did not end on the device; they are \
+                 reported failed"
+            );
+            ok = false;
+        }
         for id in self.ends.publish(self.set, ok) {
             self.queue.resume(ParkKey::Copies(id));
         }
@@ -227,6 +241,9 @@ pub(super) struct Thread {
     /// request its `Copy` responds to: the number of the batch it started with, which names its
     /// set, and whether its runner issued it.
     copying: HashMap<u64, (u64, bool)>,
+    /// Number of un-finished block copies remaining per started copy set, so `CopyEnds::forget`
+    /// runs in O(1) per `Request::Finish` rather than scanning `self.copying`.
+    copy_set_remaining: HashMap<u64, usize>,
     /// The rank's statement of the steps it has in flight, by which background driver calls of
     /// the process enter in the slack between its launches ([`platform::step_slack`]).
     launcher: platform::step_slack::Launcher,
@@ -376,6 +393,7 @@ impl Thread {
             copy_lander: None,
             ends: Arc::new(CopyEnds::default()),
             copying: HashMap::new(),
+            copy_set_remaining: HashMap::new(),
             launcher: platform::step_slack::Launcher::new(),
             step_times: HashMap::new(),
             staging: HashMap::new(),
@@ -1302,7 +1320,17 @@ impl Thread {
             match started {
                 Some(set) => {
                     add_stamp(request, group, set);
-                    if !self.copying.values().any(|(other, _)| *other == set) {
+                    let drop_set = match self.copy_set_remaining.get_mut(&set) {
+                        Some(remaining) if *remaining > 1 => {
+                            *remaining -= 1;
+                            false
+                        }
+                        _ => {
+                            self.copy_set_remaining.remove(&set);
+                            true
+                        }
+                    };
+                    if drop_set {
                         self.ends.forget(set);
                     }
                 }
@@ -1855,8 +1883,9 @@ impl Thread {
             return Vec::new();
         }
 
-        // Each copy's request, its runner, and whether a runner can run it. A copy without runs
-        // lies in other ranks' memory and asks nothing of this rank.
+        // Cache runner-to-region membership once per `start_copies` call so bulk host offloads
+        // never lock `Mutex<KvStorage>` or allocate a `BTreeSet` per block copy.
+        let mut runner_maps: Vec<HashMap<u8, bool>> = vec![HashMap::new(); self.runners.len()];
         let mut routes = Vec::with_capacity(copies.len());
         let mut given: BTreeMap<usize, Vec<BlockCopy>> = BTreeMap::new();
         for copy in copies {
@@ -1866,18 +1895,57 @@ impl Thread {
                 continue;
             }
 
-            let regions: BTreeSet<u8> = copy
-                .pages
-                .iter()
-                .flat_map(|(from, to)| [from.arena, to.arena])
-                .filter_map(|arena| u8::try_from(arena).ok())
-                .collect();
-            match self.copier(index, &regions) {
+            let mut preferred_maps = true;
+            for (from, to) in &copy.pages {
+                for arena in [from.arena, to.arena] {
+                    if let Ok(region) = u8::try_from(arena) {
+                        let mapped = *runner_maps[index]
+                            .entry(region)
+                            .or_insert_with(|| self.runners[index].maps(region));
+                        if !mapped {
+                            preferred_maps = false;
+                            break;
+                        }
+                    }
+                }
+                if !preferred_maps {
+                    break;
+                }
+            }
+
+            let matched_runner = if preferred_maps {
+                Some(index)
+            } else {
+                (0..self.runners.len()).find(|&candidate| {
+                    if candidate == index {
+                        return false;
+                    }
+                    copy.pages.iter().all(|(from, to)| {
+                        [from.arena, to.arena].into_iter().all(|arena| {
+                            u8::try_from(arena).is_err_and(|_| true)
+                                || *runner_maps[candidate]
+                                    .entry(u8::try_from(arena).unwrap_or(0))
+                                    .or_insert_with(|| {
+                                        self.runners[candidate]
+                                            .maps(u8::try_from(arena).unwrap_or(0))
+                                    })
+                        })
+                    })
+                })
+            };
+
+            match matched_runner {
                 Some(runner) => {
                     routes.push((request, Some(runner), true));
                     given.entry(runner).or_default().push(copy);
                 }
                 None => {
+                    let regions: BTreeSet<u8> = copy
+                        .pages
+                        .iter()
+                        .flat_map(|(from, to)| [from.arena, to.arena])
+                        .filter_map(|arena| u8::try_from(arena).ok())
+                        .collect();
                     tracing::error!(
                         device = ?self.device,
                         request = request.0,
@@ -1890,14 +1958,16 @@ impl Thread {
             }
         }
 
-        // Each runner issues its copies in one call, in the order they were queued, and returns
-        // the pending work of what it issued, also when it refused part of them.
+        // Each runner issues its immediate device copies in one call, in the order they were
+        // queued, and may defer host-tier submission closures onto the rank's copy lander.
         let mut issued = BTreeMap::new();
         let mut copied = Event::empty();
+        let mut deferred = Vec::new();
         for (&runner, copies) in &given {
-            let mut pending = self.runners[runner].copy(copies);
-            let result = std::mem::replace(pending.value_mut(), Ok(()));
-            copied.join(pending);
+            let mut work = self.runners[runner].copy(copies);
+            let result = std::mem::replace(work.pending.value_mut(), Ok(()));
+            copied.join(work.pending);
+            deferred.extend(work.deferred);
             if let Err(error) = &result {
                 tracing::warn!(
                     device = ?self.device,
@@ -1918,26 +1988,41 @@ impl Thread {
             })
             .collect();
         for &(request, ok) in &started {
-            self.copying.insert(request.0, (sequence, ok));
+            if let Some((previous_set, _)) = self.copying.insert(request.0, (sequence, ok))
+                && let Some(remaining) = self.copy_set_remaining.get_mut(&previous_set)
+            {
+                if *remaining > 1 {
+                    *remaining -= 1;
+                } else {
+                    self.copy_set_remaining.remove(&previous_set);
+                }
+            }
+            *self.copy_set_remaining.entry(sequence).or_insert(0) += 1;
         }
-        self.land_copies(sequence, copied);
+        self.land_copies(sequence, copied, deferred);
         started
     }
 
-    /// Hands `copied`, the pending work of the copies that started with the batch numbered `set`,
-    /// to the copy lander, which observes it apart from every batch and publishes its end. Work
-    /// that holds nothing (copies of a rank that issues nothing on a device, and holds no memory
-    /// for them) ended as it was issued, and its end is published here. A lander that cannot start or has
-    /// stopped leaves the observation to this thread, which waits for the copies here: their end
-    /// must be published for their `Finish` to be reported.
-    fn land_copies(&mut self, set: u64, copied: Event<Pending>) {
+    /// Hands `copied` and any `deferred` host-tier copy submissions started with the batch
+    /// numbered `set` to the copy lander, which submits deferred host copies off
+    /// `hlse.worker.execute`, observes completion apart from every batch, and publishes its end.
+    /// Work that holds nothing and defers nothing ended as it was issued, and its end is
+    /// published here. A lander that cannot start or has stopped leaves submission and
+    /// observation to this thread.
+    fn land_copies(
+        &mut self,
+        set: u64,
+        copied: Event<Pending>,
+        deferred: Vec<crate::runner::DeferredCopy>,
+    ) {
         let landing = CopyLanding {
             set,
             copied,
+            deferred,
             ends: Arc::clone(&self.ends),
             queue: Arc::clone(&self.queue),
         };
-        if landing.copied.holds_nothing() {
+        if landing.copied.holds_nothing() && landing.deferred.is_empty() {
             landing.land();
             return;
         }
@@ -1963,18 +2048,6 @@ impl Thread {
         if let Some(landing) = refused {
             landing.land();
         }
-    }
-
-    /// The runner that runs a copy whose runs lie in `regions`, those of both runs of each of its
-    /// pairs: runner `index`, which serves the batch, when it maps every one ([`Runner::maps`]),
-    /// otherwise the first runner of the rank that does; `None` when no runner does.
-    fn copier(&mut self, index: usize, regions: &BTreeSet<u8>) -> Option<usize> {
-        let maps = |runner: &mut Box<dyn Runner>| regions.iter().all(|region| runner.maps(*region));
-
-        if maps(&mut self.runners[index]) {
-            return Some(index);
-        }
-        self.runners.iter_mut().position(maps)
     }
 
     /// The runner that carries out a move whose places lie in `regions`: the one runner of the
