@@ -554,5 +554,74 @@ fn a_stale_release_plan_from_a_lifted_demand_does_not_fail_the_next_plan() {
     assert_eq!(second.join().unwrap().unwrap(), 200);
 }
 
+#[test]
+fn a_plan_arriving_after_concurrent_free_judges_against_live_shortfall_without_handover() {
+    let server = with_stand_in();
+    let (claim, _daemon, mut pred_head, mut pred_worker) = leaving_predecessor(&server, THIS_BUILD);
+
+    // Epoch 1 holds 900 bytes under limit 1000. Epoch 2 asks for 500 bytes -> initial shortfall is
+    // 400 bytes, so the Storage Server asks for a release plan covering 400 bytes.
+    let socket = server.socket.clone();
+    let successor = std::thread::spawn(move || {
+        let mut worker = epoch_worker(&socket, scope("text", 0), 2, claim);
+        worker
+            .allocate(
+                Location::Device { gpu: GPU },
+                500,
+                Some(Segment {
+                    epoch: 2,
+                    ordinal: 0,
+                }),
+            )
+            .map(|(_, record, _)| record.bytes)
+    });
+    match next_event(&mut pred_head) {
+        Event::DescribeRelease { gpu, need } => {
+            assert_eq!((gpu, need), (GPU, 400));
+        }
+        other => panic!("expected DescribeRelease for 400 bytes, got {other:?}"),
+    }
+
+    // While DescribeRelease is in flight (e.g. a sibling GPU releases a TP-shared KV tail across
+    // all GPUs), 300 bytes are freed on this GPU, leaving only 100 bytes of actual shortfall.
+    pred_worker
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 600)])
+        .unwrap();
+
+    // The in-flight DescribeRelease finishes planning against its original 400-byte request: the
+    // leading 150-byte object is unheld (sufficient for the 100-byte live shortfall, insufficient
+    // for the stale 400-byte snapshot), followed by a 300-byte object held by active request 41.
+    pred_head
+        .release_plan(
+            GPU,
+            vec![object(7, 150, &[]), object(8, 300, &[41])],
+            false,
+            Vec::new(),
+        )
+        .unwrap();
+
+    // The Storage Server must judge the plan against the 100-byte live shortfall and command
+    // Release([7]) immediately, never Hand(request 41).
+    let command = match next_event(&mut pred_head) {
+        Event::Release {
+            gpu,
+            command,
+            objects,
+        } => {
+            assert_eq!((gpu, objects), (GPU, vec![7]));
+            command
+        }
+        other => {
+            panic!("expected Release of leading unheld object 7 without handover, got {other:?}")
+        }
+    };
+
+    pred_worker
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 450)])
+        .unwrap();
+    pred_head.command_done(GPU, command).unwrap();
+    assert_eq!(successor.join().unwrap().unwrap(), 500);
+}
+
 /// This build's window, which agrees on the release plans version.
 const THIS_BUILD: Versions = ::storage::protocol::VERSIONS;
