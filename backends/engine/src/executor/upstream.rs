@@ -1677,12 +1677,13 @@ mod tests {
                 req,
                 MainProcessRequest::StageColdInstall { group } if group == GROUP
             ));
-            respond(
-                &mut channel,
+            // `Route::new` fails fast once the first peer refuses, so the main
+            // thread may close this peer's link before the reply finishes writing.
+            let _ = channel.deliver(&FromPeer {
                 id,
-                MainProcessResponse::result(BatchOutput::default(), &[], 0),
-            );
-            let _ = next_request(&mut channel);
+                response: MainProcessResponse::result(BatchOutput::default(), &[], 0),
+            });
+            let _ = channel.recv::<ToPeer>(LONG);
         });
         let watermark = Watermark::new(GROUP, 2, Vec::new());
         let links = vec![
