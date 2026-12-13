@@ -385,6 +385,29 @@ fn wire_codec_validates_group_id_store_tier_and_transport_symmetrically() {
             (RequestId(77), followed)
         );
     }
+
+    // Completion::Repoint round-trips with zero-copy target page and stamps.
+    let repoint = Completion::Repoint {
+        id: 42,
+        page: Page {
+            arena: 3,
+            offset: 8192,
+            bytes: 4096,
+        },
+        to: Page {
+            arena: 1,
+            offset: 4096,
+            bytes: 4096,
+        },
+        after: vec![(GroupId(0), 17)],
+    };
+    let mut encoded = Vec::new();
+    repoint.encode(RequestId(0), &mut encoded);
+    assert_eq!(encoded[8], 34);
+    assert_eq!(
+        Completion::decode(&encoded).unwrap(),
+        (RequestId(0), repoint)
+    );
 }
 
 #[test]

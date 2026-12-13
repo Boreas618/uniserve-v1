@@ -362,20 +362,27 @@ impl Versions {
 /// 24 adds a session's admission (`Request::Admission`, record 33, [`ADMISSION`]): an engine
 /// closes it when it drains, before it lends any owner; a session of an earlier version never
 /// closes it, so it bounds the growth of a newer session sharing its regions until it closes.
+/// 25 adds zero-copy page-table repointing (`Completion::Repoint`, record 34, [`REPOINT`]):
+/// when a `Commit` hits an already-cached shared copy, the pool atomically switches the owner
+/// to the shared copy and repoints its page table without copying before freeing the duplicate
+/// page once `Request::Moved` completes.
 pub exec const VERSIONS: Versions
     ensures
         VERSIONS.wf(),
         VERSIONS.spec_oldest() == 21,
-        VERSIONS.spec_newest() == 24,
+        VERSIONS.spec_newest() == 25,
 {
     Versions {
         oldest: 21,
-        newest: 24,
+        newest: 25,
     }
 }
 
 /// The version of the buffer-pool runtime interface that adds `Request::Admission`.
 pub const ADMISSION: u32 = 24;
+
+/// The version of the buffer-pool runtime interface that adds zero-copy `Completion::Repoint`.
+pub const REPOINT: u32 = 25;
 
 /// Error decoding a queue-pair wire record.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1226,6 +1233,16 @@ pub enum Completion {
         id: u64,
         page: Page,
         to: Location,
+        after: Stamps,
+    },
+    /// A zero-copy page-table repoint to carry out: repoint every table entry naming `page` to
+    /// the already-resident shared page `to` without copying bytes, and report its end with
+    /// `Request::Moved` carrying the stamps of the last batches launched before the repoint so
+    /// the pool frees `page` once those batches complete.
+    Repoint {
+        id: u64,
+        page: Page,
+        to: Page,
         after: Stamps,
     },
     /// Places the queue pair's allocator learns are free (`Allocator::deallocate`).
