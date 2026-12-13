@@ -840,6 +840,11 @@ impl Drop for Guard {
 }
 
 impl Hold {
+    /// The GPU this hold retains.
+    pub(super) fn device(&self) -> DeviceId {
+        self.0.slot.gpu.device
+    }
+
     /// The GPU's session, started (its context reserved and retained) when the
     /// GPU has none. The caller uses it only while it holds this hold, and
     /// never on the main thread, which places the reservation.

@@ -825,6 +825,15 @@ impl Sessions {
     /// of each host region the blocks lie in ([`Self::host_lender_ranks`]), kept with the
     /// transfer ([`SessionsState::transferred`]).
     pub(super) fn transfer_host_lends(&mut self, deployment: &str, from: u64, to: u64) -> usize {
+        // Multi-host epochs hold worker ranks' host-region parts on peer Storage Servers whose
+        // pools hold no transferred borrow of their own: transferring lends away from `from`
+        // would allow `from` to drain and detach peer host parts while importers still need them.
+        let spans_peers = self.places.iter().any(|((dep, epoch, ..), rank)| {
+            dep == deployment && *epoch == Some(from) && rank.endpoint.is_some()
+        });
+        if spans_peers {
+            return 0;
+        }
         let named = deployment.to_owned();
         let moved = match self
             .thread

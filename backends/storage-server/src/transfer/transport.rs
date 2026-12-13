@@ -592,6 +592,22 @@ impl RegionHandle {
     }
 }
 
+/// Stable identity of one registered remote buffer used to coalesce strided RDMA READs that
+/// target the same peer registration.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum RemoteSourceKey {
+    Nixl {
+        peer: String,
+        segment: u8,
+        address: u64,
+        key: u64,
+    },
+    Mooncake {
+        segment: mooncake::SegmentId,
+        address: u64,
+    },
+}
+
 /// Remote RDMA target endpoint (or a fabric-only handle exposure with no RDMA staging).
 #[derive(Clone, Debug)]
 pub(super) enum RemoteTarget {
@@ -602,6 +618,27 @@ pub(super) enum RemoteTarget {
 }
 
 impl RemoteTarget {
+    /// Returns the registered remote buffer identity for coalescing RDMA READs, or `None` for
+    /// fabric-only exposures that carry no RDMA registration.
+    pub(super) fn source_key(&self) -> Option<RemoteSourceKey> {
+        match self {
+            Self::Nixl(ep) => Some(RemoteSourceKey::Nixl {
+                peer: ep.peer.clone(),
+                segment: match ep.region.segment {
+                    nixl::Segment::Host => 0,
+                    nixl::Segment::Device => 1,
+                },
+                address: ep.region.address,
+                key: ep.region.key,
+            }),
+            Self::Mooncake(ep) => Some(RemoteSourceKey::Mooncake {
+                segment: ep.segment,
+                address: ep.address,
+            }),
+            Self::FabricOnly => None,
+        }
+    }
+
     /// The transport that carries transfers against this remote target.
     pub(super) fn transport(&self) -> TransportKind {
         match self {

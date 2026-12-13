@@ -732,18 +732,23 @@ impl Sessions {
             .host_regions
             .get(&(deployment.to_owned(), region.to_owned()))
             .ok_or_else(|| format!("host region {region} is not this host's"))?;
-        // Each rank's description of each class, from whichever of its device arena regions
-        // describes it (a class's pages lie in one arena, or in both halves of a dual arena,
-        // which describe it alike).
-        let mut described: BTreeMap<u32, BTreeMap<u8, ArenaClass>> = BTreeMap::new();
+        // Each rank's host endpoint and description of each class, from whichever of its device
+        // arena regions describes it (a class's pages lie in one arena, or in both halves of a
+        // dual arena, which describe it alike). For multi-host tensor groups (e.g. TP=8 across
+        // two hosts), each rank's host part lives on the host that runs that rank (`rank.endpoint`),
+        // not necessarily on the group head's host.
+        let mut described: BTreeMap<u32, (Option<String>, BTreeMap<u8, ArenaClass>)> =
+            BTreeMap::new();
         for (_, part, rank) in self.memory_ranks(deployment, Some(epoch), memory) {
             for &class in classes {
                 if let Some(found) = arena::described(rank, class) {
-                    described
+                    let (endpoint, by_class) = described
                         .entry(part)
-                        .or_default()
-                        .entry(class)
-                        .or_insert_with(|| found.clone());
+                        .or_insert_with(|| (rank.endpoint.clone(), BTreeMap::new()));
+                    if endpoint.is_none() && rank.endpoint.is_some() {
+                        *endpoint = rank.endpoint.clone();
+                    }
+                    by_class.entry(class).or_insert_with(|| found.clone());
                 }
             }
         }
@@ -754,7 +759,7 @@ impl Sessions {
             ));
         }
         let mut ranks = BTreeMap::new();
-        for (part, by_class) in described {
+        for (part, (endpoint, by_class)) in described {
             if let Some(class) = classes.iter().find(|class| !by_class.contains_key(class)) {
                 return Err(format!(
                     "rank {part} of the lender describes no page of class {class}, whose blocks \
@@ -762,7 +767,13 @@ impl Sessions {
                 ));
             }
             let classes = by_class.into_values().collect();
-            let rank = arena::host_rank(region, part, (record.limit, record.part_bytes), classes);
+            let rank = arena::host_rank(
+                region,
+                part,
+                endpoint,
+                (record.limit, record.part_bytes),
+                classes,
+            );
             ranks.insert(part, rank);
         }
         Ok(ranks)
@@ -2628,7 +2639,7 @@ mod tests {
     /// retired.
     #[test]
     fn a_transferred_lend_is_read_from_its_recorded_ranks() {
-        let part = arena::host_rank("switch", 0, (8, 512), Vec::new());
+        let part = arena::host_rank("switch", 0, None, (8, 512), Vec::new());
         let regions: BTreeMap<String, BTreeMap<u32, Rank>> = [(
             "switch".to_owned(),
             [(0, part.clone())].into_iter().collect(),
@@ -2901,5 +2912,147 @@ mod tests {
         // A late `StopFollowRemote` notice is idempotent.
         sessions.stop_follow_remote("model".to_owned(), task);
         assert!(sessions.prove_empty().is_some());
+    }
+
+    /// Regression (E02 multi-host `tp8 -> dp4tep2`):
+    /// 1. `host_lender_ranks` must preserve each placed rank's `endpoint` (local `None` for head
+    ///    host ranks `0..4`, remote `Some(WORKER)` for peer host ranks `4..8`) so when `WORKER`
+    ///    borrows the lend, `sources_of` resolves `0..4` to `Some(HEAD)` (RDMA READ from head)
+    ///    and `4..8` to `None` (local H2D on `WORKER`), never asking `HEAD` to expose ranks
+    ///    `4..8`.
+    /// 2. `transfer_host_lends` must return `0` for a multi-host epoch (`rank.endpoint.is_some()`)
+    ///    so peer worker-host `host kv` parts stay alive until active lends return.
+    #[test]
+    fn multi_host_lender_preserves_peer_host_part_endpoints_and_skips_host_transfer() {
+        use std::collections::BTreeSet;
+        use storage::manifest::Segment;
+        use storage::manifest::pages::{EntryField, Part};
+        use storage::manifest::region::IndexRange as Indices;
+        use storage::protocol::{ArenaClass, ArenaPage, Key, UnitLayout, UnitRun};
+
+        const HEAD: &str = "10.0.0.1:7000";
+        const WORKER: &str = "10.0.0.2:7000";
+
+        let mut sessions = Sessions::new(&storage::ServerSettings::default()).unwrap();
+        let class0 = ArenaClass {
+            class: 0,
+            positions: 64,
+            pages: vec![ArenaPage {
+                bytes: 256,
+                parts: vec![Part {
+                    offset: 0,
+                    per_page: 64,
+                    entry_bytes: 4,
+                    fields: vec![EntryField {
+                        tensor: "kv/0/keys".into(),
+                        dtype: "bfloat16".into(),
+                        element: 2,
+                        offset: 0,
+                        entry: vec![2],
+                        dims: vec!["h".into()],
+                        units: vec![1],
+                        held: vec![vec![Segment {
+                            span: Indices::range(0, 2),
+                            local: 0,
+                        }]],
+                        strides: vec![1],
+                    }],
+                    scaled: false,
+                    local: false,
+                }],
+            }],
+            scales: Vec::new(),
+        };
+
+        sessions.persistent.host_regions.insert(
+            ("dep".to_owned(), "host kv 0".to_owned()),
+            crate::server::sessions::HostRegionRecord {
+                limit: 16,
+                unit_bytes: 256,
+                part_bytes: 256,
+                retiring: false,
+                parts: BTreeMap::new(),
+                reservations: BTreeMap::new(),
+                active: None,
+            },
+        );
+
+        for part in 0..8u32 {
+            let endpoint = (part >= 4).then(|| WORKER.to_owned());
+            let rank = Rank {
+                endpoint,
+                runs: vec![UnitRun {
+                    field: format!("arena/{part}"),
+                    key: Key([part as u8 + 1; 32]),
+                    location: storage::Location::Device {
+                        gpu: [part as u8 + 1; 16],
+                    },
+                    first: 0,
+                    count: 16,
+                    offset: 0,
+                    bytes: 256,
+                }],
+                layout: Some(UnitLayout {
+                    paged: vec![class0.clone()],
+                }),
+                host_part: None,
+            };
+            sessions.places.insert(
+                (
+                    "dep".to_owned(),
+                    Some(1),
+                    "kv".to_owned(),
+                    "kv".to_owned(),
+                    part,
+                ),
+                Arc::new(rank),
+            );
+        }
+
+        let host_ranks = sessions
+            .host_lender_ranks("dep", (1, "kv"), "host kv 0", &BTreeSet::from([0]))
+            .expect("host_lender_ranks must resolve all 8 distributed ranks");
+        assert_eq!(host_ranks.len(), 8);
+        for part in 0..4u32 {
+            assert_eq!(host_ranks[&part].endpoint, None);
+            assert_eq!(host_ranks[&part].host_part.as_deref(), Some("host kv 0"));
+        }
+        for part in 4..8u32 {
+            assert_eq!(host_ranks[&part].endpoint.as_deref(), Some(WORKER));
+            assert_eq!(host_ranks[&part].host_part.as_deref(), Some("host kv 0"));
+        }
+
+        let lent: Vec<LentRank> = host_ranks
+            .into_iter()
+            .map(|(part, rank)| LentRank {
+                region: "host kv 0".to_owned(),
+                part,
+                endpoint: rank.endpoint,
+                runs: rank.runs,
+                layout: rank.layout,
+                host_part: rank.host_part,
+            })
+            .collect();
+        let worker_sources = sources_of(lent, HEAD, Some(WORKER));
+        let resolved = &worker_sources["host kv 0"];
+        for part in 0..4u32 {
+            assert_eq!(
+                resolved[&part].endpoint.as_deref(),
+                Some(HEAD),
+                "worker must read head host parts 0..4 over RDMA from HEAD"
+            );
+        }
+        for part in 4..8u32 {
+            assert_eq!(
+                resolved[&part].endpoint, None,
+                "worker must read its own host parts 4..8 locally without asking HEAD"
+            );
+        }
+
+        assert_eq!(
+            sessions.transfer_host_lends("dep", 1, 2),
+            0,
+            "multi-host epoch with remote ranks must not transfer host lends away prematurely"
+        );
     }
 }
