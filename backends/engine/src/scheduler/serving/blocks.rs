@@ -1834,9 +1834,8 @@ impl Scheduler {
             if let Some((rw, ro)) = self.dual_pair(arena)
                 && arena == rw
             {
-                if self.free_pool_bytes(rw, ro)? == 0
-                    && self.allocator.bytes(ro) <= self.arenas.part_bytes_of(ro)?
-                {
+                let ro_above_floor = self.allocator.bytes(ro) > self.arenas.part_bytes_of(ro)?;
+                if !self.can_grow_dual_mutable(rw, ro, ro_above_floor)? {
                     return Ok(true);
                 }
             } else {
@@ -2458,13 +2457,6 @@ impl Scheduler {
             if let Some((rw, ro)) = self.dual_pair(arena)
                 && arena == rw
             {
-                let free_pool = match self.free_pool_bytes(rw, ro) {
-                    Ok(bytes) => bytes,
-                    Err(error) => {
-                        self.fail(error);
-                        return false;
-                    }
-                };
                 let ro_part = match self.arenas.part_bytes_of(ro) {
                     Ok(part) => part,
                     Err(error) => {
@@ -2472,7 +2464,15 @@ impl Scheduler {
                         return false;
                     }
                 };
-                if free_pool > 0 || self.allocator.bytes(ro) > ro_part {
+                let can_grow =
+                    match self.can_grow_dual_mutable(rw, ro, self.allocator.bytes(ro) > ro_part) {
+                        Ok(v) => v,
+                        Err(error) => {
+                            self.fail(error);
+                            return false;
+                        }
+                    };
+                if can_grow {
                     let entry = deficits.entry(rw).or_default();
                     *entry = (*entry).max(deficit);
                 }
