@@ -1976,3 +1976,129 @@ fn publish_and_shortage_refusal_drain_same_arena_pending_publishes_without_follo
     assert_eq!(promoted.demands()[0].1.arena, EXTRA);
     assert_apart(&arenas);
 }
+
+#[test]
+fn repoint_flight_retires_source_without_moving_destination_and_roundtrips_snapshot() {
+    const PAGE_BYTES: u64 = 4096;
+    let mut arenas =
+        Arenas::new(OWNER, &vec![(DEVICE, Medium::Device, 4 * PAGE_BYTES)]).expect("arenas");
+    arenas.take(Input::Step {
+        stamp: stamp(1),
+        queue: OWNER,
+        demands: vec![
+            demand(10, DEVICE, PAGE_BYTES, PAGE_BYTES),
+            demand(11, DEVICE, PAGE_BYTES, PAGE_BYTES),
+        ],
+    });
+    let Some(Output::Allocate(q)) = drain(&mut arenas).into_iter().next() else {
+        panic!("expected Allocate");
+    };
+    arenas.take(q.answer_ledger(vec![Some(0), Some(PAGE_BYTES)]));
+    let _ = drain(&mut arenas);
+
+    let src_ok = Page {
+        arena: DEVICE,
+        offset: 0,
+        bytes: PAGE_BYTES,
+    };
+    let src_fail = Page {
+        arena: DEVICE,
+        offset: PAGE_BYTES,
+        bytes: PAGE_BYTES,
+    };
+    let external_ro_dst = Page {
+        arena: HOST,
+        offset: 2 * PAGE_BYTES,
+        bytes: PAGE_BYTES,
+    };
+
+    assert!(arenas.can_repoint(10, &vec![Location::Page(src_ok)]));
+    arenas.take(Input::Repoint {
+        block: 10,
+        pages: vec![(src_ok, external_ro_dst)],
+    });
+    let outs1 = drain(&mut arenas);
+    let mv_ok = outs1
+        .iter()
+        .find_map(|o| match o {
+            Output::Move(m) => Some((m.id(), m.is_repoint(), m.page(), m.to())),
+            _ => None,
+        })
+        .expect("repoint emits Move");
+    assert!(mv_ok.1);
+    assert_eq!(mv_ok.2, src_ok);
+    assert_eq!(mv_ok.3, Location::Page(external_ro_dst));
+    assert!(
+        outs1
+            .iter()
+            .any(|o| matches!(o, Output::Fixed(f) if f.fixed() && f.pages() == [src_ok]))
+    );
+    assert!(arenas.has_flight_from(src_ok));
+    assert!(!arenas.can_repoint(10, &vec![Location::Page(src_ok)]));
+
+    // Start a second repoint for block 11 to verify `Finished(ok = false)` also retires source.
+    arenas.take(Input::Repoint {
+        block: 11,
+        pages: vec![(src_fail, external_ro_dst)],
+    });
+    let _ = drain(&mut arenas);
+
+    // Snapshot & restore preserves out-of-band `repoints` and `outstanding()` flags.
+    let snap = arenas.stated().expect("outputs drained");
+    let repoint_ids = snap
+        .repoints
+        .as_ref()
+        .expect("repoints recorded in snapshot");
+    assert_eq!(repoint_ids.len(), 2);
+    let mut arenas = Arenas::restore(&snap).expect("restore repoint flights");
+    let mut moves: Vec<Move> = arenas
+        .outstanding()
+        .into_iter()
+        .filter_map(|o| match o {
+            Output::Move(m) => Some(m),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(moves.len(), 2);
+    assert!(moves.iter().all(|m| m.is_repoint()));
+
+    let m1 = moves.remove(0);
+    let m2 = moves.remove(0);
+    let p1 = m1.page();
+    let p2 = m2.page();
+    arenas.take(m1.finished_ledger(true, vec![stamp(2)]));
+    let fin1 = drain(&mut arenas);
+    assert!(
+        !fin1
+            .iter()
+            .any(|o| matches!(o, Output::Repointed(_) | Output::Deallocate(_)))
+    );
+    assert!(matches!(hold_at(&arenas, p1), Some(Hold::Retired { .. })));
+
+    arenas.take(m2.finished_ledger(false, vec![stamp(2)]));
+    let fin2 = drain(&mut arenas);
+    assert!(
+        !fin2
+            .iter()
+            .any(|o| matches!(o, Output::Repointed(_) | Output::Deallocate(_)))
+    );
+    assert!(matches!(hold_at(&arenas, p2), Some(Hold::Retired { .. })));
+
+    // Advance frees both retired source pages.
+    arenas.take(Input::Advance {
+        client: OWNER.0,
+        group: GROUP,
+        completed: 2,
+    });
+    let adv = drain(&mut arenas);
+    let mut freed: Vec<Page> = Vec::new();
+    for out in adv {
+        if let Output::Deallocate(d) = out {
+            freed.extend_from_slice(d.pages());
+        }
+    }
+    assert!(freed.contains(&src_ok) && freed.contains(&src_fail));
+    assert_eq!(hold_at(&arenas, src_ok), None);
+    assert_eq!(hold_at(&arenas, src_fail), None);
+    assert_eq!(arenas.refusals(), 0);
+}

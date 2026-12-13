@@ -1553,7 +1553,7 @@ impl Request {
             return Err(wire_err_u8(
                 "request variant ",
                 tag,
-                " is of no version this build speaks (21 to 24)",
+                " is of no version this build speaks (21 to 25)",
             ));
         };
         reader.end()?;

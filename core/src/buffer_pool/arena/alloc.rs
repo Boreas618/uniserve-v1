@@ -480,10 +480,10 @@ pub(super) proof fn lemma_answered_done(
     };
     assert forall|j: int| 0 <= j < post.flights.len() implies {
         &&& (!post.flights[j].external ==> holds(post, (#[trigger] post.flights[j]).from, Hold::Live(post.flights[j].block)))
-        &&& (post.flights[j].external ==> external_arena(post, post.flights[j].from.arena))
+        &&& (post.flights[j].external ==> external_arena(post, post.flights[j].from.arena) && !post.flights[j].repoint)
         &&& match post.flights[j].to {
-            Location::Page(q) => holds(post, q, Hold::Moving { move_id: post.flights[j].id }),
-            Location::Tier(_) => !post.flights[j].external,
+            Location::Page(q) => post.flights[j].repoint || holds(post, q, Hold::Moving { move_id: post.flights[j].id }),
+            Location::Tier(_) => !post.flights[j].external && !post.flights[j].repoint,
         }
     } by {
         if !pre.flights[j].external {
@@ -496,7 +496,9 @@ pub(super) proof fn lemma_answered_done(
         }
         match pre.flights[j].to {
             Location::Page(q) => {
-                assert(holds(pre, q, Hold::Moving { move_id: pre.flights[j].id }));
+                if !pre.flights[j].repoint {
+                    assert(holds(pre, q, Hold::Moving { move_id: pre.flights[j].id }));
+                }
             },
             Location::Tier(_) => {},
         }
@@ -507,8 +509,9 @@ pub(super) proof fn lemma_answered_done(
         Hold::Retired { retirement } => exists|i: int|
             0 <= i < post.retirements.len() && (#[trigger] post.retirements[i]).id == retirement,
         Hold::Moving { move_id } => exists|j: int|
-            0 <= j < post.flights.len() && (#[trigger] post.flights[j]).id == move_id && post.flights[j].to
-                == Location::Page(page_of(post.arenas[a].index, post.arenas[a].held[k])),
+            0 <= j < post.flights.len() && (#[trigger] post.flights[j]).id == move_id
+                && !post.flights[j].repoint
+                && post.flights[j].to == Location::Page(page_of(post.arenas[a].index, post.arenas[a].held[k])),
         Hold::Live(_) => true,
     } by {
         let x = post.arenas[a].held[k];

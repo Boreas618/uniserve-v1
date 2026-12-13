@@ -663,14 +663,17 @@ fn a_lent_owner_s_prefix_blocks_complete_under_target_eviction_pressure() {
         .build();
 
     // First request primes and caches the first two blocks so the lent request commits duplicates
-    // alongside unique blocks.
+    // alongside unique blocks; a second unrelated primer caches blocks that Flush must evict.
     let primer = harness.submit(sharing(10, 1, 2 * BLOCK + 1, 1));
     harness.run_until(50, |harness| harness.terminal(primer).is_some());
     assert!(harness.finished_with(primer, FinishReason::MaxTokens));
+    let unrelated = harness.submit(sharing(11, 99, 2 * BLOCK + 1, 1));
+    harness.run_until(50, |harness| harness.terminal(unrelated).is_some());
+    assert!(harness.finished_with(unrelated, FinishReason::MaxTokens));
 
     // The request to hand off computes the same prefix with cache reads off so its first two
-    // commits hit Duplicate (committed private blocks), then commits two further shared blocks
-    // plus a tail, and lends its owner.
+    // commits hit Duplicate (zero-copy repointed onto the primer's shared cached blocks), then
+    // commits two further shared blocks plus a tail, and lends its owner.
     let mut request = sharing(1, 1, PROMPT, BUDGET);
     request.cache.read = false;
     request.transfer = true;
@@ -708,13 +711,13 @@ fn a_lent_owner_s_prefix_blocks_complete_under_target_eviction_pressure() {
     assert_eq!(
         duplicate_keys.len(),
         2,
-        "the lent owner ({}) holds two committed private duplicate blocks: {commits:?}",
+        "the lent owner ({}) committed two duplicate prefix blocks: {commits:?}",
         lend.owner
     );
 
-    // Target-side eviction pressure: flush the cache (evicting the primer's cached copies of the
-    // duplicate keys while the lent owner keeps its private copies and shared blocks) and churn
-    // unrelated requests that fill and evict the remaining pool capacity while the lend stands.
+    // Target-side eviction pressure: flush the cache and churn unrelated requests while the lend
+    // stands. Unheld cached blocks are evicted, while the lent owner's zero-copy repointed shared
+    // references keep both duplicate prefix blocks pinned and protected from eviction.
     let pressure_start = harness.responses().len();
     let (reply, replied) = crossbeam_channel::bounded(1);
     harness.apply(Message::Flush(reply));
@@ -736,8 +739,12 @@ fn a_lent_owner_s_prefix_blocks_complete_under_target_eviction_pressure() {
         .flatten()
         .collect();
     assert!(
-        duplicate_keys.iter().all(|key| evicted.contains(key)),
-        "eviction pressure removed the cached copies of the duplicate keys while the lend stood"
+        !evicted.is_empty(),
+        "eviction pressure must evict unheld cached blocks while the lend stands"
+    );
+    assert!(
+        duplicate_keys.iter().all(|key| !evicted.contains(key)),
+        "zero-copy repointed duplicate blocks stay held by the lent owner and must not be evicted"
     );
 
     // Continuation arrives under that eviction pressure: Take moves all four committed blocks

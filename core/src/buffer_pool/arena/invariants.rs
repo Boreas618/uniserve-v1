@@ -1298,6 +1298,19 @@ pub open spec fn is_migrated(input: Input) -> bool {
     }
 }
 
+pub open spec fn is_repoint(input: Input) -> bool {
+    match input {
+        Input::Repoint { .. } => true,
+        _ => false,
+    }
+}
+
+/// Whether flight `fl` holds a freshly allocated `Hold::Moving` destination range in this
+/// ledger's arenas (copying moves to a page, excluding zero-copy `repoint` flights).
+pub open spec fn has_moving_dst(fl: Flight) -> bool {
+    !fl.repoint && is_page(fl.to)
+}
+
 pub open spec fn is_advance(input: Input) -> bool {
     match input {
         Input::Advance { .. } => true,
@@ -1345,14 +1358,15 @@ pub open spec fn external_arena(v: ArenasView, index: u32) -> bool {
 }
 
 /// A move's source is its block's live page (or lies outside this ledger's arenas for an external
-/// cross-ledger publish), and its destination in an arena is held for it.
+/// cross-ledger publish), and its destination in an arena is held for it (unless it is a zero-copy
+/// repoint targeting an already-resident shared page).
 pub open spec fn spec_flights_wf(v: ArenasView) -> bool {
     forall|j: int| 0 <= j < v.flights.len() ==> {
         &&& (!v.flights[j].external ==> holds(v, (#[trigger] v.flights[j]).from, Hold::Live(v.flights[j].block)))
-        &&& (v.flights[j].external ==> external_arena(v, v.flights[j].from.arena))
+        &&& (v.flights[j].external ==> external_arena(v, v.flights[j].from.arena) && !v.flights[j].repoint)
         &&& match v.flights[j].to {
-            Location::Page(q) => holds(v, q, Hold::Moving { move_id: v.flights[j].id }),
-            Location::Tier(_) => !v.flights[j].external,
+            Location::Page(q) => v.flights[j].repoint || holds(v, q, Hold::Moving { move_id: v.flights[j].id }),
+            Location::Tier(_) => !v.flights[j].external && !v.flights[j].repoint,
         }
     }
 }
@@ -1366,8 +1380,9 @@ pub open spec fn spec_holds_wf(v: ArenasView) -> bool {
             Hold::Retired { retirement } => exists|i: int|
                 0 <= i < v.retirements.len() && (#[trigger] v.retirements[i]).id == retirement,
             Hold::Moving { move_id } => exists|j: int|
-                0 <= j < v.flights.len() && (#[trigger] v.flights[j]).id == move_id && v.flights[j].to
-                    == Location::Page(page_of(v.arenas[a].index, v.arenas[a].held[k])),
+                0 <= j < v.flights.len() && (#[trigger] v.flights[j]).id == move_id
+                    && !v.flights[j].repoint
+                    && v.flights[j].to == Location::Page(page_of(v.arenas[a].index, v.arenas[a].held[k])),
             Hold::Live(_) => true,
         }
 }
@@ -1412,6 +1427,7 @@ pub open spec fn marked(f0: Flight, f1: Flight, block: BlockId, pages: Seq<Page>
     &&& f1.align == f0.align
     &&& f1.owner == f0.owner
     &&& f1.external == f0.external
+    &&& f1.repoint == f0.repoint
     &&& f0.released.is_none()
     &&& match f1.released {
         Some(rs) => rs@ == after,
@@ -1435,6 +1451,15 @@ pub open spec fn spec_flights(pre: ArenasView, post: ArenasView, input: Input) -
             &&& forall|i: int| 0 <= i < pre.flights.len() ==> post.flights.contains(#[trigger] pre.flights[i])
             &&& forall|k: int| 0 <= k < post.flights.len() ==> pre.flights.contains(#[trigger] post.flights[k]) || (
             post.flights[k].id >= pre.next_id && post.flights[k].released.is_none()
+                && !fixed(pre, post.flights[k].block)
+                && !page_pinned(pre, post.flights[k].from)
+                && post.flights[k].owner == pre.lessee)
+        },
+        Input::Repoint { .. } => {
+            &&& forall|i: int| 0 <= i < pre.flights.len() ==> post.flights.contains(#[trigger] pre.flights[i])
+            &&& forall|k: int| 0 <= k < post.flights.len() ==> pre.flights.contains(#[trigger] post.flights[k]) || (
+            post.flights[k].id >= pre.next_id && post.flights[k].released.is_none()
+                && post.flights[k].repoint && !post.flights[k].external
                 && !fixed(pre, post.flights[k].block)
                 && !page_pinned(pre, post.flights[k].from)
                 && post.flights[k].owner == pre.lessee)
@@ -1594,10 +1619,10 @@ pub open spec fn turn(pre: ArenasView, post: ArenasView, input: Input, p: Page, 
 /// The holds the end `f` of the move `fl` turns its source and destination into.
 pub open spec fn turn_by(post: ArenasView, f: Finished, fl: Flight, p: Page, from: Hold, to: Hold) -> bool {
     let retired = to == Hold::Retired { retirement: fl.id } && retired_with(post, fl.id, finish_readers(f, fl));
-    ||| (fl.from == p && from == Hold::Live(fl.block) && (f.spec_ok() || fl.released.is_some()) && retired)
-    ||| (fl.to == Location::Page(p) && from == Hold::Moving { move_id: fl.id } && f.spec_ok()
+    ||| (fl.from == p && from == Hold::Live(fl.block) && (f.spec_ok() || fl.released.is_some() || fl.repoint) && retired)
+    ||| (!fl.repoint && fl.to == Location::Page(p) && from == Hold::Moving { move_id: fl.id } && f.spec_ok()
         && fl.released.is_none() && to == Hold::Live(fl.block))
-    ||| (fl.to == Location::Page(p) && from == Hold::Moving { move_id: fl.id } && f.spec_ok()
+    ||| (!fl.repoint && fl.to == Location::Page(p) && from == Hold::Moving { move_id: fl.id } && f.spec_ok()
         && fl.released.is_some() && retired)
 }
 
@@ -1711,7 +1736,7 @@ pub open spec fn emitted_one(pre: ArenasView, post: ArenasView, input: Input, o:
         Output::Place(pl) => is_answered(input) && forall|j: int|
             0 <= j < pl.spec_pages().len() ==> holds(post, #[trigger] pl.spec_pages()[j], Hold::Live(pl.spec_block())),
         Output::Move(m) => {
-            &&& (is_migrated(input) || is_answered(input))
+            &&& (is_migrated(input) || is_answered(input) || is_repoint(input))
             &&& pre.next_id <= m.spec_id()
             &&& m.spec_ledger() == (post.owner, post.tag)
             &&& m.spec_after() == post.writers
@@ -1719,15 +1744,17 @@ pub open spec fn emitted_one(pre: ArenasView, post: ArenasView, input: Input, o:
                 0 <= j < post.flights.len() && (#[trigger] post.flights[j]).id == m.spec_id() && post.flights[j].block
                     == m.spec_block() && post.flights[j].from == m.spec_page() && post.flights[j].to == m.spec_to()
                     && post.flights[j].released.is_none()
+                    && post.flights[j].repoint == m.spec_repoint()
                     && (!post.flights[j].external ==> holds(post, m.spec_page(), Hold::Live(m.spec_block())))
-            &&& match m.spec_to() {
+            &&& (!m.spec_repoint() ==> match m.spec_to() {
                 Location::Page(q) => holds(post, q, Hold::Moving { move_id: m.spec_id() }),
                 Location::Tier(_) => true,
-            }
+            })
         },
         Output::Repointed(r) => match input {
             Input::Finished(f) => f.spec_ok() && exists|j: int|
                 0 <= j < pre.flights.len() && (#[trigger] pre.flights[j]).id == f.spec_id()
+                    && !pre.flights[j].repoint
                     && pre.flights[j].released.is_none() && pre.flights[j].block == r.spec_block()
                     && pre.flights[j].from == r.spec_from() && pre.flights[j].to == r.spec_to(),
             _ => false,
@@ -1771,7 +1798,7 @@ pub open spec fn end_ok(post: ArenasView, f: Finished, fl: Flight) -> bool {
     let mover = finish_mover(f, fl);
     &&& forall|k: int| 0 <= k < post.flights.len() ==> (#[trigger] post.flights[k]).id != fl.id
     &&& if !fl.external {
-        if f.spec_ok() || fl.released.is_some() {
+        if f.spec_ok() || fl.released.is_some() || fl.repoint {
             holds(post, fl.from, Hold::Retired { retirement: fl.id }) && retired_with_mover(post, fl.id, readers, mover)
         } else {
             holds(post, fl.from, Hold::Live(fl.block))
@@ -1779,15 +1806,19 @@ pub open spec fn end_ok(post: ArenasView, f: Finished, fl: Flight) -> bool {
     } else {
         (f.spec_ok() || fl.released.is_some()) ==> retired_with_mover(post, fl.id, readers, mover)
     }
-    &&& match fl.to {
-        Location::Page(q) => if !f.spec_ok() {
-            free_page(post, q)
-        } else if fl.released.is_none() {
-            holds(post, q, Hold::Live(fl.block))
-        } else {
-            holds(post, q, Hold::Retired { retirement: fl.id }) && retired_with_mover(post, fl.id, readers, mover)
-        },
-        Location::Tier(_) => true,
+    &&& if !fl.repoint {
+        match fl.to {
+            Location::Page(q) => if !f.spec_ok() {
+                free_page(post, q)
+            } else if fl.released.is_none() {
+                holds(post, q, Hold::Live(fl.block))
+            } else {
+                holds(post, q, Hold::Retired { retirement: fl.id }) && retired_with_mover(post, fl.id, readers, mover)
+            },
+            Location::Tier(_) => true,
+        }
+    } else {
+        true
     }
 }
 
@@ -2722,8 +2753,8 @@ pub(super) proof fn lemma_end_fixed(
         move_ended(pre, s2, f, fl, j, sa, src, da, dst),
 {
     assert forall|k: int| pre.outputs.len() <= k < s2.outputs.len() implies match #[trigger] s2.outputs[k] {
-        Output::Deallocate(d) => is_page(fl.to) && !f.spec_ok() && d.spec_pages() == seq![page_in(fl.to)],
-        Output::Repointed(r) => f.spec_ok() && fl.released.is_none() && r.spec_block() == fl.block && r.spec_from()
+        Output::Deallocate(d) => has_moving_dst(fl) && !f.spec_ok() && d.spec_pages() == seq![page_in(fl.to)],
+        Output::Repointed(r) => f.spec_ok() && fl.released.is_none() && !fl.repoint && r.spec_block() == fl.block && r.spec_from()
             == fl.from && r.spec_to() == fl.to,
         Output::ExternalEnded(e) => fl.external && (!f.spec_ok() || fl.released.is_some()) && e.spec_block() == fl.block
             && e.spec_from() == fl.from && e.spec_released() == fl.released.is_some(),
@@ -2748,7 +2779,7 @@ pub(super) proof fn lemma_end_fixed(
         }
     };
     assert(super::seq_extends(pre.outputs, s2.outputs));
-    if is_page(fl.to) && !f.spec_ok() {
+    if has_moving_dst(fl) && !f.spec_ok() {
         assert(deallocated(pre, s2, page_in(fl.to))) by {
             assert(deallocated(pre, s1, page_in(fl.to)));
             let k = choose|k: int| pre.outputs.len() <= k < s1.outputs.len() && match #[trigger] s1.outputs[k] {

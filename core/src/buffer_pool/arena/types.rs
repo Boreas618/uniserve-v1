@@ -91,6 +91,13 @@ pub struct Flight {
     /// epoch-private mutable ledger into the shared immutable ledger): `from` is not held in this
     /// ledger's arenas and its lifecycle is finalized by the composing pool on completion.
     pub external: bool,
+    /// Whether this flight is a zero-copy page-table repoint (`Input::Repoint`) rather than a
+    /// copying move: `to` is an already-resident shared page (not held as `Hold::Moving` in this
+    /// ledger's arenas), no bytes are copied, and `from` retires once `Request::Moved` completes.
+    /// Omitted from positional `Flight` serde so older snapshot formats (21..=27) stay byte-for-byte
+    /// compatible; format 28+ persists repoint IDs in `LedgerSnapshot::repoints`.
+    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(skip))]
+    pub repoint: bool,
 }
 
 /// The question the owner's allocator is answering, or the episode it is in.
@@ -187,6 +194,8 @@ pub struct Move {
     /// The stamps of every batch stated to write the owner's pages when the move was accepted:
     /// the copy starts after them.
     pub(super) after: Vec<Stamp>,
+    /// Whether this move is a zero-copy page-table repoint (`Completion::Repoint`).
+    pub(super) repoint: bool,
 }
 
 /// A moved page's block reads its page at `to` from now on: the composing pool repoints its
@@ -350,6 +359,10 @@ pub enum Input {
     /// the live page's block): asks the lessee's allocator for destinations and starts `Move`
     /// flights for accepted offsets without emitting destructive shortages on lack of room.
     Publish { demands: Vec<(BlockId, Demand)> },
+    /// Zero-copy page-table repoint of live pages `(from, to)` of `block` in this ledger to
+    /// already-resident shared pages `to`: starts `repoint = true` flights emitting
+    /// `Completion::Repoint`, retiring each `from` once `Request::Moved` completes.
+    Repoint { block: BlockId, pages: Vec<(Page, Page)> },
 }
 
 impl Allocate {
@@ -441,6 +454,10 @@ impl Move {
 
     pub open(in crate::buffer_pool::arena) spec fn spec_after(&self) -> Seq<Stamp> {
         self.after@
+    }
+
+    pub open(in crate::buffer_pool::arena) spec fn spec_repoint(&self) -> bool {
+        self.repoint
     }
 }
 
@@ -854,6 +871,11 @@ impl Move {
     /// was accepted: the copy starts after them.
     pub(crate) fn stamps(&self) -> &[Stamp] {
         &self.after
+    }
+
+    /// Whether this move is a zero-copy page-table repoint (`Completion::Repoint`).
+    pub(crate) fn is_repoint(&self) -> bool {
+        self.repoint
     }
 
     /// The copy and the repointing of the block's tables ended (`ok` when both succeeded);

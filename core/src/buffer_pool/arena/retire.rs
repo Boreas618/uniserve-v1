@@ -95,6 +95,7 @@ pub(super) proof fn lemma_released_mark(
         next.flights[j].align == cur.flights[j].align,
         next.flights[j].owner == cur.flights[j].owner,
         next.flights[j].external == cur.flights[j].external,
+        next.flights[j].repoint == cur.flights[j].repoint,
         match next.flights[j].released {
             Some(rs) => rs@ == after,
             None => false,
@@ -374,16 +375,16 @@ pub(super) proof fn lemma_release_moves(
     let last = pre.retirements.len() as int;
     assert forall|j: int| 0 <= j < post.flights.len() implies {
         &&& (!post.flights[j].external ==> holds(post, (#[trigger] post.flights[j]).from, Hold::Live(post.flights[j].block)))
-        &&& (post.flights[j].external ==> external_arena(post, post.flights[j].from.arena))
+        &&& (post.flights[j].external ==> external_arena(post, post.flights[j].from.arena) && !post.flights[j].repoint)
         &&& match post.flights[j].to {
-            Location::Page(q) => holds(post, q, Hold::Moving { move_id: post.flights[j].id }),
-            Location::Tier(_) => !post.flights[j].external,
+            Location::Page(q) => post.flights[j].repoint || holds(post, q, Hold::Moving { move_id: post.flights[j].id }),
+            Location::Tier(_) => !post.flights[j].external && !post.flights[j].repoint,
         }
     } by {
         let fl = pre.flights[j];
         assert(post.flights[j] == fl || marked(fl, post.flights[j], block, pages, after));
         assert(post.flights[j].from == fl.from && post.flights[j].block == fl.block && post.flights[j].to == fl.to
-            && post.flights[j].id == fl.id && post.flights[j].external == fl.external);
+            && post.flights[j].id == fl.id && post.flights[j].external == fl.external && post.flights[j].repoint == fl.repoint);
         if !fl.external {
             assert(holds(pre, fl.from, Hold::Live(fl.block)));
             let (a, k) = choose|a: int, k: int|
@@ -404,15 +405,17 @@ pub(super) proof fn lemma_release_moves(
         }
         match fl.to {
             Location::Page(q) => {
-                assert(holds(pre, q, Hold::Moving { move_id: fl.id }));
-                let (b, m) = choose|b: int, m: int|
-                    #![trigger pre.arenas[b].held[m]]
-                    at_arena(pre, b, q.arena) && 0 <= m < pre.arenas[b].held.len() && pre.arenas[b].held[m].offset
-                        == q.offset && pre.arenas[b].held[m].bytes == q.bytes && pre.arenas[b].held[m].hold
-                        == Hold::Moving { move_id: fl.id };
-                assert(post.arenas[b].held[m] == pre.arenas[b].held[m] || retired_here(pre, b, m, post.arenas[b].held[m], block, pages, rid));
-                assert(post.arenas[b].held[m] == pre.arenas[b].held[m]);
-                assert(at_arena(post, b, q.arena));
+                if !fl.repoint {
+                    assert(holds(pre, q, Hold::Moving { move_id: fl.id }));
+                    let (b, m) = choose|b: int, m: int|
+                        #![trigger pre.arenas[b].held[m]]
+                        at_arena(pre, b, q.arena) && 0 <= m < pre.arenas[b].held.len() && pre.arenas[b].held[m].offset
+                            == q.offset && pre.arenas[b].held[m].bytes == q.bytes && pre.arenas[b].held[m].hold
+                            == Hold::Moving { move_id: fl.id };
+                    assert(post.arenas[b].held[m] == pre.arenas[b].held[m] || retired_here(pre, b, m, post.arenas[b].held[m], block, pages, rid));
+                    assert(post.arenas[b].held[m] == pre.arenas[b].held[m]);
+                    assert(at_arena(post, b, q.arena));
+                }
             },
             Location::Tier(_) => {},
         }
@@ -423,8 +426,9 @@ pub(super) proof fn lemma_release_moves(
         Hold::Retired { retirement } => exists|i: int|
             0 <= i < post.retirements.len() && (#[trigger] post.retirements[i]).id == retirement,
         Hold::Moving { move_id } => exists|j: int|
-            0 <= j < post.flights.len() && (#[trigger] post.flights[j]).id == move_id && post.flights[j].to
-                == Location::Page(page_of(post.arenas[a].index, post.arenas[a].held[k])),
+            0 <= j < post.flights.len() && (#[trigger] post.flights[j]).id == move_id
+                && !post.flights[j].repoint
+                && post.flights[j].to == Location::Page(page_of(post.arenas[a].index, post.arenas[a].held[k])),
         Hold::Live(_) => true,
     } by {
         let x = post.arenas[a].held[k];
@@ -436,10 +440,12 @@ pub(super) proof fn lemma_release_moves(
                 },
                 Hold::Moving { move_id } => {
                     let j = choose|j: int|
-                        0 <= j < pre.flights.len() && (#[trigger] pre.flights[j]).id == move_id && pre.flights[j].to
-                            == Location::Page(page_of(pre.arenas[a].index, pre.arenas[a].held[k]));
+                        0 <= j < pre.flights.len() && (#[trigger] pre.flights[j]).id == move_id
+                            && !pre.flights[j].repoint
+                            && pre.flights[j].to == Location::Page(page_of(pre.arenas[a].index, pre.arenas[a].held[k]));
                     assert(post.flights[j] == pre.flights[j] || marked(pre.flights[j], post.flights[j], block, pages, after));
-                    assert(post.flights[j].id == pre.flights[j].id && post.flights[j].to == pre.flights[j].to);
+                    assert(post.flights[j].id == pre.flights[j].id && post.flights[j].to == pre.flights[j].to
+                        && post.flights[j].repoint == pre.flights[j].repoint);
                 },
                 Hold::Live(_) => {},
             }
@@ -1019,10 +1025,10 @@ pub(super) proof fn lemma_advance_moves(pre: ArenasView, s1: ArenasView, post: A
 {
     assert forall|j: int| 0 <= j < post.flights.len() implies {
         &&& (!post.flights[j].external ==> holds(post, (#[trigger] post.flights[j]).from, Hold::Live(post.flights[j].block)))
-        &&& (post.flights[j].external ==> external_arena(post, post.flights[j].from.arena))
+        &&& (post.flights[j].external ==> external_arena(post, post.flights[j].from.arena) && !post.flights[j].repoint)
         &&& match post.flights[j].to {
-            Location::Page(q) => holds(post, q, Hold::Moving { move_id: post.flights[j].id }),
-            Location::Tier(_) => !post.flights[j].external,
+            Location::Page(q) => post.flights[j].repoint || holds(post, q, Hold::Moving { move_id: post.flights[j].id }),
+            Location::Tier(_) => !post.flights[j].external && !post.flights[j].repoint,
         }
     } by {
         let fl = pre.flights[j];
@@ -1048,18 +1054,20 @@ pub(super) proof fn lemma_advance_moves(pre: ArenasView, s1: ArenasView, post: A
         }
         match fl.to {
             Location::Page(q) => {
-                assert(holds(pre, q, Hold::Moving { move_id: fl.id }));
-                let (b, n) = choose|b: int, n: int|
-                    #![trigger pre.arenas[b].held[n]]
-                    at_arena(pre, b, q.arena) && 0 <= n < pre.arenas[b].held.len() && pre.arenas[b].held[n].offset
-                        == q.offset && pre.arenas[b].held[n].bytes == q.bytes && pre.arenas[b].held[n].hold
-                        == Hold::Moving { move_id: fl.id };
-                assert(compacted_arena(pre, s1, b, due));
-                assert(pre.arenas[b].held.contains(pre.arenas[b].held[n]));
-                assert(post.arenas[b].held.contains(pre.arenas[b].held[n]));
-                let o = choose|o: int| 0 <= o < post.arenas[b].held.len() && post.arenas[b].held[o] == pre.arenas[b].held[n];
-                assert(at_arena(post, b, q.arena));
-                assert(post.arenas[b].held[o].offset == q.offset);
+                if !fl.repoint {
+                    assert(holds(pre, q, Hold::Moving { move_id: fl.id }));
+                    let (b, n) = choose|b: int, n: int|
+                        #![trigger pre.arenas[b].held[n]]
+                        at_arena(pre, b, q.arena) && 0 <= n < pre.arenas[b].held.len() && pre.arenas[b].held[n].offset
+                            == q.offset && pre.arenas[b].held[n].bytes == q.bytes && pre.arenas[b].held[n].hold
+                            == Hold::Moving { move_id: fl.id };
+                    assert(compacted_arena(pre, s1, b, due));
+                    assert(pre.arenas[b].held.contains(pre.arenas[b].held[n]));
+                    assert(post.arenas[b].held.contains(pre.arenas[b].held[n]));
+                    let o = choose|o: int| 0 <= o < post.arenas[b].held.len() && post.arenas[b].held[o] == pre.arenas[b].held[n];
+                    assert(at_arena(post, b, q.arena));
+                    assert(post.arenas[b].held[o].offset == q.offset);
+                }
             },
             Location::Tier(_) => {},
         }
@@ -1070,8 +1078,9 @@ pub(super) proof fn lemma_advance_moves(pre: ArenasView, s1: ArenasView, post: A
         Hold::Retired { retirement } => exists|i: int|
             0 <= i < post.retirements.len() && (#[trigger] post.retirements[i]).id == retirement,
         Hold::Moving { move_id } => exists|j: int|
-            0 <= j < post.flights.len() && (#[trigger] post.flights[j]).id == move_id && post.flights[j].to
-                == Location::Page(page_of(post.arenas[a].index, post.arenas[a].held[k])),
+            0 <= j < post.flights.len() && (#[trigger] post.flights[j]).id == move_id
+                && !post.flights[j].repoint
+                && post.flights[j].to == Location::Page(page_of(post.arenas[a].index, post.arenas[a].held[k])),
         Hold::Live(_) => true,
     } by {
         let x = post.arenas[a].held[k];
@@ -1312,6 +1321,7 @@ impl Arenas {
                                         released: Some(copy_stamps(&after)),
                                         owner: fl_cur.owner,
                                         external: fl_cur.external,
+                                        repoint: fl_cur.repoint,
                                     };
                                     proof {
                                         let fl = pre.flights[j as int];
@@ -1418,6 +1428,7 @@ impl Arenas {
                         released: Some(copy_stamps(&after)),
                         owner: fl_cur.owner,
                         external: fl_cur.external,
+                        repoint: fl_cur.repoint,
                     };
                     proof {
                         assert(cur.flights[j as int] == pre.flights[j as int]);
