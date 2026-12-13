@@ -273,11 +273,11 @@ pub(crate) fn region_segment_table(
         return Ok(opened.segments.get(index).cloned().unwrap_or_default());
     }
     let tables = binding.segment_tables(groups, number)?;
-    let held = tables.iter().flatten().map(|table| table.held).min();
-    if let (Some(table), Some(held)) = (tables.iter().flatten().next(), held) {
+    let mapped = tables.iter().flatten().map(|table| table.mapped).min();
+    if let (Some(table), Some(mapped)) = (tables.iter().flatten().next(), mapped) {
         let mut first = 0u32;
-        let mut entries = Vec::with_capacity(held as usize);
-        for seg in table.segments.iter().take(held as usize) {
+        let mut entries = Vec::with_capacity(mapped as usize);
+        for seg in table.segments.iter().take(mapped as usize) {
             entries.push((
                 Segment {
                     epoch: seg.epoch,
@@ -3136,6 +3136,7 @@ mod tests {
                                                 })
                                                 .collect(),
                                             held: next,
+                                            mapped: ro_mapped_bg.load(Ordering::Acquire).min(next),
                                         };
                                         MainProcessResponse::Operated {
                                             reply: OperatedReply::Tables(vec![Some(table)]),
