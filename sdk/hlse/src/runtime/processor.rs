@@ -519,12 +519,12 @@ impl Interface for dyn Processing {
 /// The [`Processing`] of the processor type `P`, owning its opened processor instances by opaque
 /// handle so handles never expose raw pointers across the guest boundary.
 #[cfg_attr(hlse_slice = "device", allow(dead_code))]
-pub(crate) struct Typed<P> {
+pub(crate) struct ErasedProcessor<P> {
     processors: Vec<(u64, P)>,
 }
 
 #[cfg_attr(hlse_slice = "device", allow(dead_code))]
-impl<P> Typed<P> {
+impl<P> ErasedProcessor<P> {
     pub(crate) const fn new() -> Self {
         Self {
             processors: Vec::new(),
@@ -533,7 +533,7 @@ impl<P> Typed<P> {
 }
 
 #[cfg_attr(hlse_slice = "device", allow(dead_code))]
-impl<P: Processor> Typed<P> {
+impl<P: Processor> ErasedProcessor<P> {
     fn processor(&self, handle: u64) -> Result<&P> {
         self.processors
             .iter()
@@ -542,7 +542,7 @@ impl<P: Processor> Typed<P> {
     }
 }
 
-impl<P: Processor> Processing for Typed<P> {
+impl<P: Processor> Processing for ErasedProcessor<P> {
     fn open(&mut self, checkpoint: &Checkpoint) -> Result<u64> {
         let processor = P::open(checkpoint)?;
         let handle = crate::register::next_guest_handle();
@@ -630,7 +630,7 @@ mod tests {
 
     /// What the base reads back of `render` over `messages`, through the interface's dispatch.
     fn rendered(messages: &[u8]) -> std::result::Result<Prompt, Refusal> {
-        let mut typed = Typed::<Placed>::new();
+        let mut typed = ErasedProcessor::<Placed>::new();
         let processing: &mut dyn Processing = &mut typed;
         let checkpoint = abi::encode(&0_u32).unwrap();
         let opened =
@@ -705,7 +705,7 @@ mod tests {
     /// dispatch as the deployment states them, nested values included.
     #[test]
     fn a_deployment_s_processor_options_reach_the_processor() {
-        let mut typed = Typed::<Optioned>::new();
+        let mut typed = ErasedProcessor::<Optioned>::new();
         let processing: &mut dyn Processing = &mut typed;
         let checkpoint = abi::encode(&0_u32).unwrap();
         let opened =
@@ -735,8 +735,8 @@ mod tests {
     /// another architecture without dereferencing raw addresses.
     #[test]
     fn handle_from_another_architecture_is_refused_safely() {
-        let mut placed = Typed::<Placed>::new();
-        let mut optioned = Typed::<Optioned>::new();
+        let mut placed = ErasedProcessor::<Placed>::new();
+        let mut optioned = ErasedProcessor::<Optioned>::new();
         let checkpoint = abi::encode(&0_u32).unwrap();
         let opened = <dyn Processing as Interface>::dispatch(
             &mut placed as &mut dyn Processing,

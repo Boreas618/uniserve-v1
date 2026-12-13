@@ -139,8 +139,8 @@ impl Probing {
                 .name("probes".to_owned())
                 .spawn(move || {
                     run(initial, &received, &published, |lane, samples| match lane {
-                        Lane::Requests => publish_store.write_requests(samples),
-                        Lane::Steps => publish_store.write(samples),
+                        ProbeKind::Requests => publish_store.write_requests(samples),
+                        ProbeKind::Steps => publish_store.write(samples),
                     });
                 }) {
                 Ok(handle) => Some(handle),
@@ -312,7 +312,7 @@ struct Received {
 /// The lane a span came on, and what its samples are written as: a request's samples reach the
 /// daemon whatever the step loop wrote ([`Store::write_requests`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Lane {
+enum ProbeKind {
     Requests,
     Steps,
 }
@@ -408,7 +408,7 @@ fn run(
     mut runtime: Option<Runtime>,
     received: &Received,
     attached: &ArcSwap<Probes>,
-    mut publish: impl FnMut(Lane, Vec<Sample>),
+    mut publish: impl FnMut(ProbeKind, Vec<Sample>),
 ) {
     // Hands `closed` to the runtime's probes and returns what they wrote; a span no runtime
     // observes yet is counted dropped.
@@ -425,9 +425,9 @@ fn run(
 
     loop {
         match next(&received.requests, &received.steps) {
-            Next::Span(closed) => publish(Lane::Steps, close(runtime.as_mut(), *closed)),
+            Next::Span(closed) => publish(ProbeKind::Steps, close(runtime.as_mut(), *closed)),
             Next::Message(Message::Close(closed)) => {
-                publish(Lane::Requests, close(runtime.as_mut(), *closed));
+                publish(ProbeKind::Requests, close(runtime.as_mut(), *closed));
             }
             // The reply holds exactly what `closed` produced: every earlier span's samples were
             // published as it closed.
@@ -767,7 +767,7 @@ mod tests {
         let mut published = Vec::new();
         run(None, &received, &attached, |lane, samples| {
             assert!(
-                samples.is_empty() || lane == Lane::Requests,
+                samples.is_empty() || lane == ProbeKind::Requests,
                 "only the request spans write here: {samples:?}"
             );
             published.extend(samples);

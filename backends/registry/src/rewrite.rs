@@ -34,7 +34,7 @@ use crate::{Error, Result};
 
 /// What a module's functions are, read once from its bytes: the count of imported functions, the
 /// type of every defined function and every function's name.
-struct Layout {
+struct FunctionTable {
     imported: u32,
     /// The type index of each defined function, in order.
     defined: Vec<u32>,
@@ -44,12 +44,12 @@ struct Layout {
     names: BTreeMap<u32, String>,
 }
 
-impl Layout {
+impl FunctionTable {
     fn read(bytes: &[u8]) -> Result<Self> {
         let invalid = |error: wasmparser::BinaryReaderError| {
             Error::Load(format!("the module's bytes do not parse: {error}"))
         };
-        let mut layout = Layout {
+        let mut layout = FunctionTable {
             imported: 0,
             defined: Vec::new(),
             types: Vec::new(),
@@ -109,7 +109,7 @@ impl Module {
     ///
     /// [`Error::Load`] for bytes that do not parse.
     pub fn functions(&self) -> Result<Vec<String>> {
-        let layout = Layout::read(self.bytes())?;
+        let layout = FunctionTable::read(self.bytes())?;
         let mut seen = std::collections::BTreeSet::new();
 
         Ok(layout
@@ -129,7 +129,7 @@ impl Module {
     /// [`Error::Load`] for bytes that do not parse, a module that imports no function (every
     /// package's module imports the base's), or a copy that does not compile.
     pub fn probed(&self, functions: &[String]) -> Result<Module> {
-        let layout = Layout::read(self.bytes())?;
+        let layout = FunctionTable::read(self.bytes())?;
         if layout.imported == 0 {
             return Err(Error::Load(
                 "the module imports none of the base's functions".to_owned(),
@@ -179,7 +179,7 @@ struct Rewriter<'a> {
     probe_type: u32,
     /// The chosen defined functions, by original index, with their probe ids.
     chosen: BTreeMap<u32, u32>,
-    layout: &'a Layout,
+    layout: &'a FunctionTable,
     /// The moved bodies, appended to the code section in the order of their functions.
     moved: Vec<wasm_encoder::Function>,
 }
