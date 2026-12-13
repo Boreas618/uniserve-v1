@@ -201,6 +201,10 @@ struct SanitizerState {
     active_cancel: Option<Arc<CancelSignal>>,
     active_generation: Option<u64>,
     cancel_non_publish: bool,
+    /// True once this epoch has attempted to expand a single-batch published calibration (`batches
+    /// <= 1` from `succeed()`) with multi-batch `HoldSanitizer` traffic, preventing repeated
+    /// no-op publish attempts if `sanitizer_config.replay_tokens` only fits a single batch.
+    calibration_expansion_attempted: bool,
     closing: bool,
 }
 
@@ -296,6 +300,7 @@ impl Sanitizer {
                 active_cancel: None,
                 active_generation: None,
                 cancel_non_publish: false,
+                calibration_expansion_attempted: false,
                 closing: false,
             }),
             changed: Condvar::new(),
@@ -444,16 +449,31 @@ impl Sanitizer {
         }
 
         if !replay_batches.is_empty() {
-            let force_republish =
-                self.has_published() && self.published_needs_upgrade(&replay_batches);
-            if (!self.has_published() || force_republish)
-                && let Err(error) = self.publish_reference(replay_batches, room, force_republish)
+            let (publish_batches, force_republish, expanding_calibration) = if self.has_published()
             {
-                tracing::warn!(
-                    error = %format!("{error:#}"),
-                    force_republish,
-                    "predecessor sanitizer did not publish Gen 0 GoldenRef before epoch switch"
-                );
+                match self.published_upgrade_batches(replay_batches) {
+                    Some((batches, expanding)) => (Some(batches), true, expanding),
+                    None => (None, false, false),
+                }
+            } else {
+                (Some(replay_batches), false, false)
+            };
+            if let Some(batches) = publish_batches {
+                match self.publish_reference(batches, room, force_republish) {
+                    Ok(()) => {
+                        if expanding_calibration {
+                            service::lock(&self.core).calibration_expansion_attempted = true;
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            error = %format!("{error:#}"),
+                            force_republish,
+                            expanding_calibration,
+                            "predecessor sanitizer did not publish Gen 0 GoldenRef before epoch switch"
+                        );
+                    }
+                }
             }
         }
         let cancel_to_trigger = {
@@ -644,17 +664,33 @@ impl Sanitizer {
         }
     }
 
-    /// Checks whether this epoch's already-published Gen 0 `GoldenRef` batch is undersized or
-    /// duplicate-flooded compared to `fresh` live `ReplayBuffer` batches and should be upgraded
-    /// before an epoch switch.
-    fn published_needs_upgrade(&self, fresh: &[ReplayBatch]) -> bool {
+    /// Checks whether this epoch's already-published Gen 0 `GoldenRef` should be upgraded before
+    /// an epoch switch:
+    /// 1. Replaces an undersized (`< TARGET_CALIBRATION_ROWS` distinct rows) or duplicate-flooded
+    ///    pinned batch with `fresh` ([`should_upgrade_pinned_batch`]), or
+    /// 2. Expands a single-batch calibration (`calibration.batches <= 1`, e.g. inherited from a
+    ///    cross-layout `succeed()` pass that only received the predecessor's single pinned batch)
+    ///    by keeping `published.batch` first and appending distinct live batches from `fresh`, so
+    ///    `B/2` self-calibration samples multiple real batches per `docs/admin.md`.
+    ///
+    /// Returns `Some((batches, is_calibration_expansion))` when an upgrade is warranted.
+    fn published_upgrade_batches(
+        &self,
+        fresh: Vec<ReplayBatch>,
+    ) -> Option<(Vec<ReplayBatch>, bool)> {
         if fresh.is_empty() || !self.settings().enabled {
-            return false;
+            return None;
         }
+        let expansion_attempted = service::lock(&self.core).calibration_expansion_attempted;
         let mut publisher = published::Publisher::new(self.storage.clone(), self.baseline_rank());
         match publisher.read(self.storage.epoch) {
-            Ok(Some(published)) => should_upgrade_pinned_batch(&published.batch, fresh),
-            Ok(None) | Err(_) => false,
+            Ok(Some(published)) => select_publish_upgrade_batches(
+                &published.batch,
+                published.calibration.batches,
+                expansion_attempted,
+                fresh,
+            ),
+            Ok(None) | Err(_) => None,
         }
     }
 
@@ -753,11 +789,11 @@ impl Sanitizer {
         let _run_guard = service::lock(&self.run_lock);
         self.acquire_run(RunKind::Verify, generation)?;
 
-        let pinned_batch = if self.has_published() {
+        let pinned = if self.has_published() {
             match published::Publisher::new(self.storage.clone(), self.baseline_rank())
                 .read(self.storage.epoch)
             {
-                Ok(Some(published)) => Some(published.batch),
+                Ok(Some(published)) => Some((published.batch, published.calibration.batches)),
                 Ok(None) => None,
                 Err(error) => {
                     self.complete_run(false, false, false);
@@ -779,7 +815,7 @@ impl Sanitizer {
         } else {
             service::lock(&self.last_batches).clone()
         };
-        let batches = select_verify_batches(pinned_batch, batches, &last);
+        let batches = select_verify_batches(pinned, batches, &last);
         if batches.is_empty() {
             self.complete_run(false, false, false);
             bail!(
@@ -1340,20 +1376,79 @@ fn should_upgrade_pinned_batch(pinned: &ReplayBatch, fresh: &[ReplayBatch]) -> b
     false
 }
 
+/// Appends fresh real batches distinct from `pinned` (by both `seq` and `batch_digest`) after
+/// `pinned`, preserving `pinned` first while supplying additional real batches for multi-batch
+/// `B/2` self-calibration.
+fn append_extra_calibration_batches(
+    pinned: ReplayBatch,
+    fresh: Vec<ReplayBatch>,
+) -> Vec<ReplayBatch> {
+    let mut seen_digests = BTreeSet::new();
+    let mut seen_seqs = BTreeSet::new();
+    seen_digests.insert(replay::batch_digest(&pinned));
+    seen_seqs.insert(pinned.seq);
+    let mut out = vec![pinned];
+    for batch in fresh {
+        if batch.rows.is_empty() || !seen_seqs.insert(batch.seq) {
+            continue;
+        }
+        if seen_digests.insert(replay::batch_digest(&batch)) {
+            out.push(batch);
+        }
+    }
+    out
+}
+
+/// Decides whether an already-published Gen 0 reference should be re-published before an epoch
+/// switch, returning `Some((batches, is_calibration_expansion))`.
+///
+/// Upgrades when:
+/// 1. [`should_upgrade_pinned_batch`] fires (undersized `< TARGET_CALIBRATION_ROWS` distinct rows
+///    or duplicate-flooded pinned batch), returning `fresh` with `is_calibration_expansion = false`.
+/// 2. The published reference was calibrated on at most one batch (`published_calibration_batches
+///    <= 1`, e.g. from a cross-layout `succeed()` pass), `!expansion_attempted`, and `fresh`
+///    supplies at least one additional distinct real batch, returning `pinned` followed by the
+///    extra real batches with `is_calibration_expansion = true`.
+fn select_publish_upgrade_batches(
+    pinned: &ReplayBatch,
+    published_calibration_batches: usize,
+    expansion_attempted: bool,
+    fresh: Vec<ReplayBatch>,
+) -> Option<(Vec<ReplayBatch>, bool)> {
+    if fresh.is_empty() {
+        return None;
+    }
+    if should_upgrade_pinned_batch(pinned, &fresh) {
+        return Some((fresh, false));
+    }
+    if published_calibration_batches <= 1 && !expansion_attempted {
+        let expanded = append_extra_calibration_batches(pinned.clone(), fresh);
+        if expanded.len() > 1 {
+            return Some((expanded, true));
+        }
+    }
+    None
+}
+
 /// Chooses the real `ReplayBatch` list for [`Sanitizer::verify`].
 ///
 /// Reuses an already-published same-epoch Gen 0 batch verbatim once it already reaches
-/// [`TARGET_CALIBRATION_ROWS`] distinct rows without duplicate flooding (avoiding batch drift and
-/// redundant `B/2` calibration across multi-generation updates), or when `fresh` offers no cleaner
-/// or wider distinct-row batch. Otherwise upgrades to `fresh` via [`should_upgrade_pinned_batch`].
+/// [`TARGET_CALIBRATION_ROWS`] distinct rows without duplicate flooding AND was calibrated on
+/// multiple real batches (`calibration_batches > 1`), or when `fresh` offers no additional
+/// distinct real batch. Upgrades undersized/flooded references to `fresh` via
+/// [`should_upgrade_pinned_batch`], and appends extra distinct `fresh` batches when the published
+/// reference only calibrated a single batch (`calibration_batches <= 1`).
 fn select_verify_batches(
-    pinned: Option<ReplayBatch>,
+    pinned: Option<(ReplayBatch, usize)>,
     fresh: Vec<ReplayBatch>,
     last: &[ReplayBatch],
 ) -> Vec<ReplayBatch> {
-    if let Some(pinned) = pinned {
+    if let Some((pinned, calibration_batches)) = pinned {
         if should_upgrade_pinned_batch(&pinned, &fresh) {
             return fresh;
+        }
+        if calibration_batches <= 1 && !fresh.is_empty() {
+            return append_extra_calibration_batches(pinned, fresh);
         }
         return vec![pinned];
     }
@@ -1417,23 +1512,57 @@ mod verify_batch_tests {
         ReplayBatch { seq, rows }
     }
 
+    fn batch_with_seed(seq: u64, rows: usize, token_offset: u32) -> ReplayBatch {
+        ReplayBatch {
+            seq,
+            rows: (0..rows)
+                .map(|idx| ReplayRow {
+                    request_id: seq * 100 + idx as u64 + 1,
+                    prefix_tokens: vec![1 + token_offset, 2 + token_offset, 3 + token_offset],
+                    step_tokens: vec![4 + token_offset + idx as u32],
+                    followup_tokens: Vec::new(),
+                    seed: Some(seq * 100 + idx as u64),
+                    kind: ReplayKind::Decode,
+                    has_multimodal: false,
+                })
+                .collect(),
+        }
+    }
+
     #[test]
     fn select_verify_batches_upgrades_undersized_pinned_batch_and_keeps_calibrated_pin() {
         // Degraded `B == 1` published batch upgrades when live traffic supplies multi-row batches.
-        let upgraded = select_verify_batches(Some(batch(0, 1)), vec![batch(5, 4)], &[]);
+        let upgraded = select_verify_batches(Some((batch(0, 1), 1)), vec![batch(5, 4)], &[]);
         assert_eq!(upgraded.len(), 1);
         assert_eq!(upgraded[0].seq, 5);
         assert_eq!(upgraded[0].rows.len(), 4);
 
         // Once pinned at `>= TARGET_CALIBRATION_ROWS` (`4`) distinct rows without duplicate
-        // flooding, reuse pinned Gen 0 verbatim even if later traffic has more rows.
-        let kept = select_verify_batches(Some(batch(2, 4)), vec![batch(9, 8)], &[]);
+        // flooding AND calibrated on multiple batches (`batches >= 2`), reuse pinned Gen 0
+        // verbatim even if later traffic has more rows.
+        let kept = select_verify_batches(Some((batch(2, 4), 4)), vec![batch(9, 8)], &[]);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].seq, 2);
         assert_eq!(kept[0].rows.len(), 4);
 
-        // Pure single-row deployments keep the pinned single-row batch verbatim.
-        let single_kept = select_verify_batches(Some(batch(0, 1)), vec![batch(3, 1)], &[]);
+        // When a clean 4-row pinned batch was only calibrated on 1 batch (e.g. from `succeed()`),
+        // keep `pinned` first and append distinct fresh batches for multi-batch B/2 expansion.
+        let pinned = batch_with_seed(101, 4, 0);
+        let fresh = vec![
+            batch_with_seed(101, 4, 0),  // same seq: skipped
+            batch_with_seed(102, 4, 0),  // identical content digest: skipped
+            batch_with_seed(103, 4, 10), // distinct batch #2
+            batch_with_seed(104, 4, 20), // distinct batch #3
+        ];
+        let expanded = select_verify_batches(Some((pinned, 1)), fresh, &[]);
+        assert_eq!(
+            expanded.iter().map(|b| b.seq).collect::<Vec<_>>(),
+            vec![101, 103, 104]
+        );
+
+        // Pure single-row deployments keep the pinned single-row batch verbatim when no other
+        // distinct batch exists.
+        let single_kept = select_verify_batches(Some((batch(0, 1), 2)), vec![batch(3, 1)], &[]);
         assert_eq!(single_kept.len(), 1);
         assert_eq!(single_kept[0].seq, 0);
 
@@ -1442,6 +1571,72 @@ mod verify_batch_tests {
         assert_eq!(from_fresh[0].seq, 4);
         let from_last = select_verify_batches(None, Vec::new(), &[batch(1, 1)]);
         assert_eq!(from_last[0].seq, 1);
+    }
+
+    #[test]
+    fn select_publish_upgrade_batches_expands_single_batch_calibration_once() {
+        let pinned = batch_with_seed(101, 4, 0);
+        let fresh = vec![
+            batch_with_seed(101, 4, 0),
+            batch_with_seed(102, 4, 10),
+            batch_with_seed(103, 4, 20),
+            batch_with_seed(104, 4, 30),
+        ];
+
+        // Single-batch calibration (`batches = 1` from `succeed()`) expands with extra real
+        // batches while keeping `pinned` first.
+        let (expanded, is_expansion) =
+            select_publish_upgrade_batches(&pinned, 1, false, fresh.clone())
+                .expect("single-batch published calibration must expand with fresh batches");
+        assert!(is_expansion);
+        assert_eq!(
+            expanded.iter().map(|b| b.seq).collect::<Vec<_>>(),
+            vec![101, 102, 103, 104]
+        );
+
+        // Once expansion was already attempted (e.g. tight `replay_tokens` fit only 1 batch),
+        // subsequent holds do not re-trigger publish.
+        assert!(select_publish_upgrade_batches(&pinned, 1, true, fresh.clone()).is_none());
+
+        // Already multi-batch calibrated (`batches >= 2`) stays an instant no-op.
+        assert!(select_publish_upgrade_batches(&pinned, 2, false, fresh.clone()).is_none());
+        assert!(select_publish_upgrade_batches(&pinned, 4, false, fresh.clone()).is_none());
+
+        // Single-batch calibration with no distinct extra batch in `fresh` stays a no-op.
+        let duplicate_only = vec![batch_with_seed(101, 4, 0), batch_with_seed(109, 4, 0)];
+        assert!(select_publish_upgrade_batches(&pinned, 1, false, duplicate_only).is_none());
+
+        // Undersized (`< 4` distinct rows) pinned batch still upgrades directly to `fresh` even if
+        // `batches >= 2` or expansion was already attempted.
+        let undersized = batch_with_seed(1, 1, 0);
+        let (upgraded, is_expansion) =
+            select_publish_upgrade_batches(&undersized, 4, true, fresh.clone())
+                .expect("undersized pinned batch must still upgrade");
+        assert!(!is_expansion);
+        assert_eq!(upgraded.len(), fresh.len());
+
+        // Verify `published_calibration_is_sufficient` matches expansion policy.
+        let single_cal = numeric_gate::CalibrationBaseline {
+            batches: 1,
+            rows: 160,
+            ..Default::default()
+        };
+        let multi_cal = numeric_gate::CalibrationBaseline {
+            batches: 4,
+            rows: 640,
+            ..Default::default()
+        };
+        assert!(!worker::published_calibration_is_sufficient(
+            &single_cal,
+            true
+        ));
+        assert!(worker::published_calibration_is_sufficient(
+            &single_cal,
+            false
+        ));
+        assert!(worker::published_calibration_is_sufficient(
+            &multi_cal, true
+        ));
     }
 
     #[test]

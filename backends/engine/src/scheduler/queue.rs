@@ -583,6 +583,24 @@ impl Pair {
         self.order.owes()
     }
 
+    /// Whether any `Release` or `Detach` belonging to `group` is still awaiting stamping on the
+    /// worker, queued behind a `Grow`, held for ring space, or unanswered by the buffer pool.
+    pub(super) fn has_pending_releases_for_group(&self, group: GroupId) -> bool {
+        self.pending_stamps.iter().any(|(queued, reqs)| {
+            *queued == group
+                && reqs.iter().any(|req| {
+                    matches!(
+                        req,
+                        runtime::Request::Release { .. } | runtime::Request::Detach { .. }
+                    )
+                })
+        }) || self.release_entries_by_owner.keys().any(|owner| {
+            self.order
+                .group_of(owner.0)
+                .is_none_or(|g| g == u32::from(group.0))
+        })
+    }
+
     /// Whether any `Release` or `Detach` for an owner in `owners` is still awaiting stamping,
     /// queued behind a `Grow`, held for ring space, or unanswered by the buffer pool.
     pub(super) fn has_pending_releases_for_owners(

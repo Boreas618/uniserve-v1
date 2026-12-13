@@ -955,15 +955,11 @@ fn bounded_replay_prefill_chunk<'a>(
         .max(1)
 }
 
-fn build_shape_and_buckets(
-    spec: &SanitizerSpec,
-    model_runner: &ModelRunner,
-    launch: &proto::config::EngineArgs,
-    expert_union: bool,
-) -> Result<(ReplayShape, u32, Buckets, u32)> {
+/// Resolves `(prefill, decode)` model step function names from a deployment's planned `buckets`
+/// (ignoring `expert_join` buckets).
+pub(super) fn replay_step_functions(buckets: &Buckets) -> (Cow<'static, str>, Cow<'static, str>) {
     let function = |decode: bool| -> Cow<'static, str> {
-        model_runner
-            .buckets()
+        buckets
             .iter()
             .find(|bucket| bucket.is_decode() == decode && !bucket.is_expert_join())
             .map_or(
@@ -971,6 +967,16 @@ fn build_shape_and_buckets(
                 |bucket| bucket.function.clone(),
             )
     };
+    (function(false), function(true))
+}
+
+fn build_shape_and_buckets(
+    spec: &SanitizerSpec,
+    model_runner: &ModelRunner,
+    launch: &proto::config::EngineArgs,
+    expert_union: bool,
+) -> Result<(ReplayShape, u32, Buckets, u32)> {
+    let (prefill, decode) = replay_step_functions(model_runner.buckets());
     let page = model_runner.page_tokens();
     let configured_chunk = launch
         .engine_config
@@ -995,8 +1001,8 @@ fn build_shape_and_buckets(
     serving_buckets.sort_by_key(|bucket| (bucket.tokens, bucket.rows, bucket.capacity));
     let shape_draft = ReplayShape {
         max_model_len: launch.engine_config.model.max_model_len,
-        prefill: function(false),
-        decode: function(true),
+        prefill,
+        decode,
         decode_rows: model_runner
             .buckets()
             .iter()

@@ -28,6 +28,17 @@ use super::replay::{
 };
 use super::session::Session;
 
+/// Whether an already-published calibration baseline is sufficient to reuse without running
+/// multi-batch `B/2` self-calibration again: always sufficient when the session holds no
+/// additional fitting real batches (`!has_further`), or when the published baseline already
+/// calibrated multiple real batches (`existing.batches > 1`).
+pub(in crate::process::sanitizer) fn published_calibration_is_sufficient(
+    existing: &CalibrationBaseline,
+    has_further: bool,
+) -> bool {
+    !has_further || existing.batches > 1
+}
+
 impl Session<'_> {
     /// Reads an already-published calibrated Gen 0 `GoldenRef` baseline for this exact epoch
     /// identity (and optionally active `batch_digest`) across peers. Propagates Storage Server /
@@ -91,11 +102,26 @@ impl Session<'_> {
     /// Ensures `self.calibration` carries a real self-calibration baseline (`rows > 0`, finite)
     /// matching `self.plan.batch`'s digest before publishing an `HSB1` reference, using the
     /// shared production selector [`resolve_publish_baseline`].
+    ///
+    /// When `expand_single_batch` is `true` (explicit `PublishReference` during `HoldSanitizer`),
+    /// a previously published single-batch calibration (`batches <= 1`) is expanded across
+    /// [`Self::further_calibration_batches`] whenever additional real batches fit in the session.
     pub(super) fn ensure_calibrated_for_publish(
         &mut self,
         peers: &Peers,
+        expand_single_batch: bool,
     ) -> std::result::Result<(), Failure> {
-        let published_existing = self.read_published_calibration(peers, true)?;
+        let mut published_existing = self.read_published_calibration(peers, true)?;
+        if expand_single_batch
+            && self.calibration.rows == 0
+            && let Some(existing) = published_existing
+            && existing.batches <= 1
+        {
+            let has_further = !self.further_calibration_batches(peers)?.is_empty();
+            if !published_calibration_is_sufficient(&existing, has_further) {
+                published_existing = None;
+            }
+        }
         let (baseline, _) = resolve_publish_baseline(self.calibration, published_existing, || {
             let _ = self.ensure_calibrated(peers)?;
             Ok(self.calibration)
@@ -110,7 +136,22 @@ impl Session<'_> {
     /// Server for cross-epoch comparison. Propagates Storage Server / I/O errors instead of
     /// silently ignoring failed reads or writes.
     pub(super) fn publish(&mut self, peers: &Peers) -> std::result::Result<(), Failure> {
-        self.ensure_calibrated_for_publish(peers)?;
+        self.publish_inner(peers, false)
+    }
+
+    /// Publishes pinned Gen 0 `GoldenRef` for `HoldSanitizer` (`PublishReference`), expanding a
+    /// single-batch published calibration (`batches <= 1`) across additional live real batches
+    /// whenever the session carries them and they fit within `sanitizer_config.replay_tokens`.
+    pub(super) fn publish_for_hold(&mut self, peers: &Peers) -> std::result::Result<(), Failure> {
+        self.publish_inner(peers, true)
+    }
+
+    fn publish_inner(
+        &mut self,
+        peers: &Peers,
+        expand_single_batch: bool,
+    ) -> std::result::Result<(), Failure> {
+        self.ensure_calibrated_for_publish(peers, expand_single_batch)?;
         let Some(outputs) = self
             .ranks
             .iter()
@@ -127,7 +168,8 @@ impl Session<'_> {
                     .uncompared(&existing.identity, epoch)
                     .is_none()
                     && existing.identity.batch_digest == active_digest
-                    && existing.calibration.rows > 0 =>
+                    && existing.calibration.rows > 0
+                    && existing.calibration.batches >= self.calibration.batches =>
             {
                 return Ok(());
             }
@@ -232,7 +274,11 @@ impl Session<'_> {
         if self.calibrated && self.calibration.rows > 0 {
             return Ok(Duration::ZERO);
         }
-        if let Some(reused) = self.read_published_calibration(peers, true)? {
+        let began = Instant::now();
+        let further = self.further_calibration_batches(peers)?;
+        if let Some(reused) = self.read_published_calibration(peers, true)?
+            && published_calibration_is_sufficient(&reused, !further.is_empty())
+        {
             self.calibration = reused;
             self.calibrated = true;
             tracing::info!(
@@ -247,8 +293,6 @@ impl Session<'_> {
             );
             return Ok(Duration::ZERO);
         }
-        let began = Instant::now();
-        let further = self.further_calibration_batches(peers)?;
 
         // The pinned batch's halves are teacher-forced onto each rank's `golden_full` outputs so
         // `eps_nat` measures single-step FP / MoE-routing variance at identical token prefixes.
@@ -998,6 +1042,36 @@ where
     })
 }
 
+/// Derives the [`ReplayShape`] under which a target epoch replays its predecessor's speculative
+/// steps: resolves the `(prefill, decode)` model function names from the deployment's runner
+/// under `speculation.drafts` (e.g. `"verify"` when `drafts > 0` vs `"decode"` when `drafts == 0`)
+/// so speculative models actually execute verification & commit rollback instead of replaying
+/// `stride > 1` steps under a non-verifying `"decode"` function.
+pub(super) fn resolve_predecessor_step_shape(
+    own_shape: &ReplayShape,
+    config: &proto::config::EngineConfig,
+    replay_options: &proto::config::GraphOptions,
+    speculation: &Speculation,
+    loaded: Option<(&registry::Module, Option<&registry::Module>)>,
+) -> anyhow::Result<ReplayShape> {
+    let pred_buckets = crate::process::topology::ranks::graph_buckets_with_modules(
+        config,
+        &replay_options.cuda_graph,
+        speculation.drafts,
+        &replay_options.builtins,
+        replay_options.package.as_deref(),
+        loaded,
+    )?;
+    let (prefill, decode) = super::session::replay_step_functions(&pred_buckets);
+    Ok(ReplayShape {
+        drafts: speculation.drafts,
+        prefill,
+        decode,
+        serving_buckets: Vec::new(),
+        ..own_shape.clone()
+    })
+}
+
 impl Session<'_> {
     /// Judges this epoch against its predecessor's published reference when the predecessor
     /// speculated otherwise (`speculation`): the target's own model (`Session::golden`) replays
@@ -1033,8 +1107,20 @@ impl Session<'_> {
             .map_or(0, |own| own.drafts);
         let golden = self.golden.clone();
         let batch = self.plan.batch.clone();
-        let shape = self.shape.clone();
         let page = self.page;
+        let replay_options = predecessor_replay_options(&golden, &speculation);
+        let shape = resolve_predecessor_step_shape(
+            &self.shape,
+            self.ranks[0].model_runner.engine_config(),
+            &replay_options,
+            &speculation,
+            None,
+        )
+        .map_err(|error| {
+            Failure::clean(format!(
+                "planning epoch {predecessor}'s speculative step functions: {error:#}"
+            ))
+        })?;
 
         judge_in_steps(
             self,
