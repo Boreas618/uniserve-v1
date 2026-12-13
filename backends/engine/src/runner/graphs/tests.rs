@@ -1598,6 +1598,165 @@ fn media_launch_barriers_align_lazy_instantiation_abort_before_replay_and_close_
 }
 
 #[test]
+fn media_consensus_barrier_downgrades_split_instantiation_and_prevents_meeting_deadlock() {
+    use super::{LaunchBarrier, StepExecution};
+
+    // Reproduces the 2-rank H3 `denoise` batch=8 deadlock where rank 1 finished background
+    // `cuGraphInstantiateWithFlags` (`is_current == true`) one batch ahead of rank 0
+    // (`is_current == false`). With `LaunchBarrier::enter_consensus`, both ranks unanimously
+    // downgrade batch 8 to `Eager`, clear any prepared graph slot, and meet in `ops::collective::Meeting`
+    // together; once both ranks are current on batch 9, both unanimously resolve `GraphLaunch`.
+    let kernels = Arc::new(crate::modules::kernels::meta_generation(1));
+    let denoise = Arc::new(LaunchBarrier::new(2));
+    let meeting = ops::collective::Meeting::new(2);
+
+    let barrier_peer = Arc::clone(&denoise);
+    let meeting_peer = Arc::clone(&meeting);
+    let kernels_peer = Arc::clone(&kernels);
+    let rank1 = std::thread::spawn(move || {
+        let graphs = Graphs::meta(kernels_peer, 0);
+        graphs.register_launch_barrier(Arc::clone(&barrier_peer));
+        graphs.set_launch_barrier(Arc::clone(&barrier_peer));
+        graphs.set_align_step(8);
+
+        // Rank 1 votes GraphLaunch on batch 8 while rank 0 votes Eager -> must downgrade to Eager.
+        let _ = graphs.take_align_step();
+        let (permit8, mode8) = barrier_peer
+            .enter_consensus(8, StepExecution::GraphLaunch)
+            .expect("rank 1 consensus on batch 8");
+        assert_eq!(mode8, StepExecution::Eager);
+        graphs.clear_prepared();
+        meeting_peer
+            .meet()
+            .expect("rank 1 must enter Meeting with rank 0 after eager downgrade");
+        drop(permit8);
+
+        // Batch 9: both ranks current -> both unanimously resolve GraphLaunch.
+        graphs.set_align_step(9);
+        let _ = graphs.take_align_step();
+        let (permit9, mode9) = barrier_peer
+            .enter_consensus(9, StepExecution::GraphLaunch)
+            .expect("rank 1 consensus on batch 9");
+        assert_eq!(mode9, StepExecution::GraphLaunch);
+        drop(permit9);
+    });
+
+    let graphs0 = Graphs::meta(kernels, 0);
+    graphs0.register_launch_barrier(Arc::clone(&denoise));
+    graphs0.set_launch_barrier(Arc::clone(&denoise));
+    graphs0.set_align_step(8);
+    let _ = graphs0.take_align_step();
+    let (permit8, mode8) = denoise
+        .enter_consensus(8, StepExecution::Eager)
+        .expect("rank 0 consensus on batch 8");
+    assert_eq!(mode8, StepExecution::Eager);
+    meeting
+        .meet()
+        .expect("rank 0 must meet rank 1 in Meeting on batch 8");
+    drop(permit8);
+
+    graphs0.set_align_step(9);
+    let _ = graphs0.take_align_step();
+    let (permit9, mode9) = denoise
+        .enter_consensus(9, StepExecution::GraphLaunch)
+        .expect("rank 0 consensus on batch 9");
+    assert_eq!(mode9, StepExecution::GraphLaunch);
+    drop(permit9);
+
+    rank1.join().unwrap();
+}
+
+#[test]
+fn media_eager_consensus_barrier_prevents_driver_gate_vs_meeting_abba_deadlock() {
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::{LaunchBarrier, StepExecution};
+
+    // Reproduces the 4-rank H3 `encode` batch=0 AB-BA deadlock: ranks 0, 2, 3 finish
+    // `Thread::reserve_staging` (`cuMemHostAlloc` under `driver_gate` Side B) and reach `encode`
+    // before rank 1 enters `cuMemHostAlloc`. Under `LaunchBarrier::enter_consensus`, ranks 0, 2, 3
+    // park at lock rank 0 without holding `GATE` Side A until rank 1 completes `cuMemHostAlloc`
+    // and arrives, then all 4 enter `Meeting::meet()` together under a single `GroupHold(Eager)`.
+    let encode = Arc::new(LaunchBarrier::new(4));
+    let meeting = ops::collective::Meeting::new(4);
+    let fast_arriving = Arc::new(Barrier::new(4));
+    let completed = Arc::new(AtomicUsize::new(0));
+
+    let fast_ranks: Vec<_> = [0usize, 2, 3]
+        .into_iter()
+        .map(|_| {
+            let barrier = Arc::clone(&encode);
+            let meeting = Arc::clone(&meeting);
+            let fast = Arc::clone(&fast_arriving);
+            let done = Arc::clone(&completed);
+            std::thread::spawn(move || {
+                platform::background::run(platform::Admission::Immediate, |background| {
+                    let _alloc =
+                        platform::driver_gate::enter_driver_op(background, "cuMemHostAlloc");
+                });
+                // Signal rank 1 that fast ranks are entering the encode barrier now.
+                fast.wait();
+                let (permit, mode) = barrier
+                    .enter_consensus(0, StepExecution::Eager)
+                    .expect("fast rank eager consensus on batch 0");
+                assert_eq!(mode, StepExecution::Eager);
+                meeting
+                    .meet()
+                    .expect("all 4 ranks must meet in Tensor collective");
+                done.fetch_add(1, Ordering::AcqRel);
+                drop(permit);
+            })
+        })
+        .collect();
+
+    // Wait until all 3 fast ranks have finished their staging alloc and are entering the barrier,
+    // then delay briefly so they are parked inside `enter_consensus` before rank 1 calls
+    // `enter_driver_op("cuMemHostAlloc")` (Side B). Without the barrier (if fast ranks had called
+    // `GroupHold::enter(Eager)` directly before `Meeting::meet()`), this deterministically
+    // deadlocks forever.
+    fast_arriving.wait();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let _alloc = platform::driver_gate::enter_driver_op(background, "cuMemHostAlloc");
+    });
+    let (permit, mode) = encode
+        .enter_consensus(0, StepExecution::Eager)
+        .expect("rank 1 eager consensus on batch 0");
+    assert_eq!(mode, StepExecution::Eager);
+    meeting
+        .meet()
+        .expect("rank 1 must meet peers in Tensor collective");
+    completed.fetch_add(1, Ordering::AcqRel);
+    drop(permit);
+
+    for peer in fast_ranks {
+        peer.join().unwrap();
+    }
+    assert_eq!(completed.load(Ordering::Acquire), 4);
+
+    // Pre-barrier staging reservation failure on rank 1 (`abort_launch_step(Some(1))`) must wake
+    // all 3 peers parked in `enter_consensus(1, Eager)`.
+    let kernels = Arc::new(crate::modules::kernels::meta_generation(1));
+    let graphs1 = Graphs::meta(kernels, 0);
+    graphs1.register_launch_barrier(Arc::clone(&encode));
+    let peers: Vec<_> = (0..3)
+        .map(|_| {
+            let b = Arc::clone(&encode);
+            std::thread::spawn(move || b.enter_consensus(1, StepExecution::Eager).is_err())
+        })
+        .collect();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    graphs1.abort_pending_launch(Some(1));
+    for peer in peers {
+        assert!(
+            peer.join().unwrap(),
+            "staging reservation failure must wake all peers parked at encode LaunchBarrier"
+        );
+    }
+}
+
+#[test]
 fn evict_unused_and_model_switch_refreshes_stale_profile_on_demand() {
     platform::background::run(platform::Admission::Immediate, |background| {
         let (runner, serving) = captured(background);
@@ -2197,5 +2356,127 @@ fn replay_preparation_failure_preserves_align_step_and_wakes_union_peer() {
         let next_peer = std::thread::spawn(move || b1.enter(18).is_ok());
         assert!(b0.enter(18).is_ok());
         assert!(next_peer.join().unwrap());
+    });
+}
+
+#[test]
+fn want_bucket_and_first_replay_plan_only_the_requested_deferred_bucket() {
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let (runner, serving) = captured(background);
+        let buckets = runner.buckets();
+        assert!(
+            buckets.len() >= 2,
+            "test runner must hold at least 2 captured buckets"
+        );
+        let gen_num = serving.number();
+        let first_bucket = buckets[0].clone();
+        let second_bucket = buckets[1].clone();
+
+        // Install uninstantiated `MetaRecording` executables with `at_first_replay = true` on
+        // every bucket, mirroring `MediaRunner::capture_current`.
+        {
+            let meta = ops::Context::meta(None);
+            let _meta = meta.enter();
+            let mut state = runner.graphs.state.borrow_mut();
+            for bucket in &buckets {
+                let graph = state.graphs.get_mut(&(bucket.clone(), gen_num)).unwrap();
+                let recording = ops::capture(background, &mut || Ok(())).unwrap();
+                graph.executable = Some(super::capture::Executable::new(recording, Vec::new()));
+                graph.at_first_replay = true;
+                graph.wanted = false;
+            }
+        }
+
+        let device = platform::DeviceId(9_301);
+        runner.graphs.stamp(gen_num);
+
+        // Startup plans nothing while no `at_first_replay` bucket has been demanded yet.
+        assert!(
+            runner
+                .graphs
+                .plan_instantiate_on(device)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            runner
+                .graphs
+                .needs_first_replay_unconditional(&first_bucket, gen_num)
+        );
+        assert!(
+            runner
+                .graphs
+                .needs_first_replay_unconditional(&second_bucket, gen_num)
+        );
+
+        // Early demand on `first_bucket` (e.g. during `encode`) marks only that bucket wanted so
+        // `plan_instantiate_on` instantiates only the active request's shape and leaves all other
+        // admitted shapes untouched.
+        runner.graphs.want_bucket(&first_bucket);
+        let early_plans = runner.graphs.plan_instantiate_on(device).unwrap();
+        assert_eq!(early_plans.len(), 1);
+
+        let built: Vec<_> = early_plans
+            .into_iter()
+            .map(|plan| plan.execute(background).unwrap())
+            .collect();
+        runner.graphs.install_instantiated(built);
+
+        assert!(
+            !runner
+                .graphs
+                .needs_first_replay_unconditional(&first_bucket, gen_num),
+            "installed first-replay bucket must no longer report needs_first_replay"
+        );
+        assert!(
+            runner
+                .graphs
+                .needs_first_replay_unconditional(&second_bucket, gen_num),
+            "unrequested deferred buckets must stay uninstantiated"
+        );
+
+        // Single-bucket first-replay planning instantiates `second_bucket` directly when a request
+        // reaches step 0 without a prior `want_bucket`, and is idempotent afterwards.
+        let direct_plan = runner
+            .graphs
+            .plan_instantiate_bucket_on(&second_bucket, gen_num, device)
+            .unwrap()
+            .expect("uninstantiated at_first_replay bucket must produce a direct plan");
+        let direct_built = direct_plan.execute(background).unwrap();
+        runner.graphs.install_instantiated(vec![direct_built]);
+        assert!(
+            !runner
+                .graphs
+                .needs_first_replay_unconditional(&second_bucket, gen_num)
+        );
+        assert!(
+            runner
+                .graphs
+                .plan_instantiate_bucket_on(&second_bucket, gen_num, device)
+                .unwrap()
+                .is_none()
+        );
+
+        // A post-update renewal bump on an already-instantiated bucket must NOT re-trigger
+        // synchronous `needs_first_replay` (online renewal remains asynchronous via `renew-graphs`).
+        let previous = crate::profiling::graph_renewals();
+        {
+            let mut state = runner.graphs.state.borrow_mut();
+            let graph = state
+                .graphs
+                .get_mut(&(first_bucket.clone(), gen_num))
+                .unwrap();
+            graph
+                .executable
+                .as_mut()
+                .unwrap()
+                .set_renewed(Some(previous.saturating_sub(1)));
+        }
+        assert!(
+            !runner
+                .graphs
+                .needs_first_replay_unconditional(&first_bucket, gen_num),
+            "already-instantiated stale buckets must refresh asynchronously, not block step 0"
+        );
     });
 }

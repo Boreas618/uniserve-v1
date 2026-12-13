@@ -33,7 +33,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, IntoRawFd as _, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread::JoinHandle;
 
@@ -151,7 +151,10 @@ impl Drop for RemapPermit {
 /// Triggering sets the atomic flag, increments the non-blocking `eventfd` (delivering an immediate
 /// level-triggered `POLLIN` wakeup to every `poll`/`wait_until` waiter), and notifies every
 /// `Condvar` waiter.
+static NEXT_CANCEL_ID: AtomicU64 = AtomicU64::new(1);
+
 pub(crate) struct CancelSignal {
+    id: u64,
     cancelled: AtomicBool,
     wake_fd: Option<OwnedFd>,
     service_cancel: Option<(service::Cancel, service::Cancellation)>,
@@ -182,6 +185,7 @@ impl Default for CancelSignal {
             unsafe { OwnedFd::from_raw_fd(fd) }
         });
         Self {
+            id: NEXT_CANCEL_ID.fetch_add(1, Ordering::Relaxed),
             cancelled: AtomicBool::new(false),
             wake_fd,
             service_cancel: service::Cancel::new().ok(),
@@ -210,6 +214,7 @@ impl CancelSignal {
         let wake_fd = unsafe { OwnedFd::from_raw_fd(fd) };
         let service_cancel = service::Cancel::new().ok();
         Ok(Self {
+            id: NEXT_CANCEL_ID.fetch_add(1, Ordering::Relaxed),
             cancelled: AtomicBool::new(false),
             wake_fd: Some(wake_fd),
             service_cancel,
@@ -219,6 +224,17 @@ impl CancelSignal {
             channel: OnceLock::new(),
             remaps: Arc::default(),
         })
+    }
+
+    /// Stable process-unique identifier for deduplicating long-lived listener registrations.
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Number of currently queued cancellation listeners (test observability).
+    #[cfg(test)]
+    pub(crate) fn listener_count(&self) -> usize {
+        lock(&self.listeners).len()
     }
 
     /// The remap gate shared by this signal's family ([`RemapGate`]).
