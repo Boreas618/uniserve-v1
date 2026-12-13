@@ -706,13 +706,7 @@ impl Scheduler {
         let alone = !self.requests.homes.iter().any(|(&request, &home)| {
             home == index && request != id && !preempted.contains(&request)
         });
-        let growing = match self.below_reach(index) {
-            Ok(v) => v,
-            Err(error) => {
-                self.fail(error);
-                return;
-            }
-        };
+        let growing = self.below_reach(index);
         let is_continuation = |req: RequestId| {
             self.requests
                 .get(&req)
@@ -788,15 +782,13 @@ impl Scheduler {
             // unstarted prompt, `computed..top` for an active decode). Checking `room_holds(&step)`
             // verifies whether each target arena itself can place `step` (without double-counting
             // `id`'s own held pages and without pooling a dual-arena partner `kv_ro` or unmapped
-            // `free_pool` segments, whose expansion is already tracked by `growing`).
+            // `free_pool` segments, whose expansion is already tracked by `group_room_pending`).
+            // Using `group_room_pending(index)` here — the exact same predicate passed to
+            // `Input::ResolveShortageStall` — guarantees an alone request never parks in
+            // `DeferShortage` unless an asynchronous room transition will keep it parked and wake
+            // it deterministically.
             let free_holds = self.room_holds(&step);
-            if alone
-                && !growing
-                && !self.bounded(index)
-                && !self.returning_for_group(index)
-                && !self.dual_donor_releasing_for_group(index)
-                && !free_holds
-            {
+            if alone && !self.group_room_pending(index) && !free_holds {
                 if decoding {
                     self.end_at_capacity(id);
                 } else {
@@ -839,7 +831,7 @@ impl Scheduler {
         self.apply_relief_victims(
             index,
             id,
-            (top, decoding, alone, growing),
+            (top, decoding, alone),
             &mut freed,
             ReliefApply {
                 lack: &lack,
@@ -1133,7 +1125,7 @@ impl Scheduler {
         &mut self,
         index: usize,
         id: RequestId,
-        (top, decoding, alone, growing): (usize, bool, bool, bool),
+        (top, decoding, alone): (usize, bool, bool),
         freed: &mut Places,
         apply: ReliefApply<'_>,
         victims: Vec<Result<usize, usize>>,
@@ -1230,13 +1222,7 @@ impl Scheduler {
                 ?arenas,
                 "a shortage found nothing that gives way"
             );
-            if alone
-                && decoding
-                && !growing
-                && !self.returning_for_group(index)
-                && !self.dual_donor_releasing_for_group(index)
-                && !self.bounded(index)
-            {
+            if alone && decoding && !self.group_room_pending(index) {
                 self.end_at_capacity(id);
                 return;
             }
@@ -1734,14 +1720,7 @@ impl Scheduler {
     /// lent continuations arrive can pin `kv_rw` and deadlock the handoff that the predecessor
     /// must finish before releasing GPU memory for arena growth.
     pub(super) fn yield_non_continuations_for_imports(&mut self, index: usize) {
-        let below = match self.below_reach(index) {
-            Ok(v) => v,
-            Err(error) => {
-                self.fail(error);
-                return;
-            }
-        };
-        if !below {
+        if !self.below_reach(index) {
             return;
         }
         let Ok(group) = u32::try_from(index) else {
@@ -2125,15 +2104,17 @@ impl Scheduler {
             .max(held))
     }
 
-    /// Whether an arena of group `index` holds fewer bytes now than it reaches through growth
-    /// outstanding ([`Scheduler::reach`]) or an active dual-arena expansion: a request it cannot
-    /// hold now waits for the room.
-    pub(in crate::scheduler) fn below_reach(
-        &self,
-        index: usize,
-    ) -> Result<bool, super::super::Error> {
+    /// Whether worker group `index` has actual arena growth currently in flight or explicitly
+    /// requested: an active dual-arena expansion (`is_pair_expanding`) or an explicit
+    /// `Message::Growing(_, Some(bytes))` ceiling not yet reached by mapped bytes.
+    ///
+    /// Static unmapped `free_pool` bytes with no expansion in flight are never reported as growing:
+    /// once an expansion actually starts, `is_pair_expanding` becomes `true`; if `DualExpandPolicy`
+    /// refuses expansion (`Bounded`, `Draining`, `SharedSession`, `DonorPinned`), no growth is in
+    /// flight.
+    pub(in crate::scheduler) fn below_reach(&self, index: usize) -> bool {
         let Some(group) = self.groups.get(index) else {
-            return Ok(false);
+            return false;
         };
         for &class in &self.arenas.contexts {
             let Some(&region) = group.regions(class).first() else {
@@ -2141,78 +2122,65 @@ impl Scheduler {
             };
             let arena = self.arena(region);
             if let Some((rw, ro)) = self.dual_pair(arena) {
+                if self.arenas.is_pair_expanding(rw) {
+                    return true;
+                }
+                let growing = self
+                    .arenas
+                    .growth
+                    .get(&rw)
+                    .copied()
+                    .unwrap_or(0)
+                    .max(self.arenas.growth.get(&ro).copied().unwrap_or(0));
                 let mapped = self
                     .allocator
                     .bytes(rw)
                     .saturating_add(self.allocator.bytes(ro));
-                if mapped < self.reach(rw)? || self.arenas.is_pair_expanding(rw) {
-                    return Ok(true);
+                if mapped < growing {
+                    return true;
                 }
-            } else if self.allocator.bytes(arena) < self.reach(arena)? {
-                return Ok(true);
+            } else if self
+                .arenas
+                .growth
+                .get(&arena)
+                .is_some_and(|&growing| self.allocator.bytes(arena) < growing)
+            {
+                return true;
             }
         }
-        Ok(false)
+        false
     }
 
-    /// Whether worker group `index` already has an asynchronous event-driven room transition in
-    /// flight whose completion will issue `Input::WakeShortage`:
-    /// - pages returning from evictions or releases (`returning_for_group`),
-    /// - an active `Message::Bound` constraining one of its context arenas (`bounded`),
+    /// Single source of truth for whether worker group `index` has an asynchronous event-driven
+    /// room transition currently in flight whose completion deterministically emits
+    /// `Input::WakeShortage`:
+    /// - pages returning from batches, evictions, releases, moves, or demotes (`returning_for_group`),
+    /// - an active `Bound` (`Message::Bound` or `hold_shrink`) on any context arena (`bounded`),
     /// - an unshared above-floor dual `kv_ro` donor draining a `Compact` bound or transient
     ///   `Store`/`Clone` copy (`dual_donor_releasing_for_group`),
-    /// - an active dual-arena expansion (`is_pair_expanding`),
-    /// - an explicit `Message::Growing(_, Some(bytes))` growth ceiling not yet reached, or
-    /// - an in-flight `Request::SetTarget` resize on one of its context arenas (`resizing`).
+    /// - active dual-arena expansion or explicit `Message::Growing` ceiling not yet reached
+    ///   (`below_reach`), or
+    /// - an in-flight `Request::SetTarget` resize on any context arena.
     ///
-    /// Passed to `Input::ResolveShortageStall` so shortage-deferred requests stay parked while
-    /// awaiting these transitions instead of waking on every scheduler tick and spinning
-    /// `BufferPool` `Allocate`/`Migrate` requests.
+    /// Shared by `relieve()`, `apply_relief_victims()`, and `dispatch_budgeted()`
+    /// (`Input::ResolveShortageStall`) so deferral and wakeup can never disagree or spin.
     pub(super) fn group_room_pending(&self, index: usize) -> bool {
         if self.returning_for_group(index)
             || self.bounded(index)
             || self.dual_donor_releasing_for_group(index)
+            || self.below_reach(index)
         {
             return true;
         }
         let Some(group) = self.groups.get(index) else {
             return false;
         };
-        for &class in &self.arenas.contexts {
-            for &region in group.regions(class) {
-                let arena = self.arena(region);
-                if self.resizing(arena) {
-                    return true;
-                }
-                if let Some((rw, ro)) = self.dual_pair(arena) {
-                    if self.arenas.is_pair_expanding(rw) {
-                        return true;
-                    }
-                    let growing = self
-                        .arenas
-                        .growth
-                        .get(&rw)
-                        .copied()
-                        .unwrap_or(0)
-                        .max(self.arenas.growth.get(&ro).copied().unwrap_or(0));
-                    let mapped = self
-                        .allocator
-                        .bytes(rw)
-                        .saturating_add(self.allocator.bytes(ro));
-                    if mapped < growing {
-                        return true;
-                    }
-                } else if self
-                    .arenas
-                    .growth
-                    .get(&arena)
-                    .is_some_and(|&growing| self.allocator.bytes(arena) < growing)
-                {
-                    return true;
-                }
-            }
-        }
-        false
+        self.arenas.contexts.iter().any(|&class| {
+            group
+                .regions(class)
+                .iter()
+                .any(|&region| self.resizing(self.arena(region)))
+        })
     }
 
     /// Preempts request `id`: the machine takes every position it holds back (its cells

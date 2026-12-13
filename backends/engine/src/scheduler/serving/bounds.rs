@@ -1272,10 +1272,7 @@ impl Scheduler {
             return;
         };
         let bound = self.arenas.bounds.remove(position);
-        self.arenas.compact_held.remove(&arena);
-        self.sync_expand_bound(arena);
-        self.allocator.bound(arena, None);
-        self.release_bound_yielding(bound.yielding);
+        self.finish_removed_bound(arena, bound.yielding, true);
         tracing::info!(
             arena,
             ?answer,
@@ -1283,7 +1280,6 @@ impl Scheduler {
         );
         // A yielding bound is a `Message::Bound`'s, which always has a reply.
         if let Some(reply) = bound.reply {
-            self.wake_shortage_after_bound_end();
             let _ = reply.send(answer);
         }
     }
@@ -1608,7 +1604,6 @@ impl Scheduler {
                     && bound.yielding.is_empty()
                 {
                     let bound = self.arenas.bounds.remove(index);
-                    self.sync_expand_bound(arena);
                     self.answer_held(bound, running);
                     continue;
                 }
@@ -1824,7 +1819,6 @@ impl Scheduler {
                 // immediately so it can harvest the free suffix or advance to Pass 2 / next region
                 // without spinning on unrelated active requests.
                 let bound = self.arenas.bounds.remove(position);
-                self.sync_expand_bound(arena);
                 self.answer_held(bound, &self.running_owners());
                 return;
             }
@@ -1832,12 +1826,8 @@ impl Scheduler {
             return;
         }
         let bound = self.arenas.bounds.remove(position);
-        self.arenas.compact_held.remove(&arena);
-        self.sync_expand_bound(arena);
-        self.allocator.bound(arena, None);
-        self.release_bound_yielding(bound.yielding);
+        self.finish_removed_bound(arena, bound.yielding, true);
         if let Some(reply) = bound.reply {
-            self.wake_shortage_after_bound_end();
             let _ = reply.send(Bounded::Reached(self.units_of(arena, bytes)));
         }
     }
@@ -2457,7 +2447,6 @@ impl Scheduler {
                     .position(|bound| bound.arena == arena && bound.compact.is_some())
                 {
                     let bound = self.arenas.bounds.remove(pos);
-                    self.sync_expand_bound(arena);
                     self.answer_held(bound, &running);
                 }
             }
@@ -2479,8 +2468,29 @@ impl Scheduler {
             .partition(expired);
         self.arenas.bounds = kept;
         for bound in expired {
-            self.sync_expand_bound(bound.arena);
             self.answer_held(bound, &running);
+        }
+    }
+
+    /// Single convergence exit for every `Bound` removed from `self.arenas.bounds` (whether a
+    /// `Message::Bound` or a `hold_shrink`): synchronizes `DualExpandPolicy::SetBounded`, clears
+    /// the allocator bound, releases yielding requests, and wakes any shortage-parked requests.
+    /// Pass `clear_compact_held = false` only from [`Self::answer_held`], which latches
+    /// `compact_held` at `T0` for a `BoundMode::Compact` refusal.
+    fn finish_removed_bound(
+        &mut self,
+        arena: u32,
+        yielding: BTreeSet<RequestId>,
+        clear_compact_held: bool,
+    ) {
+        if clear_compact_held {
+            self.arenas.compact_held.remove(&arena);
+        }
+        self.sync_expand_bound(arena);
+        self.allocator.bound(arena, None);
+        self.release_bound_yielding(yielding);
+        if self.serving.shortage_waiting() > 0 {
+            self.take(hlse_core::serving::Input::WakeShortage { group: None });
         }
     }
 
@@ -2489,32 +2499,33 @@ impl Scheduler {
         bound: Bound,
         running: &HashMap<OwnerId, RequestId>,
     ) {
-        if bound.compact.is_some() {
-            let seq = self.arenas.donor_free_seq_of(bound.arena);
-            self.arenas
-                .compact_held
-                .insert(bound.arena, (bound.bytes, seq));
+        let arena = bound.arena;
+        let is_compact = bound.compact.is_some();
+        if is_compact {
+            let seq = self.arenas.donor_free_seq_of(arena);
+            self.arenas.compact_held.insert(arena, (bound.bytes, seq));
         }
         let requests = self.reclaim_holders(&bound, running);
-        self.release_bound_yielding(bound.yielding);
-        let Some(reply) = bound.reply else {
+        let awaited_lends = bound.awaited_lends;
+        let mode = bound.mode;
+        let reply = bound.reply;
+        self.finish_removed_bound(arena, bound.yielding, !is_compact);
+        let Some(reply) = reply else {
             return;
         };
-        self.allocator.bound(bound.arena, None);
-        let (_, holds) = self.allocator.usage(bound.arena);
-        let (reach, _) = self.allocator.reach(bound.arena);
-        let lends = if bound.awaited_lends || bound.mode.yields() || bound.mode.awaits_lends() {
+        let (_, holds) = self.allocator.usage(arena);
+        let (reach, _) = self.allocator.reach(arena);
+        let lends = if awaited_lends || mode.yields() || mode.awaits_lends() {
             0
         } else {
-            self.standing_handoff_lends_for_arena(bound.arena).len()
+            self.standing_handoff_lends_for_arena(arena).len()
         };
         let held = Bounded::Held {
-            units: self.units_of(bound.arena, holds),
-            reach: u32::try_from(reach.div_ceil(self.part(bound.arena))).unwrap_or(u32::MAX),
+            units: self.units_of(arena, holds),
+            reach: u32::try_from(reach.div_ceil(self.part(arena))).unwrap_or(u32::MAX),
             requests: requests.len(),
             lends,
         };
-        self.wake_shortage_after_bound_end();
         let _ = reply.send(held);
     }
 
@@ -2525,46 +2536,34 @@ impl Scheduler {
             .into_iter()
             .partition(|bound| arena.is_none_or(|arena| bound.arena == arena));
         self.arenas.bounds = kept;
-        let mut ended_message_bound = false;
         for bound in ended {
-            self.sync_expand_bound(bound.arena);
-            self.allocator.bound(bound.arena, None);
-            self.release_bound_yielding(bound.yielding);
-            let (_, holds) = self.allocator.usage(bound.arena);
+            let arena = bound.arena;
+            self.finish_removed_bound(arena, bound.yielding, true);
+            let (_, holds) = self.allocator.usage(arena);
             if let Some(reply) = bound.reply {
-                ended_message_bound = true;
-                let _ = reply.send(Bounded::Ended(self.units_of(bound.arena, holds)));
+                let _ = reply.send(Bounded::Ended(self.units_of(arena, holds)));
             }
         }
-        if ended_message_bound {
-            self.wake_shortage_after_bound_end();
-        }
     }
 
-    /// Wakes requests parked in `Input::DeferShortage` while a `Message::Bound` was constraining
-    /// their worker group's context arenas (`Scheduler::group_room_pending`).
-    fn wake_shortage_after_bound_end(&mut self) {
-        if self.serving.shortage_waiting() > 0 {
-            self.take(hlse_core::serving::Input::WakeShortage { group: None });
-        }
+    /// Single source of truth for whether `arena` currently holds an active `Bound` (either a
+    /// `Message::Bound` or a `hold_shrink`). Shared by [`Self::sync_expand_bound`] and
+    /// [`Self::bounded`] so `DualExpandPolicy`'s `ExpandRule::Bounded` and
+    /// [`Self::group_room_pending`] never disagree.
+    fn arena_bounded(&self, arena: u32) -> bool {
+        self.arenas.bounds.iter().any(|bound| bound.arena == arena)
     }
 
-    /// Whether an arena group `index` takes context pages from has a `Message::Bound`
-    /// outstanding: a lone decoding request short of pages waits for the bound's room. A held
-    /// shrink ([`Self::hold_shrink`]) counts for neither: every page and cached block of this
-    /// engine lies within it, and it takes no room from a request.
+    /// Whether any context arena of group `index` holds an active `Bound` ([`Self::arena_bounded`]).
     pub(super) fn bounded(&self, index: usize) -> bool {
         let Some(group) = self.groups.get(index) else {
             return false;
         };
         self.arenas.contexts.iter().any(|&class| {
-            group.regions(class).iter().any(|&region| {
-                let arena = self.arena(region);
-                self.arenas
-                    .bounds
-                    .iter()
-                    .any(|bound| bound.arena == arena && bound.reply.is_some())
-            })
+            group
+                .regions(class)
+                .iter()
+                .any(|&region| self.arena_bounded(self.arena(region)))
         })
     }
 
@@ -2616,7 +2615,7 @@ impl Scheduler {
     /// Synchronizes whether `arena` currently holds any active `Bound` into
     /// [`hlse_core::dual_pool::DualExpandPolicy`].
     pub(in crate::scheduler::serving) fn sync_expand_bound(&mut self, arena: u32) {
-        let bounded = self.arenas.bounds.iter().any(|bound| bound.arena == arena);
+        let bounded = self.arena_bounded(arena);
         if let Err(error) = self.arenas.expand_take_if_dual(
             arena,
             hlse_core::dual_pool::ExpandInput::SetBounded { arena, bounded },

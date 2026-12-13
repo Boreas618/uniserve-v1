@@ -1522,7 +1522,7 @@ fn shared_ro_allows_non_spinning_mutable_quota_grow_and_clears_on_session_drop()
     while out_rx.try_recv().is_ok() {}
 
     // 2. Epoch-private `kv_rw` emits ONE quota-backed `ExpandArena` while `ro_sessions == 2`.
-    assert!(!sched.below_reach(0).unwrap());
+    assert!(!sched.below_reach(0));
     assert!(sched.can_grow_mutable_under_shared_ro(0).unwrap());
     assert!(
         sched.expand_arena(0, PAGE),
@@ -1544,7 +1544,7 @@ fn shared_ro_allows_non_spinning_mutable_quota_grow_and_clears_on_session_drop()
         "in-flight private kv_rw grow must register in ArenaState::is_expanding"
     );
     assert!(
-        sched.below_reach(0).unwrap(),
+        sched.below_reach(0),
         "below_reach must stay true while epoch-private kv_rw expansion is in flight"
     );
 
@@ -1565,7 +1565,7 @@ fn shared_ro_allows_non_spinning_mutable_quota_grow_and_clears_on_session_drop()
         donor_pinned: false,
     });
     assert!(!sched.arenas.is_expanding(0));
-    assert!(!sched.below_reach(0).unwrap());
+    assert!(!sched.below_reach(0));
     assert!(
         !sched.serving.is_shortage_waiting(parked_id),
         "CancelExpand settling an in-flight private kv_rw grow must call wake_short_imports()"
@@ -10678,7 +10678,7 @@ fn complete_drain_under_shared_ro_expands_private_rw_while_lending_drain_refuses
         other => panic!("expected Output::ExpandArena(0, 1), got {other:?}"),
     };
     assert!(
-        sched.below_reach(0).unwrap(),
+        sched.below_reach(0),
         "below_reach must be true while private kv_rw expansion is in flight during complete drain"
     );
     // Cancel in-flight and resume so we can verify lending/shrinking drain still forbids expansion.
