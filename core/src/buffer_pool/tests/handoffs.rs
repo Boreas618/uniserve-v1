@@ -4807,6 +4807,262 @@ fn detached_owner_during_paged_import_placing_settles_without_starting() {
     }
 }
 
+/// Regression for the permanent switchover boundary leak (`r0` rollback after `dp8` stall): when a
+/// session closes while its paged `Request::Import` is still waiting on the allocator in
+/// `paging.placing` (`Continuation::Task`, never pushed to `outbox.started`), `close_inner` must
+/// settle the unstarted task before `close_ledgers` drops its `placing` entry — even if `tick()`
+/// already transitioned the task's copies to `Deadline::Passed`. Otherwise the task stays in
+/// `workload.copies` forever, pins its retired destination blocks forever, and keeps
+/// `BufferPool::tasks(&[]) == true` permanently.
+#[test]
+fn session_close_during_paged_import_placing_settles_without_leaking_copies() {
+    use crate::buffer_pool::ClientId;
+    use crate::storage::{Open, Region as OpenRegion, TransportCode, VERSIONS};
+
+    for follow in [true, false] {
+        for deadline_passed in [false, true] {
+            let mut pool = BufferPool::new((1_000_000, 1_000_000));
+            let mut free: std::collections::BTreeMap<u32, std::collections::BTreeSet<u64>> =
+                std::collections::BTreeMap::new();
+            let mut seq = 0u64;
+
+            let open_replica =
+                |pool: &mut BufferPool,
+                 free: &mut std::collections::BTreeMap<u32, std::collections::BTreeSet<u64>>,
+                 client: ClientId|
+                 -> u8 {
+                    let open = Open {
+                        oldest: VERSIONS.oldest(),
+                        newest: Some(VERSIONS.newest()),
+                        epoch: u64::from(client),
+                        trial: false,
+                        regions: vec![
+                            OpenRegion {
+                                name: format!("kv-rw-{client}"),
+                                tier: Medium::Device,
+                                space: format!("dev-{client}"),
+                                unit_bytes: PAGE,
+                                part_bytes: PAGE,
+                                reserved: 0,
+                                units: 8,
+                                limit: 8,
+                                segments: Vec::new(),
+                                memory: String::new(),
+                            },
+                            OpenRegion {
+                                name: format!("slots-{client}"),
+                                tier: Medium::Device,
+                                space: format!("slot-{client}"),
+                                unit_bytes: 8,
+                                part_bytes: 8,
+                                reserved: 1,
+                                units: 8,
+                                limit: 9,
+                                segments: Vec::new(),
+                                memory: String::new(),
+                            },
+                        ],
+                        classes: vec![Class {
+                            units: 1,
+                            host: None,
+                            tensors: [3u8; 32],
+                            encoding: [if client == 1 { 1u8 } else { 2u8 }; 32],
+                            context: Some(Context::Appended { positions: 64 }),
+                            pages: vec![(PAGE, PAGE)],
+                        }],
+                        trajectory: 0,
+                        groups: vec![crate::storage::Group {
+                            id: GroupId(0),
+                            memory: format!("gpu-{client}"),
+                            slots: 1,
+                            regions: vec![vec![0]],
+                            receives: Vec::new(),
+                            parts: vec![vec![("host".to_owned(), 0)]],
+                        }],
+                        schedulers: vec![vec![GroupId(0)]],
+                    };
+                    let nums = pool.admit(client, &open).expect("admit replica");
+                    let rw = nums[0].0;
+                    free.insert(u32::from(rw), (1..=7u64).map(|p| p * PAGE).collect());
+                    rw
+                };
+
+            let answer_all = |pool: &mut BufferPool,
+                              free: &mut std::collections::BTreeMap<
+                u32,
+                std::collections::BTreeSet<u64>,
+            >| {
+                while let Some(out) = pool.next_asked() {
+                    match out {
+                        PoolOutput::Allocate(q) => {
+                            let arena = q.demands()[0].1.arena;
+                            let set = free.entry(arena).or_default();
+                            let ans: Vec<Option<u64>> =
+                                q.demands().iter().map(|_| set.pop_first()).collect();
+                            crate::machine::Machine::take(pool, q.answer(ans));
+                        }
+                        PoolOutput::Migrate(q) => {
+                            crate::machine::Machine::take(pool, q.answer(Vec::new()));
+                        }
+                        PoolOutput::Freed { pages, .. } => {
+                            for page in pages {
+                                free.entry(page.arena).or_default().insert(page.offset);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            };
+
+            let _p_rw = open_replica(&mut pool, &mut free, 1);
+            let _d_rw = open_replica(&mut pool, &mut free, 2);
+            let q1 = (1u32, 0u16);
+            let q2 = (2u32, 0u16);
+
+            seq += 1;
+            pool.take(
+                q1,
+                RequestId(seq),
+                Request::Attach {
+                    owner: OwnerId(1),
+                    group: GroupId(0),
+                },
+            );
+            seq += 1;
+            pool.take(
+                q1,
+                RequestId(seq),
+                Request::Grow {
+                    group: GroupId(0),
+                    stamp: 1,
+                    items: vec![(OwnerId(1), vec![(0, 64)])],
+                },
+            );
+            answer_all(&mut pool, &mut free);
+            seq += 1;
+            pool.take(
+                q1,
+                RequestId(seq),
+                Request::Commit {
+                    owner: OwnerId(1),
+                    class: 0,
+                    at: 0,
+                    key: key(202),
+                    tokens: 64,
+                    after: Vec::new(),
+                },
+            );
+            if !follow {
+                seq += 1;
+                pool.take(
+                    q1,
+                    RequestId(seq),
+                    Request::Lend {
+                        owner: OwnerId(1),
+                        lease: 10_000_000,
+                        after: Vec::new(),
+                    },
+                );
+            }
+            answer_all(&mut pool, &mut free);
+            while pool.next_completion().is_some() {}
+
+            seq += 1;
+            pool.take(
+                q2,
+                RequestId(seq),
+                Request::Attach {
+                    owner: OwnerId(2),
+                    group: GroupId(0),
+                },
+            );
+            while pool.next_completion().is_some() {}
+
+            // Submit paged Import on session 2 and intentionally leave its Allocate upcall
+            // unanswered, simulating a stalled importing worker.
+            seq += 1;
+            let import_id = RequestId(seq);
+            pool.take(
+                q2,
+                import_id,
+                Request::Import {
+                    owner: OwnerId(2),
+                    tables: vec![(0, 0, 1)],
+                    lender: Lender {
+                        endpoint: None,
+                        session: 1,
+                        owner: OwnerId(1),
+                    },
+                    follow,
+                    transport: TransportCode(0),
+                    trace: 101,
+                },
+            );
+            assert!(
+                drain_started(&mut pool).is_empty(),
+                "paged import must wait for allocator placement before starting"
+            );
+            let mut saw_alloc = false;
+            while let Some(out) = pool.next_asked() {
+                if matches!(out, PoolOutput::Allocate(_)) {
+                    saw_alloc = true;
+                }
+            }
+            assert!(saw_alloc, "paged import must emit an Allocate question");
+
+            if deadline_passed {
+                assert!(
+                    pool.tick(2_000_000),
+                    "tick past transfer deadline must pass the pending import's deadline"
+                );
+                while pool.next_stopped().is_some() {}
+            }
+
+            // Close session 2 (matching Deployment::close's `Close { client, budget: 0 }`) and
+            // drain bounded maintenance.
+            pool.end_budgeted(2, 0);
+            while pool.has_pending_maintenance() {
+                pool.step_maintenance(usize::MAX);
+            }
+
+            assert!(
+                drain_started(&mut pool).is_empty(),
+                "unstarted paged import must never enter outbox.started on close \
+                 (follow={follow}, deadline_passed={deadline_passed})"
+            );
+            assert!(
+                pool.next_stopped().is_none(),
+                "unstarted paged import must not emit StopTask on close \
+                 (follow={follow}, deadline_passed={deadline_passed})"
+            );
+            assert!(
+                pool.next_span().is_none(),
+                "unstarted paged import must not emit a span event on close \
+                 (follow={follow}, deadline_passed={deadline_passed})"
+            );
+            assert!(
+                !pool.tasks(&[]),
+                "closed session's unstarted paged import must not keep pool.tasks() true \
+                 (follow={follow}, deadline_passed={deadline_passed})"
+            );
+            let listing = pool.listing("test");
+            assert!(
+                listing.copies.is_empty(),
+                "closed session must leave zero copies in flight \
+                 (follow={follow}, deadline_passed={deadline_passed}): {:?}",
+                listing.copies
+            );
+            assert!(
+                !listing.blocks.iter().any(|b| b.region == "kv-rw-2"),
+                "closed session's paged destination region must retain zero retired blocks \
+                 (follow={follow}, deadline_passed={deadline_passed}): {:?}",
+                listing.blocks
+            );
+            assert!(pool.check().is_ok());
+        }
+    }
+}
+
 /// A lent owner's swap to host memory: the swap responds with the copies its group's workers
 /// run, from each device page into a host block of the class's host region; once they landed,
 /// the owner's positions name the host blocks, its private device pages return to the arena, and

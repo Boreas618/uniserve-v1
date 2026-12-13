@@ -1038,6 +1038,15 @@ impl Sessions {
         }))
     }
 
+    /// Read-only diagnostic describing any buffer pools that are not yet quiet for switchover.
+    pub(in crate::server) fn busy_pools_summary(&self) -> Vec<String> {
+        let quarantined: BTreeSet<(String, PoolTask)> =
+            self.persistent.quarantined.keys().cloned().collect();
+        self.thread
+            .call(move |pools| pools.busy_summary(&quarantined))
+            .unwrap_or_else(|error| vec![format!("pool_thread_error={error}")])
+    }
+
     /// The switchover that carried the pools ended before a boundary: their snapshots and logs
     /// leave no more.
     pub(crate) fn end_precopy(&self) {
