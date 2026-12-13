@@ -1329,11 +1329,14 @@ fn hosted_epoch_head_disconnect_quarantines_on_live_sibling_and_follows_dying_pr
     );
 
     // Disconnect epoch 2's head WITHOUT `Request::Close` while epoch 1's head stays live on the
-    // same OS PID.
+    // same OS PID. `close_session` must keep `Close` bound to the OS `pidfd` (never eagerly
+    // dropping it at disconnect time so a `SIGKILL` fd-close race cannot orphan it), while
+    // `quarantine_live_shared_follows` quarantines it once `NVML_PERIOD` elapses so live
+    // switchover converges without deadlock.
     server.disconnect(abandoned_head_id);
     assert!(
-        server.shootdowns.prove_empty().is_some(),
-        "live shared resident host must NOT mount a blocking shootdowns.follow"
+        server.shootdowns.prove_empty().is_none(),
+        "disconnect must keep Close bound to the OS pidfd instead of dropping it eagerly"
     );
     assert!(
         server.sessions.session_epochs("model").contains(&2),
@@ -1344,9 +1347,29 @@ fn hosted_epoch_head_disconnect_quarantines_on_live_sibling_and_follows_dying_pr
         None,
         "quarantined session must transition out of Open into Closing"
     );
+    // Immediately at `t = 0` (< `NVML_PERIOD`), switchover must NOT prematurely drop `Close`
+    // while a concurrent `SIGKILL` could still be closing sibling fds.
+    server.quarantine_live_shared_follows();
+    assert!(
+        server.shootdowns.prove_empty().is_none(),
+        "live shared follow younger than NVML_PERIOD must not be dropped prematurely"
+    );
+    std::thread::sleep(super::shoot::NVML_PERIOD + std::time::Duration::from_millis(5));
+    server.quarantine_live_shared_follows();
+    assert!(
+        server.shootdowns.prove_empty().is_some(),
+        "live switchover must quarantine a genuinely live shared host past NVML_PERIOD"
+    );
+    assert!(
+        server.sessions.session_epochs("model").contains(&2),
+        "quarantined live-shared session must stay closed-off in Closing, never freed early"
+    );
 
-    // --- Part 2: dying / standalone process (sibling socket already hung up) ---
-    let (listener2, _lock2) = bound(&dir.path().join("storage-standalone.sock"));
+    // --- Part 2: `SIGKILL` 1ms out-of-order fd-close race across two hosted epochs on one PID ---
+    // Epoch 45 (gen 131) disconnects BEFORE epoch 46 (gen 133) while epoch 46's socket is STILL
+    // open and `!pidfd_exited`; then 1ms later epoch 46 disconnects and the shared OS process is
+    // `SIGKILL`ed. Both sessions must close cleanly with zero orphaned sessions.
+    let (listener2, _lock2) = bound(&dir.path().join("storage-sigkill-race.sock"));
     let mut server2 = server_on(listener2);
     let dep2 = server2.store.names.deployment_id("model");
     let scope2 = server2.store.names.scope_id(&scope);
@@ -1365,82 +1388,96 @@ fn hosted_epoch_head_disconnect_quarantines_on_live_sibling_and_follows_dying_pr
         head: 1,
         deployment: dep2,
     });
-    let _ = server2.take(Input::Claim {
-        head: 1,
-        claimant: 0,
-        scopes: vec![scope2],
-        epoch: 1,
-        retire: Vec::new(),
-        secret: 201,
-    });
-    // Add a sibling head socket whose client peer is ALREADY dropped (`POLLHUP`), proving a
-    // simultaneously dying resident host is NOT misclassified as a live shared host.
-    let dead_sibling_peer = insert_local(
+    for epoch in [45_u64, 46] {
+        let _ = server2.take(Input::Claim {
+            head: 1,
+            claimant: 0,
+            scopes: vec![scope2],
+            epoch,
+            retire: Vec::new(),
+            secret: 201,
+        });
+    }
+    let claim2 = Claim(201_u128.to_le_bytes());
+    let _head_45_peer = insert_local(
         &mut server2,
         2,
         Role::Head {
             deployment: "model".into(),
-            epoch: 1,
-            generation: 1,
-            claim: Some(Claim(201_u128.to_le_bytes())),
+            epoch: 45,
+            generation: 131,
+            claim: Some(claim2),
         },
         child_raw_pid,
         Arc::clone(&child_pidfd),
     );
-    drop(dead_sibling_peer);
-
-    let _head_peer2 = insert_local(
+    let _worker_45_peer = insert_local(
         &mut server2,
         3,
-        Role::Head {
-            deployment: "model".into(),
-            epoch: 1,
-            generation: 2,
-            claim: Some(Claim(201_u128.to_le_bytes())),
+        Role::Worker {
+            scope: scope.clone(),
+            generation: 131,
+            claim: claim2,
+            epoch: 45,
         },
         child_raw_pid,
         Arc::clone(&child_pidfd),
     );
-    let _worker_peer2 = insert_local(
+    let _head_46_peer = insert_local(
         &mut server2,
         4,
-        Role::Worker {
-            scope,
-            generation: 2,
-            claim: Claim(201_u128.to_le_bytes()),
-            epoch: 1,
+        Role::Head {
+            deployment: "model".into(),
+            epoch: 46,
+            generation: 133,
+            claim: Some(claim2),
         },
         child_raw_pid,
         Arc::clone(&child_pidfd),
     );
-    let _ = server2.take(Input::HeadConnect {
-        head: 3,
-        deployment: dep2,
-    });
-    let _ = server2.take(Input::LaunchProc {
-        proc_id: 4,
-        identity: ProcIdentity {
-            deployment: dep2,
-            scope: scope2,
-            generation: 2,
+    let _worker_46_peer = insert_local(
+        &mut server2,
+        5,
+        Role::Worker {
+            scope: scope.clone(),
+            generation: 133,
+            claim: claim2,
+            epoch: 46,
         },
-        epoch: 1,
-        token: Some(201),
-    });
-    let _ = server2.take(Input::ConnectProc { proc_id: 4 });
-    server2
-        .open_session(
-            3,
-            ("model", 1, 2),
-            Some(Claim(201_u128.to_le_bytes())),
-            &empty_open(1),
-        )
-        .expect("standalone epoch 1 session must open cleanly");
+        child_raw_pid,
+        Arc::clone(&child_pidfd),
+    );
+    for (head_id, worker_id, epoch, generation) in [(2, 3, 45, 131), (4, 5, 46, 133)] {
+        let _ = server2.take(Input::HeadConnect {
+            head: head_id,
+            deployment: dep2,
+        });
+        let _ = server2.take(Input::LaunchProc {
+            proc_id: worker_id,
+            identity: ProcIdentity {
+                deployment: dep2,
+                scope: scope2,
+                generation,
+            },
+            epoch,
+            token: Some(201),
+        });
+        let _ = server2.take(Input::ConnectProc { proc_id: worker_id });
+        server2
+            .open_session(
+                head_id,
+                ("model", epoch, generation),
+                Some(claim2),
+                &empty_open(epoch),
+            )
+            .expect("hosted epoch session must open cleanly");
+    }
 
-    server2.disconnect(3);
+    // Epoch 45 disconnects FIRST while epoch 46's socket is STILL open and NOT hung up.
+    server2.disconnect(2);
     assert!(
         server2.shootdowns.prove_empty().is_none(),
-        "dying/standalone process without live sibling must enter shootdowns.follow"
+        "first-disconnected hosted epoch must enter shootdowns.follow instead of dropping Close"
     );
     assert_eq!(
         server2.shootdowns.pending_pidfds().len(),
@@ -1448,14 +1485,109 @@ fn hosted_epoch_head_disconnect_quarantines_on_live_sibling_and_follows_dying_pr
         "head and worker sharing one PID must be deduplicated into a single follow watch"
     );
 
+    // 1ms later, epoch 46 disconnects and `SIGKILL` finishes killing the shared OS process.
+    std::thread::sleep(std::time::Duration::from_millis(1));
+    server2.disconnect(4);
     let _ = child.kill();
     let _ = child.wait();
-    let ended = server2.shootdowns.advance();
-    assert_eq!(ended.len(), 1);
-    server2.settle_shootdowns(ended);
-    assert!(server2.shootdowns.prove_empty().is_some());
+    server2.advance_shootdowns();
     assert!(
-        !server2.sessions.session_epochs("model").contains(&1),
-        "once the standalone process exited, settle_shootdowns must close its session"
+        server2.shootdowns.prove_empty().is_some(),
+        "both hosted follows must complete once the shared OS process exited"
+    );
+    assert!(
+        server2.sessions.session_epochs("model").is_empty(),
+        "both epoch 45 and epoch 46 sessions must close cleanly on SIGKILL with zero orphans"
+    );
+
+    // --- Part 3: live shared host survives past `shoot_down_s`, then later exits ---
+    // Even if a disconnected hosted epoch stays parked past `shoot_down_s` while its OS process
+    // serves a live sibling epoch, `Close` must stay bound to the `pidfd` so both sessions close
+    // cleanly if and when that OS process eventually exits.
+    let (listener3, _lock3) = bound(&dir.path().join("storage-shared-later-exit.sock"));
+    let mut server3 = server_on(listener3);
+    server3.shootdowns = super::shoot::ShootDowns::new(std::time::Duration::from_millis(25))
+        .expect("short-deadline ShootDowns");
+    let dep3 = server3.store.names.deployment_id("model");
+    let scope3 = server3.store.names.scope_id(&scope);
+
+    let mut child3 = std::process::Command::new("/bin/sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let child3_raw_pid = child3.id().cast_signed();
+    let child3_pid = rustix::process::Pid::from_child(&child3);
+    let child3_pidfd = Arc::new(
+        rustix::process::pidfd_open(child3_pid, rustix::process::PidfdFlags::empty()).unwrap(),
+    );
+    let _ = server3.take(Input::HeadConnect {
+        head: 1,
+        deployment: dep3,
+    });
+    for epoch in [1_u64, 2] {
+        let _ = server3.take(Input::Claim {
+            head: 1,
+            claimant: 0,
+            scopes: vec![scope3],
+            epoch,
+            retire: Vec::new(),
+            secret: 301,
+        });
+    }
+    let claim3 = Claim(301_u128.to_le_bytes());
+    let _live_sibling = insert_local(
+        &mut server3,
+        2,
+        Role::Head {
+            deployment: "model".into(),
+            epoch: 1,
+            generation: 1,
+            claim: Some(claim3),
+        },
+        child3_raw_pid,
+        Arc::clone(&child3_pidfd),
+    );
+    let _aborted_sibling = insert_local(
+        &mut server3,
+        3,
+        Role::Head {
+            deployment: "model".into(),
+            epoch: 2,
+            generation: 2,
+            claim: Some(claim3),
+        },
+        child3_raw_pid,
+        Arc::clone(&child3_pidfd),
+    );
+    for (head_id, epoch, generation) in [(2, 1, 1), (3, 2, 2)] {
+        let _ = server3.take(Input::HeadConnect {
+            head: head_id,
+            deployment: dep3,
+        });
+        server3
+            .open_session(
+                head_id,
+                ("model", epoch, generation),
+                Some(claim3),
+                &empty_open(epoch),
+            )
+            .expect("session must open cleanly");
+    }
+    server3.disconnect(3);
+    std::thread::sleep(std::time::Duration::from_millis(35));
+    server3.advance_shootdowns();
+    assert!(
+        server3.shootdowns.prove_empty().is_none(),
+        "live shared host past shoot_down_s must keep its Close bound to the OS pidfd"
+    );
+    // Later, the resident host exits: both epoch 1 and previously-disconnected epoch 2 close cleanly.
+    server3.disconnect(2);
+    let _ = child3.kill();
+    let _ = child3.wait();
+    server3.advance_shootdowns();
+    assert!(server3.shootdowns.prove_empty().is_some());
+    assert!(
+        server3.sessions.session_epochs("model").is_empty(),
+        "once the resident host eventually exits, both live and previously-aborted sessions close"
     );
 }

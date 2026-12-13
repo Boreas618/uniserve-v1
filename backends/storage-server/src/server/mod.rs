@@ -533,13 +533,23 @@ impl Server {
                 tv_nsec: 0,
             })
         } else {
-            self.switching
+            let switch_wait = self
+                .switching
                 .as_ref()
-                .and_then(succession::Switching::wait)
-                .map(|wait| rustix::time::Timespec {
-                    tv_sec: wait.as_secs().try_into().unwrap_or(i64::MAX),
-                    tv_nsec: i64::from(wait.subsec_nanos()),
-                })
+                .and_then(succession::Switching::wait);
+            let follow_wait = self
+                .switching
+                .is_some()
+                .then(|| self.shootdowns.switchover_shared_wait())
+                .flatten();
+            match (switch_wait, follow_wait) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            }
+            .map(|wait| rustix::time::Timespec {
+                tv_sec: wait.as_secs().try_into().unwrap_or(i64::MAX),
+                tv_nsec: i64::from(wait.subsec_nanos()),
+            })
         };
         match poll(&mut fds, step.as_ref()) {
             Ok(_) | Err(rustix::io::Errno::INTR) => {}
@@ -578,12 +588,7 @@ impl Server {
                 self.read(id);
             }
         }
-        let ended = self.shootdowns.advance();
-        if !ended.is_empty() {
-            self.settle_shootdowns(ended);
-            self.prune();
-            self.on_any_gpu_space_freed();
-        }
+        self.advance_shootdowns();
         self.kv_storage.reap();
         // The Transfer Server's tasks its lost connection left end once its process exited.
         let running = self.transfers.process.pid();
