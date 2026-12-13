@@ -17,7 +17,7 @@ use crate::storage::graph_pool::Usage;
 use crate::storage::weights::WeightStore;
 use crate::worker::Result;
 
-use super::{BoundRank, KV_POOL, Rank, Work};
+use super::{BoundRank, FencedWork, KV_POOL, Rank};
 use platform::Background;
 
 /// What one rank's process holds in its GPU's quota beside its pools, private allocations, and the
@@ -175,26 +175,34 @@ impl QuotaLedger {
         &self,
         background: &Background,
         ranks: &[BoundRank],
-        each: impl FnOnce(&str, &dyn Fn(usize, &BoundRank) -> Work<u64>) -> Result<Vec<u64>>,
+        each: impl FnOnce(
+            &str,
+            &dyn Fn(usize, &BoundRank) -> FencedWork<platform::Event<platform::Pending>>,
+        ) -> Result<Vec<platform::Event<platform::Pending>>>,
     ) -> Result<bool> {
         let mut reserved = lock(&self.reserved);
         if !reserved.is_empty() || ranks.is_empty() {
             return Ok(false);
         }
 
-        let nvml = Arc::new(Nvml::init()?);
-        let measured = each(
-            "measuring the process's device storage",
-            &|_, rank: &BoundRank| {
-                let nvml = Arc::clone(&nvml);
-                let device = rank.device;
-
-                Box::new(move |background: &Background, _: &mut [Box<dyn Runner>]| {
-                    let _ = platform::reclaim::flush(background);
-                    measure(&nvml, device)
-                })
-            },
+        // Phase 1 (non-blocking on each worker): record a GPU fence behind all prior warm-up work
+        // without calling `cuEventSynchronize`, `reclaim::flush`, or NVML on the worker thread.
+        let fences = each(
+            "fencing worker streams before measuring device storage",
+            &|_, _: &BoundRank| Box::new(move |fence, _: &mut [Box<dyn Runner>]| Ok(fence)),
         )?;
+
+        // Phase 2 (off-worker): await every rank's recorded fence, flush deferred frees, and read
+        // NVML process usage.
+        for fence in fences {
+            fence.wait()?;
+        }
+        let _ = platform::reclaim::flush(background);
+        let nvml = Nvml::init()?;
+        let mut measured = Vec::with_capacity(ranks.len());
+        for rank in ranks {
+            measured.push(measure(&nvml, rank.device)?);
+        }
 
         let mut counted = BTreeSet::new();
         let reservations: Vec<Reservation> = ranks

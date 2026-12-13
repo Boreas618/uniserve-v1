@@ -114,7 +114,7 @@ pub use nvml::{
 pub use observability::{SlowOpSink, SlowOpThresholds, set_slow_op_sink, set_slow_op_thresholds};
 pub use stream::{
     CaptureStatus, CudaEvent, EventFlags, Observed, Point, Quiet, Stream, StreamScope,
-    StreamScopeGuard, WaitValue, Watch, current_stream_scope, quiesce,
+    StreamScopeGuard, WaitValue, Watch, current_stream_scope, fence_streams, quiesce,
 };
 
 /// Lock `mutex`.

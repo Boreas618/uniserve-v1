@@ -254,7 +254,7 @@ fn a_quiescing_control_operation_flushes_pending_table_clears_before_running() {
         let control_log = Arc::clone(&log);
         output_of(
             &workers[0]
-                .control(
+                .fence(
                     "detaching the cache's segments",
                     Box::new(move |_, _| {
                         control_log
@@ -277,6 +277,91 @@ fn a_quiescing_control_operation_flushes_pending_table_clears_before_running() {
             clear_pos.is_some() && clear_pos < control_pos,
             "expected pending clearing table writes before quiescing control op; got {recorded:?}"
         );
+    })
+}
+
+/// `Worker::host` runs between jobs with zero table flushes, while `Worker::fence` flushes
+/// pending table clears ahead of the callback and hands the `Event<Pending>` fence out for
+/// off-worker awaiting so subsequent online batches execute immediately before the fence is
+/// awaited.
+#[test]
+fn host_control_skips_table_writes_and_fence_control_hands_pending_fence_off_worker() {
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let log = Log::default();
+        let (mut runners, kernels) = ranks(1, &log);
+        runners[0].writes = Some(0);
+        let (route, workers, _) = group(background, (runners, kernels), Vec::new());
+        attach_and_allocate(&route);
+
+        output_of(&route.submit(reading(1, 2)).unwrap());
+        let detach = Request::Detach {
+            owner: OwnerId(1),
+            after: Vec::new(),
+        };
+        returned_by(&route.stamp(GROUP, vec![detach]).unwrap());
+
+        // `Worker::host` must not flush the pending detach clears.
+        let host_log = Arc::clone(&log);
+        output_of(
+            &workers[0]
+                .host(
+                    "host-only template read",
+                    Box::new(move |_| {
+                        host_log.lock().unwrap().push("control: host".to_owned());
+                        Ok(())
+                    }),
+                )
+                .unwrap(),
+        );
+        let cleared = "rank-0: write [(2, 0, None), (2, 1, None)]";
+        let before_fence = entries(&log);
+        assert!(before_fence.iter().any(|e| e == "control: host"));
+        assert!(
+            !before_fence.iter().any(|e| e == cleared),
+            "host control must not flush pending device tables: {before_fence:?}"
+        );
+
+        // `Worker::fence` flushes pending clears, hands the fence out, and lets the next online
+        // batch run immediately before the caller awaits `fence.wait()` off-worker.
+        let (fence_tx, fence_rx) = crossbeam_channel::bounded(1);
+        let fence_log = Arc::clone(&log);
+        output_of(
+            &workers[0]
+                .fence(
+                    "non-blocking segment detach fence",
+                    Box::new(move |fence, _| {
+                        fence_log.lock().unwrap().push("control: fence".to_owned());
+                        let _ = fence_tx.send(fence);
+                        Ok(())
+                    }),
+                )
+                .unwrap(),
+        );
+        let fence = fence_rx
+            .recv_timeout(LONG)
+            .expect("fence callback must hand out pending fence");
+
+        output_of(&route.submit(batch(2, "decode", 1)).unwrap());
+
+        let recorded = entries(&log);
+        let clear_pos = recorded
+            .iter()
+            .position(|e| e == cleared)
+            .expect("fence control must flush pending table clears ahead of callback");
+        let fence_pos = recorded
+            .iter()
+            .position(|e| e == "control: fence")
+            .expect("fence callback must run");
+        let exec_pos = recorded
+            .iter()
+            .position(|e| e.starts_with("rank-0: execute 2"))
+            .expect("subsequent online batch must execute before off-worker fence wait");
+        assert!(
+            clear_pos < fence_pos && fence_pos < exec_pos,
+            "expected clear < fence < execute, got {recorded:?}"
+        );
+
+        fence.wait().expect("off-worker fence wait succeeds");
     })
 }
 
@@ -368,7 +453,7 @@ fn completed_is_the_smallest_ended_sequence_over_the_ranks_and_passes_no_batch_r
         let third = route.submit(reading(3, 2)).unwrap();
         output_of(
             &workers[0]
-                .control("fence", Box::new(|_, _| Ok(())))
+                .control("fence", Box::new(|_, _, _| Ok(())))
                 .unwrap(),
         );
         assert_eq!(word(), 1, "completed passed a batch that has not ended");
@@ -1072,7 +1157,7 @@ fn passing_rank_waits_for_single_rank_batch_before_collective_but_not_for_anothe
         assert_eq!(entered_rx.recv_timeout(LONG).unwrap(), 3);
         output_of(
             &workers[1]
-                .control("fence", Box::new(|_, _| Ok(())))
+                .control("fence", Box::new(|_, _, _| Ok(())))
                 .unwrap(),
         );
         assert!(
