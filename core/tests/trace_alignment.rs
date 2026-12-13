@@ -4887,28 +4887,30 @@ fn export_contexts_traces() {
 #[test]
 fn shared_harness_replay_and_mutation_across_core_machines() {
     // Connections: replay_checked + mutation detection (corrupted initial listener set).
-    let conn_inputs = vec![
-        recorded::accept(1, 1),
-        ConnInput::Read {
-            connection: 1,
-            bytes: b"ping".to_vec(),
-        },
-        ConnInput::AcceptStart {
-            connection: 1,
-            len: 4,
-        },
-        recorded::commit(1, 0, 4),
-        ConnInput::Respond {
-            connection: 1,
-            generation: 0,
-            bytes: b"pong".to_vec(),
-        },
-        recorded::written(1, 0, 4),
-        ConnInput::Close { connection: 1 },
-    ];
+    let make_conn_inputs = || {
+        vec![
+            recorded::accept(1, 1),
+            ConnInput::Read {
+                connection: 1,
+                bytes: b"ping".to_vec(),
+            },
+            ConnInput::AcceptStart {
+                connection: 1,
+                len: 4,
+            },
+            recorded::commit(1, 0, 4),
+            ConnInput::Respond {
+                connection: 1,
+                generation: 0,
+                bytes: b"pong".to_vec(),
+            },
+            recorded::written(1, 0, 4),
+            ConnInput::Close { connection: 1 },
+        ]
+    };
     let conn_mut = harness::mutate(
         Connections::new([1]),
-        &conn_inputs,
+        make_conn_inputs,
         vec![Mutation {
             rule: "missing_listener_1",
             make: Box::new(|| Connections::new([2])),
@@ -4963,7 +4965,7 @@ fn shared_harness_replay_and_mutation_across_core_machines() {
     ];
     let req_mut = harness::mutate(
         Requests::new([0, 1], 2),
-        &req_inputs,
+        || req_inputs.clone(),
         vec![Mutation {
             rule: "single_rank_barrier",
             make: Box::new(|| Requests::new([0], 2)),
@@ -5015,7 +5017,7 @@ fn shared_harness_replay_and_mutation_across_core_machines() {
     ];
     let ctx_mut = harness::mutate(
         make_ctx(0),
-        &ctx_inputs,
+        || ctx_inputs.clone(),
         vec![Mutation {
             rule: "unexpected_window_eviction",
             make: Box::new(|| make_ctx(2)),

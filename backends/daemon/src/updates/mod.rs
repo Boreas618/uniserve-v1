@@ -9,7 +9,7 @@
 
 pub(crate) mod change;
 pub(crate) mod controllers;
-mod effects;
+pub(crate) mod effects;
 pub(crate) mod interference;
 pub(crate) mod observe;
 pub(crate) mod steer;

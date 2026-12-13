@@ -14,3 +14,8 @@ pub use agreement::TokenAgreement;
 pub use chunk::Chunk;
 pub use layout::Parallelism;
 pub use trial::TrialJudge;
+
+/// Finest bucket resolution of the leader daemon's observation store (one-second buckets,
+/// `docs/admin.md`). Controllers clamp their sampling period to at least one bucket so each
+/// window reads at least one complete bucket.
+pub(crate) const MIN_OBSERVATION_BUCKET: hlse::time::Duration = hlse::time::secs(1);

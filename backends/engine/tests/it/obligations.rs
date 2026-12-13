@@ -1302,6 +1302,7 @@ fn worker(
         PageTable::new(GROUP, &PARTS, &[1]),
         Arc::clone(watermark),
         place,
+        engine::worker::WorkerTelemetry::default(),
     )
     .unwrap();
 

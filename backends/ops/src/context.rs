@@ -33,19 +33,11 @@ use crate::{Error, Result};
 // Execution context
 // ---------------------------------------------------------------------------
 
-struct ContextStack {
-    next_token: u64,
-    stack: Vec<(u64, Arc<Context>)>,
-}
+use crate::tls_stack::{self, ThreadStack};
 
 thread_local! {
     /// Stack of contexts installed on this thread (innermost last), keyed by unique guard token.
-    static INSTALLED: RefCell<ContextStack> = const {
-        RefCell::new(ContextStack {
-            next_token: 0,
-            stack: Vec::new(),
-        })
-    };
+    static INSTALLED: RefCell<ThreadStack<Arc<Context>>> = const { RefCell::new(ThreadStack::new()) };
 }
 
 /// Host-to-device input staging state owned independently of [`State`] so copies and
@@ -166,13 +158,107 @@ pub(crate) struct State {
     pub(crate) sites: Vec<Option<Site>>,
 }
 
+/// Structured launch descriptor naming the registered kernel path, its kernel identity (when
+/// registered), and the compiled module build keys reached during the launch.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LaunchKey {
+    /// Registered kernel path (or `"launch"` for a direct compiled module launch).
+    pub kernel_path: String,
+    /// Kernel identity (e.g. [`crate::PACKAGE`] or `"module"`), or `None` when unregistered.
+    pub kernel_id: Option<String>,
+    /// Compiled module build keys reached by the launch, in launch order.
+    pub module_keys: Vec<builder::Key>,
+}
+
+impl LaunchKey {
+    /// Constructs a descriptor for a registered kernel launch.
+    #[must_use]
+    pub fn registered(
+        kernel_path: impl Into<String>,
+        kernel_id: impl Into<String>,
+        module_keys: Vec<builder::Key>,
+    ) -> Self {
+        Self {
+            kernel_path: kernel_path.into(),
+            kernel_id: Some(kernel_id.into()),
+            module_keys,
+        }
+    }
+
+    /// Constructs a descriptor for a direct compiled module launch outside an operator call.
+    #[must_use]
+    pub fn direct_module(key: builder::Key) -> Self {
+        Self {
+            kernel_path: "launch".to_owned(),
+            kernel_id: Some("module".to_owned()),
+            module_keys: vec![key],
+        }
+    }
+
+    /// Constructs a descriptor for an unregistered kernel path (carrying no identity or modules).
+    #[must_use]
+    pub fn unregistered(kernel_path: impl Into<String>) -> Self {
+        Self {
+            kernel_path: kernel_path.into(),
+            kernel_id: None,
+            module_keys: Vec::new(),
+        }
+    }
+
+    /// Whether this launch descriptor resolves to a package kernel or direct compiled module
+    /// launch served by a [`Generation`].
+    #[must_use]
+    pub fn resolves_in_generation(&self) -> bool {
+        matches!(self.kernel_id.as_deref(), Some(crate::PACKAGE | "module"))
+    }
+
+    /// Returns a copy with any module key present in `replaced` mapped to its replacement key.
+    #[must_use]
+    pub fn retargeted(
+        &self,
+        replaced: &std::collections::BTreeMap<builder::Key, builder::Key>,
+    ) -> Self {
+        let module_keys = self
+            .module_keys
+            .iter()
+            .map(|key| replaced.get(key).unwrap_or(key).clone())
+            .collect();
+        Self {
+            kernel_path: self.kernel_path.clone(),
+            kernel_id: self.kernel_id.clone(),
+            module_keys,
+        }
+    }
+
+    /// Whether the descriptor has no kernel path, identity, or module keys.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.kernel_path.is_empty() && self.kernel_id.is_none() && self.module_keys.is_empty()
+    }
+}
+
+impl std::fmt::Display for LaunchKey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.kernel_path)?;
+        if let Some(id) = &self.kernel_id {
+            formatter.write_str(" ")?;
+            formatter.write_str(id)?;
+            for key in &self.module_keys {
+                formatter.write_str(" ")?;
+                formatter.write_str(key.as_str())?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// One entry in a recorded launch table ([`Context::record_launches`], [`Context::take_launches`]).
 #[derive(Clone)]
 pub struct LaunchRecord {
     /// Operator name (for example `"rms_norm"` or `"launch"`).
     pub operator: Cow<'static, str>,
-    /// Launch descriptor key naming path, kernel identity, and module build keys.
-    pub key: String,
+    /// Structured launch descriptor naming kernel path, kernel identity, and module build keys.
+    pub key: LaunchKey,
     /// Module path where the launch was issued.
     pub path: String,
     /// Bytes a compared shadow call of this launch carves from a shadow region (`ops::call`).
@@ -251,16 +337,16 @@ impl std::hash::Hash for LaunchRecord {
 }
 
 impl LaunchRecord {
-    /// Constructs a launch record with explicit operator, key, and module path (zero shadow bytes
-    /// and fingerprint), pinning any module keys named in `key` that exist in the catalog.
+    /// Constructs a launch record with explicit operator, structured key, and module path (zero
+    /// shadow bytes and fingerprint), pinning any module keys named in `key` that exist in the
+    /// catalog.
     #[must_use]
     pub fn new(
         operator: impl Into<Cow<'static, str>>,
-        key: impl Into<String>,
+        key: LaunchKey,
         path: impl Into<String>,
     ) -> Self {
-        let key = key.into();
-        let pins = crate::sources::pin_launch_entry(&key);
+        let pins = crate::sources::pin_launch_keys(&key.module_keys);
         Self {
             operator: operator.into(),
             key,
@@ -275,7 +361,7 @@ impl LaunchRecord {
     /// Internal constructor used by launch recording when catalog pins are already held.
     pub(crate) fn recorded(
         operator: Cow<'static, str>,
-        key: String,
+        key: LaunchKey,
         path: String,
         (shadow_bytes, comparison_bytes): (u64, u64),
         fingerprint: u64,
@@ -634,13 +720,7 @@ impl Context {
             recording: Arc::clone(&self.recording),
             branch: Arc::clone(&self.branch),
         });
-        let token = INSTALLED.with(|slot| {
-            let mut stack = slot.borrow_mut();
-            stack.next_token = stack.next_token.wrapping_add(1);
-            let token = stack.next_token;
-            stack.stack.push((token, Arc::clone(&installed)));
-            token
-        });
+        let token = tls_stack::push(&INSTALLED, Arc::clone(&installed));
 
         ContextGuard {
             installed,
@@ -1133,13 +1213,7 @@ impl Drop for ContextGuard<'_> {
         }
 
         // Remove only this guard's own entry; safe during TLS teardown.
-        let _ = INSTALLED.try_with(|slot| {
-            if let Ok(mut stack) = slot.try_borrow_mut()
-                && let Some(pos) = stack.stack.iter().rposition(|(t, _)| *t == self.token)
-            {
-                stack.stack.remove(pos);
-            }
-        });
+        tls_stack::remove(&INSTALLED, self.token);
     }
 }
 
@@ -1147,11 +1221,7 @@ impl Drop for ContextGuard<'_> {
 /// so the serving generation compiles and loads the exact `difference` kernels needed for shadow
 /// comparison. Zero-cost outside meta launch recording.
 pub(crate) fn note_written(dtype: tensor::DType, dims: &[usize], strides: &[usize]) {
-    let _ = INSTALLED.try_with(|slot| {
-        let borrow = slot.borrow();
-        let Some((_, context)) = borrow.stack.last() else {
-            return;
-        };
+    tls_stack::with_top(&INSTALLED, |context| {
         if context.device.is_some() || !context.recording.load(Ordering::Relaxed) {
             return;
         }
@@ -1188,10 +1258,7 @@ fn merged_rank(dims: &[usize], strides: &[usize]) -> usize {
 
 /// The context installed on this thread, when one is.
 pub(crate) fn installed() -> Option<Arc<Context>> {
-    INSTALLED
-        .try_with(|slot| slot.borrow().stack.last().map(|(_, ctx)| Arc::clone(ctx)))
-        .ok()
-        .flatten()
+    tls_stack::with_top(&INSTALLED, Arc::clone)
 }
 
 /// The active CUDA stream of the context installed on the calling thread, or `None` outside a
@@ -1344,11 +1411,7 @@ impl Folder<'_> {
 /// records, or into the last entry of its table when no call is active (a module launched outside
 /// any operator); nothing when no context is installed or none records a launch table.
 pub(crate) fn fold_installed(fold: impl FnOnce(&mut Folder<'_>)) {
-    let _ = INSTALLED.try_with(|slot| {
-        let slot = slot.borrow();
-        let Some((_, context)) = slot.stack.last() else {
-            return;
-        };
+    tls_stack::with_top(&INSTALLED, |context| {
         if !context.recording.load(Ordering::Acquire) {
             return;
         }

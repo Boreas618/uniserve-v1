@@ -668,16 +668,11 @@ pub(crate) fn initialized() -> Option<&'static Driver> {
 
 /// Where the crate's address reservations start: 4 TiB.
 ///
-/// A reservation without an address hint takes the lowest free device
-/// addresses, from 13 GiB up, and CUPTI's range profiler needs free
-/// addresses among those for the device storage of its pass: on GB200 with
-/// CUDA 13 and `nvidia-cuda-cupti` 13.0, reservations without a hint that
-/// take the addresses up to 1 TiB leave a pass of 2048 ranges (2.9 GB)
-/// unable to start (`CUPTI_ERROR_UNKNOWN`), whatever the device has free,
-/// while 35 TiB of reservations hinted from 4 TiB on leave it starting. The
-/// crate's reservations, each up to a device's whole storage (a graph pool,
-/// a mapping of weights or KV cache planes), are placed from here on,
-/// leaving the lower addresses to the driver and CUPTI.
+/// A reservation without an address hint takes the lowest free device addresses, which CUPTI's
+/// range profiler also requires for its internal pass storage: occupying low addresses can cause
+/// range-profiler initialization to fail (`CUPTI_ERROR_UNKNOWN`) regardless of total free memory.
+/// Placing the crate's reservations from 4 TiB upward leaves the lower address range available to
+/// the driver and CUPTI.
 const RESERVATIONS_BASE: u64 = 1 << 42;
 
 /// Where hinted reservations wrap back to [`RESERVATIONS_BASE`]: 128 TiB,

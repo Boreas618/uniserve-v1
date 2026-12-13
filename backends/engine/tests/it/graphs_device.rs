@@ -722,7 +722,7 @@ fn a_replay_computes_what_the_eager_forward_and_the_host_formula_compute() -> Te
             for record in bench.runner.graphs.launch_table(&bucket).unwrap() {
                 let launch = proto::report::KernelLaunch {
                     operator: record.operator.into_owned(),
-                    kernel: record.key,
+                    kernel: record.key.to_string(),
                 };
                 *launched.entry(launch).or_insert(0_u64) += 2;
             }

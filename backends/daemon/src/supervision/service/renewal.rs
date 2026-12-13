@@ -551,8 +551,8 @@ mod tests {
         drop(renewer);
     }
 
-    /// Regression for `#2208` Defect 5a: `RenewerInner::Inline` must still execute
-    /// `refresh_before_boundary` when `refresh_and_stop()` is called.
+    /// `RenewerInner::Inline` must still execute `refresh_before_boundary` when
+    /// `refresh_and_stop()` is called.
     #[test]
     fn inline_renewer_refreshes_lease_before_boundary() {
         let (mut leader_end, member_end) = linked();
@@ -582,8 +582,8 @@ mod tests {
         );
     }
 
-    /// Regression for `#2208` Defect 5b: a stalled/full leader Unix socket must never cause
-    /// `LeaseRenewer::stop()` or `Drop` to block indefinitely on unbounded `Connection::deliver`.
+    /// A stalled/full leader Unix socket must never cause `LeaseRenewer::stop()` or `Drop`
+    /// to block indefinitely on unbounded `Connection::deliver`.
     #[test]
     fn stalled_leader_socket_never_blocks_lease_renewer_stop_or_drop() {
         use std::io::Write as _;

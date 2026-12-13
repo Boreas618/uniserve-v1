@@ -285,25 +285,4 @@ pub trait BackendStorage: Debug + Send + Sync + 'static {
         kernel_layout: &Layout,
         params: &ParamsConv2D,
     ) -> Result<Box<dyn BackendStorage>>;
-
-    fn avg_pool2d(
-        &self,
-        layout: &Layout,
-        kernel_size: (usize, usize),
-        stride: (usize, usize),
-    ) -> Result<Box<dyn BackendStorage>>;
-
-    fn max_pool2d(
-        &self,
-        layout: &Layout,
-        kernel_size: (usize, usize),
-        stride: (usize, usize),
-    ) -> Result<Box<dyn BackendStorage>>;
-
-    fn upsample_nearest2d(
-        &self,
-        layout: &Layout,
-        height: usize,
-        width: usize,
-    ) -> Result<Box<dyn BackendStorage>>;
 }

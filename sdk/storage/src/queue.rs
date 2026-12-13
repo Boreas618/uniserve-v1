@@ -49,7 +49,7 @@ use rustix::fs::{MemfdFlags, fstat, ftruncate, memfd_create};
 
 use crate::{Error, Result};
 
-/// Identifies the v4 dual-lane layout; any other magic is refused.
+/// Identifies the dual-lane queue pair layout; any other magic is refused.
 const MAGIC: u64 = 0x756e_6973_7170_0004;
 
 /// Cache-line separation of words written by opposite ends, preventing false sharing and
@@ -294,7 +294,7 @@ impl Drop for SharedMapping {
     }
 }
 
-/// One end of a v4 dual-lane lock-free queue pair.
+/// One end of a dual-lane lock-free queue pair.
 pub struct QueuePair {
     mapping: SharedMapping,
     memory: OwnedFd,
@@ -318,16 +318,16 @@ pub struct QueuePair {
 unsafe impl Send for QueuePair {}
 
 impl QueuePair {
-    /// Creates a v4 dual-lane queue pair with equal `ring_bytes` on both hot and cold lanes and
+    /// Creates a dual-lane queue pair with equal `ring_bytes` on both hot and cold lanes and
     /// `registers` atomic register words, returning the buffer pool's end.
     pub fn create(ring_bytes: usize, registers: usize) -> Result<Self> {
-        Self::create_dual(ring_bytes, ring_bytes, registers)
+        Self::create_with_rings(ring_bytes, ring_bytes, registers)
     }
 
-    /// Creates a v4 dual-lane queue pair with independent `hot_ring_bytes` and `cold_ring_bytes`
+    /// Creates a dual-lane queue pair with independent `hot_ring_bytes` and `cold_ring_bytes`
     /// capacities (each a power of two of at least 64) and `registers` register words, returning
     /// the buffer pool's end.
-    pub fn create_dual(
+    pub fn create_with_rings(
         hot_ring_bytes: usize,
         cold_ring_bytes: usize,
         registers: usize,
@@ -373,7 +373,7 @@ impl QueuePair {
         })
     }
 
-    /// Maps an existing v4 dual-lane queue pair as the engine's end (`engine = true`) or the
+    /// Maps an existing dual-lane queue pair as the engine's end (`engine = true`) or the
     /// buffer pool's end (`engine = false`), resuming from the published cursors on both lanes.
     pub fn open(descriptors: QueueDescriptors, engine: bool) -> Result<Self> {
         let QueueDescriptors {
@@ -414,7 +414,7 @@ impl QueuePair {
             || !fits
         {
             return Err(Error::Protocol(
-                "the memory is not a v4 dual-lane queue pair of this layout".into(),
+                "the memory is not a dual-lane queue pair of this layout".into(),
             ));
         }
 
@@ -489,19 +489,9 @@ impl QueuePair {
         self.push(lane, request)
     }
 
-    /// Submits a latency-critical request on [`Lane::Hot`] (engine end).
-    pub fn submit_hot(&mut self, request: &[u8]) -> Result<bool> {
-        self.submit_on(Lane::Hot, request)
-    }
-
-    /// Submits a maintenance request on [`Lane::Cold`] (engine end).
-    pub fn submit_cold(&mut self, request: &[u8]) -> Result<bool> {
-        self.submit_on(Lane::Cold, request)
-    }
-
     /// Submits `request` on [`Lane::Hot`] (engine end).
     pub fn submit(&mut self, request: &[u8]) -> Result<bool> {
-        self.submit_hot(request)
+        self.submit_on(Lane::Hot, request)
     }
 
     /// Reads the next completion from `lane` into `completion` (engine end).
@@ -559,19 +549,9 @@ impl QueuePair {
         self.push(lane, completion)
     }
 
-    /// Writes a latency-critical completion on [`Lane::Hot`] (buffer pool end).
-    pub fn complete_hot(&mut self, completion: &[u8]) -> Result<bool> {
-        self.complete_on(Lane::Hot, completion)
-    }
-
-    /// Writes a maintenance completion on [`Lane::Cold`] (buffer pool end).
-    pub fn complete_cold(&mut self, completion: &[u8]) -> Result<bool> {
-        self.complete_on(Lane::Cold, completion)
-    }
-
     /// Writes `completion` on [`Lane::Hot`] (buffer pool end).
     pub fn complete(&mut self, completion: &[u8]) -> Result<bool> {
-        self.complete_hot(completion)
+        self.complete_on(Lane::Hot, completion)
     }
 
     /// Free bytes currently writable on `lane`'s outgoing ring (including record length headers).
@@ -886,21 +866,21 @@ mod tests {
 
     #[test]
     fn saturated_cold_lane_never_blocks_hot_lane_and_hot_drains_first() {
-        let pool = QueuePair::create_dual(128, 64, 0).unwrap();
+        let pool = QueuePair::create_with_rings(128, 64, 0).unwrap();
         let mut engine = QueuePair::open(pool.duplicate().unwrap(), true).unwrap();
         let mut pool = pool;
         let mut taken = Vec::new();
 
         // Saturate cold submission queue completely (4 records x 16 B = 64 B).
         for idx in 0..4u8 {
-            assert!(engine.submit_cold(&[idx; 8]).unwrap());
+            assert!(engine.submit_on(Lane::Cold, &[idx; 8]).unwrap());
         }
-        assert!(!engine.submit_cold(&[9; 8]).unwrap());
+        assert!(!engine.submit_on(Lane::Cold, &[9; 8]).unwrap());
         assert_eq!(engine.room_on(Lane::Cold).unwrap(), 0);
 
         // Hot lane remains completely unobstructed and drains strictly before cold.
-        assert!(engine.submit_hot(b"hot-step-1").unwrap());
-        assert!(engine.submit_hot(b"hot-step-2").unwrap());
+        assert!(engine.submit_on(Lane::Hot, b"hot-step-1").unwrap());
+        assert!(engine.submit_on(Lane::Hot, b"hot-step-2").unwrap());
 
         assert_eq!(
             pool.next_request_prioritized(&mut taken).unwrap(),
@@ -925,10 +905,10 @@ mod tests {
 
         // Same isolation in the completion direction.
         for idx in 0..4u8 {
-            assert!(pool.complete_cold(&[idx; 8]).unwrap());
+            assert!(pool.complete_on(Lane::Cold, &[idx; 8]).unwrap());
         }
-        assert!(!pool.complete_cold(&[9; 8]).unwrap());
-        assert!(pool.complete_hot(b"hot-done").unwrap());
+        assert!(!pool.complete_on(Lane::Cold, &[9; 8]).unwrap());
+        assert!(pool.complete_on(Lane::Hot, b"hot-done").unwrap());
 
         assert_eq!(
             engine.next_completion_prioritized(&mut taken).unwrap(),
@@ -971,19 +951,19 @@ mod tests {
         let (mut engine, _pool) = ends(64, 0);
         assert!(engine.submit(&[0; 56]).unwrap());
         assert!(engine.submit(&[0; 57]).is_err());
-        assert!(engine.submit_cold(&[0; 57]).is_err());
+        assert!(engine.submit_on(Lane::Cold, &[0; 57]).is_err());
     }
 
     #[test]
     fn a_successor_continues_from_the_published_indices_on_both_lanes() {
         let (mut engine, mut pool) = ends(64, 0);
         let mut taken = Vec::new();
-        assert!(engine.submit_hot(b"first").unwrap());
-        assert!(engine.submit_hot(b"second").unwrap());
-        assert!(engine.submit_cold(b"cold-1").unwrap());
+        assert!(engine.submit_on(Lane::Hot, b"first").unwrap());
+        assert!(engine.submit_on(Lane::Hot, b"second").unwrap());
+        assert!(engine.submit_on(Lane::Cold, b"cold-1").unwrap());
         assert!(pool.next_request_on(Lane::Hot, &mut taken).unwrap());
-        assert!(pool.complete_hot(b"done").unwrap());
-        assert!(pool.complete_cold(b"cold-done").unwrap());
+        assert!(pool.complete_on(Lane::Hot, b"done").unwrap());
+        assert!(pool.complete_on(Lane::Cold, b"cold-done").unwrap());
 
         let mut successor = QueuePair::open(pool.duplicate().unwrap(), false).unwrap();
         drop(pool);
@@ -997,7 +977,7 @@ mod tests {
             Some(Lane::Cold)
         );
         assert_eq!(taken, b"cold-1");
-        assert!(successor.complete_hot(b"again").unwrap());
+        assert!(successor.complete_on(Lane::Hot, b"again").unwrap());
 
         assert_eq!(
             engine.next_completion_prioritized(&mut taken).unwrap(),
@@ -1085,7 +1065,7 @@ mod tests {
             pool.register(0).load(Ordering::Acquire)
         });
 
-        assert!(engine.submit_cold(b"cold-wake").unwrap());
+        assert!(engine.submit_on(Lane::Cold, b"cold-wake").unwrap());
         let seen = engine.signals();
         while engine.room_on(Lane::Cold).unwrap() != 64 {
             assert!(engine.wait(Interest::COLD_ROOM, seen, Some(LOST)).unwrap());
@@ -1110,7 +1090,7 @@ mod tests {
 
         // Cold publication does not wake an end waiting exclusively for HOT_RECORDS.
         let seen = pool.signals();
-        assert!(engine.submit_cold(b"cold-only").unwrap());
+        assert!(engine.submit_on(Lane::Cold, b"cold-only").unwrap());
         assert!(
             !pool
                 .wait(Interest::HOT_RECORDS, seen, Some(Duration::from_millis(50)))
@@ -1120,7 +1100,7 @@ mod tests {
 
         // Unarmed publication rings nothing.
         let seen = pool.signals();
-        assert!(engine.submit_hot(b"quiet").unwrap());
+        assert!(engine.submit_on(Lane::Hot, b"quiet").unwrap());
         let mut doorbell = [PollFd::from_borrowed_fd(pool.doorbell(), PollFlags::IN)];
         assert_eq!(poll(&mut doorbell, Some(&Timespec::default())).unwrap(), 0);
         assert!(pool.wait(Interest::HOT_RECORDS, seen, Some(LOST)).unwrap());

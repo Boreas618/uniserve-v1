@@ -7,14 +7,14 @@
 //! and either the prompt tokens the host stages (`LaunchRow::staged`) or nothing to stage, the
 //! row continuing from the slot's progress on the device (a decode, a verification), whose host
 //! values only state where the scheduler expects it to start. The workers find every page through
-//! their device tables, which the pool's placements entered before the launch (E1).
+//! their device tables, which the pool's placements entered before the launch.
 //!
 //! A continued row's expected positions are stated again when its batch leaves the group's queue
 //! for the executor ([`Scheduler::restate`]): a batch can wait there behind others while an
 //! earlier step of its request lands with drafts rejected, and that landing takes the later steps
 //! back and releases the blocks past what they then reserve, which the workers' tables give up
 //! before the batch reaches them. The positions stated at the launch would name those blocks;
-//! those stated at the submission lie within what the request still holds (A4).
+//! those stated at the submission lie within what the request still holds.
 //!
 //! What a row reads of the request is immutable (its sampling parameters, its prompt) or the
 //! machine's record (the tokens `Requests` committed, for the bans and the penalties' history).
@@ -24,9 +24,13 @@
 //! (`LaunchRow::encodes`) as the batch's vision rows, each with its image: the runner encodes
 //! them before the forward, which reads their rows in place of the block's tokens.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use hlse::sampling::parameters::{PARAMETER_COLUMNS, TEMPERATURE};
+use hlse::sampling::parameters::{
+    FREQUENCY_PENALTY, LOGPROBS, MIN_P, PARAMETER_COLUMNS, PRESENCE_PENALTY, REPETITION_PENALTY,
+    TEMPERATURE, TOP_K, TOP_P,
+};
 use hlse_core::serving::LaunchRow;
 use proto::request::SamplingParams;
 use storage::runtime::GroupId;
@@ -34,7 +38,7 @@ use storage::runtime::GroupId;
 use crate::batch::philox::{DrawAddress, request_sampling_key};
 use crate::batch::{
     BatchExtent, BatchId, Capacity, NewSlot, Row, ScheduleOutput, Shape, StateCopy, StepMode,
-    ValidationResult,
+    ValidationError,
 };
 
 use super::images::ImageBlock;
@@ -42,6 +46,43 @@ use super::{Scheduler, images};
 
 /// The sampler's parameter columns of one row.
 const PARAMETERS: usize = PARAMETER_COLUMNS as usize;
+
+/// Reason a freshly assembled token batch failed sealing ([`Scheduler::seal`]).
+#[derive(Debug)]
+enum SealError {
+    /// Batch targets a worker group not registered on this scheduler.
+    UnknownGroup,
+    /// Batch function is neither an ingest nor a progress function of its group.
+    UnservedFunction,
+    /// Row or token count exceeded the wire `u32` range.
+    DimensionOverflow,
+    /// Batch failed structural validation ([`ScheduleOutput::check`]).
+    Validation(ValidationError),
+}
+
+impl std::fmt::Display for SealError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownGroup => write!(f, "unknown worker group"),
+            Self::UnservedFunction => write!(f, "function not served by worker group"),
+            Self::DimensionOverflow => write!(f, "batch row or token count exceeds u32"),
+            Self::Validation(err) => write!(f, "batch validation failed: {err:?}"),
+        }
+    }
+}
+
+/// Borrows standard model function names statically so assembling and sealing token/media batches
+/// avoids per-step `String` allocations across `ScheduleOutput`, `Shape`, and every `Row`.
+pub(super) fn intern_function_name(name: &str) -> Cow<'static, str> {
+    match name {
+        "forward" => Cow::Borrowed("forward"),
+        "prefill" => Cow::Borrowed("prefill"),
+        "decode" => Cow::Borrowed("decode"),
+        "verify" => Cow::Borrowed("verify"),
+        "encode" => Cow::Borrowed("encode"),
+        _ => Cow::Owned(name.to_owned()),
+    }
+}
 
 impl Scheduler {
     /// The token batch of `rows`, the rows of one function of a group's launched step, numbered
@@ -55,7 +96,7 @@ impl Scheduler {
         function: &str,
         rows: &[LaunchRow],
     ) -> Result<ScheduleOutput, usize> {
-        let function: std::borrow::Cow<'static, str> = function.to_owned().into();
+        let function = intern_function_name(function);
         let mut batch = ScheduleOutput {
             id,
             group,
@@ -81,7 +122,13 @@ impl Scheduler {
                 return Err(index);
             }
         }
-        if self.seal(&mut batch).is_err() {
+        if let Err(err) = self.seal(&mut batch) {
+            tracing::warn!(
+                group = batch.group.0,
+                function = %batch.function,
+                reason = %err,
+                "failed to seal token batch"
+            );
             return Err(0);
         }
         // The batch starts each request's sampling state on its slot and restores its state:
@@ -156,22 +203,19 @@ impl Scheduler {
 
             let start = self.continued_start(row, Some(step));
             let end = start + row.bound;
-            let stated = (start..end)
-                .map(|position| {
-                    Some((
-                        i32::try_from(position).ok()?,
-                        rotary(&entry.images, position)?,
-                    ))
-                })
-                .collect::<Option<Vec<_>>>();
-            let (Some(stated), Ok(seq_len), Ok(draw)) =
-                (stated, i32::try_from(end), u64::try_from(end))
-            else {
+            let (Ok(seq_len), Ok(draw)) = (i32::try_from(end), u64::try_from(end)) else {
                 continue;
             };
-            for (token, (cache, rotary)) in span.zip(stated) {
-                columns.rows.cache_positions[token] = cache;
-                columns.rows.positions[token] = rotary;
+            if !(start..end).all(|position| {
+                i32::try_from(position).is_ok() && rotary(&entry.images, position).is_some()
+            }) {
+                continue;
+            }
+            for (token, position) in span.zip(start..end) {
+                columns.rows.cache_positions[token] = position as i32;
+                if let Some(pos) = rotary(&entry.images, position) {
+                    columns.rows.positions[token] = pos;
+                }
             }
             columns.rows.seq_lens[index] = seq_len;
             columns.draws[index].position = draw;
@@ -210,24 +254,26 @@ impl Scheduler {
         };
         let end = start.checked_add(row.bound)?;
         let rotary_of = |position: usize| rotary(&entry.images, position);
-        let (ids, rotary): (Vec<i32>, Vec<i32>) = match row.staged {
-            // A prompt chunk stages its tokens at their positions.
+        let (ids_len, first_position, end_position) = match row.staged {
             Some((from, to)) => {
-                let tokens = written_range(from, to)?;
-                let ids = tokens
-                    .iter()
-                    .map(|token| i32::try_from(*token).ok())
-                    .collect::<Option<Vec<_>>>()?;
-                let rotary = (from..to).map(rotary_of).collect::<Option<Vec<_>>>()?;
-                (ids, rotary)
+                (from <= to).then_some(())?;
+                for position in from..to {
+                    let token = written(position)?;
+                    i32::try_from(token).ok()?;
+                    rotary_of(position)?;
+                    i32::try_from(position).ok()?;
+                }
+                (to - from, from, to)
             }
-            // A row continued from the device states where it is expected to start.
             None => {
-                let rotary = (start..end).map(rotary_of).collect::<Option<Vec<_>>>()?;
-                (vec![0; row.bound], rotary)
+                for position in start..end {
+                    rotary_of(position)?;
+                    i32::try_from(position).ok()?;
+                }
+                (row.bound, start, end)
             }
         };
-        let tokens = u32::try_from(ids.len()).ok()?;
+        let tokens = u32::try_from(ids_len).ok()?;
 
         // A prompt chunk of a request that scores its prompt names, at each position, the prompt
         // token after it, which the model scores there; the prompt's last position names none.
@@ -349,12 +395,6 @@ impl Scheduler {
         let columns = &batch.columns;
         let index = u32::try_from(columns.rows.calls.len()).ok()?;
         let first = u32::try_from(columns.input_ids.len()).ok()?;
-        // The cache positions are the row's own record positions; an image's rows share a rotary
-        // position but take a cache position each.
-        let (first_position, end_position) = row.staged.unwrap_or((start, end));
-        let cache_positions = (first_position..end_position)
-            .map(|position| i32::try_from(position).ok())
-            .collect::<Option<Vec<_>>>()?;
         let seq_len = i32::try_from(end).ok()?;
         let query_end = i32::try_from(first.checked_add(tokens)?).ok()?;
         let logits_row = if row.samples {
@@ -365,25 +405,25 @@ impl Scheduler {
         let slot_column = i32::try_from(slot).ok()?;
 
         // The image blocks the machine says the row encodes, whole in its staged positions.
-        let encoded: Vec<ImageBlock> = entry
-            .images
-            .iter()
-            .filter(|block| row.encodes.iter().any(|input| input.offset == block.offset))
-            .cloned()
-            .collect();
-        if encoded.len() != row.encodes.len() {
-            return None;
-        }
-        let vision = match row.staged {
-            Some(staged) => images::vision_rows(&encoded, staged, first)?,
-            None if encoded.is_empty() => Vec::new(),
-            None => return None,
+        let vision = if row.encodes.is_empty() {
+            Vec::new()
+        } else {
+            let encoded: Vec<ImageBlock> = entry
+                .images
+                .iter()
+                .filter(|block| row.encodes.iter().any(|input| input.offset == block.offset))
+                .cloned()
+                .collect();
+            if encoded.len() != row.encodes.len() {
+                return None;
+            }
+            images::vision_rows(&encoded, row.staged?, first)?
         };
         let page_size = page_size(capacity);
         let max_kv_len = capacity.max_model_len;
         let calls = columns.rows.calls.len();
 
-        // Everything is stated: the row joins the batch.
+        // Everything is stated: the row joins the batch directly without per-row scratch vectors.
         let columns = &mut batch.columns;
         columns.rows.calls.push(Row {
             slot,
@@ -391,30 +431,50 @@ impl Scheduler {
             cache_group: 0,
             rows: index..index + 1,
         });
-        columns.rows.positions.extend(rotary);
-        columns.rows.cache_positions.extend(cache_positions);
+        columns.rows.positions.reserve(ids_len);
+        columns.rows.cache_positions.reserve(ids_len);
+        columns.input_ids.reserve(ids_len);
+        match row.staged {
+            Some((from, to)) => {
+                for position in from..to {
+                    let token = written(position)?;
+                    let pos = rotary_of(position)?;
+                    columns.input_ids.push(token as i32);
+                    columns.rows.positions.push(pos);
+                    columns.rows.cache_positions.push(position as i32);
+                }
+            }
+            None => {
+                columns
+                    .input_ids
+                    .resize(columns.input_ids.len() + ids_len, 0);
+                for position in first_position..end_position {
+                    let pos = rotary_of(position)?;
+                    columns.rows.positions.push(pos);
+                    columns.rows.cache_positions.push(position as i32);
+                }
+            }
+        }
         columns.rows.seq_lens.push(seq_len);
         if columns.rows.query_offsets.is_empty() {
             columns.rows.query_offsets.push(0);
         }
         columns.rows.query_offsets.push(query_end);
         columns.rows.logits_rows.push(logits_row);
-        let ids_len = ids.len();
-        columns.input_ids.extend(ids);
         columns.slots.push(slot_column);
         columns.parameters.extend(parameters(&input.sampling));
         columns.draws.push(draw);
         columns.page_size = page_size;
         columns.max_kv_len = max_kv_len;
-        put(&mut columns.following, calls, vec![following], -1);
+        put_one(&mut columns.following, calls, following, -1);
         if targets.is_empty() {
-            put(&mut columns.targets, first as usize, vec![-1; ids_len], -1);
+            put_absent(&mut columns.targets, first as usize, ids_len, -1);
         } else {
             put(&mut columns.targets, first as usize, targets, -1);
         }
-        put(&mut columns.penalties, calls, vec![penalties], false);
-        put(&mut columns.biased, calls, vec![biased], false);
-        put(&mut columns.banned, calls, vec![banned], Vec::new());
+        put_one(&mut columns.penalties, calls, penalties, false);
+        put_one(&mut columns.biased, calls, biased, false);
+        put_one(&mut columns.banned, calls, banned, Vec::new());
         // A row that continues a cached prefix of overwritten contexts first restores the
         // checkpoint the prefix ends at into the request's live page.
         if let Some(position) = restore {
@@ -437,60 +497,68 @@ impl Scheduler {
     /// # Errors
     ///
     /// The first rule of the batch [`ScheduleOutput::check`] finds broken.
-    fn seal(&self, batch: &mut ScheduleOutput) -> ValidationResult<()> {
+    fn seal(&self, batch: &mut ScheduleOutput) -> Result<(), SealError> {
         batch.kernels = self.policy.generations.kernels();
         batch.schedule = self.policy.generations.schedule();
         batch.revision = self.policy.budget.revision;
         batch.copy_budget = self.policy.budget.copy_budget;
         batch.new_slots.sort_unstable_by_key(|new| new.slot);
-        if let Some(shape) = self.shape(batch) {
-            batch.shape = shape;
-        }
-        batch.check()
+        batch.shape = self.shape(batch)?;
+        batch.check().map_err(SealError::Validation)
     }
 
-    /// The shape of [`Scheduler::seal`]; `None` for a function the group serves no token step of.
-    fn shape(&self, batch: &ScheduleOutput) -> Option<Shape> {
+    /// The shape of [`Scheduler::seal`]; fails immediately if the group or function is unknown
+    /// rather than silently leaving a default [`Shape`].
+    fn shape(&self, batch: &ScheduleOutput) -> Result<Shape, SealError> {
         let columns = &batch.columns;
 
         // A row is greedy only when its temperature is zero and nothing shapes its logits
         // (penalties, a bias, bans) and it reports no scores.
         let greedy = |row: usize| {
             let base = row * PARAMETERS;
-            let parameter = |offset: usize, absent: f32| {
+            let parameter = |offset: u32, absent: f32| {
                 columns
                     .parameters
-                    .get(base + offset)
+                    .get(base + offset as usize)
                     .copied()
                     .unwrap_or(absent)
             };
-            parameter(TEMPERATURE as usize, 0.0) == 0.0
-                && parameter(4, 1.0) == 1.0
-                && parameter(5, 0.0) == 0.0
-                && parameter(6, 0.0) == 0.0
-                && parameter(7, 0.0) == 0.0
+            parameter(TEMPERATURE, 0.0) == 0.0
+                && parameter(REPETITION_PENALTY, 1.0) == 1.0
+                && parameter(FREQUENCY_PENALTY, 0.0) == 0.0
+                && parameter(PRESENCE_PENALTY, 0.0) == 0.0
+                && parameter(LOGPROBS, 0.0) == 0.0
                 && !columns.biased.get(row).copied().unwrap_or(false)
                 && columns.banned.get(row).is_none_or(Vec::is_empty)
         };
-        let sampling: Vec<usize> = (0..columns.rows())
-            .filter(|row| {
-                columns
-                    .rows
-                    .logits_rows
-                    .get(*row)
-                    .is_some_and(|row| *row >= 0)
-            })
-            .collect();
+        let mut any_sampling = false;
+        let mut all_sampling_greedy = true;
+        for row in 0..columns.rows() {
+            if columns
+                .rows
+                .logits_rows
+                .get(row)
+                .is_some_and(|logits| *logits >= 0)
+            {
+                any_sampling = true;
+                if !greedy(row) {
+                    all_sampling_greedy = false;
+                }
+            }
+        }
 
-        let capacity = &self.group(batch.group)?.capacity;
+        let capacity = &self
+            .group(batch.group)
+            .ok_or(SealError::UnknownGroup)?
+            .capacity;
         let function = batch.function.as_ref();
         let scores = columns.targets.iter().any(|target| *target >= 0);
         let mode = if capacity.is_ingest(function) {
             if scores {
                 StepMode::PREFILL_SCORED
-            } else if sampling.is_empty() {
+            } else if !any_sampling {
                 StepMode::PREFILL_WRITE
-            } else if sampling.iter().all(|row| greedy(*row)) {
+            } else if all_sampling_greedy {
                 StepMode::PREFILL_GREEDY
             } else {
                 StepMode::PREFILL_OUTPUT
@@ -502,13 +570,13 @@ impl Scheduler {
                 StepMode::DECODE_SAMPLED
             }
         } else {
-            return None;
+            return Err(SealError::UnservedFunction);
         };
-        Some(Shape {
+        Ok(Shape {
             function: batch.function.clone(),
             mode,
-            rows: u32::try_from(columns.rows()).ok()?,
-            tokens: u32::try_from(columns.tokens()).ok()?,
+            rows: u32::try_from(columns.rows()).map_err(|_| SealError::DimensionOverflow)?,
+            tokens: u32::try_from(columns.tokens()).map_err(|_| SealError::DimensionOverflow)?,
             extent: BatchExtent::None,
         })
     }
@@ -563,16 +631,16 @@ fn parameters(sampling: &SamplingParams) -> [f32; PARAMETERS] {
     } else {
         0.0
     };
-    [
-        sampling.temperature,
-        sampling.top_k as f32,
-        sampling.top_p,
-        sampling.min_p,
-        sampling.repetition_penalty,
-        sampling.frequency_penalty,
-        sampling.presence_penalty,
-        logprobs,
-    ]
+    let mut values = [0.0; PARAMETERS];
+    values[TEMPERATURE as usize] = sampling.temperature;
+    values[TOP_K as usize] = sampling.top_k as f32;
+    values[TOP_P as usize] = sampling.top_p;
+    values[MIN_P as usize] = sampling.min_p;
+    values[REPETITION_PENALTY as usize] = sampling.repetition_penalty;
+    values[FREQUENCY_PENALTY as usize] = sampling.frequency_penalty;
+    values[PRESENCE_PENALTY as usize] = sampling.presence_penalty;
+    values[LOGPROBS as usize] = logprobs;
+    values
 }
 
 /// Whether a request's token-count penalties shape its selection (vLLM's
@@ -602,6 +670,23 @@ fn put<T: Clone + PartialEq>(column: &mut Vec<T>, before: usize, values: Vec<T>,
     }
     column.resize(before, absent);
     column.extend(values);
+}
+
+/// Single-element variant of [`put`] avoiding a temporary one-element `Vec` allocation per row.
+fn put_one<T: Clone + PartialEq>(column: &mut Vec<T>, before: usize, value: T, absent: T) {
+    if column.is_empty() && value == absent {
+        return;
+    }
+    column.resize(before, absent);
+    column.push(value);
+}
+
+/// Appends `count` copies of `absent` to an optional column without allocating a scratch `Vec`.
+fn put_absent<T: Clone>(column: &mut Vec<T>, before: usize, count: usize, absent: T) {
+    if column.is_empty() {
+        return;
+    }
+    column.resize(before.saturating_add(count), absent);
 }
 
 /// A position's rotary position: its own, or its logical place among the request's images

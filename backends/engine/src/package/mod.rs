@@ -29,10 +29,11 @@ mod host;
 pub(crate) mod media;
 pub(crate) mod processor;
 mod shapes;
+mod single_flight;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use hlse::kernel::methods as kernel_methods;
 use hlse::mesh::{DeviceMesh, Split};
@@ -322,11 +323,6 @@ impl CheckpointCacheKey {
     }
 }
 
-enum CheckpointSlot {
-    Loading,
-    Ready(Weak<weights::Checkpoint>),
-}
-
 /// Ownership-driven single-flight checkpoint deduplication table.
 ///
 /// Holds only [`Weak`] references to opened [`weights::Checkpoint`] handles (strong ownership
@@ -335,15 +331,13 @@ enum CheckpointSlot {
 /// automatically as soon as the last active owner drops — with zero FD caps or `/proc/self/fd`
 /// polling.
 struct CheckpointRegistry {
-    slots: Mutex<HashMap<CheckpointCacheKey, CheckpointSlot>>,
-    ready: Condvar,
+    table: single_flight::WeakSingleFlight<CheckpointCacheKey, Weak<weights::Checkpoint>>,
 }
 
 impl CheckpointRegistry {
     fn new() -> Self {
         Self {
-            slots: Mutex::new(HashMap::new()),
-            ready: Condvar::new(),
+            table: single_flight::WeakSingleFlight::new(),
         }
     }
 
@@ -362,90 +356,38 @@ impl CheckpointRegistry {
         is_current: impl Fn(&weights::Checkpoint) -> bool,
     ) -> weights::Result<Arc<weights::Checkpoint>> {
         loop {
-            let mut slots = lock(&self.slots);
-            // Prune expired weak references opportunistically so retired checkpoints leave no
-            // metadata behind.
-            slots.retain(|_, slot| match slot {
-                CheckpointSlot::Loading => true,
-                CheckpointSlot::Ready(weak) => weak.strong_count() > 0,
-            });
-
-            match slots.get(&key) {
-                Some(CheckpointSlot::Ready(weak)) => {
+            match self
+                .table
+                .acquire_or_wait(&key, |weak| weak.strong_count() > 0)
+            {
+                single_flight::SlotLookup::Hit(weak) => {
                     if let Some(existing) = weak.upgrade() {
-                        let checked = Weak::clone(weak);
-                        // Release the global registry lock before stat'ing shard files on disk so
-                        // concurrent opens and cache hits never stall behind filesystem I/O.
-                        drop(slots);
                         if is_current(&existing) {
                             return Ok(existing);
                         }
-                        // A shard changed on disk without altering the root/index files: re-lock
-                        // and remove only if the slot still points to the exact stale checkpoint we
-                        // checked, so a concurrently installed fresher checkpoint is never evicted.
-                        let mut slots = lock(&self.slots);
-                        if matches!(
-                            slots.get(&key),
-                            Some(CheckpointSlot::Ready(current)) if Weak::ptr_eq(current, &checked)
-                        ) {
-                            slots.remove(&key);
-                        }
-                        continue;
-                    }
-                    slots.remove(&key);
-                }
-                Some(CheckpointSlot::Loading) => {
-                    let _guard = self
-                        .ready
-                        .wait(slots)
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    continue;
-                }
-                None => {}
-            }
-
-            slots.insert(key.clone(), CheckpointSlot::Loading);
-            drop(slots);
-
-            struct LoadingGuard<'a> {
-                registry: &'a CheckpointRegistry,
-                key: Option<CheckpointCacheKey>,
-            }
-            impl Drop for LoadingGuard<'_> {
-                fn drop(&mut self) {
-                    if let Some(key) = self.key.take() {
-                        let mut slots = lock(&self.registry.slots);
-                        if matches!(slots.get(&key), Some(CheckpointSlot::Loading)) {
-                            slots.remove(&key);
-                        }
-                        self.registry.ready.notify_all();
+                        // A shard changed on disk without altering the root/index files: remove
+                        // only if the slot still points to the exact stale checkpoint we checked,
+                        // so a concurrently installed fresher checkpoint is never evicted.
+                        self.table
+                            .remove_if(&key, |current| Weak::ptr_eq(current, &weak));
+                    } else {
+                        self.table
+                            .remove_if(&key, |current| Weak::ptr_eq(current, &weak));
                     }
                 }
+                single_flight::SlotLookup::Claim(guard) => {
+                    let arc = Arc::new(open()?);
+                    guard.complete(Arc::downgrade(&arc));
+                    return Ok(arc);
+                }
             }
-
-            let mut guard = LoadingGuard {
-                registry: self,
-                key: Some(key.clone()),
-            };
-            let opened = open()?;
-            let arc = Arc::new(opened);
-
-            let mut slots = lock(&self.slots);
-            slots.insert(key, CheckpointSlot::Ready(Arc::downgrade(&arc)));
-            guard.key = None;
-            self.ready.notify_all();
-            return Ok(arc);
         }
     }
 
     #[cfg(test)]
     fn contains_live(&self, key: &CheckpointCacheKey) -> bool {
-        let mut slots = lock(&self.slots);
-        slots.retain(|_, slot| match slot {
-            CheckpointSlot::Loading => true,
-            CheckpointSlot::Ready(weak) => weak.strong_count() > 0,
-        });
-        matches!(slots.get(key), Some(CheckpointSlot::Ready(weak)) if weak.strong_count() > 0)
+        self.table
+            .contains_live(key, |weak| weak.strong_count() > 0)
     }
 }
 

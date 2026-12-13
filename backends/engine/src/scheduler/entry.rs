@@ -248,10 +248,6 @@ impl<T> CellMap<T> {
         self.len == 0
     }
 
-    /// Reserves room in `row` when callers know the batch length ahead of time.
-    #[inline]
-    pub(super) fn reserve(&mut self, _additional: usize) {}
-
     /// Inserts `value` at `(ctx, idx)`, returning the previous value if occupied.
     #[inline]
     pub(super) fn insert(&mut self, (ctx, idx): (usize, usize), value: T) -> Option<T> {
@@ -395,7 +391,7 @@ pub(super) struct Entry {
     pub(super) prompt: Vec<u32>,
     /// The blocks of the request's input images in `prompt`, in record order; empty for a
     /// request without images.
-    pub(super) images: Vec<ImageBlock>,
+    pub(super) images: Arc<[ImageBlock]>,
     /// Its owner at the buffer pool and the group it is attached to, from its `Admit` on.
     pub(super) owner: Option<(OwnerId, GroupId)>,
     /// Lifecycle timestamps (arrival, admission, emission).
@@ -443,7 +439,7 @@ impl Entry {
             input,
             extras,
             prompt,
-            images: Vec::new(),
+            images: Arc::from([]),
             owner: None,
             timing: RequestTiming::new(arrival),
             cursor: ExecutionCursor::default(),

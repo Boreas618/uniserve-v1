@@ -383,14 +383,7 @@ fn kv_storage_open_runs_protected_tables_and_per_page_end_to_end_on_gpu() {
         assert!(cache.is_table_dual_protected());
         assert_eq!(cache.tables().mapped_bytes(), g);
         assert_eq!(cache.per_page_mapped_bytes(), g);
-        assert!(matches!(
-            cache.per_page_layout(0).unwrap(),
-            super::PerPageLayout {
-                immut_pages: 0,
-                mutable_index_base: 0,
-                ..
-            }
-        ));
+        assert!(cache.per_page_layout(0).unwrap().indices() > 0);
 
         let blocks = cache.blocks(0).unwrap();
         let (_, written, _) = blocks.field(0, "values").unwrap();

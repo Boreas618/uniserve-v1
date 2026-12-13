@@ -27,10 +27,10 @@ use crate::child::Child;
 /// tree: the toolchain the base is built with.
 const BASE_TOOLCHAIN: &str = include_str!("../../../rust-toolchain.toml");
 
-/// Bounded default `CARGO_BUILD_JOBS` so background Wasm/package crate builds never spawn
-/// `available_parallelism` concurrent `rustc`/LLVM processes across a live serving host.
-fn bounded_build_jobs(available_cpus: usize, inherited: Option<&str>) -> usize {
-    let cap = (available_cpus / 4).clamp(2, 8);
+/// Resolves `CARGO_BUILD_JOBS` from the caller's configured `max_jobs` budget, honoring any lower
+/// positive `CARGO_BUILD_JOBS` inherited from the environment.
+fn resolve_build_jobs(max_jobs: usize, inherited: Option<&str>) -> usize {
+    let cap = max_jobs.max(1);
     inherited
         .and_then(|value| value.trim().parse::<usize>().ok())
         .filter(|&jobs| jobs > 0)
@@ -39,12 +39,18 @@ fn bounded_build_jobs(available_cpus: usize, inherited: Option<&str>) -> usize {
 
 /// A child running cargo (the one the process's `CARGO` names, else rustup's in
 /// `$HOME/.cargo/bin`, else `cargo` on the `PATH`) in `/` with the toolchain the crate in
-/// `directory` pins ([`toolchain`]), ended once it runs `timeout` or holds `memory` bytes.
+/// `directory` pins ([`toolchain`]), ended once it runs `timeout` or holds `memory` bytes, with
+/// `CARGO_BUILD_JOBS` and `RAYON_NUM_THREADS` bounded by `max_jobs`.
 ///
 /// # Errors
 ///
 /// The crate's toolchain file names no channel, or names a path.
-pub fn child(directory: &Path, timeout: Duration, memory: u64) -> Result<Child, String> {
+pub fn child_with_jobs(
+    directory: &Path,
+    timeout: Duration,
+    memory: u64,
+    max_jobs: usize,
+) -> Result<Child, String> {
     let cargo = std::env::var_os("CARGO")
         .map(PathBuf::from)
         .filter(|cargo| cargo.exists())
@@ -59,16 +65,27 @@ pub fn child(directory: &Path, timeout: Duration, memory: u64) -> Result<Child, 
                 .filter(|cargo| cargo.exists())
         })
         .unwrap_or_else(|| PathBuf::from("cargo"));
-    let cpus = std::thread::available_parallelism()
-        .map(std::num::NonZeroUsize::get)
-        .unwrap_or(4);
     let inherited = std::env::var("CARGO_BUILD_JOBS").ok();
-    let jobs = bounded_build_jobs(cpus, inherited.as_deref()).to_string();
+    let jobs = resolve_build_jobs(max_jobs, inherited.as_deref()).to_string();
     Ok(Child::new(cargo, timeout, memory)
         .current_dir("/")
         .env("RUSTUP_TOOLCHAIN", toolchain(directory)?)
         .env("CARGO_BUILD_JOBS", &jobs)
         .env("RAYON_NUM_THREADS", &jobs))
+}
+
+/// As [`child_with_jobs`] using [`proto::config::BuilderConfig::default`]'s `max_jobs`.
+///
+/// # Errors
+///
+/// As [`child_with_jobs`].
+pub fn child(directory: &Path, timeout: Duration, memory: u64) -> Result<Child, String> {
+    child_with_jobs(
+        directory,
+        timeout,
+        memory,
+        proto::config::BuilderConfig::default().max_jobs.get(),
+    )
 }
 
 /// The toolchain channel the crate in `directory` is built with: the one the nearest
@@ -127,16 +144,16 @@ pub(crate) fn is_safe_name(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{BASE_TOOLCHAIN, bounded_build_jobs, channel, toolchain};
+    use super::{BASE_TOOLCHAIN, channel, resolve_build_jobs, toolchain};
 
     #[test]
-    fn cargo_build_jobs_is_bounded_on_large_hosts_and_honors_lower_override() {
-        assert_eq!(bounded_build_jobs(72, None), 8);
-        assert_eq!(bounded_build_jobs(16, None), 4);
-        assert_eq!(bounded_build_jobs(4, None), 2);
-        assert_eq!(bounded_build_jobs(72, Some("3")), 3);
-        assert_eq!(bounded_build_jobs(72, Some("64")), 8);
-        assert_eq!(bounded_build_jobs(72, Some("0")), 8);
+    fn cargo_build_jobs_follows_configured_max_jobs_and_honors_lower_override() {
+        assert_eq!(resolve_build_jobs(4, None), 4);
+        assert_eq!(resolve_build_jobs(16, None), 16);
+        assert_eq!(resolve_build_jobs(0, None), 1);
+        assert_eq!(resolve_build_jobs(8, Some("3")), 3);
+        assert_eq!(resolve_build_jobs(8, Some("64")), 8);
+        assert_eq!(resolve_build_jobs(8, Some("0")), 8);
     }
 
     /// A `rust-toolchain.toml` file's channel is the value of its `channel` key; a file without

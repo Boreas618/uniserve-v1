@@ -463,14 +463,9 @@ impl Checkpoint {
     /// Whether every open shard file in this checkpoint (and its pipeline stages) still matches
     /// the filesystem stat identity captured when it was opened.
     pub fn is_current(&self) -> bool {
-        let files = self.shards.files();
-        let shards_match = if files.len() <= 8 {
-            files.iter().all(CheckpointFile::is_current)
-        } else {
-            service::fork_join(files, CheckpointFile::is_current)
-                .into_iter()
-                .all(|ok| ok)
-        };
+        let shards_match = service::fork_join(self.shards.files(), CheckpointFile::is_current)
+            .into_iter()
+            .all(|ok| ok);
         shards_match && self.stages.values().all(Checkpoint::is_current)
     }
 
@@ -478,9 +473,7 @@ impl Checkpoint {
     /// directory) so [`Checkpoint::fingerprint`] covers it and reports an error if it becomes
     /// unreadable.
     pub fn record_file_read(&self, path: impl Into<PathBuf>) {
-        if let Ok(mut files) = self.read_files.lock() {
-            files.insert(path.into());
-        }
+        service::lock(&self.read_files).insert(path.into());
     }
 
     /// Content-and-metadata fingerprint of this checkpoint, covering every visible file in its
@@ -633,16 +626,7 @@ impl Checkpoint {
         } else {
             hasher.update(b"adapter:0");
         }
-        let recorded: Vec<PathBuf> = self
-            .read_files
-            .lock()
-            .map_err(|_| Error::Checkpoint {
-                path: self.root().to_path_buf(),
-                problem: "checkpoint read-file tracker poisoned".to_owned(),
-            })?
-            .iter()
-            .cloned()
-            .collect();
+        let recorded: Vec<PathBuf> = service::lock(&self.read_files).iter().cloned().collect();
         // Verify every previously read file remains readable on disk without folding in-memory read
         // history into the digest stream: all visible files under root, stages, directories, and
         // adapters are already covered deterministically above, so read-only queries (`sidecar`,
@@ -831,10 +815,6 @@ impl Checkpoint {
     /// When the checkpoint holds no tensor of the name, or its bytes cannot be read.
     pub fn read(&self, name: &str) -> Result<Vec<u8>> {
         let location = self.locate(name)?;
-        if let Ok(mut read) = self.read.lock() {
-            read.insert(name.to_owned());
-        }
-
         let length = usize::try_from(location.bytes.1 - location.bytes.0)
             .map_err(|_| Error::weight(name, "the tensor's bytes are past usize::MAX"))?;
         self.gather(&[Run::contiguous(location, 0..length)])
@@ -898,9 +878,8 @@ impl Checkpoint {
         }
 
         self.shards.read(&pieces, &mut gathered)?;
-        if !touched.is_empty()
-            && let Ok(mut read) = self.read.lock()
-        {
+        if !touched.is_empty() {
+            let mut read = service::lock(&self.read);
             for name in touched {
                 if !read.contains(name) {
                     read.insert(name.clone());
@@ -978,11 +957,7 @@ impl Checkpoint {
     pub fn reading(&self) -> (Vec<String>, Vec<String>) {
         let (mut read, mut unread) = (Vec::new(), Vec::new());
 
-        let asked = self
-            .read
-            .lock()
-            .map(|held| held.clone())
-            .unwrap_or_default();
+        let asked = service::lock(&self.read).clone();
         for name in self.shards.tensors.keys() {
             if asked.contains(name) {
                 read.push(name.clone());

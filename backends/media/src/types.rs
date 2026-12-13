@@ -65,11 +65,6 @@ impl Rgb24Frames<'_> {
             .checked_mul(3)
     }
 
-    /// Bytes of one frame, saturating on overflow.
-    pub fn frame_bytes(&self) -> usize {
-        self.checked_frame_bytes().unwrap_or(usize::MAX)
-    }
-
     /// Number of frames the pixels hold.
     pub fn frames(&self) -> usize {
         self.checked_frame_bytes()
@@ -87,15 +82,6 @@ pub struct ContainerFormat {
     pub video: Option<VideoStream>,
     /// The first audio stream.
     pub audio: Option<AudioStream>,
-}
-
-impl ContainerFormat {
-    /// Whether one of the demuxer's names is `name`.
-    pub fn is_format(&self, name: &str) -> bool {
-        self.format_name
-            .split(',')
-            .any(|format| format.trim() == name)
-    }
 }
 
 /// A video stream, as its container declares it.
@@ -209,35 +195,62 @@ pub struct AudioStream {
     pub duration: Option<Duration>,
 }
 
+/// Serializes `usize` as fixed-width `u64` on the subprocess wire protocol so wire encoding never
+/// depends on target pointer width.
+mod wire_u64 {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(
+        value: &usize,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let wide = u64::try_from(*value)
+            .map_err(|_| serde::ser::Error::custom("usize value exceeds u64"))?;
+        serializer.serialize_u64(wide)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<usize, D::Error> {
+        let wide = u64::deserialize(deserializer)?;
+        usize::try_from(wide).map_err(|_| serde::de::Error::custom("wire u64 exceeds host usize"))
+    }
+}
+
 /// An audio track as [`crate::read::read_audio`] decodes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DecodedTrack {
     /// The rate the track decodes at: its stream's declared rate.
     pub rate: u32,
     /// Its channels.
+    #[serde(with = "wire_u64")]
     pub channels: usize,
     /// Samples of each channel, encoder delay and padding trimmed.
+    #[serde(with = "wire_u64")]
     pub samples: usize,
 }
 
 /// Which samples of an audio track are kept and where they are resampled to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AudioTransform {
     /// The rate the track was probed at; a track that decodes at another rate
     /// fails the request.
     pub native_rate: u32,
     /// The first kept native sample.
+    #[serde(with = "wire_u64")]
     pub start: usize,
     /// Kept native samples.
+    #[serde(with = "wire_u64")]
     pub source_samples: usize,
     /// Samples at the model's rate: the extent of the product rows.
+    #[serde(with = "wire_u64")]
     pub samples: usize,
     /// The model's rate.
     pub rate: u32,
 }
 
 /// The frames and resolution of a reference video's kept clip.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct VideoClip {
     /// The model's frame rate the video is resampled to.
     pub frame_rate: u32,

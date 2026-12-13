@@ -3,11 +3,50 @@
 //! started beside it ([`start_router`]) concurrently with `SharedUpSwigluQuant`.
 
 use hlse::compute::{self, Arg, Grid, Source, Started};
-use hlse::kernel::Kernel;
+use hlse::kernel::{Kernel, Op, listed};
 use hlse::tensor::{DType, Tensor};
-use hlse::{Result, register};
+use hlse::{Error, Result, register};
 
 use super::{Grouping, ROUTER_COUNTERS, ROUTER_PARTIALS, ROUTER_RECORD_TOKENS, is_sm10x};
+
+/// Strongly-typed phase selector for [`RouterOverlap`] matching the native dispatch table in
+/// `router_overlap_sm100.cu`.
+#[repr(usize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouterPhase {
+    /// Side-stream `gate + route + align` overlapped beside `SharedUpSwigluQuant`.
+    OverlapGateRouteAlign = 0,
+    /// Main-stream `gate + route + align` (uses 2D-TMA `tcgen05` split-K `gate` for larger batches).
+    GateRouteAlign = 2,
+    /// Side-stream `route + align` over precomputed FP32 `logits`.
+    OverlapRouteAlign = 3,
+    /// Main-stream 2D-TMA `tcgen05` split-K BF16->FP32 `gate` alone, feeding [`Self::OverlapSplitKReduce`].
+    SplitKGate = 4,
+    /// Side-stream 1-launch `route_align_sk` reduce of a [`Self::SplitKGate`] pass.
+    OverlapSplitKReduce = 5,
+    /// Main-stream `gate + route` writing `routes` alone for a consumer that groups rows itself.
+    RoutesOnly = 6,
+    /// Main-stream `gate + route` at small batches whose one-cluster top-k also writes the routed
+    /// chain's route record into `aligned`.
+    RouteRecord = 7,
+}
+
+impl RouterPhase {
+    /// Converts a wire integer phase code into [`RouterPhase`], failing explicitly on unknown
+    /// phase values.
+    pub fn from_raw(raw: usize) -> Result<Self> {
+        match raw {
+            0 => Ok(Self::OverlapGateRouteAlign),
+            2 => Ok(Self::GateRouteAlign),
+            3 => Ok(Self::OverlapRouteAlign),
+            4 => Ok(Self::SplitKGate),
+            5 => Ok(Self::OverlapSplitKReduce),
+            6 => Ok(Self::RoutesOnly),
+            7 => Ok(Self::RouteRecord),
+            other => Err(Error::new(format!("unknown router_overlap phase {other}"))),
+        }
+    }
+}
 
 /// Native Blackwell `sm_100a` non-TMEM PDL MoE router module.
 const ROUTER_OVERLAP_SM100: Source = Source::Cuda {
@@ -31,44 +70,82 @@ pub fn router_scratch() -> (Tensor, Tensor) {
     )
 }
 
-operator! {
-    /// Overlapped non-TMEM MoE router: computes FP32 `logits = x · weightᵀ`, selects top-k experts
-    /// (`sqrt(softplus(logit)) + bias` with lowest-index tie-break) into `routes` `[tokens, 2·top]`
-    /// I32, and builds the deterministic `Grouping` tile layout in `aligned`.
-    ///
-    /// `phase` selects the native entry action on the forward's stream:
-    /// - `2`: `gate + route + align` (using 2D-TMA `tcgen05` `W128xX32` split-K `gate` when
-    ///   `tokens > 32`);
-    /// - `6`: phase `2` writing `routes` alone, for a consumer that groups the rows itself (the
-    ///   kernels that cannot skip the tile layout still write it into `aligned`);
-    /// - `7`: phase `2` at 1-8 tokens of hidden 5120 over 128 or 384 experts whose one-cluster
-    ///   top-k also writes the 8-row routed chain's route record into `aligned`
-    ///   ([`routed_record_len`](super::routed_record_len) words), which
-    ///   [`RoutedExperts`](super::RoutedExperts) then takes as its bound `record`;
-    /// - `4`: the 2D-TMA `tcgen05` (`W128xX32`) split-K BF16->FP32 `gate` alone, whose partials
-    ///   the reduce [`start_router`] starts with `phase = 5` reads.
-    ///
-    /// [`start_router`] starts phases `0` (`gate + route + align`), `3` (`route + align` over
-    /// precomputed FP32 `logits`) and `5` (the 1-launch `route_align_sk` reduce of a `phase = 4`
-    /// gate) beside the forward.
-    RouterOverlap, RouterOverlapArgs = "router_overlap" {
-        x: read,
-        weight: read,
-        bias: read,
-        logits: write,
-        routes: write,
-        aligned: write,
-        partials: write,
-        counters: write,
-        first: integer,
-        held: integer,
-        scale: float,
-        phase: integer,
+/// Overlapped non-TMEM MoE router: computes FP32 `logits = x · weightᵀ`, selects top-k experts
+/// (`sqrt(softplus(logit)) + bias` with lowest-index tie-break) into `routes` `[tokens, 2·top]`
+/// I32, and builds the deterministic `Grouping` tile layout in `aligned`.
+pub struct RouterOverlap;
+
+/// The arguments of [`RouterOverlap`].
+pub struct RouterOverlapArgs<'a> {
+    pub x: &'a Tensor,
+    pub weight: &'a Tensor,
+    pub bias: &'a Tensor,
+    pub logits: &'a mut Tensor,
+    pub routes: &'a mut Tensor,
+    pub aligned: &'a mut Tensor,
+    pub partials: &'a mut Tensor,
+    pub counters: &'a mut Tensor,
+    pub first: usize,
+    pub held: usize,
+    pub scale: f32,
+    pub phase: RouterPhase,
+}
+
+impl Op for RouterOverlap {
+    const NAME: &'static str = "router_overlap";
+    type Args<'a> = RouterOverlapArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut RouterOverlapArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.x),
+            Arg::Read(arguments.weight),
+            Arg::Read(arguments.bias),
+            Arg::Write(arguments.logits),
+            Arg::Write(arguments.routes),
+            Arg::Write(arguments.aligned),
+            Arg::Write(arguments.partials),
+            Arg::Write(arguments.counters),
+            Arg::from(arguments.first),
+            Arg::from(arguments.held),
+            Arg::from(arguments.scale),
+            Arg::from(arguments.phase as usize),
+        ]
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<RouterOverlapArgs<'a>> {
+        let [
+            x,
+            weight,
+            bias,
+            logits,
+            routes,
+            aligned,
+            partials,
+            counters,
+            first,
+            held,
+            scale,
+            phase,
+        ] = listed(Self::NAME, arguments)?;
+        Ok(RouterOverlapArgs {
+            x: x.read()?,
+            weight: weight.read()?,
+            bias: bias.read()?,
+            logits: logits.write()?,
+            routes: routes.write()?,
+            aligned: aligned.write()?,
+            partials: partials.write()?,
+            counters: counters.write()?,
+            first: first.integer()?,
+            held: held.integer()?,
+            scale: scale.float()?,
+            phase: RouterPhase::from_raw(phase.integer()?)?,
+        })
     }
 }
 
 /// The call of `phase` over `a`.
-fn router_call(a: RouterOverlapArgs<'_>, phase: usize) -> Option<Vec<Arg<'_>>> {
+fn router_call(a: RouterOverlapArgs<'_>, phase: RouterPhase) -> Option<Vec<Arg<'_>>> {
     let tokens = a.x.len();
     let hidden = a.x.width();
     let experts = a.weight.len();
@@ -95,7 +172,7 @@ fn router_call(a: RouterOverlapArgs<'_>, phase: usize) -> Option<Vec<Arg<'_>>> {
         Arg::from(grouping.capacity),
         Arg::from(grouping.tiles),
         Arg::from(grouping.tile),
-        Arg::from(phase),
+        Arg::from(phase as usize),
         Arg::from(a.scale),
     ])
 }

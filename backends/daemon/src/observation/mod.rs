@@ -25,7 +25,7 @@ mod tests;
 
 use std::fmt;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use serde::Serialize;
 
@@ -325,6 +325,11 @@ impl Store {
     #[cfg(test)]
     pub(crate) fn fine_width(&self) -> i64 {
         self.core.fine_width()
+    }
+
+    /// The width of the fine buckets as a [`Duration`].
+    pub(crate) fn fine_width_duration(&self) -> Duration {
+        Duration::from_nanos(u64::try_from(self.core.fine_width()).unwrap_or(1_000_000_000))
     }
 
     /// The fine buckets of every series lying within `[from, to)` (nanoseconds since Unix epoch).

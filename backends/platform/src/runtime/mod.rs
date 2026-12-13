@@ -302,7 +302,9 @@ pub(super) fn split_background_peer_slices<A: Access>(
                     let src_extent = ((rows - 1) as u64)
                         .checked_mul(op.source_pitch as u64)
                         .and_then(|v| v.checked_add(op.width as u64))
-                        .ok_or_else(|| Error::invalid("peer 3D row slice source extent overflow"))?;
+                        .ok_or_else(|| {
+                            Error::invalid("peer 3D row slice source extent overflow")
+                        })?;
                     let dst_extent = ((rows - 1) as u64)
                         .checked_mul(op.destination_pitch as u64)
                         .and_then(|v| v.checked_add(op.width as u64))
@@ -333,7 +335,9 @@ pub(super) fn split_background_peer_slices<A: Access>(
                     .ok_or_else(|| Error::invalid("peer 3D chunk destination offset overflow"))?;
                 let src_extent = ((layers - 1) as u64)
                     .checked_mul(src_layer_bytes)
-                    .and_then(|v| v.checked_add(((op.height - 1) as u64) * (op.source_pitch as u64)))
+                    .and_then(|v| {
+                        v.checked_add(((op.height - 1) as u64) * (op.source_pitch as u64))
+                    })
                     .and_then(|v| v.checked_add(op.width as u64))
                     .ok_or_else(|| Error::invalid("peer 3D chunk source extent overflow"))?;
                 let dst_extent = ((layers - 1) as u64)
@@ -647,7 +651,7 @@ pub struct RuntimeConfig {
     /// Physical devices managed by this resident runtime.
     pub devices: Vec<DeviceId>,
     /// Optional fixed coarse slab size override; `None` derives the smallest power-of-two
-    /// multiple of VMM granularity keeping total slabs per device `<= libc::FD_SETSIZE`.
+    /// multiple of VMM granularity keeping total slabs per device `<= RLIMIT_NOFILE`.
     pub slab_bytes: Option<usize>,
     /// Optional per-device cold-start preallocation byte targets.
     pub preallocate_bytes: Vec<(DeviceId, usize)>,
@@ -697,8 +701,8 @@ pub trait DeviceRuntime: Send + Sync {
 
 /// Opens a [`DeviceRuntime`] for `kind` using `config`.
 ///
-/// `DeviceKind::Cpu` and `DeviceKind::Meta` open a non-recording host stub so production CPU/Meta
-/// processes never accumulate unbounded copy logs in memory.
+/// `DeviceKind::Cpu` and `DeviceKind::Meta` open a pure production [`HostRuntime`] without any
+/// test-only fault injection or copy-recording state.
 pub fn open_runtime(
     background: &Background,
     kind: DeviceKind,
@@ -707,7 +711,7 @@ pub fn open_runtime(
     match kind {
         DeviceKind::Cuda => Ok(Arc::new(CudaRuntime::open(background, config)?)),
         DeviceKind::Cpu | DeviceKind::Meta => {
-            Ok(Arc::new(MockRuntime::open_host(background, kind, config)?))
+            Ok(Arc::new(HostRuntime::open(background, kind, config)?))
         }
     }
 }
@@ -724,17 +728,95 @@ pub fn open_runtime_deferred(
     match kind {
         DeviceKind::Cuda => Ok(Arc::new(CudaRuntime::open_deferred(config)?)),
         DeviceKind::Cpu | DeviceKind::Meta => {
-            Ok(Arc::new(MockRuntime::open_host(background, kind, config)?))
+            Ok(Arc::new(HostRuntime::open(background, kind, config)?))
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Pure-CPU in-memory runtime (`MockRuntime`, backing `Cpu` / `Meta` and tests)
+// Production pure-CPU / Meta host runtime (`HostRuntime`)
 // ---------------------------------------------------------------------------
 
-/// Pure-CPU [`DeviceRuntime`] backing `DeviceKind::Cpu`, `DeviceKind::Meta`, and deterministic
-/// sticky-fault unit tests.
+/// Production pure-CPU [`DeviceRuntime`] backing `DeviceKind::Cpu` and `DeviceKind::Meta`.
+///
+/// Carries no test-only fault injection, reset tracking, or copy-recording state.
+pub struct HostRuntime {
+    kind: DeviceKind,
+    devices: Vec<DeviceId>,
+    total_memory: u64,
+    granularity: usize,
+    slabs: SlabPool,
+    copies: CopyEngine,
+}
+
+impl HostRuntime {
+    fn open(background: &Background, kind: DeviceKind, config: &RuntimeConfig) -> Result<Self> {
+        let total_memory = crate::host::available_memory()
+            .map_err(|error| Error::invalid(format!("reading host available memory: {error}")))?;
+        let granularity = crate::host::page_size();
+        let slabs = SlabPool::simulated(granularity, total_memory, config.slab_bytes);
+        for &(device, target_bytes) in &config.preallocate_bytes {
+            slabs.preallocate(background, device, target_bytes)?;
+        }
+        Ok(Self {
+            kind,
+            devices: config.devices.clone(),
+            total_memory,
+            granularity,
+            slabs,
+            copies: CopyEngine::simulated(false),
+        })
+    }
+}
+
+impl DeviceRuntime for HostRuntime {
+    fn kind(&self) -> DeviceKind {
+        self.kind
+    }
+
+    fn devices(&self) -> &[DeviceId] {
+        &self.devices
+    }
+
+    fn health(&self) -> DeviceHealth {
+        DeviceHealth::Healthy
+    }
+
+    fn total_memory(&self, _device: DeviceId) -> Result<u64> {
+        Ok(self.total_memory)
+    }
+
+    fn granularity(&self, _background: &Background, _device: DeviceId) -> Result<usize> {
+        Ok(self.granularity)
+    }
+
+    fn slab_pool(&self) -> &SlabPool {
+        &self.slabs
+    }
+
+    fn copy_engine(&self) -> &CopyEngine {
+        &self.copies
+    }
+
+    fn shutdown(&self, _background: &Background) -> Result<()> {
+        self.slabs.clear();
+        Ok(())
+    }
+
+    unsafe fn reset_devices_on_exit(&self, background: &Background) -> Result<Vec<DeviceId>> {
+        let _ = self.shutdown(background);
+        Ok(self.devices.clone())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test double runtime (`MockRuntime`, for deterministic unit/integration tests)
+// ---------------------------------------------------------------------------
+
+/// Test-double [`DeviceRuntime`] with deterministic copy recording and synthetic fault injection.
+///
+/// Never instantiated on production [`open_runtime`] / [`open_runtime_deferred`] paths (which use
+/// [`HostRuntime`] for `Cpu` / `Meta`).
 pub struct MockRuntime {
     kind: DeviceKind,
     devices: Vec<DeviceId>,
@@ -752,14 +834,7 @@ impl MockRuntime {
     pub fn open(background: &Background, kind: DeviceKind, config: &RuntimeConfig) -> Result<Self> {
         let total = crate::host::available_memory()
             .map_err(|error| Error::invalid(format!("reading host available memory: {error}")))?;
-        Self::open_inner(
-            background,
-            kind,
-            config,
-            total,
-            crate::host::page_size(),
-            true,
-        )
+        Self::open_inner(background, kind, config, total, crate::host::page_size())
     }
 
     /// Opens a recording pure-CPU runtime with explicit simulated `total_memory` and `granularity`.
@@ -770,26 +845,7 @@ impl MockRuntime {
         total_memory: u64,
         granularity: usize,
     ) -> Result<Self> {
-        Self::open_inner(background, kind, config, total_memory, granularity, true)
-    }
-
-    /// Opens a non-recording pure-CPU host stub for production `DeviceKind::Cpu` / `Meta` paths so
-    /// copy submissions never accumulate in memory.
-    fn open_host(
-        background: &Background,
-        kind: DeviceKind,
-        config: &RuntimeConfig,
-    ) -> Result<Self> {
-        let total = crate::host::available_memory()
-            .map_err(|error| Error::invalid(format!("reading host available memory: {error}")))?;
-        Self::open_inner(
-            background,
-            kind,
-            config,
-            total,
-            crate::host::page_size(),
-            false,
-        )
+        Self::open_inner(background, kind, config, total_memory, granularity)
     }
 
     fn open_inner(
@@ -798,7 +854,6 @@ impl MockRuntime {
         config: &RuntimeConfig,
         total_memory: u64,
         granularity: usize,
-        record_ops: bool,
     ) -> Result<Self> {
         let slabs = SlabPool::simulated(granularity, total_memory, config.slab_bytes);
         for &(device, target_bytes) in &config.preallocate_bytes {
@@ -810,7 +865,7 @@ impl MockRuntime {
             total_memory,
             granularity,
             slabs,
-            copies: CopyEngine::simulated(record_ops),
+            copies: CopyEngine::simulated(true),
             fault: Mutex::new(None),
             reset_called: AtomicBool::new(false),
         })
@@ -886,10 +941,10 @@ mod tests {
         crate::background::run(crate::Admission::Immediate, |background| {
             let mib = 1usize << 20;
             let gib = 1u64 << 30;
-            let fd_bound = libc::FD_SETSIZE as u64;
+            let synthetic_bound = 1024u128;
 
-            // Unconfigured sizes derive the minimal power-of-two multiple of `granularity` satisfying
-            // `total_device_bytes.div_ceil(slab) <= libc::FD_SETSIZE` across all device capacities.
+            // Deterministic FD-bound derivation: minimal power-of-two multiple of `granularity`
+            // keeping `total_device_bytes.div_ceil(slab) <= fd_bound`.
             let cases: &[(usize, u64, usize)] = &[
                 (2 * mib, 192 * gib, 256 * mib),
                 (2 * mib, 180 * gib, 256 * mib),
@@ -903,36 +958,61 @@ mod tests {
                 (3 * mib, 128 * gib, 192 * mib),
             ];
             for &(granularity, total, expected) in cases {
-                let slab = align_slab_bytes(granularity, total, None).expect("derived slab");
+                let slab = slab::align_slab_bytes_for_fd_bound(granularity, total, synthetic_bound)
+                    .expect("derived slab");
                 assert_eq!(slab, expected, "granularity={granularity} total={total}");
                 assert!(slab >= granularity && slab.is_multiple_of(granularity));
                 assert!((slab / granularity).is_power_of_two());
                 assert!(
-                    total.div_ceil(slab as u64) <= fd_bound,
-                    "handles exceed FD_SETSIZE for granularity={granularity} total={total}: slab={slab}"
+                    u128::from(total).div_ceil(slab as u128) <= synthetic_bound,
+                    "handles exceed fd_bound for granularity={granularity} total={total}: slab={slab}"
                 );
                 if slab > granularity {
                     assert!(
-                        total.div_ceil((slab / 2) as u64) > fd_bound,
+                        u128::from(total).div_ceil((slab / 2) as u128) > synthetic_bound,
                         "derived slab={slab} is not minimal for granularity={granularity} total={total}"
                     );
                 }
+            }
+
+            // Tighter process limits (below `FD_SETSIZE`) scale slabs up to avoid `EMFILE`.
+            assert_eq!(
+                slab::align_slab_bytes_for_fd_bound(2 * mib, 192 * gib, 256)
+                    .expect("tight fd bound"),
+                1024 * mib
+            );
+
+            // Live `align_slab_bytes` bounds by `min(RLIMIT_NOFILE, FD_SETSIZE)` so containers
+            // with high `ulimit -n` still derive coarse 256 MiB slabs on 180–192 GiB GPUs.
+            let live_fd_bound = slab::effective_fd_bound().expect("query effective fd bound");
+            let posix_baseline = slab::posix_fd_baseline().expect("posix fd baseline");
+            assert!(live_fd_bound <= posix_baseline);
+            let live_slab = align_slab_bytes(2 * mib, 192 * gib, None).expect("live derived slab");
+            assert!(live_slab >= 2 * mib && live_slab.is_multiple_of(2 * mib));
+            assert!((live_slab / (2 * mib)).is_power_of_two());
+            assert!(u128::from(192 * gib).div_ceil(live_slab as u128) <= live_fd_bound);
+            if slab::process_fd_limit().expect("query RLIMIT_NOFILE") >= posix_baseline {
+                assert_eq!(live_slab, 256 * mib);
+                assert_eq!(
+                    align_slab_bytes(2 * mib, 180 * gib, None).expect("180 GiB derived slab"),
+                    256 * mib
+                );
             }
 
             // Extreme capacity (`u64::MAX`) uses checked u128 math without overflow or panic.
             let extreme = align_slab_bytes(2 * mib, u64::MAX, None).expect("u64::MAX capacity");
             assert!(extreme.is_multiple_of(2 * mib));
             assert!((extreme / (2 * mib)).is_power_of_two());
-            assert!(u64::MAX.div_ceil(extreme as u64) <= fd_bound);
+            assert!(u128::from(u64::MAX).div_ceil(extreme as u128) <= live_fd_bound);
 
             // Explicit positive multiples of granularity are accepted verbatim regardless of capacity.
             assert_eq!(
-                align_slab_bytes(2 * mib, 192 * gib, Some(16 * mib)).ok(),
-                Some(16 * mib)
+                align_slab_bytes(2 * mib, 192 * gib, Some(16 * mib)).expect("16 MiB"),
+                16 * mib
             );
             assert_eq!(
-                align_slab_bytes(2 * mib, 192 * gib, Some(64 * mib)).ok(),
-                Some(64 * mib)
+                align_slab_bytes(2 * mib, 192 * gib, Some(64 * mib)).expect("64 MiB"),
+                64 * mib
             );
             // Misaligned, zero, or zero-granularity inputs are refused.
             assert!(align_slab_bytes(2 * mib, 192 * gib, Some(3 * mib)).is_err());
@@ -940,12 +1020,8 @@ mod tests {
             assert!(align_slab_bytes(0, 192 * gib, None).is_err());
 
             // `MockRuntime` passes its registered capacity into `SlabPool::slab_bytes(device)`.
-            for &(total, expected) in &[
-                (192 * gib, 256 * mib),
-                (80 * gib, 128 * mib),
-                (24 * gib, 32 * mib),
-                (gib, 2 * mib),
-            ] {
+            for total in [192 * gib, 80 * gib, 24 * gib, gib] {
+                let expected = align_slab_bytes(2 * mib, total, None).expect("expected slab");
                 let config = RuntimeConfig {
                     devices: vec![DeviceId(0)],
                     slab_bytes: None,
@@ -960,8 +1036,10 @@ mod tests {
                 )
                 .expect("open mock runtime");
                 assert_eq!(
-                    rt.slab_pool().slab_bytes(background, DeviceId(0)).ok(),
-                    Some(expected)
+                    rt.slab_pool()
+                        .slab_bytes(background, DeviceId(0))
+                        .expect("slab_bytes"),
+                    expected
                 );
             }
         })
@@ -986,14 +1064,10 @@ mod tests {
                 64 << 30,
                 2 * mib,
             )
-            .ok();
-            assert!(rt.is_some());
-            let Some(rt) = rt else {
-                return;
-            };
+            .expect("open mock runtime");
 
             let pool = rt.slab_pool();
-            assert_eq!(pool.slab_bytes(background, dev0).ok(), Some(slab));
+            assert_eq!(pool.slab_bytes(background, dev0).expect("slab_bytes"), slab);
             let cold = pool.stats(dev0);
             assert_eq!(cold.total_slabs, 4);
             assert_eq!(cold.free_slabs, 4);
@@ -1002,11 +1076,10 @@ mod tests {
             assert_eq!(cold.driver_allocs, 4);
             assert_eq!(cold.driver_releases, 0);
 
-            // Epoch 1 acquires 3 coarse slabs (384 MiB) from preallocated free list -> 0 new allocs.
-            let e1_lease = match pool.acquire_slabs(background, EpochId(1), dev0, 3) {
-                Ok(lease) => lease,
-                Err(_) => return,
-            };
+            // Epoch 1 acquires 3 coarse slabs from preallocated free list -> 0 new allocs.
+            let e1_lease = pool
+                .acquire_slabs(background, EpochId(1), dev0, 3)
+                .expect("acquire epoch 1 slabs");
             assert_eq!(e1_lease.len(), 3);
             assert_eq!(pool.epoch_bytes(EpochId(1), dev0), (3 * slab) as u64);
             assert_eq!(pool.stats(dev0).driver_allocs, 4);
@@ -1017,28 +1090,25 @@ mod tests {
             drop(e1_lease);
             assert_eq!(pool.epoch_bytes(EpochId(1), dev0), 0);
 
-            let e2_lease = match pool.acquire_slabs(background, EpochId(2), dev0, 4) {
-                Ok(lease) => lease,
-                Err(_) => return,
-            };
+            let e2_lease = pool
+                .acquire_slabs(background, EpochId(2), dev0, 4)
+                .expect("acquire epoch 2 slabs");
             assert_eq!(pool.epoch_bytes(EpochId(2), dev0), (4 * slab) as u64);
             assert_eq!(pool.stats(dev0).driver_allocs, 4);
             assert_eq!(pool.stats(dev0).driver_releases, 0);
             assert_eq!(pool.stats(dev0).free_slabs, 0);
 
-            // Exact-size 16 MiB bucket (for smaller unsegmented state planes) works alongside coarse
-            // 128 MiB slabs with zero cross-bucket contamination and zero driver allocs on reuse.
-            let seg_e1 = match pool.acquire_sized(background, EpochId(1), dev0, 16 * mib, 2) {
-                Ok(lease) => lease,
-                Err(_) => return,
-            };
+            // Exact-size 16 MiB bucket works alongside coarse slabs with zero cross-bucket
+            // contamination and zero driver allocs on reuse.
+            let seg_e1 = pool
+                .acquire_sized(background, EpochId(1), dev0, 16 * mib, 2)
+                .expect("acquire epoch 1 sized");
             assert_eq!(pool.epoch_bytes(EpochId(1), dev0), (2 * 16 * mib) as u64);
             drop(seg_e1);
             let allocs_before_e3 = pool.stats(dev0).driver_allocs;
-            let seg_e3 = match pool.acquire_sized(background, EpochId(3), dev0, 16 * mib, 2) {
-                Ok(lease) => lease,
-                Err(_) => return,
-            };
+            let seg_e3 = pool
+                .acquire_sized(background, EpochId(3), dev0, 16 * mib, 2)
+                .expect("acquire epoch 3 sized");
             assert_eq!(pool.stats(dev0).driver_allocs, allocs_before_e3);
             assert_eq!(pool.epoch_bytes(EpochId(3), dev0), (2 * 16 * mib) as u64);
 
@@ -1054,7 +1124,7 @@ mod tests {
             assert_eq!(after_retire.driver_releases, 0);
 
             // Final runtime shutdown releases all resident slabs.
-            assert!(rt.shutdown(background).is_ok());
+            rt.shutdown(background).expect("shutdown runtime");
             assert_eq!(pool.stats(dev0).driver_releases, 6);
             assert_eq!(pool.stats(dev0).total_physical_bytes, 0);
         })
@@ -1069,11 +1139,8 @@ mod tests {
     #[test]
     fn copy_engine_submits_same_device_and_cross_device_p2p_ops() {
         crate::background::run(crate::Admission::Immediate, |background| {
-            let rt = match MockRuntime::open(background, DeviceKind::Cpu, &RuntimeConfig::default())
-            {
-                Ok(rt) => rt,
-                Err(_) => return,
-            };
+            let rt = MockRuntime::open(background, DeviceKind::Cpu, &RuntimeConfig::default())
+                .expect("open mock runtime");
             let engine = rt.copy_engine();
             let owner_a = Arc::new(());
             let owner_b = Arc::new(());
@@ -1098,12 +1165,11 @@ mod tests {
                     .expect("peer linear pitched"),
                 ),
             ];
-            let mut op_ticket = match engine.submit_background(background, &ops) {
-                Ok(t) => t,
-                Err(_) => return,
-            };
-            assert_eq!(op_ticket.is_complete().ok(), Some(true));
-            assert!(op_ticket.wait().is_ok());
+            let mut op_ticket = engine
+                .submit_background(background, &ops)
+                .expect("submit copy ops");
+            assert!(op_ticket.is_complete().expect("poll ticket"));
+            op_ticket.wait().expect("wait ticket");
 
             let stats = engine.stats();
             assert_eq!(stats.batches_submitted, 1);
@@ -1315,9 +1381,9 @@ mod tests {
                 preallocate_bytes: Vec::new(),
             };
             let owner = Arc::new(());
-            // Production `Cpu` / `Meta` host stubs do not retain submitted copy descriptors in memory.
-            let host_stub = MockRuntime::open_host(background, DeviceKind::Cpu, &config)
-                .expect("open host stub");
+            // Production `Cpu` / `Meta` host runtime does not retain submitted copy descriptors.
+            let host_rt =
+                open_runtime(background, DeviceKind::Cpu, &config).expect("open host runtime");
             let op = [(
                 DeviceId(0),
                 DeviceId(0),
@@ -1327,15 +1393,12 @@ mod tests {
                 )
                 .unwrap(),
             )];
-            let ticket = host_stub
-                .copy_engine()
-                .submit_critical(&op)
-                .expect("submit");
+            let ticket = host_rt.copy_engine().submit_critical(&op).expect("submit");
             assert!(ticket.wait().is_ok());
-            assert_eq!(host_stub.copy_engine().stats().ops_submitted, 1);
+            assert_eq!(host_rt.copy_engine().stats().ops_submitted, 1);
             assert!(
-                host_stub.recorded_copies().is_empty(),
-                "production host stub must not retain unbounded copy logs"
+                host_rt.copy_engine().recorded_copies().is_empty(),
+                "production HostRuntime must not retain unbounded copy logs"
             );
 
             let meta =
@@ -1453,11 +1516,11 @@ mod tests {
         let len = 16 * 1024usize;
 
         // Register real `PermissionMap` regions (RO source + RO kernel VA + RW write alias).
-        let _src_region =
+        let src_region =
             Region::map(DeviceId(0), src_addr, len, RegionAccess::ReadOnly).expect("map src RO");
-        let _dst_ro_region =
+        let dst_ro_region =
             Region::map(DeviceId(1), dst_ro_addr, len, RegionAccess::ReadOnly).expect("map dst RO");
-        let _dst_rw_region = Region::map(DeviceId(1), dst_rw_addr, len, RegionAccess::ReadWrite)
+        let dst_rw_region = Region::map(DeviceId(1), dst_rw_addr, len, RegionAccess::ReadWrite)
             .expect("map dst RW");
 
         let src_owner = Arc::new(());
@@ -1585,9 +1648,9 @@ mod tests {
         let seg_a_addr = 0x7000_0000u64;
         let seg_len = 4096usize;
         let seg_b_addr = seg_a_addr + seg_len as u64;
-        let _seg_a =
+        let seg_a =
             Region::map(DeviceId(1), seg_a_addr, seg_len, RegionAccess::ReadWrite).expect("seg A");
-        let _seg_b =
+        let seg_b =
             Region::map(DeviceId(1), seg_b_addr, seg_len, RegionAccess::ReadOnly).expect("seg B");
         let shared_owner = Arc::new(());
         // SAFETY: synthetic pure-CPU ranges mapped in `PermissionMap` above; never dereferenced.
@@ -1706,6 +1769,16 @@ mod tests {
         // Observe stream completion before leases drop so `DeviceLedger` sees valid return order.
         let point = crate::trace::try_record(stream_raw).expect("record stream point");
         crate::trace::try_observe(point).expect("observe stream point");
+
+        drop(seg_b_lease);
+        drop(seg_a_lease);
+        drop(dst_rw_base);
+        drop(src_base);
+        seg_b.retire_and_unmap().expect("unmap seg B");
+        seg_a.retire_and_unmap().expect("unmap seg A");
+        dst_rw_region.retire_and_unmap().expect("unmap dst RW");
+        dst_ro_region.retire_and_unmap().expect("unmap dst RO");
+        src_region.retire_and_unmap().expect("unmap src RO");
     }
 
     #[test]

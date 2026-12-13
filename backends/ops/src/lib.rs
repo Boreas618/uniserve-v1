@@ -26,6 +26,7 @@ pub mod plan;
 pub mod selection;
 mod sequence;
 mod sources;
+mod tls_stack;
 
 pub mod allocator {
     pub use crate::base::{ALIGNMENT, Allocator};
@@ -64,8 +65,8 @@ pub use base::{Allocator, Error, Profiler, Result};
 pub use batch::{ContentBatch, ExpertExchange, ForwardBatch, NO_PAGE, NO_SLOT, spans};
 pub use comparison::{Compared, Comparison};
 pub use context::{
-    Context, ContextGuard, Generation, Group, InputCopy, LaunchRecord, Member, ScopeGuard,
-    SourceScope, capture, clone_templates, current_scope, instantiate, retarget,
+    Context, ContextGuard, Generation, Group, InputCopy, LaunchKey, LaunchRecord, Member,
+    ScopeGuard, SourceScope, capture, clone_templates, current_scope, instantiate, retarget,
 };
 pub use dispatch::{LOAD_ENTRY, begin_call, call, end_call, recording};
 pub use kernel::{

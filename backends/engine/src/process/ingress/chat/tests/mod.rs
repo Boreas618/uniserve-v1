@@ -388,7 +388,7 @@ fn checkpoint_generation_config_defaults_and_bool_prompt_logprobs() {
         panic!("expected Action::Generate");
     };
     let lowered = engine
-        .lower(&modules(), generate, RequestId(1), 0, None, 20)
+        .lower_with_extras(&modules(), generate, &[], (RequestId(1), 0), (None, 20))
         .unwrap()
         .remove(0);
     assert_eq!(lowered.generation.sampling.temperature, 0.6);
@@ -953,7 +953,7 @@ fn a_typed_generation_lowers_without_a_protocol_schema() {
     );
 
     let choices = engine
-        .lower(&modules(), &generate, RequestId(1), 0, None, 20)
+        .lower_with_extras(&modules(), &generate, &[], (RequestId(1), 0), (None, 20))
         .unwrap();
     assert_eq!(choices.len(), 4);
     assert_eq!(choices[0].generation.prompt_token_ids, vec![5, 6, 7]);
@@ -986,13 +986,12 @@ fn a_typed_generation_lowers_without_a_protocol_schema() {
 
     let refused = |params: Params, prompt: RequestPrompt| {
         engine
-            .lower(
+            .lower_with_extras(
                 &modules(),
                 &Generate::new(vec![prompt], params),
-                RequestId(2),
-                0,
-                None,
-                20,
+                &[],
+                (RequestId(2), 0),
+                (None, 20),
             )
             .err()
             .expect("a refusal")
@@ -1007,7 +1006,7 @@ fn a_typed_generation_lowers_without_a_protocol_schema() {
     );
     assert_eq!(past_room.param.as_deref(), Some("max_tokens"));
     let room = engine
-        .lower(
+        .lower_with_extras(
             &modules(),
             &Generate::new(
                 vec![tokens.clone()],
@@ -1016,10 +1015,9 @@ fn a_typed_generation_lowers_without_a_protocol_schema() {
                     ..params.clone()
                 },
             ),
-            RequestId(3),
-            0,
-            None,
-            20,
+            &[],
+            (RequestId(3), 0),
+            (None, 20),
         )
         .unwrap();
     assert_eq!(room[0].generation.max_und_tokens, 61);
@@ -1120,7 +1118,13 @@ fn lower_posted(
     let Some(hlse::request::Action::Generate(generate)) = request.action() else {
         panic!("expected Action::Generate from {path}");
     };
-    engine.lower(&modules(), generate, request_id, 0, limits, max_logprobs)
+    engine.lower_with_extras(
+        &modules(),
+        generate,
+        &[],
+        (request_id, 0),
+        (limits, max_logprobs),
+    )
 }
 
 /// The choice `engine` lowers the chat completion request `body` into.

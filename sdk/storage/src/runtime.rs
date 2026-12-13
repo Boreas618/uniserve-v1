@@ -159,11 +159,13 @@ pub const fn transport_code(transport: hlse::kv::Transport) -> TransportCode {
     }
 }
 
-/// Maps a wire [`TransportCode`] back to its [`hlse::kv::Transport`].
-pub const fn transport_from_code(code: TransportCode) -> hlse::kv::Transport {
+/// Maps a wire [`TransportCode`] back to its [`hlse::kv::Transport`], returning `None` for
+/// unknown codes so decoders refuse corrupt or unsupported values explicitly.
+pub const fn transport_from_code(code: TransportCode) -> Option<hlse::kv::Transport> {
     match code.0 {
-        0 => hlse::kv::Transport::Nixl,
-        _ => hlse::kv::Transport::Mooncake,
+        0 => Some(hlse::kv::Transport::Nixl),
+        1 => Some(hlse::kv::Transport::Mooncake),
+        _ => None,
     }
 }
 

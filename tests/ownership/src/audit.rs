@@ -1,13 +1,10 @@
-//! Defects of the HLSE core audit that the rules make unwritable, in whole or in the part an
-//! interface of the core types.
+//! Core ownership violations that `hlse_core`'s types make unwritable, in whole or in the
+//! permit-bearing part of the contract.
 //!
-//! Each item is one finding, numbered as the audit numbers it; its doctests are the defect,
-//! which does not compile, and the same code without the defect, which compiles and runs. Where
-//! the defect's own act still compiles (its outcome then rests on the trusted base, or waits for
-//! the interface to reach the serving path), the item says so and shows that code as well.
+//! Each module is named for the violation it prevents; its doctests show the invalid code
+//! failing to compile alongside valid code that compiles and runs.
 
-/// Finding 1: the engine advanced its requests' progress and launched a step before the core's
-/// scheduler refused it.
+/// Launching a step that the core scheduler refused.
 ///
 /// In the serving machine ([`Serving`]) a batch reaches a group's ranks only as a [`Launch`],
 /// which the machine makes once its scheduler accepted the step and the pool placed every
@@ -49,11 +46,10 @@
 ///
 /// [`Serving`]: hlse_core::serving::Serving
 /// [`Launch`]: hlse_core::serving::Launch
-pub mod u01 {}
+pub mod forged_launch {}
 
-/// Finding 12: the daemon consumed the received bytes of a commit the `Connections` machine
-/// refused, and started the response stream for them, so the client received a response body
-/// without its head and the request ran twice.
+/// Consuming received bytes of a connection commit that `Connections` refused, or reusing
+/// handler bytes after reporting commit.
 ///
 /// Acting on committed request bytes takes a [`Delivered`], which only the machine constructs
 /// and only for a commit it accepted. Starting a response for bytes the machine did not commit
@@ -128,11 +124,10 @@ pub mod u01 {}
 /// ```
 ///
 /// [`Delivered`]: hlse_core::connections::Delivered
-pub mod u12 {}
+pub mod uncommitted_connection_bytes {}
 
-/// Finding 7: positions whose step failed or was discarded were published as a shared prefix.
-/// The same act publishes a recurrent-state snapshot under a boundary its content does not
-/// match (finding 8; KVGuard B15 and B22).
+/// Publishing positions whose step failed or was discarded as a shared prefix or recurrent
+/// snapshot.
 ///
 /// In the serving machine a block is published only as a [`Publish`], which the machine makes
 /// when a launched step's end commits the block, under the key the context layer computed from
@@ -164,10 +159,10 @@ pub mod u12 {}
 /// commits prefix blocks only from the [`Publish`] permits it emits.
 ///
 /// [`Publish`]: hlse_core::serving::Publish
-pub mod u07 {}
+pub mod uncommitted_prefix_publish {}
 
-/// Finding 13: the daemon reported a relaunch under the previous instance's number when nothing
-/// started.
+/// Forging an updater relaunch completion without consuming a `Relaunch` effect from the
+/// machine.
 ///
 /// Every end of an effect the updater asked for is made by consuming the effect, so a report the
 /// updater did not ask for does not compile (E0451):
@@ -195,9 +190,9 @@ pub mod u07 {}
 /// ```
 ///
 /// [`Relaunch`]: hlse_core::updater::Relaunch
-pub mod u13 {}
+pub mod forged_relaunch_done {}
 
-/// Finding 14: host programs were swapped on a replica outside the update machine.
+/// Swapping host programs on a replica without a `Program` effect issued by the updater.
 ///
 /// A replica's engine takes a program only as a [`Program`] the updater asked for, whose end is
 /// reported by consuming it; a swap the updater did not ask for does not compile (E0451):
@@ -232,10 +227,9 @@ pub mod u13 {}
 /// updater asked for.
 ///
 /// [`Program`]: hlse_core::updater::Program
-pub mod u14 {}
+pub mod unrequested_program_swap {}
 
-/// Finding 15: the backend that carried out the updater's commands dropped their results, and
-/// answered every stop as done.
+/// Forging, dropping, or reporting twice the completion of an updater `Stop` command.
 ///
 /// A result the updater did not ask for does not compile (E0451), nor does one reported twice
 /// (E0382):
@@ -286,4 +280,4 @@ pub mod u14 {}
 /// ```
 ///
 /// [`Stop`]: hlse_core::updater::Stop
-pub mod u15 {}
+pub mod forged_or_replayed_stop {}

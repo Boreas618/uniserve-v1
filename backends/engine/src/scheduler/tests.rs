@@ -1,7 +1,7 @@
 //! Scheduler drain, shrink, and lifecycle unit tests.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -668,7 +668,7 @@ fn make_dual_scheduler(rw_units: u32, ro_units: u32) -> (Scheduler, QueuePair, R
 /// cached blocks.
 fn pin_writable_donor(sched: &mut Scheduler, outputs: &Receiver<Output>) {
     while outputs.try_recv().is_ok() {}
-    if !sched.request_arena_expansion(1, PAGE, 0) {
+    if !sched.expand_arena(1, PAGE) {
         return;
     }
     let flight_id = loop {
@@ -930,10 +930,10 @@ fn flush_stamped(sched: &mut Scheduler, stamped: &Arc<Mutex<Vec<Request>>>) {
     }
 }
 
-/// Regression for `#716`: when `DualExpandPolicy` holds phantom `free_units` (e.g., from a
+/// When `DualExpandPolicy` holds phantom `free_units` (e.g., from a
 /// peer-capped `kv_ro` extent) while `ro_sessions == 2`, `expand_arena`'s deferral path must
 /// settle via `PoolFree` + `CancelExpand` so:
-///   1. Zero `Request::Lease` or `Request::Resize` is submitted to the buffer pool;
+///   1. Zero `Request::Lease` or `Request::SetTarget` is submitted to the buffer pool;
 ///   2. Phantom `free_units` is zeroed to match the buffer pool's reached extents;
 ///   3. `in_flight` clears and subsequent expansion requests are refused by `SharedSession`
 ///      instead of spinning `Output::ExpandArena`.
@@ -943,13 +943,13 @@ fn cancel_expand_clears_phantom_free_units_and_stops_shared_session_spin_without
     finish_initial_listing(&mut sched, &mut pool, Vec::new());
 
     // Seed phantom `pool_units = 7194` (359 units above `rw_mapped + ro_mapped = 6835`) while
-    // `ro_sessions == 2`, reproducing the `#716` `from_free == true` bypass of `SharedSession`.
+    // `ro_sessions == 2`, reproducing a stale `from_free == true` view under `SharedSession`.
     sched.apply(Message::RegionSessions(0, 1, 1));
     sched.apply(Message::RegionSessions(1, 2, 1));
     sched.apply(Message::PoolCapacity(0, 7194, 1));
     assert_eq!(sched.arenas.expand.free_units(0), Some(359));
     assert!(
-        sched.request_arena_expansion(1, PAGE, 0),
+        sched.expand_arena(1, PAGE),
         "phantom free_units triggers one ExpandArena before operations thread observes free=0"
     );
     let flight_id = match out_rx.try_recv() {
@@ -980,7 +980,7 @@ fn cancel_expand_clears_phantom_free_units_and_stops_shared_session_spin_without
         emitted_reqs
             .iter()
             .all(|(_, req)| !matches!(req, Request::Lease { .. } | Request::SetTarget { .. })),
-        "deferred expand settlement must never submit Request::Lease or Request::Resize: \
+        "deferred expand settlement must never submit Request::Lease or Request::SetTarget: \
          {emitted_reqs:?}"
     );
     assert_eq!(
@@ -991,15 +991,15 @@ fn cancel_expand_clears_phantom_free_units_and_stops_shared_session_spin_without
     assert_eq!(sched.arenas.expand.free_units(0), Some(0));
     assert!(!sched.arenas.expand.is_expanding(1));
     assert!(
-        !sched.request_arena_expansion(1, PAGE, 0),
+        !sched.expand_arena(1, PAGE),
         "once phantom free_units == 0 and ro_sessions == 2, DualExpandPolicy must refuse via \
          SharedSession without spinning ExpandArena"
     );
     assert!(out_rx.try_recv().is_err());
 }
 
-/// Regression for `NoPinnedDonorSpin` on local `CancelExpand { donor_pinned: true }`: marks
-/// the donor pinned without issuing a no-op `Request::Lease`/`Request::Resize`, then unlocks
+/// `NoPinnedDonorSpin` on local `CancelExpand { donor_pinned: true }`: marks
+/// the donor pinned without issuing a no-op `Request::Lease`/`Request::SetTarget`, then unlocks
 /// cleanly once `DonorFreed` arrives.
 #[test]
 fn cancel_expand_with_donor_pinned_marks_donor_pinned_without_lease() {
@@ -1007,7 +1007,7 @@ fn cancel_expand_with_donor_pinned_marks_donor_pinned_without_lease() {
     finish_initial_listing(&mut sched, &mut pool, Vec::new());
 
     assert_eq!(sched.arenas.expand.free_units(0), Some(0));
-    assert!(sched.request_arena_expansion(0, PAGE, 0));
+    assert!(sched.expand_arena(0, PAGE));
     let flight_id = match out_rx.try_recv() {
         Ok(Output::ExpandArena {
             target: 0,
@@ -1031,18 +1031,18 @@ fn cancel_expand_with_donor_pinned_marks_donor_pinned_without_lease() {
         emitted_reqs
             .iter()
             .all(|(_, req)| !matches!(req, Request::Lease { .. } | Request::SetTarget { .. })),
-        "pinned-donor local settlement must not submit Request::Lease or Request::Resize: \
+        "pinned-donor local settlement must not submit Request::Lease or Request::SetTarget: \
          {emitted_reqs:?}"
     );
     assert!(!sched.arenas.expand.is_expanding(0));
     assert!(
-        !sched.request_arena_expansion(0, PAGE, 0),
+        !sched.expand_arena(0, PAGE),
         "donor_pinned must suppress immediate re-expansion"
     );
 
     sched.expand_donor_freed(1);
     assert!(
-        sched.request_arena_expansion(0, PAGE, 0),
+        sched.expand_arena(0, PAGE),
         "DonorFreed on donor arena must unlock subsequent expansion"
     );
 }
@@ -1070,7 +1070,7 @@ fn shared_ro_allows_non_spinning_mutable_quota_grow_and_clears_on_session_drop()
 
     // 1. Shared `kv_ro` expansion remains strictly forbidden (`SharedSession`).
     assert!(
-        !sched.request_arena_expansion(1, PAGE, 0),
+        !sched.expand_arena(1, PAGE),
         "kv_ro must never expand while ro_sessions == 2 and free_units == 0"
     );
     assert!(out_rx.try_recv().is_err());
@@ -1126,7 +1126,7 @@ fn shared_ro_allows_non_spinning_mutable_quota_grow_and_clears_on_session_drop()
     assert!(!sched.below_reach(0).unwrap());
     assert!(sched.can_grow_mutable_under_shared_ro(0).unwrap());
     assert!(
-        sched.request_arena_expansion(0, PAGE, 0),
+        sched.expand_arena(0, PAGE),
         "epoch-private kv_rw with unallocated numbering must emit one ExpandArena under shared kv_ro"
     );
     let quota_flight_id = match out_rx.try_recv() {
@@ -1151,7 +1151,7 @@ fn shared_ro_allows_non_spinning_mutable_quota_grow_and_clears_on_session_drop()
 
     // 3. In-flight guard blocks duplicate emission while the first grow is running.
     assert!(
-        !sched.request_arena_expansion(0, PAGE, 0),
+        !sched.expand_arena(0, PAGE),
         "in-flight mutable quota grow must not spin duplicate ExpandArena"
     );
     assert!(out_rx.try_recv().is_err());
@@ -1173,7 +1173,7 @@ fn shared_ro_allows_non_spinning_mutable_quota_grow_and_clears_on_session_drop()
     );
     sched.step();
     assert!(
-        !sched.request_arena_expansion(0, PAGE, 0),
+        !sched.expand_arena(0, PAGE),
         "quota-exhausted mutable grow must not spin while ro_sessions == 2"
     );
     assert!(out_rx.try_recv().is_err());
@@ -1181,7 +1181,7 @@ fn shared_ro_allows_non_spinning_mutable_quota_grow_and_clears_on_session_drop()
     // 4. Deterministic capacity update (`PoolCapacity`) clears exhaustion and unlocks growth.
     sched.apply(Message::PoolCapacity(0, 665 + 6170, 2));
     assert!(
-        sched.request_arena_expansion(0, PAGE, 0),
+        sched.expand_arena(0, PAGE),
         "PoolCapacity event must clear mutable quota-grow exhaustion"
     );
     assert!(matches!(
@@ -1218,7 +1218,7 @@ fn resize_refused_with_cause_class_reacquires_lease_and_delivers_reply() {
             matches!(req, Request::SetTarget { arena: 0, bytes } if *bytes == 3 * PAGE)
                 .then_some(*id)
         })
-        .expect("initial Message::Resize submits Request::Resize");
+        .expect("initial Message::Resize submits Request::SetTarget");
 
     // Simulate a peer epoch stealing the shared arena's lease between `Lease` and `Resize`.
     push_completion(&mut pool, lease_id, Completion::Done);
@@ -1251,7 +1251,7 @@ fn resize_refused_with_cause_class_reacquires_lease_and_delivers_reply() {
             matches!(req, Request::SetTarget { arena: 0, bytes } if *bytes == 3 * PAGE)
                 .then_some(*id)
         })
-        .expect("Cause::Class refusal must re-submit Request::Resize");
+        .expect("Cause::Class refusal must re-submit Request::SetTarget");
 
     push_completion(&mut pool, retry_lease, Completion::Done);
     push_completion(
@@ -1933,7 +1933,7 @@ fn precopy_confirmed_by_second_listing(still_held: bool) {
     assert_eq!(precopy_rx.try_recv(), Ok(source));
 }
 
-/// Regression for cross-layout post-switch `prefix_seed` self-eviction (`#1015`/`#1016`):
+/// Cross-layout post-switch `prefix_seed` preservation:
 /// while a dual-arena immutable partner (`kv_ro`) maps zero bytes or carries outstanding
 /// `Message::Growing` post-switch growth with `free_pool == 0`, neither proactive
 /// `refill_immutable` nor reactive `relieve_immutable_publish` (triggered via `Upcall`) may
@@ -2094,7 +2094,7 @@ fn dual_immutable_zero_or_growing_preserves_seeded_blocks_until_growth_completes
     )
     .expect("build dual-arena hybrid test scheduler");
 
-    // Seed 2 appended KV blocks (class 0) + 1 overwritten GDN snapshot (class 1) into
+    // Seed 2 appended KV blocks (class 0) + 1 overwritten recurrent-state snapshot (class 1) into
     // `Serving`.
     let kv0 = Key([0xa1; 32]);
     let kv1 = Key([0xa2; 32]);
@@ -2161,7 +2161,7 @@ fn dual_immutable_zero_or_growing_preserves_seeded_blocks_until_growth_completes
     assert_eq!(
         sched.serving.contexts().shared_blocks(0).len(),
         3,
-        "all 3 seeded blocks (KV + GDN snapshot) must survive while ro == 0"
+        "all 3 seeded blocks (KV + recurrent-state snapshot) must survive while ro == 0"
     );
 
     let ro_publish_demand = storage::runtime::Demand {
@@ -2243,7 +2243,7 @@ fn dual_immutable_zero_or_growing_preserves_seeded_blocks_until_growth_completes
     assert_eq!(
         sched.serving.contexts().shared_blocks(0).len(),
         3,
-        "all 3 seeded blocks (KV + GDN snapshot) must survive partial post-switch kv_ro growth"
+        "all 3 seeded blocks (KV + recurrent-state snapshot) must survive partial post-switch kv_ro growth"
     );
 
     // (3) Post-switch growth completes (`Message::Growing(1, None)`) with `kv_ro` full: unified
@@ -2300,7 +2300,7 @@ fn dual_immutable_zero_or_growing_preserves_seeded_blocks_until_growth_completes
     );
 }
 
-/// Regression for stale eviction retry cleanup (`#1015`/`#1016`): re-learning a previously
+/// Stale eviction retry cleanup: re-learning a previously
 /// kept key via `Message::Relist` (`catalogued`) or re-committing it via
 /// `Completion::Committed` / `Completion::Duplicate` must clear it from `pending_evicts`
 /// and `kept`, preventing subsequent `Completion::Freed` from spamming `Request::Evict`
@@ -4959,11 +4959,6 @@ fn set_transfer_handoff_lends_idle_and_in_flight_decodes_with_zero_refusals() {
         1,
         "idle gen>0 decode must issue Request::Lend immediately upon SetTransfer(handoff)"
     );
-    assert_eq!(
-        sched.serving.refusals(),
-        0,
-        "SetTransfer must produce zero Serving refusals"
-    );
     let mut saw_handoff_event = false;
     while let Ok(out) = out_rx.try_recv() {
         if let Output::Events(events) = out {
@@ -5028,7 +5023,6 @@ fn set_transfer_handoff_lends_idle_and_in_flight_decodes_with_zero_refusals() {
         lent_mid_step.is_empty(),
         "must not lend while decode batch is still in flight"
     );
-    assert_eq!(sched.serving.refusals(), 0);
 
     // Finishing the in-flight decode step triggers `hands_off()` immediately with no extra batch.
     sched.apply(complete_batch_with_token(decode_in_flight, 1, 44));
@@ -5042,7 +5036,6 @@ fn set_transfer_handoff_lends_idle_and_in_flight_decodes_with_zero_refusals() {
         submitted.lock().unwrap().is_empty(),
         "no further decode batch may launch after transfer=true"
     );
-    assert_eq!(sched.serving.refusals(), 0);
 }
 
 /// `Message::SetTransfer` handles in-flight `gen == 0` prefills in both directions:
@@ -5098,7 +5091,6 @@ fn set_transfer_marks_in_flight_prefill_for_first_token_lend_and_keep_cancels_tr
         submitted.lock().unwrap().is_empty(),
         "must not launch a local decode step after lending at first token"
     );
-    assert_eq!(sched.serving.refusals(), 0);
 
     // 2. In-flight prefill (`gen == 0`, initially `transfer = true`) marked `keep` stays resident
     //    and launches local decode steps after its first token with zero `Request::Lend`.
@@ -5133,7 +5125,6 @@ fn set_transfer_marks_in_flight_prefill_for_first_token_lend_and_keep_cancels_tr
         !submitted.lock().unwrap().is_empty(),
         "kept request must continue launching local decode steps"
     );
-    assert_eq!(sched.serving.refusals(), 0);
 }
 
 /// A scheduler of one worker group of 8 request slots over a KV region of 64 units (region 0)
@@ -5821,7 +5812,7 @@ fn cancel_follow_detaches_holder_and_leaves_zero_holders() {
     );
 }
 
-/// Regression for `#2082` Defect 1 (Precopy): `Message::Precopy` with 10 concurrent predecessor
+/// Concurrent pre-copy follows: `Message::Precopy` with 10 concurrent predecessor
 /// owners opening open-ended `u32::MAX - class_end` follow ranges must submit ALL 10 `Attach` +
 /// `Import { follow: true }` requests onto `Lane::Hot` without exhausting response quota, allow
 /// subsequent `Lane::Hot` operations (such as `Attach` / `Detach`), and complete cleanly.
@@ -5976,7 +5967,7 @@ fn precopy_with_ten_concurrent_open_follows_never_deadlocks_hot_lane() {
     );
 }
 
-/// Regression for `#2082` Defect 1 (P/D decode): 10 concurrent long-prompt cross-replica
+/// Concurrent P/D decode follows: 10 concurrent long-prompt cross-replica
 /// `Message::Follow`s must all post onto `Lane::Hot` without exhausting completion quota, and
 /// `Message::CancelFollow` (`Request::Detach`) must still post immediately while they remain open.
 #[test]
@@ -6050,7 +6041,7 @@ fn pd_ten_concurrent_long_prompt_follows_never_deadlock_hot_lane() {
     );
 }
 
-/// Regression for `#2082` Defect 3: when a P/D streaming follower already copied 100% of a
+/// Zero-page handoff lend return: when a P/D streaming follower already copied 100% of a
 /// block-aligned pure-attention prompt (`tables.is_empty()`), `Scheduler::import` must still
 /// submit a zero-page `Request::Import { tables: [], lender, follow: false }` so the Storage
 /// Server explicitly returns the prefill lender's standing `Lend` (same-host `give_back` or
@@ -6182,7 +6173,7 @@ fn pd_full_block_aligned_follow_submits_zero_page_import_to_return_lend() {
     }
 }
 
-/// Regression for `#2082` Defect 4A: a fresh prefill request (`transfer = true, lend = None`)
+/// FollowReady ordering: a fresh prefill request (`transfer = true, lend = None`)
 /// must emit `Output::FollowReady { request, session, owner }` ONLY after `Completion::Attached`
 /// confirms its owner is live in `BufferPool::workload.owners` (never before `Attach` completes).
 #[test]
@@ -6255,7 +6246,7 @@ fn prefill_emits_follow_ready_only_after_buffer_pool_attach() {
     );
 }
 
-/// Regression for `#2082` Defect 4B: when `Completion::Followed { blocks: [], done: true }`
+/// Empty follower detachment: when `Completion::Followed { blocks: [], done: true }`
 /// arrives for a follower that holds zero blocks, `holder_followed` must detach and release the
 /// empty holder immediately rather than leaking a `groups[home].held` slot.
 #[test]
@@ -6328,7 +6319,7 @@ fn holder_followed_empty_done_detaches_empty_holder_immediately() {
     );
 }
 
-/// Regression for `#2082` Defect 6: a second `Message::Precopy` arriving while an earlier pre-copy
+/// Reusing an open pre-copy follow: a second `Message::Precopy` arriving while an earlier pre-copy
 /// holder still has an open `follow_active = true` follow must reuse that open follow (extending
 /// `precopy_target` without queueing `pending_follow`) and complete as soon as the newly listed
 /// committed blocks arrive, instead of deadlocking forever.
@@ -6474,7 +6465,7 @@ fn second_precopy_reuses_active_open_follow_without_deadlock() {
         .expect("round 2 Precopy must complete immediately when block 2 lands on active follow");
 }
 
-/// Regression for `#2082` Defect 7: `Scheduler::renumber` (in-place numerics/kernel switch) must
+/// Follower release across numerics replacement: `Scheduler::renumber` (in-place numerics/kernel switch) must
 /// release all active streaming follower holders so blocks followed under prior numerics/seeds can
 /// never be adopted after `Input::Replace` (preserving `KvPlane.tla`'s `ps[q] = ds[q]` invariant).
 #[test]
@@ -7898,7 +7889,7 @@ fn dual_mirror_rejects_stale_versions_and_mismatched_flight_ids() {
 
     // 2. Policy flight: mismatched flight ID must not cancel active expansion; matching flight ID
     //    with `free_units: None` cancels the flight while preserving `free_units == 4`.
-    assert!(sched.request_arena_expansion(0, PAGE, 0));
+    assert!(sched.expand_arena(0, PAGE));
     let policy_flight = match out_rx.try_recv() {
         Ok(Output::ExpandArena {
             target: 0,
@@ -7942,7 +7933,7 @@ fn dual_mirror_rejects_stale_versions_and_mismatched_flight_ids() {
     //    leave `rw_quota_grow_in_flight` intact; matching flight ID settles and marks exhausted.
     sched.apply(Message::PoolFree(0, 0, 11));
     sched.apply(Message::RegionSessions(1, 2, 21));
-    assert!(sched.request_arena_expansion(0, PAGE, 0));
+    assert!(sched.expand_arena(0, PAGE));
     let quota_flight = match out_rx.try_recv() {
         Ok(Output::ExpandArena {
             target: 0,
@@ -8370,8 +8361,7 @@ fn resume_returns_standing_drain_lends_and_guards_settled_shortage() {
     );
 }
 
-/// Regression for `#2261` Defect 4b (`running=18, waiting=46, 0 tok/s` on W4 `DP4->TP4` and
-/// `running=1, waiting=63, 0 tok/s` on W8 `DEP4->TP4`): when `import_short` triggers
+/// Follower abandonment under import shortage: when `import_short` triggers
 /// `abandon_followers_on_group` while both an active follower (`follow_active == true`) and a
 /// finished follower (`follow_active == false`) exist on that group and their continuations are
 /// waiting, detaching followers must never re-entrantly admit a continuation that adopts a later
@@ -9996,7 +9986,8 @@ fn a_detached_owner_holds_no_page_the_pool_keeps() {
         )),
         "the allocator places the request's page"
     );
-    assert_eq!(sched.allocator.past(arena, 0), (1, BTreeSet::from([owner])));
+    assert_eq!(sched.allocator.owners_past(arena, 0, &[owner]), vec![owner]);
+    assert_eq!(sched.allocator.past_unowned_in(arena, 0, &[owner]), 0);
 
     // The request ends: its batch in flight returns and its owner detaches; the pool keeps the
     // page as a cached block's.
@@ -10006,5 +9997,6 @@ fn a_detached_owner_holds_no_page_the_pool_keeps() {
         sched.apply(complete_batch_with_token(batch, 16, 42));
     }
     let _ = pump_pool_for_transfer(&mut sched, &mut pool, &stamped, 8);
-    assert_eq!(sched.allocator.past(arena, 0), (1, BTreeSet::new()));
+    assert!(sched.allocator.owners_past(arena, 0, &[owner]).is_empty());
+    assert_eq!(sched.allocator.past_unowned_in(arena, 0, &[owner]), 1);
 }

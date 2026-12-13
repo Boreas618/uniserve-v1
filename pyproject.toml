@@ -184,7 +184,7 @@ debug = false
 # host's GPUs and read released checkpoints; a run that names its own marker
 # expression (`-m "e2e and gpu"`, `-m "unit and not gpu"`) replaces it.
 [tool.pytest.ini_options]
-testpaths = ["tests/python", "tools/bench"]
+testpaths = ["tests/python"]
 addopts = '-ra --import-mode=importlib -m "not (e2e and gpu)"'
 markers = [
     "unit: pure local tests without server or external model files",
@@ -193,7 +193,6 @@ markers = [
     "slow: excluded from the fast local and presubmit suites",
     "model(name): selects a concrete model backend such as qwen3 or minimax_h3",
     "gpus(count): the GPUs an e2e case leases (1 when unmarked); on a module, the whole module holds them",
-    "host_wide: an e2e case that observes host-wide state (such as the host's shared memory) and runs alone",
     "missing_state: a serving path without an optional derived state (weights, KV pages and recurrent checkpoints, draft cache, encoder outputs, latents); runs under compute-sanitizer in the sanitizer workflow",
 ]
 

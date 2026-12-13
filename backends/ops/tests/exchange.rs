@@ -27,7 +27,7 @@ use std::ffi::{c_char, c_void};
 use std::path::Path;
 use std::sync::{Arc, Barrier, Mutex};
 
-use builder::{Build, Cache, Jobs, Key, Target};
+use builder::{Build, Cache, Jobs, Target};
 use ops::abi::MESSAGE;
 use ops::moe::ExchangeTransport;
 use ops::moe::exchange::{
@@ -197,7 +197,7 @@ fn generations(
         ops::collective::expert_exchange(shape.args(Mode::Dispatch)).unwrap();
     }
     let launches = context.take_launches();
-    let key = Key::parse(launches[0].key.split(' ').nth(2).unwrap()).unwrap();
+    let key = launches[0].key.module_keys[0].clone();
     let request = ops::compute::request(&key).unwrap();
     let directory = jobs.ensure(&[request]).unwrap().remove(0);
 

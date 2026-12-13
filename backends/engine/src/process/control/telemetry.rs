@@ -23,8 +23,10 @@ pub(in crate::process) struct Telemetry {
     pub(in crate::process) metrics: wire::Metrics,
     /// Each scheduler's last reported lifetime counts `(steps, batches, schedule_calls)`.
     pub(in crate::process) lifetime: Vec<[u64; 3]>,
-    /// Next wall-clock deadline to emit periodic process metrics.
-    pub(in crate::process) next_metrics: Instant,
+    /// Last wall-clock instant when periodic process metrics were emitted (or loop startup).
+    last_metrics: Instant,
+    /// Configured default metrics reporting period before any live [`Tuning`] overrides it.
+    default_report_period: Duration,
     /// Interval between periodic `EngineState::Starting` progress reports while starting, derived
     /// strictly from `worker_config.report_period` or `worker_config.join_timeout / 4`.
     pub(in crate::process) start_progress_period: Duration,
@@ -55,18 +57,36 @@ impl Telemetry {
             .filter(|period| !period.is_zero())
             .map_or(quarter_join, |period| period.min(quarter_join));
         let now = Instant::now();
+        let default_report_period = report_period.unwrap_or(crate::scheduler::STATS_PERIOD);
         Ok(Self {
             store,
             watchdog: Watchdog::new(watchdog_timeout)?,
             metrics: wire::Metrics::default(),
             lifetime: Vec::new(),
-            next_metrics: now + report_period.unwrap_or(crate::scheduler::STATS_PERIOD),
+            last_metrics: now,
+            default_report_period,
             start_progress_period,
             next_start_progress: Some(now + start_progress_period),
             tuned: None,
             span_pager: Arc::new(Mutex::new(service::span::Pager::new())),
             control: super::account::ControlAccount::default(),
         })
+    }
+
+    /// Next wall-clock deadline to emit periodic process metrics, derived from the single
+    /// `(last_metrics, active report period)` truth source.
+    pub(in crate::process) fn next_metrics_at(&self) -> Instant {
+        let period = self
+            .tuned
+            .as_ref()
+            .and_then(|tuning| tuning.report_period)
+            .unwrap_or(self.default_report_period);
+        self.last_metrics + period
+    }
+
+    /// Marks periodic process metrics as emitted at `now`.
+    pub(in crate::process) fn record_metrics_sent(&mut self, now: Instant) {
+        self.last_metrics = now;
     }
 
     /// Accumulates one scheduler's periodic stats delta into the process-wide metrics sums and
@@ -109,7 +129,7 @@ impl Telemetry {
         [self.watchdog.deadline(in_flight), self.next_start_progress]
             .into_iter()
             .flatten()
-            .fold(self.next_metrics, Instant::min)
+            .fold(self.next_metrics_at(), Instant::min)
     }
 
     /// Whether `tuning` is already the last snapshot applied on this control thread.
@@ -119,15 +139,12 @@ impl Telemetry {
             .is_some_and(|tuned| Arc::ptr_eq(tuned, tuning))
     }
 
-    /// Records `tuning` as applied and updates the next metrics deadline for `report_period`.
-    pub(in crate::process) fn record_tuning(&mut self, tuning: Arc<Tuning>, now: Instant) {
+    /// Records `tuning` as applied; [`Self::next_metrics_at`] automatically reflects any updated
+    /// `report_period`.
+    pub(in crate::process) fn record_tuning(&mut self, tuning: Arc<Tuning>) {
         if let Err(error) = self.watchdog.set_bound(tuning.watchdog_timeout) {
             tracing::warn!(%error, "the watchdog keeps its bound");
         }
-        let period = tuning
-            .report_period
-            .unwrap_or(crate::scheduler::STATS_PERIOD);
-        self.next_metrics = self.next_metrics.min(now + period);
         self.tuned = Some(tuning);
     }
 }
@@ -141,7 +158,7 @@ pub(in crate::process) struct HostServices {
     /// Engine-hosted wasm `Controller` runtime, lazily opened off-lock and atomically swapped.
     pub(in crate::process) controller: Arc<controllers::ControllerSlot>,
     /// Engine-hosted wasm `Schedule::pick` replica router.
-    pub(in crate::process) router: Arc<Mutex<router::Router>>,
+    pub(in crate::process) router: Arc<router::Router>,
     /// Checkpoint tokenizer, chat template renderer, image processor, and output parser.
     pub(in crate::process) chat: Arc<chat::ChatEngine>,
     /// Predecessor processor modules whose SDK ABI identity did not match this engine's, used by
@@ -190,11 +207,7 @@ impl HostServices {
                 query_threads,
             )),
             controller: Arc::new(controllers::ControllerSlot::new()),
-            router: Arc::new(Mutex::new(router::Router::with_pool_cap(
-                store,
-                egress,
-                work_threads,
-            ))),
+            router: Arc::new(router::Router::with_pool_cap(store, egress, work_threads)),
             chat,
             incompatible_predecessor,
         })
@@ -204,6 +217,6 @@ impl HostServices {
     /// switch or rollback changes the active packages.
     pub(in crate::process) fn reset_packages(&self) {
         self.handlers.reset();
-        service::lock(&self.router).clear();
+        self.router.clear();
     }
 }

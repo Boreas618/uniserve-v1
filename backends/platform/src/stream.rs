@@ -85,21 +85,24 @@ const fn background_green_ctx_sm_count(
     }
 }
 
-/// Resolves or creates the cached minimum-partition background Green Context for `device`,
-/// returning `Ok(None)` when the driver or GPU does not support Green Context SM partitioning.
+/// Resolves or creates the cached minimum-partition background Green Context for `device`.
+///
+/// Never caches negative probe results: if the driver or GPU does not support Green Context SM
+/// partitioning or creation fails, returns an explicit error instead of latching `None`.
 fn background_green_context(
     background: &Background,
     device: DeviceId,
-) -> Result<Option<Arc<GreenContext>>> {
+) -> Result<Arc<GreenContext>> {
     let state = crate::context::device_state(device);
     if let Some(cached) = lock(state.background_green_ctx()).as_ref() {
-        return Ok(cached.clone());
+        return Ok(Arc::clone(cached));
     }
 
     let driver = driver()?;
     if !driver.supports_green_context() {
-        *lock(state.background_green_ctx()) = Some(None);
-        return Ok(None);
+        return Err(Error::invalid(
+            "CUDA driver does not support Green Context SM partitioning",
+        ));
     }
 
     let primary = PrimaryContext::retain(device)?;
@@ -115,11 +118,16 @@ fn background_green_context(
                     primary,
                 })
             })
+            .ok_or_else(|| {
+                Error::invalid(format!(
+                    "device {device} cannot partition a background Green Context"
+                ))
+            })?
     };
 
     let mut slot = lock(state.background_green_ctx());
-    let entry = slot.get_or_insert_with(|| created.clone());
-    Ok(entry.clone())
+    let entry = slot.get_or_insert(created);
+    Ok(Arc::clone(entry))
 }
 
 /// What keeps a stream's (and its events') CUDA context alive.
@@ -815,12 +823,12 @@ mod idle_pool_tests {
     fn stream_priority_hierarchy_preserves_four_tiers() {
         use super::{serving_priority_for_range, transfer_priority_for_range};
 
-        // GB200 / Hopper 6-level range `[-5, 0]`: side=-5 < serving=-4 < transfer=-1 < sanitizer=0.
-        let gb200_serving = serving_priority_for_range(0, -5);
-        let gb200_transfer = transfer_priority_for_range(0, -5);
-        assert_eq!(gb200_serving, -4);
-        assert_eq!(gb200_transfer, -1);
-        assert!(-5 < gb200_serving && gb200_serving < gb200_transfer && gb200_transfer < 0);
+        // 6-level range `[-5, 0]`: side=-5 < serving=-4 < transfer=-1 < sanitizer=0.
+        let six_serving = serving_priority_for_range(0, -5);
+        let six_transfer = transfer_priority_for_range(0, -5);
+        assert_eq!(six_serving, -4);
+        assert_eq!(six_transfer, -1);
+        assert!(-5 < six_serving && six_serving < six_transfer && six_transfer < 0);
 
         // 4-level range `[-3, 0]`: side=-3 < serving=-2 < transfer=-1 < sanitizer=0.
         let four_serving = serving_priority_for_range(0, -3);
@@ -852,10 +860,9 @@ mod idle_pool_tests {
     fn background_green_ctx_sm_count_aligns_and_guards_serving_capacity() {
         use super::background_green_ctx_sm_count;
 
-        // GB200 (148 SMs, min=8, align=8) and H100 (132 SMs, min=8, align=8).
+        // Representative SM layouts with 8-SM and 4-SM minimum partition alignment.
         assert_eq!(background_green_ctx_sm_count(148, 8, 8), Some(8));
         assert_eq!(background_green_ctx_sm_count(132, 8, 8), Some(8));
-        // A100 (108 SMs, min=4, align=2).
         assert_eq!(background_green_ctx_sm_count(108, 4, 2), Some(4));
         // Unaligned minimum rounds up to coscheduling alignment.
         assert_eq!(background_green_ctx_sm_count(148, 6, 8), Some(8));
@@ -1091,7 +1098,7 @@ impl Stream {
 
     /// Returns the live-serving stream priority for `device`: strictly above `least` (background
     /// work) and one step below `greatest` (collective side streams) when the device supports at
-    /// least three priority levels (e.g. `-4` on GB200's `[-5, 0]` range).
+    /// least three priority levels (e.g. `-4` on a 6-level `[-5, 0]` range).
     ///
     /// # Errors
     ///
@@ -1115,8 +1122,8 @@ impl Stream {
     }
 
     /// Returns the highest CUDA stream priority `device`'s primary context offers (the
-    /// numerically lowest value of `cuCtxGetStreamPriorityRange`, e.g. `-5` on GB200), reserved
-    /// for short collective side streams and control markers ([`Self::with_side_priority`]).
+    /// numerically lowest value of `cuCtxGetStreamPriorityRange`, e.g. `-5` on a `[-5, 0]` range),
+    /// reserved for short collective side streams and control markers ([`Self::with_side_priority`]).
     ///
     /// # Errors
     ///
@@ -1127,9 +1134,8 @@ impl Stream {
     }
 
     /// Creates a non-blocking stream at [`Self::side_priority`] (the numerically lowest priority
-    /// `device`'s primary context offers, e.g. `-5` on GB200): work queued on it is scheduled
-    /// ahead of live serving and background streams, as short collective side streams and control
-    /// markers require.
+    /// `device`'s primary context offers): work queued on it is scheduled ahead of live serving
+    /// and background streams, as short collective side streams and control markers require.
     pub fn with_side_priority(device: DeviceId) -> Result<Self> {
         let priority = Self::side_priority(device)?;
         Self::with_priority(device, priority)
@@ -1137,8 +1143,7 @@ impl Stream {
 
     /// Returns the background transfer / weight-load / KV-offload stream priority for `device`:
     /// strictly below [`Self::serving_priority`] and strictly above [`Self::sanitizer_priority`]
-    /// when the device supports at least four priority levels (e.g. `-1` on GB200's `[-5, 0]`
-    /// range).
+    /// when the device supports at least four priority levels (e.g. `-1` on a `[-5, 0]` range).
     ///
     /// # Errors
     ///
@@ -1161,7 +1166,7 @@ impl Stream {
     }
 
     /// Returns the colocated sanitizer stream priority for `device` (strictly the `least` priority
-    /// reported by `cuCtxGetStreamPriorityRange`, e.g. `0` on GB200).
+    /// reported by `cuCtxGetStreamPriorityRange`).
     ///
     /// # Errors
     ///
@@ -1197,43 +1202,46 @@ impl Stream {
         Self::with_priority(device, least)
     }
 
-    /// Creates a non-blocking, least-priority stream inside a dedicated `8-SM` background CUDA
-    /// Green Context on `device` for pure non-capture background compute (such as co-resident
-    /// weight conversion waves). Gracefully falls back to [`Self::with_least_priority`] when the
-    /// driver or GPU does not support Green Context SM partitioning.
+    /// Creates a non-blocking, least-priority stream inside a dedicated minimum-partition
+    /// background CUDA Green Context on `device` for pure non-capture background compute (such as
+    /// co-resident weight conversion waves).
+    ///
+    /// The partition's SM count is computed dynamically from the hardware's minimum SM partition
+    /// and coscheduling alignment rules (`background_green_ctx_sm_count`), capped at half of the
+    /// device's SMs so serving capacity is preserved.
     ///
     /// Streams returned by this method must never be used for CUDA graph capture
-    /// (`Capture::begin` rejects them so serving graphs cannot be bound to an 8-SM partition).
+    /// (`Capture::begin` rejects them so serving graphs cannot be bound to a background partition).
     ///
     /// # Errors
     ///
-    /// When the device's priority range cannot be queried or stream creation fails.
+    /// Returns an error if the driver or device does not support Green Context SM partitioning,
+    /// if the device's priority range cannot be queried, or if `cuGreenCtxStreamCreate` fails.
+    /// Callers that wish to run on an ordinary primary-context background stream when Green
+    /// Contexts are unavailable must handle the error explicitly.
     pub fn with_background_green_context(
         background: &Background,
         device: DeviceId,
     ) -> Result<Self> {
         let (least, _) = Self::priority_range(device)?;
-        if let Some(green) = background_green_context(background, device)?
-            && let Ok(driver) = driver()
-            // SAFETY: `green.raw` is a live `CUgreenCtx` retained by `green` and
-            // `CU_STREAM_NON_BLOCKING` is required by `cuGreenCtxStreamCreate`.
-            && let Ok(raw) = unsafe {
-                driver.green_ctx_stream_create(green.raw, sys::CU_STREAM_NON_BLOCKING, least)
-            }
-        {
-            let scope = active_scope();
-            let context = green.primary.raw();
-            let retention = Retention::Green { green };
-            let live = scope.register(device, raw, retention.clone());
-            return Ok(Self {
-                raw,
-                device,
-                context,
-                _created: OwnedStream::new(live, Arc::downgrade(&scope)),
-                retention,
-            });
-        }
-        Self::with_priority(device, least)
+        let green = background_green_context(background, device)?;
+        let driver = driver()?;
+        // SAFETY: `green.raw` is a live `CUgreenCtx` retained by `green` and
+        // `CU_STREAM_NON_BLOCKING` is required by `cuGreenCtxStreamCreate`.
+        let raw = unsafe {
+            driver.green_ctx_stream_create(green.raw, sys::CU_STREAM_NON_BLOCKING, least)
+        }?;
+        let scope = active_scope();
+        let context = green.primary.raw();
+        let retention = Retention::Green { green };
+        let live = scope.register(device, raw, retention.clone());
+        Ok(Self {
+            raw,
+            device,
+            context,
+            _created: OwnedStream::new(live, Arc::downgrade(&scope)),
+            retention,
+        })
     }
 
     /// Returns whether this stream runs inside a background CUDA Green Context partition.

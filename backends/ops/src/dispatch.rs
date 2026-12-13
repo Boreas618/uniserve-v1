@@ -257,7 +257,7 @@ fn reached(
         reached.push((key.clone(), pin.clone()));
     } else if state.launches.is_some() {
         let range = crate::base::path(&state.paths);
-        let entry = format!("launch module {}", key.as_str());
+        let entry = crate::LaunchKey::direct_module(key.clone());
         if let Some(launches) = state.launches.as_mut() {
             // The launch of the module that follows folds into this entry's fingerprint.
             launches.push(crate::LaunchRecord::recorded(
@@ -867,13 +867,13 @@ fn record(
     let print = state.folding.pop().unwrap_or(crate::fingerprint::SEED);
     let range = crate::base::path(&state.paths);
 
-    let mut entry = format!("{path} {identity}");
+    let mut module_keys = Vec::with_capacity(reached.len());
     let mut pins = Vec::with_capacity(reached.len());
     for (key, pin) in reached {
-        entry.push(' ');
-        entry.push_str(key.as_str());
+        module_keys.push(key);
         pins.push(pin);
     }
+    let entry = crate::LaunchKey::registered(path, identity, module_keys);
     // The call's fingerprint is its own and its nested calls': an inner call folds into its
     // enclosing call's too, so the outer entry states every launch it caused.
     let nested = state.folding.last().copied();
@@ -1133,7 +1133,10 @@ pub(crate) mod dispatch_tests {
         let table = context.take_launches();
         assert_eq!(table.len(), 1);
         assert_eq!(table[0].operator, "scale");
-        assert_eq!(table[0].key, "scale package");
+        assert_eq!(
+            table[0].key,
+            crate::LaunchKey::registered("scale", "package", Vec::new())
+        );
     }
 
     #[test]
@@ -1150,7 +1153,10 @@ pub(crate) mod dispatch_tests {
         assert_eq!(table.len(), 1);
         assert_eq!(table[0].operator, "custom_op_42");
         assert!(matches!(table[0].operator, Cow::Owned(_)));
-        assert_eq!(table[0].key, "custom_op_42/decode package");
+        assert_eq!(
+            table[0].key,
+            crate::LaunchKey::registered("custom_op_42/decode", "package", Vec::new())
+        );
     }
 
     /// A call its host ends states the page-locked bytes its host's comparison of it stages at

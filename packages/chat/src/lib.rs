@@ -28,10 +28,12 @@ mod testing;
 mod tests;
 
 use std::collections::BTreeSet;
+use std::marker::PhantomData;
 
 use hlse::checkpoint::Checkpoint;
 use hlse::processor::{
-    ChatOptions, Completion, Input, Messages, Piece, Prompt, ReasoningParser, RenderError,
+    ChatOptions, Completion, Input, Messages, Piece, Processor, Prompt, ReasoningParser,
+    RenderError,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -105,6 +107,37 @@ pub struct ImageMarkup {
     pub markup: &'static str,
     /// The model function that encodes an image into its rows ([`Input::function`]).
     pub function: &'static str,
+}
+
+/// Static format configuration for a text-only chat model using [`ChatProcessor`].
+pub trait ChatFormat {
+    /// Output reasoning and tool-call formats for this model.
+    const FORMATS: Formats;
+}
+
+/// Standard [`Processor`] implementation over [`Chat`] parameterized by a model's [`ChatFormat`].
+///
+/// Text-only models that render via the checkpoint's Hugging Face chat template define a
+/// [`ChatFormat`] and type-alias `ChatProcessor<Format>` instead of repeating identical `Processor`
+/// forwarding boilerplate.
+pub struct ChatProcessor<F>(Chat, PhantomData<fn() -> F>);
+
+impl<F: ChatFormat + 'static> Processor for ChatProcessor<F> {
+    fn open(checkpoint: &Checkpoint) -> hlse::Result<Self> {
+        Chat::open(checkpoint, F::FORMATS).map(|chat| Self(chat, PhantomData))
+    }
+
+    fn render(&self, messages: &Messages) -> Result<Prompt, RenderError> {
+        self.0.render(messages)
+    }
+
+    fn parse(&self, completion: &Completion) -> hlse::Result<Vec<u8>> {
+        self.0.parse(completion)
+    }
+
+    fn delimiters(&self) -> Vec<String> {
+        self.0.delimiters()
+    }
 }
 
 /// The processor of a chat model prompted through its checkpoint's Hugging Face chat template.

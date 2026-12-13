@@ -44,7 +44,9 @@ pub use hyper::{HyperConnection, HyperStreams, SinkhornConfig, centred_rms_norm}
 pub use linear::{Linear, Partial, RowLinear};
 pub use mlp::{Mlp, UngatedMlp};
 pub use moe::{ChosenRoutes, Moe, MoeConfig, Routing, Scoring, SparseMoe, SparseMoeConfig};
-pub use mtp::{DraftStep, MtpChain, MtpConfig, MtpStep, Pass, draft_cache, draft_context};
+pub use mtp::{
+    DraftStep, MtpChain, MtpConfig, MtpStep, MtpStepInputs, Pass, draft_cache, draft_context,
+};
 pub use ngram::{
     NgramConfig, NgramEmbedding, PleConfig, PleLayer, e4m3_lut, e4m3_to_f32, ngram_context,
     token_history,

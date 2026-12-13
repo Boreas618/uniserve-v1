@@ -818,11 +818,10 @@ impl Drop for SanitizerSlotTicket {
     }
 }
 
-/// The streams of each kind a worker makes for each runner (and each group's side streams) at
-/// its start for the generation updates beside serving to take ([`Worker::spawn`]): an update's
-/// profile instances, its model's instance and the capture instances its commit renews take a
-/// stream each beside the ones the worker's start made.
-const STREAMS_RESERVED: usize = 4;
+/// Roles of streams a worker reserves per runner at startup so generation updates beside serving
+/// never block on driver stream creation: serving, capture, planning, and trial/profile update.
+const STREAM_ROLES: [&str; 4] = ["serving", "capture", "planning", "update"];
+const STREAMS_RESERVED: usize = STREAM_ROLES.len();
 
 /// One job of a worker's queue.
 pub(crate) enum Job {
@@ -1246,6 +1245,27 @@ pub struct Worker {
     thread: Option<JoinHandle<()>>,
 }
 
+/// Per-slot profiling telemetry wired into a [`Worker`] thread (range markers and live NVTX
+/// range toggle).
+#[derive(Default)]
+pub struct WorkerTelemetry {
+    markers: Option<Arc<crate::profiling::markers::Markers>>,
+    nvtx_ranges: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl WorkerTelemetry {
+    /// Creates telemetry bound to the slot's range `markers` and live `nvtx_ranges` switch.
+    pub(crate) fn new(
+        markers: Option<Arc<crate::profiling::markers::Markers>>,
+        nvtx_ranges: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        Self {
+            markers,
+            nvtx_ranges,
+        }
+    }
+}
+
 impl Worker {
     /// Starts the worker of `device` over `runners`, whose graphs serve `kernels`, as rank
     /// `rank` of the worker group whose device block tables `tables` holds for this rank, and
@@ -1257,7 +1277,7 @@ impl Worker {
     ///
     /// `device` is the CUDA device the runners issue on: the worker keeps its context current on
     /// the thread and checks it for a sticky error. `None` is a worker of runners that hold no
-    /// device (host work, or graphs made by [`Graphs::meta`](crate::runner::graphs::Graphs::meta)).
+    /// CUDA state (host work or meta graphs), wired to `telemetry`.
     ///
     /// From this call on the runners and the tables are the worker thread's alone.
     ///
@@ -1265,6 +1285,7 @@ impl Worker {
     ///
     /// Tables and watermark of different groups, a rank that does not report to the watermark,
     /// or a thread that cannot start.
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         background: &Background,
         device: Option<DeviceId>,
@@ -1273,36 +1294,12 @@ impl Worker {
         tables: PageTable,
         watermark: Arc<Watermark>,
         rank: usize,
+        telemetry: WorkerTelemetry,
     ) -> Result<Self> {
-        Self::spawn_with(
-            background,
-            device,
-            runners,
-            kernels,
-            tables,
-            watermark,
-            rank,
-            None,
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        )
-    }
-
-    /// Starts a worker wired to the slot's range `markers` and live `nvtx_ranges` switch.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "adds explicit per-slot markers and nvtx_ranges handles without a wrapper bag"
-    )]
-    pub(crate) fn spawn_with(
-        background: &Background,
-        device: Option<DeviceId>,
-        runners: Vec<Box<dyn Runner>>,
-        kernels: Arc<Generation>,
-        tables: PageTable,
-        watermark: Arc<Watermark>,
-        rank: usize,
-        markers: Option<Arc<crate::profiling::markers::Markers>>,
-        nvtx_ranges: Arc<std::sync::atomic::AtomicBool>,
-    ) -> Result<Self> {
+        let WorkerTelemetry {
+            markers,
+            nvtx_ranges,
+        } = telemetry;
         let group = tables.group();
         if watermark.group() != group || rank >= watermark.ranks() {
             return Err(Error::Invalid(format!(
@@ -1342,6 +1339,7 @@ impl Worker {
         let first = kernels.number();
         let capturer = Capturer::spawn(
             device,
+            (group, rank),
             instances,
             first,
             Arc::clone(&queue),
@@ -1570,10 +1568,7 @@ impl Worker {
 
     /// Whether a runner of this worker serves `function`.
     pub(crate) fn serves(&self, function: &str) -> bool {
-        self.queue
-            .functions()
-            .iter()
-            .any(|served| served == function)
+        self.queue.serves(function)
     }
 
     /// Submits `batch`, the group's job number `sequence`, for execution; the submission completes
@@ -1694,10 +1689,11 @@ impl Worker {
         self.queue.submit(Job::DetachHostRegions(regions))
     }
 
-    /// Warms the runners up: hands every bucket they state to the capture thread under the
-    /// serving generation ([`Job::Capture`]), which captures them, each planned by the rank's
-    /// load. The submission completes once every bucket's graph is installed, and fails with
-    /// the first capture that failed.
+    /// Warms the runners up according to `profile`: hands the hot-set buckets selected by
+    /// `profile` (all buckets when full warmup, or the foreground tier while remaining cold
+    /// buckets capture lazily on demand) to the capture thread under the serving generation
+    /// ([`Job::Capture`]). The submission completes once the requested warmup buckets are
+    /// installed, and fails with the first capture that failed.
     ///
     /// # Errors
     ///
@@ -1892,11 +1888,10 @@ impl Worker {
         self.readiness.foreground(number)
     }
 
-    /// Switches whether asynchronously captured cold graphs stay stashed in `Readiness` for
-    /// cross-node `Route::install_cold` coordination (`true`) or deliver directly to this worker's
-    /// queue (`false`).
-    pub(crate) fn set_staged_cold_install(&self, staged: bool) {
-        self.readiness.set_staged_cold_install(staged);
+    /// Enables staged cold-capture installation so asynchronously captured cold graphs stay
+    /// stashed in `Readiness` for cross-node `Route::install_cold` coordination.
+    pub(crate) fn enable_staged_cold_install(&self) {
+        self.readiness.enable_staged_cold_install();
     }
 
     /// Registers or clears the multi-rank `Route` trigger invoked whenever a fresh cold capture is
@@ -2270,26 +2265,18 @@ fn extract_retarget_map(kept: &Launches, next: &Launches) -> Option<ReplacedKeys
     let mut replaced: BTreeMap<builder::Key, builder::Key> = BTreeMap::new();
     let mut unchanged: BTreeSet<builder::Key> = BTreeSet::new();
     for (left, right) in kept.table.iter().zip(&next.table) {
-        if left.operator != right.operator {
+        if left.operator != right.operator
+            || left.key.kernel_path != right.key.kernel_path
+            || left.key.kernel_id != right.key.kernel_id
+            || left.key.module_keys.len() != right.key.module_keys.len()
+        {
             return None;
         }
-        let words_a: Vec<&str> = left.key.split(' ').collect();
-        let words_b: Vec<&str> = right.key.split(' ').collect();
-        if words_a.len() != words_b.len() {
-            return None;
-        }
-        // Leading words (path and kernel identity, or single-word break) must match exactly.
-        let prefix = words_a.len().min(2);
-        if words_a[..prefix] != words_b[..prefix] {
-            return None;
-        }
-        for (wa, wb) in words_a[prefix..].iter().zip(&words_b[prefix..]) {
-            let ka = builder::Key::parse(wa).ok()?;
-            let kb = builder::Key::parse(wb).ok()?;
+        for (ka, kb) in left.key.module_keys.iter().zip(&right.key.module_keys) {
             if ka == kb {
-                unchanged.insert(ka);
+                unchanged.insert(ka.clone());
             } else if let Some(prev) = replaced.insert(ka.clone(), kb.clone())
-                && prev != kb
+                && &prev != kb
             {
                 return None;
             }

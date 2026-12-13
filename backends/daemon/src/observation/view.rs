@@ -82,6 +82,11 @@ impl Stats {
     ) -> (u64, Vec<proto::request::wire::SeriesMetric>) {
         self.core.dirty_series_since(span, since_generation)
     }
+
+    /// The width of the store's fine buckets as a [`Duration`].
+    pub(crate) fn fine_width_duration(&self) -> Duration {
+        Duration::from_nanos(u64::try_from(self.core.fine_width()).unwrap_or(1_000_000_000))
+    }
 }
 
 /// The buckets a reading admits, as of the time it reads the store.
@@ -379,7 +384,7 @@ impl<'a> Fold<'a> {
             let same_labels = self
                 .gauge
                 .as_ref()
-                .is_some_and(|current| std::ptr::eq(current.labels, row.labels));
+                .is_some_and(|current| current.labels == row.labels);
             if !same_labels {
                 if let Some(previous) = self.gauge.take() {
                     previous.flush_into(&mut self.window);

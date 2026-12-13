@@ -1,7 +1,5 @@
 //! `hlse live-gate`: gate a serving deployment on the device-interface checkers it runs.
 //!
-//! Native Rust implementation replacing `tools/verification/device/scripts/live_gate.py`.
-//!
 //! Every engine process checks the region permission map (`permission_map`) before each map,
 //! unmap, and remap of a directly addressed region. A deployment with
 //! `worker_config.device_check = true` also runs the device ledger (`device_model`) from its first
@@ -24,63 +22,6 @@ use daemon::connections::command::query_admin_async;
 use serde_json::Value;
 
 use crate::cli::LiveGateArgs;
-
-/// Device-interface rules enforced by `hlse_core::device::Rule` and `permission_map`.
-const RULES: &[(&str, &str, &[&str])] = &[
-    (
-        "completion",
-        "a rank reports batches ended only once every use of them was observed",
-        &["Completion"],
-    ),
-    (
-        "order",
-        "a use that conflicts with another stream's use is issued only once that use ended or a wait covers it",
-        &["Order", "Wait"],
-    ),
-    (
-        "lease",
-        "a direct range is used under a live lease of its mapping, a lease returns once its uses ended, a range is unmapped once given up with no live lease",
-        &["Lease", "Return", "Owner", "Leased"],
-    ),
-    (
-        "truth",
-        "only an observed point ends a use, and a point is observed only once the device passed it",
-        &["Passed", "Lost"],
-    ),
-    (
-        "address",
-        "a range is mapped again only once it was unmapped",
-        &["Address"],
-    ),
-    (
-        "contents",
-        "a use reads a range only after a write that fills it since it was mapped or placed",
-        &["Unwritten", "Access", "Page"],
-    ),
-    (
-        "tables",
-        "a table entry names only a held unit; a unit is given back or grown once no entry names it and every step that read one ended",
-        &["Unit", "Table", "Stamp"],
-    ),
-    (
-        "read-only",
-        "a read-only range is read only and never written through the device interface",
-        &["ReadOnly"],
-    ),
-    (
-        "guard",
-        "a guard page range is never mapped, leased, read, or written",
-        &["Guard"],
-    ),
-    (
-        "region",
-        "a region is mapped only over addresses no held region covers, unmapped only once retired with no lease held, and its backing replaced or given back only while its device is quiet",
-        &["Empty", "Overlap", "State", "Device"],
-    ),
-];
-
-/// Refusal rules for operations naming an entity outside the ledger or exceeding capacity.
-const WELL_FORMED: &[&str] = &["Unknown", "Batch", "Capacity"];
 
 /// Default checkers required on every serving replica when `--checker` is omitted.
 const DEFAULT_CHECKERS: &[&str] = &["device_model", "permission_map"];
@@ -149,7 +90,7 @@ where
         "Checked: every device operation of the serving engine processes,"
     );
     let _ = writeln!(out, "from each process's first one on, against the rules:");
-    for &(name, statement, _) in RULES {
+    for (name, statement) in rule_summaries() {
         let _ = writeln!(out, "  {name:<10} {statement}");
     }
     let _ = writeln!(out);
@@ -399,14 +340,31 @@ fn field_u64(row: &Value, key: &str) -> Result<u64, String> {
     }
 }
 
+fn rule_summaries() -> [(&'static str, &'static str); 10] {
+    use hlse_core::device::Rule;
+    use hlse_core::regions::RegionRule;
+    [
+        Rule::Completion.explanation(),
+        Rule::Order.explanation(),
+        Rule::Lease.explanation(),
+        Rule::Passed.explanation(),
+        Rule::Address.explanation(),
+        Rule::Unwritten.explanation(),
+        Rule::Unit.explanation(),
+        Rule::ReadOnly.explanation(),
+        Rule::Guard.explanation(),
+        RegionRule::State.explanation(),
+    ]
+}
+
 fn explain(rule: &str) -> String {
-    for &(name, statement, members) in RULES {
-        if members.contains(&rule) {
-            return format!("{name}: {statement}");
-        }
+    if let Some(parsed) = hlse_core::device::Rule::from_name(rule) {
+        let (name, statement) = parsed.explanation();
+        return format!("{name}: {statement}");
     }
-    if WELL_FORMED.contains(&rule) {
-        return "well-formedness: it names what the ledger does not hold".to_owned();
+    if let Some(parsed) = hlse_core::regions::RegionRule::from_name(rule) {
+        let (name, statement) = parsed.explanation();
+        return format!("{name}: {statement}");
     }
     "a rule this command does not know".to_owned()
 }

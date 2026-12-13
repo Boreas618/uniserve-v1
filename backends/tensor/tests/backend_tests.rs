@@ -450,33 +450,6 @@ fn debug_on_backend_tensor_does_not_read_device_memory() -> Result<()> {
         ) -> Result<Box<dyn BackendStorage>> {
             unreachable!()
         }
-
-        fn avg_pool2d(
-            &self,
-            _layout: &Layout,
-            _kernel_size: (usize, usize),
-            _stride: (usize, usize),
-        ) -> Result<Box<dyn BackendStorage>> {
-            unreachable!()
-        }
-
-        fn max_pool2d(
-            &self,
-            _layout: &Layout,
-            _kernel_size: (usize, usize),
-            _stride: (usize, usize),
-        ) -> Result<Box<dyn BackendStorage>> {
-            unreachable!()
-        }
-
-        fn upsample_nearest2d(
-            &self,
-            _layout: &Layout,
-            _height: usize,
-            _width: usize,
-        ) -> Result<Box<dyn BackendStorage>> {
-            unreachable!()
-        }
     }
 
     let device = Device::Backend(Arc::new(CountingDevice));

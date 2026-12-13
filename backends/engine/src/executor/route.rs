@@ -1136,7 +1136,7 @@ impl Route {
                 let group_id = group.watermark.group();
                 for (index, worker) in group.workers.iter().enumerate() {
                     let notify = coordinator.notifier(group_id, index);
-                    worker.set_staged_cold_install(true);
+                    worker.enable_staged_cold_install();
                     worker.set_cold_notifier(Some(notify));
                 }
                 // Register peer-side unsolicited `ColdAdmitted` handlers BEFORE sending
@@ -1245,24 +1245,18 @@ impl Route {
             })
     }
 
-    /// Hands `batch` to every rank of its group under the group's next number: the ranks that
-    /// run it run it, the others pass its number. The submission completes with the batch's
-    /// output and the start of each copy that started with it (`crate::worker`, "Copies"). A
-    /// batch that a rank of this node fails after copies started with it fails with their starts
-    /// ([`Error::finished`]).
+    /// Hands `batch` (owned or shared `Arc<ScheduleOutput>`) to every rank of its group under the
+    /// group's next number: the ranks that run it run it, the others pass its number. The
+    /// submission completes with the batch's output and the start of each copy that started with it
+    /// (`crate::worker`, "Copies"). A batch that a rank of this node fails after copies started
+    /// with it fails with their starts ([`Error::finished`]).
     ///
     /// # Errors
     ///
     /// [`Error::Invalid`] when nothing here serves the batch's group and phase, or a rank it
     /// names; what a queue or a peer link refuses.
-    pub fn submit(&self, batch: ScheduleOutput) -> Result<Submission> {
-        self.numbered(Arc::new(batch))
-    }
-
-    /// Hands a shared `Arc<ScheduleOutput>` to every rank of its group without cloning the batch on the
-    /// scheduler hot path (`WorkerExecutor::submit`).
-    pub(crate) fn submit_shared(&self, batch: Arc<ScheduleOutput>) -> Result<Submission> {
-        self.numbered(batch)
+    pub fn submit(&self, batch: impl Into<Arc<ScheduleOutput>>) -> Result<Submission> {
+        self.numbered(batch.into())
     }
 
     /// Numbers `batch` for its group and hands it to the group's ranks.
@@ -1754,29 +1748,25 @@ impl Route {
         };
 
         let mut parts = Vec::with_capacity(route.workers.len() + route.remotes.len());
+        let mut dispatch = |res: Result<Submission>| match res {
+            Ok(part) => {
+                parts.push(part);
+                Ok(())
+            }
+            Err(error) => {
+                if !parts.is_empty() {
+                    order.mark_faulted(&error);
+                }
+                Err(error)
+            }
+        };
         for (index, remote) in route.remotes.iter().enumerate() {
             let frame = MainProcessRequest::map(group, &mappings);
             let reporting = (&route.watermark, route.workers.len() + index);
-            match remote.send(frame, Some(reporting)) {
-                Ok(part) => parts.push(part),
-                Err(error) => {
-                    if !parts.is_empty() {
-                        order.mark_faulted(&error);
-                    }
-                    return Err(error);
-                }
-            }
+            dispatch(remote.send(frame, Some(reporting)))?;
         }
         for worker in &route.workers {
-            match worker.map(first, mappings.clone()) {
-                Ok(part) => parts.push(part),
-                Err(error) => {
-                    if !parts.is_empty() {
-                        order.mark_faulted(&error);
-                    }
-                    return Err(error);
-                }
-            }
+            dispatch(worker.map(first, mappings.clone()))?;
         }
 
         joined(parts)
@@ -1807,29 +1797,25 @@ impl Route {
         let behind = (order.tables.stamp(), order.sequencer.last());
 
         let mut parts = Vec::with_capacity(route.workers.len() + route.remotes.len());
+        let mut dispatch = |res: Result<Submission>| match res {
+            Ok(part) => {
+                parts.push(part);
+                Ok(())
+            }
+            Err(error) => {
+                if !parts.is_empty() {
+                    order.mark_faulted(&error);
+                }
+                Err(error)
+            }
+        };
         for (index, remote) in route.remotes.iter().enumerate() {
             let frame = MainProcessRequest::stamp(group, &requests);
             let reporting = (&route.watermark, route.workers.len() + index);
-            match remote.send(frame, Some(reporting)) {
-                Ok(part) => parts.push(part),
-                Err(error) => {
-                    if !parts.is_empty() {
-                        order.mark_faulted(&error);
-                    }
-                    return Err(error);
-                }
-            }
+            dispatch(remote.send(frame, Some(reporting)))?;
         }
         for worker in &route.workers {
-            match worker.stamp(behind, requests.clone()) {
-                Ok(part) => parts.push(part),
-                Err(error) => {
-                    if !parts.is_empty() {
-                        order.mark_faulted(&error);
-                    }
-                    return Err(error);
-                }
-            }
+            dispatch(worker.stamp(behind, requests.clone()))?;
         }
 
         joined(parts)
@@ -1869,6 +1855,19 @@ impl Route {
         )
     }
 
+    /// Returns each distinct remote peer link across all groups in deterministic order.
+    fn unique_remotes(&self) -> Vec<&Arc<Remote>> {
+        let mut links: Vec<&Arc<Remote>> = Vec::new();
+        for group in &self.groups {
+            for remote in &group.remotes {
+                if !links.iter().any(|link| Arc::ptr_eq(link, remote)) {
+                    links.push(remote);
+                }
+            }
+        }
+        links
+    }
+
     /// A submission that completes once every rank of every group, this node's workers and the
     /// peers', installed the result of every bucket of `buckets` (every bucket the generation
     /// examines, when `None`) for the prepared generation `generation` (`Worker::ready`), and
@@ -1878,17 +1877,8 @@ impl Route {
     ///
     /// What a peer link refuses.
     pub(crate) fn ready(&self, generation: u64, buckets: Option<Vec<Key>>) -> Result<Submission> {
-        let mut links: Vec<&Arc<Remote>> = Vec::new();
-        for group in &self.groups {
-            for remote in &group.remotes {
-                if !links.iter().any(|link| Arc::ptr_eq(link, remote)) {
-                    links.push(remote);
-                }
-            }
-        }
-
         let mut parts = Vec::new();
-        for link in links {
+        for link in self.unique_remotes() {
             let ready = MainProcessRequest::Ready {
                 generation,
                 buckets: buckets.clone(),
@@ -1943,64 +1933,45 @@ impl Route {
             order.ensure_healthy(group.watermark.group())?;
         }
 
-        let mut links: Vec<&Arc<Remote>> = Vec::new();
-        for group in &self.groups {
-            for remote in &group.remotes {
-                if !links.iter().any(|link| Arc::ptr_eq(link, remote)) {
-                    links.push(remote);
-                }
-            }
-        }
-
         let mut parts = Vec::new();
-        for link in links {
-            match link.send(frame(), None) {
-                Ok(part) => parts.push(part),
-                Err(error) => {
-                    if !parts.is_empty() {
-                        for order in &mut orders {
-                            order.mark_faulted(&error);
-                        }
-                    }
-                    return Err(error);
-                }
+        let mut dispatch = |res: Result<Submission>| match res {
+            Ok(part) => {
+                parts.push(part);
+                Ok(())
             }
+            Err(error) => {
+                if !parts.is_empty() {
+                    for order in &mut orders {
+                        order.mark_faulted(&error);
+                    }
+                }
+                Err(error)
+            }
+        };
+        for link in self.unique_remotes() {
+            dispatch(link.send(frame(), None))?;
         }
         for group in &self.groups {
             for worker in &group.workers {
-                match local(worker) {
-                    Ok(part) => parts.push(part),
-                    Err(error) => {
-                        if !parts.is_empty() {
-                            for order in &mut orders {
-                                order.mark_faulted(&error);
-                            }
-                        }
-                        return Err(error);
-                    }
-                }
+                dispatch(local(worker))?;
             }
         }
         joined(parts)
     }
 
-    /// Configures whether `group`'s local workers hold completed cold captures in `Readiness` for
-    /// leader-ordered [`Route::install_cold`] synchronization (`true`) or install directly (`false`).
-    /// When enabled externally by a scheduler node over `StageColdInstall`, assigns each local
-    /// worker its own indexed notifier from `relay(worker_index)` so multi-rank peer processes can
-    /// order per-worker `Discard` completion against subsequent round-(N+1) `ColdAdmitted` frames.
-    pub(crate) fn set_staged_cold_install_indexed(
+    /// Enables staged cold-capture installation on `group`'s local workers so completed cold
+    /// captures are held in `Readiness` for leader-ordered [`Route::install_cold`]
+    /// synchronization, assigning each local worker its own indexed notifier from
+    /// `relay(worker_index)`.
+    pub(crate) fn enable_staged_cold_install_indexed(
         &self,
         group: GroupId,
-        staged: bool,
         mut relay: impl FnMut(usize) -> Option<ColdNotify>,
     ) -> Result<()> {
         let route = self.group(group)?;
         for (index, worker) in route.workers.iter().enumerate() {
-            worker.set_staged_cold_install(staged);
-            if staged {
-                worker.set_cold_notifier(relay(index));
-            }
+            worker.enable_staged_cold_install();
+            worker.set_cold_notifier(relay(index));
         }
         Ok(())
     }

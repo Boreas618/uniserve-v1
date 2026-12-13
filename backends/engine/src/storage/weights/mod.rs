@@ -213,11 +213,61 @@ impl Pack {
 
 /// A reserved byte slot inside a shared [`Pack`] allocation, carrying cloned handles so writes,
 /// stream synchronization, and read-only VMM mapping execute without holding `WeightStore::state`.
+///
+/// Implements [`Drop`] rollback: if dropped without being committed via
+/// [`WeightStore::commit_packed_mapping`], removes its reserved byte range from `pack.taken` and
+/// frees the pack's backing storage if the pack is otherwise empty.
 struct ReservedPackSlot {
     storage: u64,
     offset: usize,
+    length: usize,
     written: Arc<Storage>,
     descriptor: Arc<OwnedFd>,
+    rollback: Option<(Arc<Mutex<State>>, Arc<StorageClient>)>,
+}
+
+impl Drop for ReservedPackSlot {
+    fn drop(&mut self) {
+        let Some((state, client)) = self.rollback.take() else {
+            return;
+        };
+        let range = self.offset..self.offset + self.length;
+        let freed_pack = {
+            let mut state = lock(&state);
+            let mut emptied = None;
+            if let Some(index) = state.packs.iter().position(|p| p.storage == self.storage) {
+                let pack = &mut state.packs[index];
+                if let Some(pos) = pack.taken.iter().position(|r| *r == range) {
+                    pack.taken.remove(pos);
+                }
+                let has_entries = match &pack.entries {
+                    PackEntries::Retained(tensors) => !tensors.is_empty(),
+                    PackEntries::Ephemeral(keys) => !keys.is_empty(),
+                };
+                if pack.taken.is_empty() && !has_entries {
+                    let removed = state.packs.remove(index);
+                    if removed.is_retained() {
+                        state.metrics.packed_allocations =
+                            state.metrics.packed_allocations.saturating_sub(1);
+                    }
+                    emptied = Some(removed);
+                }
+            }
+            emptied
+        };
+        if let Some(pack) = freed_pack {
+            let storage_id = pack.storage;
+            drop(pack);
+            crate::reaper::run(move |background| {
+                let _ = platform::reclaim::flush(background);
+                let _ = client.put(
+                    "freeing rolled-back weight pack storage",
+                    vec![storage_id],
+                    Vec::new(),
+                );
+            });
+        }
+    }
 }
 
 /// A newly allocated whole-granularity Storage Server allocation mapped writable for population.
@@ -311,7 +361,7 @@ pub struct WeightStore {
     /// The gather of runs on the store's device that its conversions between layouts launch
     /// ([`Self::converter`]); `None` for a store that converts nothing on its device.
     converter: Option<Arc<Converter>>,
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
 }
 
 impl WeightStore {
@@ -339,7 +389,7 @@ impl WeightStore {
             offload: OnceLock::new(),
             readonly: None,
             converter: None,
-            state: Mutex::new(State::default()),
+            state: Arc::new(Mutex::new(State::default())),
         })
     }
 

@@ -247,6 +247,9 @@ pub(super) struct Thread {
     /// The rank's statement of the steps it has in flight, by which background driver calls of
     /// the process enter in the slack between its launches ([`platform::step_slack`]).
     launcher: platform::step_slack::Launcher,
+    /// Cached mapping from served function name to runner index, rebuilt whenever runners or their
+    /// served function tables change so per-batch dispatch is O(1).
+    runner_by_function: HashMap<String, usize>,
     /// By runner, tokens and requests of a batch: the time from the launch of the last such
     /// batch to the landing of its outputs, which predicts when the next such batch ends.
     /// The page-locked staging reserved for each batch in flight, by its submission's number:
@@ -367,6 +370,7 @@ impl Thread {
         markers: Option<Arc<profiling::markers::Markers>>,
         nvtx_ranges: Arc<AtomicBool>,
     ) -> Self {
+        let runner_by_function = Self::build_runner_index(&runners);
         Self {
             device,
             runners,
@@ -395,6 +399,7 @@ impl Thread {
             copying: HashMap::new(),
             copy_set_remaining: HashMap::new(),
             launcher: platform::step_slack::Launcher::new(),
+            runner_by_function,
             step_times: HashMap::new(),
             staging: HashMap::new(),
             renewing: HashMap::new(),
@@ -2529,6 +2534,7 @@ impl Thread {
             }
         }
         self.queue.set_functions(functions);
+        self.refresh_runner_index();
         Ok(())
     }
 
@@ -3205,6 +3211,7 @@ impl Thread {
             self.readiness.forget(number);
         }
         self.queue.set_functions(self.served_functions());
+        self.refresh_runner_index();
 
         let mut actions = Vec::with_capacity(renew.len());
         for index in renew {
@@ -3351,6 +3358,7 @@ impl Thread {
             self.readiness.forget(number);
         }
         self.queue.set_functions(self.served_functions());
+        self.refresh_runner_index();
         rolled_back
     }
 
@@ -3472,11 +3480,28 @@ impl Thread {
         }
     }
 
+    fn build_runner_index(runners: &[Box<dyn Runner>]) -> HashMap<String, usize> {
+        let mut index = HashMap::new();
+        for (idx, runner) in runners.iter().enumerate() {
+            for function in runner.functions() {
+                index.entry(function.clone()).or_insert(idx);
+            }
+            for function in runner.reshaped_functions() {
+                index.entry(function.clone()).or_insert(idx);
+            }
+        }
+        index
+    }
+
+    fn refresh_runner_index(&mut self) {
+        self.runner_by_function = Self::build_runner_index(&self.runners);
+    }
+
     /// The runner that serves `function`.
     fn runner_of(&self, function: &str) -> Result<usize> {
-        self.runners
-            .iter()
-            .position(|runner| runner.functions().iter().any(|served| served == function))
+        self.runner_by_function
+            .get(function)
+            .copied()
             .ok_or_else(|| {
                 Error::Invariant(format!(
                     "no runner of this worker serves function {function:?}"

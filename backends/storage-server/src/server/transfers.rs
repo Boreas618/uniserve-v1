@@ -2133,9 +2133,12 @@ impl Server {
             self.connections
                 .push_event(transfer_server, Event::PeerEnded { peer: id }, Vec::new());
         }
-        let cancelled = self.cancel_where(
-            |_, task| matches!(task.owner, Owner::Client { id: owner, .. } if id == owner),
-        );
+        let client_derives = self.derives.tags_for_client(id);
+        let cancelled = self.cancel_where(|_, task| match task.owner {
+            Owner::Client { id: owner, .. } => id == owner,
+            Owner::Derive { number } => client_derives.contains(&number),
+            _ => false,
+        });
         if cancelled > 0 {
             tracing::info!(
                 tasks = cancelled,

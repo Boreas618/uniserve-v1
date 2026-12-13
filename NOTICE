@@ -11,11 +11,6 @@ own license:
   MIT OR Apache-2.0 (backends/tensor/LICENSE-MIT,
   backends/tensor/LICENSE-APACHE).
 
-- statrs (https://github.com/statrs-dev/statrs), Copyright (c) 2016 Michael
-  Ma, under the MIT License (backends/tensor/LICENSE-MIT):
-  backends/tensor/src/cpu/erf.rs, the error function of the tensor library's
-  CPU backend, is statrs' source.
-
 - TensorRT-LLM (https://github.com/NVIDIA/TensorRT-LLM), Copyright (c)
   2022-2026, NVIDIA CORPORATION. All rights reserved., under the Apache
   License, Version 2.0:

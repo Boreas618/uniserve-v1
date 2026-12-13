@@ -163,6 +163,17 @@ def test_a_pin_without_a_library_refuses_to_name_one(tmp_path):
         fetch.library(fetch.pin("deepep"), tmp_path)
 
 
+@pytest.mark.parametrize("pin_name", ["trtllm-gen-fmha", "trtllm-gen-bmm"])
+def test_trtllm_pins_are_declared_in_toml_manifests(pin_name):
+    declared = fetch.pin(pin_name)
+    assert declared.manifest == "checksums.txt"
+    assert declared.listing == ""
+    assert len(declared.sha256) == 64
+    assert isinstance(declared.origin, fetch.Files)
+    assert declared.origin.base.startswith("https://")
+    assert declared.origin.base.endswith("/")
+
+
 def test_a_compile_job_only_reads_the_cache_and_records_what_it_misses(
     tmp_path, monkeypatch
 ):

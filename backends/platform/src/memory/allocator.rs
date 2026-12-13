@@ -27,8 +27,9 @@ use std::sync::Arc;
 
 use super::pool::{Block, Budget, POOLS, PoolKind, VirtualPool};
 use super::vmm::HandleType;
-use crate::Background;
-use crate::{Device, DeviceId, DevicePtr, DeviceRange, Drained, Error, Quiet, Result};
+use crate::{
+    Background, Device, DeviceId, DevicePtr, DeviceRange, Drained, Error, Lender, Quiet, Result,
+};
 
 /// A block of device storage given out by an [`Allocator`]: its address, the
 /// storage mapped there, its pool, and the descriptor it exports to other
@@ -103,6 +104,25 @@ impl Buffer {
     /// both.
     pub fn export(&self, background: &Background) -> Result<OwnedFd> {
         self.block.export(background)
+    }
+
+    /// Binds a single [`Lender`] to this buffer's region in the permission map, keeping `backing`
+    /// alive for as long as the lender or any [`crate::Lease`] minted from it lives.
+    ///
+    /// At most one active lender may be bound to a buffer's region at a time so
+    /// [`Lender::drained`] produces an unforgeable [`Drained`] proof tied to this exact region.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Leased`] if an active lender or lease is already bound to this buffer's
+    /// region, or [`Error::InvalidArgument`] if the region has already been observed drained.
+    pub fn lender_keeping<T: std::any::Any + Send + Sync>(&self, backing: T) -> Result<Lender> {
+        self.block.bind_lender(backing)
+    }
+
+    /// Binds a single [`Lender`] to this buffer's region without retaining extra backing state.
+    pub fn lender(&self) -> Result<Lender> {
+        self.lender_keeping(())
     }
 }
 

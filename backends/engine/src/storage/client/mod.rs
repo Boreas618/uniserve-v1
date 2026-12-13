@@ -52,7 +52,6 @@ mod transport;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use anyhow::Context as _;
@@ -485,7 +484,6 @@ impl StorageClient {
             gpu,
             total,
             client: dedicated,
-            active: AtomicBool::new(false),
             ledger: Mutex::new(DeltaLedger::default()),
             raising: Mutex::new(()),
             scope: platform::private::current_scope(),

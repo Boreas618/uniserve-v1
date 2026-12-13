@@ -1987,6 +1987,35 @@ pub proof fn theorem_regions_reclamation(
 
 } // verus!
 
+impl RegionRule {
+    /// Parses the canonical variant name emitted in conformance logs back into a [`RegionRule`].
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "Unknown" => Some(Self::Unknown),
+            "Empty" => Some(Self::Empty),
+            "Overlap" => Some(Self::Overlap),
+            "Capacity" => Some(Self::Capacity),
+            "State" => Some(Self::State),
+            _ => None,
+        }
+    }
+
+    /// Returns `(category, statement)` explaining the invariant enforced by this rule.
+    #[must_use]
+    pub const fn explanation(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Unknown | Self::Capacity => {
+                ("well-formedness", "it names what the ledger does not hold")
+            }
+            Self::Empty | Self::Overlap | Self::State => (
+                "region",
+                "a region is mapped only over addresses no held region covers, unmapped only once retired with no lease held, and its backing replaced or given back only while its device is quiet",
+            ),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -37,7 +37,10 @@ impl Scheduler {
         // A tail holds the request's positions past its last full block; it stays the request's
         // own cell, so it names no checkpoint, no shared cell of the request and no offer.
         let tail = publish.tokens();
-        let tokens = u16::try_from(tail.unwrap_or(self.arenas.block_size)).unwrap_or(u16::MAX);
+        let tokens = match tail {
+            Some(n) => u16::try_from(n).unwrap_or_else(|_| self.arenas.block_tokens()),
+            None => self.arenas.block_tokens(),
+        };
         let snapshots = if tail.is_none()
             && !self.arenas.overwritten.is_empty()
             && self
@@ -55,7 +58,6 @@ impl Scheduler {
             for place in snapshots {
                 entry.binding.strays.remove(&place);
             }
-            entry.binding.shared.reserve(publish.blocks().len());
             entry.binding.shared.extend(
                 publish
                     .blocks()
@@ -419,7 +421,7 @@ impl Scheduler {
         // it) is a position the request computes and writes: the owner gives the loaded block
         // back, which stays cached under its key, before its first step grows over that
         // position, so the step's `Grow` places a page of its own there and no write lands in
-        // the loaded block (A4).
+        // the loaded block.
         let mapped: HashSet<(u8, u32)> = blocks
             .iter()
             .filter_map(|(context, index, _)| {
@@ -1154,8 +1156,8 @@ impl Scheduler {
     pub(super) fn lend(&mut self, lend: hlse_core::serving::Lend) {
         // On a same-layout dual-arena lending drain (`!drain.shrink`), defer submitting
         // `Request::Lend` strictly until pending `kv_rw -> kv_ro` publish promotions settle so
-        // newly committed GDN checkpoints and KV blocks land in shared `kv_ro` before the
-        // successor runs `Request::Take`.
+        // newly committed recurrent-state checkpoints and KV blocks land in shared `kv_ro` before
+        // the successor runs `Request::Take`.
         let defer_for_promotions = self.has_pending_dual_promotions();
         self.control
             .take(hlse_core::serving::ControlInput::SubmitOrDeferLend {
@@ -1257,8 +1259,8 @@ impl Scheduler {
         let trace = entry.input.trace;
         // A lend of this pool runs one in-place `Take` pass first so same-layout continuations
         // zero-copy adopt shared `kv_ro` blocks even when a pre-copy holder already populated
-        // private `kv_rw` blocks (`Minimal-Copy Dual-Arena Partition`); both sets are unioned in
-        // `self.adopted` so `Import` copies only the remaining dirty tail.
+        // private `kv_rw` blocks; both sets are unioned in `self.adopted` so `Import` copies only
+        // the remaining dirty tail.
         if self.lent_here(&lend) && !self.handoff.adoptions_done.contains(&owner) {
             self.adopt_in_place(owner, &lend, import);
             return;
@@ -1339,7 +1341,8 @@ impl Scheduler {
             positions = ?(base, top),
             transport = %match wire_transport {
                 None => "local".to_owned(),
-                Some(wire) => format!("{wire:?}"),
+                Some(Some(wire)) => format!("{wire:?}"),
+                Some(None) => format!("unknown({})", transport.0),
             },
             realtime_ms = crate::profiling::markers::realtime() / 1_000_000,
             "a handoff's import starts"
@@ -2470,7 +2473,7 @@ impl Scheduler {
             }
         }
         for (rw, deficit) in deficits {
-            self.request_arena_expansion(rw, deficit, 0);
+            self.expand_arena(rw, deficit);
         }
         needs.keys().any(|&arena| self.arenas.is_expanding(arena))
     }
@@ -3051,7 +3054,7 @@ impl Scheduler {
             self.wake_short_imports();
             return;
         }
-        let tokens = u16::try_from(self.arenas.block_size).unwrap_or(u16::MAX);
+        let tokens = self.arenas.block_tokens();
         for (class, at, key) in commit_list {
             self.record_committing_key(key);
             self.pair.submit(runtime::Request::Commit {

@@ -669,35 +669,4 @@ mod tests {
         assert_eq!(restored.lease, worker.lease);
         assert_eq!(restored.applying, worker.applying);
     }
-
-    #[test]
-    fn worker_checkpoint_rejects_legacy_v1_payload() {
-        let settings = test_settings();
-        let mut worker = Worker::new(settings);
-        worker.retired = true;
-        worker.lease = Some(Lease {
-            id: 7,
-            instance: 7,
-            ranks: 2,
-        });
-
-        // Legacy v1 hand-rolled payload (version byte == 1) must be ignored cleanly on restore.
-        let mut legacy_v1 = Vec::new();
-        legacy_v1.extend_from_slice(&CHECKPOINT_MAGIC);
-        legacy_v1.push(1);
-        legacy_v1.push(0);
-        legacy_v1.push(0);
-        legacy_v1.push(0);
-
-        worker.restore(legacy_v1);
-        assert!(worker.retired);
-        assert_eq!(
-            worker.lease,
-            Some(Lease {
-                id: 7,
-                instance: 7,
-                ranks: 2,
-            })
-        );
-    }
 }

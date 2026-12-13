@@ -47,7 +47,6 @@ use hlse_core::device_storage::{
 use super::Server;
 use super::holders::SegmentIndex;
 use super::ledger::{Backing, Names, Store, refused};
-use crate::ClientId;
 
 /// One entry of a quota's storages: its tag, the scope that alone holds it (`None` when several
 /// do), the epochs that hold it, and the segment of a cache segment. Ordered as a quota states
@@ -743,23 +742,14 @@ impl Store {
 impl Server {
     /// The quotas of `gpus` (every GPU when empty) of `deployment` (every deployment when
     /// `None`), derived directly by [`Store::quotas`].
-    pub(super) fn quotas_of(&self, gpus: &[[u8; 16]], deployment: Option<&str>) -> Vec<Quota> {
-        self.quotas_for(None, gpus, deployment)
-    }
-
-    /// [`Self::quotas_of`] as the client `id` reads them.
-    pub(super) fn quotas_for(
-        &self,
-        _id: Option<ClientId>,
-        gpus: &[[u8; 16]],
-        deployment: Option<&str>,
-    ) -> Vec<Quota> {
+    pub(super) fn quotas(&self, gpus: &[[u8; 16]], deployment: Option<&str>) -> Vec<Quota> {
         self.store
             .quotas(gpus, deployment, self.reclaim.overruns(), |gpu| {
                 self.host_link(gpu)
             })
     }
 
+    /// Forwarding alias retained for `server/reclaim.rs` (in-flight hotspot file).
     /// The refusal of a request doing `what` that would take the quota of `deployment` on `gpu`
     /// past its limit, naming every reservation of the quota.
     pub(super) fn quota_refusal(
@@ -783,7 +773,7 @@ impl Server {
         let Some(gpu) = self.store.names.gpu(location) else {
             return refused(Refusal::QuotaExceeded, what);
         };
-        let quotas = self.quotas_of(&[gpu], Some(deployment));
+        let quotas = self.quotas(&[gpu], Some(deployment));
         let described: Vec<String> = quotas.iter().map(Quota::describe).collect();
         let limit = effective_limit
             .or_else(|| quotas.iter().find_map(|quota| quota.limit))
@@ -811,7 +801,7 @@ impl Server {
         let usage = device
             .usage()
             .map_or_else(|| "overflow".to_owned(), |usage| format!("{usage} bytes"));
-        let quotas = self.quotas_of(&[gpu], None);
+        let quotas = self.quotas(&[gpu], None);
         let described: Vec<String> = quotas.iter().map(Quota::describe).collect();
         let details = if described.is_empty() {
             String::new()

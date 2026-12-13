@@ -49,7 +49,7 @@
 //! records and runs nothing.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -383,14 +383,9 @@ pub(crate) struct Capturer {
     thread: Option<JoinHandle<()>>,
 }
 
-/// Monotonic per-`Capturer` slot identifier so multiple coexisting co-resident epochs inside one
-/// resident `hlse engine` process spawn uniquely named capture and retarget threads with zero
-/// cross-slot static interference.
-static NEXT_CAPTURER_SLOT: AtomicUsize = AtomicUsize::new(1);
-
 impl Capturer {
-    /// Starts the capture thread of `device` (`None` for a worker of no device) over
-    /// `instances`, each runner's capture instance and planning instance in the worker's order
+    /// Starts the capture thread of `device` (`None` for a worker of no device) for `(group, rank)`
+    /// over `instances`, each runner's capture instance and planning instance in the worker's order
     /// of runners, handing what it makes to the worker through `queue` and synchronizing state
     /// transitions with the verified [`CaptureCoordinator`] inside `readiness`. `planned` is what
     /// the rank's load planned on the device: the native kernels whose first use it planned and
@@ -401,6 +396,7 @@ impl Capturer {
     /// When the thread cannot start.
     pub(crate) fn spawn(
         device: Option<DeviceId>,
+        (group, rank): (storage::runtime::GroupId, usize),
         instances: Instances,
         first_generation: u64,
         queue: Arc<Queue>,
@@ -413,10 +409,9 @@ impl Capturer {
         let (work_tx, work_rx) = crossbeam_channel::unbounded::<Work>();
         let (priority_tx, priority_rx) = crossbeam_channel::unbounded::<PriorityJob>();
         let readiness_thread = Arc::clone(&readiness);
-        let slot_id = NEXT_CAPTURER_SLOT.fetch_add(1, Ordering::Relaxed);
         let name = match device {
-            Some(device) => format!("capture-s{slot_id}-d{}", device.0),
-            None => format!("capture-s{slot_id}-host"),
+            Some(device) => format!("capture-g{}-r{rank}-d{}", group.0, device.0),
+            None => format!("capture-g{}-r{rank}-host", group.0),
         };
 
         let slot_ctx = crate::process::control::host::EpochContext::current();
@@ -2054,13 +2049,12 @@ impl Readiness {
         })
     }
 
-    /// Configures whether completed cold-bucket captures stay stashed in `Readiness` for
-    /// cross-node `StageCold -> Activate` synchronization (`true`) or deliver `Job::InstallCold`
-    /// straight to this worker's queue (`false`).
-    pub(crate) fn set_staged_cold_install(&self, staged: bool) {
+    /// Enables staged cold-capture installation so completed cold-bucket captures stay stashed in
+    /// `Readiness` for cross-node `StageCold -> Activate` synchronization.
+    pub(crate) fn enable_staged_cold_install(&self) {
         let _ = cc_step(
             &mut lock(&self.inner).coord,
-            CaptureInput::SetStagedColdInstall { staged },
+            CaptureInput::SetStagedColdInstall { staged: true },
         );
     }
 
@@ -3000,6 +2994,7 @@ mod tests {
 
         let cap_a = Capturer::spawn(
             None,
+            (storage::runtime::GroupId(0), 0),
             Instances::new(),
             1,
             queue_a,
@@ -3009,6 +3004,7 @@ mod tests {
         .expect("slot A capturer starts");
         let cap_b = Capturer::spawn(
             None,
+            (storage::runtime::GroupId(0), 1),
             Instances::new(),
             1,
             queue_b,
@@ -3104,10 +3100,11 @@ mod tests {
     #[test]
     fn capture_cold_refuses_fallback_to_serving_instance_when_trial_instance_missing() {
         let readiness = Arc::new(Readiness::default());
-        readiness.set_staged_cold_install(true);
+        readiness.enable_staged_cold_install();
         let queue = Queue::new(Vec::new());
         let cap = Capturer::spawn(
             None,
+            (storage::runtime::GroupId(0), 0),
             Instances::new(),
             1,
             queue,
@@ -3184,7 +3181,7 @@ mod tests {
             };
 
             let readiness = Arc::new(Readiness::default());
-            readiness.set_staged_cold_install(true);
+            readiness.enable_staged_cold_install();
             readiness.register_instance(0, 1);
             lock(&readiness.inner).trial_instance_keys.insert((2, 0));
 
@@ -3291,7 +3288,7 @@ mod tests {
                 |bucket: &Bucket| fwd.graphs.capture(background, &fwd, bucket, &gen1).unwrap();
 
             let readiness = Readiness::default();
-            readiness.set_staged_cold_install(true);
+            readiness.enable_staged_cold_install();
 
             // Part A: `mark_evicted` removes `(1, k8)` directly from `CaptureCoordinator::readiness_ready`,
             // so both `is_ready` and `wait_cold_ready` immediately treat it as uncaptured.
@@ -3342,7 +3339,7 @@ mod tests {
             // Part C: `finish_bg_capture` likewise leaves `readiness_ready` cleared until `ready()`
             // installs the graph into serving `Graphs`.
             let readiness_bg = Readiness::default();
-            readiness_bg.set_staged_cold_install(true);
+            readiness_bg.enable_staged_cold_install();
             let b4 = Bucket::decode(4, true);
             let k4 = (0_usize, b4.clone());
             readiness_bg.ready(1, k4.clone());
@@ -3503,6 +3500,7 @@ mod tests {
         let queue = Queue::new(Vec::new());
         let cap = Capturer::spawn(
             None,
+            (storage::runtime::GroupId(0), 0),
             instances,
             1,
             queue,
@@ -3615,6 +3613,7 @@ mod tests {
         let queue = Queue::new(Vec::new());
         let cap = Capturer::spawn(
             None,
+            (storage::runtime::GroupId(0), 0),
             instances,
             1,
             queue,
@@ -3830,7 +3829,7 @@ mod tests {
             };
 
             let readiness = Arc::new(Readiness::default());
-            readiness.set_staged_cold_install(true);
+            readiness.enable_staged_cold_install();
             readiness.register_instance(0, 1);
             lock(&readiness.inner).trial_instance_keys.insert((2, 0));
 
@@ -4020,7 +4019,7 @@ mod tests {
             let pending_drains = Vec::new();
             let queue = Queue::new(Vec::new());
             let r_oom = Readiness::default();
-            r_oom.set_staged_cold_install(true);
+            r_oom.enable_staged_cold_install();
             r_oom.register_instance(0, 2);
 
             // Case 3a: 2 consecutive transient OOMs exhaust the single local retry -> `TransientRetry`,

@@ -273,6 +273,18 @@ impl JobQueue {
         }
     }
 
+    /// Sends `job` onto one persistent lane sender, mapping missing/closed lanes to `(fault, reason)`.
+    fn send_to<J: Job>(
+        lane: Option<&Sender<Task>>,
+        fault: proto::process::FaultKind,
+        reason: &'static str,
+        job: J,
+    ) -> std::result::Result<(), (proto::process::FaultKind, String)> {
+        lane.ok_or_else(|| (fault, reason.to_owned()))?
+            .send(Box::new(QueuedJob(job)))
+            .map_err(|_| (fault, reason.to_owned()))
+    }
+
     /// Dispatches `job` onto its declared [`Lane`].
     ///
     /// # Errors
@@ -284,70 +296,30 @@ impl JobQueue {
         job: J,
     ) -> std::result::Result<(), (proto::process::FaultKind, String)> {
         match job.lane() {
-            Lane::Serial => self
-                .operations
-                .as_ref()
-                .ok_or_else(|| {
-                    (
-                        proto::process::FaultKind::Operations,
-                        "the operations thread ended".to_owned(),
-                    )
-                })?
-                .send(Box::new(QueuedJob(job)))
-                .map_err(|_| {
-                    (
-                        proto::process::FaultKind::Operations,
-                        "the operations thread ended".to_owned(),
-                    )
-                }),
-            Lane::WorkPool => self
-                .work_pool
-                .as_ref()
-                .ok_or_else(|| {
-                    (
-                        proto::process::FaultKind::Work,
-                        "the engine work pool ended".to_owned(),
-                    )
-                })?
-                .send(Box::new(QueuedJob(job)))
-                .map_err(|_| {
-                    (
-                        proto::process::FaultKind::Work,
-                        "the engine work pool ended".to_owned(),
-                    )
-                }),
-            Lane::AdminPool => self
-                .admin_pool
-                .as_ref()
-                .ok_or_else(|| {
-                    (
-                        proto::process::FaultKind::Work,
-                        "the engine admin pool ended".to_owned(),
-                    )
-                })?
-                .send(Box::new(QueuedJob(job)))
-                .map_err(|_| {
-                    (
-                        proto::process::FaultKind::Work,
-                        "the engine admin pool ended".to_owned(),
-                    )
-                }),
-            Lane::QueryPool => self
-                .query_pool
-                .as_ref()
-                .ok_or_else(|| {
-                    (
-                        proto::process::FaultKind::Work,
-                        "the engine query pool ended".to_owned(),
-                    )
-                })?
-                .send(Box::new(QueuedJob(job)))
-                .map_err(|_| {
-                    (
-                        proto::process::FaultKind::Work,
-                        "the engine query pool ended".to_owned(),
-                    )
-                }),
+            Lane::Serial => Self::send_to(
+                self.operations.as_ref(),
+                proto::process::FaultKind::Operations,
+                "the operations thread ended",
+                job,
+            ),
+            Lane::WorkPool => Self::send_to(
+                self.work_pool.as_ref(),
+                proto::process::FaultKind::Work,
+                "the engine work pool ended",
+                job,
+            ),
+            Lane::AdminPool => Self::send_to(
+                self.admin_pool.as_ref(),
+                proto::process::FaultKind::Work,
+                "the engine admin pool ended",
+                job,
+            ),
+            Lane::QueryPool => Self::send_to(
+                self.query_pool.as_ref(),
+                proto::process::FaultKind::Work,
+                "the engine query pool ended",
+                job,
+            ),
             Lane::Detached(name) => self.spawn_detached(name, job).map(drop),
         }
     }

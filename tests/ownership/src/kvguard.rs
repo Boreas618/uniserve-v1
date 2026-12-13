@@ -1,16 +1,12 @@
-//! KVGuard's defects (arXiv:2611.06138, Table 1) that the rules make unwritable against an
-//! interface of the core.
+//! KV-cache ownership violations that `hlse_core`'s types make unwritable.
 //!
-//! Each item is one defect, named by KVGuard's identifier; its doctests are the defect, which
-//! does not compile, and the same code without the defect, which compiles and runs.
+//! Each module is named for the violation it prevents; its doctests show the invalid code
+//! failing to compile alongside valid code that compiles and runs.
 
-/// B3: the scheduler moved a request's write position back into the prefix it shares with
-/// another request, so the next step overwrote the shared, read-only blocks.
+/// Moving a request's write position back into a shared read-only prefix.
 ///
-/// The context machine holds every request's positions and lends them to the rest of the base
-/// as a share: a scheduler reads a request's committed position through `&` and cannot move it
-/// (E0594). The serving path does not take its positions from this machine yet, so the
-/// defect's outcome on the serving path waits for it.
+/// The context machine holds every request's positions and lends them as shared references: a
+/// caller reads a request's committed position through `&` and cannot mutate it (E0594).
 ///
 /// ```compile_fail,E0594
 /// use hlse_core::Machine;
@@ -40,4 +36,4 @@
 ///
 /// assert_eq!(machine.requests()[0].n, 0);
 /// ```
-pub mod b03 {}
+pub mod shared_prefix_write_position_immutable {}

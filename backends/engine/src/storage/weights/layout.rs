@@ -8,18 +8,14 @@ use weights::{Shape, WeightKey};
 
 use crate::error::{Error, Result, report};
 
-/// The allocation a weight of `length` bytes takes when it has one of its own: its length
-/// rounded up to `granularity`, in which the Storage Server imports a retained allocation.
-/// `None` when the rounded length overflows.
-///
-/// A weight's length is its shape's, so it is a whole multiple of the granularity only by
-/// accident: an embedding of 622329856 bytes against a granularity of 2097152 is refused by
-/// the import unless its allocation is rounded.
 /// Rounds a weight's byte length `length` up to a whole multiple of `granularity` (mapping `0` to
 /// `Some(0)`, unlike [`crate::storage::capacity::CapacityPlanner::allocation_bytes`] which maps
 /// non-empty pool bytes to at least one granularity). Returns `None` on overflow.
 pub(super) fn rounded_allocation_bytes(length: usize, granularity: usize) -> Option<usize> {
-    length.div_ceil(granularity).checked_mul(granularity)
+    if granularity == 0 {
+        return None;
+    }
+    length.checked_next_multiple_of(granularity)
 }
 
 /// Where a weight of `length` bytes goes in a shared allocation of `allocation` bytes that

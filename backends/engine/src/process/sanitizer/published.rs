@@ -5,7 +5,8 @@
 //! outputs on the exact real [`ReplayBatch`] selected from `ReplayBuffer`, and its
 //! self-calibration baseline (`eps_nat_max`, `eps_nat_mean`) with the sample it was measured on:
 //! that batch and the further real batches of the session, each bisected. The successor epoch's
-//! sanitizer replays that exact real `ReplayBatch` (with `0x7FC0_0000` `PoisonPool` and `D = 4`
+//! sanitizer replays that exact real `ReplayBatch` (with `0x7FC0_0000` `PoisonPool` and
+//! [`super::replay::FOLLOWUP_DECODE_STEPS`]
 //! teacher-forced follow-up decode) and evaluates the exact same
 //! [`super::numeric_gate::evaluate_gate`].
 //!
@@ -342,8 +343,63 @@ pub(crate) fn is_tier1_isomorphic(
         && predecessor.calibration.eps_nat_mean.is_finite()
 }
 
-/// Canonical description of a deployment's parallel reduction layout, including tensor/pipeline
-/// group sharding and routed-expert parallelism (`moe.expert_parallel` and expert-union width).
+/// Explicit wire formatting for [`WorkerGroupRole`] in [`layout`].
+///
+/// Uses exhaustive pattern matching instead of `Debug` so layout keys remain immune to derive
+/// changes while preserving the exact canonical cross-build wire spelling (`"Model"`, `"Experts"`).
+fn format_role(role: WorkerGroupRole) -> &'static str {
+    match role {
+        WorkerGroupRole::Model => "Model",
+        WorkerGroupRole::Experts => "Experts",
+    }
+}
+
+/// Explicit wire formatting for [`proto::config::SequenceParallel`] in [`layout`].
+///
+/// Preserves the exact cross-build wire spelling emitted by predecessors without relying on
+/// `#[derive(Debug)]`.
+fn format_sequence_parallel(sp: &proto::config::SequenceParallel) -> String {
+    use proto::config::{HeadProjection, SequenceParallel};
+    match sp {
+        SequenceParallel::Local => "Local".to_owned(),
+        SequenceParallel::Ulysses {
+            ulysses_degree,
+            projection,
+            projection_rows,
+        } => {
+            let proj = match projection {
+                HeadProjection::Gather => "Gather",
+                HeadProjection::Exchange => "Exchange",
+            };
+            let rows = match projection_rows {
+                Some(rows) => format!("Some({rows})"),
+                None => "None".to_owned(),
+            };
+            format!(
+                "Ulysses {{ ulysses_degree: {ulysses_degree}, projection: {proj}, \
+                 projection_rows: {rows} }}"
+            )
+        }
+        SequenceParallel::Allgather { allgather_degree } => {
+            format!("Allgather {{ allgather_degree: {allgather_degree} }}")
+        }
+        SequenceParallel::Hybrid {
+            ulysses_degree,
+            allgather_degree,
+        } => format!(
+            "Hybrid {{ ulysses_degree: {ulysses_degree}, allgather_degree: {allgather_degree} }}"
+        ),
+    }
+}
+
+/// Explicit wire formatting for `Option<BlockDistribution>` in [`layout`].
+fn format_distribution(dist: Option<proto::config::BlockDistribution>) -> &'static str {
+    match dist {
+        None => "None",
+        Some(proto::config::BlockDistribution::TemporalUnits) => "Some(TemporalUnits)",
+    }
+}
+
 pub(crate) fn layout(config: &EngineConfig) -> String {
     let groups: BTreeSet<String> = config
         .parallel
@@ -355,15 +411,15 @@ pub(crate) fn layout(config: &EngineConfig) -> String {
                 .iter()
                 .map(|(name, block)| {
                     format!(
-                        "{name} tp{} pp{} {:?} {:?}",
+                        "{name} tp{} pp{} {} {}",
                         block.tensor_parallel_size,
                         block.pipeline_parallel_size,
-                        block.sequence_parallel,
-                        block.distribution
+                        format_sequence_parallel(&block.sequence_parallel),
+                        format_distribution(block.distribution)
                     )
                 })
                 .collect();
-            format!("{:?} [{}]", group.role, blocks.join(", "))
+            format!("{} [{}]", format_role(group.role), blocks.join(", "))
         })
         .collect();
 
@@ -837,5 +893,54 @@ impl Publisher {
         }
         let published = decode_published(&bytes)?;
         Ok(Some(published))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroUsize;
+
+    use super::*;
+    use proto::config::{BlockDistribution, HeadProjection, SequenceParallel, WorkerGroupConfig};
+
+    #[test]
+    fn layout_wire_format_matches_canonical_predecessor_spelling() {
+        let mut config = testkit::serving::launch().engine_config;
+        config.device.devices = vec![0, 1, 2, 3];
+        config.parallel.tensor_parallel_size = NonZeroUsize::new(4).unwrap();
+        config.parallel.data_parallel_size = NonZeroUsize::new(1).unwrap();
+        config.parallel.worker_groups =
+            WorkerGroupConfig::shorthand("host-0", &config.device, 4, 1).unwrap();
+        assert_eq!(layout(&config), "Model [model tp4 pp1 Local None]");
+
+        assert_eq!(format_role(WorkerGroupRole::Model), "Model");
+        assert_eq!(format_role(WorkerGroupRole::Experts), "Experts");
+        assert_eq!(format_sequence_parallel(&SequenceParallel::Local), "Local");
+        assert_eq!(
+            format_sequence_parallel(&SequenceParallel::Ulysses {
+                ulysses_degree: 2,
+                projection: HeadProjection::Exchange,
+                projection_rows: Some(128),
+            }),
+            "Ulysses { ulysses_degree: 2, projection: Exchange, projection_rows: Some(128) }"
+        );
+        assert_eq!(
+            format_sequence_parallel(&SequenceParallel::Allgather {
+                allgather_degree: 4,
+            }),
+            "Allgather { allgather_degree: 4 }"
+        );
+        assert_eq!(
+            format_sequence_parallel(&SequenceParallel::Hybrid {
+                ulysses_degree: 2,
+                allgather_degree: 2,
+            }),
+            "Hybrid { ulysses_degree: 2, allgather_degree: 2 }"
+        );
+        assert_eq!(format_distribution(None), "None");
+        assert_eq!(
+            format_distribution(Some(BlockDistribution::TemporalUnits)),
+            "Some(TemporalUnits)"
+        );
     }
 }

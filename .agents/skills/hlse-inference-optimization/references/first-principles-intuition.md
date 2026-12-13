@@ -8,23 +8,14 @@ This reference lays out the mental models, hardware rulers, SASS verification ha
 
 Device probes (`kernel_seconds`) bracket every kernel launch with single-thread `range_marker` stamps. Never equate the summed isolated kernel times—or the probed wall step time—with production latency. The gap between the three numbers directly measures hardware overlap.
 
-### Illustrative Breakdown (4×Blackwell TP4, 35B MoE + Hybrid GDN, 128K Context, MTP=3, BS=8)
+### Interpreting the Three Timings (Isolated Sum, Probed Wall, Production Wall)
 
-| Kernel Family | Launches / Step | Probed `p50` | Isolated Sum |
-| :--- | ---: | ---: | ---: |
-| `kernel::gemm` | ~137 | 9.8 µs (`p99` 42.8 µs) | ~1.50–1.80 ms |
-| `kernel::sparse_experts` | 43 | 39.3 µs | ~1.69 ms |
-| `kernel::all_reduce_add_rms_norm` | 86 | 11.6 µs | ~1.00 ms |
-| `kernel::staged_attention` | 13 | 71.8 µs | ~0.93 ms |
-| `kernel::gated_delta_conv` | 30 | 27.8 µs | ~0.83 ms |
-| Remaining fused & control ops (`rope_kv_stage`, `gated_scatter`, `all_reduce_argmax`, `copy_rows_batch`, `verify_commit`, `rms_norm`, `rotary`, `embedding`, `index_select`, `accept`, `prepare_inputs`, etc.) | ~80 | 6–14 µs | ~0.75 ms |
-| **Sum of Isolated Kernels** | **~390** | — | **~6.7–7.0 ms** |
-| **Probed Wall Step** | — | — | **~8.15 ms** |
-| **Non-Probed Production Wall Step** | — | — | **~4.83–4.90 ms** |
+For a step composed of $N$ kernel launches with median isolated durations $t_i$:
 
-Reading the two deltas:
-- **Probed wall (~8.15 ms) − Isolated sum (~6.9 ms) ≈ 1.25 ms**: Stamp launch and pinned-memory write overhead across ~390 marker pairs.
-- **Isolated sum (~6.9 ms) − Production wall (~4.85 ms) ≈ 2.05 ms**: Real **Blackwell PDL inter-kernel overlap** reclaimed per step.
+- **Probed wall − $\sum t_i$**: Marker launch and pinned-memory timestamp write overhead across the $N$ bracketed launches.
+- **$\sum t_i$ − Non-probed production wall**: Real **Blackwell PDL inter-kernel overlap** reclaimed per step (often 1–3 ms on deep 300+ launch graphs).
+
+Always break down `kernel_seconds` by kernel family (`gemm`, `sparse_experts`, `all_reduce_add_rms_norm`, `staged_attention`, linear-attention/GDN kernels, and fused/control ops), sum `p50 × launches_per_step`, and compare against non-probed production wall `step_ms` before prioritizing a target.
 
 ### Diagnosing "Locally Faster, Globally Slower"
 
@@ -101,17 +92,14 @@ Optimizations routinely invert sign across batch sizes. Never generalize a BS=1 
 
 ## 5. The Compounding Effect of Micro-Optimizations & Causal Discipline
 
-### Illustrative End-to-End Progression (4×Blackwell TP4, 35B MoE + Hybrid GDN, 128K `124,940` cached + `4,096` uncached, MTP=3)
+### Typical Optimization Progression Across Tiers
 
-| Stage | Primary Engineering Lever | BS=1 | BS=8 | BS=16 | BS=32 | BS=64 | BS=128 (Total) |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Initial Baseline** | Pre-fix serving path (host streaming IPC bottleneck + memory leak) | 43.4 ms | 237.4 ms | — | — | — | — |
-| **Clean Fused Baseline** | Leak fixed, fused GDN/MoE/AR+Norm, zero workload hacks | 7.20 ms | 8.79 ms | 11.13 ms | 14.67 ms | 26.35 ms | 52.27 ms (8.0K tok/s) |
-| **Host Lock Elimination** | O(1) `/metrics` aggregation (~928 ms → ~2.3 ms) | 5.73 ms | — | — | 14.14 ms | 22.24 ms | 33.83 ms (12.4K tok/s) |
-| **Full PDL + Lamport + CUDA MTP** | End-to-end Blackwell PDL, 3-ring Lamport, load-time projection fusion, CUDA MTP | 3.68 ms | 4.94 ms | 6.62 ms | 8.82 ms | 14.14 ms | 23.34 ms (17.8K tok/s) |
-| **Compounding Micro-Optimization Waves** | Stacking 10+ targeted 5–40 µs/layer & SASS wins (`shared_overlap` unbroken PDL, GDN Pass-2 inline & 4-CTA cluster, `topk_sort` 32/64, `small_bf16` GEMV/GEMM, vectorized `rms_norm`/`row_gather`, batched 3D M-RoPE, Lamport SASS overhaul) | **3.24 ms** (1,004/u) | **4.83 ms** (671/u) | **5.95 ms** (548/u) | **8.18 ms** (397/u) | **12.88 ms** (252/u) | **22.35 ms** (**18.6K tok/s**) |
+Optimization gains typically arrive in distinct structural tiers, followed by compounding micro-optimizations:
 
-Notice the final row: once a serving stack already runs at ~3.7–23.3 ms, there is rarely another single 2× silver bullet—yet disciplined compounding of 5–40 µs improvements still extracts another **4% to 12%** across every batch size on the Pareto frontier.
+1. **Clean Fused Baseline**: Resolve host/IPC bottlenecks and memory leaks, fuse core attention/MoE/collective-norm paths, and keep zero workload-specific shortcuts.
+2. **Host Contention Elimination**: Keep hot-path `/metrics` and observation aggregation O(1) so host lock waits never create multi-millisecond step bubbles at high batch sizes.
+3. **End-to-End PDL, Zero-Barrier Collectives & Native Speculative Chains**: Enable uninterrupted Blackwell PDL launch edges, zero-barrier NVSwitch collectives, load-time projection fusion, and native CUDA speculative drafting.
+4. **Compounding Micro-Optimization Waves**: Once the stack is already close to hardware bounds, single 2× silver bullets are rare—yet disciplined stacking of targeted 5–40 µs/layer & SASS wins (unbroken two-stream MoE overlap, inline state writeback, DSMEM clusters for small batches, vectorized norms/gathers, batched rotary, SASS barrier elimination) routinely extracts another **4% to 12%** across every batch size on the Pareto frontier.
 
 ### Seven-Step Causal Iteration Loop
 

@@ -527,6 +527,10 @@ pub(crate) struct EpochLoop {
     /// pools, and completion channel watched by `EpochLoop::serve`.
     pub(in crate::process) jobs: JobQueue,
     pub(in crate::process) launch: EngineArgs,
+    /// Shared immutable snapshot of `launch.engine_config`, refreshed whenever `launch.engine_config`
+    /// mutates (`sync_engine_config`) so high-rate ingress and routing paths clone an `Arc` instead
+    /// of deep-copying the full configuration on every request.
+    pub(in crate::process) engine_config: Arc<proto::config::EngineConfig>,
     /// Verified control state machine owning lifecycle, generation/program update state,
     /// promotion/drain generation gating, KV growth coordination, predecessor relist tracking,
     /// and prepared-expert byte accounting.
@@ -654,11 +658,13 @@ impl EpochLoop {
         let telemetry =
             telemetry::Telemetry::new(store, watchdog_timeout, report_period, join_timeout)?;
         let (start_cancel_tx, start_cancel_rx) = crossbeam_channel::bounded(0);
+        let engine_config = Arc::new(launch.engine_config.clone());
 
         Ok(Self {
             inbox,
             jobs,
             launch,
+            engine_config,
             control: EpochControl::new(),
             engine: None,
             peer_liveness,
@@ -683,6 +689,11 @@ impl EpochLoop {
             start_done: None,
             announced_handler_metadata: 0,
         })
+    }
+
+    /// Refreshes the shared `Arc<EngineConfig>` snapshot after mutating `self.launch.engine_config`.
+    pub(in crate::process) fn sync_engine_config(&mut self) {
+        self.engine_config = Arc::new(self.launch.engine_config.clone());
     }
 
     /// Applies `input` to the verified [`EpochControl`] state machine and drains its directives.
@@ -1468,82 +1479,13 @@ impl EpochLoop {
         let Some(kind) = command.kind else {
             return;
         };
-        match &kind {
-            Kind::HandleBytes(req) => tracing::debug!(
-                front,
-                id = req.id,
-                connection = req.connection,
-                input_len = req.input.len(),
-                stats_len = req.stats_json.len(),
-                slots = req.slots.len(),
-                "an engine command (HandleBytes)"
-            ),
-            Kind::FormatEvents(req) => tracing::debug!(
-                front,
-                id = req.id,
-                session_len = req.session.len(),
-                events = req.events.len(),
-                "an engine command (FormatEvents)"
-            ),
-            Kind::Route(req) => tracing::debug!(
-                front,
-                id = req.id,
-                slots = req.slots.len(),
-                held = ?req.held,
-                "an engine command (Route)"
-            ),
-            Kind::RouteBatch(req) => tracing::debug!(
-                front,
-                id = req.id,
-                slots = req.slots.len(),
-                items = req.items.len(),
-                "an engine command (RouteBatch)"
-            ),
-            Kind::SetTransfer(req) => tracing::debug!(
-                front,
-                id = req.id,
-                handoff = req.handoff.len(),
-                keep = req.keep.len(),
-                "an engine command (SetTransfer)"
-            ),
-            Kind::Notify(req) => tracing::debug!(
-                front,
-                id = req.id,
-                events_len = req.events_json.len(),
-                "an engine command (Notify)"
-            ),
-            Kind::FetchResponse(response) => tracing::debug!(
-                front,
-                id = response.id,
-                correlation_id = response.correlation_id,
-                rows_len = response.rows.len(),
-                "an engine command (FetchResponse)"
-            ),
-            Kind::MediaFetched(fetched) => tracing::debug!(
-                front,
-                id = fetched.id,
-                correlation_id = fetched.correlation_id,
-                "an engine command (MediaFetched)"
-            ),
-            // The daemon calls the controllers every period while the deployment serves.
-            Kind::TuneControllers(req) => tracing::debug!(
-                front,
-                id = req.id,
-                judged = req.trial.is_some(),
-                "an engine command (TuneControllers)"
-            ),
-            // The leader daemon hands the deployment's series every second.
-            Kind::Series(series) => tracing::trace!(
-                front,
-                id = series.id,
-                metrics = series.metrics.len(),
-                "an engine command (Series)"
-            ),
-            _ => tracing::info!(front, command = ?kind, "an engine command"),
-        }
         match kind {
-            Kind::Shutdown(_) => self.request_orderly(),
+            Kind::Shutdown(ref req) => {
+                tracing::info!(front, command = ?req, "an engine command");
+                self.request_orderly();
+            }
             Kind::Attach(attach) => {
+                tracing::info!(front, command = ?attach, "an engine command");
                 // The attach waits on another daemon, which welcomes this engine or closes the
                 // connection; it waits on a thread of its own, so that no operation waits behind
                 // it. When a cross-host leader handover names a new process socket, connect it
@@ -1580,6 +1522,7 @@ impl EpochLoop {
                 }
             }
             Kind::PrepareExperts(prepare) => {
+                tracing::info!(front, command = ?prepare, "an engine command");
                 let orders = prepare
                     .order
                     .into_iter()
@@ -1591,12 +1534,17 @@ impl EpochLoop {
                     Ok(RankOperation::PrepareExperts { orders }),
                 );
             }
-            Kind::StartExperts(start) => self.start_experts(front, start.id),
+            Kind::StartExperts(start) => {
+                tracing::info!(front, command = ?start, "an engine command");
+                self.start_experts(front, start.id);
+            }
             Kind::AbortExperts(abort) => {
+                tracing::info!(front, command = ?abort, "an engine command");
                 let _ = self.step_control(EpochInput::ClearPreparedExperts);
                 self.on_ranks(front, abort.id, Ok(RankOperation::AbortExperts));
             }
             Kind::LoadAdapter(load) => {
+                tracing::info!(front, command = ?load, "an engine command");
                 let operation = RankOperation::LoadAdapter {
                     slot: load.slot,
                     path: PathBuf::from(load.path),
@@ -1604,33 +1552,147 @@ impl EpochLoop {
                 self.on_ranks(front, load.id, Ok(operation));
             }
             Kind::UnloadAdapter(unload) => {
+                tracing::info!(front, command = ?unload, "an engine command");
                 let operation = RankOperation::UnloadAdapter { slot: unload.slot };
                 self.on_ranks(front, unload.id, Ok(operation));
             }
-            Kind::ReadSpans(read) => self.read_spans(front, read.id, read.since),
-            Kind::FetchResponse(response) => self.fetch_response(front, response),
+            Kind::ReadSpans(read) => {
+                tracing::info!(front, command = ?read, "an engine command");
+                self.read_spans(front, read.id, read.since);
+            }
+            Kind::FetchResponse(response) => {
+                tracing::debug!(
+                    front,
+                    id = response.id,
+                    correlation_id = response.correlation_id,
+                    rows_len = response.rows.len(),
+                    "an engine command (FetchResponse)"
+                );
+                self.fetch_response(front, response);
+            }
             // An answer of media reaches its handler with them (`input`); this one came with none.
-            Kind::MediaFetched(fetched) => self.media_fetched(front, fetched, Vec::new()),
-            Kind::HandleBytes(handle) => self.handle_bytes(front, handle),
-            Kind::FormatEvents(format) => self.format_events(front, format),
-            Kind::Route(route) => self.route(front, route),
-            Kind::RouteBatch(batch) => self.route_batch(front, batch),
-            Kind::Notify(notify) => self.notify(front, notify),
-            Kind::FormatJob(format) => self.format_job(front, format),
-            Kind::ApplyProgram(program) => self.apply_program(front, program),
-            Kind::TuneControllers(tune) => self.tune_controllers(front, tune),
-            Kind::ReadTargetLost(read) => self.read_target_lost(front, read.id),
-            Kind::ReadAddedWeights(read) => self.read_added_weights(front, read),
+            Kind::MediaFetched(fetched) => {
+                tracing::debug!(
+                    front,
+                    id = fetched.id,
+                    correlation_id = fetched.correlation_id,
+                    "an engine command (MediaFetched)"
+                );
+                self.media_fetched(front, fetched, Vec::new());
+            }
+            Kind::HandleBytes(handle) => {
+                tracing::debug!(
+                    front,
+                    id = handle.id,
+                    connection = handle.connection,
+                    input_len = handle.input.len(),
+                    stats_len = handle.stats_json.len(),
+                    slots = handle.slots.len(),
+                    "an engine command (HandleBytes)"
+                );
+                self.handle_bytes(front, handle);
+            }
+            Kind::FormatEvents(format) => {
+                tracing::debug!(
+                    front,
+                    id = format.id,
+                    session_len = format.session.len(),
+                    events = format.events.len(),
+                    "an engine command (FormatEvents)"
+                );
+                self.format_events(front, format);
+            }
+            Kind::Route(route) => {
+                tracing::debug!(
+                    front,
+                    id = route.id,
+                    slots = route.slots.len(),
+                    held = ?route.held,
+                    "an engine command (Route)"
+                );
+                self.route(front, route);
+            }
+            Kind::RouteBatch(batch) => {
+                tracing::debug!(
+                    front,
+                    id = batch.id,
+                    slots = batch.slots.len(),
+                    items = batch.items.len(),
+                    "an engine command (RouteBatch)"
+                );
+                self.route_batch(front, batch);
+            }
+            Kind::Notify(notify) => {
+                tracing::debug!(
+                    front,
+                    id = notify.id,
+                    events_len = notify.events_json.len(),
+                    "an engine command (Notify)"
+                );
+                self.notify(front, notify);
+            }
+            Kind::FormatJob(format) => {
+                tracing::info!(front, command = ?format, "an engine command");
+                self.format_job(front, format);
+            }
+            Kind::ApplyProgram(program) => {
+                tracing::info!(front, command = ?program, "an engine command");
+                self.apply_program(front, program);
+            }
+            // The daemon calls the controllers every period while the deployment serves.
+            Kind::TuneControllers(tune) => {
+                tracing::debug!(
+                    front,
+                    id = tune.id,
+                    judged = tune.trial.is_some(),
+                    "an engine command (TuneControllers)"
+                );
+                self.tune_controllers(front, tune);
+            }
+            Kind::ReadTargetLost(read) => {
+                tracing::info!(front, command = ?read, "an engine command");
+                self.read_target_lost(front, read.id);
+            }
+            Kind::ReadAddedWeights(read) => {
+                tracing::info!(front, command = ?read, "an engine command");
+                self.read_added_weights(front, read);
+            }
+            // The leader daemon hands the deployment's series every second.
             Kind::Series(series) => {
+                tracing::trace!(
+                    front,
+                    id = series.id,
+                    metrics = series.metrics.len(),
+                    "an engine command (Series)"
+                );
                 let id = series.id;
                 self.telemetry.store.feed(series, registry::clock::now());
                 self.operated(front, id, Ok(None));
             }
-            Kind::Tune(tune) => self.tune(front, &tune),
-            Kind::HoldSanitizer(hold) => self.hold_sanitizer(front, &hold),
-            Kind::SetTransfer(set_transfer) => self.set_transfer(front, set_transfer),
-            Kind::ResizeCache(resize) => self.resize_cache(front, &resize),
+            Kind::Tune(tune) => {
+                tracing::info!(front, command = ?tune, "an engine command");
+                self.tune(front, &tune);
+            }
+            Kind::HoldSanitizer(hold) => {
+                tracing::info!(front, command = ?hold, "an engine command");
+                self.hold_sanitizer(front, &hold);
+            }
+            Kind::SetTransfer(set_transfer) => {
+                tracing::debug!(
+                    front,
+                    id = set_transfer.id,
+                    handoff = set_transfer.handoff.len(),
+                    keep = set_transfer.keep.len(),
+                    "an engine command (SetTransfer)"
+                );
+                self.set_transfer(front, set_transfer);
+            }
+            Kind::ResizeCache(resize) => {
+                tracing::info!(front, command = ?resize, "an engine command");
+                self.resize_cache(front, &resize);
+            }
             Kind::CommitExperts(commit) => {
+                tracing::info!(front, command = ?commit, "an engine command");
                 let _ = self.step_control(EpochInput::ClearPreparedExperts);
                 let order: BTreeMap<String, Vec<u32>> = commit
                     .order
@@ -1659,7 +1721,8 @@ impl EpochLoop {
                     },
                 ));
             }
-            Kind::FlushCache(_) => {
+            Kind::FlushCache(ref flush) => {
+                tracing::info!(front, command = ?flush, "an engine command");
                 if self.control.is_boundary_blocked() {
                     tracing::warn!(refusal = lifecycle::BOUNDARY_REFUSAL, "a flush is refused");
                     return;
@@ -1762,6 +1825,7 @@ impl EpochLoop {
             return;
         }
         self.launch.engine_config.apply_tuning(&tuning);
+        self.sync_engine_config();
         if let Some(sanitizer) = &self.sanitizer.handle {
             sanitizer.apply_engine_config(&self.launch.engine_config);
         }
@@ -1771,7 +1835,7 @@ impl EpochLoop {
             }
             engine.observability.apply_tuning(&tuning);
         }
-        self.telemetry.record_tuning(tuning, Instant::now());
+        self.telemetry.record_tuning(tuning);
     }
 }
 
