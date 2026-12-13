@@ -440,10 +440,21 @@ pub(super) enum RestoreMode {
     },
 }
 
+/// Whether a [`SplitRestore`] allocates fresh segments owned by this epoch ([`Self::Create`]) or
+/// zero-copy imports existing retained predecessor segments ([`Self::Import`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RestoreKind {
+    /// Allocate and publish fresh physical segments tagged with this epoch's `own_epoch`.
+    Create,
+    /// Zero-copy import live predecessor segments under their original `part.segment.epoch`.
+    Import,
+}
+
 /// Detached segment-restore work returned by [`super::Arena::prepare_restore_subregion`].
 pub(crate) struct SplitRestore {
     pub(super) target: SegmentTarget,
     pub(super) mode: RestoreMode,
+    pub(super) kind: RestoreKind,
     pub(super) indices: Vec<usize>,
     pub(super) from: u32,
     pub(super) count: u32,
@@ -481,6 +492,11 @@ impl SplitRestore {
         owner: &dyn ExclusiveStorage,
         stream: &Stream,
     ) -> Result<()> {
+        if self.kind != RestoreKind::Create {
+            return Err(Error::Invariant(
+                "SplitRestore::run requires RestoreKind::Create".into(),
+            ));
+        }
         let began = std::time::Instant::now();
         let config = self.target.segmented_config();
 
@@ -691,6 +707,11 @@ impl SplitRestore {
         background: &Background,
         owner: &dyn ExclusiveStorage,
     ) -> Result<u32> {
+        if self.kind != RestoreKind::Import {
+            return Err(Error::Invariant(
+                "SplitRestore::run_import requires RestoreKind::Import".into(),
+            ));
+        }
         let began = std::time::Instant::now();
         let config = self.target.segmented_config();
         let imported = owner.import_existing_segments(
