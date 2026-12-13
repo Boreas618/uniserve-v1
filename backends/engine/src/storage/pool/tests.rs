@@ -596,14 +596,14 @@ fn a_host_copy_of_an_e4m3_block_holds_its_pages_and_scales() {
     };
 
     let pages_only = cache
-        .copy(&[(block, unit(10, 32768))], None)
+        .copy(&[(block, unit(10, 32768))], None, None)
         .expect_err("a unit of the block's bytes alone holds no scale");
     assert!(
         matches!(pages_only, crate::error::Error::Invalid(_)),
         "a host unit without the block's scales is refused, got {pages_only:?}"
     );
     let loaded = cache
-        .copy(&[(unit(10, 32768 + 256), block)], None)
+        .copy(&[(unit(10, 32768 + 256), block)], None, None)
         .expect_err("the arena maps no host tier");
     assert!(
         matches!(loaded, crate::error::Error::State(_)),
@@ -616,7 +616,7 @@ fn a_host_copy_of_an_e4m3_block_holds_its_pages_and_scales() {
         bytes: 512,
     };
     let unscaled = cache
-        .copy(&[(state, unit(12, 512))], None)
+        .copy(&[(state, unit(12, 512))], None, None)
         .expect_err("the arena maps no host tier");
     assert!(
         matches!(unscaled, crate::error::Error::State(_)),
@@ -1052,7 +1052,7 @@ fn dual_arena_always_mode_publishes_via_sm_copier_and_migrates_2mib_on_gpu() {
             .begin_migrate_segments(hlse_core::dual_pool::MigrateDir::RoToRw, 1)
             .unwrap();
         cache.wait_dual_retire_drained().unwrap();
-        let (ro, rw) = cache.complete_dual_retire(background).unwrap();
+        let (ro, rw) = cache.complete_dual_retire(background, &stream).unwrap();
         assert_eq!((ro, rw), (3, 5));
         let mig_rw_off = mut_base + 4 * granularity;
         let mig_pat = vec![0x77u8; 4096];
@@ -1066,8 +1066,14 @@ fn dual_arena_always_mode_publishes_via_sm_copier_and_migrates_2mib_on_gpu() {
             .begin_migrate_segments(hlse_core::dual_pool::MigrateDir::RwToRo, 1)
             .unwrap();
         cache.wait_dual_retire_drained().unwrap();
-        let (ro, rw) = cache.complete_dual_retire(background).unwrap();
+        let (ro, rw) = cache.complete_dual_retire(background, &stream).unwrap();
         assert_eq!((ro, rw), (4, 4));
+        // Recycled physical handle migrated back into `ImmutableArena` must be zeroed so stale
+        // `MutableArena` bit patterns (`0x77`) cannot survive across handle reuse.
+        assert_eq!(
+            read_arena_bytes(background, &cache, 3 * granularity, 4096, &stream),
+            vec![0u8; 4096]
+        );
         let mig_ro_dst = Page {
             arena: 1,
             offset: 3 * granularity,
@@ -1470,7 +1476,10 @@ fn sync_entries_refuses_unmapped_step_slots_without_mapping_and_accepts_premappe
         ));
 
         // Release chunk 0 while chunk 2 stays: slot 5 is refused, slot 19 still succeeds.
-        assert_eq!(handle.release(background, &[0]).unwrap(), (1, chunk_lengths[0]));
+        assert_eq!(
+            handle.release(background, &[0]).unwrap(),
+            (1, chunk_lengths[0])
+        );
         assert_eq!(
             cache.step_chunks().mapped,
             std::collections::BTreeSet::from([2])

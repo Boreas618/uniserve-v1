@@ -20,22 +20,27 @@
 //          Uses Tensor Core `mma.sync.aligned.m16n8k16` (8 rows/CTA, 8 warps split K) so all
 //          `T = 1..16` tokens share ONE weight load with exact `m=1..16` 0-ULP bit invariance.
 //          CTAs 0..255 compute `out_r` (`K=1024`, 2 chunks/warp, 100% preloaded before ACQBULK)
-//          and publish via `multimem.st.v4.bf16x2`. CTAs 256..288 compute `router+sg` (33 CTAs)
-//          and publish via `multimem.st.v4.bf16x2`. CTAs 289..416 compute each peer rank `q`'s
-//          `shared_gu` (32 CTAs/rank) and publish via peer-unicast `st` to `peers[q]`.
+//          and publish BF16 via `multimem.st.v4.bf16x2`. CTAs 256..288 compute `router+sg` (33
+//          CTAs) and publish FP32 via `multimem.st.v4.f32`. CTAs 289..416 compute each peer rank
+//          `q`'s `shared_gu` (32 CTAs/rank) and publish FP32 via peer-unicast `st` to `peers[q]`.
+//          Publishing `rlin` partials in FP32 avoids 7-bit BF16 rounding before the 4-rank sum
+//          and `1 / RMS` division (algebraically `sum_r p_r` can cancel across ranks before scaling).
 //       2. `hlse_lamport_ar_norm_rlin_bf16` (grid `(T, 1, 1)`, 384 thr = 12 warps):
-//          Single-phase pipelined parallel polling (warps 0..7 poll `out_proj`, warps 8..10
-//          concurrently poll `router+sg+own_shared_gu`, 1 single `__syncthreads()`!), updates
+//          Single-phase pipelined parallel polling (warps 0..7 poll BF16 `out_proj`, warps 8..10
+//          concurrently poll FP32 `router+sg+own_shared_gu`, 1 single `__syncthreads()`!), updates
 //          `residual`, writes normalized `out_norm [T, 2048]` and `combined [T, 520]`, clears
 //          `(seq + 2) % 3` in unicast L2, and releases `griddepcontrol.launch_dependents`.
 //          With the MoE block's routes to write, warp 8, which holds the token's 256 router
 //          logits exactly as `combined` stores them, also chooses the token's routes
 //          (`route_select.cuh`), so no router launch follows the kernel.
 //
-// Symmetric buffer layout (`qwen36/route_lin_ar_norm_t128`, `Fill::Bits32(0x8000_8000)` = `-0.0bf16`):
-//   - 3 ring slots x 4 rank lanes x 41216 uint4 (644 KiB/lane) = 7.5 MiB (8 MiB multicast alloc).
-//   - Per token inside a rank lane: 322 uint4 = 256 (`out_proj` BF16) + 33 (`router+sg` BF16)
-//     + 32 (`own_shared_gu` BF16) + 1 even-clear pad. Max 128 tokens -> 128 * 322 = 41216 uint4/lane.
+// Symmetric buffer layout (`qwen36/route_lin_ar_norm_f32_t128`, `Fill::Bits32(0x8000_8000)`):
+//   - 3 ring slots x 4 rank lanes x 49408 uint4 (772 KiB/lane) = 9.05 MiB.
+//   - Per token inside a rank lane: 386 uint4 = 256 (`out_proj` BF16) + 66 (`router+sg` FP32)
+//     + 64 (`own_shared_gu` FP32). Already even for 256-bit v4.u64 clear. Max 128 tokens ->
+//     128 * 386 = 49408 uint4/lane.
+//   - Sentinel `0x8000_8000` serves both BF16 (`-0.0bf16` in both halfwords) and FP32 (subnormal
+//     `-4.59177e-41f`), allowing one uniform fill and clear loop across the whole token record.
 //   - Local state (`256 B`, zeroed):
 //     `lstate[0]` = `seq`, `lstate[1]` = `arrive`, `lstate[2..4]` = `slot_clear_tokens[3]`.
 
@@ -55,17 +60,23 @@ constexpr int32_t kRlinK = kCoreK + kSliceK;  // 1536
 constexpr int32_t kRlinRows = 1288;           // 256 router + 8 sg pad + 4 * 256 shared_gu
 constexpr int32_t kCombinedCols = 520;        // 256 router + 8 sg pad + 256 local shared_gu
 
-constexpr int32_t kOutU4 = 256;       // 2048 BF16 / 8
-constexpr int32_t kRouterU4 = 33;     // 264 BF16 / 8 (256 router + 1 sg + 7 zero pad)
-constexpr int32_t kSharedGuU4 = 32;   // 256 BF16 / 8 (128 shared_gate + 128 shared_up)
-constexpr int32_t kActiveRlinU4 = kRouterU4 + kSharedGuU4;  // 65
-constexpr int32_t kTokU4 = 322;       // 256 + 65 + 1 pad (even for 256-bit v4.u64 clear)
-constexpr int64_t kLaneU4 = 41216;    // 644 KiB/rank lane (= 128 tokens * 322)
-constexpr int64_t kSlotU4 = kNRanks * kLaneU4;  // 164864 uint4 = 2.5 MiB/slot
+constexpr int32_t kOutU4 = 256;            // 2048 BF16 / 8
+constexpr int32_t kRouterGroups = 33;      // 264 cols / 8 (256 router + 1 sg + 7 zero pad)
+constexpr int32_t kSharedGuGroups = 32;    // 256 cols / 8 (128 shared_gate + 128 shared_up)
+constexpr int32_t kActiveRlinGroups = kRouterGroups + kSharedGuGroups;  // 65 (520 cols / 8)
+constexpr int32_t kRouterF32U4 = kRouterGroups * 2;      // 66 uint4 (264 FP32 / 4)
+constexpr int32_t kSharedGuF32U4 = kSharedGuGroups * 2;  // 64 uint4 (256 FP32 / 4)
+constexpr int32_t kActiveRlinF32U4 = kRouterF32U4 + kSharedGuF32U4;  // 130 uint4
+constexpr int32_t kTokU4 = kOutU4 + kActiveRlinF32U4;    // 386 uint4 (even for 256-bit v4.u64 clear)
+constexpr int64_t kLaneU4 = 128 * kTokU4;                // 49408 uint4 = 772 KiB/rank lane
+constexpr int64_t kSlotU4 = kNRanks * kLaneU4;           // 197632 uint4 = 3088 KiB/slot
+// Shared 32-bit Lamport sentinel (`Fill::Bits32(0x8000_8000)`): `-0.0bf16` in each halfword and
+// subnormal `-4.59177e-41f` in FP32.
+constexpr uint32_t kF32Sentinel = 0x80008000u;
 // At least the most consumer CTAs (one per token) that arrive on one ring slot.
 constexpr uint64_t kArrivalStride = 128ULL;
-constexpr int32_t kRouterN16Ctas = 17;  // ceil(33 / 2): CTAs 0..15 have 2 u4, CTA 16 has u4=32
-constexpr int32_t kSharedN16Ctas = 64;  // 4 ranks x 16 CTAs/rank (2 u4 each, same dst_rank)
+constexpr int32_t kRouterN16Ctas = 17;  // ceil(33 / 2): CTAs 0..15 have 2 groups, CTA 16 has group 32
+constexpr int32_t kSharedN16Ctas = 64;  // 4 ranks x 16 CTAs/rank (2 groups each, same dst_rank)
 constexpr int32_t kRlinN16Ctas = kRouterN16Ctas + kSharedN16Ctas;  // 81
 
 struct alignas(32) u64x4 {
@@ -171,6 +182,96 @@ __device__ __forceinline__ bool has_neg_zero_u32(uint32_t w) {
 __device__ __forceinline__ bool has_neg_zero_u4(uint4 v) {
   return has_neg_zero_u32(v.x) || has_neg_zero_u32(v.y) ||
          has_neg_zero_u32(v.z) || has_neg_zero_u32(v.w);
+}
+
+// Replaces the FP32 Lamport sentinel (`0x80008000`) with `+0.0f` (`0x00000000`), leaving every
+// other bit pattern (including `-0.0f` = `0x80000000` and all normal FP32 values) untouched.
+__device__ __forceinline__ uint32_t scrub_f32_sentinel(float v) {
+  const uint32_t bits = __float_as_uint(v);
+  return (bits == kF32Sentinel) ? 0u : bits;
+}
+
+__device__ __forceinline__ bool has_f32_sentinel_u4(uint4 v) {
+  return (v.x == kF32Sentinel) || (v.y == kF32Sentinel) ||
+         (v.z == kF32Sentinel) || (v.w == kF32Sentinel);
+}
+
+__device__ __forceinline__ void multimem_st_f32_u4(uint4* dst, uint4 packed) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  const float fx = __uint_as_float(packed.x);
+  const float fy = __uint_as_float(packed.y);
+  const float fz = __uint_as_float(packed.z);
+  const float fw = __uint_as_float(packed.w);
+  asm volatile("multimem.st.relaxed.sys.global.v4.f32 [%0], {%1, %2, %3, %4};"
+               :: "l"(dst), "f"(fx), "f"(fy), "f"(fz), "f"(fw)
+               : "memory");
+#else
+  *dst = packed;
+#endif
+}
+
+// Pipelined 4-rank Lamport poll for a contiguous pair of FP32 `uint4`s (8 FP32 columns): issues
+// all 8 `.sys` loads back-to-back and re-polls only pending loads until no `kF32Sentinel` remains.
+__device__ __forceinline__ void poll_4ranks_f32_u4x2(
+    const uint4* uc_slot,
+    int64_t tok_elem_off_u4,
+    uint4 (&lo_vals)[kNRanks],
+    uint4 (&hi_vals)[kNRanks]) {
+  const uint4* lo_ptrs[kNRanks];
+#pragma unroll
+  for (int r = 0; r < kNRanks; ++r) {
+    lo_ptrs[r] = uc_slot + static_cast<int64_t>(r) * kLaneU4 + tok_elem_off_u4;
+  }
+#pragma unroll
+  for (int r = 0; r < kNRanks; ++r) {
+    uint32_t a, b, c, d;
+    asm volatile("ld.relaxed.sys.global.v4.b32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(a), "=r"(b), "=r"(c), "=r"(d)
+                 : "l"(lo_ptrs[r]));
+    lo_vals[r] = make_uint4(a, b, c, d);
+    asm volatile("ld.relaxed.sys.global.v4.b32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(a), "=r"(b), "=r"(c), "=r"(d)
+                 : "l"(lo_ptrs[r] + 1));
+    hi_vals[r] = make_uint4(a, b, c, d);
+  }
+  uint32_t pending = 0u;
+#pragma unroll
+  for (int r = 0; r < kNRanks; ++r) {
+    if (has_f32_sentinel_u4(lo_vals[r])) {
+      pending |= (1u << r);
+    }
+    if (has_f32_sentinel_u4(hi_vals[r])) {
+      pending |= (1u << (r + kNRanks));
+    }
+  }
+  while (pending != 0u) {
+#pragma unroll
+    for (int r = 0; r < kNRanks; ++r) {
+      if (pending & (1u << r)) {
+        uint32_t a, b, c, d;
+        asm volatile("ld.relaxed.sys.global.v4.b32 {%0, %1, %2, %3}, [%4];"
+                     : "=r"(a), "=r"(b), "=r"(c), "=r"(d)
+                     : "l"(lo_ptrs[r]));
+        lo_vals[r] = make_uint4(a, b, c, d);
+      }
+      if (pending & (1u << (r + kNRanks))) {
+        uint32_t a, b, c, d;
+        asm volatile("ld.relaxed.sys.global.v4.b32 {%0, %1, %2, %3}, [%4];"
+                     : "=r"(a), "=r"(b), "=r"(c), "=r"(d)
+                     : "l"(lo_ptrs[r] + 1));
+        hi_vals[r] = make_uint4(a, b, c, d);
+      }
+    }
+#pragma unroll
+    for (int r = 0; r < kNRanks; ++r) {
+      if ((pending & (1u << r)) && !has_f32_sentinel_u4(lo_vals[r])) {
+        pending &= ~(1u << r);
+      }
+      if ((pending & (1u << (r + kNRanks))) && !has_f32_sentinel_u4(hi_vals[r])) {
+        pending &= ~(1u << (r + kNRanks));
+      }
+    }
+  }
 }
 
 // Pipelined 4-rank Lamport poll: issues all 4 rank `.sys` loads back-to-back and re-polls only
@@ -391,41 +492,43 @@ extern "C" __global__ void __launch_bounds__(256, 4) hlse_oproj_rlin_publish_bf1
   }
   __syncthreads();
 
-  // Epilogue: threads `0 .. tokens*8 - 1` (warps 0..3) reduce all 8 output rows per token,
-  // pack each token's 8 BF16 outputs via warp shuffle into one `uint4`, scrub `-0.0bf16`,
-  // and publish directly into the active Lamport slot.
+  // Epilogue: threads `0 .. tokens*8 - 1` (warps 0..3) reduce all 8 output rows per token and
+  // publish directly into the active Lamport slot:
+  //   - `out_proj` (`!is_rlin`): 8 BF16 packed into one `uint4` (`col == 0`), scrubbed for `-0.0bf16`.
+  //   - `rlin` (`is_rlin`): 8 FP32 packed into two `uint4`s (`col == 0` and `col == 4`), scrubbed
+  //     for `kF32Sentinel`, preserving full FP32 precision across the 4-rank reduction.
   const int32_t epilogue_threads = hi_active ? 128 : 64;
   if (tid < epilogue_threads) {
     const int32_t tok = tid >> 3;
     const int32_t col = tid & 7;
-    uint32_t b16 = 0u;
+    float sum = 0.0f;
     if (tok < tokens) {
-      float sum = red[0][tok][col];
+      sum = red[0][tok][col];
 #pragma unroll
       for (int ww = 1; ww < kWarps; ++ww) {
         sum += red[ww][tok][col];
       }
-      b16 = static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16_rn(sum)));
     }
-    const int32_t base_lane = lane & ~7;
-    const uint32_t v0 = __shfl_sync(0xffffffffu, b16, base_lane + 0);
-    const uint32_t v1 = __shfl_sync(0xffffffffu, b16, base_lane + 1);
-    const uint32_t v2 = __shfl_sync(0xffffffffu, b16, base_lane + 2);
-    const uint32_t v3 = __shfl_sync(0xffffffffu, b16, base_lane + 3);
-    const uint32_t v4 = __shfl_sync(0xffffffffu, b16, base_lane + 4);
-    const uint32_t v5 = __shfl_sync(0xffffffffu, b16, base_lane + 5);
-    const uint32_t v6 = __shfl_sync(0xffffffffu, b16, base_lane + 6);
-    const uint32_t v7 = __shfl_sync(0xffffffffu, b16, base_lane + 7);
-    if (col == 0 && tok < tokens) {
-      const uint4 packed = scrub_neg_zero_u4(make_uint4(
-          v0 | (v1 << 16), v2 | (v3 << 16), v4 | (v5 << 16), v6 | (v7 << 16)));
-      uint64_t seq;
-      asm volatile("ld.acquire.gpu.global.u64 %0, [%1];" : "=l"(seq) : "l"(lstate));
-      const int64_t slot = static_cast<int64_t>(seq % 3ULL);
-      const int64_t tok_base_u4 =
-          slot * kSlotU4 + static_cast<int64_t>(my_rank) * kLaneU4 + static_cast<int64_t>(tok) * kTokU4;
-
-      if (!is_rlin) {
+    if (!is_rlin) {
+      const uint32_t b16 =
+          (tok < tokens) ? static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16_rn(sum))) : 0u;
+      const int32_t base_lane = lane & ~7;
+      const uint32_t v0 = __shfl_sync(0xffffffffu, b16, base_lane + 0);
+      const uint32_t v1 = __shfl_sync(0xffffffffu, b16, base_lane + 1);
+      const uint32_t v2 = __shfl_sync(0xffffffffu, b16, base_lane + 2);
+      const uint32_t v3 = __shfl_sync(0xffffffffu, b16, base_lane + 3);
+      const uint32_t v4 = __shfl_sync(0xffffffffu, b16, base_lane + 4);
+      const uint32_t v5 = __shfl_sync(0xffffffffu, b16, base_lane + 5);
+      const uint32_t v6 = __shfl_sync(0xffffffffu, b16, base_lane + 6);
+      const uint32_t v7 = __shfl_sync(0xffffffffu, b16, base_lane + 7);
+      if (col == 0 && tok < tokens) {
+        const uint4 packed = scrub_neg_zero_u4(make_uint4(
+            v0 | (v1 << 16), v2 | (v3 << 16), v4 | (v5 << 16), v6 | (v7 << 16)));
+        uint64_t seq;
+        asm volatile("ld.acquire.gpu.global.u64 %0, [%1];" : "=l"(seq) : "l"(lstate));
+        const int64_t slot = static_cast<int64_t>(seq % 3ULL);
+        const int64_t tok_base_u4 =
+            slot * kSlotU4 + static_cast<int64_t>(my_rank) * kLaneU4 + static_cast<int64_t>(tok) * kTokU4;
         // `out_proj` (bx = 161..416 -> u4 index 0..255): multicast to all 4 ranks.
         uint4* dst = reinterpret_cast<uint4*>(mc_buf) + tok_base_u4 + (bx - 161);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
@@ -435,32 +538,43 @@ extern "C" __global__ void __launch_bounds__(256, 4) hlse_oproj_rlin_publish_bf1
 #else
         *dst = packed;
 #endif
-      } else if (bx < kRouterU4) {
-        // `router & sg` (bx = 0..32 -> u4 index 256..288): multicast to all 4 ranks.
-        uint4* dst = reinterpret_cast<uint4*>(mc_buf) + tok_base_u4 + kOutU4 + bx;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-        asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1, %2, %3, %4};"
-                     :: "l"(dst), "r"(packed.x), "r"(packed.y), "r"(packed.z), "r"(packed.w)
-                     : "memory");
-#else
-        *dst = packed;
-#endif
-      } else {
-        // `shared_gu` (bx = 33..160): 32 CTAs per destination rank -> peer-unicast to `peers[q]`.
-        const int32_t s_idx = bx - kRouterU4;
-        const int32_t dst_rank = s_idx >> 5;
-        const int32_t local_u4 = s_idx & 31;
-        uint4* dst =
-            reinterpret_cast<uint4*>(peers_buf + static_cast<int64_t>(dst_rank) * region_bytes) +
-            tok_base_u4 + (kOutU4 + kRouterU4) + local_u4;
-        if (dst_rank == my_rank) {
-          asm volatile("st.relaxed.gpu.global.v4.u32 [%0], {%1, %2, %3, %4};"
-                       :: "l"(dst), "r"(packed.x), "r"(packed.y), "r"(packed.z), "r"(packed.w)
-                       : "memory");
+      }
+    } else {
+      const uint32_t f32 = (tok < tokens) ? scrub_f32_sentinel(sum) : 0u;
+      const int32_t half_base = lane & ~3;
+      const uint32_t f0 = __shfl_sync(0xffffffffu, f32, half_base + 0);
+      const uint32_t f1 = __shfl_sync(0xffffffffu, f32, half_base + 1);
+      const uint32_t f2 = __shfl_sync(0xffffffffu, f32, half_base + 2);
+      const uint32_t f3 = __shfl_sync(0xffffffffu, f32, half_base + 3);
+      if ((col & 3) == 0 && tok < tokens) {
+        const uint4 packed = make_uint4(f0, f1, f2, f3);
+        const int32_t half = col >> 2;
+        uint64_t seq;
+        asm volatile("ld.acquire.gpu.global.u64 %0, [%1];" : "=l"(seq) : "l"(lstate));
+        const int64_t slot = static_cast<int64_t>(seq % 3ULL);
+        const int64_t tok_base_u4 =
+            slot * kSlotU4 + static_cast<int64_t>(my_rank) * kLaneU4 + static_cast<int64_t>(tok) * kTokU4;
+        if (bx < kRouterGroups) {
+          // `router & sg` (bx = 0..32 -> FP32 u4 index 256..321): multicast to all 4 ranks.
+          uint4* dst = reinterpret_cast<uint4*>(mc_buf) + tok_base_u4 + kOutU4 + (bx << 1) + half;
+          multimem_st_f32_u4(dst, packed);
         } else {
-          asm volatile("st.relaxed.sys.global.v4.u32 [%0], {%1, %2, %3, %4};"
-                       :: "l"(dst), "r"(packed.x), "r"(packed.y), "r"(packed.z), "r"(packed.w)
-                       : "memory");
+          // `shared_gu` (bx = 33..160): 32 CTAs per destination rank -> peer-unicast to `peers[q]`.
+          const int32_t s_idx = bx - kRouterGroups;
+          const int32_t dst_rank = s_idx >> 5;
+          const int32_t local_group = s_idx & 31;
+          uint4* dst =
+              reinterpret_cast<uint4*>(peers_buf + static_cast<int64_t>(dst_rank) * region_bytes) +
+              tok_base_u4 + (kOutU4 + kRouterF32U4) + (local_group << 1) + half;
+          if (dst_rank == my_rank) {
+            asm volatile("st.relaxed.gpu.global.v4.u32 [%0], {%1, %2, %3, %4};"
+                         :: "l"(dst), "r"(packed.x), "r"(packed.y), "r"(packed.z), "r"(packed.w)
+                         : "memory");
+          } else {
+            asm volatile("st.relaxed.sys.global.v4.u32 [%0], {%1, %2, %3, %4};"
+                         :: "l"(dst), "r"(packed.x), "r"(packed.y), "r"(packed.z), "r"(packed.w)
+                         : "memory");
+          }
         }
       }
     }
@@ -473,35 +587,49 @@ extern "C" __global__ void __launch_bounds__(256, 4) hlse_oproj_rlin_publish_bf1
 
 namespace {
 
-// Publishes one packed BF16 `uint4` for an N=16 CTA (`bx in 0..208`, `ns in 0..1`).
-__device__ __forceinline__ void publish_n16_u4(
+// Publishes one packed BF16 `uint4` for an N=16 `out_proj` CTA (`bx in 81..208`, `ns in 0..1`).
+__device__ __forceinline__ void publish_n16_out_u4(
+    uint8_t* __restrict__ mc_buf,
+    int64_t tok_base_u4,
+    int32_t bx,
+    int32_t ns,
+    uint4 packed) {
+  const int32_t u4 = ((bx - kRlinN16Ctas) << 1) + ns;
+  uint4* dst = reinterpret_cast<uint4*>(mc_buf) + tok_base_u4 + u4;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1, %2, %3, %4};"
+               :: "l"(dst), "r"(packed.x), "r"(packed.y), "r"(packed.z), "r"(packed.w)
+               : "memory");
+#else
+  *dst = packed;
+#endif
+}
+
+// Publishes one packed FP32 `uint4` (4 columns, `half in 0..1`) for an N=16 `rlin` CTA
+// (`bx in 0..80`, `ns in 0..1`).
+__device__ __forceinline__ void publish_n16_rlin_f32_u4(
     uint8_t* __restrict__ mc_buf,
     uint8_t* __restrict__ peers_buf,
     int64_t region_bytes,
     int64_t tok_base_u4,
     int32_t bx,
     int32_t ns,
+    int32_t half,
     int32_t my_rank,
     uint4 packed) {
   if (bx < kRouterN16Ctas) {
-    // `router & sg` (`bx = 0..16`, `u4 = bx*2 + ns`): multicast to all 4 ranks.
-    const int32_t u4 = (bx << 1) + ns;
-    uint4* dst = reinterpret_cast<uint4*>(mc_buf) + tok_base_u4 + kOutU4 + u4;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1, %2, %3, %4};"
-                 :: "l"(dst), "r"(packed.x), "r"(packed.y), "r"(packed.z), "r"(packed.w)
-                 : "memory");
-#else
-    *dst = packed;
-#endif
-  } else if (bx < kRlinN16Ctas) {
-    // `shared_gu` (`bx = 17..80`, 16 CTAs per destination rank -> peer-unicast to `peers[q]`).
+    // `router & sg` (`bx = 0..16`, `group = bx*2 + ns`): multicast FP32 to all 4 ranks.
+    const int32_t group = (bx << 1) + ns;
+    uint4* dst = reinterpret_cast<uint4*>(mc_buf) + tok_base_u4 + kOutU4 + (group << 1) + half;
+    multimem_st_f32_u4(dst, packed);
+  } else {
+    // `shared_gu` (`bx = 17..80`, 16 CTAs per destination rank -> peer-unicast FP32 to `peers[q]`).
     const int32_t s_blk = bx - kRouterN16Ctas;
     const int32_t dst_rank = s_blk >> 4;
-    const int32_t local_u4 = ((s_blk & 15) << 1) + ns;
+    const int32_t local_group = ((s_blk & 15) << 1) + ns;
     uint4* dst =
         reinterpret_cast<uint4*>(peers_buf + static_cast<int64_t>(dst_rank) * region_bytes) +
-        tok_base_u4 + (kOutU4 + kRouterU4) + local_u4;
+        tok_base_u4 + (kOutU4 + kRouterF32U4) + (local_group << 1) + half;
     if (dst_rank == my_rank) {
       asm volatile("st.relaxed.gpu.global.v4.u32 [%0], {%1, %2, %3, %4};"
                    :: "l"(dst), "r"(packed.x), "r"(packed.y), "r"(packed.z), "r"(packed.w)
@@ -511,17 +639,6 @@ __device__ __forceinline__ void publish_n16_u4(
                    :: "l"(dst), "r"(packed.x), "r"(packed.y), "r"(packed.z), "r"(packed.w)
                    : "memory");
     }
-  } else {
-    // `out_proj` (`bx = 81..208`, `u4 = (bx - 81)*2 + ns`): multicast to all 4 ranks.
-    const int32_t u4 = ((bx - kRlinN16Ctas) << 1) + ns;
-    uint4* dst = reinterpret_cast<uint4*>(mc_buf) + tok_base_u4 + u4;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1, %2, %3, %4};"
-                 :: "l"(dst), "r"(packed.x), "r"(packed.y), "r"(packed.z), "r"(packed.w)
-                 : "memory");
-#else
-    *dst = packed;
-#endif
   }
 }
 
@@ -556,16 +673,16 @@ extern "C" __global__ void __launch_bounds__(256, 2) hlse_oproj_rlin_publish_32_
 
   const bool is_rlin = (bx < kRlinN16Ctas);
   const bool has_n1 = (bx != (kRouterN16Ctas - 1));
-  int32_t u4_base;
+  int32_t group_base;
   if (bx < kRouterN16Ctas) {
-    u4_base = bx << 1;
+    group_base = bx << 1;
   } else if (bx < kRlinN16Ctas) {
-    u4_base = kRouterU4 + ((bx - kRouterN16Ctas) << 1);
+    group_base = kRouterGroups + ((bx - kRouterN16Ctas) << 1);
   } else {
-    u4_base = (bx - kRlinN16Ctas) << 1;
+    group_base = (bx - kRlinN16Ctas) << 1;
   }
-  const int32_t row_n0 = u4_base * 8 + g;
-  const int32_t row_n1 = (has_n1 ? (u4_base + 1) : u4_base) * 8 + g;
+  const int32_t row_n0 = group_base * 8 + g;
+  const int32_t row_n1 = (has_n1 ? (group_base + 1) : group_base) * 8 + g;
   const int64_t w_stride = is_rlin ? kRlinK : kCoreK;
   const __nv_bfloat16* w_base = is_rlin ? w_rlin : w_out;
   const __nv_bfloat16* w_row0 = w_base + static_cast<int64_t>(row_n0) * w_stride;
@@ -681,30 +798,45 @@ extern "C" __global__ void __launch_bounds__(256, 2) hlse_oproj_rlin_publish_32_
 
     const int32_t tok = tid >> 3;
     const int32_t col = tid & 7;
-    uint32_t b16 = 0u;
+    float sum = 0.0f;
     if (tok < tokens) {
-      float sum = red[0][tok][col];
+      sum = red[0][tok][col];
 #pragma unroll
       for (int ww = 1; ww < kWarps; ++ww) {
         sum += red[ww][tok][col];
       }
-      b16 = static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16_rn(sum)));
     }
-    const int32_t base_lane = lane & ~7;
-    const uint32_t v0 = __shfl_sync(0xffffffffu, b16, base_lane + 0);
-    const uint32_t v1 = __shfl_sync(0xffffffffu, b16, base_lane + 1);
-    const uint32_t v2 = __shfl_sync(0xffffffffu, b16, base_lane + 2);
-    const uint32_t v3 = __shfl_sync(0xffffffffu, b16, base_lane + 3);
-    const uint32_t v4 = __shfl_sync(0xffffffffu, b16, base_lane + 4);
-    const uint32_t v5 = __shfl_sync(0xffffffffu, b16, base_lane + 5);
-    const uint32_t v6 = __shfl_sync(0xffffffffu, b16, base_lane + 6);
-    const uint32_t v7 = __shfl_sync(0xffffffffu, b16, base_lane + 7);
-    if (col == 0 && tok < tokens) {
-      const uint4 packed = scrub_neg_zero_u4(make_uint4(
-          v0 | (v1 << 16), v2 | (v3 << 16), v4 | (v5 << 16), v6 | (v7 << 16)));
-      publish_n16_u4(
-          mc_buf, peers_buf, region_bytes, slot_rank_u4 + static_cast<int64_t>(tok) * kTokU4,
-          bx, ns, my_rank, packed);
+    if (!is_rlin) {
+      const uint32_t b16 =
+          (tok < tokens) ? static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16_rn(sum))) : 0u;
+      const int32_t base_lane = lane & ~7;
+      const uint32_t v0 = __shfl_sync(0xffffffffu, b16, base_lane + 0);
+      const uint32_t v1 = __shfl_sync(0xffffffffu, b16, base_lane + 1);
+      const uint32_t v2 = __shfl_sync(0xffffffffu, b16, base_lane + 2);
+      const uint32_t v3 = __shfl_sync(0xffffffffu, b16, base_lane + 3);
+      const uint32_t v4 = __shfl_sync(0xffffffffu, b16, base_lane + 4);
+      const uint32_t v5 = __shfl_sync(0xffffffffu, b16, base_lane + 5);
+      const uint32_t v6 = __shfl_sync(0xffffffffu, b16, base_lane + 6);
+      const uint32_t v7 = __shfl_sync(0xffffffffu, b16, base_lane + 7);
+      if (col == 0 && tok < tokens) {
+        const uint4 packed = scrub_neg_zero_u4(make_uint4(
+            v0 | (v1 << 16), v2 | (v3 << 16), v4 | (v5 << 16), v6 | (v7 << 16)));
+        publish_n16_out_u4(
+            mc_buf, slot_rank_u4 + static_cast<int64_t>(tok) * kTokU4, bx, ns, packed);
+      }
+    } else {
+      const uint32_t f32 = (tok < tokens) ? scrub_f32_sentinel(sum) : 0u;
+      const int32_t half_base = lane & ~3;
+      const uint32_t f0 = __shfl_sync(0xffffffffu, f32, half_base + 0);
+      const uint32_t f1 = __shfl_sync(0xffffffffu, f32, half_base + 1);
+      const uint32_t f2 = __shfl_sync(0xffffffffu, f32, half_base + 2);
+      const uint32_t f3 = __shfl_sync(0xffffffffu, f32, half_base + 3);
+      if ((col & 3) == 0 && tok < tokens) {
+        const uint4 packed = make_uint4(f0, f1, f2, f3);
+        publish_n16_rlin_f32_u4(
+            mc_buf, peers_buf, region_bytes, slot_rank_u4 + static_cast<int64_t>(tok) * kTokU4,
+            bx, ns, col >> 2, my_rank, packed);
+      }
     }
   }
 
@@ -747,16 +879,16 @@ extern "C" __global__ void __launch_bounds__(256, 2) hlse_oproj_rlin_publish_64_
 
   const bool is_rlin = (bx < kRlinN16Ctas);
   const bool has_n1 = (bx != (kRouterN16Ctas - 1));
-  int32_t u4_base;
+  int32_t group_base;
   if (bx < kRouterN16Ctas) {
-    u4_base = bx << 1;
+    group_base = bx << 1;
   } else if (bx < kRlinN16Ctas) {
-    u4_base = kRouterU4 + ((bx - kRouterN16Ctas) << 1);
+    group_base = kRouterGroups + ((bx - kRouterN16Ctas) << 1);
   } else {
-    u4_base = (bx - kRlinN16Ctas) << 1;
+    group_base = (bx - kRlinN16Ctas) << 1;
   }
-  const int32_t row_n0 = u4_base * 8 + g;
-  const int32_t row_n1 = (has_n1 ? (u4_base + 1) : u4_base) * 8 + g;
+  const int32_t row_n0 = group_base * 8 + g;
+  const int32_t row_n1 = (has_n1 ? (group_base + 1) : group_base) * 8 + g;
   const int64_t w_stride = is_rlin ? kRlinK : kCoreK;
   const __nv_bfloat16* w_base = is_rlin ? w_rlin : w_out;
   const __nv_bfloat16* w_row0 = w_base + static_cast<int64_t>(row_n0) * w_stride;
@@ -888,27 +1020,43 @@ extern "C" __global__ void __launch_bounds__(256, 2) hlse_oproj_rlin_publish_64_
     for (int pass = 0; pass < 2; ++pass) {
       const int32_t tok = pass * 32 + (tid >> 3);
       const int32_t col = tid & 7;
-      uint32_t b16 = 0u;
+      float sum = 0.0f;
       if (tok < tokens) {
-        const float sum = red[0][tok][col] + red[1][tok][col] + red[2][tok][col] + red[3][tok][col];
-        b16 = static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16_rn(sum)));
+        sum = red[0][tok][col] + red[1][tok][col] + red[2][tok][col] + red[3][tok][col];
       }
-      const int32_t base_lane = lane & ~7;
-      const uint32_t v0 = __shfl_sync(0xffffffffu, b16, base_lane + 0);
-      const uint32_t v1 = __shfl_sync(0xffffffffu, b16, base_lane + 1);
-      const uint32_t v2 = __shfl_sync(0xffffffffu, b16, base_lane + 2);
-      const uint32_t v3 = __shfl_sync(0xffffffffu, b16, base_lane + 3);
-      const uint32_t v4 = __shfl_sync(0xffffffffu, b16, base_lane + 4);
-      const uint32_t v5 = __shfl_sync(0xffffffffu, b16, base_lane + 5);
-      const uint32_t v6 = __shfl_sync(0xffffffffu, b16, base_lane + 6);
-      const uint32_t v7 = __shfl_sync(0xffffffffu, b16, base_lane + 7);
-      if (col == 0 && tok < tokens) {
-        const uint4 packed = scrub_neg_zero_u4(make_uint4(
-            v0 | (v1 << 16), v2 | (v3 << 16), v4 | (v5 << 16), v6 | (v7 << 16)));
-        publish_n16_u4(
-            mc_buf, peers_buf, region_bytes,
-            slot_rank_u4 + static_cast<int64_t>(first_token + tok) * kTokU4,
-            bx, ns, my_rank, packed);
+      if (!is_rlin) {
+        const uint32_t b16 =
+            (tok < tokens) ? static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16_rn(sum))) : 0u;
+        const int32_t base_lane = lane & ~7;
+        const uint32_t v0 = __shfl_sync(0xffffffffu, b16, base_lane + 0);
+        const uint32_t v1 = __shfl_sync(0xffffffffu, b16, base_lane + 1);
+        const uint32_t v2 = __shfl_sync(0xffffffffu, b16, base_lane + 2);
+        const uint32_t v3 = __shfl_sync(0xffffffffu, b16, base_lane + 3);
+        const uint32_t v4 = __shfl_sync(0xffffffffu, b16, base_lane + 4);
+        const uint32_t v5 = __shfl_sync(0xffffffffu, b16, base_lane + 5);
+        const uint32_t v6 = __shfl_sync(0xffffffffu, b16, base_lane + 6);
+        const uint32_t v7 = __shfl_sync(0xffffffffu, b16, base_lane + 7);
+        if (col == 0 && tok < tokens) {
+          const uint4 packed = scrub_neg_zero_u4(make_uint4(
+              v0 | (v1 << 16), v2 | (v3 << 16), v4 | (v5 << 16), v6 | (v7 << 16)));
+          publish_n16_out_u4(
+              mc_buf, slot_rank_u4 + static_cast<int64_t>(first_token + tok) * kTokU4,
+              bx, ns, packed);
+        }
+      } else {
+        const uint32_t f32 = (tok < tokens) ? scrub_f32_sentinel(sum) : 0u;
+        const int32_t half_base = lane & ~3;
+        const uint32_t f0 = __shfl_sync(0xffffffffu, f32, half_base + 0);
+        const uint32_t f1 = __shfl_sync(0xffffffffu, f32, half_base + 1);
+        const uint32_t f2 = __shfl_sync(0xffffffffu, f32, half_base + 2);
+        const uint32_t f3 = __shfl_sync(0xffffffffu, f32, half_base + 3);
+        if ((col & 3) == 0 && tok < tokens) {
+          const uint4 packed = make_uint4(f0, f1, f2, f3);
+          publish_n16_rlin_f32_u4(
+              mc_buf, peers_buf, region_bytes,
+              slot_rank_u4 + static_cast<int64_t>(first_token + tok) * kTokU4,
+              bx, ns, col >> 2, my_rank, packed);
+        }
       }
     }
   }
@@ -994,14 +1142,15 @@ extern "C" __global__ void __launch_bounds__(384) hlse_lamport_ar_norm_rlin_bf16
   }
 
   // Phase 2: single-phase pipelined 4-rank polling!
-  //   - Threads 0..255 poll `out_proj` [0..255], update `residual`, compute warp sum-of-squares.
-  //   - Threads 256..320 concurrently poll `router+sg` [256..288] and `own_shared_gu` [289..320].
+  //   - Threads 0..255 poll BF16 `out_proj` [0..255], update `residual`, compute warp sum-of-squares.
+  //   - Threads 256..320 concurrently poll FP32 `router+sg` [256..321] and `own_shared_gu` [322..385]
+  //     (two contiguous `uint4`s per thread = 8 FP32 columns) and reduce all 4 ranks in FP32.
   const uint4* uc_slot = reinterpret_cast<const uint4*>(uc_buf) + slot * kSlotU4;
   const int64_t tok_off_u4 = static_cast<int64_t>(tok) * kTokU4;
   __shared__ float s_warp_ss[8];
 
   float c[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-  if (tid < kOutU4 + kActiveRlinU4) {
+  if (tid < kOutU4) {
     uint4 r_vals[kNRanks];
     poll_4ranks_u4(uc_slot, tok_off_u4 + tid, r_vals);
 
@@ -1016,28 +1165,44 @@ extern "C" __global__ void __launch_bounds__(384) hlse_lamport_ar_norm_rlin_bf16
       }
     }
 
-    if (tid < kOutU4) {
-      uint4* res_u4 = reinterpret_cast<uint4*>(residual_ptr) + static_cast<int64_t>(tok) * kOutU4;
-      const uint4 rv = res_u4[tid];
-      const __nv_bfloat162* r2 = reinterpret_cast<const __nv_bfloat162*>(&rv);
-      uint4 new_r;
-      __nv_bfloat162* nr2 = reinterpret_cast<__nv_bfloat162*>(&new_r);
-      float ss = 0.0f;
+    uint4* res_u4 = reinterpret_cast<uint4*>(residual_ptr) + static_cast<int64_t>(tok) * kOutU4;
+    const uint4 rv = res_u4[tid];
+    const __nv_bfloat162* r2 = reinterpret_cast<const __nv_bfloat162*>(&rv);
+    uint4 new_r;
+    __nv_bfloat162* nr2 = reinterpret_cast<__nv_bfloat162*>(&new_r);
+    float ss = 0.0f;
 #pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const float2 rf = __bfloat1622float2(r2[i]);
-        c[2 * i + 0] += rf.x;
-        c[2 * i + 1] += rf.y;
-        ss = fmaf(c[2 * i + 0], c[2 * i + 0], ss);
-        ss = fmaf(c[2 * i + 1], c[2 * i + 1], ss);
-        nr2[i] = __floats2bfloat162_rn(c[2 * i + 0], c[2 * i + 1]);
-      }
-      res_u4[tid] = new_r;
+    for (int i = 0; i < 4; ++i) {
+      const float2 rf = __bfloat1622float2(r2[i]);
+      c[2 * i + 0] += rf.x;
+      c[2 * i + 1] += rf.y;
+      ss = fmaf(c[2 * i + 0], c[2 * i + 0], ss);
+      ss = fmaf(c[2 * i + 1], c[2 * i + 1], ss);
+      nr2[i] = __floats2bfloat162_rn(c[2 * i + 0], c[2 * i + 1]);
+    }
+    res_u4[tid] = new_r;
 
-      const float w_ss = warp_sum(ss);
-      if (lane == 0) {
-        s_warp_ss[warp] = w_ss;
-      }
+    const float w_ss = warp_sum(ss);
+    if (lane == 0) {
+      s_warp_ss[warp] = w_ss;
+    }
+  } else if (tid < kOutU4 + kActiveRlinGroups) {
+    const int32_t j = tid - kOutU4;  // 0..64 -> 65 groups of 8 FP32 columns
+    const int64_t rlin_off_u4 = tok_off_u4 + kOutU4 + (static_cast<int64_t>(j) << 1);
+    uint4 lo_vals[kNRanks];
+    uint4 hi_vals[kNRanks];
+    poll_4ranks_f32_u4x2(uc_slot, rlin_off_u4, lo_vals, hi_vals);
+
+#pragma unroll
+    for (int r = 0; r < kNRanks; ++r) {
+      c[0] += __uint_as_float(lo_vals[r].x);
+      c[1] += __uint_as_float(lo_vals[r].y);
+      c[2] += __uint_as_float(lo_vals[r].z);
+      c[3] += __uint_as_float(lo_vals[r].w);
+      c[4] += __uint_as_float(hi_vals[r].x);
+      c[5] += __uint_as_float(hi_vals[r].y);
+      c[6] += __uint_as_float(hi_vals[r].z);
+      c[7] += __uint_as_float(hi_vals[r].w);
     }
   }
   __syncthreads();
@@ -1058,7 +1223,7 @@ extern "C" __global__ void __launch_bounds__(384) hlse_lamport_ar_norm_rlin_bf16
     ov.z = norm_scale_bf16x2(c[4], c[5], wv.z, inv_rms);
     ov.w = norm_scale_bf16x2(c[6], c[7], wv.w, inv_rms);
     reinterpret_cast<uint4*>(out_norm_ptr)[static_cast<int64_t>(tok) * kOutU4 + tid] = ov;
-  } else if (tid < kOutU4 + kActiveRlinU4) {
+  } else if (tid < kOutU4 + kActiveRlinGroups) {
     const int32_t j = tid - kOutU4;  // 0..64 -> 520 BF16 columns (`combined`)
     uint4 cv;
     cv.x = scale_bf16x2(c[0], c[1], inv_rms);

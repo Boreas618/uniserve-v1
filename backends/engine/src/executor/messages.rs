@@ -499,7 +499,7 @@ pub(crate) enum DataOperation {
     /// `groups` (one batched `map_parked_range` per subregion before serving begins).
     PremapDualBuffers { groups: Vec<GroupId>, region: u8 },
     /// Maps `count` physical segments from the dual-arena free pool into `region`'s subregion
-    /// across every rank of `groups` in one batched VMM call (zero `fill_u8`, zero stream wait).
+    /// across every rank of `groups` in one batched VMM call and zeroes newly mapped segments.
     MapFreeSegments {
         groups: Vec<GroupId>,
         region: u8,
@@ -507,7 +507,7 @@ pub(crate) enum DataOperation {
     },
     /// Migrates `count` physical segments across the dual-arena frontier into `target_region`
     /// across every rank of `groups` off the worker step loop (non-blocking lease drain + one
-    /// batched `move_segments_range`, zero `fill_u8`, zero stream wait).
+    /// batched `move_segments_range` + zeroing newly mapped segments).
     MigrateDualSegments {
         groups: Vec<GroupId>,
         target_region: u8,

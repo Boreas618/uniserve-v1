@@ -142,6 +142,175 @@ fn a_quota_refusal_during_start_allows_handover_with_the_predecessor_still_servi
     });
 }
 
+/// Regression for `#587`/`#595`: when `StopEpoch` cancels a starting target epoch inside a
+/// resident process while its predecessor continues serving, `connect_rank`'s `on_cancel` hook
+/// aborts the target's rank transport before `VirtualPool::drop` runs `budget.reserve(..., 0)` on
+/// `cuda-reclaim`. That cancelled rank budget release must NOT poison `platform::reclaim::flush`,
+/// so `Startup::run` still sends `Request::Close` and Storage Server handover succeeds cleanly.
+#[test]
+fn cancelled_start_with_deferred_pool_release_closes_session_and_allows_handover() {
+    platform::background::run(platform::Admission::Immediate, |background| {
+        use crate::process::control::host::CancelSignal;
+        use crate::process::updates::operations::tests::layout as session_layout;
+        use crate::storage::client::StorageContext;
+        use storage::{ClaimClient, Claimant, Scope};
+
+        let mut server = StorageServer::start();
+        let mut daemon = ClaimClient::connect(&server.socket, DEPLOYMENT).unwrap();
+        let scope = Scope {
+            deployment: DEPLOYMENT.into(),
+            group: "text".into(),
+            rank: 0,
+        };
+        let scopes = vec![scope];
+        let claim = daemon
+            .claim(Claimant::Head, 1, scopes.clone(), vec![])
+            .unwrap();
+        daemon.publish(vec![1]).unwrap();
+        let serving = StorageClient::connect_head(
+            &server.socket,
+            DEPLOYMENT,
+            1,
+            1,
+            claim.0,
+            Default::default(),
+        )
+        .unwrap();
+        let _serving_queues = serving.open(session_layout(1)).unwrap();
+
+        let mut target = launch();
+        target.epoch = 2;
+        target.engine = 2;
+        let claim = daemon
+            .claim(Claimant::Head, 2, scopes.clone(), vec![])
+            .unwrap();
+        let storage = StorageLaunch {
+            socket: server.socket.to_string_lossy().into_owned(),
+            deployment: DEPLOYMENT.into(),
+            claim: claim.0,
+            tcp: None,
+            peers: Vec::new(),
+            epoch: target.epoch,
+            standby: false,
+            standby_storage: Default::default(),
+        };
+
+        let cancel = Arc::new(CancelSignal::new().unwrap());
+        let rank_client = StorageClient::connect_rank(
+            &storage,
+            "text",
+            0,
+            target.engine,
+            StorageContext::new(None, None, Some(Arc::clone(&cancel))),
+        )
+        .unwrap();
+        let budget =
+            crate::storage::graph_pool::test_reservation_budget(rank_client, 0, 8192, 4096, 4096);
+
+        let error = super::Startup::run(background, &storage, &[], |startup| {
+            let head = startup.connect(&target)?;
+            let _queues = head.open(session_layout(target.epoch))?;
+            // Simulate `StopEpoch` firing while `start()` is unwinding, followed by
+            // `VirtualPool::drop` queueing `budget.reserve(device, Graphs, 0)` onto `cuda-reclaim`.
+            cancel.trigger();
+            platform::reclaim::defer(move |_reclaim| {
+                budget.reserve(platform::DeviceId(0), platform::PoolKind::Graph, 0)
+            });
+            anyhow::bail!("sanitizer replay cancelled")
+        })
+        .err()
+        .unwrap();
+        assert!(
+            error.downcast_ref::<super::StartupCleanupError>().is_none(),
+            "cancelled rank budget release must not trigger StartupCleanupError: {error:#}"
+        );
+        daemon.claim(Claimant::Head, 1, scopes, vec![2]).unwrap();
+
+        server.hand_over();
+        serving.close().unwrap();
+    });
+}
+
+/// A failed session close during failed-start teardown must surface as a typed
+/// [`StartupCleanupError`] (so `EpochLoop::started` and `EpochLoop::end` escalate to a sticky host
+/// fault), AND on the Storage Server side the live sibling epoch on the same OS PID must still
+/// quarantine the abandoned session fail-closed without blocking `server.hand_over()`.
+#[test]
+fn startup_cleanup_failure_surfaces_typed_startup_cleanup_error() {
+    platform::background::run(platform::Admission::Immediate, |background| {
+        use crate::process::updates::operations::tests::layout as session_layout;
+        use storage::{ClaimClient, Claimant, Scope};
+
+        let mut server = StorageServer::start();
+        let mut daemon = ClaimClient::connect(&server.socket, DEPLOYMENT).unwrap();
+        let scope = Scope {
+            deployment: DEPLOYMENT.into(),
+            group: "text".into(),
+            rank: 0,
+        };
+        let scopes = vec![scope];
+        let claim = daemon
+            .claim(Claimant::Head, 1, scopes.clone(), vec![])
+            .unwrap();
+        daemon.publish(vec![1]).unwrap();
+        let serving = StorageClient::connect_head(
+            &server.socket,
+            DEPLOYMENT,
+            1,
+            1,
+            claim.0,
+            Default::default(),
+        )
+        .unwrap();
+        let _serving_queues = serving.open(session_layout(1)).unwrap();
+
+        let claim = daemon
+            .claim(Claimant::Head, 2, scopes.clone(), vec![])
+            .unwrap();
+        let mut target = launch();
+        target.epoch = 2;
+        target.engine = 2;
+        let storage = StorageLaunch {
+            socket: server.socket.to_string_lossy().into_owned(),
+            deployment: DEPLOYMENT.into(),
+            claim: claim.0,
+            tcp: None,
+            peers: Vec::new(),
+            epoch: target.epoch,
+            standby: false,
+            standby_storage: Default::default(),
+        };
+
+        let error = super::Startup::run(background, &storage, &[], |startup| {
+            let head = startup.connect(&target)?;
+            let _queues = head.open(session_layout(target.epoch))?;
+            // Abort the head transport before `Startup::run` issues `head.close()` so the
+            // session-close RPC fails deterministically without touching process-global reclaim
+            // failure state.
+            head.abort_transport();
+            anyhow::bail!("simulated startup refusal")
+        })
+        .err()
+        .unwrap();
+
+        let cleanup = error
+            .downcast_ref::<super::StartupCleanupError>()
+            .expect("head.close() failure during failed start must surface StartupCleanupError");
+        let text = format!("{cleanup:#}");
+        assert!(
+            text.contains("ending the storage session after startup failed")
+                && text.contains("simulated startup refusal"),
+            "unexpected StartupCleanupError text: {text}"
+        );
+
+        // Even though epoch 2's head disconnected without `Request::Close` while epoch 1 stayed
+        // live in the same OS process, the server must quarantine epoch 2 without blocking live
+        // handover.
+        server.hand_over();
+        serving.close().unwrap();
+    });
+}
+
 /// The modules of the built-in schedule alone: the source tree's built-in packages' module and no
 /// deployment's, with the device slice of the built-in packages a test states, which no meta
 /// start's numerics depend on beyond keying its blocks.

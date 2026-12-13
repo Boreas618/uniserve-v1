@@ -1275,8 +1275,9 @@ mod tests {
             )
             .unwrap();
             // A step's staging turn is carved from the page-locked memory reserved for the steps.
-            let _reserved =
+            let reserved =
                 platform::reserve_pinned(background, DeviceId(0), serving.staging_bytes()).unwrap();
+            let _staging = reserved.enter();
 
             // Each slot's next token, as a step's commit leaves it.
             serving.begin().unwrap();

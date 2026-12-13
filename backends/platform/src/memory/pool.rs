@@ -773,10 +773,10 @@ impl VirtualPool {
             let raw =
                 create_pool_handle_accounted(background, self.context.state(), bytes, || {
                     let mut raw = 0;
-                    let _gate = crate::driver_gate::enter_driver_op(background, "cuMemCreate");
+                    let gate = crate::driver_gate::enter_driver_op(background, "cuMemCreate");
                     driver.check(
                         // SAFETY: the driver reads the local properties and writes one handle.
-                        unsafe { driver.mem_create(&mut raw, bytes, &properties, 0) },
+                        unsafe { driver.mem_create(&gate, &mut raw, bytes, &properties, 0) },
                         "cuMemCreate",
                     )?;
                     Ok(raw)
@@ -785,10 +785,10 @@ impl VirtualPool {
             chunk.handle = Some(unsafe { OwnedAllocationHandle::from_raw(raw) });
 
             {
-                let _gate = crate::driver_gate::enter_driver_op(background, "cuMemMap");
+                let gate = crate::driver_gate::enter_driver_op(background, "cuMemMap");
                 driver.check(
                     // SAFETY: the target lies inside the reservation and is unmapped.
-                    unsafe { driver.mem_map(address, bytes, 0, raw, 0) },
+                    unsafe { driver.mem_map(&gate, address, bytes, 0, raw, 0) },
                     "cuMemMap",
                 )?;
             }
@@ -799,11 +799,13 @@ impl VirtualPool {
             // `cuMemCreate`/`cuMemMap` allocations without splitting a single mapping. On error,
             // dropping `chunk` unmaps the whole range, releases the handle, and restores quota.
             {
-                let _gate = crate::driver_gate::enter_driver_op(background, "cuMemSetAccess");
+                let gate = crate::driver_gate::enter_driver_op(background, "cuMemSetAccess");
                 driver.check(
                     // SAFETY: `[address, address + bytes)` is the exact range mapped by `cuMemMap`
                     // above and `access` stays live for the duration of the call.
-                    unsafe { driver.mem_set_access(address, bytes, access.as_ptr(), access.len()) },
+                    unsafe {
+                        driver.mem_set_access(&gate, address, bytes, access.as_ptr(), access.len())
+                    },
                     "cuMemSetAccess",
                 )
             }
@@ -1073,11 +1075,11 @@ impl VirtualPool {
         let raw = block.raw();
         let (unmapped, released) = in_context(self.context.raw(), |driver| {
             let unmapped = {
-                let _gate = crate::driver_gate::enter_driver_op(background, "cuMemUnmap");
+                let gate = crate::driver_gate::enter_driver_op(background, "cuMemUnmap");
                 driver.check(
                     // SAFETY: the chunk was mapped by this pool and nothing
                     // addresses it while the pool is suspended.
-                    unsafe { driver.mem_unmap(address, bytes) },
+                    unsafe { driver.mem_unmap(&gate, address, bytes) },
                     "cuMemUnmap",
                 )
             };
@@ -1086,10 +1088,10 @@ impl VirtualPool {
             }
             let released =
                 release_pool_handle_accounted(background, self.context.state(), bytes, || {
-                    let _gate = crate::driver_gate::enter_driver_op(background, "cuMemRelease");
+                    let gate = crate::driver_gate::enter_driver_op(background, "cuMemRelease");
                     driver.check(
                         // SAFETY: the handle is this pool's reference.
-                        unsafe { driver.mem_release(raw) },
+                        unsafe { driver.mem_release(&gate, raw) },
                         "cuMemRelease",
                     )
                 });
@@ -1193,10 +1195,10 @@ impl Drop for MappedChunk<'_> {
         if self.mapped {
             let address = self.pool.address + self.offset;
             let bytes = self.bytes;
-            let _gate = crate::driver_gate::enter_driver_op(background, "pool_rollback_unmap");
+            let gate = crate::driver_gate::enter_driver_op(background, "pool_rollback_unmap");
             let _ = in_context(self.pool.context.raw(), |driver| {
                 // SAFETY: `address` was mapped by this guard for `bytes` and never exposed.
-                let _ = unsafe { driver.mem_unmap(address, bytes) };
+                let _ = unsafe { driver.mem_unmap(&gate, address, bytes) };
                 Ok(())
             });
         }
@@ -1212,10 +1214,10 @@ impl Drop for MappedChunk<'_> {
                     self.pool.context.state(),
                     bytes,
                     || {
-                        let _gate = crate::driver_gate::enter_driver_op(background, "cuMemRelease");
+                        let gate = crate::driver_gate::enter_driver_op(background, "cuMemRelease");
                         // SAFETY: this rollback guard owns one `cuMemRelease` reference exclusively,
                         // and `cuMemRelease` requires no current context.
-                        driver.check(unsafe { driver.mem_release(raw) }, "cuMemRelease")
+                        driver.check(unsafe { driver.mem_release(&gate, raw) }, "cuMemRelease")
                     },
                 );
             }
@@ -1272,19 +1274,19 @@ impl Drop for VirtualPool {
                         return result;
                     }
                     let unmap_status = {
-                        let _gate = crate::driver_gate::enter_driver_op(background, "cuMemUnmap");
+                        let gate = crate::driver_gate::enter_driver_op(background, "cuMemUnmap");
                         // SAFETY: each chunk was mapped by this pool, and the permission map
                         // granted its unmap.
-                        unsafe { driver.mem_unmap(chunk, bytes) }
+                        unsafe { driver.mem_unmap(&gate, chunk, bytes) }
                     };
                     result = result.and(driver.check(unmap_status, "cuMemUnmap"));
                     if reclaim::discarding() {
                         return result;
                     }
                     let released = release_pool_handle_deferred(context.state(), bytes, || {
-                        let _gate = crate::driver_gate::enter_driver_op(background, "cuMemRelease");
+                        let gate = crate::driver_gate::enter_driver_op(background, "cuMemRelease");
                         // SAFETY: each handle is this pool's reference.
-                        driver.check(unsafe { driver.mem_release(handle) }, "cuMemRelease")
+                        driver.check(unsafe { driver.mem_release(&gate, handle) }, "cuMemRelease")
                     });
                     result = result.and(released);
                 }
@@ -1294,9 +1296,9 @@ impl Drop for VirtualPool {
                          permission map refused their unmap"
                     ))));
                 }
-                let _gate = crate::driver_gate::enter_driver_op(background, "pool_address_free");
+                let gate = crate::driver_gate::enter_driver_op(background, "pool_address_free");
                 // SAFETY: the range was reserved by this pool, and no block is mapped in it.
-                let status = unsafe { driver.mem_address_free(address, reserved) };
+                let status = unsafe { driver.mem_address_free(&gate, address, reserved) };
                 result.and(driver.check(status, "cuMemAddressFree"))
             });
             // The pool's storage is gone, so the device's budget stops counting it.

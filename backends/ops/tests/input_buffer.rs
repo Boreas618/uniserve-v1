@@ -46,6 +46,11 @@ fn an_eager_forward_copies_more_than_its_input_buffer_holds() {
         let small: Vec<f32> = vec![7.0; 64];
         let middle: Vec<f32> = (0..BUFFER / 4 - 8).map(|index| -(index as f32)).collect();
 
+        // Device-to-host readback (`to_device(&Device::Cpu)`) carves page-locked staging via
+        // `platform::copy_to_host_reserved`; reserve the size of the largest readback (`large`).
+        let staging = platform::reserve_pinned(background, id, 10 * BUFFER).unwrap();
+        let _staging = staging.enter();
+
         let read = {
             let _guard = context.enter();
             let device = ops::cuda(0);

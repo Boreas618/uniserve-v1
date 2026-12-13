@@ -44,7 +44,15 @@ const INDEXED_ATTENTION_SCALED: Source = Source::Triton {
     kernel: "_indexed_attention_scaled_kernel",
 };
 
-/// The warps of the indexer's programs.
+/// The warps of the indexed attention programs.
+///
+/// The scaled E4M3 program keeps both `weights` (`[BLOCK_M, BLOCK_N]`) and `values`
+/// (`[BLOCK_N, DIM_PAD]`) and its `accumulator` in FP32 (`input_precision="ieee"`) across
+/// `INDEXED_STAGES` pipelined tiles. Running four warps maps the four 8-column MMA tiles of
+/// `BLOCK_N = 32` one per warp so `tl.sum(probabilities, axis=1)` reduces in a balanced
+/// `log2(32)`-deep butterfly tree (matching `num_warps >= 4` bit-for-bit) and keeps the FP32
+/// tile state in registers instead of collapsing to 64 regs/thread with multi-KiB stack spills
+/// as `num_warps = 1` does.
 const INDEXED_WARPS: i64 = 4;
 
 /// The product rows of one `index_scores` program: its tile's tokens times their padded heads.
@@ -59,10 +67,9 @@ const INDEX_SCORE_COLUMNS: usize = 64;
 const INDEXED_TILE_ELEMENTS: usize = 8192;
 
 /// The selection entries one tile of `indexed_attention`'s online softmax over an E4M3 cache
-/// takes, its warps and the tiles its loads run ahead: vLLM's sparse GQA kernel's configuration
-/// for prompt batches (`_select_config` with `use_prefill_config`, `num_stages = 2`).
+/// takes and the tiles its loads run ahead (`INDEXED_WARPS` maps the four 8-column MMA tiles
+/// of `INDEXED_TILE = 32` one per warp).
 const INDEXED_TILE: usize = 32;
-const INDEXED_ATTENTION_WARPS: i64 = 1;
 const INDEXED_STAGES: i64 = 2;
 
 /// The rows of a program's tile of `width`-element FP32 rows: as many as
@@ -355,7 +362,7 @@ impl Kernel<IndexedAttention> for BuiltinIndexedAttention {
                 ("PAGE", Value::from(page)),
                 ("BLOCK_N", Value::from(INDEXED_TILE)),
                 ("STAGES", Value::Integer(INDEXED_STAGES)),
-                ("num_warps", Value::Integer(INDEXED_ATTENTION_WARPS)),
+                ("num_warps", Value::Integer(INDEXED_WARPS)),
             ],
         )?;
         compute::launch(

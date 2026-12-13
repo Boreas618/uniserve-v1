@@ -687,16 +687,27 @@ impl SubmissionState {
 ///
 /// [`Error::Invariant`] when both ranks returned non-empty call lists of different lengths.
 fn join_output(output: &mut BatchOutput, other: BatchOutput) -> Result<()> {
-    if let Some(experts) = other
-        .forward_stats
-        .as_ref()
-        .map(|stats| &stats.expert_tokens)
-        .filter(|tokens| !tokens.is_empty())
-    {
-        output
-            .forward_stats
-            .get_or_insert_with(Default::default)
-            .add_expert_tokens(experts);
+    if let Some(other_stats) = other.forward_stats.as_ref() {
+        if !other_stats.expert_tokens.is_empty() {
+            output
+                .forward_stats
+                .get_or_insert_with(Default::default)
+                .add_expert_tokens(&other_stats.expert_tokens);
+        }
+        // When the leading part of a joined job carries no `stream_us` entry for a stream (for
+        // example a remote rank returning a stamp without forward stats while a local rank reports
+        // its completed host-tier copy time), adopt the first non-zero observation without
+        // double-summing identical streams across parallel ranks.
+        for (stream, &us) in &other_stats.stream_us {
+            if us > 0 {
+                output
+                    .forward_stats
+                    .get_or_insert_with(Default::default)
+                    .stream_us
+                    .entry(stream.clone())
+                    .or_insert(us);
+            }
+        }
     }
     if other.calls.is_empty() {
         return Ok(());

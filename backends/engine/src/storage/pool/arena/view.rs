@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use platform::{DeviceId, Lease};
+use platform::{DeviceId, Lease, StreamFence};
 use tensor::{DType, Tensor};
 
 use crate::error::{Error, Result};
@@ -59,12 +59,24 @@ impl Drop for Spare {
         // work, which a drop is not given: the release thread runs it with its own, as it runs
         // every release a drop defers.
         let (index, bytes) = (self.index, self.bytes);
-        platform::reclaim::defer(move |background| {
-            match storage.release_segments(background, &[index]) {
-                Ok(_) => tracing::info!(
-                    bytes,
-                    "released step pages past the arena's from a spare segment"
-                ),
+        let Some(device) = storage.device() else {
+            return;
+        };
+        platform::reclaim::defer(move |reclaim| {
+            // Every graph and GPU event referencing this spare held an `Arc<Spare>` lease;
+            // `Spare::drop` runs strictly after all GPU work has completed and dropped its leases.
+            let fence = StreamFence::unexposed(device);
+            let released = storage
+                .prepare_unmap(vec![index], true, &fence)
+                .and_then(|permit| storage.release_segments(reclaim, permit));
+            match released {
+                Ok(pending) => {
+                    pending.into_detached();
+                    tracing::info!(
+                        bytes,
+                        "released step pages past the arena's from a spare segment"
+                    );
+                }
                 // The addresses stay reserved, so the storage is freed with the arena's at the
                 // latest; the segment is not handed out while it is mapped.
                 Err(error) => {

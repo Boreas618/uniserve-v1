@@ -1544,6 +1544,12 @@ impl Pair {
                         .push_back((*group, page.bytes, completion.clone()));
                 }
             }
+            // Zero-copy repoints perform no device copy and consume zero copy budget.
+            Completion::Repoint { page, .. } => {
+                if let Some(group) = self.arenas.get(&page.arena) {
+                    self.moves.push_back((*group, 0, completion.clone()));
+                }
+            }
             Completion::Freed { pages } => self.map_freed_pages(pages),
             _ => {}
         }
@@ -1589,9 +1595,10 @@ impl Pair {
                     page,
                     to: runtime::Location::Page(dest),
                     ..
-                } if page.arena == arena
-                    && dest.arena == arena
-                    && page.offset.saturating_add(page.bytes) > bytes
+                } | Completion::Repoint { page, to: dest, .. }
+                    if page.arena == arena
+                        && dest.arena == arena
+                        && page.offset.saturating_add(page.bytes) > bytes
             )
         })
     }

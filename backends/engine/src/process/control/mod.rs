@@ -1496,10 +1496,35 @@ impl EpochLoop {
             }
         }
         let start_outcome = service::lock(&self.start_result).take();
-        if self.engine.is_none()
-            && let Some(Ok(engine)) = start_outcome
-        {
-            self.engine = Some(engine);
+        match start_outcome {
+            Some(Ok(engine)) if self.engine.is_none() => {
+                self.engine = Some(engine);
+            }
+            Some(Err(start_error))
+                if start_error
+                    .downcast_ref::<start::StartupCleanupError>()
+                    .is_some() =>
+            {
+                tracing::error!(
+                    error = %format!("{start_error:#}"),
+                    "cancelled rank startup failed to release device mappings or close its \
+                     storage session; escalating to sticky fault"
+                );
+                self.jobs.detach();
+                self.links.shutdown_fault();
+                return Err(Failed {
+                    error: start_error,
+                    engine: None,
+                    sticky_fault: true,
+                });
+            }
+            Some(Err(start_error)) => {
+                tracing::info!(
+                    error = %format!("{start_error:#}"),
+                    "cancelled rank startup unwound cleanly during shutdown"
+                );
+            }
+            _ => {}
         }
         if orderly {
             self.refuse_held("the engine shut down");

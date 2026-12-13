@@ -72,7 +72,7 @@ impl Group {
         (block, bytes, dtype): (usize, usize, DataType),
         stream: &Stream,
     ) -> Result<()> {
-        self.communicator().all_to_all(
+        self.communicator_for(stream)?.all_to_all(
             stream,
             &leased(send, bytes, "all_to_all")?,
             &leased(recv, bytes, "all_to_all")?,
@@ -92,7 +92,7 @@ impl Group {
         stream: &Stream,
     ) -> Result<()> {
         {
-            let communicator = self.communicator();
+            let communicator = self.communicator_for(stream)?;
             let rank = communicator.rank();
 
             // Every block's lease is taken before the group opens, so a refused lease leaves no
@@ -374,7 +374,7 @@ pub fn all_reduce(x: &Tensor) -> Result<()> {
 
     microbatch::ordered(Collective::Single, || {
         let buffer = leased(&x, bytes, "all_reduce")?;
-        Ok(group.communicator().all_reduce(
+        Ok(group.communicator_for(stream)?.all_reduce(
             stream,
             &buffer,
             &buffer,
@@ -412,7 +412,7 @@ pub fn all_gather(send: &Tensor, recv: &Tensor) -> Result<()> {
     );
     microbatch::ordered(Collective::Single, || {
         Ok(group
-            .communicator()
+            .communicator_for(stream)?
             .all_gather(stream, &sent, &received, count, dtype)?)
     })?;
     group.meet_launched(stream)
@@ -569,7 +569,7 @@ pub fn broadcast(x: &Tensor, root: u64) -> Result<Tensor> {
     microbatch::ordered(Collective::Single, || {
         let buffer = leased(&operand, bytes, "broadcast")?;
         Ok(group
-            .communicator()
+            .communicator_for(stream)?
             .broadcast(stream, &buffer, &buffer, count, dtype, root_rank)?)
     })?;
     group.meet_launched(stream)?;

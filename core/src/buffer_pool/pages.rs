@@ -1481,6 +1481,7 @@ impl BufferPool {
             final(self).handoffs.imports == old(self).handoffs.imports,
             final(self).handoffs.borrows == old(self).handoffs.borrows,
             final(self).store.blocks@ == old(self).store.blocks@,
+            final(self).paging.placing.map_view() =~= old(self).paging.placing.map_view().remove(set),
             match res {
                 Some(p) => old(self).paging.placing.dom_spec().contains(set)
                     && old(self).paging.placing.map_view()[set] == p
@@ -2842,22 +2843,42 @@ impl BufferPool {
     }
 
     /// Whether a page set of task `task` is still to be placed.
-    pub(crate) fn waits_placing(&self, task: (QueueId, RequestId)) -> bool
+    pub(crate) fn waits_placing(&self, task: (QueueId, RequestId)) -> (res: bool)
         requires
             self.inv(),
+        ensures
+            res <==> super::task_is_placing(self.paging.placing, task),
     {
+        proof {
+            self.paging.placing.lemma_wf_facts();
+        }
         let mut i: usize = 0;
         while i < self.paging.placing.len()
             invariant
                 self.inv(),
-                0 <= i,
+                0 <= i <= self.paging.placing.vals_spec().len(),
+                forall|k: int|
+                    0 <= k < i ==> !(
+                        (#[trigger] self.paging.placing.vals_spec()[k]).queue == task.0
+                            && self.paging.placing.vals_spec()[k].request == task.1
+                    ),
             decreases self.paging.placing.keys_spec().len() - i,
         {
             let placing = self.paging.placing.val_at(i);
-            if placing.queue == task.0 && placing.request == task.1 {
+            if placing.queue.0 == task.0.0
+                && placing.queue.1 == task.0.1
+                && placing.request.0 == task.1.0
+            {
+                proof {
+                    assert(self.paging.placing.vals_spec()[i as int].queue == task.0);
+                    assert(self.paging.placing.vals_spec()[i as int].request == task.1);
+                }
                 return true;
             }
             i = i + 1;
+        }
+        proof {
+            self.paging.placing.lemma_wf_facts();
         }
         false
     }
@@ -3239,6 +3260,261 @@ impl BufferPool {
         self.maybe_unpin_publish(rw_ledger, ro_ledger, set, from);
     }
 
+    /// Checks in O(1) whether cached block `bid` appears in its cache entry's `device` list with
+    /// no sibling copy already reporting `ro_arena` as its region. When `Some((cidx, d0))`,
+    /// rehoming `bid`'s `paged.arena` to `ro_arena` preserves `cache_entries_wf`.
+    #[verifier::spinoff_prover]
+    fn rehome_published_arena(&self, bid: BlockId, ro_arena: u8) -> (res: Option<(usize, usize)>)
+        requires
+            self.inv(),
+            (bid as int) < self.store.blocks@.len(),
+            self.store.blocks@[bid as int].is_some(),
+        ensures
+            match res {
+                Some((cidx, d0)) => {
+                    &&& cidx < self.store.cache.vals_spec().len()
+                    &&& d0 < self.store.cache.vals_spec()[cidx as int].device@.len()
+                    &&& self.store.cache.vals_spec()[cidx as int].device@[d0 as int].0 == bid
+                    &&& forall|k: int|
+                        0 <= k < self.store.cache.vals_spec()[cidx as int].device@.len()
+                            && self.store.cache.vals_spec()[cidx as int].device@[k].0 != bid
+                        ==> self.store.region_spec(
+                            (#[trigger] self.store.cache.vals_spec()[cidx as int].device@[k]).0
+                        ) != ro_arena
+                }
+                None => true,
+            },
+    {
+        let key = match self.store.cached(bid) {
+            Some(k) => k,
+            None => return None,
+        };
+        let cidx = match self.store.cache_find(&key) {
+            Some(c) => c,
+            None => return None,
+        };
+        proof {
+            self.store.cache.lemma_wf_lens();
+        }
+        let dev_len = self.store.cache.val_at(cidx).device.len();
+        let mut found_d: Option<usize> = None;
+        let mut collision = false;
+        let mut di: usize = 0;
+        while di < dev_len
+            invariant
+                self.inv(),
+                cidx < self.store.cache.keys_spec().len(),
+                cidx < self.store.cache.vals_spec().len(),
+                dev_len == self.store.cache.vals_spec()[cidx as int].device@.len(),
+                0 <= di <= dev_len,
+                match found_d {
+                    Some(d0) => d0 < dev_len
+                        && self.store.cache.vals_spec()[cidx as int].device@[d0 as int].0 == bid,
+                    None => true,
+                },
+                !collision ==> forall|k: int|
+                    0 <= k < di
+                        && self.store.cache.vals_spec()[cidx as int].device@[k].0 != bid
+                    ==> self.store.region_spec(
+                        (#[trigger] self.store.cache.vals_spec()[cidx as int].device@[k]).0
+                    ) != ro_arena,
+            decreases dev_len - di,
+        {
+            let other = self.store.cache.val_at(cidx).device[di].0;
+            if other == bid {
+                found_d = Some(di);
+            } else if self.store.region(other) == ro_arena {
+                collision = true;
+            }
+            di = di + 1;
+        }
+        if let Some(d0) = found_d {
+            if !collision {
+                return Some((cidx, d0));
+            }
+        }
+        None
+    }
+
+    /// Rehomes a fully published paged block's `paged.arena` from its original epoch-private
+    /// `kv_rw` to its physical `kv_ro` arena (`ro_arena`) when `bid` is cached with no sibling
+    /// copy already claiming `ro_arena`. Closing the old `kv_rw` then leaves zero stale `region()`
+    /// references that could alias onto a newly opened region reusing that slot.
+    #[verifier::spinoff_prover]
+    fn rehome_published_block(&mut self, bid: BlockId, ro_arena: u8)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
+            super::blocks_runs_monotone_free(old(self).store.blocks@, final(self).store.blocks@),
+    {
+        if bid >= self.store.blocks.len() {
+            return;
+        }
+        if self.store.blocks[bid].is_none() {
+            return;
+        }
+        let (_cidx, _d0) = match self.rehome_published_arena(bid, ro_arena) {
+            Some(pair) => pair,
+            None => return,
+        };
+        let ghost pre_blocks = self.store.blocks@;
+        let ghost pre_host = *self;
+        let mut slot = self.store.blocks[bid].take();
+        if let Some(mut b) = slot {
+            if let Some(mut paged) = b.paged {
+                paged.arena = ro_arena;
+                b.paged = Some(paged);
+            }
+            slot = Some(b);
+        }
+        self.store.blocks.set(bid, slot);
+        proof {
+            super::swap::lemma_host_lent_meta(pre_host, *self);
+            super::lemma_regions_covered_same_runs(self.topology.regions@, pre_blocks, self.store.blocks@);
+            super::lemma_free_blocks_same_slots(self.store.free_blocks@, pre_blocks, self.store.blocks@);
+            assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
+                self.store.blocks@,
+                self._ghost_held@,
+                self.store.cache.vals_spec(),
+                self.workload.owners.vals_spec(),
+                self.workload.groups.vals_spec(),
+                self.store.holds.vals_spec(),
+                self.handoffs.borrows.vals_spec(),
+                self.paging.placing.vals_spec(),
+                self.workload.copies.vals_spec(),
+                self.handoffs.imported_sources.vals_spec(),
+                b,
+            ) by {
+                assert(block_refs_ok_fields(
+                    pre_blocks,
+                    self._ghost_held@,
+                    self.store.cache.vals_spec(),
+                    self.workload.owners.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.handoffs.borrows.vals_spec(),
+                    self.paging.placing.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
+                    b,
+                ));
+            };
+            assert forall|ci: int, d1: int, d2: int|
+                #![trigger self.store.cache.vals_spec()[ci].device@[d1], self.store.cache.vals_spec()[ci].device@[d2]]
+                0 <= ci < self.store.cache.vals_spec().len()
+                    && 0 <= d1 < self.store.cache.vals_spec()[ci].device@.len()
+                    && 0 <= d2 < self.store.cache.vals_spec()[ci].device@.len()
+                    && d1 != d2
+                    && self.store.cache.vals_spec()[ci].device@[d1].0 == bid
+                implies {
+                    let other = self.store.cache.vals_spec()[ci].device@[d2].0;
+                    (other as int) < self.store.blocks@.len()
+                        && self.store.blocks@[other as int].is_some()
+                        && (bid as int) < self.store.blocks@.len()
+                        && self.store.blocks@[bid as int].is_some()
+                        && self.store.blocks@[other as int].unwrap().region_spec()
+                            != self.store.blocks@[bid as int].unwrap().region_spec()
+                }
+            by {
+                assert(block_roles_ok_fields(
+                    self.store.cache.vals_spec(),
+                    self.workload.owners.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
+                    self._ghost_held@,
+                    self._ghost_priv@,
+                    self._ghost_commit@,
+                    bid,
+                ));
+                super::lemma_device_copy_unique(
+                    self.store.cache.vals_spec(),
+                    bid,
+                    _cidx as int,
+                    _d0 as int,
+                    ci,
+                    d1,
+                );
+                assert(ci == _cidx as int && d1 == _d0 as int);
+                let other = self.store.cache.vals_spec()[_cidx as int].device@[d2].0;
+                assert((other as int) < pre_blocks.len() && pre_blocks[other as int].is_some());
+                if d1 < d2 {
+                    assert(pre_blocks[bid as int].unwrap().region_spec()
+                        != pre_blocks[other as int].unwrap().region_spec());
+                } else {
+                    assert(pre_blocks[other as int].unwrap().region_spec()
+                        != pre_blocks[bid as int].unwrap().region_spec());
+                }
+                assert(other != bid);
+                assert(self.store.blocks@[other as int] == pre_blocks[other as int]);
+                if pre_blocks[bid as int].unwrap().paged.is_some() {
+                    assert(self.store.blocks@[bid as int].unwrap().region_spec() == ro_arena);
+                    assert(pre_blocks[other as int].unwrap().region_spec() != ro_arena);
+                } else {
+                    assert(self.store.blocks@[bid as int] == pre_blocks[bid as int]);
+                }
+            };
+            super::lemma_blocks_rehome_preserves_roles_inv(
+                pre_blocks,
+                self.store.blocks@,
+                self.store.cache.vals_spec(),
+                self.workload.owners.vals_spec(),
+                self.workload.owners.map_view(),
+                self.workload.groups.vals_spec(),
+                self.workload.copies.vals_spec(),
+                bid,
+            );
+            lemma_blocks_meta_preserves_imported_sources(
+                pre_blocks,
+                self.store.blocks@,
+                self.handoffs.imported_sources.keys_spec(),
+                self.handoffs.imported_sources.vals_spec(),
+                self.workload.owners.map_view(),
+                self.topology.sessions.map_view(),
+            );
+            reveal(super::extents_unheld_sound);
+            assert forall|q: LedgerId, idx: u32, h: arena::Held|
+                self.paging.ledgers.dom_spec().contains(q)
+                    && (#[trigger] self.paging.ledgers.map_view()[q].unheld_contains_spec(idx, h))
+            implies {
+                &&& arena::extents::is_live(h.hold)
+                &&& idx <= 255
+                &&& self.paging.places.dom_spec().contains((idx, h.offset))
+                &&& {
+                    let b2 = self.paging.places.map_view()[(idx, h.offset)] as BlockId;
+                    &&& super::block_unheld_cached_fields(self.store.blocks@, self.store.cache.vals_spec(), self.handoffs.imported_by_block.dom_spec(), b2)
+                    &&& super::block_lists_place(self.store.blocks@[b2 as int].unwrap(), idx, h.offset)
+                }
+            } by {
+                let b2 = self.paging.places.map_view()[(idx, h.offset)] as BlockId;
+                if b2 == bid {
+                    assert(self.store.blocks@[bid as int].unwrap().refs == pre_blocks[bid as int].unwrap().refs);
+                    assert(self.store.blocks@[bid as int].unwrap().paged.is_some() == pre_blocks[bid as int].unwrap().paged.is_some());
+                    if let Some(p0) = pre_blocks[bid as int].unwrap().paged {
+                        assert(self.store.blocks@[bid as int].unwrap().paged.unwrap().pages@ == p0.pages@);
+                    }
+                } else {
+                    assert(self.store.blocks@[b2 as int] == pre_blocks[b2 as int]);
+                }
+            };
+        }
+    }
+
     /// A page of page set `set` moved from `from` to `to` in `ro_ledger`: the block that held it
     /// there holds it at `to` from now on. For a cross-ledger publish (`rw -> ro`), releases
     /// `from` in its epoch-private mutable ledger under `after`, unpins [`arena::PUBLISH_PIN`]
@@ -3471,6 +3747,13 @@ impl BufferPool {
         }
         self.mark_block_unheld(bid);
         if let Some((rw_ledger, has_remaining_rw)) = cross_release {
+            if !has_remaining_rw {
+                if let Location::Page(q) = to {
+                    if q.arena <= 255 {
+                        self.rehome_published_block(bid, q.arena as u8);
+                    }
+                }
+            }
             // Cancel any duplicate queued publish referencing `from` before releasing `from` back
             // to `rw_ledger`, so a stale publish cannot later copy from a freed or reused offset.
             self.cancel_external_publish_in(ro_ledger, from);
@@ -5721,6 +6004,41 @@ impl BufferPool {
         elsewhere
     }
 
+    /// Whether paged block `id` holds at least one page and every page physically resides in
+    /// `arena` (for example, a block published into shared `kv_ro` whose pages all lie in `kv_ro`,
+    /// regardless of which epoch's `kv_rw` originally allocated it).
+    pub(crate) fn block_all_pages_in_arena(&self, id: BlockId, arena: u8) -> bool {
+        if id >= self.store.blocks.len() {
+            return false;
+        }
+        let paged = match &self.store.blocks[id] {
+            Some(block) => match &block.paged {
+                Some(paged) => paged,
+                None => return false,
+            },
+            None => return false,
+        };
+        if paged.pages.len() == 0 {
+            return false;
+        }
+        let target = arena as u32;
+        let mut i: usize = 0;
+        while i < paged.pages.len()
+            decreases paged.pages@.len() - i,
+        {
+            match paged.pages[i] {
+                Location::Page(page) => {
+                    if page.arena != target {
+                        return false;
+                    }
+                },
+                Location::Tier(_) => return false,
+            }
+            i = i + 1;
+        }
+        true
+    }
+
     /// The partner region paired with `region` on a dual-arena (`[rw, ro]`) context class of
     /// session `client`, or `None` for single-region classes. Scoping to `client` ensures that
     /// when two same-layout epochs coexist with distinct private `kv_rw` regions sharing one
@@ -5839,6 +6157,7 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).topology.sessions == old(self).topology.sessions,
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
             final(self).store.cache == old(self).store.cache,
@@ -5854,14 +6173,8 @@ impl BufferPool {
         if bid >= self.store.blocks.len() {
             return;
         }
-        let (rw_ledger, rw_region, dst, set, writer, src_pages): (
-            LedgerId,
-            u8,
-            u8,
-            usize,
-            ClientId,
-            Vec<(usize, Page)>,
-        ) = match &self.store.blocks[bid] {
+        let (rw_ledger, rw_region, dst, set, writer, cached_key, src_pages) =
+            match &self.store.blocks[bid] {
             Some(block) => match &block.paged {
                 Some(paged) => {
                     let dst = match self.immutable_region_for(paged.arena) {
@@ -5882,7 +6195,15 @@ impl BufferPool {
                         }
                         k = k + 1;
                     }
-                    ((paged.ledger, paged.tag), paged.arena, dst, paged.set, paged.writer, list)
+                    (
+                        (paged.ledger, paged.tag),
+                        paged.arena,
+                        dst,
+                        paged.set,
+                        paged.writer,
+                        block.cached,
+                        list,
+                    )
                 },
                 None => return,
             },
@@ -5890,6 +6211,13 @@ impl BufferPool {
         };
         if src_pages.len() == 0 {
             return;
+        }
+        if let Some(key) = cached_key {
+            if let Some(cidx) = self.store.cache_find(&key) {
+                if self.entry_has_published_copy_in_arena(None, cidx, dst, bid) {
+                    return;
+                }
+            }
         }
         let ro_lidx = match self.arena_ledger(dst) {
             Some(i) => i,
@@ -6547,6 +6875,8 @@ impl BufferPool {
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             super::regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
+            final(self).topology.sessions == old(self).topology.sessions,
+            super::reclaim_frame(*old(self), *final(self)),
     {
         let regions = self.dual_mutable_regions_for_client(client);
         let mut r: usize = 0;
@@ -6560,6 +6890,8 @@ impl BufferPool {
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
                 super::regions_units_le(old(self).topology.regions@, self.topology.regions@),
+                self.topology.sessions == old(self).topology.sessions,
+                super::reclaim_frame(*old(self), *self),
                 0 <= r <= regions@.len(),
             decreases regions@.len() - r,
         {
@@ -6775,6 +7107,7 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).topology.sessions == old(self).topology.sessions,
             super::regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
             super::reclaim_frame(*old(self), *final(self)),
             final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
@@ -7219,6 +7552,7 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).topology.sessions == old(self).topology.sessions,
             super::reclaim_frame(*old(self), *final(self)),
             final(self).workload.owners == old(self).workload.owners,
     {
@@ -7251,6 +7585,7 @@ impl BufferPool {
                 self.workload.owners == old(self).workload.owners,
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
+                self.topology.sessions == old(self).topology.sessions,
                 0 <= i <= lists@.len(),
                 pre_gh == old(self)._ghost_held@,
                 pre_gp == old(self)._ghost_priv@,
@@ -7278,6 +7613,7 @@ impl BufferPool {
                     self.workload.owners == old(self).workload.owners,
                     self.workload.now == old(self).workload.now,
                     self.topology.regions@.len() == old(self).topology.regions@.len(),
+                    self.topology.sessions == old(self).topology.sessions,
                     0 <= i < lists@.len(),
                     0 <= k <= lists@[i as int]@.len(),
                     pre_gh == old(self)._ghost_held@,
@@ -8024,6 +8360,112 @@ impl BufferPool {
         }
     }
 
+    /// Starts zero-copy page-table repoint flights (`arena::Input::Repoint`) for each page of a
+    /// reclaimed duplicate paged block, pointing each source page at its corresponding already-cached
+    /// destination page in `dest` while retiring the source page once `Request::Moved` lands.
+    pub(crate) fn repoint_pages(&mut self, paged: Option<PageTable>, dest: Vec<Page>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).store.cache == old(self).store.cache,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).handoffs.lends == old(self).handoffs.lends,
+            final(self).paging.placing == old(self).paging.placing,
+            final(self).store.blocks@ == old(self).store.blocks@,
+    {
+        if let Some(paged) = paged {
+            let fallback: LedgerId = (paged.ledger, paged.tag);
+            let set = paged.set;
+            let mut i: usize = 0;
+            while i < paged.pages.len()
+                invariant
+                    self.inv(),
+                    self._ghost_held@ == old(self)._ghost_held@,
+                    self._ghost_priv@ == old(self)._ghost_priv@,
+                    self._ghost_commit@ == old(self)._ghost_commit@,
+                    keeps_outputs(*old(self), *self),
+                    self.workload.now == old(self).workload.now,
+                    self.topology.regions@ == old(self).topology.regions@,
+                    self.workload.groups == old(self).workload.groups,
+                    self.workload.copies == old(self).workload.copies,
+                    self.topology.sessions == old(self).topology.sessions,
+                    self.handoffs.imports == old(self).handoffs.imports,
+                    self.workload.owners == old(self).workload.owners,
+                    self.store.cache == old(self).store.cache,
+                    self.handoffs.imported_sources == old(self).handoffs.imported_sources,
+                    self.handoffs.borrows == old(self).handoffs.borrows,
+                    self.handoffs.lends == old(self).handoffs.lends,
+                    self.paging.placing == old(self).paging.placing,
+                    self.store.blocks@ == old(self).store.blocks@,
+                    0 <= i <= paged.pages@.len(),
+                decreases paged.pages@.len() - i,
+            {
+                if let Location::Page(p) = paged.pages[i] {
+                    self.clear_place_unheld(p.arena, p.offset);
+                    let ghost pre_places = self.paging.places.map_view();
+                    let _ = self.paging.places.remove(&(p.arena, p.offset));
+                    proof {
+                        reveal(super::extents_unheld_sound);
+                        assert forall|q: LedgerId, idx: u32, h: arena::Held|
+                            self.paging.ledgers.dom_spec().contains(q)
+                                && (#[trigger] self.paging.ledgers.map_view()[q].unheld_contains_spec(idx, h))
+                        implies {
+                            &&& arena::extents::is_live(h.hold)
+                            &&& idx <= 255
+                            &&& self.paging.places.dom_spec().contains((idx, h.offset))
+                            &&& {
+                                let b2 = self.paging.places.map_view()[(idx, h.offset)] as BlockId;
+                                &&& super::block_unheld_cached_fields(self.store.blocks@, self.store.cache.vals_spec(), self.handoffs.imported_by_block.dom_spec(), b2)
+                                &&& super::block_lists_place(self.store.blocks@[b2 as int].unwrap(), idx, h.offset)
+                            }
+                        } by {
+                            assert((idx, h.offset) != (p.arena, p.offset));
+                            assert(pre_places.dom().contains((idx, h.offset)));
+                            assert(self.paging.places.map_view()[(idx, h.offset)] == pre_places[(idx, h.offset)]);
+                        };
+                    }
+                    let owner_ledger: LedgerId = if p.arena <= 255 {
+                        match self.arena_ledger(p.arena as u8) {
+                            Some(lidx) => *self.paging.ledgers.key_at(lidx),
+                            None => fallback,
+                        }
+                    } else {
+                        fallback
+                    };
+                    if i < dest.len() {
+                        let mut one: Vec<(Page, Page)> = Vec::new();
+                        one.push((p, dest[i]));
+                        let _ = self.ledger_take(
+                            owner_ledger,
+                            arena::Input::Repoint { block: set, pages: one },
+                        );
+                    } else {
+                        let mut one: Vec<Page> = Vec::new();
+                        one.push(p);
+                        let _ = self.ledger_take(
+                            owner_ledger,
+                            arena::Input::Release { block: set, pages: one, after: Vec::new() },
+                        );
+                    }
+                }
+                i = i + 1;
+            }
+        }
+    }
+
     /// Gives every ledger the `completed` word of group `(client, group)`: retired bytes whose
     /// readers it reaches return, a shortage episode waiting for them asks again, and a ledger
     /// with no question open asks for the moves its allocator wants on its own.
@@ -8040,6 +8482,8 @@ impl BufferPool {
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             super::regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
             final(self).workload.groups == old(self).workload.groups,
+            final(self).topology.sessions == old(self).topology.sessions,
+            super::reclaim_frame(*old(self), *final(self)),
             final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
             forall|t: (QueueId, RequestId)| #[trigger] final(self).workload.copies.dom_spec().contains(t) ==> (
                 old(self).workload.copies.dom_spec().contains(t)
@@ -8072,6 +8516,8 @@ impl BufferPool {
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
                 super::regions_units_le(old(self).topology.regions@, self.topology.regions@),
                 self.workload.groups == old(self).workload.groups,
+                self.topology.sessions == old(self).topology.sessions,
+                super::reclaim_frame(*old(self), *self),
                 self.workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
                 forall|t: (QueueId, RequestId)| #[trigger] self.workload.copies.dom_spec().contains(t) ==> (
                     old(self).workload.copies.dom_spec().contains(t)
@@ -8080,8 +8526,13 @@ impl BufferPool {
                 0 <= k <= queues@.len(),
             decreases queues@.len() - k,
         {
+            let ghost before_step = *self;
             let effects = self.ledger_take(queues[k], arena::Input::Advance { client, group, completed });
             self.apply(effects);
+            proof {
+                assert(super::reclaim_frame(*old(self), *self));
+                let _ = before_step;
+            }
             k = k + 1;
         }
         self.retire_ledgers(None);
@@ -8358,6 +8809,10 @@ impl BufferPool {
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
             final(self).workload.copies == old(self).workload.copies,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).paging.placing == old(self).paging.placing,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).store.blocks@ == old(self).store.blocks@,
     {
         // The closing session's queue pairs name no page set any more: every ledger hears it
         // first, and states the sets only they fixed movable again to its lessee's allocator.
@@ -8386,6 +8841,10 @@ impl BufferPool {
                     self.workload.groups == old(self).workload.groups,
                     self.workload.owners == old(self).workload.owners,
                     self.workload.copies == old(self).workload.copies,
+                    self.topology.sessions == old(self).topology.sessions,
+                    self.paging.placing == old(self).paging.placing,
+                    self.handoffs.borrows == old(self).handoffs.borrows,
+                    self.store.blocks@ == old(self).store.blocks@,
                     0 <= e <= every@.len(),
                 decreases every@.len() - e,
             {
@@ -8408,6 +8867,10 @@ impl BufferPool {
                 self.workload.groups == old(self).workload.groups,
                 self.workload.owners == old(self).workload.owners,
                 self.workload.copies == old(self).workload.copies,
+                self.topology.sessions == old(self).topology.sessions,
+                self.paging.placing == old(self).paging.placing,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                self.store.blocks@ == old(self).store.blocks@,
                 0 <= q,
             decreases self.paging.ledgers.keys_spec().len() - q,
         {
@@ -8438,6 +8901,10 @@ impl BufferPool {
                 self.workload.groups == old(self).workload.groups,
                 self.workload.owners == old(self).workload.owners,
                 self.workload.copies == old(self).workload.copies,
+                self.topology.sessions == old(self).topology.sessions,
+                self.paging.placing == old(self).paging.placing,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                self.store.blocks@ == old(self).store.blocks@,
                 0 <= r <= queues@.len(),
             decreases queues@.len() - r,
         {
@@ -8733,6 +9200,16 @@ impl arena::Move {
 
     /// The move as its queue-pair completion states it.
     pub fn stated(&self) -> Completion {
+        if self.is_repoint() {
+            if let Location::Page(to) = self.to() {
+                return Completion::Repoint {
+                    id: self.id(),
+                    page: self.page(),
+                    to,
+                    after: self.after(),
+                };
+            }
+        }
         Completion::Move {
             id: self.id(),
             page: self.page(),

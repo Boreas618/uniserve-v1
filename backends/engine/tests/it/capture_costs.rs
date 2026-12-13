@@ -405,6 +405,15 @@ fn capture_costs_beside_serving_steps() -> TestResult {
         }
         runner.graphs.instantiate(background)?;
 
+        // Each `step` reads back `outputs[0]` (`[SERVED_ROWS, VOCABULARY]` of `f32`) through
+        // `platform::copy_to_host_reserved`, so bind an exclusive staging reservation for GPU 0.
+        let staging = platform::reserve_pinned(
+            background,
+            DEVICE,
+            SERVED_ROWS as usize * VOCABULARY * std::mem::size_of::<f32>(),
+        )?;
+        let _staging = staging.enter();
+
         // The steps alone.
         let (_, served) = step(&mut runner, SERVED_ROWS)?;
         let mut alone = Vec::new();

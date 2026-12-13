@@ -121,16 +121,28 @@ impl InputBuffer {
         self.slots.len() - 1
     }
 
-    /// Adds a slot while every slot is still read: of page-locked memory carved from what the
-    /// rank reserved for its steps for a pool on a device, which calls no driver.
+    /// Adds a slot while every slot is still read: of page-locked memory carved from the current
+    /// thread's active staging reservation for a pool on a device, which calls no driver.
     ///
     /// # Errors
     ///
-    /// [`platform::Error::PinnedReserve`] when the reservation holds no room for the slot.
+    /// [`platform::Error::PinnedReserve`] when no reservation is active or it holds no room for
+    /// the slot.
     fn grow(&mut self) -> Result<usize> {
         let bytes = self.slot_bytes();
         let memory = match self.device {
             Some(device) => Memory::Pinned(Arc::new(PinnedBuffer::carve(device, bytes)?)),
+            None => Memory::Host(vec![0; bytes]),
+        };
+        Ok(self.push(memory))
+    }
+
+    /// Adds a slot from a background thread holding `&Background`, drawing from the NUMA domain's
+    /// general pinned slab pool (`PinnedBuffer::new`) rather than any reserved serving staging.
+    fn grow_background(&mut self, background: &platform::Background) -> Result<usize> {
+        let bytes = self.slot_bytes();
+        let memory = match self.device {
+            Some(device) => Memory::Pinned(Arc::new(PinnedBuffer::new(background, device, bytes)?)),
             None => Memory::Host(vec![0; bytes]),
         };
         Ok(self.push(memory))
@@ -156,7 +168,8 @@ impl InputBuffer {
     }
 
     /// Takes a slot for one replay and returns it: the first whose copies the stream has passed,
-    /// or a new one when every slot is still read. It never waits for the stream.
+    /// or a new one carved from the current thread's active staging reservation when every slot is
+    /// still read. It never waits for the stream.
     ///
     /// # Errors
     ///
@@ -168,6 +181,21 @@ impl InputBuffer {
             }
         }
         self.grow()
+    }
+
+    /// Background counterpart of [`Self::acquire`] for planning and capture paths that hold
+    /// `&Background`: grows from the general pinned pool (`PinnedBuffer::new`) rather than from
+    /// any live serving/sanitizer staging reservation.
+    pub(crate) fn acquire_background(
+        &mut self,
+        background: &platform::Background,
+    ) -> Result<usize> {
+        for (index, slot) in self.slots.iter().enumerate() {
+            if slot.event.query()? {
+                return Ok(index);
+            }
+        }
+        self.grow_background(background)
     }
 
     /// The columns area of `slot`, which the runner fills with the bytes of its input tensors.

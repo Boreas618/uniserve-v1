@@ -192,27 +192,33 @@ impl Scheduler {
     /// here so they cannot double-count.
     pub(super) fn count_observed(&mut self, output: &BatchOutput) {
         if let Some(forward) = &output.forward_stats {
-            let target = self
-                .obs
-                .stats
-                .worker_forward_stats
-                .get_or_insert_with(ForwardStats::default);
-            let has_spec = forward.spec_verify_rows != 0
-                || forward.spec_verify_draft_tokens != 0
-                || forward.spec_verify_accepted_tokens != 0
-                || forward.spec_verify_rejected_tokens != 0
-                || forward.spec_verify_committed_tokens != 0;
-            if has_spec {
-                let mut worker_only = forward.clone();
-                worker_only.spec_verify_rows = 0;
-                worker_only.spec_verify_draft_tokens = 0;
-                worker_only.spec_verify_accepted_tokens = 0;
-                worker_only.spec_verify_rejected_tokens = 0;
-                worker_only.spec_verify_committed_tokens = 0;
-                target.merge(&worker_only);
-            } else {
-                target.merge(forward);
-            }
+            self.count_forward_stats(forward);
+        }
+    }
+
+    /// Merges worker-observed `ForwardStats` into the current reporting interval, stripping
+    /// `spec_verify_*` fields owned exclusively by [`Scheduler::count_speculation`].
+    pub(super) fn count_forward_stats(&mut self, forward: &ForwardStats) {
+        let target = self
+            .obs
+            .stats
+            .worker_forward_stats
+            .get_or_insert_with(ForwardStats::default);
+        let has_spec = forward.spec_verify_rows != 0
+            || forward.spec_verify_draft_tokens != 0
+            || forward.spec_verify_accepted_tokens != 0
+            || forward.spec_verify_rejected_tokens != 0
+            || forward.spec_verify_committed_tokens != 0;
+        if has_spec {
+            let mut worker_only = forward.clone();
+            worker_only.spec_verify_rows = 0;
+            worker_only.spec_verify_draft_tokens = 0;
+            worker_only.spec_verify_accepted_tokens = 0;
+            worker_only.spec_verify_rejected_tokens = 0;
+            worker_only.spec_verify_committed_tokens = 0;
+            target.merge(&worker_only);
+        } else {
+            target.merge(forward);
         }
     }
 
@@ -221,13 +227,21 @@ impl Scheduler {
     /// (a verification commits the drafts its acceptance let stand and the token chosen after
     /// them, whichever rule accepted them, so a committed token equal to its draft need not be
     /// an accepted one), the rejected ones the rest, and the committed ones every token `call`
-    /// committed. A call with no drafts is a decode and counts nothing here.
+    /// committed.
+    ///
+    /// Only device-progress steps ([`crate::batch::StepMode::is_progress`], i.e. decode/verify)
+    /// carry speculative drafts after the first token; ingest (`prefill`), host/media, and
+    /// auxiliary join batches carry non-draft tokens in `query_offsets` and count nothing here,
+    /// as does a single-token decode row.
     pub(super) fn count_speculation(
         &mut self,
         batch: &ScheduleOutput,
         row: usize,
         call: &CallOutput,
     ) {
+        if !batch.shape.mode.is_progress() {
+            return;
+        }
         // The call's input tokens span the query offsets of its rows: the committed token, then
         // the drafts.
         let rows = &batch.columns.rows;

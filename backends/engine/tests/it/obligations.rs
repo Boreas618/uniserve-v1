@@ -89,7 +89,7 @@ use engine::executor::peers::{Liveness, Remote, accept, register};
 use engine::executor::upstream::Upstream;
 use engine::runner::buckets::Bucket;
 use engine::runner::graphs::Graphs;
-use engine::runner::{CopyWork, Forward, HostForward, Runner};
+use engine::runner::{Forward, HostForward, Runner};
 use engine::scheduler::Mapping;
 use engine::storage::pool::{BlockCopy, PageTable};
 use engine::worker::completion::{Status, Submission};
@@ -1230,13 +1230,17 @@ impl Runner for Reader {
         [KV, HOST].contains(&region)
     }
 
-    fn copy(&mut self, copies: &[BlockCopy]) -> CopyWork {
+    fn copy(&mut self, copies: &[BlockCopy]) -> engine::runner::CopyWork {
         self.copies.extend(
             copies
                 .iter()
                 .map(|copy| (copy.request.0, copy.pages.clone())),
         );
-        CopyWork::immediate(platform::Event::pending(Ok(()), Vec::new(), Vec::new()))
+        engine::runner::CopyWork::immediate(platform::Event::pending(
+            Ok(()),
+            Vec::new(),
+            Vec::new(),
+        ))
     }
 }
 

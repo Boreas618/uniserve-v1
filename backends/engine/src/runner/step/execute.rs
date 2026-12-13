@@ -1435,6 +1435,19 @@ impl Runner for ModelRunner {
         out.get()
     }
 
+    fn diagnose_numerical_fault(
+        &mut self,
+        background: &platform::Background,
+        tables: &PageTable,
+        ctx: &crate::storage::pool::NumericalFaultContext<'_>,
+    ) {
+        if let Some(hook) = self.page_work.as_mut()
+            && let Err(error) = hook(PageWork::DiagnoseNumericalFault(background, tables, ctx))
+        {
+            tracing::warn!(%error, "NumericalFault forensic snapshot hook failed");
+        }
+    }
+
     fn copy(&mut self, copies: &[BlockCopy]) -> crate::runner::CopyWork {
         let mut copied = Event::empty();
         let mut deferred = Vec::new();

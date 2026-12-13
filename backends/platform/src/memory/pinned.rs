@@ -3,15 +3,28 @@
 //! Calling `cuMemHostAlloc` or `cuMemFreeHost` during live serving acquires `libcuda.so`'s global
 //! context/memory lock and Linux `mm->mmap_lock`, and `cuMemFreeHost` implicitly synchronizes
 //! in-flight GPU work across contexts. Portable, device-mapped pinned slabs
-//! (`CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP`) are allocated per NUMA domain (pre-warmed
-//! by its holders via [`reserve_pinned`]) and retained for the lifetime of the process (released on
-//! [`crate::PrimaryContext::reset_all`]).
+//! (`CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP`) are allocated per NUMA domain and
+//! retained for the lifetime of the process (released on [`crate::PrimaryContext::reset_all`]).
+//!
+//! Two disjoint slab pools exist per NUMA domain:
+//! - Background allocations ([`PinnedBuffer::new`]) draw from `general_slabs`.
+//! - Reserved staging ([`reserve_pinned`]) checks out an exclusive backing slab from `idle_slabs`
+//!   whose current contiguous free run holds the reservation (allocating a fresh slab only when
+//!   no idle slab fits) and returns it to `idle_slabs` on drop with zero driver calls.
+//!
+//! Carving ([`PinnedReservation::carve`] or [`PinnedBuffer::carve`] inside an active
+//! [`StagingGuard`] created by [`PinnedReservation::enter`]) draws exclusively from the caller's
+//! active reservation slab(s) on the current thread and never touches the global pool. Unreserved
+//! callers and concurrent reservations therefore cannot steal from or fragment each other.
 //!
 //! Sub-allocations are 256-byte aligned and carved directly from each slab's coalescing free list;
 //! dropping a [`PinnedBuffer`] returns its span to its owning slab immediately with zero CUDA
 //! driver calls and zero deferred reclaim queueing.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::fmt;
+use std::marker::PhantomData;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -85,9 +98,13 @@ impl Slab {
             .min()
     }
 
-    /// Snapshots all currently free run lengths in this slab.
-    fn free_run_lengths(&self) -> Vec<usize> {
-        lock(&self.free).iter().map(|&(_, len)| len).collect()
+    /// Returns the length of the largest contiguous free run currently available in this slab.
+    fn largest_free_run(&self) -> usize {
+        lock(&self.free)
+            .iter()
+            .map(|&(_, len)| len)
+            .max()
+            .unwrap_or(0)
     }
 
     fn release(&self, offset: usize, aligned_bytes: usize) {
@@ -129,11 +146,11 @@ impl Drop for Slab {
         let pointer = self.pointer.as_ptr() as usize;
         reclaim::defer(move |background| {
             in_context(context.raw(), |driver| {
-                let _gate = crate::driver_gate::enter_driver_op(background, "cuMemFreeHost");
+                let gate = crate::driver_gate::enter_driver_op(background, "cuMemFreeHost");
                 // SAFETY: `pointer` was allocated by `cuMemHostAlloc` in `context` and every
                 // `PinnedBuffer` holding an `Arc<Slab>` has already dropped.
                 driver.check(
-                    unsafe { driver.mem_free_host(pointer as *mut std::ffi::c_void) },
+                    unsafe { driver.mem_free_host(&gate, pointer as *mut std::ffi::c_void) },
                     "cuMemFreeHost",
                 )
             })
@@ -198,12 +215,13 @@ fn allocate_cuda_slab(
 
     let mut pointer = std::ptr::null_mut();
     {
-        let _gate = crate::driver_gate::enter_driver_op(background, "cuMemHostAlloc");
+        let gate = crate::driver_gate::enter_driver_op(background, "cuMemHostAlloc");
         driver.check(
             // SAFETY: the driver writes a newly allocated portable, device-mapped pinned host
             // pointer into `pointer`.
             unsafe {
                 driver.mem_host_alloc(
+                    &gate,
                     &mut pointer,
                     bytes,
                     sys::CU_MEMHOSTALLOC_PORTABLE | sys::CU_MEMHOSTALLOC_DEVICEMAP,
@@ -228,9 +246,9 @@ fn allocate_cuda_slab(
         },
         "cuMemHostGetDevicePointer_v2",
     ) {
-        let _gate = crate::driver_gate::enter_driver_op(background, "cuMemFreeHost");
+        let gate = crate::driver_gate::enter_driver_op(background, "cuMemFreeHost");
         // SAFETY: release the slab we just allocated before returning the error.
-        let _ = unsafe { driver.mem_free_host(pointer.as_ptr().cast()) };
+        let _ = unsafe { driver.mem_free_host(&gate, pointer.as_ptr().cast()) };
         return Err(error);
     }
 
@@ -248,17 +266,16 @@ fn allocate_cuda_slab(
 
 struct DomainPool {
     /// Backing slabs for [`PinnedBuffer::new`] (background allocations), isolated from
-    /// `reserved_slabs` so background allocations never steal from live [`PinnedReservation`]s
+    /// `idle_slabs` so background allocations never steal from live [`PinnedReservation`]s
     /// or distort reservation sizing.
     general_slabs: Vec<Arc<Slab>>,
-    /// Backing slabs for [`reserve_pinned`] and [`PinnedBuffer::carve`].
-    reserved_slabs: Vec<Arc<Slab>>,
-    /// Active [`PinnedReservation`]s in this NUMA domain, keyed by monotonic reservation id:
-    /// `(device, aligned_bytes)`.
-    reservations: BTreeMap<u64, (DeviceId, usize)>,
-    next_reservation_id: u64,
-    /// Serializes `reserve_pinned` slab allocation within this NUMA domain without holding the
-    /// global `DOMAINS` mutex across `cuMemHostAlloc`.
+    /// Process-lifetime backing slabs returned by dropped [`PinnedReservation`]s and available for
+    /// exclusive checkout by future [`reserve_pinned`] calls. While checked out to a live
+    /// [`PinnedReservation`], a slab is absent from this list so no concurrent reservation can
+    /// alias or fragment it.
+    idle_slabs: Vec<Arc<Slab>>,
+    /// Serializes `reserve_pinned` slab checkout and allocation within this NUMA domain without
+    /// holding the global `DOMAINS` mutex across `cuMemHostAlloc`.
     warm_lock: Arc<Mutex<()>>,
 }
 
@@ -266,9 +283,7 @@ impl Default for DomainPool {
     fn default() -> Self {
         Self {
             general_slabs: Vec::new(),
-            reserved_slabs: Vec::new(),
-            reservations: BTreeMap::new(),
-            next_reservation_id: 0,
+            idle_slabs: Vec::new(),
             warm_lock: Arc::new(Mutex::new(())),
         }
     }
@@ -283,93 +298,64 @@ pub(crate) fn clear_domains() {
     drop(drained);
 }
 
-/// Plans how all `active` reservations (each `(device, aligned_bytes, is_new)`) fit into the
-/// current free runs of `slabs`.
-///
-/// Returns `(unplaced_bytes_sum, new_reservation_slab_index)`.
-///
-/// Every live [`PinnedBuffer`] (including long-lived buffers retained across batches such as
-/// readback turns) is already absent from `slab.free`, so simulating best-fit decreasing over
-/// `slab.free` guarantees both that already-carved bytes are accounted for and that each active
-/// reservation has a single contiguous free span in some slab.
-fn plan_reservation_packing(
-    slabs: &[Arc<Slab>],
-    mut active: Vec<(DeviceId, usize, bool)>,
-) -> (usize, Option<usize>) {
-    let mut slab_runs: Vec<(i32, Vec<usize>, Vec<DeviceId>)> = slabs
-        .iter()
-        .map(|slab| {
-            (
-                slab.preferred_device.load(Ordering::Relaxed),
-                slab.free_run_lengths(),
-                Vec::new(),
-            )
-        })
-        .collect();
-
-    // Place largest reservations first (Best-Fit Decreasing).
-    active.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
-
-    let mut unplaced_sum = 0usize;
-    let mut new_slab_idx = None;
-
-    for (res_dev, res_bytes, is_new) in active {
-        // First look for the tightest fitting free run on a slab already preferring `res_dev`.
-        let mut best: Option<(usize, usize, usize)> = None; // (slab_idx, run_idx, run_len)
-        for (slab_idx, (pref, runs, _)) in slab_runs.iter().enumerate() {
-            if *pref != res_dev.0 {
-                continue;
-            }
-            for (run_idx, &len) in runs.iter().enumerate() {
-                if len >= res_bytes && best.is_none_or(|(_, _, best_len)| len < best_len) {
-                    best = Some((slab_idx, run_idx, len));
-                }
-            }
-        }
-        // Fallback: tightest fitting free run across all slabs in the NUMA domain.
-        if best.is_none() {
-            for (slab_idx, (_, runs, _)) in slab_runs.iter().enumerate() {
-                for (run_idx, &len) in runs.iter().enumerate() {
-                    if len >= res_bytes && best.is_none_or(|(_, _, best_len)| len < best_len) {
-                        best = Some((slab_idx, run_idx, len));
-                    }
-                }
-            }
-        }
-
-        if let Some((slab_idx, run_idx, _)) = best {
-            slab_runs[slab_idx].1[run_idx] -= res_bytes;
-            slab_runs[slab_idx].2.push(res_dev);
-            if is_new {
-                new_slab_idx = Some(slab_idx);
-            }
-        } else {
-            unplaced_sum = unplaced_sum.saturating_add(res_bytes);
-        }
-    }
-
-    // Re-tag an idle/sibling slab to the new reservation's device only when no other device was
-    // placed into that same slab, keeping concurrent devices separated into disjoint slabs.
-    let retag = new_slab_idx.filter(|&idx| {
-        let owners = &slab_runs[idx].2;
-        owners.iter().all(|&d| d == owners[0])
-    });
-    (unplaced_sum, retag)
+/// Active thread-local staging scope entry bound by [`PinnedReservation::enter`].
+struct ActiveStaging {
+    id: u64,
+    device: DeviceId,
+    slab: Arc<Slab>,
+    reserved: usize,
 }
 
-/// Adds a reservation of `bytes` (rounded up to the slab alignment) for `device` to its NUMA
-/// domain `key` in `domains`, growing `reserved_slabs` through `allocate` whenever the actual free
-/// runs in existing reserved slabs cannot contiguously hold all live reservations plus this one.
-/// Returns `(reservation_id, aligned_bytes)`, which [`release_in`] gives back.
-fn reserve_in(
+#[derive(Default)]
+struct StagingStack {
+    next_id: u64,
+    entries: Vec<ActiveStaging>,
+}
+
+thread_local! {
+    static ACTIVE_STAGING: RefCell<StagingStack> = RefCell::new(StagingStack::default());
+}
+
+/// Picks the tightest-fitting idle slab in `idle_slabs` whose current contiguous free run is at
+/// least `aligned`, preferring slabs whose `preferred_device` already matches `device`.
+fn take_fitting_idle_slab(
+    idle_slabs: &mut Vec<Arc<Slab>>,
+    device: DeviceId,
+    aligned: usize,
+) -> Option<Arc<Slab>> {
+    let pick = |match_preferred: bool| -> Option<usize> {
+        idle_slabs
+            .iter()
+            .enumerate()
+            .filter(|(_, slab)| {
+                (slab.preferred_device.load(Ordering::Relaxed) == device.0) == match_preferred
+            })
+            .filter_map(|(idx, slab)| {
+                let largest = slab.largest_free_run();
+                (largest >= aligned).then_some((idx, largest))
+            })
+            .min_by_key(|&(_, largest)| largest)
+            .map(|(idx, _)| idx)
+    };
+
+    let idx = pick(true).or_else(|| pick(false))?;
+    let slab = idle_slabs.swap_remove(idx);
+    slab.preferred_device.store(device.0, Ordering::Relaxed);
+    Some(slab)
+}
+
+/// Checks out an exclusive backing slab for a reservation of `bytes` (rounded up to the slab
+/// alignment) on `device` in NUMA domain `key`, allocating a fresh slab through `allocate` only
+/// when no idle slab currently holds a contiguous free span of `aligned` bytes.
+fn checkout_in(
     domains: &Mutex<BTreeMap<DomainKey, DomainPool>>,
     device: DeviceId,
     key: DomainKey,
     bytes: usize,
     allocate: impl FnOnce(DeviceId, DomainKey, usize) -> Result<Arc<Slab>>,
-) -> Result<(u64, usize)> {
+) -> Result<(Option<Arc<Slab>>, usize)> {
     if bytes == 0 {
-        return Ok((0, 0));
+        return Ok((None, 0));
     }
     let aligned = bytes
         .checked_next_multiple_of(SLAB_ALIGNMENT)
@@ -377,93 +363,197 @@ fn reserve_in(
     let warm_lock = Arc::clone(&lock(domains).entry(key).or_default().warm_lock);
     let _warm_guard = lock(&warm_lock);
 
-    let (slabs, active) = {
-        let guard = lock(domains);
-        let Some(pool) = guard.get(&key) else {
-            unreachable!("domain pool entry was initialized when acquiring warm_lock");
-        };
-        let slabs = pool.reserved_slabs.clone();
-        let mut active: Vec<(DeviceId, usize, bool)> = pool
-            .reservations
-            .values()
-            .map(|&(dev, size)| (dev, size, false))
-            .collect();
-        active.push((device, aligned, true));
-        (slabs, active)
-    };
-
-    let (unplaced_sum, retag_slab) = plan_reservation_packing(&slabs, active);
-
-    let new_slab = if unplaced_sum > 0 {
-        let slab_bytes = unplaced_sum
-            .max(MIN_BACKING_SLAB_BYTES)
-            .checked_next_multiple_of(SLAB_ALIGNMENT)
-            .ok_or_else(|| Error::invalid("pinned slab size overflows address space"))?;
-        let slab = allocate(device, key, slab_bytes)?;
-        slab.preferred_device.store(device.0, Ordering::Relaxed);
-        Some(slab)
-    } else {
-        if let Some(idx) = retag_slab {
-            slabs[idx]
-                .preferred_device
-                .store(device.0, Ordering::Relaxed);
+    {
+        let mut guard = lock(domains);
+        if let Some(pool) = guard.get_mut(&key)
+            && let Some(slab) = take_fitting_idle_slab(&mut pool.idle_slabs, device, aligned)
+        {
+            return Ok((Some(slab), aligned));
         }
-        None
-    };
-
-    let mut guard = lock(domains);
-    let pool = guard.entry(key).or_default();
-    if let Some(slab) = new_slab {
-        pool.reserved_slabs.push(slab);
     }
-    pool.next_reservation_id = pool.next_reservation_id.wrapping_add(1).max(1);
-    let id = pool.next_reservation_id;
-    pool.reservations.insert(id, (device, aligned));
-    Ok((id, aligned))
+
+    let slab_bytes = aligned
+        .max(MIN_BACKING_SLAB_BYTES)
+        .checked_next_multiple_of(SLAB_ALIGNMENT)
+        .ok_or_else(|| Error::invalid("pinned slab size overflows address space"))?;
+    let slab = allocate(device, key, slab_bytes)?;
+    slab.preferred_device.store(device.0, Ordering::Relaxed);
+    Ok((Some(slab), aligned))
 }
 
-/// Gives back reservation `id` in its NUMA domain `key`; the slabs stay, for the next reservation,
-/// and no driver call is made.
-fn release_in(domains: &Mutex<BTreeMap<DomainKey, DomainPool>>, key: DomainKey, id: u64) {
-    if id == 0 {
-        return;
-    }
+/// Returns a checked-out slab to `key`'s idle pool on reservation drop; the slab stays alive for
+/// the process lifetime with zero driver calls.
+fn checkin_in(domains: &Mutex<BTreeMap<DomainKey, DomainPool>>, key: DomainKey, slab: Arc<Slab>) {
     let mut guard = lock(domains);
-    if let Some(pool) = guard.get_mut(&key) {
-        pool.reservations.remove(&id);
-    }
+    guard.entry(key).or_default().idle_slabs.push(slab);
 }
 
-/// Page-locked host storage reserved for `device` in its NUMA domain's pool ([`reserve_pinned`]):
-/// while it lives, the pool holds its bytes beside every other live reservation of the domain, so
-/// [`PinnedBuffer::carve`] finds room for what its holder carves. Dropping it gives the bytes back
-/// to the pool without a driver call.
-#[derive(Debug)]
+/// Page-locked host storage exclusively reserved for `device` in its NUMA domain's pool
+/// ([`reserve_pinned`]).
+///
+/// While alive, this reservation exclusively owns its backing slab (absent from the domain's
+/// `idle_slabs`), so no concurrent reservation or unreserved caller can steal from or fragment its
+/// contiguous span. Callers carve either directly through [`Self::carve`] or through scoped
+/// [`PinnedBuffer::carve`] inside [`Self::enter`]. Dropping returns the slab to the domain's idle
+/// pool with zero driver calls.
 pub struct PinnedReservation {
-    id: u64,
+    device: DeviceId,
     key: DomainKey,
     aligned: usize,
+    slab: Option<Arc<Slab>>,
+}
+
+impl fmt::Debug for PinnedReservation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PinnedReservation")
+            .field("device", &self.device)
+            .field("key", &self.key)
+            .field("aligned", &self.aligned)
+            .field(
+                "slab_capacity",
+                &self.slab.as_ref().map(|slab| slab.capacity),
+            )
+            .finish()
+    }
+}
+
+/// RAII scope binding a [`PinnedReservation`] to the current thread so [`PinnedBuffer::carve`]
+/// (and [`crate::copy_from_host_reserved`] / [`crate::copy_to_host_reserved`]) carve exclusively
+/// from this reservation's slab without touching any global pool.
+///
+/// The lifetime `'a` statically guarantees the underlying [`PinnedReservation`] outlives this
+/// guard (so its slab cannot return to `idle_slabs` while active), and `!Send + !Sync` ensures the
+/// guard always pops on the thread that pushed it.
+///
+/// ```compile_fail
+/// fn outlives(res: platform::PinnedReservation) -> platform::StagingGuard<'static> {
+///     res.enter()
+/// }
+/// ```
+///
+/// ```compile_fail
+/// fn require_send<T: Send>() {}
+/// fn staging_guard_is_not_send() {
+///     require_send::<platform::StagingGuard<'static>>();
+/// }
+/// ```
+pub struct StagingGuard<'a> {
+    id: u64,
+    _reservation: PhantomData<&'a PinnedReservation>,
+    _not_send: PhantomData<*const ()>,
+}
+
+impl Drop for StagingGuard<'_> {
+    fn drop(&mut self) {
+        if self.id == 0 {
+            return;
+        }
+        ACTIVE_STAGING.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            if let Some(pos) = stack.entries.iter().rposition(|entry| entry.id == self.id) {
+                stack.entries.remove(pos);
+            }
+        });
+    }
 }
 
 impl PinnedReservation {
+    /// The device this reservation is bound to.
+    pub fn device(&self) -> DeviceId {
+        self.device
+    }
+
     /// The bytes the reservation holds, rounded up to the pool's alignment.
     pub fn bytes(&self) -> usize {
         self.aligned
+    }
+
+    /// Carves `bytes` directly from this reservation's exclusive backing slab without touching the
+    /// global domain pool or calling the CUDA driver.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when `bytes == 0` or overflows alignment; [`Error::PinnedReserve`]
+    /// when this reservation's slab has no contiguous free span of `bytes`.
+    pub fn carve(&self, bytes: usize) -> Result<PinnedBuffer> {
+        if bytes == 0 {
+            return Err(Error::invalid("allocation size must be positive"));
+        }
+        let aligned = bytes
+            .checked_next_multiple_of(SLAB_ALIGNMENT)
+            .ok_or_else(|| Error::invalid("pinned allocation size overflows"))?;
+        if let Some(slab) = &self.slab
+            && let Some(offset) = slab.try_alloc(aligned)
+        {
+            return Ok(PinnedBuffer::from_slab(
+                Arc::clone(slab),
+                offset,
+                aligned,
+                bytes,
+            ));
+        }
+        Err(Error::PinnedReserve {
+            device: self.device,
+            bytes,
+            reserved: self.aligned,
+        })
+    }
+
+    /// Binds this reservation to the current thread for the lifetime of the returned
+    /// [`StagingGuard`].
+    ///
+    /// Nested guards stack cleanly: [`PinnedBuffer::carve`] searches matching active guards on the
+    /// current thread from innermost to outermost and never falls back to any global pool.
+    #[must_use]
+    pub fn enter(&self) -> StagingGuard<'_> {
+        let Some(slab) = &self.slab else {
+            return StagingGuard {
+                id: 0,
+                _reservation: PhantomData,
+                _not_send: PhantomData,
+            };
+        };
+        let id = ACTIVE_STAGING.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            stack.next_id = stack.next_id.wrapping_add(1).max(1);
+            let id = stack.next_id;
+            stack.entries.push(ActiveStaging {
+                id,
+                device: self.device,
+                slab: Arc::clone(slab),
+                reserved: self.aligned,
+            });
+            id
+        });
+        StagingGuard {
+            id,
+            _reservation: PhantomData,
+            _not_send: PhantomData,
+        }
+    }
+    /// Removes the checked-out slab from this reservation without returning it to the global
+    /// `DOMAINS` pool. Used exclusively by pure-CPU unit tests operating on a local `DomainPool`.
+    #[cfg(test)]
+    fn take_slab(mut self) -> Option<Arc<Slab>> {
+        self.slab.take()
     }
 }
 
 impl Drop for PinnedReservation {
     fn drop(&mut self) {
-        release_in(&DOMAINS, self.key, self.id);
+        if let Some(slab) = self.slab.take() {
+            checkin_in(&DOMAINS, self.key, slab);
+        }
     }
 }
 
-/// Reserves `bytes` of page-locked host storage for `device` in its NUMA domain's pool, growing
-/// the pool (`cuMemHostAlloc`) when the live reservations of the domain need more than it holds.
+/// Reserves `bytes` of page-locked host storage exclusively for `device` in its NUMA domain's
+/// pool, checking out an idle slab whose current contiguous free run fits `bytes` or allocating a
+/// fresh slab (`cuMemHostAlloc`) when none does.
 ///
-/// Reservations add up: each holder (a rank's steps, a batch in flight, another epoch's rank on
-/// the same device) reserves what it carves, and the pool holds the sum, so no holder carves into
-/// another's room. A holder that carves only ([`PinnedBuffer::carve`]) never calls the driver.
+/// Every live [`PinnedReservation`] owns its checked-out slab exclusively, so concurrent holders
+/// (serving batches, sanitizer ranks, diagnostic comparisons, or concurrent epochs on the same
+/// device or NUMA domain) never share, steal from, or fragment each other's spans.
 ///
 /// # Errors
 ///
@@ -474,10 +564,15 @@ pub fn reserve_pinned(
     bytes: usize,
 ) -> Result<PinnedReservation> {
     let key = domain_key(device);
-    let (id, aligned) = reserve_in(&DOMAINS, device, key, bytes, |device, key, bytes| {
+    let (slab, aligned) = checkout_in(&DOMAINS, device, key, bytes, |device, key, bytes| {
         allocate_cuda_slab(background, device, key, bytes)
     })?;
-    Ok(PinnedReservation { id, key, aligned })
+    Ok(PinnedReservation {
+        device,
+        key,
+        aligned,
+        slab,
+    })
 }
 
 /// Device-mapped page-locked host storage (`cuMemHostAlloc`, portable and device-mapped across
@@ -546,19 +641,43 @@ impl PinnedBuffer {
         Ok(Self::from_slab(slab, offset, aligned, bytes))
     }
 
-    /// Carves `bytes` from the slabs `device`'s NUMA domain already holds ([`reserve_pinned`]),
-    /// without calling the driver, so any thread may: a thread that serves steps stages its host
-    /// copies here. The owner of the staging reserves the pool beforehand for what it will carve.
+    /// Carves `bytes` exclusively from the current thread's active [`PinnedReservation`] scope(s)
+    /// for `device` (entered via [`PinnedReservation::enter`]), without calling the CUDA driver or
+    /// touching any global slab pool.
     ///
     /// # Errors
     ///
-    /// [`Error::PinnedReserve`] when the reserved slabs hold no free span of `bytes`: the owner
-    /// reserved less than it carves.
+    /// [`Error::PinnedReserve`] when no [`StagingGuard`] for `device` is active on this thread
+    /// (`reserved == 0`) or when the active reservation(s) have no contiguous free span of `bytes`.
     pub fn carve(device: DeviceId, bytes: usize) -> Result<Self> {
-        let (aligned, key) = Self::request(device, bytes)?;
-        match Self::carve_from_reserved(&DOMAINS, device, key, aligned, bytes) {
-            (Some(carved), _) => Ok(carved),
-            (None, reserved) => Err(Error::PinnedReserve {
+        if bytes == 0 {
+            return Err(Error::invalid("allocation size must be positive"));
+        }
+        let aligned = bytes
+            .checked_next_multiple_of(SLAB_ALIGNMENT)
+            .ok_or_else(|| Error::invalid("pinned allocation size overflows"))?;
+        let mut reserved = 0usize;
+        let carved = ACTIVE_STAGING.with(|stack| {
+            let stack = stack.borrow();
+            for entry in stack.entries.iter().rev() {
+                if entry.device != device {
+                    continue;
+                }
+                reserved = reserved.saturating_add(entry.reserved);
+                if let Some(offset) = entry.slab.try_alloc(aligned) {
+                    return Some(Self::from_slab(
+                        Arc::clone(&entry.slab),
+                        offset,
+                        aligned,
+                        bytes,
+                    ));
+                }
+            }
+            None
+        });
+        match carved {
+            Some(carved) => Ok(carved),
+            None => Err(Error::PinnedReserve {
                 device,
                 bytes,
                 reserved,
@@ -577,47 +696,27 @@ impl PinnedBuffer {
         Ok((aligned, domain_key(device)))
     }
 
-    /// Carves `aligned` bytes from `slabs` using best-fit, preferring slabs whose
-    /// `preferred_device` matches `preferred` (if `Some`) before falling back to all other slabs.
-    fn carve_from_slabs(
-        slabs: &[Arc<Slab>],
-        preferred: Option<DeviceId>,
-        aligned: usize,
-        bytes: usize,
-    ) -> Option<Self> {
-        let try_subset = |match_preferred: bool| -> Option<Self> {
-            // Order candidate slabs by smallest fitting free run so small carves pack into small
-            // gaps instead of fragmenting large contiguous slabs.
-            let mut candidates: Vec<(usize, usize)> = slabs
-                .iter()
-                .enumerate()
-                .filter(|(_, slab)| {
-                    let is_pref = preferred
-                        .is_some_and(|dev| slab.preferred_device.load(Ordering::Relaxed) == dev.0);
-                    is_pref == match_preferred
-                })
-                .filter_map(|(idx, slab)| slab.best_fit_len(aligned).map(|len| (idx, len)))
-                .collect();
-            candidates.sort_unstable_by_key(|&(_, len)| len);
-            for (idx, _) in candidates {
-                if let Some(offset) = slabs[idx].try_alloc(aligned) {
-                    return Some(Self::from_slab(
-                        Arc::clone(&slabs[idx]),
-                        offset,
-                        aligned,
-                        bytes,
-                    ));
-                }
+    /// Carves `aligned` bytes from `slabs` using best-fit.
+    fn carve_from_slabs(slabs: &[Arc<Slab>], aligned: usize, bytes: usize) -> Option<Self> {
+        // Order candidate slabs by smallest fitting free run so small carves pack into small gaps
+        // instead of fragmenting large contiguous slabs.
+        let mut candidates: Vec<(usize, usize)> = slabs
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, slab)| slab.best_fit_len(aligned).map(|len| (idx, len)))
+            .collect();
+        candidates.sort_unstable_by_key(|&(_, len)| len);
+        for (idx, _) in candidates {
+            if let Some(offset) = slabs[idx].try_alloc(aligned) {
+                return Some(Self::from_slab(
+                    Arc::clone(&slabs[idx]),
+                    offset,
+                    aligned,
+                    bytes,
+                ));
             }
-            None
-        };
-
-        if preferred.is_some()
-            && let Some(carved) = try_subset(true)
-        {
-            return Some(carved);
         }
-        try_subset(false)
+        None
     }
 
     /// A span of `aligned` bytes carved from `key`'s general slabs, and their total bytes.
@@ -638,31 +737,7 @@ impl PinnedBuffer {
             }
         };
         (
-            Self::carve_from_slabs(&existing, None, aligned, bytes),
-            total_bytes,
-        )
-    }
-
-    /// A span of `aligned` bytes carved from `key`'s reserved slabs, and their total bytes.
-    fn carve_from_reserved(
-        domains: &Mutex<BTreeMap<DomainKey, DomainPool>>,
-        device: DeviceId,
-        key: DomainKey,
-        aligned: usize,
-        bytes: usize,
-    ) -> (Option<Self>, usize) {
-        let (existing, total_bytes): (Vec<Arc<Slab>>, usize) = {
-            let guard = lock(domains);
-            match guard.get(&key) {
-                Some(pool) => (
-                    pool.reserved_slabs.clone(),
-                    pool.reserved_slabs.iter().map(|s| s.capacity).sum(),
-                ),
-                None => (Vec::new(), 0),
-            }
-        };
-        (
-            Self::carve_from_slabs(&existing, Some(device), aligned, bytes),
+            Self::carve_from_slabs(&existing, aligned, bytes),
             total_bytes,
         )
     }
@@ -786,127 +861,197 @@ mod tests {
         assert_eq!(*lock(&slab.free), vec![(0, 4096)]);
     }
 
+    fn mock_reservation(
+        domains: &Mutex<BTreeMap<DomainKey, DomainPool>>,
+        device: DeviceId,
+        key: DomainKey,
+        bytes: usize,
+        allocate: impl FnOnce(DeviceId, DomainKey, usize) -> Result<Arc<Slab>>,
+    ) -> PinnedReservation {
+        let (slab, aligned) = checkout_in(domains, device, key, bytes, allocate).unwrap();
+        PinnedReservation {
+            device,
+            key,
+            aligned,
+            slab,
+        }
+    }
+
     #[test]
-    fn reservations_of_concurrent_ranks_add_up_and_released_ones_are_reused() {
+    fn concurrent_reservations_own_exclusive_slabs_and_idle_slabs_are_reused() {
         use std::sync::Barrier;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let domains: Mutex<BTreeMap<DomainKey, DomainPool>> = Mutex::new(BTreeMap::new());
         let key = DomainKey::NumaNode(0);
-        let per_rank = MIN_BACKING_SLAB_BYTES / 2;
+        let per_rank = MIN_BACKING_SLAB_BYTES;
         let alloc_calls = AtomicUsize::new(0);
         let barrier = Barrier::new(4);
-        let capacity = |domains: &Mutex<BTreeMap<DomainKey, DomainPool>>| -> usize {
-            lock(domains).get(&key).map_or(0, |pool| {
-                pool.reserved_slabs.iter().map(|s| s.capacity).sum()
-            })
-        };
 
-        // 4 distinct GPUs on the same NUMA domain reserving `MIN_BACKING_SLAB_BYTES / 2` each at
-        // once serialize under the domain lock: the pool holds their sum, `2 * MIN`, in exactly 2
-        // backing slabs (never 4 slabs and never 1 under-provisioned slab).
-        std::thread::scope(|scope| {
+        // 4 concurrent reservations on the same NUMA domain each receive an exclusive backing slab
+        // so concurrent devices/ranks can never alias or fragment each other.
+        let checked_out: Vec<(DeviceId, Arc<Slab>)> = std::thread::scope(|scope| {
             let (domains_ref, alloc_ref, barrier_ref) = (&domains, &alloc_calls, &barrier);
-            for dev in 0..4i32 {
-                scope.spawn(move || {
-                    barrier_ref.wait();
-                    reserve_in(domains_ref, DeviceId(dev), key, per_rank, |_, _, bytes| {
-                        alloc_ref.fetch_add(1, Ordering::SeqCst);
-                        Ok(mock_slab(bytes))
+            let handles: Vec<_> = (0..4i32)
+                .map(|dev| {
+                    scope.spawn(move || {
+                        barrier_ref.wait();
+                        let (slab, aligned) = checkout_in(
+                            domains_ref,
+                            DeviceId(dev),
+                            key,
+                            per_rank,
+                            |_, _, bytes| {
+                                alloc_ref.fetch_add(1, Ordering::SeqCst);
+                                Ok(mock_slab(bytes))
+                            },
+                        )
+                        .unwrap();
+                        assert_eq!(aligned, per_rank);
+                        (
+                            DeviceId(dev),
+                            slab.expect("non-zero reservation owns a slab"),
+                        )
                     })
-                    .unwrap();
-                });
-            }
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
-        assert_eq!(capacity(&domains), 4 * per_rank);
-        assert_eq!(alloc_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(alloc_calls.load(Ordering::SeqCst), 4);
+        // Every checked-out slab is distinct (`Arc::ptr_eq` false across all pairs).
+        for i in 0..checked_out.len() {
+            for j in (i + 1)..checked_out.len() {
+                assert!(!Arc::ptr_eq(&checked_out[i].1, &checked_out[j].1));
+            }
+        }
+        assert!(lock(&domains).get(&key).unwrap().idle_slabs.is_empty());
 
-        // A second holder on a device that holds a reservation adds to it rather than sharing it.
-        let (second_id, _) = reserve_in(&domains, DeviceId(0), key, per_rank, |_, _, bytes| {
-            alloc_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(mock_slab(bytes))
+        // Returning one slab makes it immediately reusable with zero new allocations.
+        let (_, returned) = checked_out.into_iter().next().unwrap();
+        let returned_ptr = Arc::as_ptr(&returned);
+        checkin_in(&domains, key, returned);
+        let (reused, _) = checkout_in(&domains, DeviceId(0), key, per_rank, |_, _, _| {
+            unreachable!("idle slab must be reused without allocating")
         })
         .unwrap();
-        assert_eq!(alloc_calls.load(Ordering::SeqCst), 3);
-        assert!(capacity(&domains) >= 5 * per_rank);
-
-        // Released bytes stay in the pool: reserving them again calls no allocator.
-        release_in(&domains, key, second_id);
-        reserve_in(&domains, DeviceId(1), key, per_rank, |_, _, _| {
-            unreachable!("the released reservation's bytes are in the pool")
-        })
-        .unwrap();
-        assert_eq!(alloc_calls.load(Ordering::SeqCst), 3);
+        let reused = reused.expect("reused slab");
+        assert_eq!(Arc::as_ptr(&reused), returned_ptr);
+        assert_eq!(alloc_calls.load(Ordering::SeqCst), 4);
     }
 
     #[test]
-    fn reserved_carves_are_isolated_from_general_slabs_and_retained_buffers() {
+    fn unreserved_threads_cannot_steal_and_retained_buffers_never_starve_next_reservation() {
         let domains: Mutex<BTreeMap<DomainKey, DomainPool>> = Mutex::new(BTreeMap::new());
-        let key = DomainKey::NumaNode(0);
-        let small = 112_384;
-        let large = 4 * MIN_BACKING_SLAB_BYTES;
-        let step_total = small + large;
+        let key = DomainKey::NumaNode(1);
+        let small = 16_384;
+        let large = 11_919_616;
+        let step_total = large + 9_216;
 
         // Pre-populate general slabs (simulating startup `PinnedBuffer::new` allocations).
-        // `reserve_in` must not count general slabs toward reserved capacity or split the new
-        // reservation into a slab smaller than `large`.
         lock(&domains)
             .entry(key)
             .or_default()
             .general_slabs
             .push(mock_slab(MIN_BACKING_SLAB_BYTES));
 
-        let (r0, _) = reserve_in(&domains, DeviceId(0), key, step_total, |_, _, bytes| {
+        // Two sanitizer ranks on the same NUMA domain (device 2 and device 3) each reserve
+        // `step_total`, matching the live rank-3 topology.
+        let r2 = mock_reservation(&domains, DeviceId(2), key, step_total, |_, _, bytes| {
             Ok(mock_slab(bytes))
-        })
-        .unwrap();
-
-        // Carve a long-lived buffer (e.g. a cached readback turn) and release the batch's
-        // reservation while keeping the carved buffer alive.
-        let retained_dev0 =
-            PinnedBuffer::carve_from_reserved(&domains, DeviceId(0), key, large, large)
-                .0
-                .expect("first large carve must succeed despite pre-existing general slab");
-        release_in(&domains, key, r0);
-
-        // A sibling device on the same NUMA domain reserves `step_total`: even though total
-        // reserved slab capacity is `>= step_total`, `retained_dev0` still occupies the first
-        // slab, so `reserve_in` must allocate a fresh contiguous slab.
-        let (r1, _) = reserve_in(&domains, DeviceId(1), key, step_total, |_, _, bytes| {
+        });
+        let r3 = mock_reservation(&domains, DeviceId(3), key, step_total, |_, _, bytes| {
             Ok(mock_slab(bytes))
-        })
-        .unwrap();
-        let retained_dev1 =
-            PinnedBuffer::carve_from_reserved(&domains, DeviceId(1), key, large, large)
-                .0
-                .expect("sibling large carve must succeed while dev0 retains its buffer");
-        release_in(&domains, key, r1);
+        });
 
-        // Two concurrent devices on the same NUMA domain both carving `small` first and `large`
-        // second must not fragment each other's contiguous slabs.
-        let (c0, _) = reserve_in(&domains, DeviceId(0), key, step_total, |_, _, bytes| {
-            Ok(mock_slab(bytes))
-        })
-        .unwrap();
-        let (c1, _) = reserve_in(&domains, DeviceId(1), key, step_total, |_, _, bytes| {
-            Ok(mock_slab(bytes))
-        })
-        .unwrap();
-        let s0 = PinnedBuffer::carve_from_reserved(&domains, DeviceId(0), key, small, small)
-            .0
-            .expect("dev0 small carve");
-        let s1 = PinnedBuffer::carve_from_reserved(&domains, DeviceId(1), key, small, small)
-            .0
-            .expect("dev1 small carve");
-        let l0 = PinnedBuffer::carve_from_reserved(&domains, DeviceId(0), key, large, large)
-            .0
-            .expect("dev0 large carve after concurrent small carves");
-        let l1 = PinnedBuffer::carve_from_reserved(&domains, DeviceId(1), key, large, large)
-            .0
-            .expect("dev1 large carve after concurrent small carves");
+        // An unreserved caller (e.g., concurrent `load.rs` planning without a `StagingGuard`)
+        // must be refused immediately with `reserved == 0` instead of stealing from `r2` or `r3`.
+        let err = match PinnedBuffer::carve(DeviceId(2), small) {
+            Ok(_) => panic!("unreserved carve must fail"),
+            Err(err) => err,
+        };
+        assert!(matches!(
+            err,
+            Error::PinnedReserve {
+                device: DeviceId(2),
+                bytes,
+                reserved: 0,
+            } if bytes == small
+        ));
 
-        drop((l0, l1, s0, s1, retained_dev0, retained_dev1));
-        release_in(&domains, key, c0);
-        release_in(&domains, key, c1);
+        // Both sanitizer ranks enter their own exclusive reservations and carve `large` cleanly.
+        let b2 = {
+            let _g2 = r2.enter();
+            // Wrong device is still refused even while device 2's guard is active.
+            assert!(matches!(
+                PinnedBuffer::carve(DeviceId(3), small),
+                Err(Error::PinnedReserve {
+                    device: DeviceId(3),
+                    reserved: 0,
+                    ..
+                })
+            ));
+            PinnedBuffer::carve(DeviceId(2), large).expect("device 2 large carve")
+        };
+        let b3 = {
+            let _g3 = r3.enter();
+            PinnedBuffer::carve(DeviceId(3), large).expect("device 3 large carve")
+        };
+
+        // Return `r2`'s slab to `domains` while `b2` (simulating a retained `Slots`/`Readback`
+        // turn) stays alive: the next reservation of `step_total` must see that the idle slab has
+        // only `9,216` free bytes and allocate a fresh slab rather than handing out a starved one.
+        let r2_slab = r2.take_slab().expect("r2 owns a slab");
+        checkin_in(&domains, key, r2_slab);
+
+        let mut fresh_allocs = 0usize;
+        let r2_next = mock_reservation(&domains, DeviceId(2), key, step_total, |_, _, bytes| {
+            fresh_allocs += 1;
+            Ok(mock_slab(bytes))
+        });
+        assert_eq!(fresh_allocs, 1);
+        let b2_next = r2_next
+            .carve(large)
+            .expect("fresh reservation must succeed while prior turn is retained");
+
+        // Once `b2` drops, the original slab coalesces back to 100% free and is reused with zero
+        // allocations.
+        drop(b2);
+        let r2_reused = mock_reservation(&domains, DeviceId(2), key, step_total, |_, _, _| {
+            unreachable!("coalesced idle slab must be reused")
+        });
+        let b2_reused = r2_reused.carve(large).expect("reused coalesced slab carve");
+
+        // Clean up mock slabs without touching the process-global `DOMAINS` pool.
+        drop((b2_reused, b2_next, b3));
+        let _ = (r3.take_slab(), r2_next.take_slab(), r2_reused.take_slab());
+    }
+
+    #[test]
+    fn nested_staging_guards_unwind_safely_even_if_dropped_out_of_order() {
+        let domains: Mutex<BTreeMap<DomainKey, DomainPool>> = Mutex::new(BTreeMap::new());
+        let key = DomainKey::NumaNode(0);
+        let outer = mock_reservation(&domains, DeviceId(0), key, 4096, |_, _, bytes| {
+            Ok(mock_slab(bytes))
+        });
+        let inner = mock_reservation(&domains, DeviceId(0), key, 8192, |_, _, bytes| {
+            Ok(mock_slab(bytes))
+        });
+
+        let g_outer = outer.enter();
+        let g_inner = inner.enter();
+        // Inner reservation satisfies an 8 KiB carve; outer would not.
+        let big = PinnedBuffer::carve(DeviceId(0), 8192).expect("inner carve");
+        drop(big);
+        // Drop outer before inner: inner must remain active until dropped.
+        drop(g_outer);
+        let still_inner = PinnedBuffer::carve(DeviceId(0), 8192).expect("inner still active");
+        drop(still_inner);
+        drop(g_inner);
+        assert!(matches!(
+            PinnedBuffer::carve(DeviceId(0), 256),
+            Err(Error::PinnedReserve { reserved: 0, .. })
+        ));
+
+        let _ = (outer.take_slab(), inner.take_slab());
     }
 }

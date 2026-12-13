@@ -120,8 +120,8 @@ struct Tables {
     /// The last batch that ended with every earlier one ended.
     completed: u64,
     /// The moves the pool asked for that no batch has carried out yet, as a rank's tables hold
-    /// them until the next batch it runs (`PageTable::start_moves`).
-    moves: Vec<(u64, Page, Location)>,
+    /// them until the next batch it runs (`PageTable::start_moves`): `(id, page, to, read_only)`.
+    moves: Vec<(u64, Page, Location, bool)>,
     /// By page `(arena, offset)`, the new place a carried-out move took it to, until the pool
     /// states the old place free: an entry that a completion the pool wrote before it took the
     /// `Moved` gives names the new place, as a rank's tables enter it (`PageTable::moved`).
@@ -691,7 +691,10 @@ impl State {
         };
         match completion {
             // A rank carries a move out with the next batch it runs, as a worker does.
-            Completion::Move { id, page, to, .. } => tables.moves.push((id, page, to)),
+            Completion::Move { id, page, to, .. } => tables.moves.push((id, page, to, false)),
+            Completion::Repoint { id, page, to, .. } => {
+                tables.moves.push((id, page, Location::Page(to), true))
+            }
             Completion::Freed { pages } => {
                 let named = tables
                     .entries
@@ -950,13 +953,18 @@ impl Executor for FakeExecutor {
         // The moves waiting for a batch: every entry that names a moved page names its new
         // place, and each move's `Moved` returns stamped with this batch.
         let mut moved = Vec::new();
-        for (id, page, to) in std::mem::take(&mut tables.moves) {
+        for (id, page, to, read_only) in std::mem::take(&mut tables.moves) {
             if let Location::Page(to) = to {
                 for entry in tables.entries.values_mut() {
+                    let mut repointed = false;
                     for held in &mut entry.pages {
                         if *held == page {
                             *held = to;
+                            repointed = true;
                         }
+                    }
+                    if repointed && read_only {
+                        entry.writable = false;
                     }
                 }
                 for carried in tables.carried.values_mut() {

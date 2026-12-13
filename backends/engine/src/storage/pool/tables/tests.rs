@@ -1556,8 +1556,8 @@ fn dual_arena_move_into_immutable_clears_writable_across_all_imported_slots() {
         trace: 0,
     };
 
-    // Both precopy owners mount the same deduplicated `imported_sources` block at pos 0 in
-    // `ARENA_RW`, while slot 1 also holds an uncommitted private tail block at pos 1.
+    // Slot 1 imports both `shared_rw` and its private tail `private_rw` in `ARENA_RW`; while
+    // slot 1 is the sole holder in `PageTable`, both remain writable until shared or committed.
     tables
         .map(
             1,
@@ -1568,6 +1568,14 @@ fn dual_arena_move_into_immutable_clears_writable_across_all_imported_slots() {
             },
         )
         .unwrap();
+    assert!(tables.writable(1, KV, 0));
+    assert!(tables.writable(1, KV, 1));
+    // Flush slot 1's initial writes so the second import must re-dirty slot 1 pos 0.
+    let _ = written(&mut tables);
+
+    // Slot 2 mounts the same deduplicated `imported_sources` block `shared_rw` in `ARENA_RW`:
+    // both holders immediately become read-only (`writable = false`, `reset = false`) even before
+    // any `kv_rw -> kv_ro` publication move, while slot 1's private tail stays writable.
     tables
         .map(
             2,
@@ -1578,9 +1586,18 @@ fn dual_arena_move_into_immutable_clears_writable_across_all_imported_slots() {
             },
         )
         .unwrap();
-    assert!(tables.writable(1, KV, 0));
+    assert!(!tables.writable(1, KV, 0));
     assert!(tables.writable(1, KV, 1));
-    assert!(tables.writable(2, KV, 0));
+    assert!(!tables.writable(2, KV, 0));
+    let shared_updates = written(&mut tables);
+    for slot in [1, 2] {
+        let entry = shared_updates
+            .iter()
+            .find(|u| u.slot == slot && u.class == KV && u.position == 0)
+            .expect("shared imported slot entry must be dirty when second holder mounts it");
+        assert_eq!(entry.pages, vec![shared_rw]);
+        assert!(!entry.writable && !entry.reset);
+    }
 
     // Publication moves the shared block from `ARENA_RW` into hardware read-only `ARENA_RO`
     // (as triggered by `prefix_seed`'s unstamped `Commit` -> `publish_block_if_dual`).
@@ -1622,11 +1639,6 @@ fn dual_arena_move_into_immutable_clears_writable_across_all_imported_slots() {
         assert_eq!(entry.pages, vec![ro_page]);
         assert!(!entry.writable && !entry.reset);
     }
-    let tail = updates
-        .iter()
-        .find(|u| u.slot == 1 && u.class == KV && u.position == 1)
-        .expect("private tail entry must be dirty");
-    assert!(tail.writable);
 }
 
 #[test]
@@ -1810,4 +1822,141 @@ fn attach_and_detach_host_regions_admit_and_remove_dynamic_host_copies() {
     assert!(empty_after.pages.is_empty());
     tables.start_copy(u64::MAX).unwrap();
     assert!(tables.map(3, RequestId(6), Some(&load), &loaded).is_err());
+}
+
+#[test]
+fn repoint_redirects_writable_entry_to_read_only_page_without_copy_or_budget() {
+    let mut tables = host_tables();
+    attach(&mut tables, 1, 3);
+    let private_pages = kv_block(ARENA, 1 << 20);
+    let grow = Request::Grow {
+        group: GROUP,
+        stamp: 1,
+        items: vec![(OwnerId(1), vec![(KV, 1)])],
+    };
+    let placed = Completion::Place {
+        owner: OwnerId(1),
+        blocks: vec![(KV, 0, private_pages.clone())],
+        through: 0,
+    };
+    tables
+        .map(3, RequestId(1), Some(&grow), &placed)
+        .expect("grow places writable private pages");
+    let initial = written(&mut tables);
+    assert_eq!(initial.len(), 1);
+    assert!(initial[0].writable && initial[0].reset);
+
+    let shared_0 = arena_page(ARENA, 3 << 20, 4096);
+    let shared_1 = arena_page(ARENA, (3 << 20) + 4096, 4096);
+    for (id, (from, to)) in [
+        (41u64, (private_pages[0], shared_0)),
+        (42u64, (private_pages[1], shared_1)),
+    ] {
+        let repoint = Completion::Repoint {
+            id,
+            page: from,
+            to,
+            after: vec![],
+        };
+        tables
+            .map(u32::MAX, RequestId(0), None, &repoint)
+            .expect("repoint queues");
+    }
+
+    // Both repoints start together even under a 1-byte copy budget because `copies == false`.
+    let moves = tables.start_moves(1, u64::MAX);
+    assert_eq!(moves.len(), 2);
+    for mv in &moves {
+        assert!(!mv.copies && mv.possible && mv.read_only);
+        tables.moved(mv, true);
+        assert_eq!(
+            PageTable::moved_request(mv, true, vec![(GROUP, 7)]),
+            Request::Moved {
+                id: mv.id,
+                ok: true,
+                after: vec![(GROUP, 7)],
+            }
+        );
+    }
+
+    assert_eq!(tables.pages(3, KV, 0), [shared_0, shared_1]);
+    let updates = written(&mut tables);
+    assert_eq!(updates.len(), 1);
+    assert!(
+        !updates[0].writable && !updates[0].reset,
+        "repointed entry must become read-only without reset"
+    );
+
+    // Old private pages may now be freed; new shared destination pages remain named.
+    tables
+        .map(
+            u32::MAX,
+            RequestId(0),
+            None,
+            &Completion::Freed {
+                pages: private_pages,
+            },
+        )
+        .expect("old private pages are no longer named");
+    assert!(
+        tables
+            .map(
+                u32::MAX,
+                RequestId(0),
+                None,
+                &Completion::Freed {
+                    pages: vec![shared_0],
+                },
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn repoint_targeting_unmapped_arena_marks_impossible_and_keeps_source_named() {
+    let mut tables = PageTable::new(GROUP, &[(ARENA, 4096)], &[1]);
+    attach(&mut tables, 1, 2);
+    let source = arena_page(ARENA, 0, 4096);
+    place(&mut tables, (1, 2), vec![(KV, 0, vec![source])]).expect("place");
+    assert!(written(&mut tables)[0].writable);
+
+    // Target page lies in an unmapped foreign arena (e.g. a failed GPU's arena).
+    let foreign_target = arena_page(99, 0, 4096);
+    tables
+        .map(
+            u32::MAX,
+            RequestId(0),
+            None,
+            &Completion::Repoint {
+                id: 55,
+                page: source,
+                to: foreign_target,
+                after: vec![],
+            },
+        )
+        .expect("repoint queues");
+
+    let moves = tables.start_moves(1, u64::MAX);
+    assert_eq!(moves.len(), 1);
+    assert!(!moves[0].copies);
+    assert!(!moves[0].possible);
+    assert!(moves[0].read_only);
+
+    // `moved(mv, false)` leaves `(2, KV, 0)` naming `source`, matching the `Arenas` invariant
+    // that `Request::Moved { ok: false }` never retires or frees `source`.
+    tables.moved(&moves[0], false);
+    assert_eq!(tables.pages(2, KV, 0), [source]);
+    assert!(
+        tables
+            .map(
+                u32::MAX,
+                RequestId(0),
+                None,
+                &Completion::Freed {
+                    pages: vec![source],
+                },
+            )
+            .is_err(),
+        "source page remains named after failed repoint"
+    );
 }

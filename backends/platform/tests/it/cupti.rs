@@ -73,7 +73,7 @@ fn a_graph_traced_whole_replays_after_its_storage_is_remapped() {
         .unwrap();
         let executable = capture.end().unwrap().instantiate(background).unwrap();
         executable.launch(&stream).unwrap();
-        stream.synchronize().unwrap();
+        let fence = platform::StreamFence::synchronize_stream(background, &stream).unwrap();
 
         // The range now maps other memory; the executable is replayed as it is.
         let mut source = DualMapping::reserve(
@@ -84,7 +84,10 @@ fn a_graph_traced_whole_replays_after_its_storage_is_remapped() {
         )
         .unwrap();
         let other = source.create_segment(background, 0).unwrap();
-        storage.release_segment(background, 0).unwrap();
+        storage
+            .release_segment(background, &fence, 0)
+            .unwrap()
+            .into_detached();
         storage.import_segments(background, &[(0, &other)]).unwrap();
         for _ in 0..4 {
             executable.launch(&stream).unwrap();

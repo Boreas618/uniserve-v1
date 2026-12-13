@@ -85,9 +85,11 @@ use proto::config::WriteProtection;
 use tensor::{DType, Tensor};
 
 pub use self::arena::View;
+#[cfg(test)]
+pub(crate) use self::arena::max_dual_rw_segments;
 use self::arena::{Arena, ArenaProtection, StepLayout};
 pub(crate) use self::arena::{
-    Extent, StepGrowHandle, dual_rw_working_segments, max_dual_rw_segments,
+    Extent, StepGrowHandle, dual_rw_working_segments, dual_segment_budget,
 };
 pub use self::blocks::Blocks;
 pub(crate) use self::host::HostCache;
@@ -100,6 +102,7 @@ pub use self::step::StepChunks;
 pub use self::step::StepCounts;
 use self::step::StepPages;
 use self::sync::ApplyScratch;
+pub use self::sync::NumericalFaultContext;
 use self::tables::DeviceTables;
 pub use self::tables::{BlockCopy, PageMove, PageTable, PendingEntry};
 use self::trace::TraceState;

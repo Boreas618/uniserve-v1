@@ -11,7 +11,7 @@ use hlse_core::dual_pool::{
 use hlse_core::machine::Machine;
 
 use super::extent::Extent;
-use super::split::max_dual_rw_segments;
+use super::split::dual_segment_budget;
 use super::{Arena, first_unit_of};
 use crate::error::{Error, Result};
 use crate::storage::allocation::Storage;
@@ -147,7 +147,8 @@ impl DualShell {
     }
 
     /// Computes the target segment-table lengths `(ro_target, rw_target)` directly from
-    /// [`DualPool`] ownership and live `rw_warm_segments` / `rw_demand_segments` targets.
+    /// [`DualPool`] ownership and live `rw_warm_segments` / `rw_demand_segments` targets via the
+    /// single authoritative [`dual_segment_budget`] law.
     ///
     /// Under single-session conservation (`ro_owned + rw_owned <= N`), `ro_target + rw_target == N`.
     /// When shared `kv_ro` forces temporary epoch-private `kv_rw` overflow (`ro_owned + rw_owned > N`,
@@ -157,11 +158,8 @@ impl DualShell {
         let total = self.pool.capacity() as u32;
         let ro_owned = self.pool.owned_count(Subregion::Immutable) as u32;
         let rw_owned = self.pool.owned_count(Subregion::Mutable) as u32;
-        let warm_floor = self
-            .rw_warm_segments
-            .min(max_dual_rw_segments(total))
-            .max(u32::from(total > 0));
-        let rw_budget = warm_floor
+        let (_, warm_rw) = dual_segment_budget(total, ro_owned, 0, self.rw_warm_segments);
+        let rw_budget = warm_rw
             .max(self.rw_demand_segments)
             .min(total.saturating_sub(ro_owned));
         let rw_target = rw_budget.max(rw_owned).min(total);
@@ -617,10 +615,7 @@ impl Arena {
         let total = dual.pool.capacity() as u32;
         let rw_held = dual.pool.rw_held() as u32;
         let rw_parked_owned = dual.pool.parked_owned(Subregion::Mutable) as u32;
-        let warm_target = dual
-            .rw_warm_segments
-            .min(max_dual_rw_segments(total))
-            .max(u32::from(total > 0));
+        let (_, warm_target) = dual_segment_budget(total, 0, 0, dual.rw_warm_segments);
         let warm_rw_need = warm_target.saturating_sub(rw_held).min(rw_parked_owned);
         let demand_rw_need = u32::from(total > 0)
             .max(dual.rw_demand_segments)
@@ -1017,9 +1012,14 @@ impl Arena {
     pub(crate) fn complete_dual_retire(
         &mut self,
         background: &platform::Background,
+        stream: &platform::Stream,
     ) -> Result<(u32, u32)> {
         let (storage, op) = self.prepare_complete_dual_retire()?;
-        if let Err(error) = storage.apply_dual_pool_output(background, &op) {
+        let device = storage.device().ok_or(Error::State(
+            "dual-arena retire storage holds no CUDA device",
+        ))?;
+        let fence = platform::StreamFence::fence_device(background, device)?;
+        if let Err(error) = storage.apply_dual_retire_output(background, &op, &fence, stream) {
             if !error.is_partial_unmap() {
                 self.cancel_dual_retire();
             }

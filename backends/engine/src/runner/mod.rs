@@ -110,7 +110,7 @@ use self::graphs::Graphs;
 use crate::batch::{BatchOutput, CallOutput, CallStatus, ErrorCode, ScheduleOutput};
 use crate::error::Result;
 use crate::error::Waker;
-use crate::storage::pool::{BlockCopy, PageTable};
+use crate::storage::pool::{BlockCopy, NumericalFaultContext, PageTable};
 
 pub use crate::error::RunnerId;
 
@@ -448,12 +448,18 @@ impl UnionMember {
 
 /// Off-thread host-tier copy submission run on the rank's copy lander (`worker-{rank}-copies`)
 /// so bulk D2H/H2D page copies never execute CUDA submission loops on `hlse.worker.execute`.
-pub type DeferredCopy = Box<dyn FnOnce() -> Result<Event<Pending>> + Send>;
+pub(crate) type DeferredCopy = Box<
+    dyn FnOnce(
+            &crate::profiling::copies::CopyTiming,
+            &mut Vec<crate::profiling::copies::TimedCopy>,
+        ) -> Result<Event<Pending>>
+        + Send,
+>;
 
 /// Pending device work and optional off-thread host-tier submission tasks returned by [`Runner::copy`].
 pub struct CopyWork {
     pub pending: Event<Pending, Result<()>>,
-    pub deferred: Vec<DeferredCopy>,
+    pub(crate) deferred: Vec<DeferredCopy>,
 }
 
 impl CopyWork {
@@ -900,6 +906,17 @@ pub trait Runner: Forward {
     ) -> (bool, bool) {
         let _ = (from, to);
         (false, false)
+    }
+
+    /// Cold-path single-shot forensic snapshot invoked strictly after a completed step observes
+    /// [`ErrorCode::NumericalFault`]. Never called on healthy batches.
+    fn diagnose_numerical_fault(
+        &mut self,
+        background: &platform::Background,
+        tables: &PageTable,
+        ctx: &NumericalFaultContext<'_>,
+    ) {
+        let _ = (background, tables, ctx);
     }
 
     /// Issues `copies`, whose runs all lie in regions the runner maps ([`Runner::maps`]), on the

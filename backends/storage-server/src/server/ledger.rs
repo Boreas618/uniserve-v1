@@ -29,7 +29,7 @@ use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::sync::Arc;
 
 use ::storage::protocol::{
-    Claimant, ErrorKind, Key, Location, Mode, Scope, Sharing, StorageRecord, TensorRecord,
+    Claimant, ErrorKind, Key, Location, Mode, Role, Scope, Sharing, StorageRecord, TensorRecord,
 };
 use hlse_core::device_storage::{
     Allocate, AllocateBatch, ClaimantId, Close, DeploymentId, GetMode, Kill, LocationId, Output,
@@ -944,9 +944,69 @@ impl Server {
         gpus.into_iter().collect()
     }
 
+    /// Returns whether OS process `pid` behind `pidfd` is still alive AND still holds at least
+    /// one active, non-hung-up connection (`Role::Head` with `epoch > 0`, or `Role::Worker`)
+    /// belonging to a sibling hosted epoch other than `engine`.
+    ///
+    /// Both `!pidfd_exited(pidfd)` and a non-hung-up sibling socket (`!(POLLHUP | POLLERR)`) are
+    /// required so a dying resident host whose kernel teardown is still closing descriptors is
+    /// still followed through [`ShootDowns::follow`] rather than quarantined prematurely.
+    fn is_live_shared_host_in(
+        connections: &super::connections::Connections,
+        pid: i32,
+        pidfd: BorrowedFd<'_>,
+        engine: (&str, u64, u64),
+    ) -> bool {
+        if super::shoot::pidfd_exited(pidfd) {
+            return false;
+        }
+        connections.clients.values().any(|client| {
+            if client.pidfd.is_none() || client.pid != pid {
+                return false;
+            }
+            let sibling = match &client.role {
+                Some(Role::Head {
+                    deployment,
+                    epoch,
+                    generation,
+                    ..
+                }) => *epoch > 0 && (deployment.as_str(), *epoch, *generation) != engine,
+                Some(Role::Worker {
+                    scope,
+                    epoch,
+                    generation,
+                    ..
+                }) => (scope.deployment.as_str(), *epoch, *generation) != engine,
+                _ => false,
+            };
+            if !sibling {
+                return false;
+            }
+            let mut fd = [rustix::event::PollFd::new(
+                &client.connection,
+                rustix::event::PollFlags::HUP | rustix::event::PollFlags::ERR,
+            )];
+            let hung_up = matches!(
+                rustix::event::poll(&mut fd, Some(&rustix::time::Timespec::default())),
+                Ok(count)
+                    if count > 0
+                        && fd[0]
+                            .revents()
+                            .intersects(rustix::event::PollFlags::HUP | rustix::event::PollFlags::ERR)
+            );
+            !hung_up
+        })
+    }
+
     /// Closes the session `close` names: at once when its opener closed it, or once the
     /// engine's processes and its opener are out of every GPU when its opener's connection
     /// closed ([`super::shoot::ShootDowns::follow`]).
+    ///
+    /// Every ungraceful head disconnect with unexited OS processes stays bound to those
+    /// processes' `pidfd`s rather than dropping [`Close`] eagerly at disconnect time: when a
+    /// shared resident process is `SIGKILL`ed and Linux closes its sockets sequentially across
+    /// hosted epochs, every hosted session closes cleanly once the `pidfd` exits, while genuinely
+    /// live shared hosts are only quarantined if live switchover requires quiescence.
     fn close_session(&mut self, close: Close) {
         let (deployment, epoch, generation) = close.session();
         let engine = (
@@ -959,9 +1019,12 @@ impl Server {
             self.report(close.closed());
             return;
         }
+        let mut seen_pids = BTreeSet::new();
         let mut processes = Vec::new();
         for proc_id in close.procs().iter().chain([&close.head()]) {
-            if let Some((pid, pidfd)) = self.connections.peers.get(proc_id) {
+            if let Some((pid, pidfd)) = self.connections.peers.get(proc_id)
+                && seen_pids.insert(*pid)
+            {
                 processes.push((*pid, std::sync::Arc::clone(pidfd)));
             }
         }
@@ -985,6 +1048,63 @@ impl Server {
         );
         self.sessions.mark_engine_gone(&engine);
         self.shootdowns.follow(close, processes, gpus);
+    }
+
+    /// Advances active shoot-down fences and session follows, keeping any follow whose unexited
+    /// process still serves a live sibling epoch bound to its `pidfd` until the process exits or
+    /// live switchover quarantines it, then settles any ended entries.
+    pub(super) fn advance_shootdowns(&mut self) {
+        let names = &self.store.names;
+        let connections = &self.connections;
+        let ended =
+            self.shootdowns
+                .advance_with_shared(|pid, pidfd, (deployment, epoch, generation)| {
+                    Self::is_live_shared_host_in(
+                        connections,
+                        pid,
+                        pidfd,
+                        (names.deployment(deployment), epoch, generation),
+                    )
+                });
+        if !ended.is_empty() {
+            self.settle_shootdowns(ended);
+            self.prune();
+            self.on_any_gpu_space_freed();
+        }
+    }
+
+    /// Advances active shoot-downs and, during live switchover convergence, quarantines
+    /// fail-closed any follow that has survived past [`super::shoot::NVML_PERIOD`] while its OS
+    /// process still genuinely serves a live sibling epoch so `BoundaryProof` converges without
+    /// racing `SIGKILL` fd teardown across hosted epochs.
+    pub(super) fn quarantine_live_shared_follows(&mut self) {
+        self.advance_shootdowns();
+        let names = &self.store.names;
+        let connections = &self.connections;
+        let quarantined = self.shootdowns.drain_live_shared_for_switchover(
+            |pid, pidfd, (deployment, epoch, generation)| {
+                Self::is_live_shared_host_in(
+                    connections,
+                    pid,
+                    pidfd,
+                    (names.deployment(deployment), epoch, generation),
+                )
+            },
+        );
+        if !quarantined.is_empty() {
+            for close in quarantined {
+                let (deployment, epoch, generation) = close.session();
+                tracing::error!(
+                    deployment = self.store.names.deployment(deployment),
+                    epoch,
+                    generation,
+                    "live switchover keeping a disconnected hosted epoch quarantined because its \
+                     OS process still serves a live sibling epoch"
+                );
+            }
+            self.prune();
+            self.on_any_gpu_space_freed();
+        }
     }
 
     /// The fences and follows the shoot-downs ended: each fence's end and each closed session

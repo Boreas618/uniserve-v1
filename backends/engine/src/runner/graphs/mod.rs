@@ -858,9 +858,11 @@ impl Graphs {
         let kernels = Arc::clone(&state.serving);
         let values = self.input_peak();
         // Planning walks run at least priority so native shape-tuning kernels yield to live
-        // serving compute (`serving_priority`).
+        // serving compute (`serving_priority`). `Context::planning` sets `device: None` and never
+        // issues H2D DMA from the input buffer, so ordinary host memory suffices with zero pinned
+        // slabs and zero stream events.
         let stream = Stream::with_least_priority(cuda.stream.device())?;
-        let buffer = InputBuffer::pinned(background, cuda.stream.device(), self.inputs, values, 1)?;
+        let buffer = InputBuffer::host(self.inputs, values, 1)?;
 
         let memory = self.planning_region(background, captured)?;
         let planning = Self::build_cuda(
@@ -983,8 +985,10 @@ impl Graphs {
         };
 
         // The launching context launches nothing: it holds the runner's splits and groups, which
-        // each walk's planning context takes, over no memory of its own.
-        let buffer = InputBuffer::pinned(background, device, inputs, profiles.input_peak, 1)?;
+        // each walk's planning context takes, over no memory of its own. `Context::planning` never
+        // issues H2D DMA from the input buffer, so ordinary host memory avoids touching pinned
+        // slabs entirely.
+        let buffer = InputBuffer::host(inputs, profiles.input_peak, 1)?;
         let mut cuda = Self::build_cuda(
             Context::new(
                 ordinal,
@@ -2401,7 +2405,7 @@ impl Graphs {
         mut forward: impl FnMut() -> Result<()>,
     ) -> Result<PlanCost> {
         loop {
-            let walked = self.walk_once(runner, bucket, kernels, region, &mut forward);
+            let walked = self.walk_once(background, runner, bucket, kernels, region, &mut forward);
             let Some(wanted) = region.take_wanted() else {
                 return walked;
             };
@@ -2415,6 +2419,7 @@ impl Graphs {
     /// One walk of [`Graphs::walk`] in `region` as it stands.
     fn walk_once(
         &self,
+        background: &platform::Background,
         runner: &dyn Forward,
         bucket: &Bucket,
         kernels: &Arc<Generation>,
@@ -2445,8 +2450,11 @@ impl Graphs {
         });
 
         // The forward computes its host values from the columns of an idle step, lent as a meta
-        // forward's are; the walk copies none of them to the device.
-        let slot = self.fill_slot(|columns| runner.idle_inputs(bucket, columns))?;
+        // forward's are; `Context::planning` sets `device: None` and copies none of them to the
+        // device, so the slot needs no stream release event and any growth uses the background
+        // general pool rather than reserved serving staging.
+        let slot =
+            self.fill_slot_background(background, |columns| runner.idle_inputs(bucket, columns))?;
         let planning =
             cuda.launching
                 .planning(cuda.stream.clone(), allocator.address(), scratch)?;
@@ -2454,12 +2462,10 @@ impl Graphs {
         let lent = self.lend_values(&planning, slot);
 
         let walked = lent.and_then(|()| computing(Some(&planning), runner.packages(), forward));
-        let released = self.with_buffer(|buffer| buffer.release(slot, &cuda.stream));
         // The input tensors lie in the region as it stood: a region grown since is the one the
         // next walk takes.
         *self.input_block.borrow_mut() = held;
         walked?;
-        released?;
 
         let planned = planning
             .planner()
@@ -2508,7 +2514,8 @@ impl Graphs {
             ops::collective::commit_symmetric(background, deferred)?;
         }
 
-        let slot = self.fill_slot(|columns| runner.idle_inputs(bucket, columns))?;
+        let slot =
+            self.fill_slot_background(background, |columns| runner.idle_inputs(bucket, columns))?;
 
         let Some(cuda) = &self.device else {
             self.lend_values(&self.preparing, slot)?;
@@ -2743,7 +2750,10 @@ impl Graphs {
             return Ok(());
         }
         let cuda = self.cuda()?;
-        let slot = self.fill_slot(fill)?;
+        // Graph capture writes host staging and records `InputCopy` metadata without executing any
+        // H2D DMA on `cuda.stream`, so the slot needs no stream release event and any fallback
+        // growth uses the background general pool rather than reserved serving staging.
+        let slot = self.fill_slot_background(background, fill)?;
         let serving = Arc::clone(&self.state.borrow().serving);
         let load = cuda.launching.expert_load();
         cuda.launching.set_expert_load(None);
@@ -2759,9 +2769,7 @@ impl Graphs {
         let copies = cuda.launching.take_input_copies();
         cuda.launching.set_kernels(serving);
         cuda.launching.set_expert_load(load);
-        let released = self.with_buffer(|buffer| buffer.release(slot, &cuda.stream));
         let (recording, outputs) = captured?;
-        released?;
 
         let mut executable = Executable::new(recording, kernels_of(&kernels, &table)?);
         let _ = executable.refresh(background)?;
@@ -3023,6 +3031,22 @@ impl Graphs {
     /// runner's input tensors into it.
     fn fill_slot(&self, fill: impl FnOnce(&mut [u8]) -> Result<()>) -> Result<usize> {
         self.fill_slot_sized(self.inputs, fill)
+    }
+
+    /// Background counterpart of [`Self::fill_slot`] for planning and capture paths holding
+    /// `&Background`, growing via the general pinned pool rather than reserved serving staging.
+    fn fill_slot_background(
+        &self,
+        background: &platform::Background,
+        fill: impl FnOnce(&mut [u8]) -> Result<()>,
+    ) -> Result<usize> {
+        let len = self.inputs as usize;
+
+        self.with_buffer(|buffer| {
+            let slot = buffer.acquire_background(background)?;
+            fill(&mut buffer.columns_mut(slot)[..len])?;
+            Ok(slot)
+        })
     }
 
     /// Lends the values area of `slot` to `context` as its input buffer.

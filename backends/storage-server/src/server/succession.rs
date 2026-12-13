@@ -768,6 +768,7 @@ impl Server {
                 });
             }
         }
+        self.quarantine_live_shared_follows();
         self.drive_succession(switching, lock, refusal_detail, unexpected_detail)
     }
 

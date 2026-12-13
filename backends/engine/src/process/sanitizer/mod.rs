@@ -443,14 +443,18 @@ impl Sanitizer {
             cancel.trigger();
         }
 
-        if !replay_batches.is_empty()
-            && !self.has_published()
-            && let Err(error) = self.publish_reference(replay_batches, room)
-        {
-            tracing::warn!(
-                error = %format!("{error:#}"),
-                "predecessor sanitizer did not publish Gen 0 GoldenRef before epoch switch"
-            );
+        if !replay_batches.is_empty() {
+            let force_republish =
+                self.has_published() && self.published_needs_upgrade(&replay_batches);
+            if (!self.has_published() || force_republish)
+                && let Err(error) = self.publish_reference(replay_batches, room, force_republish)
+            {
+                tracing::warn!(
+                    error = %format!("{error:#}"),
+                    force_republish,
+                    "predecessor sanitizer did not publish Gen 0 GoldenRef before epoch switch"
+                );
+            }
         }
         let cancel_to_trigger = {
             let mut state = service::lock(&self.core);
@@ -640,15 +644,32 @@ impl Sanitizer {
         }
     }
 
+    /// Checks whether this epoch's already-published Gen 0 `GoldenRef` batch is undersized or
+    /// duplicate-flooded compared to `fresh` live `ReplayBuffer` batches and should be upgraded
+    /// before an epoch switch.
+    fn published_needs_upgrade(&self, fresh: &[ReplayBatch]) -> bool {
+        if fresh.is_empty() || !self.settings().enabled {
+            return false;
+        }
+        let mut publisher = published::Publisher::new(self.storage.clone(), self.baseline_rank());
+        match publisher.read(self.storage.epoch) {
+            Ok(Some(published)) => should_upgrade_pinned_batch(&published.batch, fresh),
+            Ok(None) | Err(_) => false,
+        }
+    }
+
     /// Runs an on-demand Gen 0 `GoldenRef` publish pass on real `ReplayBuffer` batches (followed
     /// immediately by orderly in-process teardown) if this epoch has not yet published a reference
-    /// for cross-epoch comparison. No-op in `< 1 us` if already published.
-    pub(crate) fn publish_reference(
+    /// for cross-epoch comparison, or when `force_republish` upgrades an undersized or
+    /// duplicate-flooded cold-start reference. No-op in `< 1 us` if already published and
+    /// `!force_republish`.
+    fn publish_reference(
         self: &Arc<Self>,
         batches: Vec<ReplayBatch>,
         room: Option<crate::storage::client::RoomMaker>,
+        force_republish: bool,
     ) -> Result<()> {
-        if self.has_published() || batches.is_empty() {
+        if (!force_republish && self.has_published()) || batches.is_empty() {
             return Ok(());
         }
         let settings = self.settings();
@@ -659,7 +680,7 @@ impl Sanitizer {
             bail!("{reason}");
         }
         let _run_guard = service::lock(&self.run_lock);
-        if self.has_published() {
+        if !force_republish && self.has_published() {
             return Ok(());
         }
         {
@@ -1279,31 +1300,59 @@ pub(super) fn read_frame<T: for<'de> Deserialize<'de>>(stream: &mut impl Read) -
     service::msgpack::decode(&payload).context("decoding a sanitizer frame")
 }
 
+/// Returns whether `fresh` supplies a strictly better-calibrated or cleaner replay batch than an
+/// already-pinned Gen 0 `ReplayBatch`.
+///
+/// Reuses `pinned` verbatim once it holds at least [`TARGET_CALIBRATION_ROWS`] distinct replay
+/// rows with no duplicate-content flooding (preventing batch drift and redundant `B/2` calibration
+/// across updates). Upgrades when:
+/// 1. `pinned` has fewer than [`TARGET_CALIBRATION_ROWS`] distinct content rows and `fresh`
+///    supplies a multi-row batch with strictly more distinct content rows (`>= 2`), or
+/// 2. `pinned` is duplicate-flooded (`2 <= distinct < rows.len()`, e.g. a cold-start batch stuffed
+///    with repeated identical 1-token health probes) and `fresh` supplies a duplicate-free batch
+///    with at least as many distinct rows.
+fn should_upgrade_pinned_batch(pinned: &ReplayBatch, fresh: &[ReplayBatch]) -> bool {
+    if fresh.is_empty() {
+        return false;
+    }
+    let pinned_distinct = replay::distinct_content_rows(pinned);
+    let fresh_max_distinct = fresh
+        .iter()
+        .map(replay::distinct_content_rows)
+        .max()
+        .unwrap_or(0);
+    if pinned_distinct < TARGET_CALIBRATION_ROWS
+        && fresh_max_distinct >= 2
+        && fresh_max_distinct > pinned_distinct
+    {
+        return true;
+    }
+    let pinned_duplicate_flooded = pinned_distinct >= 2 && pinned_distinct < pinned.rows.len();
+    if pinned_duplicate_flooded {
+        let fresh_clean_enough = fresh.iter().any(|batch| {
+            let distinct = replay::distinct_content_rows(batch);
+            distinct == batch.rows.len() && distinct >= pinned_distinct
+        });
+        if fresh_clean_enough {
+            return true;
+        }
+    }
+    false
+}
+
 /// Chooses the real `ReplayBatch` list for [`Sanitizer::verify`].
 ///
 /// Reuses an already-published same-epoch Gen 0 batch verbatim once it already reaches
-/// [`TARGET_CALIBRATION_ROWS`] rows, the rows the natural-noise bound is designed for (avoiding
-/// batch drift and redundant `B/2` calibration across multi-generation updates), or when `fresh`
-/// offers no wider multi-row batch. If an earlier
-/// single-row or undersized warmup published a `< TARGET_CALIBRATION_ROWS` baseline and live
-/// traffic now provides a strictly wider multi-row batch (`rows >= 2`), upgrades to `fresh` so
-/// self-calibration reflects real multi-row `B/2 + B/2` variance rather than staying trapped at
-/// `B == 1`.
+/// [`TARGET_CALIBRATION_ROWS`] distinct rows without duplicate flooding (avoiding batch drift and
+/// redundant `B/2` calibration across multi-generation updates), or when `fresh` offers no cleaner
+/// or wider distinct-row batch. Otherwise upgrades to `fresh` via [`should_upgrade_pinned_batch`].
 fn select_verify_batches(
     pinned: Option<ReplayBatch>,
     fresh: Vec<ReplayBatch>,
     last: &[ReplayBatch],
 ) -> Vec<ReplayBatch> {
     if let Some(pinned) = pinned {
-        let fresh_max_rows = fresh
-            .iter()
-            .map(|batch| batch.rows.len())
-            .max()
-            .unwrap_or(0);
-        if pinned.rows.len() < TARGET_CALIBRATION_ROWS
-            && fresh_max_rows >= 2
-            && fresh_max_rows > pinned.rows.len()
-        {
+        if should_upgrade_pinned_batch(&pinned, &fresh) {
             return fresh;
         }
         return vec![pinned];
@@ -1338,6 +1387,36 @@ mod verify_batch_tests {
         }
     }
 
+    fn duplicate_flooded_batch(
+        seq: u64,
+        distinct_real: usize,
+        identical_probes: usize,
+    ) -> ReplayBatch {
+        let mut rows: Vec<ReplayRow> = (0..distinct_real)
+            .map(|idx| ReplayRow {
+                request_id: idx as u64 + 1,
+                prefix_tokens: vec![10, 20, 30 + idx as u32],
+                step_tokens: vec![100 + idx as u32],
+                followup_tokens: Vec::new(),
+                seed: Some(idx as u64),
+                kind: ReplayKind::Prefill,
+                has_multimodal: false,
+            })
+            .collect();
+        for probe in 0..identical_probes {
+            rows.push(ReplayRow {
+                request_id: 1000 + probe as u64,
+                prefix_tokens: Vec::new(),
+                step_tokens: vec![50_572],
+                followup_tokens: Vec::new(),
+                seed: Some(probe as u64),
+                kind: ReplayKind::Prefill,
+                has_multimodal: false,
+            });
+        }
+        ReplayBatch { seq, rows }
+    }
+
     #[test]
     fn select_verify_batches_upgrades_undersized_pinned_batch_and_keeps_calibrated_pin() {
         // Degraded `B == 1` published batch upgrades when live traffic supplies multi-row batches.
@@ -1346,8 +1425,8 @@ mod verify_batch_tests {
         assert_eq!(upgraded[0].seq, 5);
         assert_eq!(upgraded[0].rows.len(), 4);
 
-        // Once pinned at `>= TARGET_CALIBRATION_ROWS` (`4`), reuse pinned Gen 0 verbatim even if
-        // later traffic has more rows, avoiding cross-generation calibration drift.
+        // Once pinned at `>= TARGET_CALIBRATION_ROWS` (`4`) distinct rows without duplicate
+        // flooding, reuse pinned Gen 0 verbatim even if later traffic has more rows.
         let kept = select_verify_batches(Some(batch(2, 4)), vec![batch(9, 8)], &[]);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].seq, 2);
@@ -1363,5 +1442,34 @@ mod verify_batch_tests {
         assert_eq!(from_fresh[0].seq, 4);
         let from_last = select_verify_batches(None, Vec::new(), &[batch(1, 1)]);
         assert_eq!(from_last[0].seq, 1);
+    }
+
+    #[test]
+    fn should_upgrade_pinned_batch_replaces_duplicate_flooded_cold_start_reference() {
+        // Legacy cold-start batch: 2 distinct real requests + 47 identical 1-token health probes
+        // (49 rows total, only 3 distinct replay contents).
+        let flooded = duplicate_flooded_batch(0, 2, 47);
+        assert_eq!(flooded.rows.len(), 49);
+        assert_eq!(replay::distinct_content_rows(&flooded), 3);
+
+        // Clean 4-distinct-row batch upgrades the flooded cold-start reference.
+        assert!(should_upgrade_pinned_batch(&flooded, &[batch(11, 4)]));
+
+        // Even a clean 3-distinct-row batch (zero duplicate flooding) upgrades the 49-row flooded
+        // batch so 47 duplicate probes are dropped.
+        assert!(should_upgrade_pinned_batch(&flooded, &[batch(11, 3)]));
+
+        // A batch of 4 identical warmup probes (`distinct == 1`) also upgrades once diverse live
+        // traffic arrives (`distinct == 4`), while staying pinned if only identical probes exist.
+        let homogeneous_probes = duplicate_flooded_batch(0, 0, 4);
+        assert_eq!(replay::distinct_content_rows(&homogeneous_probes), 1);
+        assert!(should_upgrade_pinned_batch(
+            &homogeneous_probes,
+            &[batch(12, 4)]
+        ));
+        assert!(!should_upgrade_pinned_batch(
+            &homogeneous_probes,
+            &[duplicate_flooded_batch(12, 0, 4)]
+        ));
     }
 }

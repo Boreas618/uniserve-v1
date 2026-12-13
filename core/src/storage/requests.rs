@@ -440,8 +440,8 @@ impl Request {
             spec_request_wire_valid(*self),
             matches!(
                 *self,
-                Self::Grow {.. } | Self::Reply {.. } | Self::Moved {.. } | Self::Instance | Self::Lease {.. }
-                    | Self::Owners | Self::Take {.. } | Self::SwapOut {.. }
+                Self::Grow {.. } | Self::Reply {.. } | Self::Moved {.. } | Self::Instance
+                    | Self::Lease {.. } | Self::Owners
             ),
         ensures
             final(record)@ =~= old(record)@ + spec_encode_request(id, *self),
@@ -481,6 +481,19 @@ impl Request {
             Self::Owners => {
                 record.push(26);
             }
+            _ => {}
+        }
+    }
+
+    pub(super) fn encode_part_e(&self, id: RequestId, record: &mut Vec<u8>)
+        requires
+            spec_request_wire_valid(*self),
+            matches!(*self, Self::Take {.. } | Self::SwapOut {.. }),
+        ensures
+            final(record)@ =~= old(record)@ + spec_encode_request(id, *self),
+    {
+        push_u64_le(record, id.0);
+        match self {
             Self::Take { owner, session, lent, class, at, count } => {
                 let ghost base = record@;
                 record.push(28);
@@ -559,9 +572,9 @@ impl Request {
             | Self::Moved {.. }
             | Self::Instance
             | Self::Lease {.. }
-            | Self::Owners
-            | Self::Take {.. }
-            | Self::SwapOut {.. } => self.encode_part_d(id, record),
+            | Self::Owners => self.encode_part_d(id, record),
+            Self::Take {.. }
+            | Self::SwapOut {.. } => self.encode_part_e(id, record),
             Self::Admission {.. } | Self::Seal {.. } => self.encode_admission(id, record),
         }
     }
@@ -1602,7 +1615,7 @@ impl Request {
             return Err(wire_err_u8(
                 "request variant ",
                 tag,
-                " is of no version this build speaks (21 to 25)",
+                " is of no version this build speaks (21 to 26)",
             ));
         };
         reader.end()?;

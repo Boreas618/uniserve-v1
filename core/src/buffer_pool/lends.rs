@@ -1173,6 +1173,7 @@ impl BufferPool {
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
+            final(self).topology.sessions == old(self).topology.sessions,
             super::reclaim_frame(*old(self), *final(self)),
     {
         let client = queue.0;
@@ -3118,6 +3119,7 @@ impl BufferPool {
                 self.workload.groups == old(self).workload.groups,
                 self.workload.copies == old(self).workload.copies,
                 self.paging.placing == old(self).paging.placing,
+                self.topology.sessions == old(self).topology.sessions,
                 self.handoffs.imported_sources == old(self).handoffs.imported_sources,
                 self.handoffs.borrows == old(self).handoffs.borrows,
                 forall|k: int| 0 <= k < gone@.len() ==> (#[trigger] gone@[k]).0 == peer,
@@ -3181,6 +3183,7 @@ impl BufferPool {
                 self.workload.groups == old(self).workload.groups,
                 self.workload.copies == old(self).workload.copies,
                 self.paging.placing == old(self).paging.placing,
+                self.topology.sessions == old(self).topology.sessions,
                 self.handoffs.imported_sources == old(self).handoffs.imported_sources,
                 super::borrows_modulo_peer_eq(old(self).handoffs.borrows, self.handoffs.borrows),
                 forall|k: int| 0 <= k < gone@.len() ==> (#[trigger] gone@[k]).0 == peer,
@@ -3470,6 +3473,7 @@ impl BufferPool {
                 self.workload.groups == old(self).workload.groups,
                 self.workload.copies == old(self).workload.copies,
                 self.paging.placing == old(self).paging.placing,
+                self.topology.sessions == old(self).topology.sessions,
                 super::blocks_runs_monotone_free(old(self).store.blocks@, self.store.blocks@),
                 self._ghost_priv@ == old(self)._ghost_priv@,
                 self._ghost_commit@ == old(self)._ghost_commit@,
@@ -3812,6 +3816,7 @@ impl BufferPool {
                 self.handoffs.imported_sources == old(self).handoffs.imported_sources,
                 self.handoffs.borrows == old(self).handoffs.borrows,
                 self.paging.placing == old(self).paging.placing,
+                self.topology.sessions == old(self).topology.sessions,
                 self._ghost_priv@ == old(self)._ghost_priv@,
                 self._ghost_commit@ == old(self)._ghost_commit@,
                 self.store.blocks@.len() == old(self).store.blocks@.len(),
@@ -3878,6 +3883,7 @@ impl BufferPool {
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
+            final(self).topology.sessions == old(self).topology.sessions,
             super::reclaim_frame(*old(self), *final(self)),
     {
         let mut blocks: Vec<(u8, u32)> = Vec::new();
@@ -3894,6 +3900,7 @@ impl BufferPool {
                 self.workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
+                self.topology.sessions == old(self).topology.sessions,
                 0 <= si <= slots@.len(),
                 forall|j: int| 0 <= j < slots@.len() ==> match #[trigger] slots@[j].3 {
                     Some(t) => t.client == client,
@@ -4393,6 +4400,11 @@ impl BufferPool {
             final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
             super::borrows_preserved(*old(self), *final(self)),
             super::live_copies_preserved(*old(self), *final(self)),
+            final(self).topology.sessions == old(self).topology.sessions,
+            forall|t: (QueueId, RequestId)|
+                t != (queue, request)
+                    && #[trigger] super::task_is_placing(final(self).paging.placing, t)
+                    ==> super::task_is_placing(old(self).paging.placing, t),
     {
         let client = queue.0;
         proof {
@@ -4449,7 +4461,9 @@ impl BufferPool {
                 self.workload.groups == old(self).workload.groups,
                 self.handoffs.borrows == old(self).handoffs.borrows,
                 self.paging.placing == old(self).paging.placing,
+                self.topology.sessions == old(self).topology.sessions,
                 self.topology.classes == old(self).topology.classes,
+                self.topology.sessions == old(self).topology.sessions,
                 self.store.blocks@ == old(self).store.blocks@,
                 super::keeps_outputs(*old(self), *self),
                 self.workload.now == old(self).workload.now,
@@ -4497,7 +4511,9 @@ impl BufferPool {
                     self.workload.groups == old(self).workload.groups,
                     self.handoffs.borrows == old(self).handoffs.borrows,
                     self.paging.placing == old(self).paging.placing,
+                self.topology.sessions == old(self).topology.sessions,
                     self.topology.classes == old(self).topology.classes,
+                self.topology.sessions == old(self).topology.sessions,
                     self.store.blocks@ == old(self).store.blocks@,
                     super::keeps_outputs(*old(self), *self),
                     self.workload.now == old(self).workload.now,
@@ -4601,6 +4617,7 @@ impl BufferPool {
                 self.workload.groups == old(self).workload.groups,
                 self.handoffs.borrows == old(self).handoffs.borrows,
                 self.paging.placing == old(self).paging.placing,
+                self.topology.sessions == old(self).topology.sessions,
                 self._ghost_commit@ == old(self)._ghost_commit@,
                 forall|b: BlockId| #[trigger] held_at(old(self)._ghost_priv@, b) <= held_at(old(self)._ghost_held@, b),
                 forall|b: BlockId| #[trigger] held_at(old(self)._ghost_commit@, b) <= held_at(old(self)._ghost_held@, b),
@@ -4700,6 +4717,7 @@ impl BufferPool {
                         #[trigger] super::task_is_placing(self.paging.placing, t)
                             == super::task_is_placing(old(self).paging.placing, t),
                 self.topology.classes == old(self).topology.classes,
+                self.topology.sessions == old(self).topology.sessions,
                 self._ghost_commit@ == old(self)._ghost_commit@,
                 forall|b: BlockId| #[trigger] held_at(old(self)._ghost_priv@, b) <= held_at(old(self)._ghost_held@, b)
                     && held_at(old(self)._ghost_commit@, b) <= held_at(old(self)._ghost_held@, b),
@@ -4792,6 +4810,7 @@ impl BufferPool {
                 self.workload.groups == old(self).workload.groups,
                 self.handoffs.borrows == old(self).handoffs.borrows,
                 self.paging.placing == after_wp_placing,
+                self.topology.sessions == old(self).topology.sessions,
                 self._ghost_commit@ == old(self)._ghost_commit@,
                 forall|b: BlockId| #[trigger] held_at(old(self)._ghost_priv@, b) <= held_at(old(self)._ghost_held@, b)
                     && held_at(old(self)._ghost_commit@, b) <= held_at(old(self)._ghost_held@, b),
@@ -4854,6 +4873,7 @@ impl BufferPool {
                     self.workload.groups == old(self).workload.groups,
                     self.handoffs.borrows == old(self).handoffs.borrows,
                     self.paging.placing == after_wp_placing,
+                self.topology.sessions == old(self).topology.sessions,
                     self._ghost_commit@ == old(self)._ghost_commit@,
                     self.store.blocks@.len() >= old(self).store.blocks@.len(),
                     forall|b: int| 0 <= b < old(self).store.blocks@.len() && (#[trigger] old(self).store.blocks@[b]).is_some()
@@ -6400,7 +6420,7 @@ impl BufferPool {
         let cached = match found_cache {
             Some(cidx0) => {
                 self.store.cache.val_at(cidx0).class != class
-                    || self.store.entry_copy_in_at(cidx0, region).is_some()
+                    || self.entry_has_copy_for(client, cidx0, region, bid)
             }
             None => false,
         };
@@ -6852,10 +6872,12 @@ impl BufferPool {
             final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
             super::borrows_preserved(*old(self), *final(self)),
             super::live_copies_preserved(*old(self), *final(self)),
+            super::closed_sessions_placing_clean(*old(self), *final(self)),
     {
         if self.workload.copies_find(task).is_some() {
             proof {
                 super::lemma_preserved_refl(*self);
+                super::lemma_closed_sessions_placing_clean_refl(*self);
             }
             return;
         }
@@ -6869,6 +6891,7 @@ impl BufferPool {
                 if !self.follow_ready(fl, sizes.as_slice()) {
                     proof {
                         super::lemma_preserved_refl(*self);
+                        super::lemma_closed_sessions_placing_clean_refl(*self);
                     }
                     return;
                 }
@@ -6879,6 +6902,7 @@ impl BufferPool {
             None => {
                 proof {
                     super::lemma_reclaim_frame_preserves(*old(self), *self);
+                    super::lemma_reclaim_frame_closed_placing(*old(self), *self);
                 }
                 return;
             }
@@ -6887,6 +6911,7 @@ impl BufferPool {
             self.follows_insert(task, fl);
             proof {
                 super::lemma_reclaim_frame_preserves(*old(self), *self);
+                super::lemma_reclaim_frame_closed_placing(*old(self), *self);
             }
             return;
         }
@@ -6912,6 +6937,7 @@ impl BufferPool {
                 );
                 proof {
                     super::lemma_reclaim_frame_preserves(*old(self), *self);
+                    super::lemma_reclaim_frame_closed_placing(*old(self), *self);
                 }
                 return;
             }
@@ -6941,6 +6967,7 @@ impl BufferPool {
                     );
                     proof {
                         super::lemma_reclaim_frame_preserves(*old(self), *self);
+                        super::lemma_reclaim_frame_closed_placing(*old(self), *self);
                     }
                     return;
                 }
@@ -7010,6 +7037,7 @@ impl BufferPool {
             }
             proof {
                 super::lemma_reclaim_frame_preserves(*old(self), *self);
+                super::lemma_reclaim_frame_closed_placing(*old(self), *self);
             }
             return;
         }
@@ -7086,6 +7114,45 @@ impl BufferPool {
             }
         }
         proof {
+            super::lemma_reclaim_frame_closed_placing(*old(self), before_launch);
+            assert(before_launch.topology.sessions.dom_spec().contains(client)) by {
+                assert(before_launch.workload.owners.dom_spec().contains((client, owner)));
+                assert(before_launch.workload.owners.map_view().dom()
+                    =~= before_launch.workload.owners.dom_spec());
+                assert(before_launch.topology.sessions.map_view().dom()
+                    =~= before_launch.topology.sessions.dom_spec());
+            };
+            assert(super::closed_sessions_placing_clean(before_launch, after_launch)) by {
+                assert forall|c: ClientId|
+                    !before_launch.topology.sessions.dom_spec().contains(c)
+                        && !super::client_is_placing(before_launch.paging.placing, c)
+                    implies !#[trigger] super::client_is_placing(after_launch.paging.placing, c)
+                by {
+                    assert(c != client);
+                    if super::client_is_placing(after_launch.paging.placing, c) {
+                        let i = choose|i: int|
+                            0 <= i < after_launch.paging.placing.vals_spec().len()
+                                && (#[trigger] after_launch.paging.placing.vals_spec()[i]).queue.0
+                                    == c;
+                        let t = (
+                            after_launch.paging.placing.vals_spec()[i].queue,
+                            after_launch.paging.placing.vals_spec()[i].request,
+                        );
+                        assert(t != task);
+                        assert(super::task_is_placing(after_launch.paging.placing, t));
+                        assert(super::task_is_placing(before_launch.paging.placing, t));
+                        let j = choose|j: int|
+                            0 <= j < before_launch.paging.placing.vals_spec().len()
+                                && (#[trigger] before_launch.paging.placing.vals_spec()[j]).queue
+                                    == t.0
+                                && before_launch.paging.placing.vals_spec()[j].request == t.1;
+                        assert(before_launch.paging.placing.vals_spec()[j].queue.0 == c);
+                    }
+                };
+            };
+            super::lemma_reclaim_frame_closed_placing(after_launch, *self);
+            super::lemma_closed_sessions_placing_clean_trans(*old(self), before_launch, after_launch);
+            super::lemma_closed_sessions_placing_clean_trans(*old(self), after_launch, *self);
             super::lemma_borrows_preserved_trans(*old(self), before_launch, after_launch);
             super::lemma_live_copies_preserved_trans(*old(self), before_launch, after_launch);
             super::lemma_reclaim_frame_preserves(after_launch, *self);
@@ -7110,10 +7177,12 @@ impl BufferPool {
             final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
             super::borrows_preserved(*old(self), *final(self)),
             super::live_copies_preserved(*old(self), *final(self)),
+            super::closed_sessions_placing_clean(*old(self), *final(self)),
     {
         if self.handoffs.follows.len() == 0 && self.handoffs.peer_follows.len() == 0 {
             proof {
                 super::lemma_preserved_refl(*self);
+                super::lemma_closed_sessions_placing_clean_refl(*self);
             }
             return;
         }
@@ -7134,6 +7203,7 @@ impl BufferPool {
         }
         proof {
             super::lemma_preserved_refl(*self);
+            super::lemma_closed_sessions_placing_clean_refl(*self);
         }
         let mut ti: usize = 0;
         while ti < tasks.len()
@@ -7148,12 +7218,14 @@ impl BufferPool {
                 self.workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
                 super::borrows_preserved(*old(self), *self),
                 super::live_copies_preserved(*old(self), *self),
+                super::closed_sessions_placing_clean(*old(self), *self),
                 0 <= ti <= tasks@.len(),
             decreases tasks@.len() - ti,
         {
             let ghost pre_af = *self;
             self.advance_follow(tasks[ti]);
             proof {
+                super::lemma_closed_sessions_placing_clean_trans(*old(self), pre_af, *self);
                 super::lemma_borrows_preserved_trans(*old(self), pre_af, *self);
                 super::lemma_live_copies_preserved_trans(*old(self), pre_af, *self);
             }
@@ -7185,12 +7257,14 @@ impl BufferPool {
                 self.workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
                 super::borrows_preserved(*old(self), *self),
                 super::live_copies_preserved(*old(self), *self),
+                super::closed_sessions_placing_clean(*old(self), *self),
                 0 <= pj <= peers@.len(),
             decreases peers@.len() - pj,
         {
             let ghost pre_apf = *self;
             self.advance_peer_follow(peers[pj]);
             proof {
+                super::lemma_closed_sessions_placing_clean_trans(*old(self), pre_apf, *self);
                 super::lemma_borrows_preserved_trans(*old(self), pre_apf, *self);
                 super::lemma_live_copies_preserved_trans(*old(self), pre_apf, *self);
             }
@@ -7428,6 +7502,7 @@ impl BufferPool {
             super::keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).topology.sessions == old(self).topology.sessions,
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
             final(self).workload.copies == old(self).workload.copies,
@@ -7470,6 +7545,7 @@ impl BufferPool {
                     self.workload.copies == old(self).workload.copies,
                     self.handoffs.borrows == old(self).handoffs.borrows,
                     self.paging.placing == old(self).paging.placing,
+                self.topology.sessions == old(self).topology.sessions,
                     self.store.blocks@ == old(self).store.blocks@,
                     0 <= wi <= watching@.len(),
                 decreases watching@.len() - wi,
@@ -7527,6 +7603,7 @@ impl BufferPool {
                     self.workload.copies == old(self).workload.copies,
                     self.handoffs.borrows == old(self).handoffs.borrows,
                     self.paging.placing == old(self).paging.placing,
+                self.topology.sessions == old(self).topology.sessions,
                     self.store.blocks@ == old(self).store.blocks@,
                     0 <= pj <= peers@.len(),
                 decreases peers@.len() - pj,
@@ -7644,6 +7721,8 @@ impl BufferPool {
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
             final(self).workload.copies == old(self).workload.copies,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
         if self.handoffs.follows.len() > 0 {
@@ -7678,6 +7757,8 @@ impl BufferPool {
                     self.workload.groups == old(self).workload.groups,
                     self.workload.owners == old(self).workload.owners,
                     self.workload.copies == old(self).workload.copies,
+                    self.topology.sessions == old(self).topology.sessions,
+                    self.paging.placing == old(self).paging.placing,
                     self.store.blocks@ == old(self).store.blocks@,
                     0 <= di <= drop_own@.len(),
                 decreases drop_own@.len() - di,
@@ -7706,6 +7787,8 @@ impl BufferPool {
                     self.workload.groups == old(self).workload.groups,
                     self.workload.owners == old(self).workload.owners,
                     self.workload.copies == old(self).workload.copies,
+                    self.topology.sessions == old(self).topology.sessions,
+                    self.paging.placing == old(self).paging.placing,
                     self.store.blocks@ == old(self).store.blocks@,
                     0 <= wi <= close_watch@.len(),
                 decreases close_watch@.len() - wi,
@@ -7758,6 +7841,8 @@ impl BufferPool {
                     self.workload.groups == old(self).workload.groups,
                     self.workload.owners == old(self).workload.owners,
                     self.workload.copies == old(self).workload.copies,
+                    self.topology.sessions == old(self).topology.sessions,
+                    self.paging.placing == old(self).paging.placing,
                     self.store.blocks@ == old(self).store.blocks@,
                     0 <= pj <= peers@.len(),
                 decreases peers@.len() - pj,
@@ -7788,6 +7873,7 @@ impl BufferPool {
             super::keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).topology.sessions == old(self).topology.sessions,
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
             final(self).workload.copies == old(self).workload.copies,
@@ -7834,6 +7920,7 @@ impl BufferPool {
                 self.handoffs.borrows == old(self).handoffs.borrows,
                 self.handoffs.imported_sources == old(self).handoffs.imported_sources,
                 self.paging.placing == old(self).paging.placing,
+                self.topology.sessions == old(self).topology.sessions,
                 0 <= j <= gone@.len(),
             decreases gone@.len() - j,
         {
@@ -8139,6 +8226,7 @@ impl BufferPool {
             final(self).workload.owners == old(self).workload.owners,
             super::borrows_preserved(*old(self), *final(self)),
             super::live_copies_preserved(*old(self), *final(self)),
+            super::closed_sessions_placing_clean(*old(self), *final(self)),
     {
         if let Some(pf) = self.handoffs.peer_follows.get(&key) {
             if self.handoffs.borrows.contains_key(&key)
@@ -8146,6 +8234,7 @@ impl BufferPool {
             {
                 proof {
                     super::lemma_preserved_refl(*self);
+                    super::lemma_closed_sessions_placing_clean_refl(*self);
                 }
                 return;
             }
@@ -8155,6 +8244,7 @@ impl BufferPool {
             None => {
                 proof {
                     super::lemma_reclaim_frame_preserves(*old(self), *self);
+                    super::lemma_reclaim_frame_closed_placing(*old(self), *self);
                 }
                 return;
             }
@@ -8162,6 +8252,7 @@ impl BufferPool {
         if !self.handoffs.borrows.contains_key(&key) {
             proof {
                 super::lemma_reclaim_frame_preserves(*old(self), *self);
+                super::lemma_reclaim_frame_closed_placing(*old(self), *self);
             }
             return;
         }
@@ -8175,6 +8266,7 @@ impl BufferPool {
                 });
                 proof {
                     super::lemma_reclaim_frame_preserves(*old(self), *self);
+                    super::lemma_reclaim_frame_closed_placing(*old(self), *self);
                 }
                 return;
             }
@@ -8205,6 +8297,7 @@ impl BufferPool {
             self.peer_follows_insert(key, pf);
             proof {
                 super::lemma_reclaim_frame_preserves(*old(self), *self);
+                super::lemma_reclaim_frame_closed_placing(*old(self), *self);
             }
             return;
         }
@@ -8254,6 +8347,7 @@ impl BufferPool {
                 self.workload.owners == old(self).workload.owners,
                 self.workload.copies == old(self).workload.copies,
                 self.paging.placing == old(self).paging.placing,
+                self.topology.sessions == old(self).topology.sessions,
                 super::keeps_outputs(*old(self), *self),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
@@ -8325,6 +8419,8 @@ impl BufferPool {
             super::lemma_borrows_extend_preserves(pre_ext, *self, key, extra_seq);
             super::lemma_borrows_preserved_trans(*old(self), pre_ext, *self);
             super::lemma_live_copies_preserved_trans(*old(self), pre_ext, *self);
+            assert(self.topology.sessions == old(self).topology.sessions);
+            assert(self.paging.placing == old(self).paging.placing);
         }
     }
 

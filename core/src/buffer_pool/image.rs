@@ -85,10 +85,15 @@ use super::{blocks_disjoint, free_blocks_wf};
 /// may still attach an owner, so a drained session bounds a newer session's growth again until it
 /// closes.
 ///
-/// Format 28 ([`TRANSFERS`]) states the lends transferred to their importing sessions
+/// Format 28 ([`REPOINT_SNAPSHOT`]) states the sessions supporting zero-copy `Completion::Repoint`
+/// (`Snapshot::repoint_sessions`) and out-of-band repoint flight ids (`LedgerSnapshot::repoints`).
+/// An older format leaves both out once no repoint flight or `Completion::Repoint` is pending
+/// (`Snapshot::express`).
+///
+/// Format 29 ([`TRANSFERS`]) states the lends transferred to their importing sessions
 /// (`Snapshot::transfers`), which no older format can state: a pool with a transfer standing
 /// writes no image of an older format until the transfer ends.
-pub const FORMATS: crate::storage::Versions = crate::storage::Versions::new(21, 28);
+pub const FORMATS: crate::storage::Versions = crate::storage::Versions::new(21, 29);
 
 /// The first image format that names every block by the pool's own number and states the pool's
 /// free block list ([`Snapshot::block_numbers`], [`Snapshot::free_blocks`]).
@@ -176,6 +181,10 @@ pub struct Snapshot {
     /// those formats reads the image.
     #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default, skip_serializing_if = "Option::is_none"))]
     pub(crate) admission_closed: Option<Vec<ClientId>>,
+    /// The sessions whose negotiated protocol supports zero-copy `Completion::Repoint`; `None` in
+    /// an image of a format before [`REPOINT_SNAPSHOT`].
+    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default, skip_serializing_if = "Option::is_none"))]
+    pub(crate) repoint_sessions: Option<Vec<ClientId>>,
     /// The lends transferred to their importing sessions, by the lender's name. `None` in an
     /// image of a format before [`TRANSFERS`], which has no such field: the field is then left out
     /// of the encoding, and a pool restored from it has no transfer ([`Snapshot::express`]). It is
@@ -269,6 +278,7 @@ pub(crate) ghost struct PoolState {
     pub(crate) unpublished: Map<UnpublishedKey, UnpublishedItem>,
     pub(crate) held_ends: Seq<HeldEnd>,
     pub(crate) admission_closed: Seq<ClientId>,
+    pub(crate) repoint_sessions: Seq<ClientId>,
 }
 
 /// The move ends an image's optional list states: none when the image's format has no such list.
@@ -490,6 +500,7 @@ impl Snapshot {
             unpublished: pairs_map(self.unpublished@),
             held_ends: held_ends_state(self.held_ends),
             admission_closed: closed_sessions(self.admission_closed),
+            repoint_sessions: closed_sessions(self.repoint_sessions),
         }
     }
 }
@@ -540,6 +551,7 @@ impl BufferPool {
             unpublished: self.paging.unpublished.map_view(),
             held_ends: self.paging.held_ends@,
             admission_closed: self.topology.admission_closed@,
+            repoint_sessions: self.topology.repoint_sessions@,
         }
     }
 
@@ -595,6 +607,7 @@ impl BufferPool {
         &&& self.paging.unpublished == other.paging.unpublished
         &&& self.paging.held_ends == other.paging.held_ends
         &&& self.topology.admission_closed@ == other.topology.admission_closed@
+        &&& self.topology.repoint_sessions@ == other.topology.repoint_sessions@
     }
 }
 
@@ -2570,6 +2583,7 @@ impl BufferPool {
             block_numbers: raw_block_numbers,
             free_blocks: raw_free_blocks,
             admission_closed: raw_admission_closed,
+            repoint_sessions: raw_repoint_sessions,
         } = snapshot;
 
         if raw_regions.len() > 255 {
@@ -2699,6 +2713,10 @@ impl BufferPool {
         let trial = pairs_into_map(raw_trial);
         let admission_closed: Vec<ClientId> = match raw_admission_closed {
             Some(closed) => closed,
+            None => Vec::new(),
+        };
+        let repoint_sessions: Vec<ClientId> = match raw_repoint_sessions {
+            Some(sessions) => sessions,
             None => Vec::new(),
         };
         let numbers = pairs_into_map(raw_numbers);
@@ -2897,6 +2915,7 @@ impl BufferPool {
                 trial,
                 issued,
                 admission_closed,
+                repoint_sessions,
             },
             workload: super::workload::Workload {
                 owners,
@@ -3382,6 +3401,7 @@ impl BufferPool {
             })
             .collect();
         let admission_closed = Some(self.topology.admission_closed.clone());
+        let repoint_sessions = Some(self.topology.repoint_sessions.clone());
 
         let mut unpublished: Vec<(UnpublishedKey, UnpublishedItem)> =
             Vec::with_capacity(self.paging.unpublished.len());
@@ -3505,6 +3525,7 @@ impl BufferPool {
             block_numbers: own_numbers.then(|| held.iter().map(|&(bid, _, _)| bid).collect()),
             free_blocks: own_numbers.then(|| self.store.free_blocks.clone()),
             admission_closed,
+            repoint_sessions,
             transfers: Some(transfers),
         })
     }
@@ -3547,9 +3568,13 @@ pub(crate) const HELD_ENDS: u32 = 25;
 /// (`Snapshot::admission_closed`).
 const CLOSED_ADMISSIONS: u32 = 27;
 
+/// The first image format that states zero-copy repoint sessions (`Snapshot::repoint_sessions`)
+/// and out-of-band repoint flight ids (`LedgerSnapshot::repoints`).
+const REPOINT_SNAPSHOT: u32 = 28;
+
 /// The first image format that states the lends transferred to their importing sessions
 /// (`Snapshot::transfers`).
-pub(crate) const TRANSFERS: u32 = 28;
+pub(crate) const TRANSFERS: u32 = 29;
 
 impl Snapshot {
     /// Makes this snapshot, which states the pool in the newest of [`FORMATS`], the snapshot of
@@ -3570,7 +3595,7 @@ impl Snapshot {
     /// before 25, a move end held back while a live copy reads the moved block
     /// (`Snapshot::held_ends`): the pool gives the end to its ledger once the copies that read
     /// the block ended, after which the pool can be stated. In a format before [`TRANSFERS`]
-    /// (28), a lend transferred to its importing session ([`BufferPool::transfer_lend`]): once
+    /// (29), a lend transferred to its importing session ([`BufferPool::transfer_lend`]): once
     /// the transfer ends, the pool can be stated.
     ///
     /// A format before [`CLOSED_ADMISSIONS`] leaves out the sessions whose admission is closed:
@@ -3602,6 +3627,22 @@ impl Snapshot {
             return Err(format!(
                 "a private block seal waits for a stamp, which an image of format {format} cannot \
                  state"
+            ));
+        }
+        if format < REPOINT_SNAPSHOT
+            && (self.ledgers.iter().any(|ledger| {
+                ledger
+                    .repoints
+                    .as_ref()
+                    .is_some_and(|repoints| !repoints.is_empty())
+            }) || self
+                .completions
+                .iter()
+                .any(|(_, _, completion)| matches!(completion, Completion::Repoint { .. })))
+        {
+            return Err(format!(
+                "a zero-copy page repoint is in flight or queued, which an image of format \
+                 {format} cannot state"
             ));
         }
         if format < HELD_ENDS
@@ -3670,6 +3711,12 @@ impl Snapshot {
         }
         if format < CLOSED_ADMISSIONS {
             self.admission_closed = None;
+        }
+        if format < REPOINT_SNAPSHOT {
+            for ledger in &mut self.ledgers {
+                ledger.repoints = None;
+            }
+            self.repoint_sessions = None;
         }
         Ok(())
     }
