@@ -2358,3 +2358,125 @@ fn replay_preparation_failure_preserves_align_step_and_wakes_union_peer() {
         assert!(next_peer.join().unwrap());
     });
 }
+
+#[test]
+fn want_bucket_and_first_replay_plan_only_the_requested_deferred_bucket() {
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let (runner, serving) = captured(background);
+        let buckets = runner.buckets();
+        assert!(
+            buckets.len() >= 2,
+            "test runner must hold at least 2 captured buckets"
+        );
+        let gen_num = serving.number();
+        let first_bucket = buckets[0].clone();
+        let second_bucket = buckets[1].clone();
+
+        // Install uninstantiated `MetaRecording` executables with `at_first_replay = true` on
+        // every bucket, mirroring `MediaRunner::capture_current`.
+        {
+            let meta = ops::Context::meta(None);
+            let _meta = meta.enter();
+            let mut state = runner.graphs.state.borrow_mut();
+            for bucket in &buckets {
+                let graph = state.graphs.get_mut(&(bucket.clone(), gen_num)).unwrap();
+                let recording = ops::capture(background, &mut || Ok(())).unwrap();
+                graph.executable = Some(super::capture::Executable::new(recording, Vec::new()));
+                graph.at_first_replay = true;
+                graph.wanted = false;
+            }
+        }
+
+        let device = platform::DeviceId(9_301);
+        runner.graphs.stamp(gen_num);
+
+        // Startup plans nothing while no `at_first_replay` bucket has been demanded yet.
+        assert!(
+            runner
+                .graphs
+                .plan_instantiate_on(device)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            runner
+                .graphs
+                .needs_first_replay_unconditional(&first_bucket, gen_num)
+        );
+        assert!(
+            runner
+                .graphs
+                .needs_first_replay_unconditional(&second_bucket, gen_num)
+        );
+
+        // Early demand on `first_bucket` (e.g. during `encode`) marks only that bucket wanted so
+        // `plan_instantiate_on` instantiates only the active request's shape and leaves all other
+        // admitted shapes untouched.
+        runner.graphs.want_bucket(&first_bucket);
+        let early_plans = runner.graphs.plan_instantiate_on(device).unwrap();
+        assert_eq!(early_plans.len(), 1);
+
+        let built: Vec<_> = early_plans
+            .into_iter()
+            .map(|plan| plan.execute(background).unwrap())
+            .collect();
+        runner.graphs.install_instantiated(built);
+
+        assert!(
+            !runner
+                .graphs
+                .needs_first_replay_unconditional(&first_bucket, gen_num),
+            "installed first-replay bucket must no longer report needs_first_replay"
+        );
+        assert!(
+            runner
+                .graphs
+                .needs_first_replay_unconditional(&second_bucket, gen_num),
+            "unrequested deferred buckets must stay uninstantiated"
+        );
+
+        // Single-bucket first-replay planning instantiates `second_bucket` directly when a request
+        // reaches step 0 without a prior `want_bucket`, and is idempotent afterwards.
+        let direct_plan = runner
+            .graphs
+            .plan_instantiate_bucket_on(&second_bucket, gen_num, device)
+            .unwrap()
+            .expect("uninstantiated at_first_replay bucket must produce a direct plan");
+        let direct_built = direct_plan.execute(background).unwrap();
+        runner.graphs.install_instantiated(vec![direct_built]);
+        assert!(
+            !runner
+                .graphs
+                .needs_first_replay_unconditional(&second_bucket, gen_num)
+        );
+        assert!(
+            runner
+                .graphs
+                .plan_instantiate_bucket_on(&second_bucket, gen_num, device)
+                .unwrap()
+                .is_none()
+        );
+
+        // A post-update renewal bump on an already-instantiated bucket must NOT re-trigger
+        // synchronous `needs_first_replay` (online renewal remains asynchronous via `renew-graphs`).
+        let previous = crate::profiling::graph_renewals();
+        {
+            let mut state = runner.graphs.state.borrow_mut();
+            let graph = state
+                .graphs
+                .get_mut(&(first_bucket.clone(), gen_num))
+                .unwrap();
+            graph
+                .executable
+                .as_mut()
+                .unwrap()
+                .set_renewed(Some(previous.saturating_sub(1)));
+        }
+        assert!(
+            !runner
+                .graphs
+                .needs_first_replay_unconditional(&first_bucket, gen_num),
+            "already-instantiated stale buckets must refresh asynchronously, not block step 0"
+        );
+    });
+}

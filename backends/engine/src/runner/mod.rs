@@ -581,6 +581,20 @@ pub trait Runner: Forward {
         0
     }
 
+    /// The `at_first_replay` bucket that `batch` is about to replay for the very first time and
+    /// whose executable has never been instantiated yet, if any.
+    ///
+    /// Called by the worker thread with its `&Background` capability right before `batch`'s turn
+    /// (before entering any `LaunchBarrier` or `GroupHold`), so lazy shape-per-bucket graphs
+    /// (such as media denoising graphs installed via `Graphs::install_at_first_replay`) finish
+    /// their one-time instantiation before step 0 without adding startup latency/VRAM or calling
+    /// the driver on the step path. Already-instantiated buckets (including post-update renewals)
+    /// return `None`.
+    fn first_replay_bucket(&self, batch: &ScheduleOutput) -> Option<Bucket> {
+        let _ = batch;
+        None
+    }
+
     /// The forward of the runner's shape under `options` over graphs that hold no device, and
     /// the device bytes the shape allocates beside its region: what a kernel generation of those
     /// options measures by a profile run of the forward ([`Graphs::profile_run`]) before anything

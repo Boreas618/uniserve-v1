@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use hlse_core::executor::Rank;
@@ -23,7 +23,7 @@ use crate::batch::{BatchOutput, ErrorCode, ScheduleOutput};
 use crate::profiling;
 use crate::runner::Runner;
 use crate::runner::buckets::Bucket;
-use crate::runner::graphs::Retargeted;
+use crate::runner::graphs::{InstantiatedGraph, Retargeted};
 use crate::storage::pool::{BlockCopy, NumericalFaultContext, PageTable};
 use platform::Background;
 
@@ -285,10 +285,12 @@ pub(super) struct Thread {
     /// ([`Thread::reserve_staging`], [`Thread::reserve_settle_staging`]) and entered on this
     /// worker thread for the duration of each turn.
     staging: HashMap<u64, Arc<platform::PinnedReservation>>,
-    /// For each runner, by its index, whether the executables its steps found stale are being
-    /// instantiated off this thread ([`Thread::catch_up`]): set when the plans leave, cleared
-    /// when the instantiated executables are installed.
-    renewing: HashMap<usize, Arc<AtomicBool>>,
+    /// For each runner, by its index, off-worker graph instantiation state shared with the
+    /// spawned `renew-graphs` thread ([`Thread::catch_up`], [`Thread::install_ready_renewals`]).
+    renewals: HashMap<usize, Arc<RenewalSlot>>,
+    /// Lock-free hint set whenever any runner's [`RenewalSlot`] holds freshly instantiated
+    /// executables waiting to be installed on the worker thread before the next turn.
+    renewals_ready: Arc<AtomicBool>,
     step_times: HashMap<(usize, usize, usize), Duration>,
     /// Moves `(sequence, from, to)` carried within the active 2-step pipeline window; populated
     /// only when `carry_moves` executes non-empty moves and read only on a cold `NumericalFault`.
@@ -303,6 +305,79 @@ pub(super) struct Thread {
     /// Ensures at most one full arena readback snapshot runs per worker epoch (avoiding duplicate
     /// dumps on the immediately pipelined follow-up batch).
     numerical_fault_diagnosed: bool,
+}
+
+/// Per-runner off-worker graph instantiation state shared between the worker thread and its
+/// spawned `renew-graphs` thread.
+///
+/// Completed executables are deposited here rather than queued through `Queue::submit` as a
+/// `Job::Control`, so installation never waits behind `queue_depth` already-queued batches or
+/// couples into the table-lane control counter. The worker drains ready executables in
+/// microseconds before every turn (behind a single `AtomicBool` hint on the hot path) and can
+/// await an in-flight renewal before a first-replay batch or during retirement.
+#[derive(Default)]
+struct RenewalState {
+    in_flight: bool,
+    ready: Vec<InstantiatedGraph>,
+}
+
+#[derive(Default)]
+struct RenewalSlot {
+    state: Mutex<RenewalState>,
+    done: Condvar,
+}
+
+impl RenewalSlot {
+    fn is_in_flight(&self) -> bool {
+        service::lock(&self.state).in_flight
+    }
+
+    fn begin(&self) -> bool {
+        let mut state = service::lock(&self.state);
+        if state.in_flight {
+            return false;
+        }
+        state.in_flight = true;
+        true
+    }
+
+    fn finish(&self, ready: Vec<InstantiatedGraph>, any_ready: &AtomicBool) {
+        let mut state = service::lock(&self.state);
+        if !ready.is_empty() {
+            state.ready.extend(ready);
+            any_ready.store(true, Ordering::Release);
+        }
+        state.in_flight = false;
+        self.done.notify_all();
+    }
+
+    fn drain_ready(&self) -> Vec<InstantiatedGraph> {
+        let mut state = service::lock(&self.state);
+        std::mem::take(&mut state.ready)
+    }
+
+    fn wait_and_drain(&self) -> Vec<InstantiatedGraph> {
+        let mut state = service::lock(&self.state);
+        while state.in_flight {
+            state = service::wait(&self.done, state);
+        }
+        std::mem::take(&mut state.ready)
+    }
+}
+
+/// Drop guard ensuring a spawned `renew-graphs` thread always clears `in_flight` and wakes any
+/// waiter even on an unexpected unwind.
+struct FinishRenewal {
+    slot: Arc<RenewalSlot>,
+    any_ready: Arc<AtomicBool>,
+    ready: Vec<InstantiatedGraph>,
+}
+
+impl Drop for FinishRenewal {
+    fn drop(&mut self) {
+        let ready = std::mem::take(&mut self.ready);
+        self.slot.finish(ready, &self.any_ready);
+    }
 }
 
 /// The moves carried out with one batch: their `Moved`, and the pending work over their copies'
@@ -445,7 +520,8 @@ impl Thread {
             runner_by_function,
             step_times: HashMap::new(),
             staging: HashMap::new(),
-            renewing: HashMap::new(),
+            renewals: HashMap::new(),
+            renewals_ready: Arc::new(AtomicBool::new(false)),
             recent_moves: Vec::new(),
             recent_state_copies: Vec::new(),
             pending_numerical_fault: None,
@@ -562,6 +638,10 @@ impl Thread {
                 job_range,
                 job.batch().map(|batch| batch.id.0),
             );
+            // Install any executables finished off-worker before starting the next turn so
+            // newly instantiated graphs take effect immediately instead of waiting behind
+            // `queue_depth` already-queued batches. Steady-state cost is one Acquire load.
+            self.install_ready_renewals();
             // A job that carves page-locked staging (a batch step, or a stamp/switch/rollback
             // that may settle rotated state rings via `Graphs::run_eager`) reserves its own
             // exclusive staging slab here before its turn and binds it to this worker thread for
@@ -585,6 +665,9 @@ impl Thread {
                 tracing::warn!(device = ?self.device, %error, "a job's staging was not reserved");
                 self.queue.complete(submission, Err(error));
                 continue;
+            }
+            if let Job::Execute { batch, .. } = &job {
+                self.prepare_first_replay(background, batch);
             }
             let staging = self.staging.get(&number).cloned();
             let _staging = staging.as_deref().map(platform::PinnedReservation::enter);
@@ -715,29 +798,98 @@ impl Thread {
         Ok(())
     }
 
+    /// Drains any executables finished by off-worker `renew-graphs` threads and installs them
+    /// into their owning runners in microseconds (zero CUDA calls).
+    fn install_ready_renewals(&mut self) {
+        if !self.renewals_ready.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        for (&index, slot) in &self.renewals {
+            let ready = slot.drain_ready();
+            if !ready.is_empty()
+                && let Some(runner) = self.runners.get(index)
+            {
+                runner.graphs().install_instantiated(ready);
+            }
+        }
+    }
+
+    /// Ensures an `install_at_first_replay` bucket that `batch` is about to replay for the very
+    /// first time has its executable installed before `self.turn` enters `LaunchBarrier` or
+    /// `GroupHold`.
+    ///
+    /// First awaits and installs any in-flight `renew-graphs` work for the owning runner (such as
+    /// background instantiation triggered early during `encode`); if the bucket is still
+    /// uninstantiated, instantiates just that single bucket with `background`. Already-instantiated
+    /// buckets (including post-update `graph_renewals` refreshes) and non-`at_first_replay`
+    /// runners return immediately without touching the driver.
+    fn prepare_first_replay(&mut self, background: &Background, batch: &ScheduleOutput) {
+        let Ok(index) = self.runner_of(&batch.function) else {
+            return;
+        };
+        let Some(bucket) = self.runners[index].first_replay_bucket(batch) else {
+            return;
+        };
+        if let Some(slot) = self.renewals.get(&index) {
+            let ready = slot.wait_and_drain();
+            if !ready.is_empty() {
+                self.runners[index].graphs().install_instantiated(ready);
+            }
+        }
+        if !self.runners[index]
+            .graphs()
+            .needs_first_replay(&bucket, batch.kernels)
+        {
+            return;
+        }
+        match self.runners[index]
+            .graphs()
+            .plan_instantiate_bucket(&bucket, batch.kernels)
+        {
+            Ok(Some(plan)) => match plan.execute(background) {
+                Ok(ready) => self.runners[index]
+                    .graphs()
+                    .install_instantiated(vec![ready]),
+                Err(error) => tracing::warn!(
+                    device = ?self.device,
+                    %bucket,
+                    %error,
+                    "a first-replay executable was not instantiated: its bucket stays eager"
+                ),
+            },
+            Ok(None) => {}
+            Err(error) => tracing::warn!(
+                device = ?self.device,
+                %bucket,
+                %error,
+                "a first-replay executable was not planned: its bucket stays eager"
+            ),
+        }
+    }
+
     /// The background work the runners' steps asked for, which a batch's turn cannot do.
     ///
-    /// - Executables a step found stale (it ran its bucket eagerly instead): their
+    /// - Executables a step found stale or pre-demanded ahead of first replay: their
     ///   instantiation is planned here, calling no driver; a thread of its own instantiates them
     ///   with a capability of its own, so no batch waits behind an instantiation (each takes 0.1
-    ///   to 0.6 s on GB200 while unmaps hold the driver's lock); and a control job of this queue
-    ///   installs them between two batches, in microseconds. A runner's renewal runs once at a
-    ///   time; its buckets stay eager until it is installed.
+    ///   to 0.6 s on GB200 while unmaps hold the driver's lock), and deposits them in the
+    ///   runner's [`RenewalSlot`] for immediate installation before the next turn. A runner's
+    ///   renewal runs once at a time; its buckets stay eager until installed.
     /// - A capture a step wanted ([`Runner::wants_warm`]): the runner captures it here with
     ///   `background`, as the runner is this thread's alone.
     ///
     /// The checks compare versions and call no driver. A failure leaves the step's eager path in
     /// place and is reported; the next step that wants the work asks for it again.
     fn catch_up(&mut self, background: &Background) {
+        self.install_ready_renewals();
         for index in 0..self.runners.len() {
+            let slot = Arc::clone(self.renewals.entry(index).or_default());
             let runner = &mut self.runners[index];
-            let renewing = Arc::clone(self.renewing.entry(index).or_default());
-            if runner.graphs().wants_instantiation() && !renewing.load(Ordering::Acquire) {
+            if runner.graphs().wants_instantiation() && !slot.is_in_flight() {
                 match runner.graphs().plan_instantiate() {
-                    Ok(plans) if !plans.is_empty() => {
-                        renewing.store(true, Ordering::Release);
-                        let renewer = Arc::clone(&renewing);
-                        let queue = Arc::clone(&self.queue);
+                    Ok(plans) if !plans.is_empty() && slot.begin() => {
+                        let renew_slot = Arc::clone(&slot);
+                        let any_ready = Arc::clone(&self.renewals_ready);
                         let device = self.device;
                         let admission =
                             crate::process::control::host::EpochContext::current().admission();
@@ -745,39 +897,26 @@ impl Thread {
                             std::thread::Builder::new().name("renew-graphs".into()),
                             admission,
                             move |background| {
-                                let ready = plans
-                                    .into_iter()
-                                    .filter_map(|plan| {
-                                        plan.execute(background)
-                                            .map_err(|error| {
-                                                tracing::warn!(
-                                                    ?device,
-                                                    %error,
-                                                    "a stale executable was not instantiated: \
-                                                     its bucket stays eager"
-                                                );
-                                            })
-                                            .ok()
-                                    })
-                                    .collect::<Vec<_>>();
-                                let installing = Arc::clone(&renewer);
-                                let submitted = queue.submit(Job::Control {
-                                    label: "installing renewed executables".into(),
-                                    operation: ControlOperation::Host(Box::new(move |runners| {
-                                        if let Some(runner) = runners.get(index) {
-                                            runner.graphs().install_instantiated(ready);
-                                        }
-                                        installing.store(false, Ordering::Release);
-                                        Ok(())
-                                    })),
-                                });
-                                if submitted.is_err() {
-                                    renewer.store(false, Ordering::Release);
+                                let mut finish = FinishRenewal {
+                                    slot: renew_slot,
+                                    any_ready,
+                                    ready: Vec::with_capacity(plans.len()),
+                                };
+                                for plan in plans {
+                                    match plan.execute(background) {
+                                        Ok(instantiated) => finish.ready.push(instantiated),
+                                        Err(error) => tracing::warn!(
+                                            ?device,
+                                            %error,
+                                            "a stale executable was not instantiated: \
+                                             its bucket stays eager"
+                                        ),
+                                    }
                                 }
                             },
                         );
                         if let Err(error) = started {
-                            renewing.store(false, Ordering::Release);
+                            slot.finish(Vec::new(), &self.renewals_ready);
                             tracing::warn!(
                                 device = ?self.device,
                                 %error,
@@ -869,10 +1008,15 @@ impl Thread {
             return;
         }
 
-        // Cancel and join the capture thread and clear every stashed graph from `readiness`
+        // Cancel and join the capture thread, wait for any in-flight `renew-graphs` thread to
+        // release its cloned template handles, and clear every stashed graph from `readiness`
         // before dropping the runners' serving graphs: `Worker` on the main thread also holds
         // `Arc<Readiness>`, so any stashed `CUgraph` left in it would outlive `retire()` and
         // block `ncclCommDestroy` waiting for its NCCL graph user-object callback.
+        let renewals = std::mem::take(&mut self.renewals);
+        for slot in renewals.values() {
+            drop(slot.wait_and_drain());
+        }
         readiness.shutdown();
         drop(stamp_lander);
         drop(copy_lander);
@@ -3710,5 +3854,52 @@ impl Drop for Thread {
         // meetings on panic/unwind so peer ranks waiting on barriers added after startup (e.g.
         // reshape/remodel) or in a meeting wake promptly.
         self.release_waiting_peers();
+    }
+}
+
+#[cfg(test)]
+mod renewal_tests {
+    use super::*;
+
+    #[test]
+    fn renewal_slot_deduplicates_wakes_waiters_and_recovers_from_unwind() {
+        let slot = Arc::new(RenewalSlot::default());
+        let any_ready = Arc::new(AtomicBool::new(false));
+
+        assert!(!slot.is_in_flight());
+        assert!(slot.begin());
+        assert!(slot.is_in_flight());
+        assert!(
+            !slot.begin(),
+            "concurrent renewal on the same runner must be deduplicated"
+        );
+
+        let waiter_slot = Arc::clone(&slot);
+        let waiter = std::thread::spawn(move || waiter_slot.wait_and_drain());
+
+        // Simulate a `renew-graphs` thread unwinding unexpectedly: `FinishRenewal::drop` must
+        // clear `in_flight` and wake the waiting worker thread.
+        let unwind_slot = Arc::clone(&slot);
+        let unwind_ready = Arc::clone(&any_ready);
+        let panicker = std::thread::spawn(move || {
+            let _guard = FinishRenewal {
+                slot: unwind_slot,
+                any_ready: unwind_ready,
+                ready: Vec::new(),
+            };
+            panic!("simulated renew-graphs unwind");
+        });
+        assert!(panicker.join().is_err());
+
+        let drained = waiter.join().expect("waiter must wake after unwind");
+        assert!(drained.is_empty());
+        assert!(!slot.is_in_flight());
+        assert!(!any_ready.load(Ordering::Acquire));
+        assert!(
+            slot.begin(),
+            "slot must accept a new renewal once cleared after unwind"
+        );
+        slot.finish(Vec::new(), &any_ready);
+        assert!(!slot.is_in_flight());
     }
 }

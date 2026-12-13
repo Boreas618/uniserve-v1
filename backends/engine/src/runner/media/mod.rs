@@ -399,6 +399,10 @@ impl MediaRunner {
                 row.request.0
             ))
         })?;
+        // Mark this request shape's captured `at_first_replay` buckets wanted on the earliest
+        // call (e.g. `encode`), so background instantiation overlaps pre-denoise calls instead of
+        // waiting until `denoise` step 0. Calls no driver.
+        self.want_captured_buckets(&media);
         // A block placed on other ranks of this worker group still has a placement entry here
         // (and non-computing ranks skip after buffer exchange in `call`). No placement entry means
         // no rank in the worker group runs `function` at all, so refuse explicitly rather than
@@ -435,6 +439,19 @@ impl MediaRunner {
         }
         self.slots.note_writes(function, row, &computing);
         Ok((media, computing))
+    }
+
+    /// Marks every ready `at_first_replay` captured bucket matching `media`'s shape as wanted so
+    /// the worker's background renewal thread instantiates it before the request reaches its
+    /// captured calls. Pure in-memory state update; calls no driver.
+    fn want_captured_buckets(&self, media: &Media) {
+        let serving = self.graphs.generation();
+        for function in self.captures.captured_functions() {
+            let bucket = media_bucket(function, media);
+            if self.captures.is_ready(&bucket, serving) {
+                self.graphs.want_bucket(&bucket);
+            }
+        }
     }
 
     fn encode_finished(
@@ -805,6 +822,26 @@ impl Runner for MediaRunner {
             .checked_next_multiple_of(ops::allocator::ALIGNMENT)
             .unwrap_or(u64::MAX);
         self.graphs.host_staging(staging).saturating_add(request)
+    }
+
+    fn first_replay_bucket(&self, batch: &ScheduleOutput) -> Option<Bucket> {
+        if !batch.shape.is_media() || self.stream.is_none() {
+            return None;
+        }
+        let [row] = batch.media.as_slice() else {
+            return None;
+        };
+        let media = row.record.as_ref()?;
+        if !self.captures.captures(&batch.function) {
+            return None;
+        }
+        let bucket = media_bucket(&batch.function, media);
+        if !self.captures.is_ready(&bucket, self.graphs.generation()) {
+            return None;
+        }
+        self.graphs
+            .needs_first_replay(&bucket, batch.kernels)
+            .then_some(bucket)
     }
 
     fn prepare_inputs(&mut self, batch: &ScheduleOutput, _tables: &PageTable) -> Result<Bucket> {

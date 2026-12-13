@@ -103,7 +103,9 @@ mod update;
 
 pub(crate) use self::barrier::{LaunchBarrier, LaunchPermit, StepExecution};
 pub(crate) use self::update::input_bound;
-pub(crate) use self::update::{BucketIds, PlanningRegion, RetargetPlan, Retargeted};
+pub(crate) use self::update::{
+    BucketIds, InstantiatedGraph, PlanningRegion, RetargetPlan, Retargeted,
+};
 use self::update::{
     Cuda, Prepared, Split, State, addresses, backend, bracket, check_prepared_copies, first_uses,
     needs_generation_capture, same_launches, shadowed, split_region, zero_state,
