@@ -32,10 +32,21 @@ impl Updater {
                 spec_held_proven(pre, self.spec_view()),
             decreases events@.len() - e,
         {
-            if let EngineEvent::Exit { launch, .. } = &events[e] {
-                let ghost before = self.spec_view();
-                self.prove_held(*launch);
-                proof { lemma_held_proven_trans(pre, before, self.spec_view()); }
+            match &events[e] {
+                EngineEvent::Exit { host, launch, .. } => {
+                    let ghost before = self.spec_view();
+                    self.settle_releasing_commit(host.as_str(), *launch, None);
+                    self.prove_held(*launch);
+                    proof { lemma_held_proven_trans(pre, before, self.spec_view()); }
+                }
+                EngineEvent::Report {
+                    host,
+                    launch,
+                    report: EngineReport::Committed { update },
+                } => {
+                    self.settle_releasing_commit(host.as_str(), *launch, Some(*update));
+                }
+                _ => {}
             }
             e = e + 1;
         }

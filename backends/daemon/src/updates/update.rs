@@ -364,6 +364,9 @@ fn report_to_core(report: &Report) -> Option<core::EngineReport> {
         Some(report::Kind::Shrunk(s)) => Some(core::EngineReport::Shrunk {
             host: s.host.clone(),
         }),
+        Some(report::Kind::Committed(c)) => {
+            Some(core::EngineReport::Committed { update: c.update })
+        }
         Some(report::Kind::Fault(f))
             if proto::process::FaultKind::try_from(f.kind)
                 == Ok(proto::process::FaultKind::Drain) =>

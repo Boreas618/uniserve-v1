@@ -2940,3 +2940,136 @@ fn generation_rollback_sets_untrusted_flag_from_failure_kind() {
         .collect();
     assert_eq!(flags, vec![false, false]);
 }
+
+#[test]
+fn generation_commit_tracks_releasing_commit_and_trial_observed_snapshot() {
+    let mut u = Updater::new();
+    adopt_serving(&mut u);
+    u.take(Input::Apply {
+        spec: gen_spec(),
+        now_ns: 10,
+    });
+    let _ = drain(&mut u);
+    u.take(Input::Events {
+        events: vec![
+            EngineEvent::Report {
+                host: "host-0".to_owned(),
+                launch: 4,
+                report: EngineReport::Prepared {
+                    generation: 2,
+                    uncompared: Vec::new(),
+                    update: 1,
+                },
+            },
+            EngineEvent::Report {
+                host: "host-1".to_owned(),
+                launch: 5,
+                report: EngineReport::Prepared {
+                    generation: 2,
+                    uncompared: Vec::new(),
+                    update: 1,
+                },
+            },
+        ],
+        now_ns: 20,
+    });
+    let _ = drain(&mut u);
+    u.take(Input::Events {
+        events: vec![
+            EngineEvent::Report {
+                host: "host-0".to_owned(),
+                launch: 4,
+                report: EngineReport::Switched {
+                    generation: 2,
+                    update: 1,
+                },
+            },
+            EngineEvent::Report {
+                host: "host-1".to_owned(),
+                launch: 5,
+                report: EngineReport::Switched {
+                    generation: 2,
+                    update: 1,
+                },
+            },
+        ],
+        now_ns: 30,
+    });
+    let _ = drain(&mut u);
+    assert!(!u.snapshot().unwrap().trial_observed);
+
+    u.take(Input::BeginTrial);
+    let _ = drain(&mut u);
+    assert!(u.snapshot().unwrap().trial_observed);
+
+    u.take(Input::Commit { now_ns: 50 });
+    let outputs = drain(&mut u);
+    let snap = ended_snapshot(&outputs).expect("generation commit ended");
+    assert!(snap.trial_observed);
+    assert_eq!(u.releasing_commit(), Some((1, Stage::Committed)));
+    assert!(!u.is_quiescent());
+
+    // First engine reports Committed; second still releasing.
+    u.take(Input::Events {
+        events: vec![EngineEvent::Report {
+            host: "host-0".to_owned(),
+            launch: 4,
+            report: EngineReport::Committed { update: 1 },
+        }],
+        now_ns: 60,
+    });
+    let _ = drain(&mut u);
+    assert_eq!(u.releasing_commit(), Some((1, Stage::Committed)));
+    assert!(!u.is_quiescent());
+
+    // Second engine exits -> releasing_commit clears and updater becomes quiescent.
+    u.take(Input::Events {
+        events: vec![EngineEvent::Exit {
+            host: "host-1".to_owned(),
+            launch: 5,
+            status: "exit 0".to_owned(),
+            reason: String::new(),
+        }],
+        now_ns: 70,
+    });
+    let _ = drain(&mut u);
+    assert_eq!(u.releasing_commit(), None);
+    assert!(u.is_quiescent());
+}
+
+#[test]
+fn epoch_rollback_emits_give_up_epochs_once_per_host() {
+    let mut u = Updater::new();
+    adopt_serving(&mut u);
+    epoch_to_trial(&mut u, epoch_spec(1, 2, WHOLE, false));
+
+    u.take(Input::Rollback {
+        failure: Failure::new(FailureKind::Decision, "operator".to_owned()),
+        now_ns: 100,
+    });
+    let outputs = drain(&mut u);
+    let give_ups: Vec<(u64, String, Vec<u64>)> = outputs
+        .into_iter()
+        .filter_map(|o| match o {
+            Output::GiveUpEpochs {
+                update,
+                host,
+                epochs,
+            } => Some((update, host, epochs)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(give_ups, vec![(1, "host-0".to_owned(), vec![2])]);
+
+    // Subsequent rollback input during Switching(back=true) emits no duplicate GiveUpEpochs.
+    u.take(Input::Rollback {
+        failure: Failure::new(FailureKind::Decision, "duplicate".to_owned()),
+        now_ns: 110,
+    });
+    let outputs = drain(&mut u);
+    assert!(
+        outputs
+            .iter()
+            .all(|o| !matches!(o, Output::GiveUpEpochs { .. }))
+    );
+}

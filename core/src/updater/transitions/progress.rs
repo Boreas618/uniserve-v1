@@ -524,10 +524,12 @@ impl Updater {
                 Some(u) => u.number,
                 None => 0,
             };
+            let mut releasing: Vec<(String, u64)> = Vec::new();
             let mut ni: usize = 0;
             while ni < nodes.len()
                 invariant
                     0 <= ni <= nodes@.len(),
+                    releasing@.len() == ni,
                     self.wf_core(),
                     self.ghost_step_prefix == old(self).ghost_step_prefix,
                     self.refused == old(self).refused,
@@ -540,12 +542,18 @@ impl Updater {
                     match &self.active.unwrap().form { ActiveForm::Generation => true, _ => false },
                 decreases nodes@.len() - ni,
             {
+                let host = clone_string(&nodes[ni].host);
+                let launch = nodes[ni].launch;
+                releasing.push((clone_string(&host), launch));
                 self.emit(Output::Command(Command {
-                    host: clone_string(&nodes[ni].host),
-                    launch: nodes[ni].launch,
+                    host,
+                    launch,
                     command: EngineCommand::Commit { update },
                 }));
                 ni = ni + 1;
+            }
+            if releasing.len() > 0 {
+                self.releasing_commit = Some((update, releasing));
             }
             self.finish_if_ended(now_ns);
             return;
