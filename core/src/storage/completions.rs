@@ -750,6 +750,31 @@ impl Completion {
                 push_blocks(record, blocks.as_slice());
             }
             Self::Followed {.. } => self.encode_followed(id, record),
+            Self::Repoint {.. } => self.encode_repoint(id, record),
+        }
+    }
+
+    /// Appends the record of a `Repoint` (variant 34): its identity, source page, existing target
+    /// page, and barrier stamps.
+    pub(super) fn encode_repoint(&self, id: RequestId, record: &mut Vec<u8>)
+        requires
+            spec_completion_wire_valid(*self),
+            matches!(*self, Self::Repoint {.. }),
+        ensures
+            final(record)@ =~= old(record)@ + spec_encode_completion(id, *self),
+    {
+        if let Self::Repoint { id: moved, page, to, after } = self {
+            push_u64_le(record, id.0);
+            let ghost base = record@;
+            record.push(34);
+            push_u64_le(record, *moved);
+            push_page(record, page);
+            push_page(record, to);
+            push_stamps(record, after);
+            proof {
+                assert(record@ =~= base + seq![34u8] + spec_u64_to_le_bytes(*moved)
+                    + spec_encode_page(*page) + spec_encode_page(*to) + spec_encode_stamps(after@));
+            }
         }
     }
 
@@ -1228,6 +1253,57 @@ impl Completion {
         Ok(comp)
     }
 
+    /// Decodes a `Repoint` (variant 34) after the record's identity and tag.
+    pub(super) fn decode_repoint(
+        Ghost(id): Ghost<RequestId>,
+        reader: &mut Reader<'_>,
+    ) -> (res: Result<Self, WireError>)
+        requires
+            old(reader).wf(),
+        ensures
+            final(reader).wf(),
+            final(reader).buf == old(reader).buf,
+            match res {
+                Ok(comp) => spec_completion_wire_valid(comp)
+                    && spec_u64_to_le_bytes(id.0) + seq![34u8] + old(reader).rem()
+                        =~= spec_encode_completion(id, comp) + final(reader).rem(),
+                Err(_) => true,
+            },
+    {
+        let ghost b0 = seq![34u8];
+        let ghost r0 = reader.rem();
+        let moved = reader.long()?;
+        let ghost r1 = reader.rem();
+        let ghost b1 = b0 + spec_u64_to_le_bytes(moved);
+        proof {
+            lemma_seq_step(b0, spec_u64_to_le_bytes(moved), r1, r0);
+        }
+        let page = reader.page()?;
+        let ghost r2 = reader.rem();
+        let ghost b2 = b1 + spec_encode_page(page);
+        proof {
+            lemma_seq_step(b1, spec_encode_page(page), r2, r1);
+        }
+        let to = reader.page()?;
+        let ghost r3 = reader.rem();
+        let ghost b3 = b2 + spec_encode_page(to);
+        proof {
+            lemma_seq_step(b2, spec_encode_page(to), r3, r2);
+        }
+        let after = reader.stamps()?;
+        let ghost r4 = reader.rem();
+        let ghost b4 = b3 + spec_encode_stamps(after@);
+        let comp = Self::Repoint { id: moved, page, to, after };
+        proof {
+            lemma_seq_step(b3, spec_encode_stamps(after@), r4, r3);
+            assert(b0 + r0 == b4 + r4);
+            assert(spec_encode_completion(id, comp) == spec_u64_to_le_bytes(id.0) + b4);
+            lemma_seq_step(spec_u64_to_le_bytes(id.0), b0, r0, b0 + r0);
+            lemma_seq_step(spec_u64_to_le_bytes(id.0), b4, r4, b4 + r4);
+        }
+        Ok(comp)
+    }
+
     pub(super) fn decode_shortage(
         Ghost(id): Ghost<RequestId>,
         reader: &mut Reader<'_>,
@@ -1441,11 +1517,13 @@ impl Completion {
             Self::decode_upcall_arena(Ghost(id), &mut reader)?
         } else if tag == 33 {
             Self::decode_followed(Ghost(id), &mut reader)?
+        } else if tag == 34 {
+            Self::decode_repoint(Ghost(id), &mut reader)?
         } else {
             return Err(wire_err_u8(
                 "completion variant ",
                 tag,
-                " is of no version this build speaks (23)",
+                " is of no version this build speaks (25)",
             ));
         };
         reader.end()?;

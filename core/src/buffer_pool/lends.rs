@@ -5181,7 +5181,7 @@ impl BufferPool {
         let cached = match found_cache {
             Some(cidx0) => {
                 self.store.cache.val_at(cidx0).class != class
-                    || self.store.entry_copy_in_at(cidx0, region).is_some()
+                    || self.entry_has_copy_for(client, cidx0, region, bid)
             }
             None => false,
         };

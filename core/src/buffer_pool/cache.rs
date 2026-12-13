@@ -1638,6 +1638,325 @@ impl BufferPool {
         false
     }
 
+    /// Whether `self.store.cache[cidx]` already holds another device copy (`ob != block`) whose
+    /// pages all reside in shared immutable arena `dst`, is not in a closed region, matches
+    /// `block`'s representation (`encoding`), covers `block`'s validity (`valid`), and satisfies
+    /// visibility: when `client` is `Some(c)`, visible to session `c`; when `client` is `None`,
+    /// a permanent non-trial copy (`maker.is_none()`).
+    pub(crate) fn entry_has_published_copy_in_arena(
+        &self,
+        client: Option<ClientId>,
+        cidx: usize,
+        dst: u8,
+        block: BlockId,
+    ) -> bool
+        requires
+            self.inv(),
+            cidx < self.store.cache.keys_spec().len(),
+    {
+        if block >= self.store.blocks.len() || self.store.blocks[block].is_none() {
+            return false;
+        }
+        let wanted_enc = self.store.encoding(block);
+        let wanted_valid = self.store.valid(block);
+        let entry = self.store.cache.val_at(cidx);
+        let mut i: usize = 0;
+        while i < entry.device.len()
+            invariant
+                self.inv(),
+                cidx < self.store.cache.keys_spec().len(),
+                *entry == self.store.cache.vals_spec()[cidx as int],
+                0 <= i <= entry.device@.len(),
+            decreases entry.device@.len() - i,
+        {
+            let (ob, ob_maker) = entry.device[i];
+            if ob != block {
+                let visible = match client {
+                    Some(c) => self.topology.visible(ob_maker, c),
+                    None => ob_maker.is_none(),
+                };
+                if visible
+                    && self.block_all_pages_in_arena(ob, dst)
+                    && !self.block_in_closed_region(ob)
+                {
+                    let held_enc = self.store.encoding(ob);
+                    if bytes32_eq(&held_enc.0, &wanted_enc.0)
+                        && bytes32_eq(&held_enc.1, &wanted_enc.1)
+                        && self.store.valid(ob).covers(wanted_valid)
+                    {
+                        return true;
+                    }
+                }
+            }
+            i = i + 1;
+        }
+        false
+    }
+
+    /// Whether `self.store.cache[cidx]` already holds a device copy covering `(client, region,
+    /// block)`: either a copy in `region` itself (preserving [`cache_entries_wf`] per-region
+    /// uniqueness), or—when `region` is an epoch-private dual mutable arena (`kv_rw`) paired with
+    /// shared `kv_ro`—an already-published visible copy in `kv_ro` with matching representation
+    /// and covering validity.
+    pub(crate) fn entry_has_copy_for(
+        &self,
+        client: ClientId,
+        cidx: usize,
+        region: u8,
+        block: BlockId,
+    ) -> (res: bool)
+        requires
+            self.inv(),
+            cidx < self.store.cache.keys_spec().len(),
+        ensures
+            !res ==> forall|d: int|
+                0 <= d < self.store.cache.vals_spec()[cidx as int].device@.len()
+                    ==> self.store.region_spec((#[trigger] self.store.cache.vals_spec()[cidx as int].device@[d]).0) != region,
+    {
+        if self.store.entry_copy_in_at(cidx, region).is_some() {
+            return true;
+        }
+        if let Some(dst) = self.immutable_region_for(region) {
+            if self.store.paged(block)
+                && self.entry_has_published_copy_in_arena(Some(client), cidx, dst, block)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Checks whether `dst_paged` has the same page count and per-page byte sizes as `src_paged`,
+    /// with distinct places and no in-flight move on any destination page, returning the
+    /// destination pages.
+    fn repoint_dest_pages(
+        &self,
+        src_paged: &super::pages::PageTable,
+        dst_paged: &super::pages::PageTable,
+    ) -> (res: Option<Vec<crate::storage::Page>>)
+        requires
+            self.inv(),
+            src_paged.pages@.len() > 0,
+        ensures
+            match res {
+                Some(dest) => dest@.len() > 0,
+                None => true,
+            },
+    {
+        if dst_paged.pages.len() != src_paged.pages.len() {
+            return None;
+        }
+        let dst_fallback: super::LedgerId = (dst_paged.ledger, dst_paged.tag);
+        let mut dest_pages: Vec<crate::storage::Page> = Vec::with_capacity(dst_paged.pages.len());
+        let mut k: usize = 0;
+        while k < dst_paged.pages.len()
+            invariant
+                self.inv(),
+                0 <= k <= dst_paged.pages@.len(),
+                dst_paged.pages@.len() == src_paged.pages@.len(),
+                src_paged.pages@.len() > 0,
+                dest_pages@.len() == k,
+            decreases dst_paged.pages@.len() - k,
+        {
+            match (src_paged.pages[k], dst_paged.pages[k]) {
+                (
+                    crate::storage::Location::Page(p),
+                    crate::storage::Location::Page(q),
+                ) if p.bytes == q.bytes
+                    && (p.arena != q.arena || p.offset != q.offset) =>
+                {
+                    let q_ledger: super::LedgerId = if q.arena <= 255 {
+                        match self.arena_ledger(q.arena as u8) {
+                            Some(lidx) => *self.paging.ledgers.key_at(lidx),
+                            None => dst_fallback,
+                        }
+                    } else {
+                        dst_fallback
+                    };
+                    let q_moving = match self.paging.ledger_find(q_ledger) {
+                        Some(lidx) => {
+                            proof {
+                                self.paging.ledgers.lemma_map_view_at(lidx as int);
+                            }
+                            self.paging.ledgers.val_at(lidx).has_flight_from(q)
+                        }
+                        None => true,
+                    };
+                    if q_moving {
+                        return None;
+                    }
+                    dest_pages.push(q);
+                }
+                _ => return None,
+            }
+            k = k + 1;
+        }
+        Some(dest_pages)
+    }
+
+    /// Finds an already-cached device copy (`existing != block`) in `self.store.cache[cidx]`
+    /// suitable for zero-copy page-table repointing of paged `block` on `queue`: visible to
+    /// `queue.0`, residing in `region` or its shared immutable partner `kv_ro`, not on host or in
+    /// a closed/foreign dual-mutable region, matching `block`'s representation and covering its
+    /// validity, with matching page count and byte sizes, not isolated from `queue`, and with no
+    /// in-flight move on any destination page.
+    pub(crate) fn entry_repoint_target(
+        &self,
+        queue: QueueId,
+        cidx: usize,
+        region: u8,
+        block: BlockId,
+    ) -> (res: Option<(BlockId, Vec<crate::storage::Page>)>)
+        requires
+            self.inv(),
+            cidx < self.store.cache.keys_spec().len(),
+        ensures
+            match res {
+                Some((existing, dest)) => {
+                    &&& existing != block
+                    &&& (existing as int) < self.store.blocks@.len()
+                    &&& self.store.blocks@[existing as int].is_some()
+                    &&& !self.on_host_spec(existing)
+                    &&& seq_sum(self.store.cache.vals_spec(), f_entry_device_refs(existing)) == 1
+                    &&& block_seen_map(
+                        self.store.cache.map_view(),
+                        self.topology.sessions.map_view(),
+                        existing,
+                        queue.0,
+                    )
+                    &&& dest@.len() > 0
+                }
+                None => true,
+            },
+    {
+        if block >= self.store.blocks.len() {
+            return None;
+        }
+        let Some(src_blk) = &self.store.blocks[block] else {
+            return None;
+        };
+        if src_blk.runs.len() > 0 {
+            return None;
+        }
+        let Some(src_paged) = &src_blk.paged else {
+            return None;
+        };
+        if src_paged.pages.len() == 0 {
+            return None;
+        }
+        let client = queue.0;
+        let wanted_enc = self.store.encoding(block);
+        let wanted_valid = self.store.valid(block);
+        let immutable_dst = self.immutable_region_for(region);
+        proof {
+            self.store.cache.lemma_wf_lens();
+        }
+        let entry = self.store.cache.val_at(cidx);
+        let mut i: usize = 0;
+        while i < entry.device.len()
+            invariant
+                self.inv(),
+                client == queue.0,
+                cidx < self.store.cache.keys_spec().len(),
+                cidx < self.store.cache.vals_spec().len(),
+                *entry == self.store.cache.vals_spec()[cidx as int],
+                (block as int) < self.store.blocks@.len(),
+                self.store.blocks@[block as int].is_some(),
+                *src_blk == self.store.blocks@[block as int].unwrap(),
+                src_blk.paged == Some(*src_paged),
+                src_paged.pages@.len() > 0,
+                0 <= i <= entry.device@.len(),
+            decreases entry.device@.len() - i,
+        {
+            let (ob, ob_maker) = entry.device[i];
+            if ob != block
+                && self.topology.visible(ob_maker, client)
+                && !self.lies_on_host(ob)
+                && !self.block_in_closed_region(ob)
+                && !self.block_in_foreign_dual_mutable(client, ob)
+                && !self.moved_elsewhere(queue, ob)
+            {
+                let in_target_arena = self.store.region(ob) == region
+                    || match immutable_dst {
+                        Some(dst) => self.block_all_pages_in_arena(ob, dst),
+                        None => false,
+                    };
+                let held_enc = self.store.encoding(ob);
+                if in_target_arena
+                    && bytes32_eq(&held_enc.0, &wanted_enc.0)
+                    && bytes32_eq(&held_enc.1, &wanted_enc.1)
+                    && self.store.valid(ob).covers(wanted_valid)
+                    && ob < self.store.blocks.len()
+                {
+                    if let Some(dst_blk) = &self.store.blocks[ob] {
+                        if let Some(dst_paged) = &dst_blk.paged {
+                            if let Some(dest_pages) = self.repoint_dest_pages(src_paged, dst_paged) {
+                                proof {
+                                    self.store.cache.lemma_wf_lens();
+                                    lemma_seq_sum_at(entry.device@, i as int, f_device_refs(ob));
+                                    lemma_seq_sum_at(
+                                        self.store.cache.vals_spec(),
+                                        cidx as int,
+                                        f_entry_refs(ob),
+                                    );
+                                    lemma_seq_sum_at(
+                                        self.store.cache.vals_spec(),
+                                        cidx as int,
+                                        f_entry_device_refs(ob),
+                                    );
+                                    assert(block_roles_ok_fields(
+                                        self.store.cache.vals_spec(),
+                                        self.workload.owners.vals_spec(),
+                                        self.workload.groups.vals_spec(),
+                                        self.store.holds.vals_spec(),
+                                        self.workload.copies.vals_spec(),
+                                        self.handoffs.imported_sources.vals_spec(),
+                                        self._ghost_held@,
+                                        self._ghost_priv@,
+                                        self._ghost_commit@,
+                                        ob,
+                                    ));
+                                    self.lemma_held_is_live(ob);
+                                    assert forall|kk: Key, d: int|
+                                        self.store.cache.map_view().dom().contains(kk)
+                                            && 0 <= d < self.store.cache.map_view()[kk].device@.len()
+                                            && (#[trigger] self.store.cache.map_view()[kk].device@[d]).0 == ob
+                                        implies spec_visible_client(
+                                            self.topology.sessions.map_view(),
+                                            self.store.cache.map_view()[kk].device@[d].1,
+                                            queue.0,
+                                        )
+                                    by {
+                                        let c2 = choose|c: int|
+                                            0 <= c < self.store.cache.keys_spec().len()
+                                                && self.store.cache.keys_spec()[c] == kk;
+                                        self.store.cache.lemma_map_view_at(c2);
+                                        lemma_device_copy_unique(
+                                            self.store.cache.vals_spec(),
+                                            ob,
+                                            cidx as int,
+                                            i as int,
+                                            c2,
+                                            d,
+                                        );
+                                        assert(c2 == cidx as int && d == i as int);
+                                        assert(self.store.cache.map_view()[kk] == self.store.cache.vals_spec()[cidx as int]);
+                                        assert(self.store.cache.vals_spec()[cidx as int].device@[i as int] == (ob, ob_maker));
+                                        assert(self.store.cache.map_view()[kk].device@[d].1 == ob_maker);
+                                        assert(client == queue.0);
+                                    };
+                                }
+                                return Some((ob, dest_pages));
+                            }
+                        }
+                    }
+                }
+            }
+            i = i + 1;
+        }
+        None
+    }
+
     /// The device copy of a key that a group of a session may use.
     pub(crate) fn usable(
         &self,

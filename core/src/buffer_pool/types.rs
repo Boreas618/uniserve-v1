@@ -507,6 +507,15 @@ impl Validity {
         }
     }
 
+    /// Whether this validity covers every memory covered by `other`.
+    pub(crate) fn covers(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Everywhere, _) => true,
+            (Self::In(_), Self::Everywhere) => false,
+            (Self::In(a), Self::In(b)) => a.holds(b),
+        }
+    }
+
     /// The memories of `memories` the content is not valid in.
     pub(crate) fn lacking(self, memories: Memories) -> (res: Memories)
         ensures

@@ -603,6 +603,13 @@ pub open spec fn spec_encode_completion(id: RequestId, comp: Completion) -> Seq<
                 + spec_encode_location(to)
                 + spec_encode_stamps(after@)
         }
+        Completion::Repoint { id, page, to, after } => {
+            seq![34u8]
+                + spec_u64_to_le_bytes(id)
+                + spec_encode_page(page)
+                + spec_encode_page(to)
+                + spec_encode_stamps(after@)
+        }
         Completion::Freed { pages } => seq![25u8] + spec_encode_pages(pages@),
         Completion::Shortage { owner, rollback_pages } => {
             seq![26u8] + spec_encode_opt_owner(owner) + spec_encode_pages(rollback_pages@)
@@ -737,7 +744,9 @@ pub open spec fn spec_completion_wire_valid(comp: Completion) -> bool {
             &&& blocks@.len() <= u32::MAX
             &&& forall|i: int| 0 <= i < blocks@.len() ==> (#[trigger] blocks@[i]).2@.len() <= u32::MAX
         }
-        Completion::Move { after, .. } => spec_valid_stamps(after@),
+        Completion::Move { after, .. } | Completion::Repoint { after, .. } => {
+            spec_valid_stamps(after@)
+        }
         Completion::Owners { runs } => runs@.len() <= u32::MAX,
     }
 }
