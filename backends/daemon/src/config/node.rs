@@ -9,7 +9,7 @@
 //! anywhere but on its own machine.
 //!
 //! A node is the entry it is started as (`hlse serve --node <entry>`), or else the one entry
-//! that resolves to an address of its own ([`Interfaces`]). Several entries can resolve to one
+//! that resolves to an address of its own ([`LocalAddresses`]). Several entries can resolve to one
 //! machine's addresses, as when two nodes of a deployment share a machine: such a node is started
 //! as its entry.
 
@@ -20,11 +20,11 @@ use anyhow::Context as _;
 /// This host's own addresses: those its network interfaces hold, and the loopback range, which is
 /// every host's own.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Interfaces {
+pub struct LocalAddresses {
     addresses: Vec<IpAddr>,
 }
 
-impl Interfaces {
+impl LocalAddresses {
     /// The addresses `addresses` names, as a host holds them.
     pub fn new(addresses: Vec<IpAddr>) -> Self {
         Self { addresses }
@@ -72,7 +72,7 @@ pub fn find(
     hosts: &[String],
     stated: Option<&str>,
     resolve: impl Fn(&str) -> Vec<IpAddr>,
-    interfaces: &Interfaces,
+    interfaces: &LocalAddresses,
 ) -> anyhow::Result<String> {
     if let Some(stated) = stated {
         anyhow::ensure!(
@@ -136,7 +136,7 @@ fn described(resolved: &[(&String, Vec<IpAddr>)]) -> String {
 pub fn address(
     entry: &str,
     resolved: &[IpAddr],
-    interfaces: &Interfaces,
+    interfaces: &LocalAddresses,
 ) -> anyhow::Result<IpAddr> {
     let candidates = || {
         resolved
@@ -178,8 +178,8 @@ mod tests {
         entries.iter().map(|entry| (*entry).to_owned()).collect()
     }
 
-    fn interfaces(addresses: &[&str]) -> Interfaces {
-        Interfaces::new(
+    fn interfaces(addresses: &[&str]) -> LocalAddresses {
+        LocalAddresses::new(
             addresses
                 .iter()
                 .map(|address| address.parse().unwrap())
@@ -272,7 +272,7 @@ mod tests {
     /// This host holds the loopback addresses and those its interfaces list.
     #[test]
     fn this_host_holds_its_loopback_addresses() {
-        let interfaces = Interfaces::of_host().unwrap();
+        let interfaces = LocalAddresses::of_host().unwrap();
         assert!(interfaces.holds("127.0.0.1".parse().unwrap()));
         assert!(interfaces.holds("127.0.0.2".parse().unwrap()));
         assert!(!interfaces.holds("192.0.2.1".parse().unwrap()));

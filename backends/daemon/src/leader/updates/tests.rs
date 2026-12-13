@@ -306,7 +306,7 @@ fn changed(leader: &Leader, change: impl FnOnce(&mut Config)) -> Config {
 }
 
 async fn apply(leader: &Leader, target: Config) -> Result<Convergence, UpdateError> {
-    let stated = Stated::from_paths(Vec::new());
+    let stated = ExplicitKeys::from_paths(Vec::new());
     let checkpoints = Checkpoints::default();
     Box::pin(leader.apply(target, stated, &checkpoints, false, 2, 2)).await
 }

@@ -7,7 +7,7 @@
 //!
 //! Detached from any worker CUDA context and never persisted to disk, this state survives:
 //! - transparent engine migrations (drains, handoffs, losses, failed transfers),
-//! - daemon in-place `exec` upgrades (carrying [`RecoveryCursor`] inside [`Continuity`]),
+//! - daemon in-place `exec` upgrades (carrying [`RecoveryCursor`] inside [`RequestCheckpoint`]),
 //! - untrusted trial generation/epoch rollbacks (cleanly terminating only streams that already
 //!   emitted untrusted tokens on the rolled-back engine epoch, while leaving unrelated epochs
 //!   and streams with no untrusted emitted tokens uninterrupted), and
@@ -63,7 +63,7 @@ impl TrialScope {
 }
 
 /// Lightweight per-request untrusted-token state embedded inside [`Wal`] and serialized across
-/// daemon `exec` upgrades inside [`Continuity`].
+/// daemon `exec` upgrades inside [`RequestCheckpoint`].
 ///
 /// Tracks only the highest engine epoch that has emitted a token to the consumer stream, whether
 /// any token was emitted while an uncommitted trial was active on an epoch, and any terminal
@@ -1026,7 +1026,7 @@ impl Migrator {
         stream: Option<EventStream>,
         consumed: u64,
         record: Option<Request>,
-        continuity: &Continuity,
+        continuity: &RequestCheckpoint,
     ) -> Result<RequestEvents, SubmitError> {
         let num_computed_tokens = record
             .as_ref()
@@ -1213,7 +1213,7 @@ fn reach_cache(cache: &mut CachePolicy, provenance: Option<CacheResume>, num_com
 #[derive(Clone)]
 struct Migration {
     /// The migratable event as the engine stated it, which a handoff carries
-    /// ([`Continuity::migratable`]).
+    /// ([`RequestCheckpoint::migratable`]).
     event: Event,
     cause: MigrationCause,
     /// The KV a prefill replica lent at a handoff, which the continuation
@@ -1249,7 +1249,7 @@ impl Migration {
 /// migration, consumer progress, migration count, and authoritative [`RecoveryCursor`]. Every
 /// field defaults to what an image that wrote none of them meant.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Continuity {
+pub(crate) struct RequestCheckpoint {
     /// The migratable event the request left its engine with, prost-encoded (`wire::Event`),
     /// while its continuation is not submitted: the next image submits it, and takes no engine
     /// stream over, the engine having ended the request.
@@ -1284,7 +1284,7 @@ pub(crate) struct Continuity {
     pub(crate) recovery: Option<RecoveryCursor>,
 }
 
-impl Continuity {
+impl RequestCheckpoint {
     /// The migration the handoff carries.
     ///
     /// # Errors
@@ -2333,7 +2333,7 @@ impl RequestEvents {
             consumed: self.stream.as_ref().map_or(0, EventStream::consumed),
             record,
             ended: false,
-            continuity: Continuity {
+            continuity: RequestCheckpoint {
                 migratable,
                 epoch: self.pending.as_ref().map_or(0, |migration| migration.epoch),
                 scheduled: Some(self.scheduled),

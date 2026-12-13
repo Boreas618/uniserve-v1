@@ -807,7 +807,7 @@ impl LeaderService {
                             }
                         }
                     } else {
-                        let _ = reply.send(SwitchoverOutcome::Refused(format!(
+                        let _ = reply.send(SwitchoverDecision::Refused(format!(
                             "target node {target} disconnected before switchover state was sent"
                         )));
                         continue;
@@ -1083,7 +1083,7 @@ impl LeaderService {
                 done: None,
                 finished: false,
             });
-            let _ = tx.send(SwitchoverOutcome::Taken {
+            let _ = tx.send(SwitchoverDecision::Taken {
                 requests: reply.requests,
                 process: reply.process,
                 join: (!reply.join.is_empty()).then_some(reply.join),
@@ -1094,7 +1094,7 @@ impl LeaderService {
             } else {
                 reply.error
             };
-            let _ = tx.send(SwitchoverOutcome::Refused(reason));
+            let _ = tx.send(SwitchoverDecision::Refused(reason));
         }
     }
 
@@ -1140,7 +1140,7 @@ impl LeaderService {
                 "target node {target} restarted as a member without taking switchover revision {revision}"
             ),
         };
-        let _ = reply.send(SwitchoverOutcome::Refused(reason));
+        let _ = reply.send(SwitchoverDecision::Refused(reason));
     }
 
     fn switchover_deadline(&self) -> Option<std::time::Duration> {

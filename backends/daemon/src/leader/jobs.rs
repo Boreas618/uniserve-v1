@@ -39,7 +39,7 @@ use tracing::{info, warn};
 
 use super::Leader;
 use super::replica::Replica;
-use super::wal::{Continuity, RequestEvents};
+use super::wal::{RequestCheckpoint, RequestEvents};
 
 /// Where a running job's driver stopped its request's event stream for an exec, as a change
 /// stream's resume token (MongoDB's `resumeToken`) names where a consumer goes on: the engine
@@ -53,7 +53,7 @@ pub(crate) struct ResumeToken {
     pub(crate) record: Option<Vec<u8>>,
     /// What the request's events carry across the exec beside its stream and record.
     #[serde(default)]
-    pub(crate) continuity: Continuity,
+    pub(crate) continuity: RequestCheckpoint,
 }
 
 /// A job as an exec hands it to the next image, as a save hands a suspended domain's state to

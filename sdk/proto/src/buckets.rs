@@ -9,7 +9,7 @@
 
 /// The bounds a captured graph buckets put on a batch.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct Tiers {
+pub struct BucketBounds {
     /// The largest decode batch, in rows.
     pub rows: Option<u32>,
     /// The largest batch, in tokens: a decode bucket contributes its rows (one
@@ -26,8 +26,8 @@ pub struct Tiers {
 /// worker's own buckets bound the batch and there is no stated figure to
 /// hold a policy's limits against.
 #[must_use]
-pub fn largest_tier(decode_batch_sizes: &[u32], prefill_token_sizes: &[u32]) -> Tiers {
-    Tiers {
+pub fn largest_tier(decode_batch_sizes: &[u32], prefill_token_sizes: &[u32]) -> BucketBounds {
+    BucketBounds {
         rows: decode_batch_sizes.iter().copied().max(),
         tokens: decode_batch_sizes
             .iter()
@@ -39,20 +39,20 @@ pub fn largest_tier(decode_batch_sizes: &[u32], prefill_token_sizes: &[u32]) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{Tiers, largest_tier};
+    use super::{BucketBounds, largest_tier};
 
     #[test]
     fn the_tiers_are_the_largest_of_each_kind_of_graph() {
         assert_eq!(
             largest_tier(&[1, 2, 4, 8], &[512, 2048]),
-            Tiers {
+            BucketBounds {
                 rows: Some(8),
                 tokens: Some(2048),
             }
         );
         assert_eq!(
             largest_tier(&[1, 2, 4, 8], &[]),
-            Tiers {
+            BucketBounds {
                 rows: Some(8),
                 tokens: Some(8),
             },
@@ -60,12 +60,12 @@ mod tests {
         );
         assert_eq!(
             largest_tier(&[], &[512]),
-            Tiers {
+            BucketBounds {
                 rows: None,
                 tokens: Some(512),
             },
             "a prefill graph states no decode batch"
         );
-        assert_eq!(largest_tier(&[], &[]), Tiers::default());
+        assert_eq!(largest_tier(&[], &[]), BucketBounds::default());
     }
 }

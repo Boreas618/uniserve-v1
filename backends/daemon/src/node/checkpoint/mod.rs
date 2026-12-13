@@ -19,7 +19,7 @@ use service::{Checkpointable as _, FdTable};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use crate::config::{AdminConfig, Config, Stated};
+use crate::config::{AdminConfig, Config, ExplicitKeys};
 use crate::connections::listener::{Listener, ListenerSnapshot};
 use crate::connections::ready::Ready;
 use crate::connections::{ConnectionManager, ConnectionsSnapshot};
@@ -179,7 +179,7 @@ pub(crate) struct ExecContext {
     pub(crate) fds: FdTable,
     pub(crate) leader: Arc<Leader>,
     pub(crate) daemon: Arc<Mutex<Option<Daemon>>>,
-    pub(crate) stated: Stated,
+    pub(crate) stated: ExplicitKeys,
 }
 
 /// Everything a member's successor restored from its predecessor's boundary, ready to continue
@@ -705,7 +705,7 @@ impl Drop for JobsPaused {
 /// state crosses: everything handed over is given back to this daemon when the successor does
 /// not serve, in the reverse order it was taken: the storage server, the engines' control
 /// connections and the daemon's service (whose thread goes on from its handoff), then the
-/// connections ([`crate::connections::Held`]), the paused responses (which go on in this
+/// connections ([`crate::connections::FrozenConnections`]), the paused responses (which go on in this
 /// daemon), accept driving, the listeners' intake, and the leader's admissions; so a succession
 /// that does not happen leaves every engine supervised and every client served.
 ///
@@ -1944,7 +1944,7 @@ async fn restore(
     // taken over.
     let network = predecessor.require(bind_network(&supervision.service, &config));
     config.service.server.api_key = api_key;
-    let stated = Stated::from_paths(stated);
+    let stated = ExplicitKeys::from_paths(stated);
     let window = supervision::VersionWindow::new();
     let RestoredSupervision {
         service,

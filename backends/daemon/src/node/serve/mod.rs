@@ -22,7 +22,7 @@ use super::bridge::{Bridge, service_unavailable};
 use super::checkpoint::{self, Change, ExecContext, Next, StreamSnapshot, Submitted};
 use super::responses::ActiveStreams;
 use super::status::{self, NodeState};
-use crate::config::{AdminConfig, Config, ServerConfig, Stated};
+use crate::config::{AdminConfig, Config, ExplicitKeys, ServerConfig};
 use crate::connections::command;
 use crate::connections::listener::{Listener, ListenerSnapshot};
 use crate::connections::ready::{Ready, create_instance};
@@ -33,7 +33,7 @@ use crate::observation::format;
 use crate::observation::record::Recorder;
 use crate::package::Package;
 use crate::package::revision::{
-    KEPT, Record, Revisions, Status, Switching, SwitchoverAnswer, SwitchoverOutcome,
+    KEPT, Record, Revisions, Status, Switching, SwitchoverAnswer, SwitchoverDecision,
 };
 use crate::package::trace::Trace;
 use crate::supervision::{Daemon, IncomingSwitchover, MemberEnded, Starting};
@@ -72,14 +72,14 @@ enum Serving {
 struct LiveDeployment {
     leader: Arc<Leader>,
     daemon: Arc<Mutex<Option<Daemon>>>,
-    stated: Stated,
+    stated: ExplicitKeys,
     status_stop: CancellationToken,
 }
 
 /// A deployment brought up and not yet served.
 pub(crate) struct Deployment {
     pub(crate) config: Config,
-    pub(crate) stated: Stated,
+    pub(crate) stated: ExplicitKeys,
     pub(crate) leader: Arc<Leader>,
     pub(crate) daemon: Option<Daemon>,
     pub(crate) streams: Vec<StreamSnapshot>,
@@ -867,7 +867,7 @@ impl Node {
     async fn bring_up(
         &self,
         config: Config,
-        stated: Stated,
+        stated: ExplicitKeys,
         checkpoints: &crate::leader::prepare::Checkpoints,
         revision: u64,
         join: Option<(::service::Listener, ::service::Endpoint)>,
