@@ -182,6 +182,10 @@ pub(crate) enum SlotWaitOutcome {
 enum SlotStatus {
     Registered,
     Running,
+    /// Every overlapping serving worker on this device has parked at `Job::SanitizerSlot` and
+    /// synchronized its serving streams (`h_stream.synchronize()`), holding serving quiescent
+    /// until the sanitizer calls [`SanitizerSlotRegistry::release_quiescent`].
+    Quiesced,
     Done(Option<Result<()>>),
     Handoff,
     Aborted(String),
@@ -212,8 +216,19 @@ struct SlotEntry {
     expected_routes: BTreeSet<u64>,
     /// Number of serving workers that have already entered `execute_on_serving_worker` and have
     /// not yet observed `post_event` (prevents `wait_or_take` from deleting `post_event` before
-    /// every co-resident fencer enqueues `H_r.wait_event(&E_post)`).
+    /// every co-resident fencer enqueues `H_r.wait_event(&E_post)`), or for quiescent host-op slots
+    /// the number of serving workers still syncing or parked inside `execute_on_serving_worker`.
     pending_post_fencers: usize,
+    /// True when this slot is a quiescent host-op barrier (`register_quiesce`) rather than a
+    /// stream-fenced GPU launch (`register`).
+    quiesce: bool,
+    /// Number of serving workers currently executing `h_stream.synchronize()` for a quiescent
+    /// slot outside `self.state`; `SlotStatus::Quiesced` is entered only once both
+    /// `expected_routes.is_empty()` and `syncing_quiesce_workers == 0`.
+    syncing_quiesce_workers: usize,
+    /// Set by [`SanitizerSlotRegistry::release_quiescent`] once the sanitizer finishes its
+    /// guarded host/driver work so all parked serving workers wake and resume immediately.
+    quiesce_released: bool,
     committed: bool,
     done_taken: bool,
     post_event: Option<Arc<CudaEvent>>,
@@ -345,6 +360,31 @@ impl Drop for LaunchCompletionGuard<'_> {
     }
 }
 
+/// Guard ensuring that if a serving worker panics while synchronizing its streams for a
+/// quiescent host-op slot, the slot still transitions to `Done(Err(...))` and wakes the waiting
+/// sanitizer thread so it never hangs.
+struct QuiesceArrivalGuard<'a> {
+    registry: &'a SanitizerSlotRegistry,
+    device: DeviceId,
+    token: u64,
+    armed: bool,
+}
+
+impl Drop for QuiesceArrivalGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.registry.fail_quiesce_arrival(
+                self.device,
+                self.token,
+                Error::Invariant(
+                    "serving worker unwound while synchronizing streams for sanitizer quiesce"
+                        .into(),
+                ),
+            );
+        }
+    }
+}
+
 impl SanitizerSlotRegistry {
     /// This registry's identity among the processes of a deployment: nonzero in the tokens it
     /// issues, and how the hosts of a sanitizer session name one of themselves.
@@ -383,6 +423,40 @@ impl SanitizerSlotRegistry {
             hold: None,
             expected_routes,
             pending_post_fencers: 0,
+            quiesce: false,
+            syncing_quiesce_workers: 0,
+            quiesce_released: false,
+            committed: false,
+            done_taken: false,
+            post_event: None,
+            post_ready: false,
+            status: SlotStatus::Registered,
+        };
+        let mut state = lock(&self.state);
+        state.entries.insert((device, token), entry);
+        self.changed.notify_all();
+    }
+
+    /// Registers a cluster-wide quiescent host-op barrier on `(device, token)` expecting every
+    /// serving route in `expected_routes` to park at `Job::SanitizerSlot`, synchronize its serving
+    /// streams (`h_stream.synchronize()`), and remain parked until
+    /// [`Self::release_quiescent`] is called.
+    pub(crate) fn register_quiesce(
+        &self,
+        device: DeviceId,
+        token: u64,
+        expected_routes: BTreeSet<u64>,
+    ) {
+        let entry = SlotEntry {
+            action: None,
+            stream: None,
+            mode: GroupMode::GraphSubmit,
+            hold: None,
+            expected_routes,
+            pending_post_fencers: 0,
+            quiesce: true,
+            syncing_quiesce_workers: 0,
+            quiesce_released: false,
             committed: false,
             done_taken: false,
             post_event: None,
@@ -409,7 +483,7 @@ impl SanitizerSlotRegistry {
         match state.entries.get(&(device, token)) {
             None => SlotRole::Bystander,
             Some(entry)
-                if entry.action.is_some()
+                if (entry.quiesce || entry.action.is_some())
                     && matches!(entry.status, SlotStatus::Registered)
                     && entry.expected_routes.contains(&route_id) =>
             {
@@ -526,7 +600,15 @@ impl SanitizerSlotRegistry {
         for &device in devices {
             if let Some(entry) = state.entries.get_mut(&(device, token)) {
                 entry.committed = true;
-                if matches!(entry.status, SlotStatus::Registered)
+                if entry.quiesce {
+                    if matches!(entry.status, SlotStatus::Registered)
+                        && entry.expected_routes.is_empty()
+                        && entry.syncing_quiesce_workers == 0
+                    {
+                        entry.status = SlotStatus::Quiesced;
+                        notify = true;
+                    }
+                } else if matches!(entry.status, SlotStatus::Registered)
                     && entry.action.is_some()
                     && entry.expected_routes.is_empty()
                     && entry.pending_post_fencers == 0
@@ -548,7 +630,7 @@ impl SanitizerSlotRegistry {
         if let Some(entry) = state.entries.get_mut(&(device, token))
             && matches!(entry.status, SlotStatus::Registered)
             && !entry.committed
-            && entry.action.is_some()
+            && (entry.quiesce || entry.action.is_some())
         {
             entry.hold = None;
             entry.status = SlotStatus::Aborted(reason);
@@ -627,13 +709,22 @@ impl SanitizerSlotRegistry {
     }
 
     fn decline_route_entry(entry: &mut SlotEntry, route_id: u64) -> bool {
-        if !matches!(entry.status, SlotStatus::Registered) || entry.action.is_none() {
+        if !matches!(entry.status, SlotStatus::Registered) {
+            return false;
+        }
+        if !entry.quiesce && entry.action.is_none() {
             return false;
         }
         if !entry.expected_routes.remove(&route_id) {
             return false;
         }
         if entry.expected_routes.is_empty() {
+            if entry.quiesce {
+                if entry.syncing_quiesce_workers == 0 && entry.committed {
+                    entry.status = SlotStatus::Quiesced;
+                }
+                return true;
+            }
             if entry.pending_post_fencers == 0 && entry.committed {
                 entry.status = SlotStatus::Handoff;
             }
@@ -656,9 +747,10 @@ impl SanitizerSlotRegistry {
     ) -> Result<()> {
         let unique_serving = unique_streams(serving_streams);
 
-        // Step 1: Snapshot sanitizer stream `L_r` and register as an active fencer before
-        // releasing `state` so `E_pre` is guaranteed to be ordered on `L_r` ahead of `launch`.
-        let l_stream = {
+        // Step 1: Snapshot sanitizer stream `L_r` (or claim a quiescent host-op arrival) and
+        // register as an active fencer before releasing `state` so `E_pre` is guaranteed to be
+        // ordered on `L_r` ahead of `launch`, and quiescent workers cannot miss `release_quiescent`.
+        let (is_quiesce, l_stream) = {
             let mut state = lock(&self.state);
             let Some(entry) = state.entries.get_mut(&(device, token)) else {
                 return Ok(());
@@ -666,14 +758,27 @@ impl SanitizerSlotRegistry {
             if !entry.expected_routes.contains(&route_id)
                 || matches!(
                     entry.status,
-                    SlotStatus::Aborted(_) | SlotStatus::Handoff | SlotStatus::Done(_)
+                    SlotStatus::Aborted(_)
+                        | SlotStatus::Handoff
+                        | SlotStatus::Quiesced
+                        | SlotStatus::Done(_)
                 )
             {
                 return Ok(());
             }
             entry.pending_post_fencers += 1;
-            entry.stream.clone()
+            if entry.quiesce {
+                entry.expected_routes.remove(&route_id);
+                entry.syncing_quiesce_workers += 1;
+                (true, None)
+            } else {
+                (false, entry.stream.clone())
+            }
         };
+
+        if is_quiesce {
+            return self.execute_quiesce_on_serving_worker(device, token, &unique_serving);
+        }
 
         // Step 2: Fence every distinct serving stream `H_r` into `L_r` (`E_pre`) outside the lock.
         if let Some(l_stream) = l_stream.as_ref() {
@@ -765,6 +870,139 @@ impl SanitizerSlotRegistry {
         Ok(())
     }
 
+    fn execute_quiesce_on_serving_worker(
+        &self,
+        device: DeviceId,
+        token: u64,
+        unique_serving: &[&Stream],
+    ) -> Result<()> {
+        let mut guard = QuiesceArrivalGuard {
+            registry: self,
+            device,
+            token,
+            armed: true,
+        };
+        for h_stream in unique_serving {
+            if let Err(error) = h_stream.synchronize() {
+                guard.armed = false;
+                let failure = Error::from(error);
+                self.fail_quiesce_arrival(device, token, Error::Invalid(failure.to_string()));
+                return Err(failure);
+            }
+        }
+        guard.armed = false;
+
+        let mut state = lock(&self.state);
+        if let Some(entry) = state.entries.get_mut(&(device, token)) {
+            entry.syncing_quiesce_workers = entry.syncing_quiesce_workers.saturating_sub(1);
+            if entry.expected_routes.is_empty()
+                && entry.syncing_quiesce_workers == 0
+                && entry.committed
+                && matches!(entry.status, SlotStatus::Registered)
+            {
+                entry.status = SlotStatus::Quiesced;
+                self.changed.notify_all();
+            }
+        }
+        loop {
+            let Some(entry) = state.entries.get_mut(&(device, token)) else {
+                return Ok(());
+            };
+            if entry.quiesce_released
+                || matches!(entry.status, SlotStatus::Aborted(_) | SlotStatus::Done(_))
+            {
+                entry.pending_post_fencers = entry.pending_post_fencers.saturating_sub(1);
+                if entry.pending_post_fencers == 0 && entry.done_taken {
+                    state.remove_entry(device, token);
+                }
+                return Ok(());
+            }
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    fn fail_quiesce_arrival(&self, device: DeviceId, token: u64, error: Error) {
+        let mut state = lock(&self.state);
+        if let Some(entry) = state.entries.get_mut(&(device, token)) {
+            entry.syncing_quiesce_workers = entry.syncing_quiesce_workers.saturating_sub(1);
+            entry.pending_post_fencers = entry.pending_post_fencers.saturating_sub(1);
+            if matches!(entry.status, SlotStatus::Registered) {
+                entry.status = SlotStatus::Done(Some(Err(error)));
+            }
+            if entry.pending_post_fencers == 0 && entry.done_taken {
+                state.remove_entry(device, token);
+            }
+            self.changed.notify_all();
+        }
+    }
+
+    /// Blocks until every overlapping serving worker on `device` for quiescent slot `token` has
+    /// parked and completed `h_stream.synchronize()` (`SlotStatus::Quiesced`), or returns an error
+    /// if the slot failed or was aborted.
+    pub(crate) fn wait_quiesced(&self, device: DeviceId, token: u64) -> Result<()> {
+        let mut state = lock(&self.state);
+        loop {
+            match state.entries.get_mut(&(device, token)) {
+                None => {
+                    return Err(Error::Invariant(format!(
+                        "quiescent sanitizer slot ({device}, {token}) missing from registry"
+                    )));
+                }
+                Some(entry) => match &mut entry.status {
+                    SlotStatus::Quiesced => return Ok(()),
+                    SlotStatus::Done(result) => {
+                        return result.take().unwrap_or(Ok(()));
+                    }
+                    SlotStatus::Aborted(reason) => {
+                        return Err(Error::Invalid(format!(
+                            "quiescent sanitizer slot aborted: {reason}"
+                        )));
+                    }
+                    SlotStatus::Registered | SlotStatus::Running | SlotStatus::Handoff => {
+                        state = self
+                            .changed
+                            .wait(state)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                },
+            }
+        }
+    }
+
+    /// Releases every serving worker parked on `devices` for quiescent slot `token` and removes
+    /// the slot entry once no worker still references it.
+    pub(crate) fn release_quiescent(&self, devices: &[DeviceId], token: u64) {
+        let mut state = lock(&self.state);
+        for &device in devices {
+            if let Some(entry) = state.entries.get_mut(&(device, token)) {
+                entry.quiesce_released = true;
+                entry.done_taken = true;
+                if entry.pending_post_fencers == 0 {
+                    state.remove_entry(device, token);
+                }
+            }
+        }
+        self.changed.notify_all();
+    }
+
+    /// Removes a quiescent slot entry after Phase-1 abort before commit.
+    pub(crate) fn clear_aborted_quiesce(&self, devices: &[DeviceId], token: u64) {
+        let mut state = lock(&self.state);
+        for &device in devices {
+            if let Some(entry) = state.entries.get_mut(&(device, token)) {
+                entry.quiesce_released = true;
+                entry.done_taken = true;
+                if entry.pending_post_fencers == 0 {
+                    state.remove_entry(device, token);
+                }
+            }
+        }
+        self.changed.notify_all();
+    }
+
     fn abort_fencer_arrival(&self, device: DeviceId, token: u64, route_id: u64, error: Error) {
         let mut state = lock(&self.state);
         if let Some(entry) = state.entries.get_mut(&(device, token)) {
@@ -851,7 +1089,7 @@ impl SanitizerSlotRegistry {
                             None
                         }
                     }
-                    SlotStatus::Registered | SlotStatus::Running => None,
+                    SlotStatus::Registered | SlotStatus::Running | SlotStatus::Quiesced => None,
                 },
             };
             if let Some(outcome) = outcome {

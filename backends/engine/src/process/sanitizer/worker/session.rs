@@ -11,7 +11,6 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use platform::{Background, DeviceId};
 use proto::config::GraphOptions;
 
-use crate::process::control::host::CancelSignal;
 use crate::process::topology::ranks::{Backing, LoadedRank, ModelRunner, load_ranks};
 use crate::process::updates::generation::same_modules;
 use crate::runner::buckets::{Bucket, Buckets};
@@ -148,6 +147,7 @@ impl<'a> Session<'a> {
             &compiler,
             model_runners,
             &preloaded_devices,
+            peers,
         )?;
         let loaded_devices: Vec<DeviceId> = loaded
             .iter()
@@ -256,7 +256,7 @@ impl<'a> Session<'a> {
         let verify_began = Instant::now();
         let (stated, golden) = (&judged(stated), &judged(golden));
         let cancel = peers.cancel_signal();
-        let built = self.build(generation, (stated, golden), cancel);
+        let built = self.build(generation, (stated, golden), peers);
         let build_ms = verify_began.elapsed().as_millis() as u64;
 
         let local = match &built {
@@ -449,17 +449,17 @@ impl<'a> Session<'a> {
         &mut self,
         generation: u64,
         stated_golden: (&GraphOptions, &GraphOptions),
-        cancel: &CancelSignal,
+        peers: &Peers,
     ) -> std::result::Result<Build, Failure> {
         self.discard_staged()?;
-        self.build_candidates(generation, stated_golden, cancel)
+        self.build_candidates(generation, stated_golden, peers)
     }
 
     fn build_candidates(
         &mut self,
         generation: u64,
         (stated, golden): (&GraphOptions, &GraphOptions),
-        cancel: &CancelSignal,
+        peers: &Peers,
     ) -> std::result::Result<Build, Failure> {
         let background = self.background;
         let sources = Arc::new(
@@ -477,7 +477,7 @@ impl<'a> Session<'a> {
                 &self.compiler,
                 generation,
                 &sources,
-                cancel,
+                peers,
             )?,
             false => build_remodeled_candidates(
                 background,
@@ -485,7 +485,7 @@ impl<'a> Session<'a> {
                 &self.compiler,
                 (&self.plan.full.buckets, None),
                 (generation, &sources, stated),
-                cancel,
+                peers,
             )?,
         };
         Ok(Build {
@@ -1034,10 +1034,17 @@ fn load_golden_ranks(
     compiler: &crate::modules::kernels::Compiler,
     model_runners: Vec<ModelRunner>,
     preloaded_devices: &[DeviceId],
+    peers: &Peers,
 ) -> Result<Vec<LoadedRank>> {
     let open_keys = discover_open_keys(background, &model_runners);
     let rank_meeting = meeting(spec)?;
-    if open_keys.as_ref().is_some_and(BTreeSet::is_empty) {
+    let all_empty = peers
+        .agree(
+            open_keys.as_ref().is_some_and(BTreeSet::is_empty),
+            |parts| parts.into_iter().all(|empty| empty),
+        )
+        .map_err(|failure| anyhow!(failure.reason))?;
+    if all_empty {
         let mut loaded = load_ranks(
             background,
             model_runners,
@@ -1050,7 +1057,7 @@ fn load_golden_ranks(
             launch,
             rank_meeting,
         )?;
-        load_golden_modules(background, compiler, &mut loaded)?;
+        load_golden_modules(background, compiler, &mut loaded, peers)?;
         Ok(loaded)
     } else {
         preload_open_key_modules(
@@ -1060,6 +1067,7 @@ fn load_golden_ranks(
             launch,
             preloaded_devices,
             open_keys,
+            peers,
         )?;
         let loaded = load_ranks(
             background,

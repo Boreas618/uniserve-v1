@@ -166,6 +166,7 @@
 
 pub(crate) mod commit;
 mod execute;
+pub(crate) use self::execute::ShadowProfile;
 pub(crate) mod plan;
 pub(crate) mod stage;
 

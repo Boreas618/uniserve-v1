@@ -311,6 +311,10 @@ struct Sample {
   void* scratch_input = nullptr;
   size_t scratch_input_bytes = 0;
   bool* scratch_zeroed = nullptr;
+  // True only from `hlse_gemm::plan` on a private planning stream with no pending collectives.
+  // `hlse_gemm::run` leaves this false so eager multi-rank launches with pending collectives on
+  // `stream` never hold `plan_driver_mutex()` across `cudaStreamSynchronize`.
+  bool serialize_driver = false;
 };
 
 /// A cuBLASLt algorithm as a planning record's key: its serialized description, which names the
@@ -417,6 +421,15 @@ size_t batched_span_bytes(int64_t batch_count, int64_t batch_stride, int64_t row
       batch_count > 1 ? static_cast<uint64_t>(batch_count - 1) * static_cast<uint64_t>(batch_stride)
                       : 0;
   return static_cast<size_t>((batch_elems + matrix_elems) * dtype_bytes(dtype));
+}
+
+/// Process-wide mutex serializing cold `hlse_gemm::plan` driver work (`fastest`'s `time_graphed`
+/// stream capture and cuBLASLt's one-time lazy kernel load run) across concurrent device-planning
+/// threads so `cudaStreamBeginCapture` never races another thread's cuBLASLt driver module load or
+/// duplicates an 8-candidate sweep for the same unseen shape. Never touched on hot cached launches.
+std::mutex& plan_driver_mutex() {
+  static std::mutex mutex;
+  return mutex;
 }
 
 /// The matmul cache. A matmul is built once per shape and device and then
@@ -769,34 +782,53 @@ class MatmulCache {
     const auto* problem_bytes = reinterpret_cast<const uint8_t*>(&problem);
     char message[HLSE_MESSAGE] = {};
     cublasLtMatmulAlgo_t algorithm{};
-    const int found = table->find(table->handle, problem_bytes, sizeof(problem),
-                                  reinterpret_cast<uint8_t*>(&algorithm), sizeof(algorithm),
-                                  message);
+    int found = table->find(table->handle, problem_bytes, sizeof(problem),
+                            reinterpret_cast<uint8_t*>(&algorithm), sizeof(algorithm), message);
     if (found < 0) {
       *error = std::string("reading the selection of the product: ") + message;
       return false;
     }
     if (found == 0) {
-      int proposed = 0;
       if (valid_count > 1 && sample.operation != nullptr) {
-        if (sample.scratch_input != nullptr && sample.scratch_input_bytes > 0 &&
-            sample.scratch_zeroed != nullptr && !*sample.scratch_zeroed) {
-          const cudaError_t cleared =
-              cudaMemsetAsync(sample.scratch_input, 0, sample.scratch_input_bytes, stream);
-          if (cleared != cudaSuccess) {
-            *error = std::string("zeroing the planned input: ") + cudaGetErrorString(cleared);
+        std::unique_lock<std::mutex> plan_lock(plan_driver_mutex(), std::defer_lock);
+        if (sample.serialize_driver) {
+          plan_lock.lock();
+          found = table->find(table->handle, problem_bytes, sizeof(problem),
+                              reinterpret_cast<uint8_t*>(&algorithm), sizeof(algorithm), message);
+          if (found < 0) {
+            *error = std::string("reading the selection of the product: ") + message;
             return false;
           }
-          *sample.scratch_zeroed = true;
         }
-        proposed = fastest(handle, matmul, sample, valid, valid_count, stream);
-        *timed = valid_count;
-      }
-      algorithm = valid[proposed].algo;
-      if (table->agree(table->handle, problem_bytes, sizeof(problem),
-                       reinterpret_cast<uint8_t*>(&algorithm), sizeof(algorithm), message) != 0) {
-        *error = std::string("agreeing on the selection of the product: ") + message;
-        return false;
+        if (found == 0) {
+          if (sample.scratch_input != nullptr && sample.scratch_input_bytes > 0 &&
+              sample.scratch_zeroed != nullptr && !*sample.scratch_zeroed) {
+            const cudaError_t cleared =
+                cudaMemsetAsync(sample.scratch_input, 0, sample.scratch_input_bytes, stream);
+            if (cleared != cudaSuccess) {
+              *error = std::string("zeroing the planned input: ") + cudaGetErrorString(cleared);
+              return false;
+            }
+            *sample.scratch_zeroed = true;
+          }
+          const int proposed = fastest(handle, matmul, sample, valid, valid_count, stream);
+          *timed = valid_count;
+          algorithm = valid[proposed].algo;
+          if (table->agree(table->handle, problem_bytes, sizeof(problem),
+                           reinterpret_cast<uint8_t*>(&algorithm), sizeof(algorithm),
+                           message) != 0) {
+            *error = std::string("agreeing on the selection of the product: ") + message;
+            return false;
+          }
+        }
+      } else {
+        algorithm = valid[0].algo;
+        if (table->agree(table->handle, problem_bytes, sizeof(problem),
+                         reinterpret_cast<uint8_t*>(&algorithm), sizeof(algorithm),
+                         message) != 0) {
+          *error = std::string("agreeing on the selection of the product: ") + message;
+          return false;
+        }
       }
     }
 
@@ -1019,7 +1051,8 @@ int plan(HlseGemmCall* call, hlse_plan* plan, void* stream) {
                       &operation,
                       input,
                       static_cast<size_t>(input_bytes),
-                      &input_zeroed};
+                      &input_zeroed,
+                      /*serialize_driver=*/true};
   int timed = 0;
   Matmul* matmul = matmuls().of(key, handle, sample, cuda_stream, &timed, &error);
   plan->runs += timed;
@@ -1031,6 +1064,10 @@ int plan(HlseGemmCall* call, hlse_plan* plan, void* stream) {
   }
 
   const AlgorithmKey algorithm = algorithm_key(matmul->algorithm);
+  if (loaded().contains(device, algorithm)) {
+    return 0;
+  }
+  std::lock_guard<std::mutex> plan_lock(plan_driver_mutex());
   if (loaded().contains(device, algorithm)) {
     return 0;
   }
@@ -1051,6 +1088,12 @@ int plan(HlseGemmCall* call, hlse_plan* plan, void* stream) {
     return fail(call, "running the planned [%lld, %lld] over %lld: %s",
                 static_cast<long long>(call->m), static_cast<long long>(call->n),
                 static_cast<long long>(call->k), cublas_status(status));
+  }
+  const cudaError_t synced = cudaStreamSynchronize(cuda_stream);
+  if (synced != cudaSuccess) {
+    return fail(call, "synchronizing the planned [%lld, %lld] over %lld: %s",
+                static_cast<long long>(call->m), static_cast<long long>(call->n),
+                static_cast<long long>(call->k), cudaGetErrorString(synced));
   }
   plan->runs += 1;
   loaded().insert(device, algorithm);

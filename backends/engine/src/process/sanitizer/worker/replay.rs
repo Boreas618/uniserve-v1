@@ -923,6 +923,360 @@ fn dispatch_host_step(
     bail!("sanitizer slot exceeded {MAX_SLOT_RETRIES} Phase-1 retries without consensus")
 }
 
+/// RAII guard releasing all parked serving workers in a committed quiescent `SanitizerSlot`
+/// window even on early error return or unwind.
+struct QuiescentGuard {
+    registry: Arc<SanitizerSlotRegistry>,
+    devices: Vec<DeviceId>,
+    token: u64,
+}
+
+impl Drop for QuiescentGuard {
+    fn drop(&mut self) {
+        self.registry.release_quiescent(&self.devices, self.token);
+    }
+}
+
+/// Acquires a transient cluster-wide `CollectiveLease` step guard for `gpus` when running
+/// outside an in-process `SanitizerSlot` (e.g. separate-process multi-GPU upgrade).
+fn acquire_quiescent_direct_lease(
+    gpus: &[(String, u32)],
+    cancel: &CancelSignal,
+) -> Result<Option<(Arc<CollectiveLeaseHolder>, StepLeaseGuard)>> {
+    if gpus.len() < 2 {
+        return Ok(None);
+    }
+    let Some(client) = current_collective_lease() else {
+        return Ok(None);
+    };
+    let holder = client.holder(gpus.to_vec());
+    holder.activate(Some(cancel))?;
+    let guard = holder.acquire_step(Some(cancel))?;
+    Ok(Some((holder, guard)))
+}
+
+/// Executes `work` across all sanitizer hosts inside a cluster-wide quiescent serving window on
+/// `local_devices` so zero live serving batches or cross-host collectives are in flight on any
+/// overlapping GPU (local or peer) while host-driven CUDA driver work (`cuLibraryLoadData`,
+/// `hlse_plan` kernel loads and calibration runs) executes.
+///
+/// Callers must never invoke `MeasuredWindow::enter` or any blocking Storage Server VMM
+/// allocation/RPC inside `work` while overlapping serving workers are parked; take
+/// `platform::private::snapshot_driver` before calling this helper and settle via
+/// `MeasuredWindow::settle_observed_since` immediately after it returns.
+pub(super) fn with_quiescent_serving_devices<T>(
+    local_devices: &[DeviceId],
+    peers: &Peers,
+    work: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let cancel = peers.cancel_signal();
+    let mut unique_devices = Vec::with_capacity(local_devices.len());
+    for &device in local_devices {
+        if !unique_devices.contains(&device) {
+            unique_devices.push(device);
+        }
+    }
+
+    let slots = current_sanitizer_slots();
+    let host_name = current_host_name().unwrap_or_default();
+    let local_gpus: Vec<(String, u32)> = unique_devices
+        .iter()
+        .filter_map(|device| Some((host_name.clone(), u32::try_from(device.0).ok()?)))
+        .collect();
+
+    for attempt in 0..MAX_SLOT_RETRIES {
+        if cancel.is_cancelled() {
+            bail!("sanitizer quiescent window cancelled");
+        }
+        let (overlapping_gpus, peer_driven_groups, scheduler_epochs) = match slots.as_ref() {
+            Some(_) => {
+                let snap = overlapping_serving_routes(&unique_devices, &[]);
+                let count = snap.expected_routes.len();
+                let peer_groups: Vec<(String, u64, u64, u8)> = snap
+                    .peer_driven_groups
+                    .into_iter()
+                    .map(|((dep, epoch, eng), group)| (dep, epoch, eng, group.0))
+                    .collect();
+                (count, peer_groups, snap.scheduler_epochs)
+            }
+            None => (0, Vec::new(), Vec::new()),
+        };
+
+        let leader_slots = slots.as_ref();
+        let plan = peers
+            .agree(
+                HostOverlapReport {
+                    has_slots: slots.is_some(),
+                    overlapping_gpus,
+                    peer_driven_groups,
+                    scheduler_epochs,
+                    host: leader_slots.map_or(0, |registry| registry.identity()),
+                    local_gpus: local_gpus.clone(),
+                },
+                |parts| {
+                    let all_have_slots = parts.iter().all(|part| part.has_slots);
+                    let total_overlap_gpus: usize =
+                        parts.iter().map(|part| part.overlapping_gpus).sum();
+                    let asks = peer_asks(&parts);
+                    let mut all_gpus: Vec<(String, u32)> = parts
+                        .iter()
+                        .flat_map(|part| part.local_gpus.iter().cloned())
+                        .collect();
+                    all_gpus.sort();
+                    all_gpus.dedup();
+                    let mut all_peer_groups: Vec<(String, u64, u64, u8)> = parts
+                        .into_iter()
+                        .flat_map(|part| part.peer_driven_groups)
+                        .collect();
+                    all_peer_groups.sort();
+                    all_peer_groups.dedup();
+                    let token = if all_have_slots && total_overlap_gpus > 0 {
+                        leader_slots.map_or(0, |registry| registry.next_token())
+                    } else {
+                        0
+                    };
+                    ClusterOverlapPlan {
+                        total_overlap_gpus,
+                        all_peer_groups,
+                        asks,
+                        token,
+                        all_gpus,
+                    }
+                },
+            )
+            .map_err(|failure| anyhow!(failure.reason))?;
+
+        if plan.token == 0 {
+            let is_leader = peers.as_member().is_none();
+            let mut lease_guard = None;
+            let leader_status: std::result::Result<(), String> =
+                if is_leader && plan.all_gpus.len() >= 2 {
+                    match acquire_quiescent_direct_lease(&plan.all_gpus, cancel) {
+                        Ok(acquired) => {
+                            lease_guard = acquired;
+                            Ok(())
+                        }
+                        Err(error) => Err(format!("{error:#}")),
+                    }
+                } else {
+                    Ok(())
+                };
+            if peers.spans_hosts() {
+                let agreed: std::result::Result<(), String> = peers
+                    .agree(leader_status, |parts| {
+                        for part in parts {
+                            part?;
+                        }
+                        Ok(())
+                    })
+                    .map_err(|failure| anyhow!(failure.reason))?;
+                if let Err(reason) = agreed {
+                    if let Some((holder, guard)) = lease_guard {
+                        drop(guard);
+                        holder.deactivate();
+                    }
+                    bail!("sanitizer quiescent collective lease failed: {reason}");
+                }
+            } else if let Err(reason) = leader_status {
+                bail!("sanitizer quiescent collective lease failed: {reason}");
+            }
+            let outcome = work();
+            if peers.spans_hosts() {
+                let _ = peers.agree(true, |parts| parts.into_iter().all(|ok| ok));
+            }
+            if let Some((holder, guard)) = lease_guard {
+                drop(guard);
+                holder.deactivate();
+            }
+            return outcome;
+        }
+
+        let registry = slots
+            .as_ref()
+            .ok_or_else(|| anyhow!("sanitizer slot registry absent for a serving overlap"))?;
+        let token = plan.token;
+        let extra_peer_groups: Vec<((String, u64, u64), GroupId)> = plan
+            .all_peer_groups
+            .into_iter()
+            .map(|(dep, epoch, eng, group)| ((dep, epoch, eng), GroupId(group)))
+            .collect();
+
+        let expected_map = {
+            let snap = overlapping_serving_routes(&unique_devices, &[]);
+            snap.expected_routes
+        };
+        for &device in &unique_devices {
+            let expected = expected_map.get(&device).cloned().unwrap_or_default();
+            registry.register_quiesce(device, token, expected);
+        }
+
+        if let Err(failure) = peers.agree(true, |parts| parts.into_iter().all(|ok| ok)) {
+            registry.clear_aborted_quiesce(&unique_devices, token);
+            return Err(anyhow!(failure.reason));
+        }
+
+        let mut prepared_slots = Vec::new();
+        let mut asked_slots = Vec::new();
+        let mut dispatch_err: Option<String> = None;
+        {
+            let snap = overlapping_serving_routes(&unique_devices, &extra_peer_groups);
+            if snap.expected_routes != expected_map {
+                dispatch_err = Some(
+                    "overlapping serving topology changed during sanitizer quiesce setup"
+                        .to_owned(),
+                );
+            } else {
+                for (lease, groups) in snap.scheduler_routes {
+                    match lease.route().prepare_sanitizer_slot(&groups, token) {
+                        Ok(prepared) => prepared_slots.push(prepared),
+                        Err(error) => {
+                            dispatch_err = Some(format!("prepare_sanitizer_slot failed: {error}"));
+                            break;
+                        }
+                    }
+                }
+                for ask in &plan.asks {
+                    if dispatch_err.is_some() || ask.host != registry.identity() {
+                        continue;
+                    }
+                    let epoch = &ask.epoch;
+                    let groups = ask.groups.iter().map(|&group| GroupId(group)).collect();
+                    let slot_asks = snap
+                        .peer_asks
+                        .iter()
+                        .find(|(asked, _)| asked == epoch)
+                        .and_then(|(_, slot_asks)| slot_asks.as_ref());
+                    let asked = match slot_asks {
+                        Some(slot_asks) => slot_asks.want(groups, token),
+                        None => Err("its peer link does not serve here".to_owned()),
+                    };
+                    match asked {
+                        Ok(asked) => asked_slots.push(asked),
+                        Err(reason) => {
+                            dispatch_err = Some(format!(
+                                "asking the scheduler node of epoch {} of {} for the quiescent \
+                                 sanitizer slot failed: {reason}",
+                                epoch.1, epoch.0
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        let cancel_rx = cancel.channel();
+        let mut local_ok = dispatch_err.is_none();
+        if local_ok {
+            for prepared in &mut prepared_slots {
+                if let Err(reason) = prepared.wait_phase1(&cancel_rx) {
+                    dispatch_err = Some(reason);
+                    local_ok = false;
+                    break;
+                }
+            }
+        }
+        if local_ok {
+            for asked in &mut asked_slots {
+                if let Err(reason) = asked.wait_phase1(&cancel_rx) {
+                    dispatch_err = Some(reason);
+                    local_ok = false;
+                    break;
+                }
+            }
+        }
+        if !local_ok {
+            let reason = dispatch_err
+                .clone()
+                .unwrap_or_else(|| "sanitizer quiescent slot Phase-1 aborted".to_owned());
+            for prepared in prepared_slots.drain(..) {
+                prepared.abort(reason.clone());
+            }
+            for asked in asked_slots.drain(..) {
+                asked.abort(reason.clone());
+            }
+        }
+
+        let commit = match peers.agree(local_ok, |parts| parts.into_iter().all(|ok| ok)) {
+            Ok(commit) => commit,
+            Err(failure) => {
+                for prepared in prepared_slots.drain(..) {
+                    prepared.abort(failure.reason.clone());
+                }
+                for asked in asked_slots.drain(..) {
+                    asked.abort(failure.reason.clone());
+                }
+                registry.clear_aborted_quiesce(&unique_devices, token);
+                return Err(anyhow!(failure.reason));
+            }
+        };
+
+        if commit {
+            let guard = QuiescentGuard {
+                registry: Arc::clone(registry),
+                devices: unique_devices.clone(),
+                token,
+            };
+            registry.mark_committed(&unique_devices, token);
+            for prepared in prepared_slots {
+                prepared.proceed();
+            }
+            for asked in asked_slots {
+                asked.proceed();
+            }
+
+            let mut local_quiesced: std::result::Result<(), String> = Ok(());
+            for &device in &unique_devices {
+                if let Err(error) = registry.wait_quiesced(device, token) {
+                    local_quiesced = Err(format!("{error:#}"));
+                    break;
+                }
+            }
+            let agreed: std::result::Result<(), String> = peers
+                .agree(local_quiesced, |parts| {
+                    for part in parts {
+                        part?;
+                    }
+                    Ok(())
+                })
+                .map_err(|failure| anyhow!(failure.reason))?;
+            if let Err(reason) = agreed {
+                drop(guard);
+                bail!("quiescing serving streams before sanitizer host op failed: {reason}");
+            }
+
+            let outcome = work();
+            // Keep all hosts' serving workers parked until every host finishes its host/driver
+            // work so no peer resumes and launches a cross-host collective behind another host's
+            // active `cuLibraryLoadData` or `hlse_plan`.
+            let _ = peers.agree(true, |parts| parts.into_iter().all(|ok| ok));
+            drop(guard);
+            return outcome;
+        }
+
+        let abort_reason = dispatch_err
+            .unwrap_or_else(|| "peer host aborted sanitizer quiescent slot Phase-1".to_owned());
+        for prepared in prepared_slots.drain(..) {
+            prepared.abort(abort_reason.clone());
+        }
+        for asked in asked_slots.drain(..) {
+            asked.abort(abort_reason.clone());
+        }
+        for &device in &unique_devices {
+            registry.abort_before_commit(device, token, abort_reason.clone());
+        }
+        registry.clear_aborted_quiesce(&unique_devices, token);
+        tracing::debug!(
+            attempt = attempt + 1,
+            token,
+            total_overlap_gpus = plan.total_overlap_gpus,
+            reason = %abort_reason,
+            "sanitizer quiescent slot Phase-1 aborted; retrying with refreshed serving topology"
+        );
+    }
+
+    bail!("sanitizer quiescent slot exceeded {MAX_SLOT_RETRIES} Phase-1 retries without consensus")
+}
+
 /// Captures CUDA graphs on each sanitizer rank's least-priority primary-context stream for every
 /// decode or repeated bucket in `plan`, returning the set of bucket indices captured cleanly by
 /// every participating rank across all hosts.
@@ -972,67 +1326,152 @@ fn capture_shadow_buckets(
         .collect();
 
     // Phase 1: plan every uncached bucket across all local ranks before any rank opens a stream
-    // capture. Kernel `hlse_plan` entries call `cudaFuncSetAttribute`, which acquires a
-    // process-wide CUDA driver lock that deadlocks against an open stream capture on another
-    // thread in the same process.
-    let planned_per_rank: Vec<(BTreeSet<usize>, Vec<usize>)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = targets
-            .iter()
-            .enumerate()
-            .map(|(index, (runner_arc, kernels))| {
-                let runner_arc = Arc::clone(runner_arc);
-                let kernels = Arc::clone(kernels);
-                let wanted = &wanted;
-                let cancel = Arc::clone(cancel);
-                spawn_rank(background, scope, index, move |background| {
-                    let runner = service::lock(&runner_arc);
-                    let graphs = Forward::graphs(&*runner);
-                    let mut cached = BTreeSet::new();
-                    let mut planned = Vec::new();
-                    for &bucket_idx in wanted {
-                        if cancel.is_cancelled() {
-                            break;
-                        }
-                        let bucket = &plan.buckets[bucket_idx];
-                        if graphs.has_shadow_graph(bucket, kernels.number()) {
-                            cached.insert(bucket_idx);
-                            continue;
-                        }
-                        match graphs.plan_shadow_bucket(
-                            background,
-                            &*runner,
-                            bucket,
-                            &kernels,
-                            || runner.shadow_forward(bucket).map(drop),
-                        ) {
-                            Ok(_) => planned.push(bucket_idx),
-                            Err(error) => {
-                                tracing::info!(
-                                    rank = index,
-                                    %bucket,
-                                    generation = kernels.number(),
-                                    %error,
-                                    "sanitizer bucket graph planning skipped; using eager replay"
-                                );
+    // capture. Kernel `hlse_plan` entries can trigger lazy driver module loads (e.g. cuBLASLt /
+    // trtllm-gen) and calibration GPU runs on `cuda.stream`, so planning runs inside a
+    // cluster-wide quiescent serving window (`with_quiescent_serving_devices`) while initial
+    // `PlanningRegion` allocation and any `kNeedScratch` growth happen strictly off-window so
+    // parked serving workers never block Storage Server reclaim.
+    let local_devices: Vec<DeviceId> = ranks.iter().map(|rank| rank.device).collect();
+    let mut cached_per_rank: Vec<BTreeSet<usize>> = Vec::with_capacity(targets.len());
+    let mut pending_per_rank: Vec<Vec<usize>> = Vec::with_capacity(targets.len());
+    let mut regions_per_rank = Vec::with_capacity(targets.len());
+    for (runner_arc, kernels) in &targets {
+        let runner = service::lock(runner_arc);
+        let graphs = Forward::graphs(&*runner);
+        let mut cached = BTreeSet::new();
+        let mut pending = Vec::new();
+        for &bucket_idx in &wanted {
+            let bucket = &plan.buckets[bucket_idx];
+            if graphs.has_shadow_graph(bucket, kernels.number()) {
+                cached.insert(bucket_idx);
+            } else {
+                pending.push(bucket_idx);
+            }
+        }
+        let region = if pending.is_empty() {
+            None
+        } else {
+            graphs
+                .ensure_shadow_planning_region(background)
+                .context("allocating sanitizer shadow planning region")?
+        };
+        cached_per_rank.push(cached);
+        pending_per_rank.push(pending);
+        regions_per_rank.push(region);
+    }
+
+    let mut planned_buckets_per_rank: Vec<Vec<usize>> = vec![Vec::new(); targets.len()];
+    loop {
+        let local_needs_plan = pending_per_rank.iter().any(|pending| !pending.is_empty());
+        let any_needs_plan = peers
+            .agree(local_needs_plan, |parts| parts.into_iter().any(|need| need))
+            .map_err(|failure| anyhow!(failure.reason))?;
+        if !any_needs_plan {
+            break;
+        }
+        peers
+            .check_cancelled()
+            .map_err(|failure| anyhow!(failure.reason))?;
+
+        let round = with_quiescent_serving_devices(&local_devices, peers, || {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = targets
+                    .iter()
+                    .zip(&pending_per_rank)
+                    .zip(&regions_per_rank)
+                    .enumerate()
+                    .map(|(index, (((runner_arc, kernels), pending), region))| {
+                        let runner_arc = Arc::clone(runner_arc);
+                        let kernels = Arc::clone(kernels);
+                        let pending = pending.clone();
+                        let region = region.clone();
+                        let cancel = Arc::clone(cancel);
+                        spawn_rank(background, scope, index, move |background| {
+                            let runner = service::lock(&runner_arc);
+                            let graphs = Forward::graphs(&*runner);
+                            let mut planned = Vec::new();
+                            let mut retry = Vec::new();
+                            let mut grow_to = 0_u64;
+                            for bucket_idx in pending {
+                                if cancel.is_cancelled() {
+                                    break;
+                                }
+                                let bucket = &plan.buckets[bucket_idx];
+                                let Some(region) = region.as_ref() else {
+                                    planned.push(bucket_idx);
+                                    continue;
+                                };
+                                match graphs.plan_shadow_bucket_once(
+                                    background,
+                                    &*runner,
+                                    bucket,
+                                    &kernels,
+                                    region,
+                                    || runner.shadow_forward(bucket).map(drop),
+                                ) {
+                                    Ok(Ok(_)) => planned.push(bucket_idx),
+                                    Ok(Err(wanted_bytes)) => {
+                                        grow_to = grow_to.max(wanted_bytes);
+                                        retry.push(bucket_idx);
+                                    }
+                                    Err(error) => {
+                                        tracing::info!(
+                                            rank = index,
+                                            %bucket,
+                                            generation = kernels.number(),
+                                            %error,
+                                            "sanitizer bucket graph planning skipped; using eager \
+                                             replay"
+                                        );
+                                    }
+                                }
                             }
-                        }
-                    }
-                    (cached, planned)
-                })
+                            (planned, retry, grow_to)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, spawned)| {
+                        let handle = spawned.with_context(|| {
+                            format!("starting sanitizer rank {index}'s plan thread")
+                        })?;
+                        handle
+                            .join()
+                            .map_err(|_| anyhow!("a sanitizer rank's graph planning panicked"))
+                    })
+                    .collect::<Result<Vec<_>>>()
             })
-            .collect();
-        handles
-            .into_iter()
-            .enumerate()
-            .map(|(index, spawned)| {
-                let handle = spawned
-                    .with_context(|| format!("starting sanitizer rank {index}'s plan thread"))?;
-                handle
-                    .join()
-                    .map_err(|_| anyhow!("a sanitizer rank's graph planning panicked"))
-            })
-            .collect::<Result<Vec<_>>>()
-    })?;
+        })?;
+
+        for (index, (planned, retry, grow_to)) in round.into_iter().enumerate() {
+            planned_buckets_per_rank[index].extend(planned);
+            if grow_to > 0
+                && let Some(region) = regions_per_rank[index].as_ref()
+            {
+                if let Err(error) = region.grow_to(background, grow_to) {
+                    tracing::info!(
+                        rank = index,
+                        wanted = grow_to,
+                        %error,
+                        "growing sanitizer planning region failed; using eager replay for \
+                         remaining buckets"
+                    );
+                    pending_per_rank[index].clear();
+                } else {
+                    pending_per_rank[index] = retry;
+                }
+            } else {
+                pending_per_rank[index].clear();
+            }
+        }
+    }
+
+    let planned_per_rank: Vec<(BTreeSet<usize>, Vec<usize>)> = cached_per_rank
+        .into_iter()
+        .zip(planned_buckets_per_rank)
+        .collect();
     peers
         .check_cancelled()
         .map_err(|failure| anyhow!(failure.reason))?;

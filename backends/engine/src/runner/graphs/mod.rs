@@ -2368,50 +2368,58 @@ impl Graphs {
         })
     }
 
-    /// Plans `bucket`'s sanitizer probe step under `kernels` before its capture
-    /// ([`Graphs::capture_shadow_bucket`]): the step's forward (`ModelRunner::shadow_forward`) is
-    /// walked as [`Graphs::plan`] walks a serving bucket, so the capture finds the host work of
-    /// every native call's first launch of its shape done, and no call refuses a shape it never
-    /// planned (a trtllm-gen attention whose sanitizer shape no serving bucket has) or loads a
-    /// kernel inside the capture. These graphs are the sanitizer's own and hold no planning region
-    /// of the standing update room: the first such walk makes one in the sanitizer's private
-    /// scope (`platform::private`, booked in its ledger), growing to the exact scratch any plan
-    /// entry asks for, which later walks of these graphs share. Graphs that hold no device plan
-    /// nothing.
+    /// Ensures this sanitizer runner owns its private [`update::PlanningRegion`], allocating it
+    /// off-window before any serving-quiescent planning walk so `plan_shadow_bucket_once` never
+    /// triggers a Storage Server VMM allocation while overlapping serving workers are parked.
+    pub(crate) fn ensure_shadow_planning_region(
+        &self,
+        background: &platform::Background,
+    ) -> Result<Option<Arc<update::PlanningRegion>>> {
+        let Some(cuda) = &self.device else {
+            return Ok(None);
+        };
+        let mut held = cuda.planning.borrow_mut();
+        match held.as_ref() {
+            Some(region) => Ok(Some(Arc::clone(region))),
+            None => {
+                let bytes = self.inputs.next_multiple_of(ALIGNMENT).max(ALIGNMENT);
+                let region = Arc::new(update::PlanningRegion::growing(
+                    background,
+                    cuda.stream.device(),
+                    usize::try_from(bytes)
+                        .map_err(|_| Error::Invalid("a region past the address space".into()))?,
+                )?);
+                *held = Some(Arc::clone(&region));
+                Ok(Some(region))
+            }
+        }
+    }
+
+    /// Runs a single planning walk of `bucket` inside an already-allocated `region` without ever
+    /// growing `region` (so zero Storage Server VMM allocations occur while overlapping serving
+    /// workers are parked in a quiescent `SanitizerSlot` window).
     ///
-    /// # Errors
-    ///
-    /// When the planning region cannot be allocated, or the forward or a plan entry fails.
-    pub(crate) fn plan_shadow_bucket(
+    /// Returns `Ok(Ok(cost))` when planning succeeded, `Ok(Err(wanted))` when a plan entry
+    /// requested a larger scratch region of `wanted` bytes (caller must grow `region` outside the
+    /// quiescent window via [`update::PlanningRegion::grow_to`] and retry), or `Err(error)` on any
+    /// other failure.
+    pub(crate) fn plan_shadow_bucket_once(
         &self,
         background: &platform::Background,
         runner: &dyn Forward,
         bucket: &Bucket,
         kernels: &Arc<Generation>,
-        forward: impl FnMut() -> Result<()>,
-    ) -> Result<PlanCost> {
-        let Some(cuda) = &self.device else {
-            return Ok(PlanCost::default());
-        };
-        let region = {
-            let mut held = cuda.planning.borrow_mut();
-            match held.as_ref() {
-                Some(region) => Arc::clone(region),
-                None => {
-                    let bytes = self.inputs.next_multiple_of(ALIGNMENT).max(ALIGNMENT);
-                    let region = Arc::new(update::PlanningRegion::growing(
-                        background,
-                        cuda.stream.device(),
-                        usize::try_from(bytes).map_err(|_| {
-                            Error::Invalid("a region past the address space".into())
-                        })?,
-                    )?);
-                    *held = Some(Arc::clone(&region));
-                    region
-                }
-            }
-        };
-        self.walk(background, runner, bucket, kernels, &region, forward)
+        region: &Arc<update::PlanningRegion>,
+        mut forward: impl FnMut() -> Result<()>,
+    ) -> Result<std::result::Result<PlanCost, u64>> {
+        if self.device.is_none() {
+            return Ok(Ok(PlanCost::default()));
+        }
+        let walked = self.walk_once(background, runner, bucket, kernels, region, &mut forward);
+        if let Some(wanted) = region.take_wanted() {
+            return Ok(Err(wanted));
+        }
+        walked.map(Ok)
     }
 
     /// The planning walk of `bucket` under `kernels` in `region` ([`Graphs::plan`]): `forward`
