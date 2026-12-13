@@ -782,7 +782,7 @@ pub(crate) fn same_modules(
 /// generation's kernel sources do not hold.
 fn sourced(
     held: &[Arc<ops::Generation>],
-    entries: &BTreeMap<String, BTreeSet<String>>,
+    entries: &BTreeMap<String, BTreeSet<ops::LaunchKey>>,
     (generation, options): (u64, &Options),
     sources: &Option<Arc<ops::compute::Sources>>,
 ) -> Result<Option<Plan>> {
@@ -949,7 +949,10 @@ where
 /// and changes no shape or model.
 fn stage_modules(
     workers: &[Arc<Worker>],
-    (held, serving_keys): (&[Arc<ops::Generation>], &BTreeMap<String, BTreeSet<String>>),
+    (held, serving_keys): (
+        &[Arc<ops::Generation>],
+        &BTreeMap<String, BTreeSet<ops::LaunchKey>>,
+    ),
     plan: &Plan,
     moved: bool,
 ) -> Result<Option<PreparedWorkerModules>> {
@@ -974,17 +977,13 @@ fn stage_modules(
     let mut wanted: BTreeSet<builder::Key> = BTreeSet::new();
     for (operator, entries) in &keys {
         for entry in entries {
-            // A registered kernel's call names the path it resolved to, its identity and the
-            // keys of its modules, separated by spaces (`ops::call`).
-            if !entry.contains(' ') {
+            if entry.kernel_id.is_none() {
                 bail!(
                     "the generation launches `{operator}` `{entry}`, which no registered kernel \
                      computes"
                 );
             }
-            for word in entry.split(' ').skip(2) {
-                wanted.insert(builder::Key::parse(word)?);
-            }
+            wanted.extend(entry.module_keys.iter().cloned());
         }
     }
     // A generation of other kernel sources launches the modules of the replaced keys in place of
@@ -1075,7 +1074,7 @@ fn finish_prepared(
     let finish_one = |device: platform::DeviceId,
                       staged: crate::modules::kernels::PreparedModules| {
         if !staged.needs_load() {
-            return compiler.finish_load(staged).with_context(|| {
+            return compiler.finish_load(&staged).with_context(|| {
                 format!("loading the generation's modules on device {}", device.0)
             });
         }
@@ -1092,7 +1091,7 @@ fn finish_prepared(
             )
         })?;
         let loaded = compiler
-            .finish_load(staged)
+            .finish_load(&staged)
             .with_context(|| format!("loading the generation's modules on device {}", device.0))?;
         let _ = window.settle().with_context(|| {
             format!(
@@ -1205,9 +1204,9 @@ fn size(
 
 /// The keys a generation's devices launch: `serving`'s, and those of every shape of `shapes`.
 fn shaped_keys(
-    serving: &BTreeMap<String, BTreeSet<String>>,
+    serving: &BTreeMap<String, BTreeSet<ops::LaunchKey>>,
     shapes: &Shapes,
-) -> BTreeMap<String, BTreeSet<String>> {
+) -> BTreeMap<String, BTreeSet<ops::LaunchKey>> {
     let mut keys = serving.clone();
     for measured in shapes.iter().flatten().flatten() {
         for record in &measured.keys {
@@ -1533,8 +1532,10 @@ fn launched(workers: &[Arc<Worker>]) -> Result<Vec<Vec<BTreeSet<LaunchRecord>>>>
 /// Every launch entry of `launched` ([`launched`]), by operator: what every device's forwards
 /// launch. A generation of other graph options adds its shapes' entries ([`shaped_keys`]), and
 /// one of another model its profiles'.
-fn by_operator(launched: &[Vec<BTreeSet<LaunchRecord>>]) -> BTreeMap<String, BTreeSet<String>> {
-    let mut keys: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+fn by_operator(
+    launched: &[Vec<BTreeSet<LaunchRecord>>],
+) -> BTreeMap<String, BTreeSet<ops::LaunchKey>> {
+    let mut keys: BTreeMap<String, BTreeSet<ops::LaunchKey>> = BTreeMap::new();
     for record in launched.iter().flatten().flatten() {
         keys.entry(record.operator.clone().into_owned())
             .or_default()

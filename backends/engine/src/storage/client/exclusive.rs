@@ -11,7 +11,7 @@ use service::lock;
 use storage::protocol::Sharing;
 use storage::{Key, Location, Mode, Scope, StorageRecord};
 
-use super::{StorageClient, byte_tensor};
+use super::{StorageClient, byte_tensor, storage_error};
 use crate::error::{Error, Result};
 use crate::storage::allocation::{Storage, await_returned};
 use crate::storage::exclusive::{ExclusiveConfig, ExclusiveStorage, SegmentedConfig};
@@ -135,14 +135,18 @@ impl ExclusiveStorage for StorageClient {
             return Ok(());
         }
         let gpu = self.gpu(device)?;
-        if let Ok(usage) = self.usage_raw(vec![gpu]) {
-            let quota = self.of_deployment(gpu, usage.quotas);
-            if let Some(limit) = quota.limit {
-                let free = limit.saturating_sub(quota.usage());
-                let deficit = bytes.saturating_sub(free);
-                if deficit > 0 {
-                    let _ = self.inner.transport.request_reclaim(gpu, deficit);
-                }
+        let usage = self
+            .usage_raw(vec![gpu])
+            .map_err(|error| storage_error("reading GPU usage before reclaim", error))?;
+        let quota = self.of_deployment(gpu, usage.quotas);
+        if let Some(limit) = quota.limit {
+            let free = limit.saturating_sub(quota.usage());
+            let deficit = bytes.saturating_sub(free);
+            if deficit > 0 {
+                self.inner
+                    .transport
+                    .request_reclaim(gpu, deficit)
+                    .map_err(|error| storage_error("requesting reclaim room", error))?;
             }
         }
         Ok(())

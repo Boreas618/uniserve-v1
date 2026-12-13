@@ -447,8 +447,7 @@ fn installed(device: DeviceId, table: &[ops::LaunchRecord]) -> ops::Generation {
     let jobs = jobs(device);
     let keys: std::collections::BTreeSet<builder::Key> = table
         .iter()
-        .flat_map(|record| crate::modules::kernels::launch_entry_keys(&record.key))
-        .map(|word| builder::Key::parse(word).unwrap())
+        .flat_map(|record| record.key.module_keys.iter().cloned())
         .collect();
     let requests: Vec<builder::Request> = keys
         .iter()

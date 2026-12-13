@@ -487,10 +487,9 @@ impl GateTally {
                         .collect();
                     handles
                         .into_iter()
-                        .map(|handle| {
-                            handle.join().unwrap_or_else(|_| {
-                                panic!("sanitizer tally worker thread panicked")
-                            })
+                        .map(|handle| match handle.join() {
+                            Ok(rows) => rows,
+                            Err(payload) => std::panic::resume_unwind(payload),
                         })
                         .collect()
                 });
@@ -961,10 +960,9 @@ pub(crate) fn agreement<'a>(
                 .collect();
             handles
                 .into_iter()
-                .map(|handle| {
-                    handle
-                        .join()
-                        .unwrap_or_else(|_| panic!("sanitizer agreement worker thread panicked"))
+                .map(|handle| match handle.join() {
+                    Ok(rows) => rows,
+                    Err(payload) => std::panic::resume_unwind(payload),
                 })
                 .collect()
         });

@@ -98,16 +98,14 @@ struct Reservation {
 impl Budget for Reservation {
     fn reserve(&self, device: DeviceId, pool: PoolKind, bytes: u64) -> platform::Result<()> {
         let index = pool.index();
-        let (prev, sum) = {
-            let mut mapped = lock(&self.mapped);
-            let prev = mapped[index];
-            mapped[index] = bytes;
-            let sum: u64 = mapped.iter().sum();
-            (prev, sum)
-        };
+        // Hold `self.mapped` across the outbound reservation RPC so concurrent pool updates
+        // reach Storage Server in strict linearizable order and an earlier total can never
+        // overwrite a newer one.
+        let mut mapped = lock(&self.mapped);
+        let prev = mapped[index];
+        mapped[index] = bytes;
+        let sum: u64 = mapped.iter().sum();
 
-        // Perform Storage Server IPC without holding `self.mapped`; roll back on refusal so the
-        // local accounting stays exact and preserve refusal semantics via `Error::Refused`.
         let limit = self.usage.limit.load(Ordering::Acquire);
         if let Err(error) = self.client.reserve(
             device,
@@ -115,10 +113,7 @@ impl Budget for Reservation {
             limit,
             vec![(StorageTag::GraphPool, sum)],
         ) {
-            let mut mapped = lock(&self.mapped);
-            if mapped[index] == bytes {
-                mapped[index] = prev;
-            }
+            mapped[index] = prev;
             return Err(platform::Error::Refused {
                 operation: "reserve",
                 rule: error.to_string(),

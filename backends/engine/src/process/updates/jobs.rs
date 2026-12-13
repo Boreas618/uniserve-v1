@@ -339,7 +339,7 @@ pub(super) struct ProgramSwap {
 pub(super) fn apply_program_swap(
     schedulers: &[Sender<crate::scheduler::Message>],
     chat: &chat::ChatEngine,
-    router: &std::sync::Mutex<router::Router>,
+    router: &router::Router,
     handlers: &HandlerPool,
     program: reports::ProgramReady,
     queued: Instant,
@@ -361,7 +361,7 @@ pub(super) fn apply_program_swap(
         // The requests that arrive from here on are routed and handled by the program's
         // instances, prepared beside serving.
         service::logging::timed("adopt", || {
-            let replaced = service::lock(router).install(routed);
+            let replaced = router.install(routed);
             crate::reaper::reap(replaced);
             handlers.install(hosts);
             chat.adopt_processor(

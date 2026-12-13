@@ -385,7 +385,7 @@ mod tests {
         );
         assert!(call.spans(&mut named([12, 0, 0, 0])).is_err());
 
-        // Dual-arena ring views on GB200 exceed `i32::MAX` rows (e.g. 167 GiB / 16 B > 10B rows).
+        // Large dual-arena ring views can exceed `i32::MAX` rows (requiring 64-bit row indices).
         let huge_into = Operand::meta(0x20_000, DType::I32, &[12_000_000_000, 4]);
         let huge_rows = at(0x1000, DType::I64, &[2]);
         let huge_src = at(0x2000, DType::I32, &[2, 4]);

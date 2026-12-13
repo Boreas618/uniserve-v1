@@ -608,20 +608,7 @@ fn respond(
                 // group's is read once the job completed.
                 let status = submission.wait();
                 let ended = group.map_or(Ok(0), |group| route.completed(group));
-                let response = match (status, ended) {
-                    (Status::Success((output, requests)), Ok(ended)) => {
-                        MainProcessResponse::result(output, &requests, ended)
-                    }
-                    (Status::Success(_), Err(error)) => MainProcessResponse::from_error(&error, 0),
-                    (Status::Failed(error), ended) => {
-                        let ended = ended.unwrap_or(0);
-                        MainProcessResponse::from_fault(error.as_ref(), ended)
-                    }
-                    (Status::Cancelled, ended) => MainProcessResponse::cancelled(
-                        "the job was cancelled".into(),
-                        ended.unwrap_or(0),
-                    ),
-                };
+                let response = status_to_response(status, ended);
                 if responses.send(FromPeer { id, response }).is_err() {
                     return;
                 }
@@ -633,12 +620,20 @@ fn respond(
 
 type InstallOutcome = Status<(BatchOutput, Vec<Request>), Fault>;
 
-/// Converts a settled non-watermarked submission status into its peer wire response.
-fn status_to_response(status: InstallOutcome) -> MainProcessResponse {
-    match status {
-        Status::Success((output, requests)) => MainProcessResponse::result(output, &requests, 0),
-        Status::Failed(error) => MainProcessResponse::from_fault(error.as_ref(), 0),
-        Status::Cancelled => MainProcessResponse::Cancelled { ended: 0 },
+/// Converts a settled submission status and optional group watermark read into its peer wire
+/// response.
+fn status_to_response(status: InstallOutcome, ended: Result<u64>) -> MainProcessResponse {
+    match (status, ended) {
+        (Status::Success((output, requests)), Ok(ended)) => {
+            MainProcessResponse::result(output, &requests, ended)
+        }
+        (Status::Success(_), Err(error)) => MainProcessResponse::from_error(&error, 0),
+        (Status::Failed(error), ended) => {
+            MainProcessResponse::from_fault(error.as_ref(), ended.unwrap_or(0))
+        }
+        (Status::Cancelled, ended) => MainProcessResponse::Cancelled {
+            ended: ended.unwrap_or(0),
+        },
     }
 }
 
@@ -685,7 +680,7 @@ fn respond_event_driven(
     wake: service::Wake,
 ) {
     submission.on_complete(move |status| {
-        let response = status_to_response(status);
+        let response = status_to_response(status, Ok(0));
         if responses.send(FromPeer { id, response }).is_ok() {
             wake.wake();
         }
@@ -910,7 +905,7 @@ fn upstream_link(
                 MainProcessRequest::Rollback { generation } => (None, route.rollback(generation)),
                 MainProcessRequest::StageColdInstall { group } => {
                     let response =
-                        match route.set_staged_cold_install_indexed(group, true, |worker_index| {
+                        match route.enable_staged_cold_install_indexed(group, |worker_index| {
                             let responses = responses.clone();
                             let wake = wake.clone();
                             let peer_cold = Arc::clone(&peer_cold);
@@ -1028,7 +1023,7 @@ fn upstream_link(
                                 let final_status = lock(&outcome).take().unwrap_or_else(|| {
                                     Status::Success((BatchOutput::default(), Vec::new()))
                                 });
-                                let reply = status_to_response(final_status);
+                                let reply = status_to_response(final_status, Ok(0));
                                 let mut order = lock(&peer_cold);
                                 let deferred = order
                                     .discarding

@@ -298,7 +298,7 @@ impl ExecutionCounts {
             for record in table.into_iter().flatten() {
                 let launch = KernelLaunch {
                     operator: record.operator.as_ref().to_owned(),
-                    kernel: record.key.clone(),
+                    kernel: record.key.to_string(),
                 };
                 *self.kernels.entry(launch).or_default() += forwards;
             }
@@ -340,14 +340,17 @@ pub(super) struct State {
     /// Phase-2 activation (`activate_staged_on_demand`) or discard (`discard_staged_on_demand`).
     /// Never replayed until activated so cross-host groups never split between graph and eager.
     pub(super) staged_cold: HashMap<(Bucket, u64), Graph>,
-    /// The replays of each bucket since the graphs were made: what orders a generation's
-    /// captures, the most used bucket first ([`Graphs::prepare`]).
-    pub(super) uses: HashMap<Bucket, u64>,
+    /// The replays of each bucket since the graphs were made, indexed by interned [`BucketId`]:
+    /// what orders a generation's captures, the most used bucket first ([`Graphs::prepare`]).
+    pub(super) uses: HashMap<BucketId, u64>,
     /// Monotonic logical clock incremented on every replay and on-demand graph install to order
     /// deterministic LRU eviction identically across TP ranks.
     pub(super) lru_tick: u64,
-    /// Last logical tick at which each bucket was installed or replayed.
-    pub(super) last_used: HashMap<Bucket, u64>,
+    /// Last logical tick at which each interned [`BucketId`] was installed or replayed.
+    pub(super) last_used: HashMap<BucketId, u64>,
+    /// Cached count of distinct buckets holding at least one graph at or below `serving`, kept in
+    /// sync whenever `graphs` or `serving` mutates so [`Graphs::captured_count`] is O(1).
+    pub(super) captured_serving_count: usize,
     /// Optional steady-state cap on resident serving graphs; when exceeded by `install_on_demand`
     /// in `Phase::Steady`, the least-recently-used serving graph is deterministically evicted and
     /// parked behind a non-blocking stream event.
@@ -677,18 +680,11 @@ impl Graph {
             .table
             .iter()
             .map(|record| {
-                let key = record
-                    .key
-                    .split(' ')
-                    .map(|word| {
-                        builder::Key::parse(word)
-                            .ok()
-                            .and_then(|key| replaced.get(&key))
-                            .map_or_else(|| word.to_owned(), |key| key.as_str().to_owned())
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                LaunchRecord::new(record.operator.clone(), key, record.path.clone())
+                LaunchRecord::new(
+                    record.operator.clone(),
+                    record.key.retargeted(replaced),
+                    record.path.clone(),
+                )
             })
             .collect();
         let templates = match &self.executable {
@@ -730,14 +726,11 @@ fn retargeted_pairs(
 ) -> Result<Option<ImagePairs>> {
     let mut pairs: ImagePairs = Vec::new();
     for record in &graph.table {
-        for word in record.key.split(' ').skip(2) {
-            let Some((key, next_key)) = builder::Key::parse(word)
-                .ok()
-                .and_then(|key| replaced.get(&key).map(|next_key| (key, next_key)))
-            else {
+        for key in &record.key.module_keys {
+            let Some(next_key) = replaced.get(key) else {
                 continue;
             };
-            let kept = graph.kernels.module(&key).ok_or_else(|| {
+            let kept = graph.kernels.module(key).ok_or_else(|| {
                 Error::Invariant(format!("bucket {bucket}'s graph holds no module {key}"))
             })?;
             let image = next.module(next_key).ok_or_else(|| {
@@ -1103,10 +1096,11 @@ impl Graphs {
                     )));
                 }
             }
+            let installed_bid = state.intern_bucket(bucket);
             record_installed_graph(&mut state, bucket.clone(), number, graph);
             state.lru_tick = state.lru_tick.saturating_add(1);
             let tick = state.lru_tick;
-            state.last_used.insert(bucket.clone(), tick);
+            state.last_used.insert(installed_bid, tick);
 
             if state.lifecycle.phase == Phase::Steady
                 && let Some(cap) = state.max_resident_graphs
@@ -1117,8 +1111,14 @@ impl Graphs {
                         .keys()
                         .filter(|(b, g)| *g == serving && b != bucket)
                         .min_by(|(a, _), (b, _)| {
-                            let ta = state.last_used.get(a).copied().unwrap_or(0);
-                            let tb = state.last_used.get(b).copied().unwrap_or(0);
+                            let ta = state
+                                .lookup_bucket(a)
+                                .and_then(|id| state.last_used.get(&id).copied())
+                                .unwrap_or(0);
+                            let tb = state
+                                .lookup_bucket(b)
+                                .and_then(|id| state.last_used.get(&id).copied())
+                                .unwrap_or(0);
                             ta.cmp(&tb).then_with(|| a.cmp(b))
                         })
                         .map(|(b, _)| b.clone());
@@ -1142,12 +1142,13 @@ impl Graphs {
                     if !launched {
                         let _ = state.lifecycle.return_leases(gid);
                     }
-                    state.last_used.remove(&victim);
+                    state.last_used.remove(&vbid);
                     if let Some(evicted) = state.graphs.remove(&(victim.clone(), serving)) {
                         state.evicted_ready.push((serving, victim));
                         parked_evicted.push((evicted, launched));
                     }
                 }
+                state.refresh_captured_count();
                 if self.device.is_none() {
                     while state.pass_one_stream_item() {}
                 }
@@ -1206,24 +1207,17 @@ impl Graphs {
     #[cfg(test)]
     pub(crate) fn record_replay(&self, bucket: &Bucket) {
         let mut state = self.state.borrow_mut();
-        *state.uses.entry(bucket.clone()).or_default() += 1;
+        let bid = state.intern_bucket(bucket);
+        *state.uses.entry(bid).or_default() += 1;
         state.lru_tick = state.lru_tick.saturating_add(1);
         let tick = state.lru_tick;
-        state.last_used.insert(bucket.clone(), tick);
+        state.last_used.insert(bid, tick);
     }
 
     /// Number of distinct buckets currently holding at least one graph at or below the serving
     /// generation.
     pub(crate) fn captured_count(&self) -> usize {
-        let state = self.state.borrow();
-        let serving = state.serving.number();
-        let distinct: BTreeSet<&Bucket> = state
-            .graphs
-            .keys()
-            .filter(|(_, generation)| *generation <= serving)
-            .map(|(bucket, _)| bucket)
-            .collect();
-        distinct.len()
+        self.state.borrow().captured_serving_count
     }
 
     /// Whether any on-demand cold bucket captured during preparation has not yet been replaced by
@@ -1235,7 +1229,12 @@ impl Graphs {
     /// Snapshot of cumulative replay counts by bucket for prioritizing hot buckets across shape
     /// updates.
     pub(crate) fn uses_snapshot(&self) -> HashMap<Bucket, u64> {
-        self.state.borrow().uses.clone()
+        let state = self.state.borrow();
+        state
+            .uses
+            .iter()
+            .filter_map(|(&bid, &count)| state.ids.get(bid).map(|b| (b.clone(), count)))
+            .collect()
     }
 
     /// What generation `next`, of the serving modules byte for byte and other kernel sources,
@@ -1419,6 +1418,7 @@ impl Graphs {
             cuda.launching.set_kernels(Arc::clone(&next));
         }
         state.serving = next;
+        state.refresh_captured_count();
         Ok(())
     }
 
@@ -1483,6 +1483,7 @@ impl Graphs {
                 evicted_graphs.push(graph);
             }
         }
+        state.refresh_captured_count();
         let stale_staged: Vec<(Bucket, u64)> = state
             .staged_cold
             .keys()
@@ -1627,6 +1628,7 @@ impl Graphs {
                 dropped_graphs.push(graph);
             }
         }
+        state.refresh_captured_count();
         let stale_staged: Vec<(Bucket, u64)> = state
             .staged_cold
             .keys()
@@ -1665,7 +1667,7 @@ impl Graphs {
             .into_iter()
             .filter_map(|bucket| {
                 let launches = self.served_launches(&bucket)?;
-                let uses = self.state.borrow().uses.get(&bucket).copied().unwrap_or(0);
+                let uses = self.state.borrow().uses_of(&bucket);
                 Some((bucket, launches, uses))
             })
             .collect()
@@ -1838,7 +1840,7 @@ impl Graphs {
                 if *generation != serving {
                     return None;
                 }
-                if state.uses.get(bucket).copied().unwrap_or(0) > 0 {
+                if state.uses_of(bucket) > 0 {
                     return None;
                 }
                 if !predicate(bucket) {
@@ -1862,6 +1864,9 @@ impl Graphs {
                 }
                 evicted.push(bucket);
             }
+        }
+        if !dropped.is_empty() {
+            state.refresh_captured_count();
         }
         drop(state);
         if !dropped.is_empty() {
@@ -2254,7 +2259,7 @@ impl Graphs {
         launch_permit: Option<super::barrier::LaunchPermit>,
     ) -> Result<Vec<Tensor>> {
         let mut state = self.state.borrow_mut();
-        let bid = state.lookup_bucket(&key.0);
+        let bid = state.intern_bucket(&key.0);
         let State {
             lifecycle,
             graphs,
@@ -2291,15 +2296,14 @@ impl Graphs {
         cuda.done.record(&cuda.stream)?;
         // Record the first launch of this graph handle in `GraphLifecycle` so `evict_unused` sees
         // accurate `rec.launched` state without growing `stream_queue` per step.
-        if let Some(bid) = bid
-            && let Some(&gid) = lifecycle.active.get(&(bid, key.1))
+        if let Some(&gid) = lifecycle.active.get(&(bid, key.1))
             && lifecycle.graphs.get(&gid).is_some_and(|rec| !rec.launched)
         {
             let _ = lifecycle.launch_graph(gid);
         }
-        *uses.entry(key.0.clone()).or_default() += 1;
+        *uses.entry(bid).or_default() += 1;
         *lru_tick = lru_tick.saturating_add(1);
-        last_used.insert(key.0.clone(), *lru_tick);
+        last_used.insert(bid, *lru_tick);
         counts.record_replay(key.0, key.1, executable.kernel_nodes());
         let outputs = graph.outputs.clone();
         state.drain_completed_stream_points();
@@ -2352,7 +2356,7 @@ impl Graphs {
         // A stable sort keeps the given order among buckets of as many replays.
         order.sort_by_key(|bucket| {
             let served = state.served(bucket).is_some();
-            let uses = state.uses.get(bucket).copied().unwrap_or(0);
+            let uses = state.uses_of(bucket);
             (served, std::cmp::Reverse(uses))
         });
 
@@ -2375,7 +2379,7 @@ pub(super) fn same_launches(left: &[LaunchRecord], right: &[LaunchRecord]) -> bo
 }
 
 /// Whether `next` launches the call under `key` with another kernel than `serving`.
-fn kernel_changed(key: &str, serving: &Generation, next: &Generation) -> bool {
+fn kernel_changed(key: &ops::LaunchKey, serving: &Generation, next: &Generation) -> bool {
     let (held, new) = (serving.images(key), next.images(key));
     held.len() != new.len()
         || held
@@ -2488,6 +2492,7 @@ fn record_installed_graph(state: &mut State, bucket: Bucket, number: u64, graph:
         .note_input_bound(&bucket, input_bound(&graph.copies));
     state.profiles.ensure_table(&bucket, || graph.table.clone());
     state.graphs.insert((bucket, number), graph);
+    state.refresh_captured_count();
 }
 
 impl State {
@@ -2507,6 +2512,7 @@ impl State {
             uses: HashMap::new(),
             lru_tick: 0,
             last_used: HashMap::new(),
+            captured_serving_count: 0,
             max_resident_graphs: None,
             evicted_ready: Vec::new(),
             buffer,
@@ -2516,6 +2522,23 @@ impl State {
             counts: ExecutionCounts::default(),
             stream_drains: StreamDrainQueue::new(),
         }
+    }
+
+    pub(super) fn uses_of(&self, bucket: &Bucket) -> u64 {
+        self.lookup_bucket(bucket)
+            .and_then(|bid| self.uses.get(&bid).copied())
+            .unwrap_or(0)
+    }
+
+    pub(super) fn refresh_captured_count(&mut self) {
+        let serving = self.serving.number();
+        let distinct: BTreeSet<&Bucket> = self
+            .graphs
+            .keys()
+            .filter(|(_, generation)| *generation <= serving)
+            .map(|(bucket, _)| bucket)
+            .collect();
+        self.captured_serving_count = distinct.len();
     }
 
     /// Number of entries currently in `lifecycle.stream_queue` not yet covered by a queued

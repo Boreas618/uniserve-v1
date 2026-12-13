@@ -801,6 +801,7 @@ mod idle_serving {
                 PageTable::new(group, &[(0, 8)], &[0]),
                 wm,
                 rank,
+                crate::worker::WorkerTelemetry::default(),
             )
             .expect("spawn noop worker"),
         );

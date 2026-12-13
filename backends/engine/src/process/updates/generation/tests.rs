@@ -443,7 +443,7 @@ fn entries(modules: &[u8]) -> BTreeSet<ops::LaunchRecord> {
         .map(|&index| {
             ops::LaunchRecord::new(
                 "gemm",
-                format!("gemm/{index} package {}", module(index)),
+                ops::LaunchKey::registered(format!("gemm/{index}"), "package", vec![module(index)]),
                 "",
             )
         })
@@ -646,6 +646,7 @@ fn generation_measurement_exposes_new_kernel_sources_from_stated_package() {
             crate::storage::pool::PageTable::new(crate::executor::tests::GROUP, &[(0, 64)], &[0]),
             crate::worker::Watermark::new(crate::executor::tests::GROUP, 1, Vec::new()),
             0,
+            crate::worker::WorkerTelemetry::default(),
         )
         .unwrap(),
     );
@@ -1034,6 +1035,7 @@ fn generation_kernels_synchronizes_leader_and_peer_prepare_inside_one_boundary()
             crate::storage::pool::PageTable::new(crate::executor::tests::GROUP, &[(0, 64)], &[0]),
             crate::worker::Watermark::new(crate::executor::tests::GROUP, 1, Vec::new()),
             0,
+            crate::worker::WorkerTelemetry::default(),
         )
         .unwrap(),
     );

@@ -61,19 +61,10 @@ pub(super) fn kernel_entries_of(
 ) -> BTreeSet<String> {
     let mut entries = BTreeSet::new();
     for record in keys {
-        let (op, entry) = (record.operator.as_ref(), record.key.as_str());
+        let op = record.operator.as_ref();
         let resolved = match replaced {
-            Some(map) if !map.is_empty() => entry
-                .split(' ')
-                .map(|word| {
-                    builder::Key::parse(word)
-                        .ok()
-                        .and_then(|key| map.get(&key))
-                        .map_or_else(|| word.to_owned(), ToString::to_string)
-                })
-                .collect::<Vec<_>>()
-                .join(" "),
-            _ => entry.to_owned(),
+            Some(map) if !map.is_empty() => record.key.retargeted(map).to_string(),
+            _ => record.key.to_string(),
         };
         entries.insert(format!("launch:{op}:{resolved}"));
     }
@@ -1122,11 +1113,11 @@ fn replaced_paths(
         .filter(|record| {
             record
                 .key
-                .split(' ')
-                .skip(2)
-                .any(|word| builder::Key::parse(word).is_ok_and(|key| replaced.contains_key(&key)))
+                .module_keys
+                .iter()
+                .any(|key| replaced.contains_key(key))
         })
-        .filter_map(|record| record.key.split(' ').next().map(str::to_owned))
+        .map(|record| record.key.kernel_path.clone())
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
@@ -1136,11 +1127,11 @@ pub(super) fn changed_paths(
     golden: &BTreeSet<ops::LaunchRecord>,
     candidate: &BTreeSet<ops::LaunchRecord>,
 ) -> Vec<String> {
-    let served: BTreeSet<&str> = golden.iter().map(|record| record.key.as_str()).collect();
+    let served: BTreeSet<&ops::LaunchKey> = golden.iter().map(|record| &record.key).collect();
     candidate
         .iter()
-        .filter(|record| !served.contains(record.key.as_str()))
-        .filter_map(|record| record.key.split(' ').next().map(str::to_owned))
+        .filter(|record| !served.contains(&record.key))
+        .map(|record| record.key.kernel_path.clone())
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()

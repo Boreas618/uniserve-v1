@@ -202,6 +202,7 @@ fn spawn_worker_route(
             tables,
             Arc::clone(&watermark),
             0,
+            crate::worker::WorkerTelemetry::default(),
         )
         .expect("worker spawns"),
     );
@@ -847,6 +848,7 @@ fn asymmetric_queue_close_with_in_flight_worker_aborts_communicators_before_join
             PageTable::new(GROUP, &[(0, 1024)], &[0]),
             Arc::clone(&watermark),
             0,
+            crate::worker::WorkerTelemetry::default(),
         )
         .expect("rank 0 worker"),
     );
@@ -858,6 +860,7 @@ fn asymmetric_queue_close_with_in_flight_worker_aborts_communicators_before_join
             PageTable::new(GROUP, &[(0, 1024)], &[0]),
             Arc::clone(&watermark),
             1,
+            crate::worker::WorkerTelemetry::default(),
         )
         .expect("rank 1 worker"),
     );
@@ -980,6 +983,7 @@ fn idle_sibling_rank_cannot_enter_retire_before_abort_communicators() {
             PageTable::new(GROUP, &[(0, 1024)], &[0]),
             Arc::clone(&watermark),
             0,
+            crate::worker::WorkerTelemetry::default(),
         )
         .expect("rank 0 worker"),
     );
@@ -991,6 +995,7 @@ fn idle_sibling_rank_cannot_enter_retire_before_abort_communicators() {
             PageTable::new(GROUP, &[(0, 1024)], &[0]),
             Arc::clone(&watermark),
             1,
+            crate::worker::WorkerTelemetry::default(),
         )
         .expect("rank 1 worker"),
     );
@@ -1271,6 +1276,7 @@ fn multi_host_startup_warms_concurrently_before_route_stage_cold_install_handsha
                 PageTable::new(GROUP, &[(0, 1024)], &[0]),
                 Arc::clone(&peer_wm),
                 0,
+                crate::worker::WorkerTelemetry::default(),
             )
             .expect("peer worker"),
         );
@@ -1309,6 +1315,7 @@ fn multi_host_startup_warms_concurrently_before_route_stage_cold_install_handsha
             PageTable::new(GROUP, &[(0, 1024)], &[0]),
             Arc::clone(&leader_wm),
             0,
+            crate::worker::WorkerTelemetry::default(),
         )
         .expect("leader worker"),
     );

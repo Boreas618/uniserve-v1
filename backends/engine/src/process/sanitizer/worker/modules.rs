@@ -244,7 +244,7 @@ fn finish_load_measured(
     prepared: crate::modules::kernels::PreparedModules,
 ) -> Result<Vec<(builder::Key, Arc<ops::Image>)>> {
     if !prepared.needs_load() {
-        return compiler.finish_load(prepared);
+        return compiler.finish_load(&prepared);
     }
     let window = platform::private::MeasuredWindow::enter(
         device,
@@ -252,7 +252,7 @@ fn finish_load_measured(
         0,
     )
     .with_context(|| format!("entering sanitizer measurement window on {device}"))?;
-    let loaded = compiler.finish_load(prepared)?;
+    let loaded = compiler.finish_load(&prepared)?;
     window
         .settle()
         .with_context(|| format!("settling sanitizer module load bytes on {device}"))?;
@@ -272,7 +272,7 @@ pub(super) fn compile_and_load(
         .map_err(|error| Failure::clean(format!("compiling candidate kernels: {error:#}")))?;
     if !prepared.needs_load() {
         return compiler
-            .finish_load(prepared)
+            .finish_load(&prepared)
             .map_err(|error| Failure::poisoned(format!("loading candidate kernels: {error:#}")));
     }
     let window = platform::private::MeasuredWindow::enter(
@@ -282,7 +282,7 @@ pub(super) fn compile_and_load(
     )
     .map_err(|error| Failure::clean(format!("entering sanitizer measurement window: {error:#}")))?;
     let loaded = compiler
-        .finish_load(prepared)
+        .finish_load(&prepared)
         .map_err(|error| Failure::poisoned(format!("loading candidate kernels: {error:#}")))?;
     window.settle().map_err(|error| {
         Failure::clean(format!("settling sanitizer module load bytes: {error:#}"))

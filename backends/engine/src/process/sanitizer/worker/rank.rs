@@ -185,12 +185,19 @@ pub(super) fn open_sanitizer_ranks(
     if cancel.is_cancelled() {
         anyhow::bail!("sanitizer cancelled before opening ranks");
     }
+    if baselines.len() != ranks.len() {
+        anyhow::bail!(
+            "sanitizer baseline count ({}) does not match rank count ({})",
+            baselines.len(),
+            ranks.len()
+        );
+    }
     let outcomes: Vec<Result<SanitizerRankMemory>> = std::thread::scope(|scope| {
         let spawned: Vec<_> = ranks
             .iter_mut()
+            .zip(baselines.iter().copied())
             .enumerate()
-            .map(|(index, rank)| {
-                let baseline = baselines.get(index).copied().unwrap_or(0);
+            .map(|(index, (rank, baseline))| {
                 spawn_scoped_with_scope(scope, format!("sanitizer-open-{index}"), move || {
                     open_sanitizer_rank(
                         rank,

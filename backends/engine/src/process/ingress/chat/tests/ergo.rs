@@ -102,7 +102,7 @@ fn post_chat(
         panic!("expected Action::Generate");
     };
     let lowered = engine
-        .lower(modules, generate, RequestId(1), 0, None, 20)
+        .lower_with_extras(modules, generate, &[], (RequestId(1), 0), (None, 20))
         .map(|mut choices| choices.remove(0));
     (key, request, lowered)
 }

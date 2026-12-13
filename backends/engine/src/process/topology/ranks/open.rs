@@ -1431,15 +1431,14 @@ pub(crate) fn spawn_workers(
             .iter()
             .find(|group| group.group() == *id)
             .context("every placed group has a watermark")?;
-        let worker = Worker::spawn_with(
+        let worker = Worker::spawn(
             device,
             runners,
             Arc::clone(&rank.kernels),
             tables,
             Arc::clone(group_watermark),
             *place,
-            markers.clone(),
-            Arc::clone(&nvtx_ranges),
+            crate::worker::WorkerTelemetry::new(markers.clone(), Arc::clone(&nvtx_ranges)),
         )?
         .with_global_rank(rank.model_runner.rank());
         // Ownership of the rank's communicators has moved into the spawned worker thread; drop

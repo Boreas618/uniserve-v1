@@ -123,7 +123,7 @@ pub struct KvCacheConfig {
     pub segments: Option<Vec<PlaneSegment>>,
     /// The step pages the rank keeps after the region's memory.
     pub step: StepCounts,
-    /// Scheduler pipeline depth retained for deployment configuration compatibility.
+    /// Scheduler pipeline depth used to size the mutable arena's concurrent working-set segments.
     pub queue_depth: usize,
     /// Hardware write-protection mode (`"always"` or `"off"`).
     pub write_protection: WriteProtection,
@@ -938,7 +938,7 @@ fn per_page_states(
             .appended()
             .map(|(class, appended)| {
                 let indices = (bytes / appended.align) as usize;
-                PerPage::new(class, appended, layout.positions, (0, indices), None)
+                PerPage::new(class, appended, layout.positions, indices, None)
             })
             .collect(),
     }

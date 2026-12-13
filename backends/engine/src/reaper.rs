@@ -1,26 +1,24 @@
-//! Bounded background reaper worker for deferred teardowns and C-heap purges.
+//! Background reaper worker for deferred teardowns and C-heap purges.
 //!
 //! Dropping a replaced WebAssembly store, purging jemalloc's capture arena, or finalizing an
 //! abnormal-drop cleanup can unmap memory or run slow teardown work that must not stall a serving
-//! or lock-holding thread. All such tasks funnel into one bounded resident worker channel
-//! (`CAPACITY`), eliminating unbounded per-call OS thread creation while falling back to the
-//! calling thread only if the worker cannot start or the bounded queue is full.
+//! or lock-holding thread. All such tasks funnel into one unbounded resident worker channel,
+//! eliminating per-call OS thread creation and ensuring serving/lock-holding threads never run
+//! teardown inline due to a full queue (falling back inline only if the worker thread could not
+//! start or exited).
 
 use std::sync::OnceLock;
 
-use crossbeam_channel::{Sender, TrySendError};
+use crossbeam_channel::Sender;
 
 type Task = Box<dyn FnOnce() + Send + 'static>;
-
-/// Maximum queued background teardown/purge tasks before applying backpressure on the caller.
-const CAPACITY: usize = 256;
 
 static WORKER: OnceLock<Option<Sender<Task>>> = OnceLock::new();
 
 fn worker() -> Option<&'static Sender<Task>> {
     WORKER
         .get_or_init(|| {
-            let (tx, rx) = crossbeam_channel::bounded::<Task>(CAPACITY);
+            let (tx, rx) = crossbeam_channel::unbounded::<Task>();
             match std::thread::Builder::new()
                 .name("reaper".to_owned())
                 .spawn(move || {
@@ -44,33 +42,21 @@ fn worker() -> Option<&'static Sender<Task>> {
         .as_ref()
 }
 
-/// Runs `task` on the bounded background reaper thread, falling back to the calling thread if the
-/// worker could not start or its queue is full.
+/// Runs `task` on the background reaper thread, falling back to the calling thread only if the
+/// worker could not start or exited.
 pub(crate) fn run(task: impl FnOnce() + Send + 'static) {
     let task: Task = Box::new(task);
     let Some(tx) = worker() else {
         task();
         return;
     };
-    if let Err(error) = tx.try_send(task) {
-        let task = match error {
-            TrySendError::Full(task) => {
-                tracing::warn!(
-                    capacity = CAPACITY,
-                    "reaper queue full; running teardown inline"
-                );
-                task
-            }
-            TrySendError::Disconnected(task) => {
-                tracing::warn!("reaper worker exited; running teardown inline");
-                task
-            }
-        };
+    if let Err(crossbeam_channel::SendError(task)) = tx.send(task) {
+        tracing::warn!("reaper worker exited; running teardown inline");
         task();
     }
 }
 
-/// Drops `ended`, which nothing else holds, on the bounded background reaper thread.
+/// Drops `ended`, which nothing else holds, on the background reaper thread.
 pub(crate) fn reap<T: Send + 'static>(ended: T) {
     run(move || drop(ended));
 }

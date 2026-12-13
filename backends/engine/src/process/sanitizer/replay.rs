@@ -8,7 +8,7 @@
 //! canonical order of their content ([`into_canonical_order`]) so that the plans of a set of rows
 //! do not depend on the order its requests arrived in:
 //! - A **full-batch plan** (`B` rows): prefix reconstruction, the captured step, and
-//!   [`FOLLOWUP_DECODE_STEPS`] (`D = 4`) teacher-forced follow-up decode steps.
+//!   [`FOLLOWUP_DECODE_STEPS`] teacher-forced follow-up decode steps.
 //! - **Matched-sample bisections** ([`Bisection`]) executed on pinned Gen 0 `GoldenRef` to measure
 //!   natural floating-point / MoE-routing JSD noise (`eps_nat_max`, `eps_nat_mean`): the batch's
 //!   rows re-executed as two half-batches once for each bit of a row index ([`row_bit_halves`])
@@ -41,7 +41,7 @@ use crate::batch::philox::DrawAddress;
 use crate::batch::{Columns, Row, Rows, StepMode};
 use crate::runner::buckets::Bucket;
 
-/// Number of teacher-forced follow-up decode steps replayed after the captured step (`D = 4`).
+/// Number of teacher-forced follow-up decode steps replayed after the captured step.
 pub(crate) const FOLLOWUP_DECODE_STEPS: usize = 4;
 
 /// Context length reached through the captured step (excluding follow-up decode steps).
@@ -332,7 +332,7 @@ pub(crate) struct StepOutputs {
     /// Per-slot committed cache length after the step.
     pub(crate) lengths: Vec<u32>,
     /// Whether this step is scored by `NumericGate` (false for prefix-reconstruction chunks,
-    /// true for the captured step and all `D = 4` follow-up decode steps).
+    /// true for the captured step and all [`FOLLOWUP_DECODE_STEPS`] follow-up decode steps).
     pub(crate) scored: bool,
 }
 
@@ -408,7 +408,8 @@ pub(crate) struct ReplayPlan {
     pub(crate) pages: Vec<u32>,
     /// Unique buckets required by this plan's steps.
     pub(crate) buckets: Vec<Bucket>,
-    /// Ordered steps: prefix reconstruction -> captured step -> `D = 4` follow-up decode steps.
+    /// Ordered steps: prefix reconstruction -> captured step -> [`FOLLOWUP_DECODE_STEPS`]
+    /// follow-up decode steps.
     pub(crate) steps: Vec<ReplayStep>,
     /// Maps each 1-based slot `s` (`slot_to_full_row[s - 1]`) back to its original 0-based row
     /// index in the full `B`-row batch.
@@ -421,7 +422,8 @@ impl ReplayPlan {
         self.buckets.iter().any(|bucket| bucket.stride() > 1)
     }
 
-    /// Number of scored steps in this plan (captured step(s) + `D = 4` follow-up decodes).
+    /// Number of scored steps in this plan (captured step(s) + [`FOLLOWUP_DECODE_STEPS`]
+    /// follow-up decodes).
     pub(crate) fn scored_step_count(&self) -> usize {
         self.steps.iter().filter(|step| step.scored).count()
     }
@@ -654,7 +656,8 @@ impl ReplayPlan {
             }
         }
 
-        // Stage 3: Execute `D = 4` teacher-forced follow-up decode steps over all rows in the
+        // Stage 3: Execute `FOLLOWUP_DECODE_STEPS` teacher-forced follow-up decode steps over all
+        // rows in the
         // subset.
         let followup_stride = shape.stride();
         for d in 0..FOLLOWUP_DECODE_STEPS {
@@ -970,7 +973,8 @@ impl CalibratedPlan {
 
         // Collect all scored rows and per-slot speculative state from each half, grouped into:
         // - per-row captured prefill outputs (for `Prefill` rows)
-        // - batched captured decode + `D = 4` follow-up decode outputs (by decode step ordinal).
+        // - batched captured decode + `FOLLOWUP_DECODE_STEPS` follow-up decode outputs (by decode
+        //   step ordinal).
         let mut prefill_by_row: Vec<Option<(Vec<f32>, u32)>> = vec![None; self.batch.rows.len()];
         let mut prefill_futures_by_row: Vec<Option<Vec<u32>>> = vec![None; self.batch.rows.len()];
         let mut prefill_lengths_by_row: Vec<Option<u32>> = vec![None; self.batch.rows.len()];
@@ -1001,7 +1005,7 @@ impl CalibratedPlan {
                     for (local_row, &logical_row) in step.logical_rows.iter().enumerate() {
                         let start = local_row * width;
                         let logits = out.logits[start..start + width].to_vec();
-                        let chosen = out.chosen.get(local_row).copied().unwrap_or(0);
+                        let chosen = *out.chosen.get(local_row)?;
                         decode_steps_by_ordinal[decode_ordinal].push((logical_row, logits, chosen));
                     }
                     for (slot_pos, &slot) in step.columns.slots.iter().enumerate() {
@@ -1019,7 +1023,7 @@ impl CalibratedPlan {
                     for (local_row, &logical_row) in step.logical_rows.iter().enumerate() {
                         let start = local_row * width;
                         let logits = out.logits[start..start + width].to_vec();
-                        let chosen = out.chosen.get(local_row).copied().unwrap_or(0);
+                        let chosen = *out.chosen.get(local_row)?;
                         prefill_by_row[logical_row] = Some((logits, chosen));
                     }
                     for (slot_pos, &slot) in step.columns.slots.iter().enumerate() {

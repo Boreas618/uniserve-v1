@@ -1,7 +1,7 @@
 //! Model shape probing, shape caching across generations, and context-layout derivation.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use hlse::context::Context;
 use hlse::mesh::DeviceMesh;
@@ -132,12 +132,10 @@ pub(super) struct ProbedShapes {
     pub(super) routed_blocks: BTreeMap<String, u32>,
 }
 
-enum ShapeSlot {
-    Loading,
-    Ready {
-        checkpoint: Weak<weights::Checkpoint>,
-        shapes: Arc<ProbedShapes>,
-    },
+#[derive(Clone)]
+struct CachedShapes {
+    checkpoint: Weak<weights::Checkpoint>,
+    shapes: Arc<ProbedShapes>,
 }
 
 /// Ownership-driven single-flight table for probed model shapes.
@@ -147,15 +145,13 @@ enum ShapeSlot {
 /// `(builtins, module)` generation for the same deployment slot immediately supersedes older
 /// generation entries for that slot.
 struct ShapeRegistry {
-    slots: Mutex<HashMap<ShapeCacheKey, ShapeSlot>>,
-    ready: Condvar,
+    table: super::single_flight::WeakSingleFlight<ShapeCacheKey, CachedShapes>,
 }
 
 impl ShapeRegistry {
     fn new() -> Self {
         Self {
-            slots: Mutex::new(HashMap::new()),
-            ready: Condvar::new(),
+            table: super::single_flight::WeakSingleFlight::new(),
         }
     }
 
@@ -165,82 +161,32 @@ impl ShapeRegistry {
         checkpoint: &Arc<weights::Checkpoint>,
         probe: impl FnOnce() -> weights::Result<ProbedShapes>,
     ) -> weights::Result<Arc<ProbedShapes>> {
-        let mut probe = Some(probe);
-        loop {
-            let mut slots = lock(&self.slots);
-            slots.retain(|_, slot| match slot {
-                ShapeSlot::Loading => true,
-                ShapeSlot::Ready { checkpoint, .. } => checkpoint.strong_count() > 0,
-            });
-            match slots.get(&key) {
-                Some(ShapeSlot::Ready { shapes, .. }) => return Ok(Arc::clone(shapes)),
-                Some(ShapeSlot::Loading) => {
-                    let _guard = self
-                        .ready
-                        .wait(slots)
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    continue;
-                }
-                None => {}
+        match self
+            .table
+            .acquire_or_wait(&key, |entry| entry.checkpoint.strong_count() > 0)
+        {
+            super::single_flight::SlotLookup::Hit(entry) => Ok(entry.shapes),
+            super::single_flight::SlotLookup::Claim(guard) => {
+                let shapes = Arc::new(probe()?);
+                // Evict superseded generation entries targeting the same deployment slot.
+                guard.complete_retaining(
+                    CachedShapes {
+                        checkpoint: Arc::downgrade(checkpoint),
+                        shapes: Arc::clone(&shapes),
+                    },
+                    |existing, entry| {
+                        entry.checkpoint.strong_count() > 0 && !existing.same_deployment_slot(&key)
+                    },
+                );
+                Ok(shapes)
             }
-
-            slots.insert(key.clone(), ShapeSlot::Loading);
-            drop(slots);
-
-            struct LoadingGuard<'a> {
-                registry: &'a ShapeRegistry,
-                key: Option<ShapeCacheKey>,
-            }
-            impl Drop for LoadingGuard<'_> {
-                fn drop(&mut self) {
-                    if let Some(key) = self.key.take() {
-                        let mut slots = lock(&self.registry.slots);
-                        if matches!(slots.get(&key), Some(ShapeSlot::Loading)) {
-                            slots.remove(&key);
-                        }
-                        self.registry.ready.notify_all();
-                    }
-                }
-            }
-
-            let mut guard = LoadingGuard {
-                registry: self,
-                key: Some(key.clone()),
-            };
-            let run = probe
-                .take()
-                .ok_or_else(|| refused("shape probe closure already consumed"))?;
-            let shapes = Arc::new(run()?);
-
-            let mut slots = lock(&self.slots);
-            // Evict superseded generation entries targeting the same deployment slot.
-            slots.retain(|existing, slot| match slot {
-                ShapeSlot::Loading => true,
-                ShapeSlot::Ready {
-                    checkpoint: owner, ..
-                } => owner.strong_count() > 0 && !existing.same_deployment_slot(&key),
-            });
-            slots.insert(
-                key,
-                ShapeSlot::Ready {
-                    checkpoint: Arc::downgrade(checkpoint),
-                    shapes: Arc::clone(&shapes),
-                },
-            );
-            guard.key = None;
-            self.ready.notify_all();
-            return Ok(shapes);
         }
     }
 
     #[cfg(test)]
     fn live_entries(&self) -> usize {
-        let mut slots = lock(&self.slots);
-        slots.retain(|_, slot| match slot {
-            ShapeSlot::Loading => true,
-            ShapeSlot::Ready { checkpoint, .. } => checkpoint.strong_count() > 0,
-        });
-        slots.len()
+        self.table
+            .live_count(|entry| entry.checkpoint.strong_count() > 0)
     }
 }
 
