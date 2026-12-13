@@ -164,7 +164,7 @@ impl Scheduler {
                 // `Store`. Attribute deferred retire stamps strictly to bounds waiting on these
                 // keys before `self.stored(...)` clears them from `keeping`/`offloading`.
                 if let Some((group, class, keys)) = self.tier.store_copies.remove(&copy.0) {
-                    self.note_bound_deferred_store(&keys, after);
+                    self.note_bound_deferred_store(&keys, class, after);
                     self.evict_kept();
                     let end = if matches!(completion, Completion::Stored { .. }) {
                         StoreEnd::Held
@@ -201,6 +201,7 @@ impl Scheduler {
         ended: impl IntoIterator<Item = (Key, StoreEnd)>,
     ) {
         let mut offload_drained = false;
+        let mut store_bytes_drained = false;
         let mut completed_eviction_demotes: Vec<(usize, usize, Key, u8)> = Vec::new();
         let mut failed_buckets: HashSet<Bucket> = HashSet::new();
         // `(arena, key)`: a bound's block to store again under the bound's reservation.
@@ -230,6 +231,7 @@ impl Scheduler {
                 *in_flight = in_flight.saturating_sub(bytes);
                 if *in_flight == 0 {
                     self.tier.store_bytes_in_flight.remove(&bucket.group);
+                    store_bytes_drained = true;
                 }
             }
             let block = store.block();
@@ -450,6 +452,10 @@ impl Scheduler {
         self.respond_to_drain();
         self.try_finish_detach_host();
         self.try_finish_close_host();
+        if store_bytes_drained && self.serving.shortage_waiting() > 0 {
+            self.take(Input::WakeShortage { group: None });
+            self.perform();
+        }
     }
 
     /// Replies to the `Demote` or `DemoteUnheld` under way once every store it issued ended.

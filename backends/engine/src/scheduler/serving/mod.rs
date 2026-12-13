@@ -1613,6 +1613,9 @@ impl Scheduler {
                     owner,
                     after: Vec::new(),
                 });
+                if unheld_shared && let Some(home) = home {
+                    self.arenas.ro_releasing_owners.insert(owner, home);
+                }
                 match home {
                     Some(home) => {
                         self.control
@@ -1629,7 +1632,10 @@ impl Scheduler {
             // standing lend ([`HandoffState::standing`]).
             _ => self.unhold(home),
         }
-        if unheld_shared && let Some(home) = home {
+        if unheld_shared
+            && entry.handoff.lent.is_none()
+            && let Some(home) = home
+        {
             self.notify_group_ro_donor_freed(home);
         }
         if dropped_transfer {
@@ -1813,6 +1819,9 @@ impl Scheduler {
             // The `Detach` the pool took frees its row behind the stamps it carries; one it
             // refused named no owner the pool holds, nor a row.
             let taken = matches!(completion, Completion::Done);
+            if !taken {
+                self.arenas.ro_releasing_owners.remove(owner);
+            }
             self.detached(*owner, if taken { after } else { &[] });
         }
         // A pin's or take's answer, whatever it is, ends the wait of its request's queued batches:
@@ -2582,6 +2591,7 @@ impl Scheduler {
                     self.respond_to_drain();
                     self.give_back();
                 }
+                self.notify_all_ro_donor_freed();
                 Ok(Vec::new())
             }
             _ => Ok(Vec::new()),
@@ -2606,6 +2616,17 @@ impl Scheduler {
     /// `SetTarget`.
     pub(super) fn handle_release_done(&mut self, owners: &[OwnerId]) {
         self.wake_bounds_after_release(owners);
+        let mut unheld_groups: Vec<usize> = Vec::new();
+        for owner in owners {
+            if let Some(home) = self.arenas.ro_releasing_owners.remove(owner)
+                && !unheld_groups.contains(&home)
+            {
+                unheld_groups.push(home);
+            }
+        }
+        for home in unheld_groups {
+            self.notify_group_ro_donor_freed(home);
+        }
         self.wake_short_imports();
     }
 
@@ -2629,17 +2650,25 @@ impl Scheduler {
                 })
             });
         // Notify verified `DualExpandPolicy` when live mutable pages are freed in `rw` so a
-        // pinned `rw` donor wakes deterministically. (`ro` frees only occur from evicting
-        // already-unheld cached blocks and cannot unpin a running holder; `ro` wakes in
-        // `release_cells`/`forget` when a running request actually unholds shared blocks, and in
-        // `note_copy_released_class` when a `Store`/`Clone` copy releases its read pin.)
+        // pinned `rw` donor wakes deterministically, and when a freed page in `ro` lies past the
+        // held bound of a previous `BoundMode::Compact` refusal (for instance a retiring tail page
+        // whose `Hold::Retiring` deferred release completed after `answer_held`). Below-bound `ro`
+        // LRU frees do not clear `ro_donor_pinned`, preventing spin while a tail holder stands.
         let mut freed_arenas = Vec::new();
         for page in pages {
-            if self
-                .dual_pair(page.arena)
-                .is_some_and(|(rw, _)| page.arena == rw)
-                && !freed_arenas.contains(&page.arena)
-            {
+            let should_wake = match self.dual_pair(page.arena) {
+                Some((rw, _)) if page.arena == rw => true,
+                Some((_, ro)) if page.arena == ro => {
+                    self.arenas
+                        .compact_held
+                        .get(&ro)
+                        .is_some_and(|&(bound_bytes, _)| {
+                            page.offset.saturating_add(page.bytes) > bound_bytes
+                        })
+                }
+                _ => false,
+            };
+            if should_wake && !freed_arenas.contains(&page.arena) {
                 freed_arenas.push(page.arena);
                 self.expand_donor_freed(page.arena);
             }

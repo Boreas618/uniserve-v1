@@ -338,6 +338,9 @@ impl Scheduler {
             self.send_migrations();
         }
         self.flush_deferred_lends();
+        if self.blocks.publishes.is_empty() {
+            self.note_publish_drained();
+        }
     }
 
     /// `Map`: the cached prefix an admission (or a resumption) continues from: a `Pin` of each
@@ -1055,10 +1058,15 @@ impl Scheduler {
             });
         // A pin of the request answered after a release names positions the release took
         // enters none of them in the executor's tables (`queue`'s superseded entries).
+        let mut submitted_release = false;
         for release in releases {
             self.pair.submit(release);
+            submitted_release = true;
         }
         if unheld_shared && let Some(home) = home {
+            if submitted_release {
+                self.arenas.ro_releasing_owners.insert(owner, home);
+            }
             self.notify_group_ro_donor_freed(home);
         }
     }
