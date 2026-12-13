@@ -1002,9 +1002,39 @@ impl BufferPool {
                 ));
             };
         }
+        let pin_count = copies.len();
         self.hold_copies((queue, request), copies);
+        let ghost post_hold = *self;
+        let mut pi: usize = 0;
+        while pi < pin_count
+            invariant
+                self.inv(),
+                self._ghost_held@ == post_hold._ghost_held@,
+                self._ghost_priv@ == post_hold._ghost_priv@,
+                self._ghost_commit@ == post_hold._ghost_commit@,
+                keeps_pending_commits(*old(self), *self),
+                super::keeps_outputs(*old(self), *self),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
+                self.workload.groups == old(self).workload.groups,
+                self.workload.copies == post_hold.workload.copies,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                self.paging.placing == old(self).paging.placing,
+                self.topology.sessions == old(self).topology.sessions,
+                self.store.blocks@ == post_hold.store.blocks@,
+                0 <= pi <= pin_count,
+            decreases pin_count - pi,
+        {
+            let ghost mid = *self;
+            self.pin_copy_write_block(block_id);
+            proof {
+                super::invariants::lemma_keeps_outputs_trans(*old(self), mid, *self);
+            }
+            pi = pi + 1;
+        }
         let ghost after_hold = *self;
         proof {
+            assert(after_hold.workload.copies == post_hold.workload.copies);
             assert forall|t: (QueueId, RequestId)| #[trigger] super::copy_task_live(*old(self), t) implies ({
                 &&& !super::task_is_placing(after_hold.paging.placing, t)
                 &&& after_hold.workload.copies.dom_spec().contains(t)
@@ -1742,6 +1772,11 @@ impl BufferPool {
             return;
         }
         let (copy, last) = self.copies_pop_first(cidx);
+        let ghost pre_unpin = *self;
+        self.unpin_copy_write_block(copy.write);
+        proof {
+            super::invariants::lemma_keeps_outputs_trans(*old(self), pre_unpin, *self);
+        }
         proof {
             assert(held_at(self._ghost_held@, copy.write) >= 1);
             self.lemma_held_is_live(copy.write);
@@ -1893,6 +1928,11 @@ impl BufferPool {
             Some(c) => c,
             None => return,
         };
+        let ghost pre_unpin = *self;
+        self.unpin_copy_writes(&copies);
+        proof {
+            super::invariants::lemma_keeps_outputs_trans(*old(self), pre_unpin, *self);
+        }
         proof {
             old(self).workload.copies.lemma_wf_lens();
             assert(old(self).workload.copies.dom_spec().contains(task));

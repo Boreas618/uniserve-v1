@@ -2112,3 +2112,137 @@ fn repoint_flight_retires_source_without_moving_destination_and_roundtrips_snaps
     assert_eq!(hold_at(&arenas, src_fail), Some(Hold::Live(11)));
     assert_eq!(arenas.refusals(), 0);
 }
+
+#[test]
+fn write_pin_blocks_compaction_composes_with_publish_pin_and_refcounts() {
+    const MIB: u64 = 1 << 20;
+    let mut rw = Arenas::new(OWNER, &vec![(DEVICE, Medium::Device, 8 * MIB)]).expect("rw ledger");
+    let p0 = Page {
+        arena: DEVICE,
+        offset: 0,
+        bytes: MIB,
+    };
+    let p1 = Page {
+        arena: DEVICE,
+        offset: MIB,
+        bytes: MIB,
+    };
+    let dst = Page {
+        arena: DEVICE,
+        offset: 2 * MIB,
+        bytes: MIB,
+    };
+    let dst2 = Page {
+        arena: DEVICE,
+        offset: 3 * MIB,
+        bytes: MIB,
+    };
+
+    rw.take(Input::Step {
+        stamp: stamp(1),
+        queue: OWNER,
+        demands: vec![demand(1, DEVICE, MIB, MIB), demand(1, DEVICE, MIB, MIB)],
+    });
+    let Some(Output::Allocate(q_alloc)) = drain(&mut rw).into_iter().next() else {
+        panic!("expected Allocate question");
+    };
+    rw.take(q_alloc.answer_ledger(vec![Some(p0.offset), Some(p1.offset)]));
+    let _ = drain(&mut rw);
+
+    // Pin `p0` for an active copy writer: emits `Fixed(true)` and blocks `Migrate` on `p0`.
+    rw.take(Input::PinWrite {
+        block: 1,
+        pages: vec![p0],
+    });
+    assert_eq!(fixity(&drain(&mut rw)), [(OWNER, vec![p0], true)]);
+    assert!(rw.has_page_pin(p0));
+
+    // Adding a publish pin on `p0` and then removing it must NOT unfix `p0` while `writes > 0`.
+    rw.take(Input::PinPages {
+        block: 1,
+        pages: vec![p0],
+    });
+    assert!(fixity(&drain(&mut rw)).is_empty());
+    rw.take(Input::UnpinPages {
+        block: 1,
+        pages: vec![p0],
+    });
+    assert!(
+        fixity(&drain(&mut rw)).is_empty(),
+        "clearing publish pin must keep page fixed while copy write pin is active"
+    );
+    assert!(rw.has_page_pin(p0));
+
+    // Adding a second concurrent writer pin and releasing one leaves `p0` fixed (`writes == 1`).
+    rw.take(Input::PinWrite {
+        block: 1,
+        pages: vec![p0],
+    });
+    assert!(fixity(&drain(&mut rw)).is_empty());
+    rw.take(Input::UnpinWrite {
+        block: 1,
+        pages: vec![p0],
+    });
+    assert!(
+        fixity(&drain(&mut rw)).is_empty(),
+        "decrementing write pin count 2 -> 1 must keep page fixed"
+    );
+
+    // Proposing a compaction move on write-pinned `p0` is refused, while late-write-pinning `p1`
+    // while `Migrate` is open drops `p1`'s move with 0 extra refusals.
+    rw.take(Input::Advance {
+        client: OWNER.0,
+        group: GROUP,
+        completed: 1,
+    });
+    let Some(Output::Migrate(q_mig1)) = drain(&mut rw)
+        .into_iter()
+        .find(|o| matches!(o, Output::Migrate(_)))
+    else {
+        panic!("expected Migrate question");
+    };
+    rw.take(Input::PinWrite {
+        block: 1,
+        pages: vec![p1],
+    });
+    assert_eq!(fixity(&drain(&mut rw)), [(OWNER, vec![p1], true)]);
+    rw.take(q_mig1.answer_ledger(vec![(p0, Location::Page(dst)), (p1, Location::Page(dst2))]));
+    let outs = drain(&mut rw);
+    assert!(
+        !outs.iter().any(|o| matches!(o, Output::Move(_))),
+        "neither write-pinned page may move: {outs:?}"
+    );
+    assert_eq!(rw.refusals(), 1);
+
+    // Releasing the final write pin on `p0` emits `Fixed(false)` and allows compaction.
+    rw.take(Input::UnpinWrite {
+        block: 1,
+        pages: vec![p0],
+    });
+    assert_eq!(fixity(&drain(&mut rw)), [(OWNER, vec![p0], false)]);
+    assert!(!rw.has_page_pin(p0));
+
+    rw.take(Input::Advance {
+        client: OWNER.0,
+        group: GROUP,
+        completed: 2,
+    });
+    let Some(Output::Migrate(q_mig2)) = drain(&mut rw)
+        .into_iter()
+        .find(|o| matches!(o, Output::Migrate(_)))
+    else {
+        panic!("expected second Migrate question");
+    };
+    rw.take(q_mig2.answer_ledger(vec![(p0, Location::Page(dst))]));
+    let mv = drain(&mut rw)
+        .into_iter()
+        .find_map(|o| match o {
+            Output::Move(m) => Some(m),
+            _ => None,
+        })
+        .expect("unpinned p0 must become movable again");
+    assert_eq!(mv.page(), p0);
+    assert_eq!(mv.to(), Location::Page(dst));
+    assert_eq!(rw.refusals(), 1);
+    assert_apart(&rw);
+}
