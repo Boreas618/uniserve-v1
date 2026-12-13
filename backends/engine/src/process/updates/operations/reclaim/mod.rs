@@ -787,10 +787,14 @@ fn reclaim_claimed_regions(
     let empty_shared = BTreeSet::new();
 
     let mut candidates = Vec::new();
-    {
-        // The candidates' tables are read across the hosts under the structural lock, so none is
-        // read in the middle of another operation's host-by-host change.
-        let _held = binding.restructuring();
+    if !matching_regions.is_empty() {
+        // The candidates' tables are read across the hosts under ONLY the group lock(s) touching
+        // this GPU so independent DP GPUs never serialize behind each other.
+        let gpu_groups: Vec<_> = matching_regions
+            .iter()
+            .flat_map(|(_, _, groups, _, _)| groups.iter().copied())
+            .collect();
+        let _held = binding.restructuring_groups(&gpu_groups);
         let (open, opened) = epoch::session(head)?;
         let retained_regions: BTreeSet<usize> = open
             .groups

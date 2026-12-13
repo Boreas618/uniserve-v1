@@ -104,9 +104,9 @@ pub use memory::pinned::{PinnedBuffer, PinnedReservation, StagingGuard, reserve_
 pub use memory::pool::{Budget, PoolKind};
 pub use memory::private;
 pub use memory::vmm::{
-    DualMapping, DualParkCommit, DualView, HandleType, LocalAllocation, PendingRelease,
-    PhysicalAllocation, Protection, ReleasedSegments, SegmentKind, ShareableHandle, StreamFence,
-    created_bytes,
+    DetachedReleaseUnmap, DualMapping, DualParkCommit, DualView, ExecutedReleaseUnmap, HandleType,
+    LocalAllocation, PendingRelease, PhysicalAllocation, Protection, ReleasedSegments, SegmentKind,
+    ShareableHandle, StreamFence, created_bytes,
 };
 pub use nccl::{Communicator, DataType, SymmetricHeap, SymmetricWindow, UniqueId};
 pub use nvml::{

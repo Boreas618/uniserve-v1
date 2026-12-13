@@ -24,7 +24,7 @@ use super::{ARENA, ArenaProtection, SPARES, Segments};
 use crate::error::{Error, Result};
 use crate::storage::allocation::{PreparedUnmap, Storage, await_returned};
 use crate::storage::exclusive::{
-    CachePlaneRun, CacheSegment, ExclusiveStorage, SegmentPart, SegmentedConfig,
+    CachePlaneRun, CacheSegment, ExclusiveStorage, PendingKeyRelease, SegmentPart, SegmentedConfig,
 };
 use crate::storage::pool::segments::PlaneSegment;
 
@@ -153,12 +153,30 @@ impl SplitRelease {
     /// teardown and commits `DualPoolInput::Detach` / `released_from` ONLY AFTER physical teardown
     /// succeeds (reconciling against actual observed `DualMapping` residency if VMM/RPC fails
     /// mid-way so `DualPool` and `DualMapping` never diverge).
+    #[cfg(test)]
     pub(crate) fn run(
         &self,
         background: &Background,
         cache: &Mutex<super::super::KvStorage>,
         owner: &dyn ExclusiveStorage,
     ) -> Result<()> {
+        let pending = self.run_deferred(background, cache, owner)?;
+        for item in pending {
+            item.finish(background)?;
+        }
+        Ok(())
+    }
+
+    /// Like [`Self::run`], but detaches mapped VA slots in host memory and commits
+    /// `DualPoolInput::CommitDetach` immediately without holding `Arena::vmm_gate` or
+    /// `WeightBinding::restructure` across `cuMemUnmap`, `cuMemRelease`, or Storage Server
+    /// `Request::Retain`. Callers must finish the returned [`PendingKeyRelease`]s outside locks.
+    pub(crate) fn run_deferred(
+        &self,
+        background: &Background,
+        cache: &Mutex<super::super::KvStorage>,
+        owner: &dyn ExclusiveStorage,
+    ) -> Result<Vec<PendingKeyRelease>> {
         let began = std::time::Instant::now();
         let mut last_completed: Option<Event<Completed>> = None;
         let prepared: Vec<CommittedSubregionRelease> = loop {
@@ -221,6 +239,7 @@ impl SplitRelease {
         // Execute and commit one subregion at a time so each subregion stages `BeginDetach`
         // before VMM mutations and reconciles in place via `ReconcileDetach` from observed
         // `DualMapping` state on any mid-VMM or Storage Server failure.
+        let mut deferred: Vec<PendingKeyRelease> = Vec::with_capacity(prepared.len());
         for ((op, fence), park_permit) in prepared.iter().zip(&fences).zip(park_permits) {
             {
                 let mut guard = lock(cache);
@@ -229,18 +248,30 @@ impl SplitRelease {
                 {
                     guard.cancel_prepared_release();
                     self.settled.store(true, Ordering::Release);
+                    for item in deferred {
+                        let _ = item.finish(background);
+                    }
                     return Err(error);
                 }
             }
-            match execute_single_release(background, op, fence, park_permit, owner, began) {
-                Ok(()) => {
+            match execute_single_release_deferred(background, op, fence, park_permit, owner, began)
+            {
+                Ok(pending) => {
                     let mut guard = lock(cache);
                     if let Err(error) =
                         guard.commit_single_prepared_release(&op.plan, op.publish_drained)
                     {
                         let _ = guard.reconcile_released();
+                        drop(guard);
                         self.settled.store(true, Ordering::Release);
+                        let _ = pending.finish(background);
+                        for item in deferred {
+                            let _ = item.finish(background);
+                        }
                         return Err(error);
+                    }
+                    if !pending.is_ready() {
+                        deferred.push(pending);
                     }
                 }
                 Err(error) => {
@@ -256,6 +287,9 @@ impl SplitRelease {
                         }
                     }
                     self.settled.store(true, Ordering::Release);
+                    for item in deferred {
+                        let _ = item.finish(background);
+                    }
                     return Err(error);
                 }
             }
@@ -263,7 +297,7 @@ impl SplitRelease {
 
         lock(cache).finish_release_vmm();
         self.settled.store(true, Ordering::Release);
-        Ok(())
+        Ok(deferred)
     }
 
     fn drain_outside_lock(&self) -> Result<Option<Event<Completed>>> {
@@ -288,15 +322,15 @@ impl SplitRelease {
     }
 }
 
-fn execute_single_release(
+fn execute_single_release_deferred(
     background: &Background,
     op: &CommittedSubregionRelease,
     fence: &StreamFence,
     park_permit: Option<PreparedUnmap<'_>>,
     owner: &dyn ExclusiveStorage,
     began: std::time::Instant,
-) -> Result<()> {
-    let mut parked_returned = PendingRelease::ready(0usize);
+) -> Result<PendingKeyRelease> {
+    let mut parked_returned: Option<PendingRelease<usize>> = None;
     let (parked_count, parked_back) = match &op.mode {
         ReleaseMode::Single => (0usize, 0usize),
         ReleaseMode::Dual {
@@ -305,10 +339,11 @@ fn execute_single_release(
         } => {
             // Step 1 (matching `DualPool::detach`): release subregion-owned parked handles first.
             if !release_parked_indices.is_empty() {
-                parked_returned = op
-                    .target
-                    .storage
-                    .release_parked_indices(release_parked_indices)?;
+                parked_returned = Some(
+                    op.target
+                        .storage
+                        .release_parked_indices(release_parked_indices)?,
+                );
             }
             // Step 2: park borrowed peer tail handles back into `DualMapping::parked` in one
             // batched VMM call (`LocalCopy` leases already drained via `park_permit` before Step 1).
@@ -329,13 +364,14 @@ fn execute_single_release(
             (release_parked_indices.len(), parked_back)
         }
     };
-    // The parked handles are back at the driver before their keys leave the Storage Server in
-    // Step 3 and before the caller reports this give-back.
-    let _ = await_returned(background, parked_returned)?;
 
-    // Step 3: unmap subregion-owned mapped tail segments and drop all corresponding Storage
-    // Server keys (both parked-only and mapped) in one coalesced VMM + retention update.
-    if !op.mapped_segments.is_empty() || !op.parked_key_parts.is_empty() {
+    // Step 3: detach subregion-owned mapped tail segments in host memory so `cuMemUnmap`,
+    // `cuMemRelease` (for both parked and mapped handles), and Storage Server `Request::Retain`
+    // run outside `Arena::vmm_gate` and `WeightBinding::restructure`.
+    let pending = if !op.mapped_segments.is_empty()
+        || !op.parked_key_parts.is_empty()
+        || parked_returned.is_some()
+    {
         let config = op.target.segmented_config();
         let segs: Vec<usize> = op.mapped_segments.iter().map(|&(idx, _)| idx).collect();
         let mut keys: Vec<usize> =
@@ -346,26 +382,47 @@ fn execute_single_release(
                 keys.push(key_idx);
             }
         }
-        owner.release_segments_with_keys(
+        owner.detach_segments_with_keys(
             background,
             &config,
             &op.target.storage,
-            &segs,
-            &keys,
+            (&segs, &keys),
+            parked_returned,
             fence,
-        )?;
+        )?
+    } else {
+        PendingKeyRelease::ready()
+    };
+
+    let first = op.first;
+    let segments = op.mapped_segments.len();
+    let units = op.units;
+    if pending.is_ready() {
+        tracing::info!(
+            first,
+            segments,
+            parked = parked_count,
+            parked_back,
+            units,
+            elapsed_ms = began.elapsed().as_millis() as u64,
+            "gave back segments of the arena"
+        );
+        return Ok(PendingKeyRelease::ready());
     }
 
-    tracing::info!(
-        first = op.first,
-        segments = op.mapped_segments.len(),
-        parked = parked_count,
-        parked_back,
-        units = op.units,
-        elapsed_ms = began.elapsed().as_millis() as u64,
-        "gave back segments of the arena"
-    );
-    Ok(())
+    Ok(PendingKeyRelease::deferred(move |background| {
+        pending.finish(background)?;
+        tracing::info!(
+            first,
+            segments,
+            parked = parked_count,
+            parked_back,
+            units,
+            elapsed_ms = began.elapsed().as_millis() as u64,
+            "gave back segments of the arena"
+        );
+        Ok(())
+    }))
 }
 
 /// Mode-specific segment restoration behavior for [`SplitRestore`].

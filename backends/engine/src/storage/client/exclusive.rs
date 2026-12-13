@@ -512,6 +512,86 @@ impl ExclusiveStorage for StorageClient {
         Ok(())
     }
 
+    fn detach_segments_with_keys(
+        &self,
+        _background: &Background,
+        config: &SegmentedConfig<'_>,
+        storage: &Arc<Storage>,
+        (segments, key_parts): (&[usize], &[usize]),
+        parked_returned: Option<PendingRelease<usize>>,
+        fence: &StreamFence,
+    ) -> Result<crate::storage::exclusive::PendingKeyRelease> {
+        if segments.is_empty() && key_parts.is_empty() && parked_returned.is_none() {
+            return Ok(crate::storage::exclusive::PendingKeyRelease::ready());
+        }
+        let gpu = self.gpu(config.device)?;
+        let mut given = BTreeSet::new();
+        for &index in key_parts {
+            let Some(part) = config.parts.get(index) else {
+                continue;
+            };
+            if !part.is_retained() {
+                continue;
+            }
+            given.insert(self.part_key(config.name, part, &gpu)?);
+        }
+        let detached = if segments.is_empty() {
+            None
+        } else {
+            let permit = storage.prepare_unmap(segments.to_vec(), true, fence)?;
+            Some(storage.detach_release_segments(permit)?)
+        };
+        let guard = super::InFlightReleaseGuard::enter(self);
+        let client = self.clone();
+        let seg_count = segments.len();
+        let parked_key_count = key_parts.len();
+        Ok(crate::storage::exclusive::PendingKeyRelease::deferred(
+            move |background| {
+                let _guard = guard;
+                let unmapped = std::time::Instant::now();
+                let pending_keys = match detached {
+                    Some(detached) => detached
+                        .execute_and_release(background)?
+                        .with_payload(given),
+                    None => PendingRelease::ready(given),
+                };
+                let unmapping = unmapped.elapsed();
+
+                let releasing = std::time::Instant::now();
+                if let Some(parked_returned) = parked_returned {
+                    let _ = await_returned(background, parked_returned)?;
+                }
+                let given = await_returned(background, pending_keys)?;
+                let release_ms = releasing.elapsed().as_millis() as u64;
+
+                let retaining = std::time::Instant::now();
+                client.release_keys(&given, "giving back segments")?;
+                let retain_ms = retaining.elapsed().as_millis() as u64;
+
+                let began = std::time::Instant::now();
+                {
+                    let mut local = lock(&client.inner.local);
+                    for key in &given {
+                        local.taken.remove(key);
+                    }
+                }
+                let locked = began.elapsed();
+
+                tracing::info!(
+                    segments = seg_count,
+                    parked_keys = parked_key_count,
+                    planes = 1usize,
+                    lock_ms = locked.as_millis() as u64,
+                    unmap_ms = unmapping.as_millis() as u64,
+                    release_ms,
+                    retain_ms,
+                    "the stages of a give-back of segments"
+                );
+                Ok(())
+            },
+        ))
+    }
+
     fn release_many(
         &self,
         background: &Background,
@@ -632,6 +712,9 @@ impl ExclusiveStorage for StorageClient {
                 keys.push(key);
             }
         }
+        if !requests.is_empty() {
+            self.wait_in_flight_releases();
+        }
         self.create_and_publish_segments(background, restores, &requests)?;
 
         let mut registrations = Vec::with_capacity(requests.len());
@@ -691,6 +774,7 @@ impl ExclusiveStorage for StorageClient {
         if keys.is_empty() {
             return Ok(0);
         }
+        self.wait_in_flight_releases();
         let (got, descriptors) = self.get(
             "importing shared cache segments",
             keys,

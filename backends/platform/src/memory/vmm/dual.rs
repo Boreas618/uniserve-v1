@@ -551,6 +551,17 @@ impl DualView {
     }
 }
 
+/// Out-of-lock VA unmap lifecycle of a [`DualSegment`] slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotUnmapState {
+    /// Slot is not executing a detached unmap and may be mapped when unbacked.
+    Idle,
+    /// A [`DetachedReleaseUnmap`] is executing `cuMemUnmap` on this slot outside the mapping lock.
+    Unmapping,
+    /// A detached unmap failed partway or was abandoned on unwind; VA reuse is permanently refused.
+    Poisoned,
+}
+
 /// One segment's runtime state inside a [`DualMapping`].
 struct DualSegment<P = ()> {
     kernel_offset: usize,
@@ -565,6 +576,8 @@ struct DualSegment<P = ()> {
     /// True while this segment's base-private writable VA alias ([`SegmentKind::DualReadOnly`])
     /// is mapped in CUDA VMM.
     rw_mapped: bool,
+    /// Out-of-lock detached unmap barrier state for this VA slot.
+    unmap_state: SlotUnmapState,
     backing: Option<SegmentBacking>,
     /// Pre-booked private-ledger reservation for locally created segments (`create_segment_local`,
     /// `create_segment_within`), dropped only after `cuMemRelease` completes.
@@ -632,6 +645,181 @@ struct DualUnmapPlan {
     needs_rw: Vec<bool>,
     needs_kernel: Vec<bool>,
     check_result: Result<()>,
+}
+
+/// One slot detached from [`DualMapping`] for out-of-lock `cuMemUnmap` execution.
+struct DetachedReleaseSlot<P = ()> {
+    index: usize,
+    kernel_addr: u64,
+    rw_addr: Option<u64>,
+    backing: SegmentBacking,
+    reservation: Option<crate::private::PrivateReservation>,
+    kernel_region: Option<Region>,
+    rw_region: Option<Region>,
+    payload: Option<P>,
+}
+
+/// Detached VMM unmap work produced by [`DualMapping::detach_release_segments`].
+///
+/// The VA slots are already marked unmapping inside [`DualMapping`] and removed from [`DualView`]
+/// so the caller can drop its mapping, VMM-gate, and structural locks before running `cuMemUnmap`.
+/// Call [`Self::execute`] outside all locks, then pass `executed.clean_indices` back to
+/// [`DualMapping::finish_detached_unmap`].
+///
+/// If dropped unexecuted (for example on panic unwind), all detached backings, reservations,
+/// permission regions, and payloads are quarantined so physical HBM is never released while still
+/// mapped into device VA.
+#[must_use]
+pub struct DetachedReleaseUnmap<P: Send + 'static = ()> {
+    plan: Option<DualUnmapPlan>,
+    slots: Vec<DetachedReleaseSlot<P>>,
+}
+
+/// Output of [`DetachedReleaseUnmap::execute`]: cleanly unmapped and poisoned slot indices for
+/// [`DualMapping::finish_detached_unmap`], detached physical handles for `cuda-reclaim`, and
+/// caller payloads to retire onto `released` before releasing.
+#[must_use]
+pub struct ExecutedReleaseUnmap<P = ()> {
+    pub clean_indices: Vec<usize>,
+    pub poisoned_indices: Vec<usize>,
+    pub released: ReleasedSegments,
+    pub payloads: Vec<P>,
+}
+
+impl<P: Send + 'static> DetachedReleaseUnmap<P> {
+    fn empty() -> Self {
+        Self {
+            plan: None,
+            slots: Vec::new(),
+        }
+    }
+
+    /// Whether there are no slots to unmap.
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    /// Slot indices detached in this unmap batch.
+    pub fn indices(&self) -> Vec<usize> {
+        self.slots.iter().map(|slot| slot.index).collect()
+    }
+
+    /// Executes per-segment `cuMemUnmap` outside all mapping locks and collects detached physical
+    /// handles and caller payloads. Slots whose aliases fail to unmap are quarantined and reported
+    /// in `poisoned_indices` so their VA slots transition to permanently poisoned without hanging
+    /// waiters.
+    pub fn execute(mut self, reclaim: &Reclaim) -> ExecutedReleaseUnmap<P> {
+        let Some(plan) = self.plan.take() else {
+            return ExecutedReleaseUnmap {
+                clean_indices: Vec::new(),
+                poisoned_indices: Vec::new(),
+                released: ReleasedSegments::empty(),
+                payloads: Vec::new(),
+            };
+        };
+        let slots = std::mem::take(&mut self.slots);
+        let outcome = plan.execute(reclaim);
+        Self::finish_outcome(slots, outcome)
+    }
+
+    fn finish_outcome(
+        slots: Vec<DetachedReleaseSlot<P>>,
+        outcome: DualUnmapOutcome,
+    ) -> ExecutedReleaseUnmap<P> {
+        let mut result = outcome.check_result.and(outcome.unmap_result);
+        let mut clean_indices = Vec::with_capacity(slots.len());
+        let mut poisoned_indices = Vec::new();
+        let mut payloads = Vec::with_capacity(slots.len());
+        let mut items = Vec::with_capacity(slots.len());
+
+        for (pos, mut slot) in slots.into_iter().enumerate() {
+            if outcome.needs_rw[pos] && outcome.rw_unmapped[pos] {
+                if let Some(region) = slot.rw_region.take()
+                    && let Err((region, error)) = region.retire_and_unmap()
+                {
+                    region.leak();
+                    result = result.and(Err(error));
+                }
+                if let Some(addr) = slot.rw_addr {
+                    crate::trace::release(crate::trace::Range::Address(addr));
+                    crate::trace::unmap(crate::trace::Range::Address(addr));
+                }
+            }
+            if outcome.needs_kernel[pos] && outcome.kernel_unmapped[pos] {
+                if let Some(region) = slot.kernel_region.take()
+                    && let Err((region, error)) = region.retire_and_unmap()
+                {
+                    region.leak();
+                    result = result.and(Err(error));
+                }
+                crate::trace::release(crate::trace::Range::Address(slot.kernel_addr));
+                crate::trace::unmap(crate::trace::Range::Address(slot.kernel_addr));
+            }
+
+            let rw_done = !outcome.needs_rw[pos] || outcome.rw_unmapped[pos];
+            let kernel_done = !outcome.needs_kernel[pos] || outcome.kernel_unmapped[pos];
+            if rw_done && kernel_done {
+                clean_indices.push(slot.index);
+                if let Some(payload) = slot.payload.take() {
+                    payloads.push(payload);
+                }
+                items.push(ReleasedItem::Dual {
+                    backing: slot.backing,
+                    reservation: slot.reservation,
+                });
+            } else {
+                poisoned_indices.push(slot.index);
+                if let Some(region) = slot.kernel_region.take() {
+                    region.leak();
+                }
+                if let Some(region) = slot.rw_region.take() {
+                    region.leak();
+                }
+                reclaim::quarantine(slot);
+            }
+        }
+
+        let unmap_result = match result {
+            Ok(()) => Ok(()),
+            Err(cause) if !clean_indices.is_empty() || !poisoned_indices.is_empty() => {
+                Err(Error::PartialUnmap {
+                    detached: clean_indices.len(),
+                    partial: poisoned_indices.len(),
+                    cause: Box::new(cause),
+                })
+            }
+            Err(cause) => Err(cause),
+        };
+
+        ExecutedReleaseUnmap {
+            clean_indices,
+            poisoned_indices,
+            released: ReleasedSegments {
+                unmap_result,
+                items,
+                deferred_payloads: Vec::new(),
+            },
+            payloads,
+        }
+    }
+}
+
+impl<P: Send + 'static> Drop for DetachedReleaseUnmap<P> {
+    fn drop(&mut self) {
+        if self.slots.is_empty() {
+            return;
+        }
+        let mut slots = std::mem::take(&mut self.slots);
+        for slot in &mut slots {
+            if let Some(region) = slot.kernel_region.take() {
+                region.leak();
+            }
+            if let Some(region) = slot.rw_region.take() {
+                region.leak();
+            }
+        }
+        reclaim::quarantine(slots);
+    }
 }
 
 /// Result of executing a [`DualUnmapPlan`], consumed by [`DualSlotTable::commit_unmap_release`]
@@ -854,6 +1042,7 @@ impl<P> DualSlotTable<P> {
                 },
                 kernel_mapped: false,
                 rw_mapped: false,
+                unmap_state: SlotUnmapState::Idle,
                 backing: None,
                 reservation: None,
                 kernel_region,
@@ -951,6 +1140,84 @@ impl<P> DualSlotTable<P> {
             }
         }
         Ok(self.stage_unmap_plan(authorized, check_result))
+    }
+
+    fn detach_unmap_release(&mut self, indices: &[usize]) -> Result<DetachedReleaseUnmap<P>>
+    where
+        P: Send + 'static,
+    {
+        let mut unique: Vec<usize> = Vec::with_capacity(indices.len());
+        for &index in indices {
+            let Some(seg) = self.segments.get(index) else {
+                return Err(Error::invalid(format!("segment {index} does not exist")));
+            };
+            if seg.backing.is_some() {
+                unique.push(index);
+            }
+        }
+        unique.sort_unstable();
+        unique.dedup();
+        if unique.is_empty() {
+            return Ok(DetachedReleaseUnmap::empty());
+        }
+
+        // Validate every slot's permission-map releasability BEFORE detaching any slot so a
+        // refused release leaves the mapping completely untouched.
+        for &index in &unique {
+            let seg = &self.segments[index];
+            let mut regions: Vec<&Region> = Vec::with_capacity(2);
+            if let Some(region) = seg.rw_region.as_ref() {
+                regions.push(region);
+            }
+            if let Some(region) = seg.kernel_region.as_ref() {
+                regions.push(region);
+            }
+            Region::check_releasable(&regions)?;
+        }
+
+        let plan = self.stage_unmap_plan(unique, Ok(()));
+        let mut slots = Vec::with_capacity(plan.authorized.len());
+        for &index in &plan.authorized {
+            let seg = &mut self.segments[index];
+            let kernel_addr = self.kernel_address + seg.kernel_offset as u64;
+            let rw_addr = seg
+                .rw_offset
+                .and_then(|off| self.rw_address.map(|base| base + off as u64));
+            let Some(backing) = seg.backing.take() else {
+                continue;
+            };
+            seg.kernel_mapped = false;
+            seg.rw_mapped = false;
+            seg.unmap_state = SlotUnmapState::Unmapping;
+            seg.mapped = seg.reserved;
+            slots.push(DetachedReleaseSlot {
+                index,
+                kernel_addr,
+                rw_addr,
+                backing,
+                reservation: seg.reservation.take(),
+                kernel_region: seg.kernel_region.take(),
+                rw_region: seg.rw_region.take(),
+                payload: seg.payload.take(),
+            });
+        }
+        Ok(DetachedReleaseUnmap {
+            plan: Some(plan),
+            slots,
+        })
+    }
+
+    fn finish_detached_unmap(&mut self, clean_indices: &[usize], poisoned_indices: &[usize]) {
+        for &index in clean_indices {
+            if let Some(seg) = self.segments.get_mut(index) {
+                seg.unmap_state = SlotUnmapState::Idle;
+            }
+        }
+        for &index in poisoned_indices {
+            if let Some(seg) = self.segments.get_mut(index) {
+                seg.unmap_state = SlotUnmapState::Poisoned;
+            }
+        }
     }
 
     fn prepare_unmap_park(&mut self, start: usize, count: usize) -> Result<DualUnmapPlan> {
@@ -1552,6 +1819,19 @@ impl<P> DualSlotTable<P> {
         if seg.backing.is_some() {
             return Err(Error::invalid(format!("segment {index} is mapped already")));
         }
+        match seg.unmap_state {
+            SlotUnmapState::Idle => {}
+            SlotUnmapState::Unmapping => {
+                return Err(Error::invalid(format!(
+                    "segment {index} is still unmapping in the background"
+                )));
+            }
+            SlotUnmapState::Poisoned => {
+                return Err(Error::invalid(format!(
+                    "segment {index} was partially unmapped and cannot be reused"
+                )));
+            }
+        }
         let bytes = opt_bytes.unwrap_or(seg.reserved);
         if bytes == 0 || bytes > seg.reserved {
             return Err(Error::invalid(format!(
@@ -1719,6 +1999,12 @@ impl<P> DualSlotTable<P> {
                 continue;
             }
             let Some(backing) = seg.backing.take() else {
+                if seg.unmap_state != SlotUnmapState::Idle {
+                    plan.kernel_leaked = true;
+                    if seg.rw_offset.is_some() {
+                        plan.rw_leaked = true;
+                    }
+                }
                 if let Some(payload) = seg.payload.take() {
                     plan.payloads.push(payload);
                 }
@@ -2252,6 +2538,40 @@ impl<P: Send + 'static> DualMapping<P> {
         let (released, _payloads) =
             self.take_release_segments_with_payloads(reclaim, fence, indices)?;
         Ok(released)
+    }
+
+    /// Whether any slot in `indices` is currently executing an out-of-lock [`DetachedReleaseUnmap`],
+    /// so a caller intending to map into those exact slots should wait before mapping. Permanently
+    /// poisoned slots return `false` so waiters wake and receive an immediate error from mapping.
+    pub fn has_unmapping_slots(&self, indices: &[usize]) -> bool {
+        indices.iter().any(|&index| {
+            self.table
+                .segments
+                .get(index)
+                .is_some_and(|s| s.unmap_state == SlotUnmapState::Unmapping)
+        })
+    }
+
+    /// Detaches mapped segments in `indices` from [`DualMapping`] and [`DualView`] in host memory
+    /// without invoking `cuMemUnmap`, returning a [`DetachedReleaseUnmap`] that executes
+    /// per-segment `cuMemUnmap` outside all mapping, VMM-gate, and structural locks.
+    pub fn detach_release_segments(
+        &mut self,
+        fence: &StreamFence,
+        indices: &[usize],
+    ) -> Result<DetachedReleaseUnmap<P>>
+    where
+        P: Send + 'static,
+    {
+        self.check_fence(fence)?;
+        self.table.detach_unmap_release(indices)
+    }
+
+    /// Completes an out-of-lock [`DetachedReleaseUnmap`]: clears `clean_indices` to idle for VA
+    /// reuse and marks `poisoned_indices` permanently poisoned so waiters wake with an error.
+    pub fn finish_detached_unmap(&mut self, clean_indices: &[usize], poisoned_indices: &[usize]) {
+        self.table
+            .finish_detached_unmap(clean_indices, poisoned_indices);
     }
 
     /// Like [`Self::take_release_segments`], also returning detached caller payloads so callers
@@ -4804,5 +5124,79 @@ mod tests {
         let err = check_fence_device(DeviceId(1), &dev0)
             .expect_err("wrong-device StreamFence must be refused");
         assert!(matches!(err, Error::InvalidArgument { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn detached_release_unmap_blocks_only_unmapping_slots_and_clears_or_poisons_on_finish() {
+        let scope = crate::context::TestDeviceScope::new();
+        let _entered = scope.enter();
+        // Slots 0, 1, 2 are mapped DualReadOnly; slot 3 is Guard; slot 4 is unmapped ReadWrite.
+        let mut table = make_synthetic_dual_table(DeviceId(0), &[0, 1, 2]);
+        let mut detached = table
+            .detach_unmap_release(&[1, 2])
+            .expect("detach_unmap_release succeeds on releasable slots");
+        assert_eq!(detached.indices(), vec![1, 2]);
+
+        // Slots 1 and 2 are immediately unbacked in DualView and marked Unmapping while unrelated
+        // unmapped slot 4 remains immediately mappable.
+        assert!(table.view.is_mapped(0));
+        assert!(!table.view.is_mapped(1));
+        assert!(!table.view.is_mapped(2));
+        assert!(table.segments[1].backing.is_none());
+        assert!(table.segments[2].backing.is_none());
+        assert_eq!(table.segments[1].unmap_state, SlotUnmapState::Unmapping);
+        assert_eq!(table.segments[2].unmap_state, SlotUnmapState::Unmapping);
+        assert!(table.validate_map_slot(4, None).is_ok());
+        let err = table
+            .validate_map_slot(1, None)
+            .err()
+            .expect("unmapping slot must reject reuse");
+        assert!(err.to_string().contains("still unmapping"), "{err}");
+
+        // Simulate slot 1 unmapping both aliases cleanly while slot 2 fails kernel alias unmap.
+        let plan = detached.plan.take().unwrap();
+        let slots = std::mem::take(&mut detached.slots);
+        let outcome = DualUnmapOutcome {
+            authorized: plan.authorized,
+            needs_rw: plan.needs_rw,
+            needs_kernel: plan.needs_kernel,
+            rw_unmapped: vec![true, true],
+            kernel_unmapped: vec![true, false],
+            check_result: Ok(()),
+            unmap_result: Err(Error::invalid("injected kernel cuMemUnmap failure")),
+        };
+        let executed = DetachedReleaseUnmap::finish_outcome(slots, outcome);
+        assert_eq!(executed.clean_indices, vec![1]);
+        assert_eq!(executed.poisoned_indices, vec![2]);
+        assert_eq!(executed.payloads, vec![101]);
+        assert!(
+            matches!(
+                executed.released.unmap_result,
+                Err(Error::PartialUnmap {
+                    detached: 1,
+                    partial: 1,
+                    ..
+                })
+            ),
+            "{:?}",
+            executed.released.unmap_result
+        );
+
+        table.finish_detached_unmap(&executed.clean_indices, &executed.poisoned_indices);
+        assert_eq!(table.segments[1].unmap_state, SlotUnmapState::Idle);
+        assert_eq!(table.segments[2].unmap_state, SlotUnmapState::Poisoned);
+        assert!(table.validate_map_slot(1, None).is_ok());
+        let poisoned_err = table
+            .validate_map_slot(2, None)
+            .err()
+            .expect("poisoned slot must permanently reject reuse");
+        assert!(
+            poisoned_err.to_string().contains("partially unmapped"),
+            "{poisoned_err}"
+        );
+        // Dropping `table` must leak both ranges because slot 2 is Poisoned.
+        let drop_plan = table.drain_for_drop();
+        assert!(drop_plan.kernel_leaked && drop_plan.rw_leaked);
+        reclaim::quarantine(executed.released);
     }
 }

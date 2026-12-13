@@ -90,9 +90,9 @@ mod segments;
 
 pub(crate) use self::experts::WeightsUpdated;
 pub(crate) use self::models::AddedWeights;
-pub(crate) use self::segments::DualPoolSnapshot;
 #[cfg(test)]
 pub(crate) use self::segments::compute_temporary_host_table_parts;
+pub(crate) use self::segments::{DualPoolSnapshot, PendingSegmentReleases};
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -452,42 +452,59 @@ pub(crate) struct WeightBinding {
     /// `migrate_dual_segments_versioned`) so out-of-order messages cannot overwrite newer
     /// scheduler mirror state.
     dual_mirror_seq: Mutex<u64>,
-    /// Serializes the structural operations on the epoch's dual arenas ([`Self::restructuring`]).
-    restructure: Mutex<()>,
+    /// Per-group structural locks serializing dual-arena snapshots and mutations on each worker
+    /// group independently ([`Self::restructuring_groups`], [`Self::restructuring`]). Stored in
+    /// strictly ascending [`GroupId`] order and always acquired in that order so disjoint DP
+    /// groups execute concurrently without false sharing or deadlock.
+    restructure: Vec<(GroupId, Mutex<()>)>,
+    /// Fallback structural lock when an epoch carries no local or remote groups.
+    restructure_fallback: Mutex<()>,
 }
 
-/// The held lock of the structural operations on an epoch's dual arenas
-/// ([`WeightBinding::restructuring`]).
+/// The held structural lock(s) on one or more worker groups' dual arenas
+/// ([`WeightBinding::restructuring_groups`], [`WeightBinding::restructuring`]).
 ///
 /// A structural operation reads the arena's state across every host ([`WeightBinding::dual_layout`]
-/// and the other agreed snapshots) and then changes it host by host. Two such operations that
-/// interleave would let one read the arena while the other has changed it on some hosts and not
-/// yet on the others, which the agreement check reports as hosts that disagree; so each takes
-/// its snapshot and makes the changes that depend on it while it holds this lock. The operations
-/// thread, the reclaim workers and the growth jobs of one engine all take the same lock.
+/// and the other agreed snapshots) and then changes it host by host. Two such operations on the
+/// same worker group that interleave would let one read the arena while the other has changed it
+/// on some hosts and not yet on the others, which the agreement check reports as hosts that
+/// disagree; so each takes its snapshot and makes the changes that depend on it while holding the
+/// group lock(s). Operations on disjoint worker groups (such as independent DP ranks) acquire
+/// disjoint group locks and run in parallel.
 ///
-/// A wait on a scheduler that lasts until running requests let their pages go (a `Bound`) must
-/// not hold it, or a drain's release and a rollback's promotion would wait behind it: such a wait
-/// runs in [`Self::unlocked`], and the operation takes its snapshot again afterwards.
+/// A wait on a scheduler that lasts until running requests let their pages go (a `Bound`), as
+/// well as out-of-lock `cuMemUnmap`, `cuMemRelease`, and Storage Server retention teardown
+/// ([`PendingSegmentReleases`]), must not hold the lock: waits run in [`Self::unlocked`] and
+/// deferred segment teardown finishes after dropping the guard.
 ///
-/// Lock order: only the process that holds the schedulers (the session's head) takes the lock,
-/// and before any rank's cache lock. A peer process runs the operations the head sends it on its
-/// own ranks without taking its own lock, so two hosts never wait on each other's lock; when the
-/// link to a peer closes, the head's request returns an error and the guard is released as the
-/// operation returns.
+/// Lock order: only the process that holds the schedulers (the session's head) takes these locks,
+/// always in strictly ascending [`GroupId`] order and before any rank's `vmm_gate` or cache lock.
+/// A peer process runs the operations the head sends it on its own ranks without taking its own
+/// structural lock, so two hosts never wait on each other's lock; when the link to a peer closes,
+/// the head's request returns an error and the guards are released as the operation returns.
 pub(crate) struct Restructuring<'a> {
-    lock: &'a Mutex<()>,
-    guard: Option<MutexGuard<'a, ()>>,
+    locks: Vec<&'a Mutex<()>>,
+    guards: Vec<MutexGuard<'a, ()>>,
 }
 
-impl Restructuring<'_> {
-    /// Runs `wait` without the lock and takes the lock again before returning `wait`'s value. The
-    /// caller's snapshots of the arena are stale afterwards: other structural operations may have
-    /// run during `wait`.
+impl<'a> Restructuring<'a> {
+    fn acquire(locks: Vec<&'a Mutex<()>>) -> Self {
+        let mut guards = Vec::with_capacity(locks.len());
+        for mutex in &locks {
+            guards.push(lock(mutex));
+        }
+        Self { locks, guards }
+    }
+
+    /// Runs `wait` without the lock(s) and takes them again in ascending [`GroupId`] order before
+    /// returning `wait`'s value. The caller's snapshots of the arena are stale afterwards: other
+    /// structural operations may have run during `wait`.
     pub(crate) fn unlocked<T>(&mut self, wait: impl FnOnce() -> T) -> T {
-        self.guard = None;
+        self.guards.clear();
         let value = wait();
-        self.guard = Some(lock(self.lock));
+        for mutex in &self.locks {
+            self.guards.push(lock(mutex));
+        }
         value
     }
 }
@@ -695,6 +712,21 @@ impl WeightBinding {
         remotes: Vec<(Vec<GroupId>, Arc<Remote>)>,
     ) -> Self {
         let ledger = QuotaLedger::new(&ranks);
+        let mut group_ids: Vec<GroupId> = ranks
+            .iter()
+            .filter_map(|rank| rank.worker.upgrade().map(|worker| worker.group()))
+            .chain(
+                remotes
+                    .iter()
+                    .flat_map(|(groups, _)| groups.iter().copied()),
+            )
+            .collect();
+        group_ids.sort_unstable();
+        group_ids.dedup();
+        let restructure = group_ids
+            .into_iter()
+            .map(|group| (group, Mutex::new(())))
+            .collect();
         Self {
             ranks: ranks.into_iter().map(BoundRank::from_rank).collect(),
             mesh: PeerMesh::new(remotes),
@@ -705,18 +737,37 @@ impl WeightBinding {
             switch_host_parts: crate::process::control::host::EpochContext::current()
                 .shared_host_parts(),
             dual_mirror_seq: Mutex::new(0),
-            restructure: Mutex::new(()),
+            restructure,
+            restructure_fallback: Mutex::new(()),
         }
     }
 
-    /// Takes the lock of the structural operations on the epoch's dual arenas, blocking while
-    /// another holds it ([`Restructuring`]): the caller's snapshots of the arenas and the changes
-    /// it makes from them run while the returned guard lives.
-    pub(crate) fn restructuring(&self) -> Restructuring<'_> {
-        Restructuring {
-            lock: &self.restructure,
-            guard: Some(lock(&self.restructure)),
+    /// Takes the structural lock(s) for `groups` in strictly ascending [`GroupId`] order,
+    /// allowing concurrent structural operations on disjoint worker groups (such as independent
+    /// DP ranks) to run in parallel without false sharing.
+    pub(crate) fn restructuring_groups(&self, groups: &[GroupId]) -> Restructuring<'_> {
+        if self.restructure.is_empty() {
+            return Restructuring::acquire(vec![&self.restructure_fallback]);
         }
+        let locks: Vec<&Mutex<()>> = self
+            .restructure
+            .iter()
+            .filter_map(|(group, mutex)| groups.contains(group).then_some(mutex))
+            .collect();
+        if locks.is_empty() {
+            return self.restructuring();
+        }
+        Restructuring::acquire(locks)
+    }
+
+    /// Takes the structural locks of every worker group in the epoch in ascending [`GroupId`]
+    /// order ([`Restructuring`]).
+    pub(crate) fn restructuring(&self) -> Restructuring<'_> {
+        if self.restructure.is_empty() {
+            return Restructuring::acquire(vec![&self.restructure_fallback]);
+        }
+        let locks = self.restructure.iter().map(|(_, mutex)| mutex).collect();
+        Restructuring::acquire(locks)
     }
 
     /// How many times a rank's model was opened for a kernel generation since the binding was

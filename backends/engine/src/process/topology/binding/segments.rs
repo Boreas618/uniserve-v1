@@ -24,6 +24,87 @@ pub(crate) struct DualPoolSnapshot {
     pub(crate) version: u64,
 }
 
+/// Deferred per-rank segment unmap (`cuMemUnmap`), physical release (`cuMemRelease`), and Storage
+/// Server retention teardown (`Request::Retain`) returned by
+/// [`WeightBinding::release_segments_bounded_deferred`].
+///
+/// Must be finished via [`Self::finish`] **after** dropping [`Restructuring`] (and outside
+/// `Arena::vmm_gate`) and **before** reporting freed/shrunk bytes to the Storage Server or daemon.
+#[must_use]
+pub(crate) struct PendingSegmentReleases {
+    ranks: Vec<Vec<crate::storage::exclusive::PendingKeyRelease>>,
+}
+
+impl PendingSegmentReleases {
+    /// An empty deferred-release set requiring no out-of-lock work.
+    pub(crate) fn empty() -> Self {
+        Self { ranks: Vec::new() }
+    }
+
+    /// Merges another rank batch of deferred segment releases into `self`.
+    pub(crate) fn extend(&mut self, other: Self) {
+        self.ranks.extend(other.ranks);
+    }
+
+    /// Executes every rank's deferred `cuMemUnmap`, `cuMemRelease`, and Storage Server retention
+    /// release in parallel across ranks under `Admission::Slack(StepSlack::new())` and relaxed
+    /// reclaim mode, completely outside `Arena::vmm_gate` and `WeightBinding::restructure`.
+    pub(crate) fn finish(self) -> Result<()> {
+        let pending: Vec<_> = self
+            .ranks
+            .into_iter()
+            .filter(|items| !items.is_empty())
+            .collect();
+        if pending.is_empty() {
+            return Ok(());
+        }
+
+        let slot_ctx = crate::process::control::host::EpochContext::current();
+        let mut failure = None;
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = pending
+                .into_iter()
+                .map(|items| {
+                    // Each segment's unmap and release excludes graph launches while it runs:
+                    // its driver calls enter in the slack of online steps in flight.
+                    let admission =
+                        platform::Admission::Slack(platform::step_slack::StepSlack::new());
+                    slot_ctx.spawn_background_scoped(scope, admission, move |background| {
+                        let mut rank_err = None;
+                        for item in items {
+                            if let Err(error) =
+                                platform::reclaim::relaxed(|| item.finish(background))
+                            {
+                                crate::error::merge_error(&mut rank_err, error);
+                            }
+                        }
+                        match rank_err {
+                            Some(error) => Err(error),
+                            None => Ok(()),
+                        }
+                    })
+                })
+                .collect();
+
+            for handle in handles {
+                let ended = handle.join().unwrap_or_else(|_| {
+                    Err(Error::Invariant(
+                        "a deferred segment release thread panicked".into(),
+                    ))
+                });
+                if let Err(error) = ended {
+                    crate::error::merge_error(&mut failure, error);
+                }
+            }
+        });
+
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
 /// What this process's ranks state of one dual-arena region before a structural operation
 /// ([`WeightBinding::dual_view_here`]); every host states the same while the structural lock is
 /// held ([`WeightBinding::restructuring`]), so an undo on any host is derived from it.
@@ -90,6 +171,29 @@ impl WeightBinding {
         first: u32,
         bounded_mapped: u32,
     ) -> Result<Released> {
+        let (released, pending) = self.release_segments_bounded_deferred(
+            background,
+            groups,
+            region,
+            first,
+            bounded_mapped,
+        )?;
+        pending.finish()?;
+        Ok(released)
+    }
+
+    /// Like [`Self::release_segments_bounded`], but detaches local ranks' VMM segments in host
+    /// memory, commits `DualPoolInput::CommitDetach`, and returns [`PendingSegmentReleases`] so
+    /// callers can drop [`Restructuring`] before executing `cuMemUnmap`, `cuMemRelease`, and
+    /// Storage Server `Request::Retain`.
+    pub(crate) fn release_segments_bounded_deferred(
+        &self,
+        background: &Background,
+        groups: &[GroupId],
+        region: u8,
+        first: u32,
+        bounded_mapped: u32,
+    ) -> Result<(Released, PendingSegmentReleases)> {
         // A rank whose planes are split gave segments back.
         let devices_here = |tables: Vec<Option<CacheTable>>| -> Vec<u32> {
             tables
@@ -99,8 +203,9 @@ impl WeightBinding {
                 .collect()
         };
         if self.mesh.is_empty() {
-            let here = self.release_of(Some(groups), Some(region), first, bounded_mapped)?;
-            return Ok(vec![(None, devices_here(here))]);
+            let (here, pending) =
+                self.release_of_deferred(Some(groups), Some(region), first, bounded_mapped)?;
+            return Ok((vec![(None, devices_here(here))], pending));
         }
 
         let before = self.held_before(groups, region)?;
@@ -119,12 +224,15 @@ impl WeightBinding {
                 },
             ),
             || {
-                self.release_of(Some(groups), Some(region), first, bounded_mapped)
-                    .map(devices_here)
+                self.release_of_deferred(Some(groups), Some(region), first, bounded_mapped)
+                    .map(|(tables, pending)| (devices_here(tables), Mutex::new(Some(pending))))
             },
             |_, _| Ok(()),
             (
-                |_| {
+                |(_, pending): &(Vec<u32>, Mutex<Option<PendingSegmentReleases>>)| {
+                    if let Some(pending) = lock(pending).take() {
+                        pending.finish()?;
+                    }
                     let Some((owned, _)) = before else {
                         return Ok(());
                     };
@@ -143,7 +251,7 @@ impl WeightBinding {
                 },
             ),
         );
-        let (here, theirs) = match released {
+        let ((here, pending), theirs) = match released {
             Ok(released) => released,
             Err(error) if error.is_partial_unmap() => return Err(error),
             Err(error) => {
@@ -160,9 +268,13 @@ impl WeightBinding {
             }
         };
 
+        let pending = pending
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PendingSegmentReleases::empty);
         let mut released = vec![(None, here)];
         released.extend(self.mesh.ranks_of(groups).into_iter().map(Some).zip(theirs));
-        Ok(released)
+        Ok((released, pending))
     }
 
     /// [`Self::release_segments_bounded`] of device region `region` on the ranks of `groups`, or on
@@ -177,11 +289,27 @@ impl WeightBinding {
         first: u32,
         bounded_mapped: u32,
     ) -> Result<Vec<Option<CacheTable>>> {
+        let (tables, pending) = self.release_of_deferred(groups, region, first, bounded_mapped)?;
+        pending.finish()?;
+        Ok(tables)
+    }
+
+    /// Host-phase of [`Self::release_of`]: detaches segments from `DualMapping` and commits
+    /// `DualPoolInput::CommitDetach` under `vmm_gates`, then drops `vmm_gates` before returning
+    /// the [`PendingSegmentReleases`] batch for out-of-lock `cuMemUnmap` / `cuMemRelease` /
+    /// `Request::Retain`.
+    fn release_of_deferred(
+        &self,
+        groups: Option<&[GroupId]>,
+        region: Option<u8>,
+        first: u32,
+        bounded_mapped: u32,
+    ) -> Result<(Vec<Option<CacheTable>>, PendingSegmentReleases)> {
         // Acquire per-rank `vmm_gate` guards in ascending rank order outside `Mutex<KvStorage>`
         // and worker closures so concurrent growth, reclaim, and epoch switches serialize cleanly
         // without AB-BA deadlock (`vmm_gate[0] < ... < vmm_gate[N-1] < Worker/Extent/KvStorage`).
         let vmm_gates = self.vmm_gates(groups);
-        let _vmm_guards: Vec<_> = vmm_gates.iter().map(|gate| lock(gate)).collect();
+        let vmm_guards: Vec<_> = vmm_gates.iter().map(|gate| lock(gate)).collect();
 
         // Phase 1 (on each rank's worker, non-blocking — zero `cuEventSynchronize`): flush
         // pending page-table writes, record a non-blocking stream fence, read-only pre-check
@@ -260,44 +388,50 @@ impl WeightBinding {
             }
         }
         if pending.is_empty() {
-            return Ok(tables);
+            return Ok((tables, PendingSegmentReleases::empty()));
         }
 
-        // Phase 2 (off worker threads and outside cache locks): observe event-driven GPU and
-        // launch-lease drains, commit `DualPoolInput::Detach`, unmap segments, and drop keys at
-        // the Storage Server in parallel across ranks under relaxed capture mode. Any failure
-        // before commit triggers `SplitRelease::drop` automatic RAII rollback.
-        let mut results: Vec<(usize, Result<Option<CacheTable>>)> =
-            Vec::with_capacity(pending.len());
+        // Phase 2a (off worker threads and outside cache locks): observe event-driven GPU and
+        // launch-lease drains, detach VA slots in host memory, commit `DualPoolInput::Detach`,
+        // and update Storage Server run placements in parallel across ranks. Any failure before
+        // commit triggers `SplitRelease::drop` automatic RAII rollback. Heavy `cuMemUnmap`,
+        // `cuMemRelease`, and `Request::Retain` are returned in `PendingSegmentReleases` and run
+        // strictly after `vmm_guards` and `WeightBinding::restructure` are dropped.
+        type RankRelease = (
+            Option<CacheTable>,
+            Vec<crate::storage::exclusive::PendingKeyRelease>,
+        );
+        let mut results: Vec<(usize, Result<RankRelease>)> = Vec::with_capacity(pending.len());
         let slot_ctx = crate::process::control::host::EpochContext::current();
         std::thread::scope(|scope| {
             let handles: Vec<_> = pending
                 .into_iter()
                 .map(|(slot, client, cache, gauge, reported_region, work)| {
-                    // Each segment's unmap excludes the process's graph launches while it runs: its
-                    // thread's driver calls enter in the slack of the online steps in flight.
                     let admission =
                         platform::Admission::Slack(platform::step_slack::StepSlack::new());
                     let handle = slot_ctx.spawn_background_scoped(
                         scope,
                         admission,
-                        move |background| -> Result<Option<CacheTable>> {
+                        move |background| -> Result<RankRelease> {
                             let result = platform::reclaim::relaxed(|| {
-                                work.run(background, &cache, &*client)
+                                work.run_deferred(background, &cache, &*client)
                             });
                             // Always drop `work` before locking `cache` so uncommitted RAII rollback
                             // never re-enters `cache`.
                             drop(work);
-                            if let Err(error) = result {
-                                if !error.is_partial_unmap() {
-                                    let cache_guard = lock(&cache);
-                                    publish(gauge.as_deref(), &cache_guard);
-                                    drop(cache_guard);
-                                    // The runs placed stay those of the segments the arena maps.
-                                    let _ = place_units(&client, &cache);
+                            let deferred = match result {
+                                Ok(deferred) => deferred,
+                                Err(error) => {
+                                    if !error.is_partial_unmap() {
+                                        let cache_guard = lock(&cache);
+                                        publish(gauge.as_deref(), &cache_guard);
+                                        drop(cache_guard);
+                                        // The runs placed stay those of the segments the arena maps.
+                                        let _ = place_units(&client, &cache);
+                                    }
+                                    return Err(error);
                                 }
-                                return Err(error);
-                            }
+                            };
                             let table = {
                                 let cache_guard = lock(&cache);
                                 publish(gauge.as_deref(), &cache_guard);
@@ -305,8 +439,13 @@ impl WeightBinding {
                             };
                             // The segments given back hold no unit a handoff can read: their runs
                             // leave the rank's statement at its Storage Server.
-                            place_units(&client, &cache)?;
-                            Ok(table)
+                            if let Err(error) = place_units(&client, &cache) {
+                                for item in deferred {
+                                    let _ = platform::reclaim::relaxed(|| item.finish(background));
+                                }
+                                return Err(error);
+                            }
+                            Ok((table, deferred))
                         },
                     );
                     (slot, handle)
@@ -321,20 +460,34 @@ impl WeightBinding {
             }
         });
 
+        // Release every rank's `vmm_gate` BEFORE any deferred `cuMemUnmap` / `cuMemRelease` /
+        // `Request::Retain` runs (including error-path teardown below).
+        drop(vmm_guards);
+
         let mut failure = None;
+        let mut deferred_ranks = Vec::with_capacity(results.len());
         for (slot, ended) in results {
             match ended {
-                Ok(table) => tables[slot] = table,
+                Ok((table, deferred)) => {
+                    tables[slot] = table;
+                    if !deferred.is_empty() {
+                        deferred_ranks.push(deferred);
+                    }
+                }
                 Err(error) => {
                     crate::error::merge_error(&mut failure, error);
                 }
             }
         }
 
-        match failure {
-            Some(error) => Err(error),
-            None => Ok(tables),
+        let deferred = PendingSegmentReleases {
+            ranks: deferred_ranks,
+        };
+        if let Some(error) = failure {
+            let _ = deferred.finish();
+            return Err(error);
         }
+        Ok((tables, deferred))
     }
 
     /// The scheduler node's side of a change of the segments of the peers' ranks of `groups`, or
