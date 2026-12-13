@@ -13,6 +13,19 @@ use super::{extents, unheld_monotone};
 
 verus! {
 
+/// Ghost context carried into [`Arenas::finish_answered_allocate`].
+type AllocateContext = (
+    ArenasView,
+    ArenasView,
+    ArenasView,
+    Answered,
+    Seq<(BlockId, Demand)>,
+    bool,
+    Seq<Vec<Held>>,
+    Seq<Vec<Held>>,
+    u64,
+);
+
 /// Staged result of validating allocator offsets for one answer: accepted and undone ranges per
 /// arena, placed blocks, unplaced demands, retried demands, and the count of refused offsets.
 pub(super) type TakeAnswer = (
@@ -400,6 +413,7 @@ pub(super) proof fn lemma_answered_done(
         question_below(post.question, post.next_id),
         is_idle(post.question) ==> post.pending.len() == 0 && post.pending_publishes.len() == 0,
         forall|k: int| o.outputs.len() <= k < post.outputs.len() ==> emitted_one(pre, post, Input::Answered(ans), #[trigger] post.outputs[k]),
+        spec_publish_backpressure(pre, post, Input::Answered(ans)),
     ensures
         spec_inv(post),
         spec_take(pre, post, Input::Answered(ans)),
@@ -1471,10 +1485,13 @@ impl Arenas {
         };
         let mut question = Question::Idle;
         core::mem::swap(&mut self.question, &mut question);
-        let second = match question {
-            Question::Allocate { second, .. } => second,
-            _ => false,
+        let (q_demands, second) = match question {
+            Question::Allocate { demands, second, .. } => (demands, second),
+            _ => (Vec::new(), false),
         };
+        proof {
+            assert(q_demands@ == demands);
+        }
         proof {
             reveal(spec_publish_index_wf);
             assert forall|k: (u32, u64, u64)|
@@ -1701,28 +1718,132 @@ impl Arenas {
             };
         }
         // The question: closed, the episode's `migrate`, or its end short.
+        self.finish_answered_allocate(
+            Ghost((pre, m, o, ans, demands, second, temp@, undone@, refused)),
+            q_demands,
+            ans.offsets,
+            unplaced,
+            retry,
+            second,
+        );
+    }
+
+    /// Closes an answered `Question::Allocate`: either opens `Question::Migrate` for a first-pass
+    /// retry, or drains doomed same-arena `pending_publishes` and advances to the next queued
+    /// question (emitting `Output::Shortage` first when `second && retry.len() > 0`).
+    #[verifier::spinoff_prover]
+    fn finish_answered_allocate(
+        &mut self,
+        Ghost(ctx): Ghost<AllocateContext>,
+        q_demands: Vec<(BlockId, Demand)>,
+        ans_offsets: Vec<Option<u64>>,
+        unplaced: Vec<(BlockId, Demand)>,
+        retry: Vec<(BlockId, Demand)>,
+        second: bool,
+    )
+        requires
+            spec_inv(ctx.0),
+            old(self).outputs.wf(),
+            old(self).pending.wf(),
+            old(self).pending_publishes.wf(),
+            old(self).names.wf(),
+            old(self).indices_wf(),
+            old(self).view() == ctx.2,
+            q_demands@ == ctx.4,
+            ans_offsets@ == ctx.3.spec_offsets(),
+            second == ctx.5,
+            match ctx.0.question {
+                Question::Allocate { id, demands: d, second: s } => id == ctx.3.spec_id() && d@ == ctx.4 && s == ctx.5,
+                _ => false,
+            },
+            staged(ctx.0, ctx.6, ctx.7, ctx.4),
+            some_broken(ctx.0, ctx.4, ctx.3.spec_offsets(), ctx.4.len() as int) ==> ctx.8 > 0,
+            ctx.1 == (ArenasView { arenas: ctx.1.arenas, question: Question::Idle, ..ctx.0 }),
+            merged(ctx.0, ctx.1, ctx.6),
+            ctx.2 == (ArenasView { refusals: ctx.2.refusals, outputs: ctx.2.outputs, ..ctx.1 }),
+            ctx.8 > 0 ==> (ctx.2.refusals > ctx.0.refusals || ctx.0.refusals == u64::MAX),
+            ctx.0.refusals <= ctx.2.refusals,
+            super::seq_extends(ctx.1.outputs, ctx.2.outputs),
+            forall|k: int| ctx.1.outputs.len() <= k < ctx.2.outputs.len() ==> match #[trigger] ctx.2.outputs[k] {
+                Output::Place(pl) => forall|j: int| 0 <= j < pl.spec_pages().len() ==> staged_page(ctx.0, ctx.6, #[trigger] pl.spec_pages()[j], pl.spec_block()),
+                Output::Fixed(f) => f.spec_owner() == ctx.1.lessee && forall|j: int|
+                    0 <= j < f.spec_pages().len() ==> stated_fixity(ctx.1, #[trigger] f.spec_pages()[j], f.spec_fixed()),
+                Output::Deallocate(d) => forall|j: int| 0 <= j < d.spec_pages().len() ==> undone_page(ctx.0, ctx.7, #[trigger] d.spec_pages()[j]),
+                Output::Refused(r) => r.spec_count() > 0,
+                _ => false,
+            },
+        ensures
+            final(self).arenas@ == old(self).arenas@,
+            final(self).wf(),
+            spec_take(ctx.0, final(self).view(), Input::Answered(ctx.3)),
+    {
+        let ghost pre = ctx.0;
+        let ghost m = ctx.1;
+        let ghost o = ctx.2;
+        let ghost ans = ctx.3;
+        let ghost demands = ctx.4;
+        let ghost temp = ctx.6;
+        let ghost undone = ctx.7;
+        let ghost refused = ctx.8;
+        let ghost input = Input::Answered(ans);
         if retry.len() == 0 {
+            let refused_arenas = super::publish::collect_refused_arenas(&q_demands, &ans_offsets);
+            self.drain_refused_pending_publishes(&refused_arenas);
+            let ghost o1 = self.view();
             self.finish_question();
+            proof {
+                let post = self.view();
+                assert forall|k: int| o.outputs.len() <= k < post.outputs.len() implies emitted_one(pre, post, input, #[trigger] post.outputs[k]) by {
+                    if k < o1.outputs.len() {
+                        assert(post.outputs[k] == o1.outputs[k]);
+                        assert(o1.outputs[k] is Unpublished);
+                    } else if post.next_id != u64::MAX {
+                        assert(k == o1.outputs.len());
+                        assert(post.outputs[k] == post.outputs.last());
+                    }
+                };
+                super::publish::lemma_backpressure_after_drain(pre, o1, post, ans, demands, refused_arenas@);
+            }
         } else if !second {
             self.ask_migrate(unplaced, retry);
+            proof {
+                let post = self.view();
+                assert forall|k: int| o.outputs.len() <= k < post.outputs.len() implies emitted_one(pre, post, input, #[trigger] post.outputs[k]) by {
+                    if post.next_id != u64::MAX {
+                        assert(k == o.outputs.len());
+                        assert(post.outputs[k] == post.outputs.last());
+                    }
+                };
+                assert(spec_publish_backpressure(pre, post, input));
+            }
         } else {
+            let mut refused_arenas = super::publish::collect_refused_arenas(&q_demands, &ans_offsets);
+            super::publish::append_demand_arenas(&mut refused_arenas, &retry);
             self.outputs.push_back(Output::Shortage(Shortage { owner: self.lessee, unplaced: retry }));
             let ghost o1 = self.view();
+            self.drain_refused_pending_publishes(&refused_arenas);
+            let ghost o2 = self.view();
             self.finish_question_prefer_publish();
             proof {
-                assert(o1.outputs.last() == self.view().outputs[o.outputs.len() as int]);
+                let post = self.view();
+                assert(o1.outputs.last() == post.outputs[o.outputs.len() as int]);
+                assert forall|k: int| o.outputs.len() <= k < post.outputs.len() implies emitted_one(pre, post, input, #[trigger] post.outputs[k]) by {
+                    if k == o.outputs.len() {
+                        assert(post.outputs[k] == o1.outputs.last());
+                    } else if k < o2.outputs.len() {
+                        assert(post.outputs[k] == o2.outputs[k]);
+                        assert(o2.outputs[k] is Unpublished);
+                    } else if post.next_id != u64::MAX {
+                        assert(k == o2.outputs.len());
+                        assert(post.outputs[k] == post.outputs.last());
+                    }
+                };
+                super::publish::lemma_backpressure_after_drain(pre, o2, post, ans, demands, refused_arenas@);
             }
         }
         proof {
             let post = self.view();
-            assert forall|k: int| o.outputs.len() <= k < post.outputs.len() implies emitted_one(pre, post, input, #[trigger] post.outputs[k]) by {
-                if post.next_id != u64::MAX {
-                    if k == o.outputs.len() + 1 {
-                        assert(post.outputs[k] == post.outputs.last());
-                    }
-                }
-            };
-            lemma_answered_done(pre, m, o, post, ans, demands, second, temp@, undone@, refused);
+            lemma_answered_done(pre, m, o, post, ans, demands, second, temp, undone, refused);
         }
     }
 
