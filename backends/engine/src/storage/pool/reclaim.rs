@@ -290,10 +290,11 @@ impl KvStorage {
         region: u8,
     ) -> Option<(crate::storage::pool::info::CacheTable, u64)> {
         let subregion = self.arena_subregion(region)?;
-        let (segments, held) = self.arena.subregion_segments(subregion)?;
+        let (segments, held, mapped) = self.arena.subregion_segments(subregion)?;
         let table = crate::storage::pool::info::CacheTable {
             segments: segments.into_owned(),
             held,
+            mapped,
         };
         Some((table, self.arena.unit_bytes()))
     }

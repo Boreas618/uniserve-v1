@@ -179,6 +179,17 @@ impl DualShell {
         }
     }
 
+    /// Number of leading contiguous `Immutable`-owned handles actually mapped in `ro_slots`
+    /// (`0..mapped`). Only these segments occupy `ImmutableArena` VA slots and may be granted to
+    /// `BufferPool::segments`.
+    pub(super) fn mapped_immutable_count(&self) -> u32 {
+        self.pool
+            .ro_slots()
+            .iter()
+            .take_while(|h| h.owner == Subregion::Immutable && self.meta.contains_key(&h.handle_id))
+            .count() as u32
+    }
+
     /// Computes the segment table for `sub` directly from [`DualPool`]'s authoritative slot pools
     /// on demand (conserving `ro.len() + rw.len() == pool.capacity()`).
     pub(super) fn table_segments_for(
@@ -191,24 +202,41 @@ impl DualShell {
         match sub {
             Subregion::Immutable => {
                 let used_parts: HashSet<usize> = self.meta.values().map(|m| m.1).collect();
-                // Rebuild `Immutable` table segments `[0..ro_owned]` across ALL three slot pools
-                // (`ro_slots`, `free_slots`, and `rw_slots`) in strictly ascending `handle_id`
-                // (chronological creation) order so `RoToRw` borrowing and
-                // `AllocateParked(front=true)` never omit borrowed handles or reorder previously
-                // granted Storage Server segment ordinals.
-                let mut owned_ro: Vec<(u64, CacheSegment)> = self
+                let mut out = Vec::with_capacity(ro_target as usize);
+                // 1. Place the actually mapped `ro_slots` prefix first in exact VMM VA slot order
+                // (`[0..mapped]`) so `grant_held_with_blocked` only ever grants segments mapped in
+                // `ImmutableArena` at their true VA offsets and never grants parked `free_slots`
+                // or `rw_slots`-borrowed handles.
+                let mut mapped_ids: HashSet<u64> = HashSet::with_capacity(self.pool.ro_held());
+                for h in self.pool.ro_slots() {
+                    if h.owner != Subregion::Immutable {
+                        break;
+                    }
+                    let Some(m) = self.meta.get(&h.handle_id) else {
+                        break;
+                    };
+                    mapped_ids.insert(h.handle_id);
+                    out.push(m.0);
+                }
+
+                // 2. Append any remaining `Immutable`-owned handles not mapped in `ro_slots`
+                // (parked in `free_slots` or borrowed in `rw_slots`) in ascending `handle_id`
+                // order (`[mapped..owned]`), preserving `table.segments[owned..]` as the exact
+                // unallocated budget for `fitting_segments` / `whole`.
+                let mut unmapped_ro: Vec<(u64, CacheSegment)> = self
                     .pool
                     .ro_slots()
                     .iter()
                     .chain(self.pool.free_slots())
                     .chain(self.pool.rw_slots())
-                    .filter(|h| h.owner == Subregion::Immutable)
+                    .filter(|h| {
+                        h.owner == Subregion::Immutable && !mapped_ids.contains(&h.handle_id)
+                    })
                     .filter_map(|h| self.meta.get(&h.handle_id).map(|m| (h.handle_id, m.0)))
                     .collect();
-                owned_ro.sort_unstable_by_key(|&(id, _)| id);
+                unmapped_ro.sort_unstable_by_key(|&(id, _)| id);
 
-                let mut out = Vec::with_capacity(ro_target as usize);
-                for (_, seg) in owned_ro {
+                for (_, seg) in unmapped_ro {
                     out.push(seg);
                 }
                 for (idx, &seg) in all_ro.iter().enumerate() {

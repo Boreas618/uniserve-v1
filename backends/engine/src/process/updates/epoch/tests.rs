@@ -446,6 +446,7 @@ fn grant_held_reconciles_against_server_table_after_predecessor_withdrawal() {
                 })
                 .collect(),
             held,
+            mapped: held,
         };
         let granted = super::grant_held(&target.head, 0, &[Some(make_table(3))]).unwrap();
         assert_eq!(granted, 1);
@@ -992,6 +993,7 @@ fn grant_held_stops_at_held_unit_without_creating_segment_table_holes() {
             })
             .collect(),
         held: 4,
+        mapped: 4,
     };
 
     let mut blocked = BTreeSet::new();
@@ -1098,6 +1100,7 @@ fn grant_held_stops_at_held_unit_without_creating_segment_table_holes() {
             })
             .collect(),
         held: 5,
+        mapped: 5,
     };
     let err =
         super::grant_held_with_blocked(&head, 1, &[Some(past_limit_table)], &mut fresh_blocked)
@@ -1105,6 +1108,103 @@ fn grant_held_stops_at_held_unit_without_creating_segment_table_holes() {
     assert!(
         !super::is_unit_already_held(&err),
         "past-limit refusal must not be misclassified as already-held: {err:#}"
+    );
+}
+
+/// Regression test for `#380` (`rank-3` `01_to_tp4` `mapped=2`): `grant_held_with_blocked` must
+/// only grant segments in `[0..table.mapped]` (actually mapped in `ro_slots` in exact VA order)
+/// and never grant parked `free_slots` or `rw_slots`-borrowed handles in `[table.mapped..table.held]`.
+#[test]
+fn grant_held_grants_only_mapped_ro_slots_and_never_parked_or_borrowed_segments() {
+    use std::collections::BTreeSet;
+
+    use crate::storage::client::StorageClient;
+    use crate::storage::exclusive::CacheSegment;
+    use crate::storage::pool::info::CacheTable;
+    use testkit::serving::{DEPLOYMENT, StorageServer};
+
+    let server = StorageServer::start();
+    let mut layout = dual_open(1, "kv-rw-mapped", "kv-ro-mapped", false);
+    layout.regions[0].units = SEGMENT_UNITS - 1;
+    layout.regions[1].units = 2 * SEGMENT_UNITS - 1;
+    layout.regions[1].segments = vec![
+        (
+            storage::Segment {
+                epoch: 1,
+                ordinal: 0,
+            },
+            0,
+            SEGMENT_UNITS,
+        ),
+        (
+            storage::Segment {
+                epoch: 1,
+                ordinal: 1,
+            },
+            SEGMENT_UNITS,
+            SEGMENT_UNITS,
+        ),
+    ];
+    let head = StorageClient::connect_head(
+        &server.socket,
+        DEPLOYMENT,
+        1,
+        1,
+        server.claim(1),
+        crate::storage::client::StorageContext::default(),
+    )
+    .unwrap();
+    let _pairs = head.open(layout).unwrap();
+
+    let seg = |ordinal| storage::Segment { epoch: 1, ordinal };
+    let cseg = |ordinal| CacheSegment {
+        epoch: 1,
+        ordinal,
+        units: SEGMENT_UNITS,
+    };
+
+    // Suppose `epoch::grow` allocated `3` and `4` parked in `free_slots` while `2` was migrated
+    // to `rw_slots` and rehomed: `held = 4` (owned), `mapped = 2` (only `[0, 1]` mapped in
+    // `ro_slots`). `grant_held_with_blocked` MUST grant 0 segments and NEVER publish parked `3`/`4`.
+    let parked_only = CacheTable {
+        segments: vec![cseg(0), cseg(1), cseg(3), cseg(4)],
+        held: 4,
+        mapped: 2,
+    };
+    let mut blocked = BTreeSet::new();
+    assert_eq!(
+        super::grant_held_with_blocked(&head, 1, &[Some(parked_only)], &mut blocked).unwrap(),
+        0,
+        "parked free_slots handles past table.mapped must never be granted into BufferPool::segments"
+    );
+    assert_eq!(
+        head.server_segments("kv-ro-mapped").unwrap(),
+        vec![
+            (seg(0), 0, SEGMENT_UNITS),
+            (seg(1), SEGMENT_UNITS, SEGMENT_UNITS),
+        ],
+    );
+
+    // Once `premap_dual_buffers` routes `3` into `rw_slots` and `4` into `ro_slots[2]`,
+    // `mapped` advances to 3 with exact `ro_slots` VA order `[0, 1, 4]` (and `3` still in
+    // `[mapped..held]`). `grant_held_with_blocked` MUST grant ONLY `(1, 4)` at unit 32.
+    let after_premap = CacheTable {
+        segments: vec![cseg(0), cseg(1), cseg(4), cseg(3)],
+        held: 4,
+        mapped: 3,
+    };
+    assert_eq!(
+        super::grant_held_with_blocked(&head, 1, &[Some(after_premap)], &mut blocked).unwrap(),
+        1,
+        "only the newly mapped ro_slots[2] segment (ordinal 4) must be granted"
+    );
+    assert_eq!(
+        head.server_segments("kv-ro-mapped").unwrap(),
+        vec![
+            (seg(0), 0, SEGMENT_UNITS),
+            (seg(1), SEGMENT_UNITS, SEGMENT_UNITS),
+            (seg(4), 2 * SEGMENT_UNITS, SEGMENT_UNITS),
+        ],
     );
 }
 
@@ -2300,6 +2400,7 @@ fn peer_quota_defers_growth_but_a_transport_fault_surfaces() {
                             DataOperation::SegmentTables { .. } => MainProcessResponse::Operated {
                                 reply: OperatedReply::Tables(vec![Some(CacheTable {
                                     held: 0,
+                                    mapped: 0,
                                     segments: Vec::new(),
                                 })]),
                             },

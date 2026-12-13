@@ -297,8 +297,16 @@ pub(super) fn create_fitting_with_blocked(
         // first so every local and peer `TransferServer` retains its CUDA context and settles
         // exact `Item::TransferContext` before `fitting_segments` sizes the remaining segments.
         if limit.is_none()
-            && let Some(tables) = grow_region(&groups, number, &name, Some(1))?
+            && let Some(mut tables) = grow_region(&groups, number, &name, Some(1))?
         {
+            if let Some((_, _, free, _)) = binding.dual_pool_units(&groups, number)?
+                && free > 0
+                && binding
+                    .premap_dual_buffers(background, &groups, number)?
+                    .is_some()
+            {
+                tables = binding.segment_tables(&groups, number)?;
+            }
             binding.place_peers(head, Some(&groups))?;
             let granted = if unsegmented {
                 0
@@ -311,7 +319,7 @@ pub(super) fn create_fitting_with_blocked(
             whole(binding, &groups, number, (&name, bytes))?;
         }
         let tables = grow_region(&groups, number, &name, limit)?;
-        let Some(tables) = tables else {
+        let Some(mut tables) = tables else {
             // During post-promotion/post-lift `epoch::grow` (`limit.is_some()`), a segmented
             // region whose ranks already hold their full segment budget may still have mapped
             // segments missing from the Storage Server's segment table. Re-grant them contiguously
@@ -331,6 +339,18 @@ pub(super) fn create_fitting_with_blocked(
             }
             continue;
         };
+        // Pre-map newly parked dual-arena free-pool segments into `Mutable` (up to its warm
+        // target) and `Immutable` (the remainder) BEFORE publishing placements and granting
+        // `kv_ro` segments to `BufferPool::segments`, so handles routed into `Mutable` (`rw_slots`)
+        // or left parked in `free_slots` are never granted into `kv_ro`'s segment table.
+        if let Some((_, _, free, _)) = binding.dual_pool_units(&groups, number)?
+            && free > 0
+            && binding
+                .premap_dual_buffers(background, &groups, number)?
+                .is_some()
+        {
+            tables = binding.segment_tables(&groups, number)?;
+        }
         // Where the peers' ranks keep the created units is stated before they are granted.
         binding.place_peers(head, Some(&groups))?;
         let granted = if unsegmented {
@@ -339,18 +359,6 @@ pub(super) fn create_fitting_with_blocked(
             grant_held_with_blocked(head, index, &tables, blocked_grants)?
         };
         grew_groups.insert(groups.clone());
-        // Pre-map newly parked dual-arena free-pool segments into `Mutable` (up to its warm
-        // target) and `Immutable` (the remainder) right after both startup (`limit.is_none()`)
-        // and post-switch `epoch::grow` (`limit.is_some()`) rounds so freed HBM from a retiring
-        // predecessor is immediately usable by `grow_regions` without waiting for shortage relief.
-        if let Some((_, _, free, _)) = binding.dual_pool_units(&groups, number)?
-            && free > 0
-            && binding
-                .premap_dual_buffers(background, &groups, number)?
-                .is_some()
-        {
-            binding.place_peers(head, Some(&groups))?;
-        }
         progress += granted.max(1);
         tracing::info!(
             region = %name,
@@ -375,17 +383,17 @@ pub(crate) fn sync_mapped_tables(
     let dual_mutable = dual_mutable_regions(&session(head)?.0);
     for (index, number, name, groups) in regions {
         let tables = binding.segment_tables(&groups, number)?;
-        let Some(min_held) = tables.iter().flatten().map(|table| table.held).min() else {
+        let Some(min_mapped) = tables.iter().flatten().map(|table| table.mapped).min() else {
             continue;
         };
-        let max_held = tables
+        let max_mapped = tables
             .iter()
             .flatten()
-            .map(|table| table.held)
+            .map(|table| table.mapped)
             .max()
-            .unwrap_or(min_held);
-        if min_held < max_held {
-            binding.release_segments(background, &groups, number, min_held)?;
+            .unwrap_or(min_mapped);
+        if min_mapped < max_mapped {
+            binding.release_segments(background, &groups, number, min_mapped)?;
             binding.place_peers(head, Some(&groups))?;
         }
         if dual_mutable.contains(&index) {
@@ -396,10 +404,10 @@ pub(crate) fn sync_mapped_tables(
             let Some(local) = opened.segments.get(index) else {
                 continue;
             };
-            if local.len() <= min_held as usize {
+            if local.len() <= min_mapped as usize {
                 None
             } else {
-                Some(local[..min_held as usize].to_vec())
+                Some(local[..min_mapped as usize].to_vec())
             }
         };
         if let Some(entries) = truncated {
@@ -509,12 +517,12 @@ fn import_shared_segments(
             continue;
         }
         let tables = binding.segment_tables(&groups, number)?;
-        let held = tables.iter().flatten().map(|table| table.held).min();
-        let (Some(table), Some(held)) = (tables.iter().flatten().next(), held) else {
+        let mapped = tables.iter().flatten().map(|table| table.mapped).min();
+        let (Some(table), Some(mapped)) = (tables.iter().flatten().next(), mapped) else {
             continue;
         };
         let server_table = head.server_segments(&name)?;
-        let mut import_to = held as usize;
+        let mut import_to = mapped as usize;
         while import_to < server_table.len() && import_to < table.segments.len() {
             let expected = table.segments[import_to];
             if expected.epoch == epoch {
@@ -529,7 +537,7 @@ fn import_shared_segments(
             }
             import_to += 1;
         }
-        if import_to > held as usize {
+        if import_to > mapped as usize {
             binding.import_segments(
                 background,
                 &groups,
@@ -746,9 +754,11 @@ pub(in crate::process::updates) fn grant_held_with_blocked(
     tables: &[Option<CacheTable>],
     blocked: &mut BTreeSet<usize>,
 ) -> Result<usize> {
-    // A segment joins the space only once every rank that maps the region holds it.
-    let held = tables.iter().flatten().map(|table| table.held).min();
-    let (Some(table), Some(held)) = (tables.iter().flatten().next(), held) else {
+    // A segment joins the space only once every rank that maps the region actually maps it in
+    // its VMM VA (`0..mapped`). Parked `free_slots` and `rw_slots`-borrowed handles sit past
+    // `mapped` and must never enter `BufferPool::segments`.
+    let mapped = tables.iter().flatten().map(|table| table.mapped).min();
+    let (Some(table), Some(mapped)) = (tables.iter().flatten().next(), mapped) else {
         return Ok(0);
     };
 
@@ -772,10 +782,10 @@ pub(in crate::process::updates) fn grant_held_with_blocked(
     }
 
     let mut first: u32 = 0;
-    let mut expected = Vec::with_capacity(held as usize);
+    let mut expected = Vec::with_capacity(mapped as usize);
     let mut missing = Vec::new();
     let mut next_grant = server_end;
-    for segment in table.segments.iter().take(held as usize) {
+    for segment in table.segments.iter().take(mapped as usize) {
         let entry = (
             Segment {
                 epoch: segment.epoch,
