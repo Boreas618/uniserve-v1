@@ -4119,11 +4119,34 @@ fn live_atomic_page_mirrors_steps_gauges_and_counters_across_stats_rollovers() {
 
     // Plain decode (no drafts) counts nothing in speculative verification slots.
     sched.count_speculation(&make_verify_batch(vec![10]), 0, &make_call(vec![11]));
+    // Non-progress modes (prefill, host, expert-join, default) with multi-token query_offsets
+    // carry prompt or auxiliary tokens rather than drafts and must count nothing.
+    for mode in [
+        StepMode::PREFILL_WRITE,
+        StepMode::PREFILL_GREEDY,
+        StepMode::PREFILL_OUTPUT,
+        StepMode::PREFILL_SCORED,
+        StepMode::HOST,
+        StepMode::HOST_DEALT,
+        StepMode::EXPERT_JOIN,
+        StepMode::DEFAULT,
+    ] {
+        let mut non_progress = make_verify_batch(vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        non_progress.function = Cow::Borrowed("prefill");
+        non_progress.shape.function = Cow::Borrowed("prefill");
+        non_progress.shape.mode = mode;
+        sched.count_speculation(&non_progress, 0, &make_call(vec![99]));
+    }
     assert_eq!(
         reader.load(live::SPEC_VERIFY_COMMITTED_TOKENS, Ordering::Acquire),
         0
     );
     assert_eq!(reader.load(live::SPEC_VERIFY_ROWS, Ordering::Acquire), 0);
+    assert_eq!(
+        reader.load(live::SPEC_VERIFY_DRAFT_TOKENS, Ordering::Acquire),
+        0
+    );
+    assert!(sched.obs.stats.worker_forward_stats.is_none());
 
     // Verification with 4 drafts, 2 accepted + 1 bonus = 3 committed tokens.
     let verify_batch = make_verify_batch(vec![10, 11, 12, 13, 14]);
