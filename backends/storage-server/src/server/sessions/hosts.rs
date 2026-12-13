@@ -23,7 +23,7 @@
 //! bound passing, nor the connection failing does: a cancelled transfer still copies the chunks
 //! it has in flight, a connector's task cannot be cancelled at all, and a failed connection only
 //! keeps this host from hearing. A part whose connection failed once it may have started is lost
-//! ([`Heard::Lost`]): the main loop fails its task in the pool, which keeps every block the task
+//! ([`RemoteOutcome::Lost`]): the main loop fails its task in the pool, which keeps every block the task
 //! holds for as long as no end is heard, since that host may still read or write them.
 //!
 //! [`Request::Pages`]: storage::protocol::Request::Pages
@@ -94,7 +94,7 @@ fn stop_signalled(stop: &OwnedFd) -> bool {
 
 /// What a helper heard of a part of a pool task that runs on another host.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Heard<T> {
+pub(super) enum RemoteOutcome<T> {
     /// The other host reported the part's end, or the part never started there (that host could
     /// not be asked, or refused it): what it did.
     Ended(T),
@@ -159,8 +159,8 @@ pub(super) fn transfer_at(
                 port,
                 (&cancel, limit),
             ) {
-                Heard::Ended(ok) => notifier.send(Notice::TaskEnded { number, ok }),
-                Heard::Lost(part) => notifier.send_helper(HelperNotice::PartsLost {
+                RemoteOutcome::Ended(ok) => notifier.send(Notice::TaskEnded { number, ok }),
+                RemoteOutcome::Lost(part) => notifier.send_helper(HelperNotice::PartsLost {
                     number,
                     parts: vec![part],
                 }),
@@ -181,14 +181,14 @@ fn transfer(
     priority: Priority,
     port: Option<u16>,
     (cancel, limit): (&OwnedFd, Duration),
-) -> Heard<bool> {
+) -> RemoteOutcome<bool> {
     let Some(secret) = secrets.get(&deployment) else {
         tracing::warn!(
             endpoint,
             deployment,
             "a transfer into a rank of another host cannot be submitted: no peer secret of the deployment was stated"
         );
-        return Heard::Ended(false);
+        return RemoteOutcome::Ended(false);
     };
     let role = Role::Head {
         deployment,
@@ -204,7 +204,7 @@ fn transfer(
         Ok(connected) => connected,
         Err(error) => {
             tracing::warn!(endpoint, %error, "a transfer into a rank of another host cannot be submitted");
-            return Heard::Ended(false);
+            return RemoteOutcome::Ended(false);
         }
     };
     let token = random_token();
@@ -226,12 +226,12 @@ fn transfer(
                 refusal,
                 "another host refused a transfer into a rank of its own"
             );
-            return Heard::Ended(false);
+            return RemoteOutcome::Ended(false);
         }
         // The submission may have reached that host, which then runs the task.
         Err(error) => {
             tracing::warn!(endpoint, %error, "the connection to another host failed while it took a transfer; the transfer's blocks stay held");
-            return Heard::Lost(LostRemotePart {
+            return RemoteOutcome::Lost(LostRemotePart {
                 endpoint: endpoint.to_owned(),
                 epoch,
                 kind: RemoteTaskKind::Transfer,
@@ -241,7 +241,7 @@ fn transfer(
         }
     };
     match ended(&mut client, endpoint, task, (cancel, stopped), limit) {
-        Ok(TaskStatus::Complete) => Heard::Ended(true),
+        Ok(TaskStatus::Complete) => RemoteOutcome::Ended(true),
         Ok(TaskStatus::Lost { message }) => {
             tracing::warn!(
                 endpoint,
@@ -249,7 +249,7 @@ fn transfer(
                 message,
                 "another host's Transfer Server did not see a transfer's copies end; the transfer's blocks stay held"
             );
-            Heard::Lost(LostRemotePart {
+            RemoteOutcome::Lost(LostRemotePart {
                 endpoint: endpoint.to_owned(),
                 epoch,
                 kind: RemoteTaskKind::Transfer,
@@ -257,10 +257,10 @@ fn transfer(
                 token,
             })
         }
-        Ok(TaskStatus::Cancelled | TaskStatus::Failed { .. }) => Heard::Ended(false),
+        Ok(TaskStatus::Cancelled | TaskStatus::Failed { .. }) => RemoteOutcome::Ended(false),
         Err(error) => {
             tracing::warn!(endpoint, task, %error, "the connection to another host failed before a transfer's end; the transfer's blocks stay held");
-            Heard::Lost(LostRemotePart {
+            RemoteOutcome::Lost(LostRemotePart {
                 endpoint: endpoint.to_owned(),
                 epoch,
                 kind: RemoteTaskKind::Transfer,
@@ -441,8 +441,8 @@ pub(super) fn pages_at(
             let mut moved_parts = Vec::with_capacity(parts.len());
             for ((.., (_, keys)), heard) in parts.into_iter().zip(heard) {
                 match heard {
-                    Heard::Ended(moved) => moved_parts.push((keys, moved)),
-                    Heard::Lost(part) => lost.push(part),
+                    RemoteOutcome::Ended(moved) => moved_parts.push((keys, moved)),
+                    RemoteOutcome::Lost(part) => lost.push(part),
                 }
             }
             if !lost.is_empty() {
@@ -470,14 +470,17 @@ fn pages_there(
     ((deployment, epoch), secrets): ((String, u64), &Secrets),
     upload: bool,
     parts: &[(String, u32, Pages)],
-) -> Vec<Heard<Vec<bool>>> {
+) -> Vec<RemoteOutcome<Vec<bool>>> {
     let Some(secret) = secrets.get(&deployment) else {
         tracing::warn!(
             endpoint,
             deployment,
             "pages of a rank of another host cannot be asked: no peer secret of the deployment was stated"
         );
-        return parts.iter().map(|_| Heard::Ended(Vec::new())).collect();
+        return parts
+            .iter()
+            .map(|_| RemoteOutcome::Ended(Vec::new()))
+            .collect();
     };
     let role = Role::Head {
         deployment,
@@ -489,12 +492,15 @@ fn pages_there(
         Ok(client) => client,
         Err(error) => {
             tracing::warn!(endpoint, %error, "pages of a rank of another host cannot be asked");
-            return parts.iter().map(|_| Heard::Ended(Vec::new())).collect();
+            return parts
+                .iter()
+                .map(|_| RemoteOutcome::Ended(Vec::new()))
+                .collect();
         }
     };
 
     // Per part, what was heard of it so far; `None` while its connector's task runs.
-    let mut heard: Vec<Option<Heard<Vec<bool>>>> = Vec::with_capacity(parts.len());
+    let mut heard: Vec<Option<RemoteOutcome<Vec<bool>>>> = Vec::with_capacity(parts.len());
     // The connector's tasks that run, each with its part index and submission token.
     let mut running: Vec<(u64, usize, [u8; 16])> = Vec::new();
     for (index, (region, part, (pages, _))) in parts.iter().enumerate() {
@@ -506,12 +512,12 @@ fn pages_there(
             }
             Err(error @ Error::Server { .. }) => {
                 tracing::warn!(endpoint, region, part, %error, "another host's connector refused pages");
-                heard.push(Some(Heard::Ended(Vec::new())));
+                heard.push(Some(RemoteOutcome::Ended(Vec::new())));
             }
             // The request may have reached that host, whose connector then moves the pages.
             Err(error) => {
                 tracing::warn!(endpoint, region, part, %error, "the connection to another host failed while it took pages; their blocks stay held");
-                heard.push(Some(Heard::Lost(LostRemotePart {
+                heard.push(Some(RemoteOutcome::Lost(LostRemotePart {
                     endpoint: endpoint.to_owned(),
                     epoch,
                     kind: RemoteTaskKind::Pages,
@@ -528,7 +534,7 @@ fn pages_there(
             Ok(Wait::Done((task, moved))) => {
                 if let Some(at) = running.iter().position(|(asked, ..)| *asked == task) {
                     let (_, index, _) = running.swap_remove(at);
-                    heard[index] = Some(Heard::Ended(moved));
+                    heard[index] = Some(RemoteOutcome::Ended(moved));
                 }
             }
             // A wait with neither an interrupt nor a deadline ends only with an event.
@@ -542,7 +548,7 @@ fn pages_there(
     // Every remaining in-flight part whose connection broke before completion is lost with its
     // peer-assigned task id and submission token so quarantine probes can verify stop proof.
     for (task, index, token) in running {
-        heard[index] = Some(Heard::Lost(LostRemotePart {
+        heard[index] = Some(RemoteOutcome::Lost(LostRemotePart {
             endpoint: endpoint.to_owned(),
             epoch,
             kind: RemoteTaskKind::Pages,
@@ -552,7 +558,7 @@ fn pages_there(
     }
     heard
         .into_iter()
-        .map(|heard| heard.unwrap_or_else(|| Heard::Ended(Vec::new())))
+        .map(|heard| heard.unwrap_or_else(|| RemoteOutcome::Ended(Vec::new())))
         .collect()
 }
 
@@ -802,7 +808,7 @@ mod tests {
         // Once the remote server ends the task, its end is what the helper reports.
         release_end_tx.send(()).unwrap();
         let heard = done_rx.recv_timeout(Duration::from_secs(3)).unwrap();
-        assert_eq!(heard, Heard::Ended(false));
+        assert_eq!(heard, RemoteOutcome::Ended(false));
         worker.join().unwrap();
         peer.join().unwrap();
     }
@@ -833,7 +839,7 @@ mod tests {
         assert!(
             matches!(
                 heard,
-                Heard::Lost(ref lost)
+                RemoteOutcome::Lost(ref lost)
                     if lost.endpoint == endpoint
                         && lost.epoch == 1
                         && lost.kind == RemoteTaskKind::Transfer
@@ -902,7 +908,7 @@ mod tests {
         );
         answer_tx.send(()).unwrap();
         let heard = done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(heard, Heard::Ended(false));
+        assert_eq!(heard, RemoteOutcome::Ended(false));
         worker.join().unwrap();
         peer.join().unwrap();
     }
@@ -942,7 +948,7 @@ mod tests {
         assert!(
             matches!(
                 heard,
-                Heard::Lost(ref lost)
+                RemoteOutcome::Lost(ref lost)
                     if lost.endpoint == endpoint
                         && lost.epoch == 1
                         && lost.kind == RemoteTaskKind::Transfer
@@ -978,7 +984,7 @@ mod tests {
             None,
             (&cancel_fd, Duration::from_millis(100)),
         );
-        assert_eq!(heard, Heard::Ended(false));
+        assert_eq!(heard, RemoteOutcome::Ended(false));
         peer.join().unwrap();
     }
 
@@ -1021,7 +1027,7 @@ mod tests {
             None,
             (&cancel_fd, Duration::from_secs(5)),
         );
-        assert_eq!(heard, Heard::Ended(true));
+        assert_eq!(heard, RemoteOutcome::Ended(true));
         peer.join().unwrap();
     }
 
@@ -1070,7 +1076,13 @@ mod tests {
         );
         report_tx.send(()).unwrap();
         let heard = done_rx.recv_timeout(Duration::from_secs(3)).unwrap();
-        assert_eq!(heard, [Heard::Ended(Vec::new()), Heard::Ended(vec![true])]);
+        assert_eq!(
+            heard,
+            [
+                RemoteOutcome::Ended(Vec::new()),
+                RemoteOutcome::Ended(vec![true])
+            ]
+        );
         worker.join().unwrap();
         peer.join().unwrap();
     }
@@ -1098,7 +1110,7 @@ mod tests {
         assert!(
             matches!(
                 heard.as_slice(),
-                [Heard::Lost(lost)]
+                [RemoteOutcome::Lost(lost)]
                     if lost.endpoint == endpoint
                         && lost.epoch == 1
                         && lost.kind == RemoteTaskKind::Pages

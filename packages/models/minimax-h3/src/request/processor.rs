@@ -29,7 +29,7 @@ use super::rules::{
 use super::video::{
     AudioClip, AudioMetadata, ConditionInput, ConditionMedia, ConditionRole, FrameRate,
     ImageMetadata, InputError, Length, MediaMetadata, Reference, ReferenceKind, Resolution,
-    VideoInput, VideoMetadata, VideoSpec,
+    VideoConfig, VideoInput, VideoMetadata,
 };
 use super::{
     AUDIO_SAMPLE_RATE, ConditionPacking, DEFAULT_SIZES, DenoiserInfo, FPS, FRAMES, MAX_SECONDS,
@@ -61,7 +61,7 @@ pub struct H3Processor {
 impl H3Processor {
     /// Refuses the request options MiniMax-H3 does not take or that this deployment's denoiser
     /// fixes: guidance, extra parameters, another frame rate or schedule length.
-    fn check_options(&self, request: &VideoSpec) -> Result<(), InputError> {
+    fn check_options(&self, request: &VideoConfig) -> Result<(), InputError> {
         if request.negative_prompt.is_some() || request.guidance_scale.is_some() {
             let param = if request.negative_prompt.is_some() {
                 "negative_prompt"
@@ -152,7 +152,7 @@ impl H3Processor {
     /// the frame rule and lie between the counts the shortest and the longest served durations
     /// align to, which are the counts the deployment prepares layouts for: a 5-second deployment
     /// serves the 124 frames its own 5 seconds generate, although 124 frames last 5.17 seconds.
-    fn stated_length(&self, request: &VideoSpec) -> Result<Option<(f64, u32)>, InputError> {
+    fn stated_length(&self, request: &VideoConfig) -> Result<Option<(f64, u32)>, InputError> {
         let max_seconds = self.max_seconds;
         Ok(match request.length {
             None => None,
@@ -195,7 +195,7 @@ impl H3Processor {
     /// # Errors
     ///
     /// Refuses the first public parameter at fault.
-    pub fn check_request(&self, request: &VideoSpec) -> Result<(), InputError> {
+    pub fn check_request(&self, request: &VideoConfig) -> Result<(), InputError> {
         let task = task(request);
         if !self.denoiser.tasks.contains(&task) {
             let served: Vec<&str> = self
@@ -238,7 +238,7 @@ impl H3Processor {
     /// The generated frame count, from the stated length or from the one soundtrack.
     fn resolve_frames(
         &self,
-        request: &VideoSpec,
+        request: &VideoConfig,
         soundtracks: &[(usize, &AudioMetadata, f64)],
     ) -> Result<(f64, u32), InputError> {
         if let Some(stated) = self.stated_length(request)? {
@@ -273,7 +273,7 @@ impl H3Processor {
     fn target_resolution(
         &self,
         task: VideoTask,
-        request: &VideoSpec,
+        request: &VideoConfig,
         media: &[MediaMetadata],
     ) -> Result<Resolution, InputError> {
         let resolution = match self.named_resolution(task, request.size)? {
@@ -366,7 +366,7 @@ impl H3Processor {
     /// references differ in length.
     pub fn prepare(
         &self,
-        request: &VideoSpec,
+        request: &VideoConfig,
         media: &[MediaMetadata],
     ) -> Result<Generation, InputError> {
         let references = &request.references;
@@ -633,13 +633,13 @@ fn audio_decode(clip: AudioClip) -> AudioDecode {
 }
 
 /// The request rules' form of a video request the base parsed.
-fn spec_of(video: &Video) -> VideoSpec {
+fn spec_of(video: &Video) -> VideoConfig {
     let length = match (video.seconds, video.num_frames) {
         (Some(seconds), _) => Some(Length::Seconds(seconds)),
         (None, Some(frames)) => Some(Length::Frames(frames)),
         (None, None) => None,
     };
-    VideoSpec {
+    VideoConfig {
         prompt: video.prompt.clone(),
         negative_prompt: video.negative_prompt.clone(),
         size: video
@@ -806,7 +806,7 @@ impl H3Processor {
 
 impl H3Processor {
     /// Validates all request options and media-free rules.
-    pub fn check(&self, request: &VideoSpec) -> Result<(), InputError> {
+    pub fn check(&self, request: &VideoConfig) -> Result<(), InputError> {
         self.check_options(request)?;
         self.check_request(request)
     }
@@ -814,7 +814,7 @@ impl H3Processor {
     /// Processes `request` using any [`Vocabulary`] implementation.
     pub fn process_with(
         &self,
-        request: &VideoSpec,
+        request: &VideoConfig,
         media: &[MediaMetadata],
         vocabulary: &dyn Vocabulary,
     ) -> Result<VideoInput, InputError> {
@@ -921,7 +921,7 @@ impl H3Processor {
         vocabulary: &dyn Vocabulary,
     ) -> Option<VideoInput> {
         const PROMPT: &str = "A profile request of the deployment's largest extents.";
-        let spec = VideoSpec {
+        let spec = VideoConfig {
             prompt: PROMPT.to_owned(),
             negative_prompt: None,
             size: Some(size),

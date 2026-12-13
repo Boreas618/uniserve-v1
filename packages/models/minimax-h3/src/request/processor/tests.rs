@@ -69,8 +69,8 @@ fn processor(tasks: &[VideoTask], max_seconds: f64) -> Result<H3Processor, Strin
     ))
 }
 
-fn spec(size: Option<(u32, u32)>, length: Option<Length>) -> VideoSpec {
-    VideoSpec {
+fn spec(size: Option<(u32, u32)>, length: Option<Length>) -> VideoConfig {
+    VideoConfig {
         prompt: "a river".to_owned(),
         negative_prompt: None,
         size: size.map(|(width, height)| Resolution { width, height }),

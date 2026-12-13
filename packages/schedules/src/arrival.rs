@@ -28,7 +28,7 @@
 //! only the base's limits (`max_queued_requests`, `request_timeout`) refuse or end one.
 //!
 //! Its soft state, which phase computes next and which group takes the next tie, is handed to the
-//! `Arrival` that replaces it (`Checkpointable::save`, `Checkpointable::restore`), so a replaced schedule's
+//! `Fcfs` that replaces it (`Checkpointable::save`, `Checkpointable::restore`), so a replaced schedule's
 //! turns go on where they were.
 
 use std::cmp::Reverse;
@@ -46,14 +46,14 @@ use crate::roles::RoleSplit;
 
 /// First come first served.
 #[derive(Debug)]
-pub struct Arrival {
+pub struct Fcfs {
     /// Smooth deficit turn tracker for mixed decode/prompt groups, opening with prefill.
     phase_turn: PhaseTurn,
     /// The group the next tie among equally loaded groups starts from.
     turn: usize,
 }
 
-impl Default for Arrival {
+impl Default for Fcfs {
     fn default() -> Self {
         Self {
             phase_turn: PhaseTurn::prefill_first(),
@@ -73,7 +73,7 @@ impl PhasePolicy for ArrivalPhasePolicy<'_> {
     }
 }
 
-impl Schedule for Arrival {
+impl Schedule for Fcfs {
     fn pick<'s>(
         &mut self,
         requests: Candidates<'s, Request>,
@@ -135,7 +135,7 @@ impl Schedule for Arrival {
     }
 }
 
-/// Magic tag for [`Arrival`] checkpoint snapshots; wire version is derived automatically from
+/// Magic tag for [`Fcfs`] checkpoint snapshots; wire version is derived automatically from
 /// [`ArrivalCheckpoint`]'s structural [`checkpoint::Schema::FINGERPRINT`].
 const CHECKPOINT_MAGIC: [u8; 4] = *b"ARRV";
 
@@ -146,7 +146,7 @@ checkpoint_state! {
     }
 }
 
-impl hlse::Checkpointable for Arrival {
+impl hlse::Checkpointable for Fcfs {
     fn save(&mut self) -> Vec<u8> {
         let payload = ArrivalCheckpoint {
             phase_turn: self.phase_turn,
@@ -167,11 +167,11 @@ impl hlse::Checkpointable for Arrival {
     }
 }
 
-impl Arrival {
+impl Fcfs {
     /// Selects a group for an admission of `pending` tokens using the shared cache-aware
     /// placement rule ([`placement::pick_group`]): considers groups whose free positions hold the
     /// request's uncached tokens (or all groups when none fits), breaking equal-hit/equal-load
-    /// ties round-robin starting at [`Arrival::turn`]. Returns `None` without a group.
+    /// ties round-robin starting at [`Fcfs::turn`]. Returns `None` without a group.
     fn select_group(
         &self,
         step: &Packing<'_>,
@@ -200,7 +200,7 @@ impl Arrival {
 
 /// Registers the schedule at `"schedule"`.
 pub fn register() {
-    register::policy::schedule(Arrival::default());
+    register::policy::schedule(Fcfs::default());
 }
 
 #[cfg(test)]
@@ -237,7 +237,7 @@ mod tests {
         base.record(1, running(1, 1000, 0));
         base.record(2, running(2, 1, 5));
         base.record(3, waiting(3, 100));
-        let mut schedule = Arrival::default();
+        let mut schedule = Fcfs::default();
 
         let first = base.pick(&mut schedule, &[4096], budget(8192, 16));
         let second = base.pick(&mut schedule, &[4096], budget(8192, 16));
@@ -253,7 +253,7 @@ mod tests {
         base.record(1, running(1, 4096, 0));
         base.record(2, running(2, 4096, 0));
         base.record(3, running(3, 1, 5));
-        let mut schedule = Arrival::default();
+        let mut schedule = Fcfs::default();
 
         // Active decode present: prompt turn honors the full configured `chunked_prefill_size`
         // (4096, never silently clamped to 256) while bounding total tokens per prompt turn to one
@@ -268,7 +268,7 @@ mod tests {
         pure_prefill.options_mut().chunked_prefill_size = 4096;
         pure_prefill.record(1, running(1, 4096, 0));
         pure_prefill.record(2, running(2, 4096, 0));
-        let work = pure_prefill.pick(&mut Arrival::default(), &[16384], budget(8192, 16));
+        let work = pure_prefill.pick(&mut Fcfs::default(), &[16384], budget(8192, 16));
         assert_eq!(work, [(0, 1, 4096), (0, 2, 4096)]);
     }
 
@@ -278,11 +278,11 @@ mod tests {
         base.options_mut().chunked_prefill_size = 256;
         base.record(1, running(1, 1000, 0));
         base.record(2, running(2, 1, 5));
-        let mut replaced = Arrival::default();
+        let mut replaced = Fcfs::default();
 
         // The replaced schedule computed the prompt last.
         let first = base.pick(&mut replaced, &[4096], budget(8192, 16));
-        let mut replacing = Arrival::default();
+        let mut replacing = Fcfs::default();
         replacing.restore(replaced.save());
         let next = base.pick(&mut replacing, &[4096], budget(8192, 16));
 
@@ -290,7 +290,7 @@ mod tests {
         assert_eq!(next, [(0, 2, 1)]);
 
         // A state of no encoding it reads leaves its own turns: the prompt first again.
-        let mut fresh = Arrival::default();
+        let mut fresh = Fcfs::default();
         fresh.restore(vec![1, 2, 3]);
         assert_eq!(
             base.pick(&mut fresh, &[4096], budget(8192, 16)),
@@ -306,7 +306,7 @@ mod tests {
         base.record(2, running(2, 400, 0));
         base.record(3, waiting(3, 400));
 
-        let work = base.pick(&mut Arrival::default(), &[8192], budget(500, 16));
+        let work = base.pick(&mut Fcfs::default(), &[8192], budget(500, 16));
 
         assert_eq!(work, [(0, 1, 400), (0, 2, 100), (0, 3, 400)]);
     }
@@ -319,7 +319,7 @@ mod tests {
         base.record(3, waiting(3, 10));
         base.record(4, waiting(4, 10));
 
-        let work = base.pick(&mut Arrival::default(), &[200, 400, 400], budget(8192, 16));
+        let work = base.pick(&mut Fcfs::default(), &[200, 400, 400], budget(8192, 16));
 
         // Request 1 fits groups 1 and 2 only and takes the first; request 2 fits none, so every
         // group is a candidate and the least loaded in turn from group 2 takes it; requests 3
@@ -331,7 +331,7 @@ mod tests {
     fn requests_one_at_a_time_rotate_over_equally_loaded_groups() {
         let mut base = Base::default();
         base.record(1, waiting(1, 10));
-        let mut schedule = Arrival::default();
+        let mut schedule = Fcfs::default();
 
         let groups: Vec<usize> = (0..4)
             .map(|_| base.pick(&mut schedule, &[100, 100], budget(8192, 16))[0].0)
@@ -355,7 +355,7 @@ mod tests {
         // An hour after the waiting requests arrived.
         base.at(3_600_000_000_000);
 
-        let rejected = base.reject(&mut Arrival::default());
+        let rejected = base.reject(&mut Fcfs::default());
 
         assert!(rejected.is_empty(), "{rejected:?}");
     }
@@ -389,7 +389,7 @@ mod tests {
             Block::new(BlockId(8), 0, Instant::from_nanos(4), 16),
         ];
 
-        let named = base.preempt(&mut Arrival::default(), Shortage::new(0, 32), blocks);
+        let named = base.preempt(&mut Fcfs::default(), Shortage::new(0, 32), blocks);
 
         assert_eq!(
             named,
@@ -425,7 +425,7 @@ mod tests {
             );
         }
 
-        let work = base.pick(&mut Arrival::default(), &[1 << 20], budget(8192, 64));
+        let work = base.pick(&mut Fcfs::default(), &[1 << 20], budget(8192, 64));
         assert_eq!(work.len(), 64);
         let picked_ids: Vec<u64> = work.iter().map(|&(_, id, _)| id).collect();
         for newer in 65..=68 {
@@ -475,7 +475,7 @@ mod tests {
         // time schedules 3 decode steps before the next prefill chunk. Even when `free == [0]`
         // (high watermark / full overwrite state ring), an already-running prompt MUST still place
         // its full chunk so the engine can preempt rather than starving into `Fault::Stalled`.
-        let mut schedule = Arrival::default();
+        let mut schedule = Fcfs::default();
         assert_eq!(
             base.pick(&mut schedule, &[0], profiled.clone()),
             [(0, 1, 512)]

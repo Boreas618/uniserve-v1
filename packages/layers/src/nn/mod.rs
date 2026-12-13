@@ -30,7 +30,7 @@ pub use diffusion::{
 };
 pub use embedding::Embedding;
 pub use experts::{
-    Encoded, Held, Nvfp4Product, Nvfp4Stacks, Routes, StackedNames, Stacks, expert_runs,
+    Encoded, LocalExperts, Nvfp4Product, Nvfp4Stacks, Routes, StackedNames, Stacks, expert_runs,
 };
 pub use fused::{AR_GRN_BT_STAGING, AR_GRN_STAGING, SymmetricStaging, ar_grn_direct_publish_mode};
 pub use gated_delta::{

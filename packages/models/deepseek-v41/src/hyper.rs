@@ -21,12 +21,12 @@ use layers::prelude::*;
 use crate::kernels::{
     AllReduceHcPost, AllReduceHcPostArgs, AllReduceHcPostReduceNorm, AllReduceHcPostReduceNormArgs,
     AllReduceHcPostReduceNormQuant, AllReduceHcPostReduceNormQuantArgs, CombineRoutes,
-    CombineRoutesArgs, DsparkReduceArgmax, DsparkReduceArgmaxArgs, HcEmbed, HcEmbedArgs, HcPost,
-    HcPostArgs, HcPostReduceNormQuant, HcPostReduceNormQuantArgs, HcReduce, HcReduceArgs,
-    HcReduceNormQuant, HcReduceNormQuantArgs, HcSpread, HcSpreadArgs, HcSpreadOverlapArgs,
+    CombineRoutesArgs, DsparkReduceArgmax, DsparkReduceArgmaxArgs, HcEmbed, HcEmbedArgs, HcMix,
+    HcMixArgs, HcMixOverlapArgs, HcPost, HcPostArgs, HcPostReduceNormQuant,
+    HcPostReduceNormQuantArgs, HcReduce, HcReduceArgs, HcReduceNormQuant, HcReduceNormQuantArgs,
     LamportAllGatherI32, LamportAllGatherI32Args, LamportAllReduce, LamportAllReduceArgs,
     LamportReduceArgmax, LamportReduceArgmaxArgs, lamport_hc_fits, narrow_spread_split,
-    spread_is_overlapped, start_hc_spread,
+    spread_is_overlapped, start_hc_mix,
 };
 use crate::linear::quantize;
 
@@ -199,7 +199,7 @@ impl Streams {
             });
         }
 
-        call::<HcSpread>(HcSpreadArgs {
+        call::<HcMix>(HcMixArgs {
             x: h,
             weight: &connection.weight,
             scale: &connection.scale,
@@ -228,7 +228,7 @@ impl Streams {
         let Some(partial) = spread.partial.as_mut() else {
             return Ok(None);
         };
-        start_hc_spread(HcSpreadOverlapArgs {
+        start_hc_mix(HcMixOverlapArgs {
             x: h,
             weight: &connection.weight,
             scale: &connection.scale,

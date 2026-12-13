@@ -32,7 +32,7 @@ use crate::attention::{MARK, PLANE_FIELDS, Rope, WIN_STRIDE_BF16};
 use crate::config::{AttentionConfig, Config};
 use crate::hyper::{Connection, NormQuant, Partial, Spread, Streams, lamport_reduce_argmax};
 use crate::kernels::{
-    DsparkAttend, DsparkAttendArgs, DsparkAttendInvQuant, DsparkAttendInvQuantArgs,
+    DsparkAttend, DsparkAttendArgs, DsparkAttentionQuant, DsparkAttentionQuantArgs,
     DsparkBuildBlock, DsparkBuildBlockArgs, DsparkPackProposal3, DsparkPackProposal3Args,
     DsparkPrepareEntries, DsparkPrepareEntriesArgs, DsparkWriteContextAll,
     DsparkWriteContextAllArgs, RopeHeads, RopeHeadsArgs, RopeHeadsInvQuant, RopeHeadsInvQuantArgs,
@@ -222,7 +222,7 @@ impl DraftAttention {
         if heads.is_multiple_of(16) && dim == 512 && DRAFT_TOKENS <= 64 {
             // `dspark_attend_inv_quant_sm100` fuses forward partial Q-RoPE into its Q load,
             // eliminating standalone `RopeHeads` launches across all 3 DSpark stages.
-            call::<DsparkAttendInvQuant>(DsparkAttendInvQuantArgs {
+            call::<DsparkAttentionQuant>(DsparkAttentionQuantArgs {
                 query: &query,
                 block_k_codes: &block_k_codes,
                 block_k_scales: &block_k_scales,

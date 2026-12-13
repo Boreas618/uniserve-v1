@@ -142,7 +142,7 @@ operator! {
     /// Fused hyper-connection mix and Sinkhorn weights: computes `mixes = (x · weightᵀ) ·
     /// rsqrt(mean(x²) + norm_eps)` and writes `pre`, `post` and `comb` into `out` `[tokens,
     /// (2 + hc) · hc]` FP32.
-    HcSpread, HcSpreadArgs = "hc_spread" {
+    HcMix, HcMixArgs = "hc_spread" {
         x: read,
         weight: read,
         scale: read,
@@ -154,7 +154,7 @@ operator! {
     }
 }
 
-struct HcSpreadKernel;
+struct HcMixKernel;
 
 const MIX_DEPTH: usize = 32;
 
@@ -226,7 +226,7 @@ fn launch_hc_mix(
 }
 
 fn launch_hc_weights(
-    a: HcSpreadArgs<'_>,
+    a: HcMixArgs<'_>,
     partial: &mut Tensor,
     dims: (usize, usize, usize, usize, usize),
     runs: usize,
@@ -288,8 +288,8 @@ fn launch_hc_weights(
     )
 }
 
-impl Kernel<HcSpread> for HcSpreadKernel {
-    fn launch(&self, a: HcSpreadArgs<'_>) -> Result<()> {
+impl Kernel<HcMix> for HcMixKernel {
+    fn launch(&self, a: HcMixArgs<'_>) -> Result<()> {
         let tokens = a.x.len();
         let width = a.x.shape().iter().skip(1).product::<usize>();
         let mixes = a.weight.len();
@@ -326,8 +326,8 @@ impl Kernel<HcSpread> for HcSpreadKernel {
     }
 }
 
-/// The arguments of [`start_hc_spread`].
-pub struct HcSpreadOverlapArgs<'a> {
+/// The arguments of [`start_hc_mix`].
+pub struct HcMixOverlapArgs<'a> {
     pub x: &'a Tensor,
     pub weight: &'a Tensor,
     pub scale: &'a Tensor,
@@ -342,7 +342,7 @@ pub struct HcSpreadOverlapArgs<'a> {
 /// Starts the hyper-connection spread beside the forward: `out` `[tokens, (2 + hc) · hc]` FP32
 /// from `x` `[tokens, hc, hidden]` and its mixing weight, through the width-split partial mixes
 /// `partial`. Both are readable after the returned launch is waited for.
-pub fn start_hc_spread(a: HcSpreadOverlapArgs<'_>) -> Result<Started<'_>> {
+pub fn start_hc_mix(a: HcMixOverlapArgs<'_>) -> Result<Started<'_>> {
     let tokens = a.x.len();
     let width = a.x.shape().iter().skip(1).product::<usize>();
     let (runs, chunk) = narrow_spread_split(tokens, width)?;
@@ -1324,7 +1324,7 @@ pub(crate) fn lamport_publish_fits(axis: Axis, rows: usize) -> Result<bool> {
 }
 
 pub(super) fn register() {
-    register::kernel::<HcSpread>("", HcSpreadKernel);
+    register::kernel::<HcMix>("", HcMixKernel);
     register::kernel::<HcReduce>("", HcReduceKernel);
     register::kernel::<HcReduceNormQuant>("", HcReduceNormQuantKernel);
     register::kernel::<HcPostReduceNormQuant>("", HcPostReduceNormQuantKernel);

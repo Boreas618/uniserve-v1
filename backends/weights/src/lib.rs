@@ -19,7 +19,7 @@ mod reads;
 mod shards;
 pub mod store;
 
-pub use adapter::{Adapter, Fusion};
+pub use adapter::{Adapter, Merge};
 pub use checkpoint::{
     Checkpoint, CheckpointFile, FileIdentity, Library, PipelineIndex, Snapshot, Source, Sources,
     TensorLocation,

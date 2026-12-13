@@ -14,7 +14,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use hlse_core::executor::Watermark;
 use platform::{Completed, Event};
 use serde::{Deserialize, Serialize};
 use service::lock;
@@ -932,9 +931,9 @@ impl std::fmt::Debug for SubmissionState {
 /// register pair watching the group.
 pub struct Watermark {
     group: GroupId,
-    /// The group's verified [`Watermark`], kept separate from the register doorbell lock so `completed()`
+    /// The group's verified [`hlse_core::executor::Watermark`], kept separate from the register doorbell lock so `completed()`
     /// readers and non-advancing reports never wait behind `notify_registers()` syscalls.
-    word: Mutex<Watermark>,
+    word: Mutex<hlse_core::executor::Watermark>,
     /// Shared-memory registers published monotonically (`fetch_max`) once the floor advances.
     registers: Mutex<Vec<(QueuePair, usize)>>,
     /// How many ranks report here (local workers plus peer links).
@@ -958,7 +957,7 @@ impl Watermark {
         );
         Arc::new(Self {
             group,
-            word: Mutex::new(Watermark::new(ranks)),
+            word: Mutex::new(hlse_core::executor::Watermark::new(ranks)),
             registers: Mutex::new(registers),
             ranks,
             traced: platform::trace::instance(),

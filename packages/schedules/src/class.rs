@@ -483,7 +483,7 @@ mod tests {
         // Stateless composition produces empty state.
         assert!(Reclaim.compose(ShortestFirst).save().is_empty());
 
-        // Stateful composition (Deadline<Arrival> delegates to Arrival) preserves child state.
+        // Stateful composition (Deadline<Fcfs> delegates to Fcfs) preserves child state.
         let mut base = Base::default();
         base.options_mut().chunked_prefill_size = 256;
         base.record(

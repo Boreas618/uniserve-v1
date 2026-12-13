@@ -89,14 +89,14 @@ impl ProcessorBinding {
 
 /// Parsing specification owned exclusively by structured chat-message choices.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct MessageSpec {
+pub(super) struct MessageConfig {
     processor: ProcessorBinding,
     initial_region: InitialRegion,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tools: Option<String>,
 }
 
-impl MessageSpec {
+impl MessageConfig {
     fn from_lowered(lowered: &LoweredChatRequest) -> Self {
         Self {
             processor: ProcessorBinding::current(lowered.modules.clone()),
@@ -158,13 +158,13 @@ pub(super) enum ContentKind {
     /// Plain completion text (`/v1/completions`): emitted verbatim as content.
     PlainText,
     /// Structured chat message (`/v1/chat/completions`): parsed by its model processor.
-    ChatMessage(MessageSpec),
+    ChatMessage(MessageConfig),
 }
 
 impl ContentKind {
     pub(super) fn from_lowered(lowered: &LoweredChatRequest) -> Self {
         if lowered.message {
-            Self::ChatMessage(MessageSpec::from_lowered(lowered))
+            Self::ChatMessage(MessageConfig::from_lowered(lowered))
         } else {
             Self::PlainText
         }
@@ -195,7 +195,7 @@ impl ContentKind {
 /// Incremental structured-message formatting state for an active streamed chat choice.
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct ChatMessageStream {
-    spec: MessageSpec,
+    spec: MessageConfig,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     decoded_text: String,
     #[serde(default)]
@@ -210,7 +210,7 @@ pub(super) struct ChatMessageStream {
 impl ChatMessageStream {
     fn from_lowered(lowered: &LoweredChatRequest) -> Self {
         Self {
-            spec: MessageSpec::from_lowered(lowered),
+            spec: MessageConfig::from_lowered(lowered),
             decoded_text: String::new(),
             emitted_reasoning_len: 0,
             emitted_content_len: 0,

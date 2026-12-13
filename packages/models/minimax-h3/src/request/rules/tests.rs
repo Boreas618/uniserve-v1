@@ -5,7 +5,7 @@ use super::super::processor::H3Processor;
 use super::super::prompt::present;
 use super::super::prompt::tests::CharacterTokenizer;
 use super::super::video::media::{AudioMetadata, FrameRate, MediaMetadata, VideoMetadata};
-use super::super::video::{InputError, Length, Reference, ReferenceKind, VideoSpec};
+use super::super::video::{InputError, Length, Reference, ReferenceKind, VideoConfig};
 use super::super::{DenoiserInfo, REFERENCE_LIMITS, ReferenceLimits, ServedResolution, vectors};
 use super::*;
 
@@ -135,7 +135,7 @@ fn media(value: &Value) -> MediaMetadata {
 
 /// A vectors request, stated in the public schema, and the media of its references.
 pub(in crate::request) struct Request {
-    spec: VideoSpec,
+    spec: VideoConfig,
     media: Vec<MediaMetadata>,
 }
 
@@ -153,7 +153,7 @@ impl Request {
                 start_time_seconds: reference.get("start_time_seconds").and_then(Value::as_f64),
             })
             .collect();
-        let spec = VideoSpec {
+        let spec = VideoConfig {
             prompt: request["prompt"].as_str().unwrap().to_owned(),
             negative_prompt: None,
             size: request.get("size").map(|size| {
@@ -216,8 +216,8 @@ fn param(error: InputError) -> String {
 }
 
 /// A request of `seconds` at `size` with `references`.
-fn request(size: Option<Resolution>, seconds: f64, references: Vec<Reference>) -> VideoSpec {
-    VideoSpec {
+fn request(size: Option<Resolution>, seconds: f64, references: Vec<Reference>) -> VideoConfig {
+    VideoConfig {
         prompt: "a river".to_owned(),
         negative_prompt: None,
         size,
@@ -232,7 +232,7 @@ fn request(size: Option<Resolution>, seconds: f64, references: Vec<Reference>) -
 }
 
 /// A text request of `seconds` at `size`.
-fn text(size: Option<Resolution>, seconds: f64) -> VideoSpec {
+fn text(size: Option<Resolution>, seconds: f64) -> VideoConfig {
     request(size, seconds, Vec::new())
 }
 
@@ -851,7 +851,7 @@ fn a_keyframe_resolution_lands_on_a_declared_resolution() {
 #[test]
 fn a_frame_count_of_the_served_durations_is_served() {
     let processor = processor().with_max_seconds(5.0);
-    let frames = |count| VideoSpec {
+    let frames = |count| VideoConfig {
         length: Some(Length::Frames(count)),
         ..text(None, 5.0)
     };
@@ -877,7 +877,7 @@ fn a_frame_count_of_the_served_durations_is_served() {
 #[test]
 fn a_length_is_stated_or_follows_one_soundtrack() {
     let processor = processor();
-    let unstated = |references: Vec<Reference>| VideoSpec {
+    let unstated = |references: Vec<Reference>| VideoConfig {
         length: None,
         ..request(None, 5.0, references)
     };

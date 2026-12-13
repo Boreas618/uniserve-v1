@@ -10,7 +10,7 @@ use layers::quantization::Quantization;
 use crate::attention::{AttentionCoords, GatedAttention};
 use crate::config::{LayerType, TextConfig};
 use crate::moe::sparse_moe;
-use crate::route_lin::RouteLin;
+use crate::route_lin::FoldedProjection;
 
 /// What a decoder layer mixes its tokens with.
 enum Mixer {
@@ -26,7 +26,7 @@ pub struct DecoderLayer {
     post_attention_layernorm: RmsNorm,
     mlp: SparseMoe,
     /// Optional pre-folded `out_proj + route_lin + shared_gu` fusion weights for low-M TP4 decode.
-    route_lin: Option<RouteLin>,
+    route_lin: Option<FoldedProjection>,
     /// The layer's place among the layers of its mixer: its layer of the context it reads.
     ordinal: usize,
 }
@@ -73,7 +73,7 @@ impl DecoderLayer {
             Mixer::Attention(attention) => attention.output_weight(),
             Mixer::Linear(network) => network.out_proj_weight(),
         };
-        let route_lin = RouteLin::try_open(
+        let route_lin = FoldedProjection::try_open(
             config.hidden_size,
             &config.moe,
             weights.at("mlp"),
@@ -164,7 +164,7 @@ impl DecoderLayer {
             let mut routes = self
                 .mlp
                 .routes(tokens)?
-                .filter(|routes| RouteLin::chooses(routes));
+                .filter(|routes| FoldedProjection::chooses(routes));
             let (normalized, combined) = rl.forward(
                 &z_r,
                 stream,
