@@ -378,35 +378,68 @@ impl Mirror {
         // The free cells between the two ends join the free ones before the end, or leave them;
         // and a run the end now cuts, or no longer cuts, leaves its class's open runs, or joins
         // them.
-        for index in before.min(count)..before.max(count).min(self.cells.len()) {
+        let lo = before.min(count);
+        let hi = before.max(count).min(self.cells.len());
+        for index in lo..hi {
             if matches!(self.cells[index], Cell::Free) {
                 self.set_free(index, index < count);
             }
         }
-        for head in 0..self.cells.len() {
-            let Some((span, closing, closing_counted)) = (match &self.cells[head] {
-                Cell::Head(run) => Some((run.span, run.closing, run.closing_counted)),
-                _ => None,
-            }) else {
-                continue;
-            };
-            let unfenced = !self.overlaps_fence(head, span);
-            let (inside, was) = (
-                head + span <= count && unfenced,
-                head + span <= before && unfenced,
-            );
-            if closing == 0 {
-                if inside != was {
-                    self.count(head, inside);
+        // Only a run whose tail crosses `(lo, hi]` can change `head + span <= count` vs
+        // `head + span <= before`, so `head` must lie in `[lo - max_span, hi)`. Skip 64-cell
+        // all-free words in `self.free` in O(1).
+        let max_span = self
+            .classes
+            .iter()
+            .map(|class| span_of(class.size, self.unit))
+            .max()
+            .unwrap_or(1);
+        let scan_start = lo.saturating_sub(max_span);
+        let scan_end = hi;
+        if scan_start < scan_end {
+            let first_word = scan_start / 64;
+            let last_word = (scan_end - 1) / 64;
+            for word_idx in first_word..=last_word {
+                let word_base = word_idx * 64;
+                let mut mask = !self.free[word_idx];
+                if word_idx == first_word {
+                    mask &= u64::MAX << (scan_start - word_base);
                 }
-            } else if inside != closing_counted {
-                if inside {
-                    self.closing += span;
-                } else {
-                    self.closing -= span;
+                if word_idx == last_word {
+                    let rem = scan_end - word_base;
+                    if rem < 64 {
+                        mask &= (1u64 << rem) - 1;
+                    }
                 }
-                if let Cell::Head(run) = &mut self.cells[head] {
-                    run.closing_counted = inside;
+                while mask != 0 {
+                    let bit = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let head = word_base + bit;
+                    let Some((span, closing, closing_counted)) = (match &self.cells[head] {
+                        Cell::Head(run) => Some((run.span, run.closing, run.closing_counted)),
+                        _ => None,
+                    }) else {
+                        continue;
+                    };
+                    let unfenced = !self.overlaps_fence(head, span);
+                    let (inside, was) = (
+                        head + span <= count && unfenced,
+                        head + span <= before && unfenced,
+                    );
+                    if closing == 0 {
+                        if inside != was {
+                            self.count(head, inside);
+                        }
+                    } else if inside != closing_counted {
+                        if inside {
+                            self.closing += span;
+                        } else {
+                            self.closing -= span;
+                        }
+                        if let Cell::Head(run) = &mut self.cells[head] {
+                            run.closing_counted = inside;
+                        }
+                    }
                 }
             }
         }
@@ -1158,7 +1191,8 @@ impl Mirror {
     }
 
     /// Returns `(highest_end, largest_live_page_bytes)` across every live page held in this arena
-    /// in O(trailing-empty-cells + |classes|), replacing redundant host `ends` / `page_sizes` trees.
+    /// in O(trailing-empty-words + |classes|), scanning the 64-bit `self.free` bitmap backwards so
+    /// 64 contiguous free trailing cells are skipped in a single instruction.
     fn reach(&self) -> (u64, u64) {
         let mut max_end = self
             .pinned
@@ -1166,15 +1200,34 @@ impl Mirror {
             .map(|(&offset, &bytes)| offset.saturating_add(bytes))
             .max()
             .unwrap_or(0);
-        for index in (0..self.cells.len()).rev() {
-            if let Some(run_range) = self.run(index) {
-                let run = self.run_at(run_range.start);
-                if let Some(slot) = run.last_slot() {
-                    let end = (run_range.start as u64 * self.unit)
-                        .saturating_add(u64::from(slot).saturating_mul(run.size))
-                        .saturating_add(run.bytes);
-                    max_end = max_end.max(end);
-                    break;
+        let cell_len = self.cells.len();
+        if cell_len > 0 {
+            let last_word = (cell_len - 1) / 64;
+            'scan: for word_idx in (0..=last_word).rev() {
+                let word_base = word_idx * 64;
+                // A bit set in `self.free[word_idx]` guarantees `Cell::Free`, so only cleared bits
+                // can hold a live `Cell::Head` or `Cell::Tail`.
+                let mut mask = !self.free[word_idx];
+                if word_idx == last_word {
+                    let rem = cell_len - word_base;
+                    if rem < 64 {
+                        mask &= (1u64 << rem) - 1;
+                    }
+                }
+                while mask != 0 {
+                    let bit = 63 - mask.leading_zeros() as usize;
+                    mask &= !(1u64 << bit);
+                    let index = word_base + bit;
+                    if let Some(run_range) = self.run(index) {
+                        let run = self.run_at(run_range.start);
+                        if let Some(slot) = run.last_slot() {
+                            let end = (run_range.start as u64 * self.unit)
+                                .saturating_add(u64::from(slot).saturating_mul(run.size))
+                                .saturating_add(run.bytes);
+                            max_end = max_end.max(end);
+                            break 'scan;
+                        }
+                    }
                 }
             }
         }
@@ -1191,9 +1244,9 @@ impl Mirror {
         (max_end, max_size)
     }
 
-    /// Visits held pages in this arena whose end lies strictly past `bound`, inspecting only cells
-    /// from `bound / unit` upwards plus `pinned`, and short-circuiting as soon as `visit` returns
-    /// `true`.
+    /// Visits held pages in this arena whose end lies strictly past `bound`, inspecting only
+    /// non-free cells from `bound / unit` upwards (skipping 64 free cells per `self.free` word)
+    /// plus `pinned`, and short-circuiting as soon as `visit` returns `true`.
     fn any_page_past(&self, bound: u64, mut visit: impl FnMut(Page, bool) -> bool) -> bool {
         if bound == u64::MAX {
             return false;
@@ -1218,21 +1271,42 @@ impl Mirror {
                 }
             }
         }
-        for index in start_cell..self.cells.len() {
-            if let Cell::Head(run) = &self.cells[index] {
-                if seen_head == Some(index) {
-                    continue;
+        let cell_len = self.cells.len();
+        if start_cell < cell_len {
+            let first_word = start_cell / 64;
+            let last_word = (cell_len - 1) / 64;
+            for word_idx in first_word..=last_word {
+                let word_base = word_idx * 64;
+                let mut mask = !self.free[word_idx];
+                if word_idx == first_word {
+                    mask &= u64::MAX << (start_cell - word_base);
                 }
-                for slot in run.pages() {
-                    let offset = (index as u64 * self.unit)
-                        .saturating_add(u64::from(slot).saturating_mul(run.size));
-                    let page = Page {
-                        arena: self.arena,
-                        offset,
-                        bytes: run.bytes,
-                    };
-                    if page.end() > bound && visit(page, run.is_fixed(slot)) {
-                        return true;
+                if word_idx == last_word {
+                    let rem = cell_len - word_base;
+                    if rem < 64 {
+                        mask &= (1u64 << rem) - 1;
+                    }
+                }
+                while mask != 0 {
+                    let bit = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let index = word_base + bit;
+                    if let Cell::Head(run) = &self.cells[index] {
+                        if seen_head == Some(index) {
+                            continue;
+                        }
+                        for slot in run.pages() {
+                            let offset = (index as u64 * self.unit)
+                                .saturating_add(u64::from(slot).saturating_mul(run.size));
+                            let page = Page {
+                                arena: self.arena,
+                                offset,
+                                bytes: run.bytes,
+                            };
+                            if page.end() > bound && visit(page, run.is_fixed(slot)) {
+                                return true;
+                            }
+                        }
                     }
                 }
             }
