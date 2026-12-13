@@ -113,6 +113,7 @@ pub(crate) fn forward_stats(
     forwards: (u64, u64),
     step_us: u64,
     markers: Option<&markers::Markers>,
+    copies: Option<&copies::CopyTiming>,
 ) -> Option<proto::report::ForwardStats> {
     let mut stats = proto::report::ForwardStats::default();
 
@@ -173,8 +174,8 @@ pub(crate) fn forward_stats(
         }
     }
 
-    // The copy streams' busy time, timed by events around each issue of host copies.
-    let copied_us = copies::take_us();
+    // The rank's copy streams' busy time, timed by events around each issue of host copies.
+    let copied_us = copies.map_or(0, copies::CopyTiming::take_us);
     if copied_us > 0 {
         let time = proto::report::StreamTime {
             stream: "copy".to_owned(),
@@ -199,11 +200,51 @@ mod tests {
     use platform::DeviceId;
     use platform::cupti::blocking::Calls;
 
-    use super::forward_stats;
+    use super::{copies::CopyTiming, forward_stats};
 
     /// The modes and time of a batch's forwards as one result reports them.
     fn modes(forwards: (u64, u64), step_us: u64) -> Option<proto::report::ForwardStats> {
-        forward_stats(DeviceId(0), &mut Calls::default(), forwards, step_us, None)
+        forward_stats(
+            DeviceId(0),
+            &mut Calls::default(),
+            forwards,
+            step_us,
+            None,
+            None,
+        )
+    }
+
+    #[test]
+    fn forward_stats_drains_rank_copy_timing_once() {
+        let copies = CopyTiming::new();
+        copies.add_ms(1.500);
+        let stats = forward_stats(
+            DeviceId(0),
+            &mut Calls::default(),
+            (0, 0),
+            0,
+            None,
+            Some(&copies),
+        )
+        .expect("completed host copies must emit ForwardStats");
+        assert_eq!(
+            stats.stream_us.get(&proto::report::StreamTime {
+                stream: "copy".to_owned(),
+                state: "busy".to_owned(),
+            }),
+            Some(&1_500)
+        );
+        assert!(
+            forward_stats(
+                DeviceId(0),
+                &mut Calls::default(),
+                (0, 0),
+                0,
+                None,
+                Some(&copies),
+            )
+            .is_none()
+        );
     }
 
     #[test]

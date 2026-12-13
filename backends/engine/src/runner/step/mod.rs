@@ -225,7 +225,7 @@ pub struct StepConfig {
 }
 
 /// Which part of a batch's page work the rank's cache issues, with what that part reads.
-pub enum PageWork<'a> {
+pub(crate) enum PageWork<'a> {
     /// The rank's host [`PageTable`] holding pending position updates since it was last written
     /// ([`PageTable::pending`]): the units the buffer pool allocated are reset and the pooled
     /// page tables' rows that changed are written, before the next forward reads them.

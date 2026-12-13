@@ -1230,13 +1230,17 @@ impl Runner for Reader {
         [KV, HOST].contains(&region)
     }
 
-    fn copy(&mut self, copies: &[BlockCopy]) -> platform::Event<platform::Pending, Result<()>> {
+    fn copy(&mut self, copies: &[BlockCopy]) -> engine::runner::CopyWork {
         self.copies.extend(
             copies
                 .iter()
                 .map(|copy| (copy.request.0, copy.pages.clone())),
         );
-        platform::Event::pending(Ok(()), Vec::new(), Vec::new())
+        engine::runner::CopyWork::immediate(platform::Event::pending(
+            Ok(()),
+            Vec::new(),
+            Vec::new(),
+        ))
     }
 }
 
