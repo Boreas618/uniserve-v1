@@ -4992,8 +4992,23 @@ fn make_dual_host_tier_scheduler_capturing(
     crossbeam_channel::Receiver<crate::scheduler::Output>,
     Arc<Mutex<Vec<ScheduleOutput>>>,
 ) {
+    let (sched, pool, out_rx, submitted, _) = make_dual_host_tier_scheduler_stamped(seg_units);
+    (sched, pool, out_rx, submitted)
+}
+
+#[allow(clippy::type_complexity)]
+fn make_dual_host_tier_scheduler_stamped(
+    seg_units: u32,
+) -> (
+    Scheduler,
+    QueuePair,
+    crossbeam_channel::Receiver<crate::scheduler::Output>,
+    Arc<Mutex<Vec<ScheduleOutput>>>,
+    Arc<Mutex<Vec<PoolRequest>>>,
+) {
     let executor = TestExecutor::default();
     let submitted = Arc::clone(&executor.submitted);
+    let stamped = Arc::clone(&executor.stamped);
     let mut pool = QueuePair::create(1 << 20, 1).unwrap();
     let engine = QueuePair::open(pool.duplicate().unwrap(), true).unwrap();
     let mut scratch = Vec::new();
@@ -5143,7 +5158,7 @@ fn make_dual_host_tier_scheduler_capturing(
     )
     .expect("dual host-tier scheduler builds on CPU");
     sched.apply(Message::PoolCapacity(0, 3 * seg_units, 1));
-    (sched, pool, out_rx, submitted)
+    (sched, pool, out_rx, submitted, stamped)
 }
 
 /// Regression for `#790`: while a background host-tier `Request::Store` copy (`tier.store_copies`)
@@ -5754,7 +5769,7 @@ fn host_load_shortage_during_reverse_rw_to_ro_defers_and_expands_rw_when_ro_sett
     assert!(!sched.arenas.is_expanding(0));
     assert!(sched.arenas.is_pair_expanding(0));
     assert!(
-        sched.below_reach(0).unwrap(),
+        sched.below_reach(0),
         "below_reach(group) must stay true while reverse RwToRo is in flight on the dual pair"
     );
 
@@ -6691,7 +6706,7 @@ fn alone_decoding_request_ends_at_capacity_when_dual_rw_full_and_ro_donor_pinned
         donor_pinned: true,
     });
     assert!(
-        !sched.below_reach(0).unwrap(),
+        !sched.below_reach(0),
         "settled DonorPinned cancellation must leave below_reach false"
     );
 
@@ -6818,7 +6833,7 @@ fn alone_decoding_request_ends_at_capacity_when_dual_rw_full_and_ro_donor_pinned
     //   so termination MUST happen at the `lent.is_empty() && blocks.is_empty()` branch.
     assert_eq!(sched.allocator.usage(0).0, u64::from(SEG_UNITS) * PAGE);
     assert_eq!(sched.allocator.usage(1).0, 0);
-    assert!(!sched.below_reach(0).unwrap());
+    assert!(!sched.below_reach(0));
     assert!(!sched.returning_for_group(0));
     assert!(
         sched
@@ -7646,4 +7661,402 @@ fn remote_standing_lend_with_zero_local_census_keeps_donor_pinned_until_lend_ret
         sched.expand_arena(0, PAGE),
         "unpinned kv_ro must allow RoToRw expansion once remote StandingLend returns"
     );
+}
+
+/// Regression for `#1018` (`stall-03-tp8`): when a dual-arena `hold_shrink` (`bound.reply == None`)
+/// blocks `DualExpandPolicy` with `ExpandRule::Bounded` while `free_pool > 0` and a request holding
+/// committed positions (`n > 0`) shares its group with a preempted sibling (`live[0] > 1` ->
+/// `ResolveShortageStall` `shared == true`), a shortage on `kv_rw` MUST:
+///   1. see `bounded(0) == true` and `group_room_pending(0) == true`,
+///   2. stay cleanly parked in `shortage_wait` across repeated ticks with ZERO `Request::Grow`
+///      spin, and
+///   3. wake deterministically via `wake_shortage_after_bound_end` once `hold_shrink` clears,
+///      unblocking `DualExpandPolicy` and resuming scheduling.
+#[test]
+fn dual_hold_shrink_with_preempted_sibling_parks_shortage_without_spin_and_wakes_on_clear() {
+    const SEG_UNITS: u32 = 4;
+    let (mut sched, mut pool, out_rx, submitted, stamped) =
+        make_dual_host_tier_scheduler_stamped(SEG_UNITS);
+    finish_listing(&mut sched, &mut pool, Vec::new());
+
+    // Admit two 16-token uncached requests on group 0 (1 page each; 2-page non-overlapping slices
+    // `0..2` and `2..4`) and drive both through prefill to exact block boundary `computed == 16,
+    // in_flight == 0` so the next decode step (`top == 17`) crosses a block boundary and requires
+    // a new page (`room_holds(&step) == false` once `kv_rw` is full).
+    sched.apply(Message::AddRequest(
+        uncached_request(1, (1..=16).collect()),
+        NonZeroU32::new(64).unwrap(),
+        Vec::new(),
+    ));
+    sched.apply(Message::AddRequest(
+        uncached_request(2, (101..=116).collect()),
+        NonZeroU32::new(64).unwrap(),
+        Vec::new(),
+    ));
+    let mut next_slot = 0u32;
+    let mut pipelined_grow = None;
+    for _ in 0..8 {
+        sched.step();
+        let batches: Vec<_> = std::mem::take(&mut *submitted.lock().unwrap());
+        let reqs = drain_requests(&mut pool);
+        if !batches.is_empty() {
+            // Pause and capture the `queue_depth = 2` pipelined `Grow(17)` so we can settle it
+            // with per-owner `Shortage` back to `in_flight == 0` right after committing prefill.
+            sched.control.take(hlse_core::serving::ControlInput::Pause);
+            for (id, req) in reqs {
+                if let PoolRequest::Grow { items, .. } = req {
+                    let owners: Vec<_> = items.into_iter().map(|(owner, _)| owner).collect();
+                    pipelined_grow = Some((id, owners));
+                }
+            }
+            for batch in batches {
+                let calls = batch
+                    .requests
+                    .iter()
+                    .map(|&req| {
+                        let view = sched.serving.view(req).expect("in-flight request view");
+                        CallOutput {
+                            status: CallStatus::Ok,
+                            error_code: None,
+                            error_message: None,
+                            tokens: vec![99],
+                            committed: view.prompt as u32,
+                            token_logprobs: Vec::new(),
+                            prompt_logprobs: Vec::new(),
+                            media_output: None,
+                        }
+                    })
+                    .collect();
+                sched.apply(Message::Output(
+                    batch,
+                    Ok(BatchOutput {
+                        calls,
+                        timing: TimingCounters::default(),
+                        forward_stats: None,
+                    }),
+                ));
+            }
+            break;
+        }
+        for (id, req) in reqs {
+            match req {
+                PoolRequest::Attach { .. } => {
+                    let slot = next_slot;
+                    next_slot += 1;
+                    push_completion(&mut pool, id, Completion::Attached { slot });
+                }
+                PoolRequest::Grow { items, .. } => {
+                    for (owner, reaches) in items {
+                        let base = owner.0.saturating_sub(1) * 2;
+                        let through = reaches.iter().map(|&(_, t)| t).max().unwrap_or(0);
+                        let mut blocks: Vec<(u8, u32, Vec<Page>)> = Vec::new();
+                        for &(class, reach) in &reaches {
+                            for at in 0..reach.div_ceil(16) {
+                                blocks.push((
+                                    class,
+                                    at,
+                                    vec![Page {
+                                        arena: u32::from(class),
+                                        offset: (base + u64::from(at)) * PAGE,
+                                        bytes: PAGE,
+                                    }],
+                                ));
+                            }
+                        }
+                        push_completion(
+                            &mut pool,
+                            id,
+                            Completion::Place {
+                                owner,
+                                through,
+                                blocks,
+                            },
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Settle the pipelined `Grow(17)` for every owner with per-owner `Completion::Shortage`
+    // under a temporary `hold_shrink` (so no `RoToRw` expansion starts), returning both requests
+    // cleanly to `computed == 16, in_flight == 0`.
+    sched.hold_shrink(1, u64::from(SEG_UNITS) * PAGE);
+    if let Some((grow_id, owners)) = pipelined_grow {
+        for owner in owners {
+            push_completion(
+                &mut pool,
+                grow_id,
+                Completion::Shortage {
+                    owner: Some(owner),
+                    rollback_pages: Vec::new(),
+                },
+            );
+        }
+        sched.step();
+    }
+    assert!(
+        sched
+            .serving
+            .view(ProtoRequestId(1))
+            .is_some_and(|v| v.computed == 16 && v.in_flight == 0),
+        "request 1 must finish prefill idle (computed == 16, in_flight == 0), got {:?}",
+        sched.serving.view(ProtoRequestId(1))
+    );
+
+    // Ensure request 2 is preempted (`live[0] == 2 > 1`, so `ResolveShortageStall` sees
+    // `shared == true`), flush its stamped `Release`/`Detach` to `pool`, and settle it.
+    if !sched.serving.preempted().contains(&ProtoRequestId(2)) {
+        sched.preempt(ProtoRequestId(2));
+        sched.perform();
+    }
+    sched.pair.flush(sched.executor.as_ref());
+    flush_stamped(&mut sched, &stamped);
+    for (id, req) in drain_requests(&mut pool) {
+        if matches!(
+            req,
+            PoolRequest::Detach { .. } | PoolRequest::Release { .. }
+        ) {
+            push_completion(&mut pool, id, Completion::Freed { pages: Vec::new() });
+        }
+    }
+    sched.step();
+    assert!(
+        sched.serving.preempted().contains(&ProtoRequestId(2)),
+        "request 2 must be preempted so live[0] == 2 > 1 (shared == true) while request 1 is alone; \
+         view2={:?} preempted={:?}",
+        sched.serving.view(ProtoRequestId(2)),
+        sched.serving.preempted()
+    );
+    assert!(
+        sched.serving.view(ProtoRequestId(1)).is_some(),
+        "request 1 must remain live after preempting request 2"
+    );
+
+    // Expose unmapped `free_pool > 0` (`pool_units = 4 + 8 + 4 = 16 > mapped 12`, version 2 > 1).
+    sched.apply(Message::PoolCapacity(0, 16, 2));
+    assert_eq!(
+        sched.arenas.expand.free_units(0),
+        Some(4),
+        "PoolCapacity version 2 must expose 4 unmapped free_pool units"
+    );
+
+    // Fill `kv_rw` (arena 0) completely so request 1's next decode `Grow` hits `Shortage`.
+    let held_rw: Vec<Page> = (0..u64::from(SEG_UNITS))
+        .map(|i| Page {
+            arena: 0,
+            offset: i * PAGE,
+            bytes: PAGE,
+        })
+        .collect();
+    push_completion(
+        &mut pool,
+        PoolRequestId(0),
+        Completion::Upcall {
+            question: 1,
+            migrate: false,
+            arena: Some(0),
+            demands: Vec::new(),
+            held: Some(held_rw),
+        },
+    );
+    sched.step();
+    let _ = drain_requests(&mut pool);
+
+    // Re-install a fresh dual-arena `hold_shrink` (`reply: None`) on `kv_ro` (arena 1) and wake
+    // any pre-existing shortage deferral so request 1 freshly triggers `Grow -> Shortage` under
+    // `hold_shrink`. Verify `bounded(0)` is the SOLE reason `group_room_pending(0)` is true.
+    sched.hold_shrink(1, u64::from(SEG_UNITS) * PAGE);
+    let _ = drain_requests(&mut pool);
+    assert!(!sched.returning_for_group(0));
+    assert!(!sched.below_reach(0));
+    assert!(!sched.resizing(0) && !sched.resizing(1));
+    assert!(
+        sched.bounded(0),
+        "dual-arena hold_shrink blocking DualExpandPolicy must count as bounded(0)"
+    );
+    assert!(
+        sched.group_room_pending(0),
+        "group_room_pending(0) must be true while dual-arena hold_shrink blocks expansion"
+    );
+    assert!(
+        !sched.expand_arena(0, PAGE),
+        "DualExpandPolicy must refuse kv_rw expansion with ExpandRule::Bounded under hold_shrink"
+    );
+
+    // Resume serving so request 1 submits its decode `Grow` and hits `Shortage`.
+    sched.control.take(hlse_core::serving::ControlInput::Resume);
+    let mut saw_shortage_grow = false;
+    for _ in 0..6 {
+        sched.step();
+        flush_stamped(&mut sched, &stamped);
+        for (id, req) in drain_requests(&mut pool) {
+            if let PoolRequest::Grow { items, .. } = req {
+                saw_shortage_grow = true;
+                for (owner, _) in items {
+                    push_completion(
+                        &mut pool,
+                        id,
+                        Completion::Shortage {
+                            owner: Some(owner),
+                            rollback_pages: Vec::new(),
+                        },
+                    );
+                }
+            }
+        }
+        if saw_shortage_grow {
+            sched.step();
+            break;
+        }
+    }
+    assert!(
+        saw_shortage_grow,
+        "request 1 must submit a decode Grow answered with Shortage"
+    );
+    assert!(
+        sched.serving.view(ProtoRequestId(1)).is_some(),
+        "request 1 must not be ended with CacheCapacity while dual-arena hold_shrink is active"
+    );
+    assert!(
+        sched.serving.is_shortage_waiting(ProtoRequestId(1)),
+        "request 1 must park in DeferShortage while dual-arena hold_shrink blocks expansion"
+    );
+
+    // Repeated ticks while `hold_shrink` stands MUST NOT wake request 1 or spin `Request::Grow`.
+    let _ = drain_requests(&mut pool);
+    let _ = out_rx.try_iter().count();
+    for _ in 0..5 {
+        sched.step();
+        flush_stamped(&mut sched, &stamped);
+        assert!(
+            sched.serving.is_shortage_waiting(ProtoRequestId(1)),
+            "ResolveShortageStall must NOT wake request 1 while dual-arena hold_shrink is active"
+        );
+        let reqs = drain_requests(&mut pool);
+        assert!(
+            !reqs
+                .iter()
+                .any(|(_, req)| matches!(req, PoolRequest::Grow { .. })),
+            "shortage-parked request must not spin Grow/Allocate under dual-arena hold_shrink: {reqs:?}"
+        );
+    }
+
+    // Clearing `hold_shrink` via `end_bounds` must clear `bounded(0)`, wake `DeferShortage`, and
+    // let `DualExpandPolicy` expand `kv_rw` from `free_pool` cleanly.
+    sched.end_bounds(Some(1));
+    assert!(!sched.bounded(0));
+    assert!(
+        !sched.serving.is_shortage_waiting(ProtoRequestId(1)),
+        "clearing dual-arena hold_shrink must deterministically wake shortage-parked request"
+    );
+    assert!(
+        sched.expand_arena(0, PAGE),
+        "kv_rw expansion from free_pool must succeed once hold_shrink clears"
+    );
+}
+
+/// Regression for `#1018` (`below_reach` vs `group_room_pending` asymmetry): when unmapped
+/// `free_pool > 0` exists on a dual pair while `DualExpandPolicy` is draining (`ExpandRule::Draining`
+/// forbids all expansion) and no expansion/resize/bound is in flight, `below_reach(0)` and
+/// `group_room_pending(0)` must both be `false` so an `alone` request whose step cannot fit ends
+/// cleanly rather than spinning `DeferShortage <-> ResolveShortageStall`.
+#[test]
+fn alone_shortage_with_unclaimable_free_pool_under_draining_ends_without_spin() {
+    const SEG_UNITS: u32 = 4;
+    let (mut sched, mut pool, _out_rx, _submitted) =
+        make_dual_host_tier_scheduler_capturing(SEG_UNITS);
+    finish_listing(&mut sched, &mut pool, Vec::new());
+
+    // Expose static unmapped `free_pool > 0` (`pool_units = 16 > mapped 12`, version 2 > 1) with no
+    // expansion in flight: neither `below_reach` nor `group_room_pending` may report pending room
+    // from static `free_pool` alone.
+    sched.apply(Message::PoolCapacity(0, 16, 2));
+    assert_eq!(
+        sched.arenas.expand.free_units(0),
+        Some(4),
+        "PoolCapacity version 2 must expose 4 unmapped free_pool units"
+    );
+    assert!(
+        !sched.below_reach(0),
+        "static unmapped free_pool with no expansion in flight must not report below_reach == true"
+    );
+    assert!(
+        !sched.group_room_pending(0),
+        "group_room_pending must be false when only static free_pool exists without in-flight expansion"
+    );
+
+    // Now mark `DualExpandPolicy` draining so `ExpandRule::Draining` refuses every expansion.
+    sched.expand_set_draining(true);
+    assert!(
+        !sched.below_reach(0),
+        "below_reach must remain false while expand policy is draining"
+    );
+    assert!(
+        !sched.group_room_pending(0),
+        "group_room_pending must remain false when no expansion/resize/bound is pending"
+    );
+
+    // Fill `kv_rw` (arena 0) completely and admit one alone prompt whose `Grow` returns `Shortage`.
+    let held_rw: Vec<Page> = (0..u64::from(SEG_UNITS))
+        .map(|i| Page {
+            arena: 0,
+            offset: i * PAGE,
+            bytes: PAGE,
+        })
+        .collect();
+    push_completion(
+        &mut pool,
+        PoolRequestId(0),
+        Completion::Upcall {
+            question: 1,
+            migrate: false,
+            arena: Some(0),
+            demands: Vec::new(),
+            held: Some(held_rw),
+        },
+    );
+    sched.step();
+    let _ = drain_requests(&mut pool);
+
+    sched.apply(Message::AddRequest(
+        gen_request(1, (1..=64).collect()),
+        NonZeroU32::new(64).unwrap(),
+        Vec::new(),
+    ));
+    sched.step();
+
+    let mut saw_grow = false;
+    for _ in 0..4 {
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                PoolRequest::Attach { .. } => {
+                    push_completion(&mut pool, id, Completion::Attached { slot: 0 });
+                }
+                PoolRequest::Grow { .. } => {
+                    saw_grow = true;
+                    push_completion(
+                        &mut pool,
+                        id,
+                        Completion::Shortage {
+                            owner: None,
+                            rollback_pages: Vec::new(),
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+        sched.step();
+        if saw_grow {
+            break;
+        }
+    }
+    assert!(saw_grow, "alone prompt must submit Grow");
+    assert!(
+        sched.serving.view(ProtoRequestId(1)).is_none(),
+        "alone prompt with unclaimable free_pool and group_room_pending == false must end cleanly instead of spinning"
+    );
+    assert_eq!(sched.serving.shortage_waiting(), 0);
 }

@@ -1818,7 +1818,7 @@ impl Scheduler {
         pool_rejected: bool,
     ) -> Result<bool, Error> {
         if needs.is_empty()
-            || self.below_reach(index)?
+            || self.below_reach(index)
             || needs.keys().any(|&arena| {
                 self.resizing(arena)
                     || self.arenas.is_pair_expanding(arena)
