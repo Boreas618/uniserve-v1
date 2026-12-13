@@ -1620,14 +1620,31 @@ impl Thread {
             return;
         }
         let group = self.tables.group();
-        let moves = self.tables.start_moves(budget, through);
+        let runners = &mut self.runners;
+        let moves = self.tables.start_moves_budgeted(budget, through, |next| {
+            let Some(from_reg) = u8::try_from(next.page.arena).ok() else {
+                return (false, false);
+            };
+            let Some(to_reg) = u8::try_from(next.to.arena).ok() else {
+                return (false, false);
+            };
+            if from_reg != to_reg {
+                return (false, false);
+            }
+            for runner in runners.iter_mut() {
+                if runner.maps(from_reg) {
+                    return runner.is_alias_move(next.page, next.to);
+                }
+            }
+            (false, false)
+        });
 
-        // The copies of the moves whose places the rank's memory holds, on the runner that maps
-        // the arena they lie in.
+        // The copies of the moves whose places the rank's memory holds and that are not zero-copy
+        // VMM aliases, on the runner that maps the arena they lie in.
         let copied: Vec<(storage::runtime::Page, storage::runtime::Page)> = moves
             .iter()
-            .filter(|moved| moved.copies)
-            .map(|moved| (moved.page, moved.to))
+            .filter(|(moved, zero_copy)| moved.copies && !*zero_copy)
+            .map(|(moved, _)| (moved.page, moved.to))
             .collect();
         let mut completion = None;
         let issued = match copied.first() {
@@ -1663,8 +1680,8 @@ impl Thread {
         };
 
         let mut moved = Vec::with_capacity(moves.len());
-        for page_move in &moves {
-            let ok = page_move.possible && (!page_move.copies || issued);
+        for (page_move, zero_copy) in &moves {
+            let ok = page_move.possible && (!page_move.copies || *zero_copy || issued);
             self.tables.moved(page_move, ok);
             let mut request = PageTable::moved_request(page_move, ok, Vec::new());
             add_stamp(&mut request, group, sequence);

@@ -1616,6 +1616,12 @@ impl WeightBinding {
             Op::RehomeDualSegments { groups, region } => {
                 OperatedReply::DualPool(self.rehome_dual_segments(&groups, region)?)
             }
+            Op::RelocateDualSegments { groups, region } => {
+                OperatedReply::DualPool(self.relocate_dual_segments(&groups, region)?)
+            }
+            Op::FinishRelocateDualSegments { groups, region } => {
+                OperatedReply::DualPool(self.finish_relocate_dual_segments(&groups, region)?)
+            }
             Op::SetDualRwDemand {
                 groups,
                 region,

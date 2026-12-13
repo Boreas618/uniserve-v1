@@ -1091,12 +1091,21 @@ fn reclaim_returns_peer_borrowed_handles_before_detaching_kv_ro_and_passes_bound
                                             p.ro_held() as u32,
                                         )
                                     };
+                                let (borrowed_slots, aliases) = p.relocation_plan(peer_sub);
                                 OperatedReply::DualLayout(Some(DualLayout {
                                     peer_region,
                                     mapped,
                                     peer_mapped,
                                     peer_borrowed: p.borrowed_by_peer(sub) as u32,
                                     peer_borrowed_floor: p.peer_borrowed_floor(sub) as u32,
+                                    peer_borrowed_slots: borrowed_slots
+                                        .into_iter()
+                                        .map(|s| s as u32)
+                                        .collect(),
+                                    peer_relocation_aliases: aliases
+                                        .into_iter()
+                                        .map(|(s, d)| (s as u32, d as u32))
+                                        .collect(),
                                     parked_owned: p.parked_owned(sub) as u32,
                                     peer_parked_owned: p.parked_owned(peer_sub) as u32,
                                     borrowed_tail: p.borrowed_tail_count(sub) as u32,
@@ -1826,12 +1835,21 @@ fn reclaim_defers_without_bounding_writable_peer_when_running_reach_covers_borro
                                             p.ro_held() as u32,
                                         )
                                     };
+                                let (borrowed_slots, aliases) = p.relocation_plan(peer_sub);
                                 OperatedReply::DualLayout(Some(DualLayout {
                                     peer_region,
                                     mapped,
                                     peer_mapped,
                                     peer_borrowed: p.borrowed_by_peer(sub) as u32,
                                     peer_borrowed_floor: p.peer_borrowed_floor(sub) as u32,
+                                    peer_borrowed_slots: borrowed_slots
+                                        .into_iter()
+                                        .map(|s| s as u32)
+                                        .collect(),
+                                    peer_relocation_aliases: aliases
+                                        .into_iter()
+                                        .map(|(s, d)| (s as u32, d as u32))
+                                        .collect(),
                                     parked_owned: p.parked_owned(sub) as u32,
                                     peer_parked_owned: p.parked_owned(peer_sub) as u32,
                                     borrowed_tail: p.borrowed_tail_count(sub) as u32,
@@ -2114,12 +2132,21 @@ fn reclaim_clears_buried_peer_borrowed_handles_in_one_pass_and_restores_writable
                                             p.ro_held() as u32,
                                         )
                                     };
+                                let (borrowed_slots, aliases) = p.relocation_plan(peer_sub);
                                 OperatedReply::DualLayout(Some(DualLayout {
                                     peer_region,
                                     mapped,
                                     peer_mapped,
                                     peer_borrowed: p.borrowed_by_peer(sub) as u32,
                                     peer_borrowed_floor: p.peer_borrowed_floor(sub) as u32,
+                                    peer_borrowed_slots: borrowed_slots
+                                        .into_iter()
+                                        .map(|s| s as u32)
+                                        .collect(),
+                                    peer_relocation_aliases: aliases
+                                        .into_iter()
+                                        .map(|(s, d)| (s as u32, d as u32))
+                                        .collect(),
                                     parked_owned: p.parked_owned(sub) as u32,
                                     peer_parked_owned: p.parked_owned(peer_sub) as u32,
                                     borrowed_tail: p.borrowed_tail_count(sub) as u32,
@@ -2593,12 +2620,21 @@ fn switch_reclaim_rehomes_live_borrowed_handles_under_single_session_without_sta
                                             p.ro_held() as u32,
                                         )
                                     };
+                                let (borrowed_slots, aliases) = p.relocation_plan(peer_sub);
                                 OperatedReply::DualLayout(Some(DualLayout {
                                     peer_region,
                                     mapped,
                                     peer_mapped,
                                     peer_borrowed: p.borrowed_by_peer(sub) as u32,
                                     peer_borrowed_floor: p.peer_borrowed_floor(sub) as u32,
+                                    peer_borrowed_slots: borrowed_slots
+                                        .into_iter()
+                                        .map(|s| s as u32)
+                                        .collect(),
+                                    peer_relocation_aliases: aliases
+                                        .into_iter()
+                                        .map(|(s, d)| (s as u32, d as u32))
+                                        .collect(),
                                     parked_owned: p.parked_owned(sub) as u32,
                                     peer_parked_owned: p.parked_owned(peer_sub) as u32,
                                     borrowed_tail: p.borrowed_tail_count(sub) as u32,
@@ -3031,18 +3067,49 @@ fn a_read_only_tail_is_held_by_the_writable_floor_and_released_after_its_hand_ov
                     } else {
                         (p.rw_held(), p.ro_held(), ro_num)
                     };
+                    let (borrowed_slots, aliases) = p.relocation_plan(peer_sub);
                     OperatedReply::DualLayout(Some(DualLayout {
                         peer_region,
                         mapped: mapped as u32,
                         peer_mapped: peer_mapped as u32,
                         peer_borrowed: p.borrowed_by_peer(sub) as u32,
                         peer_borrowed_floor: p.peer_borrowed_floor(sub) as u32,
+                        peer_borrowed_slots: borrowed_slots.into_iter().map(|s| s as u32).collect(),
+                        peer_relocation_aliases: aliases
+                            .into_iter()
+                            .map(|(s, d)| (s as u32, d as u32))
+                            .collect(),
                         parked_owned: p.parked_owned(sub) as u32,
                         peer_parked_owned: p.parked_owned(peer_sub) as u32,
                         borrowed_tail: p.borrowed_tail_count(sub) as u32,
                         owned: p.owned_count(sub) as u32,
                         seg_units: SEGMENT_UNITS,
                     }))
+                }
+                DataOperation::RelocateDualSegments { region, .. } => {
+                    let sub = subregion(*region);
+                    p.take(DualPoolInput::Relocate {
+                        subregion: sub,
+                        drained: true,
+                    });
+                    while let Some(out) = p.next() {
+                        assert!(
+                            !matches!(out, DualPoolOutput::Refused { .. }),
+                            "the relocate was refused: {out:?}"
+                        );
+                    }
+                    OperatedReply::DualPool(units(&p))
+                }
+                DataOperation::FinishRelocateDualSegments { .. } => {
+                    p.take(DualPoolInput::ObserveLeaseDrain);
+                    p.take(DualPoolInput::CompleteRetire);
+                    while let Some(out) = p.next() {
+                        assert!(
+                            !matches!(out, DualPoolOutput::Refused { .. }),
+                            "the relocate finish was refused: {out:?}"
+                        );
+                    }
+                    OperatedReply::DualPool(units(&p))
                 }
                 DataOperation::ParkDualSegments { region, count, .. } => {
                     let sub = subregion(*region);
@@ -3211,6 +3278,35 @@ fn a_read_only_tail_is_held_by_the_writable_floor_and_released_after_its_hand_ov
                         foreign: false,
                     };
                     let _ = reply.send(vec![found; starts.len()]);
+                }
+                Message::RelocatePages { region, reply, .. } => {
+                    let offsets = if region == rw_num && held() {
+                        vec![u64::from(floor_units + 1) * UNIT_BYTES]
+                    } else {
+                        Vec::new()
+                    };
+                    let _ = reply.send(storage::protocol::TailPages {
+                        arena: u32::from(region),
+                        groups: vec![GROUP],
+                        offsets,
+                    });
+                }
+                Message::RelocateHolders { region, reply, .. } => {
+                    let found = SegmentHolders {
+                        holders: if region == rw_num && held() {
+                            vec![(holder, false)]
+                        } else {
+                            Vec::new()
+                        },
+                        foreign: false,
+                    };
+                    let _ = reply.send(found);
+                }
+                Message::WaitRelocateClear { reply, .. } => {
+                    let _ = reply.send(true);
+                }
+                Message::Relocate { drained, .. } => {
+                    let _ = drained.send(());
                 }
                 Message::Lends(reply) => {
                     let _ = reply.send(vec![holder, standing]);

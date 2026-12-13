@@ -250,6 +250,13 @@ pub enum PageWork<'a> {
     /// Whether the cache's memory holds the region of this number (`KvStorage::holds`): the
     /// hook sets the flag when it does, and issues nothing.
     Holds(u8, &'a Cell<bool>),
+    /// Whether `(from, to)` moves between two active VMM aliases of the same physical handle at
+    /// the identical intra-segment offset: sets `(is_alias, zero_copy)`.
+    AliasMove(
+        storage::runtime::Page,
+        storage::runtime::Page,
+        &'a Cell<(bool, bool)>,
+    ),
 }
 
 /// The seam through which the rank's cache issues a batch's page work on the runner's stream

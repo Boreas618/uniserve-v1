@@ -499,6 +499,9 @@ pub(super) struct HandoffState {
     /// The swap-outs whose copies the workers carry out, by the number of their `SwapOut`, which
     /// the copies' `Finish` names.
     pub(super) swap_copies: HashMap<u64, OwnerId>,
+    /// Event-driven waiters for in-flight evictions in borrowed/non-relocatable slots
+    /// (`Message::WaitRelocateClear`), woken from `handle_freed`.
+    pub(super) relocate_waits: HashMap<u32, Vec<serving::RelocateWait>>,
     /// Standing lends from pre-attach rejected/cancelled requests waiting for a free worker-group
     /// slot so a transient zero-page `Attach` + `Import { tables: [] }` + `Detach` can return them
     /// without ever overbooking `group.slots`.
@@ -541,6 +544,7 @@ impl HandoffState {
             lent_meta: HashMap::new(),
             held_terminals: HashMap::new(),
             swap_copies: HashMap::new(),
+            relocate_waits: HashMap::new(),
             pending_returns: std::collections::VecDeque::new(),
             holders_until: None,
             adopted: HashMap::new(),

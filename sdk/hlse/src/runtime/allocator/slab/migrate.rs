@@ -30,7 +30,7 @@ impl Mirror {
     pub(super) fn pages_in(&self, window: &Range<usize>) -> Option<Vec<(Page, u64)>> {
         let mut pages = Vec::new();
         for index in window.clone() {
-            if matches!(self.cells[index], Cell::Held { .. }) {
+            if self.is_fenced_cell(index) || matches!(self.cells[index], Cell::Held { .. }) {
                 return None;
             }
             let Some(run) = self.run(index) else {
@@ -81,6 +81,9 @@ impl Mirror {
         let mut inside: Vec<(usize, u64, u64, u32, usize)> = Vec::with_capacity(self.classes.len());
         let mut unused = 0;
         for index in window.clone() {
+            if self.is_fenced_cell(index) {
+                return None;
+            }
             match &self.cells[index] {
                 Cell::Free => unused += 1,
                 Cell::Held { .. } => return None,
@@ -470,41 +473,49 @@ impl Mirror {
 
     /// Records `moves`, which a migration chose, as in flight: the run of each source is closed
     /// ([`Run::closing`]) until the base gave up one end of each of them ([`Self::release`]), and
-    /// the run of each destination counts it arriving ([`Run::arriving`]).
+    /// the run of each destination counts it arriving ([`Run::arriving`]). Pinned endpoints (off
+    /// the slab cell grid) are tracked symmetrically in [`Self::pinned_moves`].
     pub(super) fn close(&mut self, moves: &[Move]) {
         for chosen in moves {
             let Location::Page(to) = chosen.to else {
                 continue;
             };
-            let Some((head, slot)) = self.slot_at(chosen.page.offset) else {
-                continue;
-            };
-            if self.run_at(head).closing == 0 {
-                // The run's vacant slots leave its class's, and it leaves the open runs. Only a
-                // run inside `0..self.end` counts toward `self.closing`; tail-evacuation runs
-                // past `self.end` free cells outside the quota and must not inflate `room()`.
-                let inside = head + self.run_at(head).span <= self.end;
-                if self.counted(head) {
-                    self.count(head, false);
-                }
-                if inside {
-                    self.closing += self.run_at(head).span;
+            if let Some((head, slot)) = self.slot_at(chosen.page.offset) {
+                if self.run_at(head).closing == 0 {
+                    // The run's vacant slots leave its class's, and it leaves the open runs. Only
+                    // a run inside `[0, self.end)` and outside any hole fence counts toward
+                    // `self.closing`; tail-evacuation runs past `self.end` free cells outside the
+                    // quota and must not inflate `room()`.
+                    let inside = self.cell_inside(head, self.run_at(head).span);
+                    if self.counted(head) {
+                        self.count(head, false);
+                    }
+                    if inside {
+                        self.closing += self.run_at(head).span;
+                    }
+                    if let Cell::Head(run) = &mut self.cells[head] {
+                        run.closing_counted = inside;
+                    }
                 }
                 if let Cell::Head(run) = &mut self.cells[head] {
-                    run.closing_counted = inside;
+                    run.closing += 1;
+                    run.moves.push((slot, to.offset));
                 }
-            }
-            if let Cell::Head(run) = &mut self.cells[head] {
-                run.closing += 1;
-                run.moves.push((slot, to.offset));
+            } else if self.pinned.contains_key(&chosen.page.offset) {
+                self.pinned_moves
+                    .insert(chosen.page.offset, (to.offset, true));
+            } else {
+                continue;
             }
 
-            let Some((head, slot)) = self.slot_at(to.offset) else {
-                continue;
-            };
-            if let Cell::Head(run) = &mut self.cells[head] {
-                run.arriving += 1;
-                run.moves.push((slot, chosen.page.offset));
+            if let Some((head, slot)) = self.slot_at(to.offset) {
+                if let Cell::Head(run) = &mut self.cells[head] {
+                    run.arriving += 1;
+                    run.moves.push((slot, chosen.page.offset));
+                }
+            } else if self.pinned.contains_key(&to.offset) {
+                self.pinned_moves
+                    .insert(to.offset, (chosen.page.offset, false));
             }
         }
     }
@@ -518,10 +529,34 @@ impl Mirror {
     }
 
     /// The base gave up the page at `offset`, an end of a move in flight when its run's moves
-    /// name its slot: the move ends at both runs. The base gives up the source of a move it
-    /// carried out and the destination of one it did not, so a closed run's page is a source
-    /// and an arriving run's a destination.
+    /// (or [`Self::pinned_moves`]) name it: the move ends at both ends. The base gives up the
+    /// source of a move it carried out and the destination of one it did not, so a closed run's
+    /// page is a source and an arriving run's a destination.
     pub(super) fn end_move(&mut self, offset: u64) {
+        if let Some((other, source)) = self.pinned_moves.remove(&offset) {
+            if self.pinned_moves.remove(&other).is_some() {
+                return;
+            }
+            if let Some((far, slot)) = self.slot_at(other) {
+                let ended = {
+                    let Cell::Head(run) = &mut self.cells[far] else {
+                        unreachable!("a run starts at its head");
+                    };
+                    if run.end(slot).is_some() {
+                        if source {
+                            run.arriving -= 1;
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if ended && !source {
+                    self.ended(far);
+                }
+            }
+            return;
+        }
         let Some((head, slot)) = self.slot_at(offset) else {
             return;
         };
@@ -539,16 +574,20 @@ impl Mirror {
             run.arriving -= 1;
         }
 
-        let ended = self.slot_at(other).and_then(|(far, slot)| {
-            let Cell::Head(run) = &mut self.cells[far] else {
-                unreachable!("a run starts at its head");
-            };
-            run.end(slot)?;
-            if source {
-                run.arriving -= 1;
-            }
-            Some(far)
-        });
+        let ended = if self.pinned_moves.remove(&other).is_some() {
+            None
+        } else {
+            self.slot_at(other).and_then(|(far, slot)| {
+                let Cell::Head(run) = &mut self.cells[far] else {
+                    unreachable!("a run starts at its head");
+                };
+                run.end(slot)?;
+                if source {
+                    run.arriving -= 1;
+                }
+                Some(far)
+            })
+        };
         // The source's run counts the move closing until now.
         match (source, ended) {
             (true, _) => self.ended(head),
@@ -557,11 +596,11 @@ impl Mirror {
         }
     }
 
-    /// Whether the run at `head` counts among its class's open runs: no move of it is in flight
-    /// and it lies before the end, where its vacant slots take pages.
+    /// Whether the run at `head` counts among its class's open runs: no move of it is in flight,
+    /// it lies before the end, and it overlaps no hole fence.
     pub(super) fn counted(&self, head: usize) -> bool {
         let run = self.run_at(head);
-        run.closing == 0 && head + run.span <= self.end
+        run.closing == 0 && self.cell_inside(head, run.span)
     }
 
     /// Enters the run at `head` among its class's open runs, its vacant slots its class's and,

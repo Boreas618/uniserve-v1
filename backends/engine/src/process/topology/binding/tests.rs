@@ -1538,6 +1538,8 @@ fn mutable_layout(mapped: u32, owned: u32) -> crate::storage::pool::info::DualLa
         peer_mapped: 4,
         peer_borrowed: 0,
         peer_borrowed_floor: 0,
+        peer_borrowed_slots: Vec::new(),
+        peer_relocation_aliases: Vec::new(),
         parked_owned: owned.saturating_sub(mapped),
         peer_parked_owned: 0,
         borrowed_tail: 0,
@@ -1565,7 +1567,7 @@ fn a_create_refused_on_one_host_is_given_back_on_the_others() {
     };
     let refused = move |layout: Option<DualLayout>, held: u32| {
         move |operation: &DataOperation| {
-            if let Some(reply) = stated(operation, layout, held) {
+            if let Some(reply) = stated(operation, layout.clone(), held) {
                 return Ok(reply);
             }
             match operation {
@@ -1578,7 +1580,7 @@ fn a_create_refused_on_one_host_is_given_back_on_the_others() {
     };
     let creating = move |layout: Option<DualLayout>, held: u32| {
         move |operation: &DataOperation| {
-            if let Some(reply) = stated(operation, layout, held) {
+            if let Some(reply) = stated(operation, layout.clone(), held) {
                 return Ok(reply);
             }
             match operation {
@@ -1622,7 +1624,7 @@ fn a_create_refused_on_one_host_is_given_back_on_the_others() {
     let layout = Some(mutable_layout(3, 5));
     let operated = over(
         vec![
-            peer_fallible(1, vec![GROUP], creating(layout, 2)),
+            peer_fallible(1, vec![GROUP], creating(layout.clone(), 2)),
             peer_fallible(2, vec![GROUP], refused(layout, 2)),
         ],
         |binding| {

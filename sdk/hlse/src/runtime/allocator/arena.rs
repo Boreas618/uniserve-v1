@@ -32,6 +32,10 @@ pub trait ArenaState: Sized {
     /// Synchronizes storage state when the host's arena descriptor updates (for example,
     /// after arena capacity growth/shrinkage or when `pages`/`granularity` first arrive).
     fn sync(&mut self, _bytes: u64, _pages: &[(u64, u64)], _granularity: u64) {}
+
+    /// Updates byte intervals `[start, end)` within this arena where no new page may be placed
+    /// (hole fences). Default no-op for allocators without hole-fence tracking.
+    fn set_fenced(&mut self, _fenced: &[(u64, u64)]) {}
 }
 
 /// Rounds `bytes` up to a whole multiple of `align.max(1)`, saturating at `u64::MAX`.
@@ -109,11 +113,17 @@ impl<S> ArenaTable<S> {
             .map_or(0, |known| known.bytes)
     }
 
-    /// Extracts `(bytes, pages, granularity)` from the cached host snapshot for `arena`.
-    fn descriptor(arenas: &[Arena], arena: u32) -> (u64, &[(u64, u64)], u64) {
+    /// Extracts `(bytes, pages, granularity, fenced)` from the cached host snapshot for `arena`.
+    #[allow(clippy::type_complexity)]
+    fn descriptor(arenas: &[Arena], arena: u32) -> (u64, &[(u64, u64)], u64, &[(u64, u64)]) {
         match arenas.iter().find(|known| known.index == arena) {
-            Some(known) => (known.bytes, known.pages.as_slice(), known.granularity),
-            None => (0, &[], 0),
+            Some(known) => (
+                known.bytes,
+                known.pages.as_slice(),
+                known.granularity,
+                known.fenced.as_slice(),
+            ),
+            None => (0, &[], 0, &[]),
         }
     }
 }
@@ -148,13 +158,15 @@ impl<S: ArenaState> ArenaTable<S> {
     pub fn get_mut(&mut self, arena: u32) -> &mut S {
         let index = match self.entries.iter().position(|(id, _)| *id == arena) {
             Some(index) => {
-                let (bytes, pages, granularity) = Self::descriptor(&self.arenas, arena);
+                let (bytes, pages, granularity, fenced) = Self::descriptor(&self.arenas, arena);
                 self.entries[index].1.sync(bytes, pages, granularity);
+                self.entries[index].1.set_fenced(fenced);
                 index
             }
             None => {
-                let (bytes, pages, granularity) = Self::descriptor(&self.arenas, arena);
-                let state = S::init(arena, bytes, pages, granularity, allocator::held(arena));
+                let (bytes, pages, granularity, fenced) = Self::descriptor(&self.arenas, arena);
+                let mut state = S::init(arena, bytes, pages, granularity, allocator::held(arena));
+                state.set_fenced(fenced);
                 self.entries.push((arena, state));
                 self.entries.len() - 1
             }
@@ -170,16 +182,30 @@ impl<S: ArenaState> ArenaTable<S> {
             known.bytes = bytes;
         }
         if let Some(index) = self.entries.iter().position(|(id, _)| *id == arena) {
-            let (bytes, pages, granularity) = Self::descriptor(&self.arenas, arena);
+            let (bytes, pages, granularity, fenced) = Self::descriptor(&self.arenas, arena);
             self.entries[index].1.sync(bytes, pages, granularity);
+            self.entries[index].1.set_fenced(fenced);
+        }
+    }
+
+    /// Updates `arena`'s fenced byte intervals directly (native mode) and synchronizes its state
+    /// if already initialized.
+    pub fn update_arena_fenced(&mut self, arena: u32, fenced: Vec<(u64, u64)>) {
+        if let Some(known) = self.arenas.iter_mut().find(|known| known.index == arena) {
+            known.fenced = fenced;
+        }
+        if let Some(index) = self.entries.iter().position(|(id, _)| *id == arena) {
+            let (_, _, _, fenced) = Self::descriptor(&self.arenas, arena);
+            self.entries[index].1.set_fenced(fenced);
         }
     }
 
     /// Replaces `arena`'s state from an authoritative `held` snapshot directly (native mode,
     /// without invoking WebAssembly host imports).
     pub fn replace_held(&mut self, arena: u32, held: impl IntoIterator<Item = Page>) {
-        let (bytes, pages, granularity) = Self::descriptor(&self.arenas, arena);
-        let state = S::init(arena, bytes, pages, granularity, held);
+        let (bytes, pages, granularity, fenced) = Self::descriptor(&self.arenas, arena);
+        let mut state = S::init(arena, bytes, pages, granularity, held);
+        state.set_fenced(fenced);
         if let Some(index) = self.entries.iter().position(|(id, _)| *id == arena) {
             self.entries[index].1 = state;
         } else {
@@ -192,13 +218,15 @@ impl<S: ArenaState> ArenaTable<S> {
     pub fn get_native_mut(&mut self, arena: u32) -> &mut S {
         let index = match self.entries.iter().position(|(id, _)| *id == arena) {
             Some(index) => {
-                let (bytes, pages, granularity) = Self::descriptor(&self.arenas, arena);
+                let (bytes, pages, granularity, fenced) = Self::descriptor(&self.arenas, arena);
                 self.entries[index].1.sync(bytes, pages, granularity);
+                self.entries[index].1.set_fenced(fenced);
                 index
             }
             None => {
-                let (bytes, pages, granularity) = Self::descriptor(&self.arenas, arena);
-                let state = S::init(arena, bytes, pages, granularity, std::iter::empty());
+                let (bytes, pages, granularity, fenced) = Self::descriptor(&self.arenas, arena);
+                let mut state = S::init(arena, bytes, pages, granularity, std::iter::empty());
+                state.set_fenced(fenced);
                 self.entries.push((arena, state));
                 self.entries.len() - 1
             }

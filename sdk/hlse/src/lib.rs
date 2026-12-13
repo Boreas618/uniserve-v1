@@ -328,6 +328,11 @@ mod boundary {
         /// runtime (`0` when unspecified by the host).
         #[serde(default)]
         pub granularity: u64,
+        /// Sorted, non-overlapping byte intervals `[start, end)` within the arena where no new
+        /// page may be placed (hole fences, e.g. borrowed slots awaiting return). Pages already
+        /// held inside a fenced interval stay tracked until freed.
+        #[serde(default)]
+        pub fenced: Vec<(u64, u64)>,
     }
 
     /// How a symmetric buffer's memory is filled once, when it is reserved: the state the protocol of

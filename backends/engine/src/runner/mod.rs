@@ -799,6 +799,19 @@ pub trait Runner: Forward {
         false
     }
 
+    /// Whether a page move `(from, to)` moves between two active VMM aliases of the same physical
+    /// segment handle at the identical intra-segment offset: returns `(is_alias, zero_copy)`
+    /// where `is_alias` exempts the move from copy-budget throttling and `zero_copy` skips
+    /// invoking [`Self::move_pages`] completely (no per-page metadata to copy either).
+    fn is_alias_move(
+        &mut self,
+        from: storage::runtime::Page,
+        to: storage::runtime::Page,
+    ) -> (bool, bool) {
+        let _ = (from, to);
+        (false, false)
+    }
+
     /// Issues `copies`, whose runs all lie in regions the runner maps ([`Runner::maps`]), on the
     /// rank's copy stream, each from its first run to its second, beside the batch the worker
     /// runs next, whose end does not wait for them. Returns the pending work of every copy issued,

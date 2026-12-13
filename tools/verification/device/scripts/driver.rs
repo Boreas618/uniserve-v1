@@ -38,6 +38,8 @@ fn parse_retire_kind(s: &str) -> RetireKind {
         "migrate_rw_to_ro" => RetireKind::Migrate(MigrateDir::RwToRo),
         "park_ro" => RetireKind::Park(Subregion::Immutable),
         "park_rw" => RetireKind::Park(Subregion::Mutable),
+        "relocate_ro" => RetireKind::Relocate(Subregion::Immutable),
+        "relocate_rw" => RetireKind::Relocate(Subregion::Mutable),
         other => panic!("unknown retire kind: {other}"),
     }
 }
@@ -223,6 +225,8 @@ fn check_state(
                 RetireKind::Migrate(MigrateDir::RwToRo) => "migrate_rw_to_ro",
                 RetireKind::Park(Subregion::Immutable) => "park_ro",
                 RetireKind::Park(Subregion::Mutable) => "park_rw",
+                RetireKind::Relocate(Subregion::Immutable) => "relocate_ro",
+                RetireKind::Relocate(Subregion::Mutable) => "relocate_rw",
             };
             format!("{k}:{}:{}:{}", p.count, p.lease_drained, p.publish_drained)
         }

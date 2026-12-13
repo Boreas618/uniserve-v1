@@ -790,7 +790,9 @@ pub(crate) fn expand_arena(
     } else {
         None
     };
-    let ro_peer_borrowed = ro_reclaim_info.map_or(0, |info| info.peer_borrowed);
+    let ro_peer_borrowed = ro_reclaim_info
+        .as_ref()
+        .map_or(0, |info| info.peer_borrowed);
     let ro_convert_via_release = target_is_ro && ro_peer_borrowed == 0;
     if ro_convert_via_release
         && ro_units.saturating_add(rw_units).saturating_add(free_units) < max_dual
@@ -1280,6 +1282,10 @@ pub(in crate::process::updates) struct PeerReturnOptions<'a> {
     /// When the bound ends as `Held` above `target_peer_segs`, park any already-unpinned suffix
     /// above `kept_segs` if safe (`peer_retained || kept_segs <= target_peer_segs`).
     pub(in crate::process::updates) allow_partial_park: bool,
+    /// Use three-phase page relocation (`DualPoolInput::Relocate` -> zero-copy repoint ->
+    /// `Unaliased`) when returning borrowed handles from a writable peer, keeping every
+    /// peer-owned handle and its live pages in place without unmapping from the floor.
+    pub(in crate::process::updates) relocate: bool,
     /// Optional cancellation predicate polled around scheduler round-trips.
     pub(in crate::process::updates) is_cancelled: &'a dyn Fn() -> bool,
     /// Scheduler wait strategy ([`TailWait::Immediate`] or [`TailWait::Bound`]).
@@ -1350,7 +1356,7 @@ pub(in crate::process::updates) fn return_peer_borrowed_tail(
     if (options.is_cancelled)() {
         return Ok(PeerTailReturn::Cancelled);
     }
-    let mut info = target.info;
+    let mut info = target.info.clone();
     if info.peer_borrowed == 0 || info.seg_units == 0 {
         return Ok(PeerTailReturn::Ready {
             layout: info,
@@ -1379,6 +1385,20 @@ pub(in crate::process::updates) fn return_peer_borrowed_tail(
     let peer_inbox = schedulers
         .get(peer_scheduler)
         .ok_or_else(|| stopped(peer_scheduler))?;
+
+    if options.relocate && !peer_retained {
+        return relocate_peer_borrowed_slots(
+            peer_inbox,
+            peer_scheduler,
+            (peer_reserved, peer_part_bytes),
+            head,
+            binding,
+            held,
+            target,
+            info,
+            options.is_cancelled,
+        );
+    }
     let target_peer_segs = info.peer_borrowed_floor.min(info.peer_mapped);
     let park_count = info.peer_mapped.saturating_sub(target_peer_segs);
     if park_count == 0 {
@@ -1489,7 +1509,7 @@ pub(in crate::process::updates) fn return_peer_borrowed_tail(
             binding.park_dual_segments(target.groups, info.peer_region, park_count)?;
             let mut updated = binding
                 .dual_layout(target.groups, target.region)?
-                .unwrap_or(info);
+                .unwrap_or_else(|| info.clone());
             let mut restored_peer_owned = 0_u32;
             if options.restore_writable_headroom && !peer_retained && updated.peer_borrowed == 0 {
                 let extra_peer_owned = park_count.saturating_sub(info.peer_borrowed);
@@ -1594,6 +1614,133 @@ pub(in crate::process::updates) fn return_peer_borrowed_tail(
     }
 }
 
+/// Three-phase page relocation for returning handles owned by `target.region` that its writable
+/// peer (`info.peer_region`) currently borrows, keeping every peer-owned handle and its live pages
+/// in place without unmapping the writable half from its floor:
+///
+/// 1. Phase 1 (`relocate_dual_segments`): park every borrowed handle and VMM-alias each mover
+///    handle at or above `L'` into a borrowed hole below `L'`.
+/// 2. Phase 2 (`Message::Relocate`): atomically cap allocations at `L'`, adopt every movable page
+///    at its alias destination `offset - shift`, lift the hole fence, and wait for every source
+///    page past `L'` to repoint (zero-copy) and drain.
+/// 3. Phase 3 (`Message::Resize` + `finish_relocate_dual_segments` + `place_peers`): shrink the
+///    pool arena to `L'`, shrink the VMM extent and unmap alias sources once pre-repoint GPU
+///    launches drain, and publish the updated layout.
+#[allow(clippy::too_many_arguments)]
+fn relocate_peer_borrowed_slots(
+    peer_inbox: &Sender<Message>,
+    peer_scheduler: usize,
+    (peer_reserved, peer_part_bytes): (u32, u64),
+    head: &StorageClient,
+    binding: &WeightBinding,
+    _held: &mut Restructuring<'_>,
+    target: &PeerReturnTarget<'_>,
+    info: DualLayout,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<PeerTailReturn> {
+    if is_cancelled() {
+        return Ok(PeerTailReturn::Cancelled);
+    }
+    let slot_bytes = |slot: u32| -> u64 {
+        u64::from(
+            slot.saturating_mul(info.seg_units)
+                .saturating_sub(peer_reserved),
+        )
+        .saturating_mul(peer_part_bytes)
+    };
+    let seg_bytes = u64::from(info.seg_units).saturating_mul(peer_part_bytes);
+    let borrowed: Vec<(u64, u64)> = info
+        .borrowed_slots()
+        .iter()
+        .map(|&slot| (slot_bytes(slot), slot_bytes(slot.saturating_add(1))))
+        .filter(|&(start, end)| start < end)
+        .collect();
+    let aliases = info.relocation_aliases();
+    let windows: Vec<(u64, u64, u64)> = aliases
+        .iter()
+        .map(|&(src_slot, dst_slot)| {
+            let start = slot_bytes(src_slot);
+            let end = slot_bytes(src_slot.saturating_add(1));
+            let shift = u64::from(src_slot.saturating_sub(dst_slot)).saturating_mul(seg_bytes);
+            (start, end, shift)
+        })
+        .filter(|&(start, end, _)| start < end)
+        .collect();
+    let new_peer_slots = info.peer_relocated_slots();
+    let new_peer_units = new_peer_slots
+        .saturating_mul(info.seg_units)
+        .saturating_sub(peer_reserved);
+
+    // Re-verify no blocking page remains in borrowed slots or non-relocatable mover slices.
+    let blocking = ask(std::slice::from_ref(peer_inbox), |reply| {
+        Message::RelocatePages {
+            region: info.peer_region,
+            borrowed: borrowed.clone(),
+            movers: windows.clone(),
+            reply,
+        }
+    })?
+    .into_iter()
+    .next()
+    .ok_or_else(|| stopped(peer_scheduler))?;
+    if !blocking.offsets.is_empty() {
+        let reach = blocking
+            .offsets
+            .first()
+            .copied()
+            .unwrap_or(0)
+            .div_ceil(peer_part_bytes);
+        return Ok(PeerTailReturn::Held {
+            layout: info,
+            peer_scheduler,
+            peer_retained: false,
+            parked: 0,
+            units: new_peer_units,
+            reach: u32::try_from(reach).unwrap_or(u32::MAX),
+            requests: 0,
+        });
+    }
+
+    // Phase 1: park every borrowed handle and alias every mover handle into its hole.
+    binding.relocate_dual_segments(target.groups, info.peer_region)?;
+
+    // Phase 2: atomically cap allocations at `new_peer_units`, adopt all movable pages at their
+    // alias destinations, lift the hole fence, and wait for every source page past
+    // `new_peer_units` to repoint and drain.
+    if !windows.is_empty() {
+        let (drained_tx, drained_rx) = crossbeam_channel::bounded(1);
+        peer_inbox
+            .send(Message::Relocate {
+                region: info.peer_region,
+                new_units: new_peer_units,
+                windows,
+                drained: drained_tx,
+            })
+            .map_err(|_| stopped(peer_scheduler))?;
+        drained_rx.recv().map_err(|_| stopped(peer_scheduler))?;
+    }
+
+    // Phase 3: shrink the pool arena to `new_peer_units`, shrink the VMM extent and unmap alias
+    // sources once pre-repoint GPU launches drain, and publish the updated layout.
+    let _ = ask(std::slice::from_ref(peer_inbox), |reply| {
+        Message::Resize(info.peer_region, new_peer_units, reply)
+    })?;
+    if !aliases.is_empty() {
+        binding.finish_relocate_dual_segments(target.groups, info.peer_region)?;
+    }
+    binding.place_peers(head, Some(target.groups))?;
+
+    let updated = binding
+        .dual_layout(target.groups, target.region)?
+        .unwrap_or_else(|| info.clone());
+    Ok(PeerTailReturn::Ready {
+        layout: updated,
+        peer_scheduler,
+        parked: info.peer_borrowed,
+        restored_peer_owned: aliases.len() as u32,
+    })
+}
+
 /// Under `ExpandSingleSession` (`sessions <= 1`), shrinks `kv_ro` to `info.mapped`, withdraws the
 /// already-unmapped tail past `info.mapped` from Storage Server's segment table, and atomically
 /// transfers ownership of the borrowed handles to `Mutable` (`DualPoolInput::Rehome`).
@@ -1634,7 +1781,9 @@ pub(in crate::process::updates) fn try_rehome_unmapped_ro_tail(
 
     let _ = binding.rehome_dual_segments(groups, info.peer_region)?;
     binding.place_peers(head, Some(groups))?;
-    let updated = binding.dual_layout(groups, ro_region)?.unwrap_or(*info);
+    let updated = binding
+        .dual_layout(groups, ro_region)?
+        .unwrap_or_else(|| info.clone());
     Ok(Some((from, updated)))
 }
 
@@ -1911,6 +2060,8 @@ mod tests {
                                         peer_mapped,
                                         peer_borrowed: 0,
                                         peer_borrowed_floor: 0,
+                                        peer_borrowed_slots: Vec::new(),
+                                        peer_relocation_aliases: Vec::new(),
                                         parked_owned: 0,
                                         peer_parked_owned: 0,
                                         borrowed_tail: 0,
@@ -2217,6 +2368,8 @@ mod tests {
                                         peer_mapped,
                                         peer_borrowed: 0,
                                         peer_borrowed_floor: 0,
+                                        peer_borrowed_slots: Vec::new(),
+                                        peer_relocation_aliases: Vec::new(),
                                         parked_owned: 0,
                                         peer_parked_owned: 0,
                                         borrowed_tail: 0,
@@ -2451,6 +2604,8 @@ mod tests {
                                         peer_mapped,
                                         peer_borrowed: 0,
                                         peer_borrowed_floor: 0,
+                                        peer_borrowed_slots: Vec::new(),
+                                        peer_relocation_aliases: Vec::new(),
                                         parked_owned: 0,
                                         peer_parked_owned: 0,
                                         borrowed_tail: 0,
@@ -2890,6 +3045,8 @@ mod tests {
                                         peer_mapped,
                                         peer_borrowed: 0,
                                         peer_borrowed_floor: 0,
+                                        peer_borrowed_slots: Vec::new(),
+                                        peer_relocation_aliases: Vec::new(),
                                         parked_owned: 0,
                                         peer_parked_owned: 0,
                                         borrowed_tail: 0,

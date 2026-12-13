@@ -415,16 +415,16 @@ pub(super) fn joined_tables(
 }
 
 /// Checks that every host returning `Some(value)` agrees on the exact same `value`.
-pub(super) fn agree_on<T: Copy + Eq + std::fmt::Debug>(
+pub(super) fn agree_on<T: Eq + std::fmt::Debug>(
     what: &str,
     here: Option<T>,
     peers: Vec<Option<T>>,
 ) -> Result<Option<T>> {
     let mut expected = here;
     for peer in peers {
-        match (expected, peer) {
+        match (&expected, peer) {
             (None, Some(value)) => expected = Some(value),
-            (Some(a), Some(b)) if a != b => {
+            (Some(a), Some(b)) if *a != b => {
                 return Err(Error::Invariant(format!(
                     "hosts disagree on {what}: {a:?} vs {b:?}"
                 )));

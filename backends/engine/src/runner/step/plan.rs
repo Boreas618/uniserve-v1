@@ -1877,6 +1877,11 @@ pub(crate) mod wiring {
                     cache.trace_forward_pages(batch, tables, stream.as_ref())?;
                 }
                 PageWork::Holds(region, held) => held.set(cache.holds(region)),
+                PageWork::AliasMove(from, to, out) => {
+                    let alias = cache.is_alias_move(&from, &to);
+                    let zero_copy = alias && cache.is_zero_copy_alias_move(&from, &to);
+                    out.set((alias, zero_copy));
+                }
             }
             Ok(())
         })

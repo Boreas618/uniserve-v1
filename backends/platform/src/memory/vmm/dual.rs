@@ -35,6 +35,7 @@ pub enum SegmentKind {
 }
 
 /// Physical backing of one mapped segment inside a [`DualMapping`].
+#[derive(Clone)]
 pub(super) enum SegmentBacking {
     /// Imported (`cuMemImportFromShareableHandle`) or process-local (`cuMemCreate` with
     /// `CU_MEM_HANDLE_TYPE_NONE`) physical allocation handle.
@@ -457,6 +458,10 @@ struct DualSegment<P = ()> {
     /// Caller-owned per-segment metadata (such as slab leases and buffer registrations) carried
     /// atomically with the physical backing across move, park, remap, rollback, and release.
     payload: Option<P>,
+    /// True while this segment is a temporary old-address alias created by
+    /// [`DualMapping::alias_segments`] whose primary ownership (`reservation`, `payload`) has
+    /// already moved to its destination slot. Excluded from [`DualMapping::mapped_bytes`].
+    is_alias: bool,
 }
 
 impl<P> DualSegment<P> {
@@ -738,6 +743,7 @@ impl<P> DualSlotTable<P> {
                 kernel_region,
                 rw_region: None,
                 payload: None,
+                is_alias: false,
             });
         }
         Ok(Self {
@@ -830,6 +836,52 @@ impl<P> DualSlotTable<P> {
             }
         }
         Ok(self.stage_unmap_plan(authorized, check_result))
+    }
+
+    fn prepare_unmap_park_indices(&mut self, indices: &[usize]) -> Result<DualUnmapPlan> {
+        if indices.is_empty() {
+            return Ok(DualUnmapPlan::empty(self.device, Ok(())));
+        }
+        let mut seen: Vec<usize> = Vec::with_capacity(indices.len());
+        for &idx in indices {
+            if idx >= self.segments.len() {
+                return Err(Error::invalid(format!(
+                    "segment index {idx} out of bounds ({})",
+                    self.segments.len()
+                )));
+            }
+            if seen.contains(&idx) {
+                return Err(Error::invalid(format!(
+                    "duplicate segment index {idx} in park batch"
+                )));
+            }
+            seen.push(idx);
+            let seg = &self.segments[idx];
+            if seg.backing.is_none() {
+                return Err(Error::invalid(format!("segment {idx} is not mapped")));
+            }
+            if !seg.is_fully_mapped() {
+                return Err(Error::invalid(format!(
+                    "segment {idx} is partially unmapped and must be released before parking"
+                )));
+            }
+        }
+
+        {
+            let mut regions: Vec<&Region> = Vec::with_capacity(indices.len() * 2);
+            for &idx in indices {
+                let seg = &self.segments[idx];
+                if let Some(region) = seg.rw_region.as_ref() {
+                    regions.push(region);
+                }
+                if let Some(region) = seg.kernel_region.as_ref() {
+                    regions.push(region);
+                }
+            }
+            Region::check_releasable(&regions)?;
+        }
+
+        Ok(self.stage_unmap_plan(seen, Ok(())))
     }
 
     fn prepare_unmap_park(&mut self, start: usize, count: usize) -> Result<DualUnmapPlan> {
@@ -1543,6 +1595,7 @@ impl<P> DualSlotTable<P> {
                     let reservation = seg.reservation.take();
                     let payload = seg.payload.take();
                     seg.mapped = seg.reserved;
+                    seg.is_alias = false;
                     detached.push((
                         index,
                         ParkedSegment {
@@ -1850,12 +1903,13 @@ impl<P: Send + 'static> DualMapping<P> {
             .is_some_and(DualSegment::is_fully_mapped)
     }
 
-    /// Exact sum of physical bytes currently mapped across all segments (zero estimation).
+    /// Exact sum of physical bytes currently mapped across all segments (zero estimation,
+    /// counting aliased relocation handles once).
     pub fn mapped_bytes(&self) -> usize {
         self.table
             .segments
             .iter()
-            .filter(|seg| seg.backing.is_some())
+            .filter(|seg| seg.backing.is_some() && !seg.is_alias)
             .map(|seg| seg.mapped)
             .sum()
     }
@@ -2176,6 +2230,141 @@ impl<P: Send + 'static> DualMapping<P> {
         };
         let outcome = plan.execute();
         self.table.commit_unmap_park(outcome, front, reverse)
+    }
+
+    /// Like [`Self::park_range_commit`], but unmaps and parks arbitrary non-contiguous mapped
+    /// segment indices `indices` in one batched VMM call.
+    pub fn park_indices_commit(
+        &mut self,
+        indices: &[usize],
+        front: bool,
+        reverse: bool,
+    ) -> DualParkCommit<P> {
+        let plan = match self.table.prepare_unmap_park_indices(indices) {
+            Ok(plan) => plan,
+            Err(error) => {
+                let intact_indices: Vec<usize> = indices
+                    .iter()
+                    .copied()
+                    .filter(|&idx| self.is_mapped(idx))
+                    .collect();
+                return DualParkCommit {
+                    result: Err(error),
+                    orphaned: ReleasedSegments::empty(),
+                    detached_payloads: Vec::new(),
+                    detached_indices: Vec::new(),
+                    intact_indices,
+                    partial_indices: Vec::new(),
+                };
+            }
+        };
+        let outcome = plan.execute();
+        self.table.commit_unmap_park(outcome, front, reverse)
+    }
+
+    /// Maps each mapped segment `src`'s physical backing a second time at unmapped segment `dst`
+    /// for every `(src, dst)` in `aliases` in one context entry, moving primary ownership
+    /// (`reservation`, `payload`) to `dst` and marking `src` as a temporary alias until
+    /// [`Self::take_release_segments_with_payloads`] unmaps `src`.
+    ///
+    /// On any mapping or access-grant failure, unwinds all newly mapped destinations and restores
+    /// every `reservation` and `payload` back to its `src` slot.
+    pub fn alias_segments(&mut self, aliases: &[(usize, usize)]) -> Result<()> {
+        if aliases.is_empty() {
+            return Ok(());
+        }
+        let mut seen_src: Vec<usize> = Vec::with_capacity(aliases.len());
+        let mut seen_dst: Vec<usize> = Vec::with_capacity(aliases.len());
+        let mut targets: Vec<DualSlotTarget> = Vec::with_capacity(aliases.len());
+        for &(src, dst) in aliases {
+            if src >= self.table.segments.len() || dst >= self.table.segments.len() {
+                return Err(Error::invalid(format!(
+                    "alias pair ({src}, {dst}) out of bounds ({})",
+                    self.table.segments.len()
+                )));
+            }
+            if seen_src.contains(&src)
+                || seen_dst.contains(&dst)
+                || seen_src.contains(&dst)
+                || seen_dst.contains(&src)
+                || src == dst
+            {
+                return Err(Error::invalid(format!(
+                    "alias pair ({src}, {dst}) collides with another alias slot"
+                )));
+            }
+            seen_src.push(src);
+            seen_dst.push(dst);
+            let src_seg = &self.table.segments[src];
+            if src_seg.kind == SegmentKind::Guard || !src_seg.is_fully_mapped() {
+                return Err(Error::invalid(format!(
+                    "alias source segment {src} is not fully mapped"
+                )));
+            }
+            let dst_seg = &self.table.segments[dst];
+            if dst_seg.kind != src_seg.kind {
+                return Err(Error::invalid(format!(
+                    "alias ({src}, {dst}) kind mismatch: {:?} vs {:?}",
+                    src_seg.kind, dst_seg.kind
+                )));
+            }
+            let target = self.table.validate_map_slot(dst, Some(src_seg.mapped))?;
+            targets.push(target);
+        }
+
+        let context = PrimaryContext::retain(self.table.device)?;
+        let _guard = context.enter()?;
+        let driver = driver()?;
+
+        let mut pending: Vec<PendingMap<P>> = Vec::with_capacity(aliases.len());
+        for (&(src, dst), target) in aliases.iter().zip(&targets) {
+            let src_seg = &mut self.table.segments[src];
+            let Some(backing) = src_seg.backing.as_ref().cloned() else {
+                for (&(prev_src, _), item) in aliases.iter().zip(pending) {
+                    let prev = &mut self.table.segments[prev_src];
+                    prev.reservation = item.reservation;
+                    prev.payload = item.payload;
+                }
+                return Err(Error::invalid(format!(
+                    "alias source slot {src} lost backing before mapping"
+                )));
+            };
+            let reservation = src_seg.reservation.take();
+            let payload = src_seg.payload.take();
+            pending.push(PendingMap {
+                index: dst,
+                bytes: target.bytes,
+                backing,
+                reservation,
+                payload,
+            });
+        }
+
+        match map_targets_in_context(
+            self.table.device,
+            self.table.kernel_address,
+            self.table.rw_address,
+            &self.table.access,
+            driver,
+            &targets,
+            pending,
+        ) {
+            Ok(staged) => {
+                self.table.commit_mapped(DualMappedBatch { staged });
+                for &(src, _) in aliases {
+                    self.table.segments[src].is_alias = true;
+                }
+                Ok(())
+            }
+            Err((error, restored)) => {
+                for (&(src, _), entry) in aliases.iter().zip(restored) {
+                    let src_seg = &mut self.table.segments[src];
+                    src_seg.reservation = entry.reservation;
+                    src_seg.payload = entry.payload;
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Extracts the parked physical handles (with caller payloads) at `parked_indices` (distinct
