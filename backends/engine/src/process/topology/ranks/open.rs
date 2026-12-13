@@ -350,19 +350,8 @@ fn initial_dual_targets(
     let per_segment = crate::storage::pool::segments::segment_units(unit_bytes, unit_bytes)
         .unwrap_or(1)
         .max(1);
-    let max_rw_units = |total_units: u32| -> u32 {
-        let segs = total_units / per_segment;
-        if segs > 0 {
-            crate::storage::pool::max_dual_rw_segments(segs).saturating_mul(per_segment)
-        } else {
-            total_units
-        }
-    };
-    let warm_rw = warm_rw.min(max_rw_units(units)).max(u32::from(units > 0));
-    let min_rw = least
-        .div_ceil(per_segment)
-        .max(1)
-        .saturating_mul(per_segment);
+    let min_rw_segs = least.div_ceil(per_segment).max(1);
+    let warm_rw_segs = warm_rw / per_segment;
     let ro_empty = existing_ro == 0;
     let creates = !standing_by && (!replaces || ro_empty);
     if ro_empty {
@@ -376,31 +365,41 @@ fn initial_dual_targets(
         if target_total == 0 {
             return (0, 0);
         }
-        let rw = warm_rw
-            .min(max_rw_units(target_total))
-            .max(min_rw.min(target_total))
-            .min(target_total);
+        let target_segs = target_total / per_segment;
+        if target_segs == 0 {
+            return (0, target_total);
+        }
+        let (_, rw_segs) =
+            crate::storage::pool::dual_segment_budget(target_segs, 0, min_rw_segs, warm_rw_segs);
+        let rw = rw_segs.saturating_mul(per_segment).min(target_total);
         (target_total.saturating_sub(rw), rw)
     } else {
         // `ImmutableArena` (`ro_table`) is shared across same-layout epochs via
         // `BufferPool::segments`; `MutableArena` (`kv_rw`, `column = 3`) is always epoch-private
-        // and never enters `BufferPool::segments`. Preserve every live shared predecessor `kv_ro`
-        // segment that fits alongside `min_rw` (`reserved_ro`) so `settle_warm`'s
-        // `import_shared_segments` always has `DualPool` room to zero-copy import `1..existing_ro`
-        // without aborting zero-copy `Take` or letting predecessor retirement destroy cached
-        // segments; size initial `MutableArena` from `warm_rw` within the remaining capacity.
+        // and never enters `BufferPool::segments`. Delegate directly to the single authoritative
+        // `dual_segment_budget` law so `open_rank`, `Arena::open`, and `DualShell::table_targets`
+        // preserve the exact same shared `existing_ro` prefix alongside `min_rw` and leave exact
+        // `DualPool` room for `settle_warm::import_shared_segments` to zero-copy import
+        // `1..existing_ro`.
         if !creates {
             return (existing_ro.min(units), 0);
         }
-        let reserved_ro = existing_ro.min(units.saturating_sub(min_rw));
-        let max_rw = if units > per_segment {
-            units.saturating_sub(reserved_ro.max(per_segment))
-        } else {
-            units
-        };
-        let seed_rw = warm_rw.max(min_rw).min(max_rw);
+        let total_segs = units / per_segment;
+        if total_segs == 0 {
+            return (0, units);
+        }
+        let existing_ro_segs = existing_ro / per_segment;
+        let (_, seed_rw_segs) = crate::storage::pool::dual_segment_budget(
+            total_segs,
+            existing_ro_segs,
+            min_rw_segs,
+            warm_rw_segs,
+        );
+        let seed_rw = seed_rw_segs.saturating_mul(per_segment).min(units);
+        let ro_full = units.saturating_sub(seed_rw);
+        let reserved_ro = existing_ro.min(ro_full);
         let ideal_ro = first.min(units).saturating_sub(seed_rw);
-        let target_ro = ideal_ro.max(reserved_ro).min(units.saturating_sub(seed_rw));
+        let target_ro = ideal_ro.max(reserved_ro).min(ro_full);
         (target_ro, seed_rw)
     }
 }
