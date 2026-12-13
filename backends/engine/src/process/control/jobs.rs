@@ -88,6 +88,10 @@ pub(crate) enum Lane {
     /// `Release`, `Hand`, and `LiftReclaim` plan teardown) so wire-ordered commands for one GPU
     /// never race or reorder while distinct GPUs execute concurrently without blocking `Serial`.
     Handover([u8; 16]),
+    /// Per-scheduler serialized FIFO lane for scheduler-originated arena operations (`ExpandArena`,
+    /// `Demand`, and `Shrunk` segment release) so disjoint DP/EP schedulers run concurrently
+    /// without serializing behind `Serial` or each other while preserving per-scheduler FIFO order.
+    Scheduler(usize),
     /// Dedicated OS thread spawned beside the batches (`start`, `work`, `attach`, etc.).
     Detached(&'static str),
 }
@@ -195,6 +199,13 @@ struct HandoverLanes {
     handles: Vec<std::thread::JoinHandle<()>>,
 }
 
+/// Lazily spawned per-scheduler FIFO worker threads for arena expansion, demand, and shrunk release.
+#[derive(Default)]
+struct SchedulerLanes {
+    senders: BTreeMap<usize, Sender<Task>>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
 /// Persistent worker lanes and completion channel owned by [`EpochLoop`].
 ///
 /// Dropping the queue closes every pool channel and joins all persistent worker threads so
@@ -207,6 +218,7 @@ pub(crate) struct JobQueue {
     admin_pool: Option<Sender<Task>>,
     query_pool: Option<Sender<Task>>,
     handover: Mutex<Option<HandoverLanes>>,
+    scheduler_lanes: Mutex<Option<SchedulerLanes>>,
     handles: Vec<std::thread::JoinHandle<()>>,
     /// Handles for `Lane::Detached` jobs submitted through [`Self::submit`], pruned lazily on
     /// submission and joined in [`Self::join_all`] so detached `reclaim`/`work` jobs cannot retain
@@ -261,6 +273,7 @@ impl JobQueue {
             admin_pool: Some(admin_pool),
             query_pool: Some(query_pool),
             handover: Mutex::new(Some(HandoverLanes::default())),
+            scheduler_lanes: Mutex::new(Some(SchedulerLanes::default())),
             handles,
             detached: std::sync::Mutex::new(Vec::new()),
             detach_on_drop: false,
@@ -283,6 +296,10 @@ impl JobQueue {
         drop(self.admin_pool.take());
         drop(self.query_pool.take());
         if let Some(lanes) = service::lock(&self.handover).take() {
+            drop(lanes.senders);
+            self.handles.extend(lanes.handles);
+        }
+        if let Some(lanes) = service::lock(&self.scheduler_lanes).take() {
             drop(lanes.senders);
             self.handles.extend(lanes.handles);
         }
@@ -377,6 +394,7 @@ impl JobQueue {
                 job,
             ),
             Lane::Handover(gpu) => self.submit_handover(gpu, job),
+            Lane::Scheduler(scheduler) => self.submit_scheduler(scheduler, job),
             Lane::Detached(name) => {
                 let handle = self.spawn_detached(name, job)?;
                 let mut detached = service::lock(&self.detached);
@@ -424,6 +442,69 @@ impl JobQueue {
                 "the handover lane ended".to_owned(),
             )
         })
+    }
+
+    /// Dispatches `job` onto the per-scheduler FIFO worker for `scheduler`, spawning the worker on
+    /// first use.
+    fn submit_scheduler<J: Job>(
+        &self,
+        scheduler: usize,
+        job: J,
+    ) -> std::result::Result<(), (proto::process::FaultKind, String)> {
+        let sender = {
+            let mut guard = service::lock(&self.scheduler_lanes);
+            let lanes = guard.as_mut().ok_or_else(|| {
+                (
+                    proto::process::FaultKind::Operations,
+                    "the scheduler lane ended".to_owned(),
+                )
+            })?;
+            if let Some(tx) = lanes.senders.get(&scheduler) {
+                tx.clone()
+            } else {
+                let name = format!("sched-ops-{scheduler}");
+                let (tx, handles) = spawn_pool(&name, 1, &self.completed_tx, &self.context)
+                    .map_err(|error| {
+                        (
+                            proto::process::FaultKind::Operations,
+                            format!("starting the scheduler lane for {name}: {error}"),
+                        )
+                    })?;
+                lanes.handles.extend(handles);
+                lanes.senders.insert(scheduler, tx.clone());
+                tx
+            }
+        };
+        sender.send(Box::new(QueuedJob(job))).map_err(|_| {
+            (
+                proto::process::FaultKind::Operations,
+                "the scheduler lane ended".to_owned(),
+            )
+        })
+    }
+
+    /// Enqueues a FIFO synchronization barrier on every currently active `Lane::Scheduler` worker
+    /// and returns the receivers that fire once every job previously queued on those lanes has
+    /// finished and posted its completion to `completed_tx`.
+    pub(crate) fn scheduler_barriers(&self) -> Vec<Receiver<()>> {
+        let senders: Vec<Sender<Task>> = {
+            let guard = service::lock(&self.scheduler_lanes);
+            guard
+                .as_ref()
+                .map(|lanes| lanes.senders.values().cloned().collect())
+                .unwrap_or_default()
+        };
+        let mut barriers = Vec::with_capacity(senders.len());
+        for sender in senders {
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            let job = SilentJob::on(Lane::Serial, move |_| {
+                let _ = tx.send(());
+            });
+            if sender.send(Box::new(QueuedJob(job))).is_ok() {
+                barriers.push(rx);
+            }
+        }
+        barriers
     }
 
     /// Spawns `job` on a named detached thread bound to this queue's [`EpochContext`] and returns
@@ -797,6 +878,56 @@ mod tests {
             .expect("silent handover job submits");
         drop(queue);
         assert_eq!(Arc::strong_count(&sentinel), 1);
+    }
+
+    #[test]
+    fn scheduler_lanes_run_disjoint_schedulers_concurrently_and_barriers_wait_for_fifo_tail() {
+        let queue =
+            JobQueue::with_context(EpochContext::default(), 1, 1).expect("job queue starts");
+        let rendezvous = Arc::new(std::sync::Barrier::new(2));
+        let log_0 = Arc::new(Mutex::new(Vec::new()));
+        let log_1 = Arc::new(Mutex::new(Vec::new()));
+
+        // Two distinct scheduler lanes must execute simultaneously: if they serialized, this
+        // 2-party barrier would deadlock.
+        let r0 = Arc::clone(&rendezvous);
+        let l0 = Arc::clone(&log_0);
+        queue
+            .submit(SilentJob::on(Lane::Scheduler(0), move |_| {
+                r0.wait();
+                l0.lock().unwrap().push(1);
+            }))
+            .expect("scheduler 0 job submits");
+
+        let r1 = Arc::clone(&rendezvous);
+        let l1 = Arc::clone(&log_1);
+        queue
+            .submit(SilentJob::on(Lane::Scheduler(1), move |_| {
+                r1.wait();
+                l1.lock().unwrap().push(10);
+            }))
+            .expect("scheduler 1 job submits");
+
+        // Follow-up jobs on the same scheduler lane preserve FIFO order behind the barrier job.
+        let l0_second = Arc::clone(&log_0);
+        queue
+            .submit(SilentJob::on(Lane::Scheduler(0), move |_| {
+                l0_second.lock().unwrap().push(2);
+            }))
+            .expect("scheduler 0 second job submits");
+
+        // Barriers enqueued now must fire only after all previously submitted scheduler-lane work.
+        let barriers = queue.scheduler_barriers();
+        assert_eq!(barriers.len(), 2);
+        for barrier in barriers {
+            barrier
+                .recv_timeout(Duration::from_secs(5))
+                .expect("scheduler lane barrier completes");
+        }
+        assert_eq!(*log_0.lock().unwrap(), vec![1, 2]);
+        assert_eq!(*log_1.lock().unwrap(), vec![10]);
+
+        drop(queue);
     }
 
     #[test]

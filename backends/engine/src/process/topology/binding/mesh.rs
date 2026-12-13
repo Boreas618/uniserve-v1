@@ -54,6 +54,15 @@ impl PeerMesh {
             .collect()
     }
 
+    /// Worker groups held by the peer link known to own `gpu`, if any.
+    pub(super) fn peer_gpu_groups(&self, gpu: [u8; 16]) -> Vec<GroupId> {
+        let index = lock(&self.peer_gpus).get(&gpu).copied();
+        index
+            .and_then(|idx| self.remotes.get(idx))
+            .map(|(held, _)| held.clone())
+            .unwrap_or_default()
+    }
+
     /// The first rank of each peer link that holds a rank of `groups`, in link order: the peers an
     /// operation on `groups` reaches, in the order their replies are listed.
     pub(super) fn ranks_of(&self, groups: &[GroupId]) -> Vec<u32> {

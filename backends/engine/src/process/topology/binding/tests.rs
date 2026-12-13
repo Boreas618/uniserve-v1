@@ -1879,6 +1879,73 @@ fn a_peer_link_that_closes_under_an_operation_releases_the_structural_lock() {
     });
 }
 
+/// Structural locks on disjoint worker groups proceed concurrently without blocking each other,
+/// while a whole-epoch `restructuring()` still excludes per-group holders and overlapping groups
+/// serialize in ascending `GroupId` order without deadlock.
+#[test]
+fn disjoint_groups_restructure_concurrently_while_whole_epoch_excludes_them() {
+    const G0: GroupId = GroupId(0);
+    const G1: GroupId = GroupId(1);
+
+    let noop = || |_op: &DataOperation| OperatedReply::Unit;
+    over(
+        vec![peer(1, vec![G0], noop()), peer(2, vec![G1], noop())],
+        |binding| {
+            let rendezvous = Arc::new(std::sync::Barrier::new(2));
+            std::thread::scope(|scope| {
+                // 1. Disjoint groups G0 and G1 must enter their structural critical sections
+                // simultaneously (would deadlock if they shared a single epoch-wide mutex).
+                let r0 = Arc::clone(&rendezvous);
+                let t0 = scope.spawn(move || {
+                    let _held = binding.restructuring_groups(&[G0]);
+                    r0.wait();
+                });
+                let r1 = Arc::clone(&rendezvous);
+                let t1 = scope.spawn(move || {
+                    let _held = binding.restructuring_groups(&[G1]);
+                    r1.wait();
+                });
+                t0.join().unwrap();
+                t1.join().unwrap();
+
+                // 2. Reverse-ordered multi-group locks (`[G1, G0]` vs `[G0, G1]`) must sort into
+                // canonical ascending order and never deadlock.
+                let t_ab = scope.spawn(|| {
+                    for _ in 0..32 {
+                        let _held = binding.restructuring_groups(&[G0, G1]);
+                    }
+                });
+                let t_ba = scope.spawn(|| {
+                    for _ in 0..32 {
+                        let _held = binding.restructuring_groups(&[G1, G0]);
+                    }
+                });
+                t_ab.join().unwrap();
+                t_ba.join().unwrap();
+
+                // 3. Whole-epoch `restructuring()` excludes per-group `restructuring_groups`.
+                let whole = binding.restructuring();
+                let (acquired_tx, acquired_rx) = crossbeam_channel::bounded(1);
+                let waiter = scope.spawn(move || {
+                    let _held = binding.restructuring_groups(&[G0]);
+                    acquired_tx.send(()).unwrap();
+                });
+                assert!(
+                    acquired_rx
+                        .recv_timeout(std::time::Duration::from_millis(100))
+                        .is_err(),
+                    "per-group restructuring must block while whole-epoch restructuring is held"
+                );
+                drop(whole);
+                acquired_rx
+                    .recv_timeout(LONG)
+                    .expect("per-group restructuring must proceed once whole-epoch lock drops");
+                waiter.join().unwrap();
+            });
+        },
+    );
+}
+
 /// A release that one host fails is undone on the hosts where it succeeded: their ranks create
 /// again the segments past those every rank owned before it, and the release's error is returned
 /// once the hosts state the same dual layout again. When the layouts still differ after the

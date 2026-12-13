@@ -20,7 +20,7 @@ use anyhow::{Context as _, Result};
 use crossbeam_channel::Sender;
 use storage::runtime::GroupId;
 
-use super::growth::{grant_held_with_blocked, grow_regions};
+use super::growth::{grant_held_with_blocked, grow_regions_for_groups};
 use super::rpc::{groups_of, index_of, mapped_units, session};
 use crate::process::topology::binding::WeightBinding;
 use crate::scheduler::{Message, Refusal};
@@ -47,8 +47,6 @@ pub(crate) fn answer_demand(
     region: u8,
     bytes: u64,
 ) -> Result<Option<Refusal>> {
-    let _held = binding.restructuring();
-
     let (index, groups, part_bytes) = {
         let (open, opened) = session(head)?;
         let index = index_of(&opened, region)?;
@@ -58,6 +56,7 @@ pub(crate) fn answer_demand(
             .with_context(|| format!("the session states no region {region}"))?;
         (index, groups_of(&open, index), stated.part_bytes)
     };
+    let _held = binding.restructuring_groups(&groups);
     let units_before = granted_units(head, index)?;
     if part_bytes == 0 {
         return Ok(Some(Refusal {
@@ -94,10 +93,10 @@ pub(crate) fn answer_demand(
         Err(error) => return Err(error.into()),
     };
 
-    // Every scheduler resizes its regions to what the head granted before the demanding one is
-    // answered. The growth is measured as the units the Storage Server granted the region past
-    // those it held before the demand, never computed from the segments asked for.
-    grow_regions(background, schedulers, head, binding)?;
+    // Every scheduler of `groups` resizes its regions to what the head granted before the
+    // demanding one is answered. The growth is measured as the units the Storage Server granted
+    // the region past those it held before the demand, never computed from the segments asked for.
+    grow_regions_for_groups(background, schedulers, head, binding, &groups)?;
     let units_after = granted_units(head, index)?;
     let grown = u64::from(units_after.saturating_sub(units_before)).saturating_mul(part_bytes);
     if grown >= bytes {

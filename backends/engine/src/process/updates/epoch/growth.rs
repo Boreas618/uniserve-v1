@@ -860,3 +860,15 @@ pub(in crate::process::updates) fn grow_regions(
 ) -> Result<Vec<(u8, u32)>> {
     reached(ask_resizes(background, schedulers, head, binding)?.0)
 }
+
+/// Like [`grow_regions`], scoped strictly to the regions belonging to `groups` so per-group
+/// operations holding `binding.restructuring_groups(groups)` do not touch unrelated worker groups.
+pub(in crate::process::updates) fn grow_regions_for_groups(
+    background: &Background,
+    schedulers: &[Sender<Message>],
+    head: &StorageClient,
+    binding: &WeightBinding,
+    groups: &[GroupId],
+) -> Result<Vec<(u8, u32)>> {
+    reached(super::rpc::ask_resizes_for(background, schedulers, head, binding, Some(groups))?.0)
+}

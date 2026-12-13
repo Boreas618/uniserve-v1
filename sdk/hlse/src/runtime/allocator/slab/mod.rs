@@ -2094,6 +2094,43 @@ impl Allocator for Slabs {
 }
 
 impl Slabs {
+    /// Minimum byte capacity an arena with layout `arena` needs to place every page count in
+    /// `pages` simultaneously under [`Slabs`]'s exact cell and run geometry (same `cell_of` and
+    /// `span_of` rules as [`Allocator::holds`]). Distinct entries with the same aligned slot size
+    /// share slab runs rather than double-counting partial cells.
+    pub fn minimum_bytes(&self, arena: &Arena, pages: &[Room]) -> Option<u64> {
+        let unit = cell_of(arena.pages.as_slice(), arena.granularity, arena.bytes);
+        if unit == 0 {
+            return None;
+        }
+        let mut by_slot: BTreeMap<u64, u64> = BTreeMap::new();
+        for asked in pages {
+            let size = aligned_size(asked.bytes, asked.align);
+            if size == 0 || asked.enough == 0 {
+                continue;
+            }
+            if !unit.is_multiple_of(asked.align.max(1)) {
+                return None;
+            }
+            *by_slot.entry(size).or_insert(0) = by_slot
+                .get(&size)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(asked.enough);
+        }
+        let mut total_cells: u64 = 0;
+        for (size, enough) in by_slot {
+            let span = span_of(size, unit) as u64;
+            if span == 0 {
+                return None;
+            }
+            let slots = (span.saturating_mul(unit) / size).max(1);
+            let cells = enough.div_ceil(slots).saturating_mul(span);
+            total_cells = total_cells.saturating_add(cells);
+        }
+        Some(total_cells.saturating_mul(unit))
+    }
+
     /// Background compaction and tail evacuation driven strictly by `copy_budget` bytes (`u64::MAX`
     /// for unbounded) and the caller's authoritative per-arena `mapped` ceiling table, with zero
     /// hardcoded cell or page caps.

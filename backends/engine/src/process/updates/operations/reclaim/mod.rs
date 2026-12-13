@@ -814,9 +814,13 @@ fn reclaim_claimed_regions(
 
     let mut candidates = Vec::new();
     {
-        // The candidates' tables are read across the hosts under the structural lock, so none is
-        // read in the middle of another operation's host-by-host change.
-        let _held = binding.restructuring();
+        // Lock only the worker groups touched by `matching_regions` so reclaim passes on disjoint
+        // DP/EP GPUs inspect segment tables concurrently without blocking each other.
+        let lock_groups: Vec<storage::runtime::GroupId> = matching_regions
+            .iter()
+            .flat_map(|(_, _, groups, _, _)| groups.iter().copied())
+            .collect();
+        let _held = binding.restructuring_groups(&lock_groups);
         let (open, opened) = epoch::session(head)?;
         let retained_regions = retained_regions(&open);
         let dual_mutable = epoch::dual_mutable_regions(&open);

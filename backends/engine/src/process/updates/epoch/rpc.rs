@@ -228,11 +228,30 @@ pub(in crate::process::updates) fn ask_resizes(
     head: &StorageClient,
     binding: &WeightBinding,
 ) -> Result<(Resizing, bool)> {
+    ask_resizes_for(background, schedulers, head, binding, None)
+}
+
+/// Like [`ask_resizes`], restricted to regions and dual-arena pairs belonging to `filter_groups`
+/// when `Some` (so a per-group operation holding only `binding.restructuring_groups(groups)` never
+/// reads or mutates unrelated worker groups' dual layouts).
+pub(in crate::process::updates) fn ask_resizes_for(
+    background: &Background,
+    schedulers: &[Sender<Message>],
+    head: &StorageClient,
+    binding: &WeightBinding,
+    filter_groups: Option<&[GroupId]>,
+) -> Result<(Resizing, bool)> {
+    let matches_filter = |groups: &[GroupId]| {
+        filter_groups.is_none_or(|allowed| groups.iter().any(|group| allowed.contains(group)))
+    };
     let (mut targets, pairs, slot_regions, mut wait_before_resume) = {
         let (open, opened) = session(head)?;
         let kv = kv_regions(&open);
         let dual_mutable = dual_mutable_regions(&open);
-        let pairs = dual_pairs(&open, &opened);
+        let pairs: Vec<_> = dual_pairs(&open, &opened)
+            .into_iter()
+            .filter(|(_, _, _, groups)| matches_filter(groups))
+            .collect();
         let mut wait_before_resume = false;
         let mut slot_regions = Vec::new();
 
@@ -241,6 +260,10 @@ pub(in crate::process::updates) fn ask_resizes(
             let Ok(index) = index_of(&opened, number) else {
                 continue;
             };
+            let region_groups = groups_of(&open, index);
+            if !matches_filter(&region_groups) {
+                continue;
+            }
             let Some(stated) = open.regions.get(index) else {
                 continue;
             };

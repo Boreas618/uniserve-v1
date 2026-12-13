@@ -95,10 +95,7 @@ pub(crate) fn release(
     region: u8,
     units: u32,
 ) -> Result<(Released, u64)> {
-    // The release reads the region's table and dual layout and changes both from what it read,
-    // with no wait on running requests: it holds the structural lock throughout.
-    let mut held = binding.restructuring();
-    let (index, unsegmented, reserved, part_bytes, groups, mut table) = {
+    let (index, unsegmented, reserved, part_bytes, groups) = {
         let (open, opened) = session(head)?;
         let index = index_of(&opened, region)?;
         let stated = open
@@ -107,15 +104,20 @@ pub(crate) fn release(
             .context("the session states no such region")?;
         let unsegmented = dual_mutable_regions(&open).contains(&index);
         let groups = groups_of(&open, index);
-        let table = region_segment_table(&open, &opened, binding, index, region, &groups)?;
         (
             index,
             unsegmented,
             stated.reserved,
             stated.part_bytes,
             groups,
-            table,
         )
+    };
+    // Lock strictly the worker groups that map `region` so disjoint DP/EP replicas release shrunk
+    // tails concurrently without serializing behind one another.
+    let mut held = binding.restructuring_groups(&groups);
+    let mut table = {
+        let (open, opened) = session(head)?;
+        region_segment_table(&open, &opened, binding, index, region, &groups)?
     };
 
     let bounded_mapped = bounded_mapped_segments(&table, reserved, units);
@@ -547,6 +549,7 @@ pub(crate) fn ready_promotion(
 struct UnsharedDualRw {
     scheduler: usize,
     rw_num: u8,
+    reserved: u32,
     max_served: u32,
     part_bytes: u64,
     groups: Vec<GroupId>,
@@ -589,6 +592,7 @@ fn resize_unshared_initial(
                 unshared_dual_rw.push(UnsharedDualRw {
                     scheduler,
                     rw_num,
+                    reserved: stated.reserved,
                     max_served,
                     part_bytes: stated.part_bytes,
                     groups,
@@ -804,16 +808,23 @@ fn grow_dual_rw_regions(
             continue;
         };
         let seg_bytes = u64::from(info.seg_units).saturating_mul(region.part_bytes);
-        if info.seg_units == 0 || seg_bytes == 0 {
+        if info.seg_units == 0 || seg_bytes == 0 || region.part_bytes == 0 {
             continue;
         }
-        let cur_capacity = u64::from(info.owned).saturating_mul(seg_bytes);
+        let cur_usable_units = info
+            .owned
+            .saturating_mul(info.seg_units)
+            .saturating_sub(region.reserved);
+        let cur_capacity = u64::from(cur_usable_units).saturating_mul(region.part_bytes);
         let deficit_bytes = required.saturating_sub(cur_capacity);
         if deficit_bytes == 0 {
             continue;
         }
-        let max_segs = region.max_served / info.seg_units;
-        let needed_total = u32::try_from(required.div_ceil(seg_bytes)).unwrap_or(u32::MAX);
+        let max_segs = region.max_served.saturating_add(region.reserved) / info.seg_units;
+        let needed_units = u32::try_from(required.div_ceil(region.part_bytes)).unwrap_or(u32::MAX);
+        let needed_total = needed_units
+            .saturating_add(region.reserved)
+            .div_ceil(info.seg_units);
         let target_owned = needed_total.min(max_segs);
         if target_owned <= info.owned {
             continue;

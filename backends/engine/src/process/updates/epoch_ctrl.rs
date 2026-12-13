@@ -1084,7 +1084,7 @@ impl EpochLoop {
         let binding = Arc::clone(&engine.execution.binding);
         let switch_host = Arc::clone(&self.storage.switch_host);
         self.dispatch(FnJob::new(
-            Lane::Serial,
+            Lane::Scheduler(scheduler),
             move |background| {
                 let reclaim_active = lock(&switch_host).has_active_reclaim();
                 epoch::expand_arena(
@@ -1162,7 +1162,7 @@ impl EpochLoop {
         let schedulers = engine.inboxes();
         let binding = Arc::clone(&engine.execution.binding);
         self.dispatch(FnJob::new(
-            Lane::Serial,
+            Lane::Scheduler(scheduler),
             move |background| {
                 let answer =
                     epoch::answer_demand(background, &schedulers, &head, &binding, region, bytes);
@@ -1398,9 +1398,14 @@ impl EpochLoop {
                     proc.drained(epoch, drain_gen);
                     return;
                 }
+                let barriers = proc.jobs.scheduler_barriers();
                 proc.dispatch(FnJob::new(
                     Lane::Serial,
-                    |_| (),
+                    move |_| {
+                        for barrier in barriers {
+                            let _ = barrier.recv();
+                        }
+                    },
                     move |(), proc: &mut EpochLoop, _| proc.drained(epoch, drain_gen),
                 ));
             },
@@ -1492,9 +1497,9 @@ impl EpochLoop {
     }
 
     /// A scheduler's region `region` shrank to `units`: the segments it no longer covers are
-    /// withdrawn and released on the operations thread on every rank that maps it, the peers'
-    /// included, and the daemon is told once per host whose devices gave memory back.
-    pub(in crate::process) fn shrunk(&mut self, region: u8, units: u32) {
+    /// withdrawn and released on `Lane::Scheduler(scheduler)` on every rank that maps it, the
+    /// peers' included, and the daemon is told once per host whose devices gave memory back.
+    pub(in crate::process) fn shrunk(&mut self, scheduler: usize, region: u8, units: u32) {
         // An engine with no session head of its own holds no segment to release.
         let Some((engine, head)) = self
             .engine
@@ -1506,7 +1511,7 @@ impl EpochLoop {
         let schedulers = engine.inboxes();
         let binding = Arc::clone(&engine.execution.binding);
         self.dispatch(FnJob::new(
-            Lane::Serial,
+            Lane::Scheduler(scheduler),
             move |background| {
                 epoch::release(background, &schedulers, &head, &binding, region, units)
             },

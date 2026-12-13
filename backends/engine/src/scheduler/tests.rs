@@ -5804,6 +5804,8 @@ fn precopy_with_ten_concurrent_open_follows_never_deadlocks_hot_lane() {
         Completion::Owners { runs: runs.clone() },
     );
     sched.step();
+    // Ten assigned owners each hold 2 committed blocks plus 1 unfinalized active tail block
+    // imported at switch instant -> 30 * PAGE total.
     assert_eq!(
         demand_rx
             .try_recv()
@@ -5811,7 +5813,7 @@ fn precopy_with_ten_concurrent_open_follows_never_deadlocks_hot_lane() {
             .iter()
             .map(|(_, bytes)| bytes)
             .sum::<u64>(),
-        20 * PAGE
+        30 * PAGE
     );
 
     let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
@@ -7011,6 +7013,205 @@ fn room_positions_and_free_holds_respect_allocator_slab_fragmentation() {
     assert!(
         !sched.free_holds(0, 16, true).unwrap(),
         "free_holds must reject fragmented arena that lacks contiguous LARGE slots"
+    );
+}
+
+/// On a hybrid arena (small appended KV pages + large overwritten recurrent state),
+/// `Message::PrecopyDemand` must account for every listed owner's unseeded committed blocks,
+/// active unfinalized tail block, and overwritten live + checkpoint pages, rounded through
+/// `Slabs`'s exact cell/run geometry so an arena sized to the demand satisfies `Allocator::holds`
+/// without any switch-instant slab shortage.
+#[test]
+fn precopy_demand_sizes_hybrid_overwritten_and_slab_cells_for_switch_instant() {
+    use proto::config::DeviceKind;
+
+    const SMALL: u64 = 128 * 1024;
+    const LARGE: u64 = 2 * 1024 * 1024;
+    const OWNERS: u64 = 4;
+    const COMMITTED_PER_OWNER: u32 = 3;
+
+    let mut pool = QueuePair::create(1 << 20, 1).expect("QueuePair::create");
+    let engine = QueuePair::open(pool.duplicate().expect("QueuePair::duplicate"), true)
+        .expect("QueuePair::open");
+    let mut scratch = Vec::new();
+    while pool.next_request(&mut scratch).expect("drain init") {}
+    let group_id = GroupId(0);
+    let layout = Open {
+        oldest: runtime::VERSIONS.oldest(),
+        newest: Some(runtime::VERSIONS.newest()),
+        epoch: 1,
+        trial: false,
+        regions: vec![
+            Region {
+                name: "kv".to_owned(),
+                tier: Medium::Device,
+                space: "kv".to_owned(),
+                unit_bytes: 2 * LARGE,
+                part_bytes: 2 * LARGE,
+                reserved: 0,
+                units: 16,
+                limit: 16,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            Region {
+                name: "slots".to_owned(),
+                tier: Medium::Device,
+                space: "slots".to_owned(),
+                unit_bytes: 256,
+                part_bytes: 256,
+                reserved: 0,
+                units: 8,
+                limit: 8,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+        ],
+        classes: vec![
+            Class {
+                units: 1,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: Some(Context::Appended { positions: 16 }),
+                pages: vec![(SMALL, SMALL)],
+            },
+            Class {
+                units: 1,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: Some(Context::Overwritten),
+                pages: vec![(LARGE, LARGE)],
+            },
+            Class {
+                units: 0,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: None,
+                pages: Vec::new(),
+            },
+        ],
+        trajectory: 1,
+        groups: vec![Group {
+            id: group_id,
+            memory: "memory".to_owned(),
+            slots: 8,
+            regions: vec![vec![0], vec![0], Vec::new()],
+            receives: Vec::new(),
+            parts: Vec::new(),
+        }],
+        schedulers: vec![vec![group_id]],
+    };
+    let opened = Opened {
+        regions: vec![(0, 16), (1, 8)],
+        segments: vec![Segments::default(), Segments::default()],
+        limits: vec![16, 8],
+        registers: vec![Registers { completed: vec![0] }],
+        session: 1,
+        version: Some(runtime::VERSIONS.newest()),
+        transports: Vec::new(),
+    };
+    let mut cap = capacity();
+    cap.call_window = 0;
+    cap.kv_cache = Some(proto::config::KvCacheConfig {
+        block_size: std::num::NonZeroU32::new(16),
+        host_tier: false,
+        ..Default::default()
+    });
+    cap.cache_groups = vec![
+        (hlse_core::contexts::ContextDecl::append(), 16),
+        (hlse_core::contexts::ContextDecl::overwrite(), 1),
+    ];
+    cap.functions.insert("prefill".to_owned(), 16);
+    cap.functions.insert("decode".to_owned(), 16);
+    cap.buckets = CapturedShapes::from(vec![
+        Shape::prefill(16, 64, StepMode::PREFILL_GREEDY),
+        Shape::decode(16, false),
+    ]);
+    let group_cfg = proto::config::WorkerGroupConfig::data_parallel(
+        &["localhost".to_owned()],
+        DeviceKind::Cpu,
+        1,
+        1,
+        1,
+        BTreeMap::new(),
+    )
+    .remove(0);
+    let (out_tx, _out_rx) = crossbeam_channel::unbounded();
+    let mut sched = Scheduler::new(
+        proto::config::SchedulerConfig::default(),
+        proto::request::GenerationLimits {
+            features: proto::request::GenerationFeatures::UNDERSTANDING,
+            ..Default::default()
+        },
+        &layout,
+        &opened,
+        0,
+        engine,
+        vec![(group_cfg, cap)],
+        built_in(),
+        Box::new(RecordingExecutor::default()),
+        out_tx,
+        Arc::new(Generations::new(1, 1)),
+        tuned(),
+    )
+    .expect("scheduler builds");
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+    let _ = drain_requests(&mut pool);
+
+    let runs: Vec<(u32, OwnerId, u8, u32, u32)> = (1..=OWNERS)
+        .map(|owner| (3u32, OwnerId(owner), 0u8, 0u32, COMMITTED_PER_OWNER))
+        .collect();
+    let (demand_tx, demand_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::PrecopyDemand(demand_tx));
+    sched.step();
+    let listing = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(id, req)| matches!(req, Request::Owners).then_some(id))
+        .expect("PrecopyDemand must list predecessor owners");
+    push_completion(&mut pool, listing, Completion::Owners { runs });
+    sched.step();
+
+    let demanded: u64 = demand_rx
+        .try_recv()
+        .expect("PrecopyDemand replied")
+        .iter()
+        .map(|(_, bytes)| *bytes)
+        .sum();
+
+    // 4 owners * (3 committed + 1 active tail) = 16 SMALL pages (1 cell = 2 MiB)
+    // + 4 owners * (1 live + 1 checkpoint) = 8 LARGE pages (8 cells = 16 MiB)
+    // -> 9 whole 2 MiB cells = 18 MiB (raw bytes = 2 MiB + 16 MiB = 18 MiB).
+    let expected = 9 * LARGE;
+    assert_eq!(
+        demanded, expected,
+        "PrecopyDemand must cover committed + tail + overwritten live+checkpoint rounded to whole \
+         Slabs cells"
+    );
+
+    let rooms = vec![
+        hlse::allocator::Room {
+            arena: 0,
+            bytes: SMALL,
+            align: SMALL,
+            enough: OWNERS * u64::from(COMMITTED_PER_OWNER + 1),
+        },
+        hlse::allocator::Room {
+            arena: 0,
+            bytes: LARGE,
+            align: LARGE,
+            enough: OWNERS * 2,
+        },
+    ];
+    assert!(
+        sched
+            .allocator
+            .holds(&[(0, demanded)], &rooms)
+            .expect("holds succeeds"),
+        "arena sized to PrecopyDemand ({demanded} bytes) must hold all switch-instant pages in \
+         Slabs without shortage"
     );
 }
 

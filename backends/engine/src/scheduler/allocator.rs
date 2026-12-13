@@ -949,6 +949,18 @@ impl Allocator {
         out.into_iter().collect()
     }
 
+    /// Minimum byte capacity `arena` needs to place every `(bytes, align, count)` entry
+    /// simultaneously under the native slab allocator's exact cell/run geometry (falling back to
+    /// the raw byte sum for custom allocators or unregistered arenas).
+    pub(in crate::scheduler) fn minimum_bytes(&self, arena: u32, pages: &[(u64, u64, u64)]) -> u64 {
+        let Some(idx) = self.lookup_instance(arena) else {
+            return pages.iter().fold(0u64, |acc, &(bytes, _, count)| {
+                acc.saturating_add(bytes.saturating_mul(count))
+            });
+        };
+        self.instances[idx].minimum_bytes(arena, pages)
+    }
+
     /// Whether the arenas `reach` names (`(arena, bytes)`), each holding no page and of those
     /// bytes, place together every page of `pages` ([`Allocator::holds`]), asked of the
     /// allocator instance of each arena for the pages of its arenas. An arena of `pages` that
@@ -2135,6 +2147,35 @@ impl LedgerAllocator {
             }
             Backend::Custom(_) => None,
         }
+    }
+
+    /// Minimum byte capacity `arena` needs to place every `(bytes, align, count)` entry
+    /// simultaneously under the native slab allocator's exact cell/run geometry (falling back to
+    /// the raw byte sum for custom allocators or unregistered arenas).
+    fn minimum_bytes(&self, arena: u32, pages: &[(u64, u64, u64)]) -> u64 {
+        let raw = pages.iter().fold(0u64, |acc, &(bytes, _, count)| {
+            acc.saturating_add(bytes.saturating_mul(count))
+        });
+        if raw == 0 {
+            return 0;
+        }
+        let Backend::Native(slabs) = &self.backend else {
+            return raw;
+        };
+        let Some(known) = self.arenas.iter().find(|known| known.index == arena) else {
+            return raw;
+        };
+        let rooms: Vec<Room> = pages
+            .iter()
+            .filter(|&&(_, _, count)| count > 0)
+            .map(|&(bytes, align, enough)| Room {
+                arena,
+                bytes,
+                align: align.max(1),
+                enough,
+            })
+            .collect();
+        slabs.minimum_bytes(known, &rooms).unwrap_or(raw).max(raw)
     }
 
     fn set_fuel(&mut self, fuel: u64) {

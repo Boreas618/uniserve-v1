@@ -456,11 +456,6 @@ pub(crate) fn expand_arena(
     reclaim_active: bool,
     request: ExpandRequest,
 ) -> Result<()> {
-    // The expansion reads the pair's layouts and moves segments across the frontier from what it
-    // read. A read-only donor shrink (`TailWait::Compact`) waits across scheduler steps while
-    // below-bound evictions and tail compaction run, so it drops the structural lock for that
-    // wait and re-validates the layout before migrating.
-    let mut held = binding.restructuring();
     let ExpandRequest {
         target,
         donor,
@@ -504,6 +499,11 @@ pub(crate) fn expand_arena(
         cancel_local(None, false);
         return Ok(());
     };
+    // Lock strictly the worker groups of this dual-arena pair so disjoint DP/EP groups expand in
+    // parallel without blocking behind another group's Storage Server allocation or donor compact.
+    // A read-only donor shrink (`TailWait::Compact`) drops this structural lock for the scheduler
+    // wait and re-validates the layout before migrating.
+    let mut held = binding.restructuring_groups(&groups);
     let granted_ro_usable = |head: &StorageClient, ro_index: usize| -> Result<u32> {
         let (open, opened) = session(head)?;
         let reserved = open.regions.get(ro_index).map_or(0, |r| r.reserved);
