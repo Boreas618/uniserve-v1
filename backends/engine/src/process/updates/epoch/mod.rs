@@ -34,7 +34,7 @@ mod rpc;
 pub(super) use dual_arena::dual_pair_sessions;
 pub(crate) use dual_arena::{
     ExpandRequest, dual_mutable_regions, expand_arena, region_segment_table,
-    release_parked_dual_segments,
+    release_overflow_dual_rw, release_parked_dual_segments,
 };
 pub(super) use dual_arena::{
     PeerReturnOptions, PeerReturnTarget, PeerTailReturn, TailWait, return_peer_borrowed_tail,

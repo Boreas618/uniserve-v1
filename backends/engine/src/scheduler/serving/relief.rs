@@ -907,11 +907,9 @@ impl Scheduler {
             if let Some((rw, ro)) = self.dual_pair(arena)
                 && arena == rw
             {
-                let free_pool = self.free_pool_bytes(rw, ro)?;
-                let can_grow_private = self.can_grow_mutable_under_shared_ro(rw)?;
                 let (ro_held, ro_size) = self.allocator.usage(ro);
                 let ro_reclaimable = ro_size.saturating_sub(ro_held).saturating_add(unheld_bytes);
-                if free_pool > 0 || (ro_size > 0 && ro_reclaimable > 0) || can_grow_private {
+                if self.can_grow_dual_mutable(rw, ro, ro_size > 0 && ro_reclaimable > 0)? {
                     self.expand_arena(rw, bytes);
                 }
             }
@@ -1059,7 +1057,12 @@ impl Scheduler {
             if let Some((rw, ro)) = dual {
                 let (ro_held, ro_size) = self.allocator.usage(ro);
                 let free_pool = self.free_pool_bytes(rw, ro)?;
-                if free_pool > 0 || (self.arenas.expand.is_expanding(rw) && ro_size > ro_held) {
+                if free_pool > 0
+                    || (shortage_role == ArenaRole::Mutable
+                        && (self.arenas.region_sessions(ro) > 1
+                            || self.can_grow_mutable_under_shared_ro(rw)?))
+                    || (self.arenas.expand.is_expanding(rw) && ro_size > ro_held)
+                {
                     continue;
                 }
             }

@@ -944,9 +944,11 @@ impl Serving {
     }
 
     /// Whether arena expansion (`Output::ExpandArena`) is permitted: strictly forbidden while a
-    /// drain is active (`NoExpandDuringDrain`).
+    /// lending or deadline drain is active (`NoExpandDuringDrain`), and permitted during a
+    /// complete drain (`!lend && deadline.is_none()`) whose already-admitted requests must run to
+    /// completion without publishing to a successor-leased shared `kv_ro`.
     pub fn allows_arena_expansion(&self) -> bool {
-        !self.cordoned
+        !(self.cordoned && (self.lend || self.deadline.is_some()))
     }
 
     /// Requests currently selected by the rolling-wave lending drain.

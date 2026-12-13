@@ -2504,14 +2504,18 @@ impl Scheduler {
                             if arena == ro {
                                 self.relieve_immutable_publish(ro, &unplaced);
                             } else {
-                                let free_pool = match self.free_pool_bytes(rw, ro) {
-                                    Ok(bytes) => bytes,
+                                let can_grow = match self.can_grow_dual_mutable(
+                                    rw,
+                                    ro,
+                                    self.allocator.bytes(ro) > 0,
+                                ) {
+                                    Ok(v) => v,
                                     Err(error) => {
                                         self.fail(error);
                                         return;
                                     }
                                 };
-                                if free_pool > 0 || self.allocator.bytes(ro) > 0 {
+                                if can_grow {
                                     self.expand_arena(rw, missing_bytes);
                                 }
                             }

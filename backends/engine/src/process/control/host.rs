@@ -362,8 +362,21 @@ impl PrefixCompatibility {
         }
     }
 
+    /// Whether two epochs share identical model weights and KV storage element types, so KV
+    /// blocks produced by one epoch remain numerically valid in the other (independent of whether
+    /// prefix caching is enabled).
+    pub(crate) fn kv_compatible(&self, other: &Self) -> bool {
+        self.model == other.model
+            && self.base == other.base
+            && self.lora_path == other.lora_path
+            && self.locks == other.locks
+            && self.dtype == other.dtype
+            && self.kv_dtype == other.kv_dtype
+            && self.kv_dtypes == other.kv_dtypes
+    }
+
     pub(crate) fn compatible(&self, other: &Self) -> bool {
-        self.prefix_caching && other.prefix_caching && self == other
+        self.prefix_caching && other.prefix_caching && self.kv_compatible(other)
     }
 }
 
@@ -691,6 +704,34 @@ impl ActiveEpochs {
                 (pred_epoch, schedulers)
             })
             .collect()
+    }
+
+    /// Whether running-request KV pre-copy (`precopy_beside`) is numerically valid against the
+    /// live in-process predecessor epochs of `target_key`'s deployment.
+    ///
+    /// Returns `true` if no in-process predecessor epoch exists for this deployment (e.g. a
+    /// cross-process predecessor whose compatibility is decided by the buffer pool's weight-rooted
+    /// block keys) or if at least one live in-process predecessor satisfies
+    /// [`PrefixCompatibility::kv_compatible`]. Returns `false` when live in-process predecessor(s)
+    /// exist for the deployment and none match on weights and KV storage element types (such as a
+    /// model-file update loading different weights).
+    pub(crate) fn predecessor_kv_compatible(&self, target_key: &EpochKey) -> bool {
+        let guard = lock(&self.entries);
+        let Some(target) = guard.get(target_key) else {
+            return true;
+        };
+        let (target_deployment, target_epoch, _) = target_key;
+        let mut saw_predecessor = false;
+        for ((deployment, pred_epoch, _), entry) in &*guard {
+            if deployment != target_deployment || *pred_epoch == *target_epoch {
+                continue;
+            }
+            saw_predecessor = true;
+            if target.compatibility.kv_compatible(&entry.compatibility) {
+                return true;
+            }
+        }
+        !saw_predecessor
     }
 }
 
@@ -1052,6 +1093,18 @@ pub(crate) fn compatible_predecessor_schedulers()
             return Vec::new();
         };
         active.compatible_predecessors(key)
+    })
+}
+
+/// Whether live in-process predecessor epochs for the calling epoch's deployment have compatible
+/// model weights and KV storage element types for running-request pre-copy (`precopy_beside`).
+pub(crate) fn predecessor_kv_compatible() -> bool {
+    CURRENT_CONTEXT.with(|cell| {
+        let ctx = cell.borrow();
+        let (Some(active), Some(key)) = (&ctx.active_epochs, &ctx.epoch_key) else {
+            return true;
+        };
+        active.predecessor_kv_compatible(key)
     })
 }
 
@@ -3327,5 +3380,42 @@ mod tests {
                 "unexpected error: {err:#}"
             );
         }
+    }
+
+    #[test]
+    fn active_epochs_predecessor_kv_compatible_rejects_different_weights() {
+        let active = ActiveEpochs::default();
+
+        let mut cfg_a = test_launch(1, 1).engine_config;
+        cfg_a.model.model = "/models/qwen3-base".to_owned();
+        cfg_a.kv_cache.prefix_caching = false;
+        let compat_a = PrefixCompatibility::of(&cfg_a);
+
+        // No predecessor registered yet -> `true` (allows cross-process / initial start).
+        let target_only = ("dep-kv".to_owned(), 1, 1);
+        active.register(target_only.clone(), compat_a.clone());
+        assert!(active.predecessor_kv_compatible(&target_only));
+
+        // Epoch 2 with different model weights -> `false` (skip incompatible `precopy_beside`).
+        let mut cfg_b = cfg_a.clone();
+        cfg_b.model.model = "/models/qwen3-rl-iter335".to_owned();
+        let target_diff_weights = ("dep-kv".to_owned(), 2, 2);
+        active.register(target_diff_weights.clone(), PrefixCompatibility::of(&cfg_b));
+        assert!(!active.predecessor_kv_compatible(&target_diff_weights));
+
+        // Epoch 3 with same weights as Epoch 1 (even with `prefix_caching == false`) -> `true`.
+        let target_same_weights = ("dep-kv".to_owned(), 3, 3);
+        active.register(target_same_weights.clone(), compat_a);
+        assert!(active.predecessor_kv_compatible(&target_same_weights));
+
+        // Different KV dtype -> `false` against predecessors with default KV dtype.
+        let mut cfg_fp8 = cfg_a.clone();
+        cfg_fp8.kv_cache.dtype = Some(proto::request::PrefixCacheDtype::Float8E4m3Fn);
+        let target_diff_kv_dtype = ("dep-kv".to_owned(), 4, 4);
+        active.register(
+            target_diff_kv_dtype.clone(),
+            PrefixCompatibility::of(&cfg_fp8),
+        );
+        assert!(!active.predecessor_kv_compatible(&target_diff_kv_dtype));
     }
 }
