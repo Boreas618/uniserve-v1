@@ -66,12 +66,12 @@ struct RawEncoder {
 }
 
 /// The parameters of an FFmpeg encoder passed into the shim: `(name, options, threads, bit_rate)`.
-pub(crate) type EncoderSpec = (&'static CStr, &'static CStr, u32, u32);
+pub(crate) type EncoderConfig = (&'static CStr, &'static CStr, u32, u32);
 
 impl RawEncoder {
     /// The shim's view of an encoder's static parameters; its strings are static,
     /// so the view stays valid for any call.
-    fn new((name, options, threads, bit_rate): EncoderSpec) -> Self {
+    fn new((name, options, threads, bit_rate): EncoderConfig) -> Self {
         Self {
             name: name.as_ptr(),
             options: options.as_ptr(),
@@ -386,7 +386,7 @@ impl<T> Drop for ShimBuffer<T> {
 }
 
 /// Verifies that the FFmpeg runtime provides and opens both encoders.
-pub(crate) fn require_codecs(video: EncoderSpec, audio: EncoderSpec) -> Result<()> {
+pub(crate) fn require_codecs(video: EncoderConfig, audio: EncoderConfig) -> Result<()> {
     let (video, audio) = (RawEncoder::new(video), RawEncoder::new(audio));
     // SAFETY: both descriptions point at static strings that outlive the call.
     check(unsafe { usv_require_codecs(&video, &audio) })
@@ -394,7 +394,7 @@ pub(crate) fn require_codecs(video: EncoderSpec, audio: EncoderSpec) -> Result<(
 
 /// Encodes `frames` RGB24 frames into a self-contained MP4 with `encoder`.
 pub(crate) fn encode_video_unit(
-    encoder: EncoderSpec,
+    encoder: EncoderConfig,
     rgb24: &[u8],
     frames: u32,
     height: u32,
@@ -442,7 +442,7 @@ pub(crate) fn encode_video_unit(
 /// Encodes interleaved stereo int16 samples into a self-contained MP4 with
 /// `encoder`.
 pub(crate) fn encode_audio_track(
-    encoder: EncoderSpec,
+    encoder: EncoderConfig,
     pcm: &[i16],
     samples: u32,
     rate: u32,
@@ -796,7 +796,7 @@ pub(crate) fn decode_video(
 mod tests {
     use super::*;
 
-    const DUMMY_ENCODER: EncoderSpec = (c"libx264", c"", 1, 1_000_000);
+    const DUMMY_ENCODER: EncoderConfig = (c"libx264", c"", 1, 1_000_000);
 
     #[test]
     fn encode_video_unit_rejects_short_buffer_and_overflow_before_c() {

@@ -10,7 +10,7 @@ use layers::vision::{ENCODE, ImageRules, VisionConfig, VisionTower, place};
 use crate::attention::AttentionCoords;
 use crate::config::Config;
 use crate::layer::DecoderLayer;
-use crate::mtp::{Drafting, Mtp};
+use crate::mtp::{Mtp, SharedDrafter};
 
 /// What one request keeps on the device.
 pub struct Qwen36State {
@@ -277,7 +277,7 @@ impl Model for Qwen36 {
             .as_mut()
             .ok_or_else(|| Error::new("MTP drafter enabled without lent `mtp` context"))?;
 
-        let drafter = Drafting {
+        let drafter = SharedDrafter {
             mtp,
             embedding: &self.embed_tokens,
             head: &self.lm_head,

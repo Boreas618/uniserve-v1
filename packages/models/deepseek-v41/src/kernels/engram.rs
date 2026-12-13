@@ -26,11 +26,11 @@ const ENGRAM_OVERLAP_SM100: Source = Source::Cuda {
 
 /// Dedicated zero-filled symmetric buffer holding the 2-stage tagged Engram WKV mailbox and
 /// per-layer device epoch counters.
-const ENGRAM_MAILBOX: &str = "deepseek-v41/engram_mailbox";
+const ENGRAM_MAILBOX: &str = "deepseek-v41/engram_buffer";
 
 /// Reserves the symmetric Engram mailbox on `axis` when Blackwell `sm_100+` symmetric memory over
 /// `2`, `4`, or `8` tensor-parallel ranks is available.
-pub(crate) fn engram_mailbox(
+pub(crate) fn engram_buffer(
     axis: Axis,
     num_layers: usize,
     wkv_out: usize,
@@ -154,7 +154,7 @@ fn no_hash_operands<'a>() -> impl Iterator<Item = Arg<'a>> {
 }
 
 /// Arguments for [`start_engram_wkv_publish`] and [`launch_engram_wkv_publish`] (`op = 1`).
-pub struct EngramWkvPublishArgs<'a> {
+pub struct EngramStoreArgs<'a> {
     pub lookup_all: &'a Tensor,
     pub lookup_row_offset: usize,
     pub tokens: usize,
@@ -168,7 +168,7 @@ pub struct EngramWkvPublishArgs<'a> {
     pub layer_slot: usize,
 }
 
-fn pack_wkv_publish_args<'a>(a: EngramWkvPublishArgs<'a>) -> Vec<Arg<'a>> {
+fn pack_wkv_publish_args<'a>(a: EngramStoreArgs<'a>) -> Vec<Arg<'a>> {
     let quarter_cols = a.w_quarter.len();
     let depth = a.w_quarter.width();
     let region_bytes = a.mailbox.unicast.len();
@@ -222,7 +222,7 @@ fn pack_wkv_publish_args<'a>(a: EngramWkvPublishArgs<'a>) -> Vec<Arg<'a>> {
 /// collective of the tensor axis ([`collective::start`]), so it runs exactly where the collect
 /// runs: in forwards every rank runs. A publish run where the collect is not would leave its
 /// quarter under a tag a later collect of the same epoch accepts.
-pub fn start_engram_wkv_publish<'a>(a: EngramWkvPublishArgs<'a>) -> Result<Started<'a>> {
+pub fn start_engram_wkv_publish<'a>(a: EngramStoreArgs<'a>) -> Result<Started<'a>> {
     let module = compute::module(ENGRAM_OVERLAP_SM100, &[])?;
     let args = pack_wkv_publish_args(a);
     collective::start(Axis::Tensor, &module, Grid::linear(1), args)
@@ -231,7 +231,7 @@ pub fn start_engram_wkv_publish<'a>(a: EngramWkvPublishArgs<'a>) -> Result<Start
 /// Launches `quant + zero-TMEM wkv_quarter + NVSwitch tagged mailbox publish` (`op = 1`) inline
 /// on the main stream (for mid-size batches where side-stream overlap would contend with MoE),
 /// as a collective of the tensor axis like [`start_engram_wkv_publish`].
-pub fn launch_engram_wkv_publish(a: EngramWkvPublishArgs<'_>) -> Result<()> {
+pub fn launch_engram_wkv_publish(a: EngramStoreArgs<'_>) -> Result<()> {
     let module = compute::module(ENGRAM_OVERLAP_SM100, &[])?;
     let mut args = pack_wkv_publish_args(a);
     collective::launch(Axis::Tensor, &module, Grid::linear(1), &mut args)

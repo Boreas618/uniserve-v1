@@ -19,7 +19,7 @@
 
 use std::cell::OnceCell;
 
-use hlse::checkpoint::Selection;
+use hlse::checkpoint::AxisRuns;
 use hlse::compute::Started;
 use hlse::model::Proposal;
 use hlse::progress::{Acceptance, Rule};
@@ -30,9 +30,9 @@ use layers::prelude::*;
 
 use crate::attention::{MARK, PLANE_FIELDS, Rope, WIN_STRIDE_BF16};
 use crate::config::{AttentionConfig, Config};
-use crate::hyper::{Connection, NormQuant, Partial, Spread, Streams, lamport_reduce_argmax};
+use crate::hyper::{Connection, HcMixes, NormQuant, Partial, Streams, lamport_reduce_argmax};
 use crate::kernels::{
-    DsparkAttend, DsparkAttendArgs, DsparkAttendInvQuant, DsparkAttendInvQuantArgs,
+    DsparkAttend, DsparkAttendArgs, DsparkAttentionQuant, DsparkAttentionQuantArgs,
     DsparkBuildBlock, DsparkBuildBlockArgs, DsparkPackProposal3, DsparkPackProposal3Args,
     DsparkPrepareEntries, DsparkPrepareEntriesArgs, DsparkWriteContextAll,
     DsparkWriteContextAllArgs, RopeHeads, RopeHeadsArgs, RopeHeadsInvQuant, RopeHeadsInvQuantArgs,
@@ -99,7 +99,7 @@ impl DraftAttention {
         let fp8 = weights.with_dtype(DType::Fp8);
         let scales = weights.with_dtype(DType::E8m0);
 
-        let whole: Selection<'_> = &[];
+        let whole: AxisRuns<'_> = &[];
         let wq_kv_weight = Weights::concat(
             &[q_lora_rank + dim, hidden],
             &[
@@ -222,7 +222,7 @@ impl DraftAttention {
         if heads.is_multiple_of(16) && dim == 512 && DRAFT_TOKENS <= 64 {
             // `dspark_attend_inv_quant_sm100` fuses forward partial Q-RoPE into its Q load,
             // eliminating standalone `RopeHeads` launches across all 3 DSpark stages.
-            call::<DsparkAttendInvQuant>(DsparkAttendInvQuantArgs {
+            call::<DsparkAttentionQuant>(DsparkAttentionQuantArgs {
                 query: &query,
                 block_k_codes: &block_k_codes,
                 block_k_scales: &block_k_scales,
@@ -316,7 +316,7 @@ enum DraftTail<'a> {
 /// What a draft block hands the next: the streams, their spread and the next block's normalized
 /// input (boxed, as `BlockOut`), or the final normalized rows.
 enum DraftOut {
-    Streams(Box<(Tensor, Spread, NormQuant)>),
+    Streams(Box<(Tensor, HcMixes, NormQuant)>),
     Normalized(Tensor),
 }
 
@@ -348,7 +348,7 @@ impl DraftBlock {
     fn forward(
         &self,
         h: Tensor,
-        pre: (Option<Spread>, Option<NormQuant>),
+        pre: (Option<HcMixes>, Option<NormQuant>),
         tail: DraftTail<'_>,
         streams: &Streams,
         step: &DraftStep<'_>,

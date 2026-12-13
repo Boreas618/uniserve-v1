@@ -213,6 +213,20 @@ impl BufferPool {
         self.outbox.asked.pop_front()
     }
 
+    /// The next control response produced by [`Machine::take`], in order.
+    pub fn next_response(&mut self) -> Option<Output>
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            keeps_held(*old(self), *final(self)),
+            final(self).now_spec() == old(self).now_spec(),
+            final(self).num_regions_spec() == old(self).num_regions_spec(),
+            final(self).spec_view() == old(self).spec_view(),
+    {
+        self.outbox.responses_out.pop_front()
+    }
+
     // -------------------------------------------------------------------------
     // Core request dispatch & shared query helpers
     // -------------------------------------------------------------------------

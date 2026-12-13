@@ -18,7 +18,7 @@
 //! measured step time, as the last `pick` read them; until one is measured, the estimate is zero
 //! and the wait alone counts.
 //!
-//! By default [`Deadline`] wraps [`Arrival`], and [`Deadline::wrapping`] wraps any inner
+//! By default [`Deadline`] wraps [`Fcfs`], and [`Deadline::wrapping`] wraps any inner
 //! [`Schedule`]; it also implements [`SchedClass`] so it composes statically with any other
 //! scheduling class via [`crate::Compose`].
 
@@ -30,13 +30,13 @@ use hlse::request::Request;
 use hlse::schedule::{self, Batch, Block, Budget, Group, Schedule, Shortage, Victim};
 use hlse::time::{Duration, Instant};
 
-use crate::arrival::Arrival;
+use crate::arrival::Fcfs;
 use crate::class::SchedClass;
 
-/// Wraps an inner schedule `S` (defaulting to [`Arrival`]), rejecting waiting requests past their
+/// Wraps an inner schedule `S` (defaulting to [`Fcfs`]), rejecting waiting requests past their
 /// priority's prefill deadline.
 #[derive(Debug, Default)]
-pub struct Deadline<S = Arrival> {
+pub struct Deadline<S = Fcfs> {
     inner: S,
     /// By priority, the most time from a request's arrival to the end of its prefill.
     deadlines: BTreeMap<i32, Duration>,
@@ -45,11 +45,11 @@ pub struct Deadline<S = Arrival> {
     prefill: Vec<(u32, u64)>,
 }
 
-impl Deadline<Arrival> {
+impl Deadline<Fcfs> {
     /// The schedule that holds a request of each priority of `deadlines` to its deadline over
-    /// [`Arrival`].
+    /// [`Fcfs`].
     pub fn new(deadlines: impl IntoIterator<Item = (i32, Duration)>) -> Self {
-        Self::wrapping(Arrival::default(), deadlines)
+        Self::wrapping(Fcfs::default(), deadlines)
     }
 }
 

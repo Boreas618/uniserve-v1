@@ -10,6 +10,10 @@ use std::time::{Duration, Instant};
 
 use hlse_core::Machine;
 use hlse_core::machine::Backend;
+use hlse_core::pool_gate::{
+    InFlightRecord, PoolGate, PoolGateInput, PoolGateOutput, QueueLane, QueueRestore,
+};
+use hlse_core::region_book::{RegionBook, RegionBookInput, RegionBookOutput};
 use serde::{Deserialize, Serialize};
 use storage::protocol::{BufferPoolListing, ErrorKind, Key, Lent, RetainedWeights, Segment};
 use storage::queue::Lane;
@@ -195,34 +199,20 @@ pub(super) struct Deployment {
     queues: BTreeMap<QueueId, Queue>,
     /// The number the next session takes; numbers are never reused.
     next: ClientId,
-    /// The questions and moves the pool asked its queue pairs' allocators and no reply consumed.
+    /// Verified state machine owning per-queue dual-lane R1 monotonicity, internal `pool_id`
+    /// translation, `deferred_hot` FIFO gating, and live/lease-displaced allocator question
+    /// tracking.
+    gate: PoolGate,
+    /// Pure data-plane map of uncloneable question and move tokens held for this pool.
     outstanding: Outstanding,
     /// The values the pool's ledgers refused of the allocators, and the replies that named
     /// nothing held (`hlse_allocator_refusals_total`).
     refused: u64,
     /// What the pool's inputs cost the thread since the account last reported.
     ledger: Ledger,
-    /// The host regions asked to retire whose blocks were still held, by name: each is reported
-    /// once the pool states it retired, or forgotten once a session names it again
-    /// ([`Pools::retire_region`]).
-    retiring: BTreeSet<String>,
-    /// Each table can have one occupied tail waiting for its units to return. Keep the segment identity so a replacement tail is never mistaken for it.
-    blocked_tails: BTreeMap<String, Segment>,
-    /// Live unit count of each active host-tier region by name, updated on `open` / `attach_host`
-    /// and cleared once the host region retires so `Request::Segments` reports the region's live
-    /// active units without requiring a redundant `AttachHost` RPC.
-    host_units: BTreeMap<String, u32>,
-    /// The epoch whose head granted each entry of the pool's tables, by the region it was granted
-    /// through and the entry's segment. A segment's name is the epoch that numbered it, which
-    /// need not be the epoch that granted it: an epoch grants again, under its predecessor's
-    /// names, the segments the predecessor gave back. An entry with no granter here was granted
-    /// by no live epoch.
-    granted: BTreeMap<(String, Segment), u64>,
-    /// The entries, by the region they were granted through and their segment, whose storage
-    /// this host's ledger held for the granting epoch at the grant: the entries this host can
-    /// judge unheld once that storage is gone. A grant for ranks on other hosts alone names
-    /// storage only their ledgers hold.
-    seen: BTreeSet<(String, Segment)>,
+    /// Verified state machine owning host-region retirement, occupied tail segments, and segment
+    /// granter/`seen` ownership for orphan reclamation.
+    regions: RegionBook,
     /// Configured sub-step time budget (`ServerSettings::transfer_chunk()`) bounding each turn's
     /// maintenance and hot-flood slice so the buffer-pool thread yields cleanly to main-loop RPCs
     /// and online traffic without hardcoded entry-count caps.
@@ -350,26 +340,7 @@ impl Ledger {
     }
 }
 
-/// Live per-request wire translation entry for one request admitted into [`BufferPool`].
-#[derive(Clone, Copy, Debug)]
-struct InFlight {
-    /// Lane on which the engine submitted this request; every completion for this request returns
-    /// on the same lane so single-lane and dual-lane callers observe symmetric lane routing.
-    lane: Lane,
-    /// Original wire `RequestId` submitted by the engine.
-    engine_id: RequestId,
-    /// Remaining completions expected for this `pool_id` (`items.len()` for non-empty
-    /// `Request::Grow`, `1` for every other request).
-    remaining: usize,
-    /// Wire copy `RequestId` being finalized by `Request::Finish`; removed from
-    /// [`Queue::active_copies`] only once the finish completes without refusal.
-    finish_copy: Option<u64>,
-    /// Whether this in-flight request is a `Request::SetTarget` whose bounded shrink convergence
-    /// has not yet emitted its terminal `Completion::Resized` / `Completion::Refused`.
-    set_target: bool,
-}
-
-/// Serialized [`InFlight`] record persisted in [`QueueState`] across two-process handovers.
+/// Serialized [`InFlightRecord`] persisted in [`QueueState`] across two-process handovers.
 #[derive(Serialize, Deserialize)]
 struct InFlightState {
     pool_id: u64,
@@ -381,7 +352,9 @@ struct InFlightState {
     set_target: bool,
 }
 
-/// The buffer pool's end of one scheduler's v4 dual-lane queue pair.
+/// Pure data-plane state for one scheduler's v4 dual-lane queue pair (rings, signals, encoded
+/// pending completions, ring health, and negotiated interface version). All protocol-advancing
+/// gating, ordering, and ID-translation state lives in [`Deployment::gate`].
 struct Queue {
     pair: QueuePair,
     /// What the engine had published to this end when the last turn looked
@@ -399,32 +372,6 @@ struct Queue {
     /// The version of the buffer pool's runtime interface the queue pair's session agreed on:
     /// every record written to it is of that version ([`Carry::carry`]).
     version: u32,
-    /// Highest wire `RequestId` accepted per lane (`[Hot, Cold]`), enforcing R1 strict
-    /// monotonicity per lane even when `Lane::Hot` preempts an earlier-numbered `Lane::Cold`
-    /// request.
-    last_engine_id: [u64; 2],
-    /// Next strictly monotonic internal `RequestId` fed into [`BufferPool`] for this queue pair so
-    /// hot-over-cold reordering never triggers false R1 refusals inside `BufferPool::numbered`.
-    next_pool_id: u64,
-    /// Active requests translated from wire `(lane, engine_id)` to internal `pool_id`, decremented
-    /// per completion and removed once all expected completions (or a refusal) leave
-    /// [`Carry::carry`].
-    in_flight: BTreeMap<u64, InFlight>,
-    /// Live `Completion::Copy` wire-id -> pool-id mapping so a subsequent `Request::Finish { copy }`
-    /// translates back to the internal `pool_id` that [`BufferPool`] tracks. Retained across
-    /// refused `Finish` attempts so retries succeed, and removed once `Finish` settles.
-    active_copies: BTreeMap<u64, u64>,
-    /// `Lane::Hot` non-reply requests already popped from `HotSub` (so a subsequent
-    /// `Request::Reply` / `Request::Moved` is never head-of-line blocked) and held in strict wire
-    /// FIFO order behind one of three leading requests: a `Request::SetTarget` whose target arena
-    /// currently has an open allocator upcall in [`Outstanding`], an admitted shrinking
-    /// `Request::SetTarget` currently converging in [`BufferPool`] maintenance, or a
-    /// `Request::Import`, which the turn hands the pool only once no queue pair has an online
-    /// request to take ([`Phase::Import`]). Each request receives its monotonic internal
-    /// `pool_id` only when admitted into [`BufferPool`], preserving R1 monotonicity,
-    /// `ResizeBeforeUpcall`, and the queue pair's own wire order: no request of a queue pair
-    /// overtakes the `SetTarget` or the `Import` it was submitted behind.
-    deferred_hot: VecDeque<(RequestId, Request)>,
 }
 
 impl Queue {
@@ -433,50 +380,6 @@ impl Queue {
             Lane::Hot => self.pending_hot.push_back(record),
             Lane::Cold => self.pending_cold.push_back(record),
         }
-    }
-
-    /// Whether this queue has an admitted shrinking `Request::SetTarget` still converging in
-    /// bounded pool maintenance (terminal `Completion::Resized` / `Completion::Refused` not yet
-    /// emitted).
-    fn has_pending_set_target(&self) -> bool {
-        self.in_flight.values().any(|entry| entry.set_target)
-    }
-
-    /// The front entry of [`Self::deferred_hot`] when nothing blocks its admission into
-    /// [`BufferPool`]: no shrinking `Request::SetTarget` of the queue pair is converging, and a
-    /// `Request::SetTarget` at the front has no open allocator upcall on its arena.
-    fn ready_deferred(&self, id: QueueId, outstanding: &Outstanding) -> Option<&Request> {
-        if self.broken || self.has_pending_set_target() {
-            return None;
-        }
-        match self.deferred_hot.front() {
-            Some((_, Request::SetTarget { arena, .. }))
-                if outstanding.has_open_question_for(id, *arena) =>
-            {
-                None
-            }
-            front => front.map(|(_, request)| request),
-        }
-    }
-
-    /// Whether the front entry of [`Self::deferred_hot`] is unblocked and ready to admit into
-    /// [`BufferPool`].
-    fn has_ready_deferred(&self, id: QueueId, outstanding: &Outstanding) -> bool {
-        self.ready_deferred(id, outstanding).is_some()
-    }
-
-    /// Whether the unblocked front entry of [`Self::deferred_hot`] is an online request: any
-    /// request but a `Request::Import`, admitted ahead of further submissions.
-    fn has_ready_online(&self, id: QueueId, outstanding: &Outstanding) -> bool {
-        self.ready_deferred(id, outstanding)
-            .is_some_and(|request| !matches!(request, Request::Import { .. }))
-    }
-
-    /// Whether the unblocked front entry of [`Self::deferred_hot`] is a `Request::Import`, which
-    /// waits for a turn's hot pass that takes no online request ([`Phase::Import`]).
-    fn has_ready_import(&self, id: QueueId, outstanding: &Outstanding) -> bool {
-        self.ready_deferred(id, outstanding)
-            .is_some_and(|request| matches!(request, Request::Import { .. }))
     }
 }
 
@@ -491,31 +394,38 @@ impl Queue {
 /// on arena growth and preventing hot-lane upcalls from starving shrink `Resized` updates (which
 /// would otherwise make the allocator answer against a stale pre-shrink arena size and trigger
 /// `Output::Refused`).
-const fn completion_lane(completion: &Completion) -> Lane {
+const fn completion_lane(completion: &Completion) -> QueueLane {
     match completion {
-        Completion::Listing { .. } | Completion::Evicted { .. } => Lane::Cold,
-        _ => Lane::Hot,
+        Completion::Listing { .. } | Completion::Evicted { .. } => QueueLane::Cold,
+        _ => QueueLane::Hot,
     }
 }
 
-const fn lane_index(lane: Lane) -> usize {
+const fn to_gate_lane(lane: Lane) -> QueueLane {
     match lane {
-        Lane::Hot => 0,
-        Lane::Cold => 1,
+        Lane::Hot => QueueLane::Hot,
+        Lane::Cold => QueueLane::Cold,
     }
 }
 
-const fn lane_code(lane: Lane) -> u8 {
+const fn from_gate_lane(lane: QueueLane) -> Lane {
     match lane {
-        Lane::Hot => 0,
-        Lane::Cold => 1,
+        QueueLane::Hot => Lane::Hot,
+        QueueLane::Cold => Lane::Cold,
     }
 }
 
-const fn lane_from_code(code: u8) -> Lane {
+const fn gate_lane_code(lane: QueueLane) -> u8 {
+    match lane {
+        QueueLane::Hot => 0,
+        QueueLane::Cold => 1,
+    }
+}
+
+const fn gate_lane_from_code(code: u8) -> QueueLane {
     match code {
-        1 => Lane::Cold,
-        _ => Lane::Hot,
+        1 => QueueLane::Cold,
+        _ => QueueLane::Hot,
     }
 }
 
@@ -704,14 +614,11 @@ impl Deployment {
             pool,
             queues: BTreeMap::new(),
             next: 1,
+            gate: PoolGate::new(),
             outstanding: Outstanding::default(),
             refused: 0,
             ledger: Ledger::new(),
-            retiring: BTreeSet::new(),
-            blocked_tails: BTreeMap::new(),
-            host_units: BTreeMap::new(),
-            granted: BTreeMap::new(),
-            seen: BTreeSet::new(),
+            regions: RegionBook::new(),
             maintenance_slice,
             cold_cursor: 0,
             import_cursor: 0,
@@ -736,6 +643,7 @@ impl Deployment {
             let mut to = Carry {
                 deployment,
                 queues: &mut self.queues,
+                gate: &mut self.gate,
                 outstanding: &mut self.outstanding,
                 refused: &mut self.refused,
                 task_tokens: &mut self.task_tokens,
@@ -747,6 +655,7 @@ impl Deployment {
             let mut to = Carry {
                 deployment,
                 queues: &mut self.queues,
+                gate: &mut self.gate,
                 outstanding: &mut self.outstanding,
                 refused: &mut self.refused,
                 task_tokens: &mut self.task_tokens,
@@ -857,6 +766,7 @@ impl Deployment {
             to: Carry {
                 deployment,
                 queues: &mut self.queues,
+                gate: &mut self.gate,
                 outstanding: &mut self.outstanding,
                 refused: &mut self.refused,
                 task_tokens: &mut self.task_tokens,
@@ -912,14 +822,14 @@ impl Deployment {
             };
             // The replay of a handover's log takes each request through the same function, so a
             // lease displaces the same questions in both processes.
-            log::take(&mut self.pool, turn.to.outstanding, input);
+            log::take(&mut self.pool, turn.to.gate, turn.to.outstanding, input);
             while let Some(output) = self.pool.next() {
                 turn.perform(output);
             }
-            if let Some((queue, id)) = empty_grow
-                && let Some(served) = turn.to.queues.get_mut(&queue)
-            {
-                served.in_flight.remove(&id.0);
+            if let Some((queue, id)) = empty_grow {
+                turn.to
+                    .gate
+                    .take(PoolGateInput::ClearEmptyGrow { queue, pool_id: id });
             }
         }
         turn.account();
@@ -1092,6 +1002,7 @@ impl Deployment {
 struct Carry<'a> {
     deployment: &'a str,
     queues: &'a mut BTreeMap<QueueId, Queue>,
+    gate: &'a mut PoolGate,
     outstanding: &'a mut Outstanding,
     refused: &'a mut u64,
     task_tokens: &'a mut BTreeMap<(QueueId, RequestId), u16>,
@@ -1123,7 +1034,7 @@ impl Carry<'_> {
                 );
                 return None;
             }
-            output => match self.outstanding.take(output) {
+            output => match self.outstanding.take(self.gate, output) {
                 Ok((queue, completion)) => {
                     if let Completion::Upcall {
                         question, demands, ..
@@ -1143,40 +1054,27 @@ impl Carry<'_> {
         };
         let mut request_finished = id.0 != 0;
         if let Some(served) = self.queues.get_mut(&queue) {
-            let (out_lane, wire_id) = if id.0 == 0 {
-                (Lane::Hot, id)
-            } else if let Some(entry) = served.in_flight.get_mut(&id.0) {
-                let out_lane = entry.lane;
-                let wire_id = entry.engine_id;
-                let intermediate_follow =
-                    matches!(completion, Completion::Followed { done: false, .. });
-                let terminal = matches!(completion, Completion::Refused { .. })
-                    || (!intermediate_follow && entry.remaining <= 1);
-                if terminal {
-                    if let Some(done) = served.in_flight.remove(&id.0) {
-                        if matches!(completion, Completion::Copy { .. }) {
-                            // `Completion::Copy` is the sole completion emitted for the copy
-                            // request's `pool_id`; remember `engine_copy_id -> pool_copy_id` so
-                            // `Request::Finish` translates it back cleanly.
-                            served.active_copies.insert(done.engine_id.0, id.0);
-                        } else if let Some(engine_copy_id) = done.finish_copy
-                            && !matches!(completion, Completion::Refused { .. })
-                        {
-                            // `Request::Finish` settled without refusal: retire the active copy
-                            // mapping now that `BufferPool::finished` consumed the copy.
-                            served.active_copies.remove(&engine_copy_id);
-                        }
-                    }
-                } else {
-                    if !intermediate_follow {
-                        entry.remaining -= 1;
-                    }
-                    request_finished = false;
-                }
-                (out_lane, wire_id)
-            } else {
-                (completion_lane(&completion), id)
+            self.gate.take(PoolGateInput::Complete {
+                queue,
+                pool_id: id,
+                is_refused: matches!(completion, Completion::Refused { .. }),
+                is_intermediate_follow: matches!(
+                    completion,
+                    Completion::Followed { done: false, .. }
+                ),
+                is_copy: matches!(completion, Completion::Copy { .. }),
+                default_lane: completion_lane(&completion),
+            });
+            let (out_lane, wire_id, finished) = match self.gate.next() {
+                Some(PoolGateOutput::Deliver {
+                    lane,
+                    wire_id,
+                    finished,
+                    ..
+                }) => (from_gate_lane(lane), wire_id, finished),
+                other => unreachable!("Complete always emits Deliver, got {other:?}"),
             };
+            request_finished = finished;
             let mut record = Vec::new();
             completion.encode(wire_id, &mut record);
             served.push_pending(out_lane, record);
@@ -1466,14 +1364,14 @@ impl Turn<'_> {
     }
 
     /// Whether any live queue pair has an unblocked request waiting at the front of
-    /// [`Queue::deferred_hot`], signalling maintenance to yield and keeping the polling thread
-    /// awake until it drains.
+    /// [`PoolGate`]'s deferred hot FIFO, signalling maintenance to yield and keeping the polling
+    /// thread awake until it drains.
     fn any_ready_deferred(&self) -> bool {
         self.order.iter().any(|&id| {
             self.to
                 .queues
                 .get(&id)
-                .is_some_and(|served| served.has_ready_deferred(id, self.to.outstanding))
+                .is_some_and(|served| !served.broken && self.to.gate.has_ready_deferred(id))
         })
     }
 
@@ -1512,7 +1410,7 @@ impl Turn<'_> {
                         let qid = service::span::pool_id(id.0, *question);
                         service::span::end(service::span::Stage::Question, qid);
                     }
-                    match self.to.outstanding.reply_outcome(id, request) {
+                    match self.to.outstanding.reply_outcome(self.to.gate, id, request) {
                         ReplyOutcome::Accepted(kind, input) => {
                             self.reply_kind = Some(kind);
                             return Some(input);
@@ -1535,28 +1433,43 @@ impl Turn<'_> {
                     }
                 }
                 Ok((number, request)) => {
-                    let li = lane_index(lane);
-                    if number.0 == 0 || number.0 <= served.last_engine_id[li] {
-                        let refused = Completion::Refused {
-                            cause: Cause::Request,
-                        };
-                        let mut response = Vec::new();
-                        refused.encode(number, &mut response);
-                        served.push_pending(lane, response);
-                        continue;
+                    self.to.gate.take(PoolGateInput::Submit {
+                        queue: id,
+                        lane: to_gate_lane(lane),
+                        engine_id: number,
+                        request,
+                    });
+                    match self.to.gate.next() {
+                        Some(PoolGateOutput::Refuse {
+                            lane: out_lane,
+                            engine_id,
+                            ..
+                        }) => {
+                            let refused = Completion::Refused {
+                                cause: Cause::Request,
+                            };
+                            let mut response = Vec::new();
+                            refused.encode(engine_id, &mut response);
+                            served.push_pending(from_gate_lane(out_lane), response);
+                            continue;
+                        }
+                        Some(PoolGateOutput::Admit {
+                            lane: out_lane,
+                            pool_id,
+                            request,
+                            ..
+                        }) => {
+                            return self.stage_admitted(
+                                queue,
+                                id,
+                                from_gate_lane(out_lane),
+                                pool_id,
+                                request,
+                            );
+                        }
+                        None => continue,
+                        other => unreachable!("Submit emitted unexpected output: {other:?}"),
                     }
-                    served.last_engine_id[li] = number.0;
-                    let defer_hot = lane == Lane::Hot
-                        && (!served.deferred_hot.is_empty()
-                            || served.has_pending_set_target()
-                            || matches!(request, Request::Import { .. })
-                            || matches!(request, Request::SetTarget { arena, .. }
-                                if self.to.outstanding.has_open_question_for(id, arena)));
-                    if defer_hot {
-                        served.deferred_hot.push_back((number, request));
-                        continue;
-                    }
-                    return self.admit_request(queue, id, lane, number, request);
                 }
                 Err(error) => {
                     self.watch.acted(deployment, || {
@@ -1668,32 +1581,16 @@ impl Backend<BufferPool> for Turn<'_> {
 }
 
 impl Turn<'_> {
-    /// Admits one wire request `(number, request)` into [`BufferPool`] with a freshly allocated
-    /// strictly monotonic internal `pool_id`, recording its [`InFlight`] translation entry and
-    /// staging it for [`Self::hand_taken`].
-    fn admit_request(
+    /// Stages one request already admitted by [`PoolGate`] (with monotonic internal `pool_id`
+    /// and translated `Finish::copy`) for [`Self::hand_taken`].
+    fn stage_admitted(
         &mut self,
         queue: usize,
         id: QueueId,
         lane: Lane,
-        number: RequestId,
-        mut request: Request,
+        pool_id: RequestId,
+        request: Request,
     ) -> Option<PoolInput> {
-        let served = self.to.queues.get_mut(&id)?;
-        let pool_id = RequestId(number.0.max(served.next_pool_id));
-        served.next_pool_id = pool_id.0.saturating_add(1);
-        let remaining = match &request {
-            Request::Grow { items, .. } => items.len().max(1),
-            _ => 1,
-        };
-        let mut finish_copy = None;
-        if let Request::Finish { copy, .. } = &mut request
-            && let Some(&pool_copy) = served.active_copies.get(&copy.0)
-        {
-            finish_copy = Some(copy.0);
-            *copy = RequestId(pool_copy);
-        }
-        let set_target = matches!(&request, Request::SetTarget { .. });
         if let Request::Prefetch { class, .. } = &request {
             let tokens = self
                 .session_class_tokens
@@ -1702,16 +1599,6 @@ impl Turn<'_> {
                 .unwrap_or(0);
             self.to.task_tokens.insert((id, pool_id), tokens);
         }
-        served.in_flight.insert(
-            pool_id.0,
-            InFlight {
-                lane,
-                engine_id: number,
-                remaining,
-                finish_copy,
-                set_target,
-            },
-        );
         let mut logged = Vec::new();
         request.encode(pool_id, &mut logged);
         let held = service::span::pool_id(id.0, pool_id.0);
@@ -1731,11 +1618,9 @@ impl Turn<'_> {
         self.hand_taken()
     }
 
-    /// Releases the front online request of any queue's [`Queue::deferred_hot`] FIFO queue once
-    /// it is no longer blocked behind an in-flight bounded shrinking `Request::SetTarget`, an open
-    /// allocator upcall in [`Outstanding`], or the `Request::Import` it was submitted behind,
-    /// strictly ahead of admitting further online submissions. A `Request::Import` at the front
-    /// waits for [`Phase::Import`].
+    /// Releases the front online request of any queue's deferred hot FIFO once unblocked in
+    /// [`PoolGate`], strictly ahead of admitting further online submissions. A `Request::Import`
+    /// at the front waits for [`Phase::Import`].
     fn next_ready_deferred(&mut self) -> Option<PoolInput> {
         for queue_idx in 0..self.order.len() {
             let id = self.order[queue_idx];
@@ -1743,35 +1628,46 @@ impl Turn<'_> {
                 .to
                 .queues
                 .get(&id)
-                .is_some_and(|served| served.has_ready_online(id, self.to.outstanding));
-            if ready
-                && let Some((number, request)) = self
-                    .to
-                    .queues
-                    .get_mut(&id)
-                    .and_then(|served| served.deferred_hot.pop_front())
-            {
-                self.busy = true;
-                return self.admit_request(queue_idx, id, Lane::Hot, number, request);
+                .is_some_and(|served| !served.broken && self.to.gate.has_ready_online(id));
+            if ready {
+                self.to.gate.take(PoolGateInput::ReleaseDeferred {
+                    queue: id,
+                    import: false,
+                });
+                if let Some(PoolGateOutput::Admit {
+                    lane,
+                    pool_id,
+                    request,
+                    ..
+                }) = self.to.gate.next()
+                {
+                    self.busy = true;
+                    return self.stage_admitted(
+                        queue_idx,
+                        id,
+                        from_gate_lane(lane),
+                        pool_id,
+                        request,
+                    );
+                }
             }
         }
         None
     }
 
-    /// Whether any live queue pair has an unblocked `Request::Import` waiting at the front of
-    /// [`Queue::deferred_hot`].
+    /// Whether any live queue pair has an unblocked `Request::Import` waiting at the front of its
+    /// deferred hot FIFO in [`PoolGate`].
     fn any_ready_import(&self) -> bool {
         self.order.iter().any(|&id| {
             self.to
                 .queues
                 .get(&id)
-                .is_some_and(|served| served.has_ready_import(id, self.to.outstanding))
+                .is_some_and(|served| !served.broken && self.to.gate.has_ready_import(id))
         })
     }
 
-    /// Admits the `Request::Import` waiting unblocked at the front of a queue's
-    /// [`Queue::deferred_hot`], looking round-robin from [`Self::import_cursor`] so the importing
-    /// queue pairs take turns; `None` when no import waits.
+    /// Admits the `Request::Import` waiting unblocked at the front of a queue's deferred hot FIFO
+    /// in [`PoolGate`], looking round-robin from [`Self::import_cursor`]; `None` when none waits.
     fn next_import(&mut self) -> Option<PoolInput> {
         let queues = self.order.len();
         for checked in 0..queues {
@@ -1781,17 +1677,29 @@ impl Turn<'_> {
                 .to
                 .queues
                 .get(&id)
-                .is_some_and(|served| served.has_ready_import(id, self.to.outstanding));
-            if waits
-                && let Some((number, request)) = self
-                    .to
-                    .queues
-                    .get_mut(&id)
-                    .and_then(|served| served.deferred_hot.pop_front())
-            {
-                self.busy = true;
-                self.import_cursor = (queue_idx + 1) % queues;
-                return self.admit_request(queue_idx, id, Lane::Hot, number, request);
+                .is_some_and(|served| !served.broken && self.to.gate.has_ready_import(id));
+            if waits {
+                self.to.gate.take(PoolGateInput::ReleaseDeferred {
+                    queue: id,
+                    import: true,
+                });
+                if let Some(PoolGateOutput::Admit {
+                    lane,
+                    pool_id,
+                    request,
+                    ..
+                }) = self.to.gate.next()
+                {
+                    self.busy = true;
+                    self.import_cursor = (queue_idx + 1) % queues;
+                    return self.stage_admitted(
+                        queue_idx,
+                        id,
+                        from_gate_lane(lane),
+                        pool_id,
+                        request,
+                    );
+                }
             }
         }
         None
@@ -2052,7 +1960,7 @@ impl Deployment {
         self.watch.log_failed = false;
     }
 
-    /// Bounds the tasks this deployment's pool starts from now on ([`BufferPool::set_deadlines`])
+    /// Bounds the tasks this deployment's pool starts from now on (`PoolInput::SetDeadlines`)
     /// and updates the per-turn maintenance time slice (`ServerSettings::transfer_chunk()`).
     pub(super) fn set_deadlines(
         &mut self,
@@ -2060,7 +1968,15 @@ impl Deployment {
         put: Duration,
         maintenance_slice: Duration,
     ) {
-        self.pool.set_deadlines(transfer, put);
+        let transfer_ns = u64::try_from(transfer.as_nanos()).unwrap_or(u64::MAX);
+        let put_ns = u64::try_from(put.as_nanos()).unwrap_or(u64::MAX);
+        Machine::take(
+            &mut self.pool,
+            PoolInput::SetDeadlines {
+                transfer_ns,
+                put_ns,
+            },
+        );
         self.maintenance_slice = maintenance_slice;
     }
 
@@ -2074,12 +1990,12 @@ impl Deployment {
         self.watch = Watch::new(deployment, &self.pool, trace);
     }
 
-    /// Whether any live queue pair has an unblocked request waiting at the front of
-    /// [`Queue::deferred_hot`].
+    /// Whether any live queue pair has an unblocked request waiting at the front of its deferred
+    /// hot FIFO in [`PoolGate`].
     fn has_ready_deferred(&self) -> bool {
         self.queues
             .iter()
-            .any(|(&id, served)| served.has_ready_deferred(id, &self.outstanding))
+            .any(|(&id, served)| !served.broken && self.gate.has_ready_deferred(id))
     }
 
     /// Arms every live queue pair of this deployment for sleep ([`QueuePair::arm`]) using exact
@@ -2180,16 +2096,17 @@ impl Deployment {
         };
         self.watch.acted(deployment, input);
         if granted.is_ok() {
-            for &(segment, _) in &run {
-                let entry = (region.to_owned(), segment);
-                if holders.holds(segment, epoch) {
-                    self.seen.insert(entry.clone());
-                }
-                self.granted.insert(entry, epoch);
-            }
+            let entries = run
+                .iter()
+                .map(|&(segment, _)| (segment, holders.holds(segment, epoch)))
+                .collect();
+            self.regions.take(RegionBookInput::RecordGrant {
+                region: region.to_owned(),
+                epoch,
+                entries,
+            });
         }
         granted?;
-        self.blocked_tails.remove(region);
         Ok(self.deliver(deployment))
     }
 
@@ -2213,10 +2130,10 @@ impl Deployment {
         let input = || Input::Withdraw(region.to_owned(), segment, by_epoch, withdrawn.clone());
         self.watch.acted(deployment, input);
         if withdrawn.is_ok() {
-            self.blocked_tails.remove(region);
-            let entry = (region.to_owned(), segment);
-            self.granted.remove(&entry);
-            self.seen.remove(&entry);
+            self.regions.take(RegionBookInput::RecordWithdraw {
+                region: region.to_owned(),
+                segment,
+            });
         }
         withdrawn
     }
@@ -2244,11 +2161,11 @@ impl Deployment {
             .ok_or_else(|| format!("no session of {deployment} stated a region {region}"))?;
         let (segments, peer_mapped_units, sessions) =
             self.pool.region_peer_state(caller, caller_epoch, number);
-        // Host regions carry no device segment table; surface their live active unit count via
-        // the second tuple slot so callers can detect host-region growth before invoking
-        // `attach_host`.
+        // Host regions carry no device segment table; surface their live active unit count
+        // directly from `BufferPool` so callers can detect host-region growth before invoking
+        // `attach_host`, including across a storage-server handover.
         let reported_units = if segments.is_empty() && peer_mapped_units.is_none() {
-            self.host_units.get(region).copied()
+            self.pool.host_units_of(number)
         } else {
             peer_mapped_units
         };
@@ -2281,15 +2198,17 @@ impl Deployment {
         holders: &Holders<'_>,
         except: Option<u64>,
     ) -> bool {
-        let entry = (region.to_owned(), segment);
-        if !sees && !self.seen.contains(&entry) {
-            return false;
-        }
         let granted_live = self
-            .granted
-            .get(&entry)
-            .is_some_and(|epoch| holders.live(*epoch));
-        !granted_live && !holders.held_live(segment, except)
+            .regions
+            .granter(region, segment)
+            .is_some_and(|epoch| holders.live(epoch));
+        self.regions.is_orphaned(
+            region,
+            segment,
+            sees,
+            granted_live,
+            holders.held_live(segment, except),
+        )
     }
 
     /// Withdraw only a contiguous suffix of unowned segments. A live or occupied tail blocks
@@ -2310,9 +2229,12 @@ impl Deployment {
             {
                 break;
             }
-            let granter = self.granted.get(&(region.to_owned(), segment)).copied();
+            let granter = self.regions.granter(region, segment);
             if let Err(refusal) = self.withdraw(deployment, region, segment, None) {
-                self.blocked_tails.insert(region.to_owned(), segment);
+                self.regions.take(RegionBookInput::RecordBlockedTail {
+                    region: region.to_owned(),
+                    segment,
+                });
                 let occupants = self
                     .pool
                     .region_number(region)
@@ -2363,7 +2285,16 @@ impl Deployment {
         open: &Open,
     ) -> Result<(ClientId, Opened, Vec<OwnedFd>), String> {
         let client = self.next;
-        let admitted = self.pool.admit(client, open);
+        let admitted = match log::step(
+            &mut self.pool,
+            PoolInput::Admit {
+                client,
+                open: open.clone(),
+            },
+        ) {
+            Some(Output::Admitted(result)) => result,
+            other => unreachable!("Admit always responds with Admitted, got {other:?}"),
+        };
         let response = admitted.as_ref().map(|_| ()).map_err(Clone::clone);
         let input = || Input::Open(client, open.clone(), response);
         self.watch.acted(deployment, input);
@@ -2374,7 +2305,7 @@ impl Deployment {
         let version = match open.agree(VERSIONS) {
             Ok(version) => version,
             Err(refusal) => {
-                self.pool.end_budgeted(client, 0);
+                Machine::take(&mut self.pool, PoolInput::Close { client, budget: 0 });
                 self.watch.acted(deployment, || Input::Close(client, 0));
                 return Err(refusal);
             }
@@ -2392,7 +2323,7 @@ impl Deployment {
             let (pair, pair_descriptors) = match made {
                 Ok(made) => made,
                 Err(error) => {
-                    self.pool.end_budgeted(client, 0);
+                    Machine::take(&mut self.pool, PoolInput::Close { client, budget: 0 });
                     self.watch.acted(deployment, || Input::Close(client, 0));
                     return Err(format!("a queue pair cannot be made: {error}"));
                 }
@@ -2412,14 +2343,12 @@ impl Deployment {
                     pending_cold: VecDeque::new(),
                     broken: false,
                     version,
-                    last_engine_id: [0; 2],
-                    next_pool_id: 1,
-                    in_flight: BTreeMap::new(),
-                    active_copies: BTreeMap::new(),
-                    deferred_hot: VecDeque::new(),
                 },
             ));
             registers.push(Registers { completed });
+        }
+        for &(queue, _) in &queues {
+            self.gate.take(PoolGateInput::OpenQueue { queue });
         }
         self.queues.extend(queues);
         // Record exact per-block token counts declared by each class (`Context::Appended`) so
@@ -2436,12 +2365,9 @@ impl Deployment {
             }
         }
         // A region the session names is no longer retiring: the pool reopened it.
-        for (region, &(_, units)) in open.regions.iter().zip(&regions) {
-            self.retiring.remove(&region.name);
-            if region.tier == ::storage::runtime::Medium::Host {
-                self.host_units.insert(region.name.clone(), units);
-            }
-        }
+        self.regions.take(RegionBookInput::ReopenRegions {
+            regions: open.regions.iter().map(|r| r.name.clone()).collect(),
+        });
         let segments: Vec<::storage::runtime::Segments> = regions
             .iter()
             .map(|(number, _)| self.pool.segments_of(*number))
@@ -2483,7 +2409,7 @@ impl Deployment {
         // What the pool produced goes out first: the session's own
         // completions leave with its queue pairs, the others' are kept.
         let mut notices = self.deliver(deployment);
-        self.pool.end_budgeted(client, 0);
+        Machine::take(&mut self.pool, PoolInput::Close { client, budget: 0 });
         self.watch.acted(deployment, || Input::Close(client, 0));
         self.queues.retain(|queue, _| queue.0 != client);
         self.session_class_tokens
@@ -2495,7 +2421,7 @@ impl Deployment {
         // questions and unfinished moves immediately so surviving sessions wake without waiting
         // for a later poll tick.
         notices.extend(self.deliver(deployment));
-        for input in self.outstanding.close(client) {
+        for input in self.outstanding.close(&mut self.gate, client) {
             Machine::take(&mut self.pool, input);
         }
         notices.extend(self.deliver(deployment));
@@ -2516,17 +2442,24 @@ impl Deployment {
         let Some(number) = self.pool.region_number(region) else {
             return true;
         };
-        let retired = self.pool.retire_region_budgeted(number, 0);
+        let retired = match log::step(
+            &mut self.pool,
+            PoolInput::RetireRegion {
+                region: number,
+                budget: 0,
+            },
+        ) {
+            Some(Output::Changed(retired)) => retired,
+            other => unreachable!("RetireRegion always responds with Changed, got {other:?}"),
+        };
         self.watch
             .acted(deployment, || Input::RetireRegion(region.to_owned(), 0));
         // Evictions in a device arena would ask its allocator; a host region's give back units.
         self.deliver(deployment);
-        if retired {
-            self.retiring.remove(region);
-            self.host_units.remove(region);
-        } else {
-            self.retiring.insert(region.to_owned());
-        }
+        self.regions.take(RegionBookInput::RecordRetire {
+            region: region.to_owned(),
+            retired,
+        });
         tracing::info!(
             deployment,
             region,
@@ -2544,13 +2477,22 @@ impl Deployment {
         client: ClientId,
         attach: &storage::runtime::HostAttachment,
     ) -> Result<(u8, u32, u32), String> {
-        let attached = self.pool.attach_host(client, attach)?;
+        let attached = match log::step(
+            &mut self.pool,
+            PoolInput::AttachHost {
+                client,
+                attach: attach.clone(),
+            },
+        ) {
+            Some(Output::HostAttached(result)) => result?,
+            other => unreachable!("AttachHost always responds with HostAttached, got {other:?}"),
+        };
         let limit = self.pool.limit_of(attached.0);
         self.watch
             .acted(deployment, || Input::AttachHost(client, attach.clone()));
-        self.retiring.remove(&attach.region.name);
-        self.host_units
-            .insert(attach.region.name.clone(), attached.1);
+        self.regions.take(RegionBookInput::ReopenRegions {
+            regions: vec![attach.region.name.clone()],
+        });
         self.deliver(deployment);
         tracing::info!(
             deployment,
@@ -2581,7 +2523,17 @@ impl Deployment {
             .pool
             .region_number(region)
             .ok_or_else(|| format!("no session of {deployment} stated a region {region}"))?;
-        let mut reserved = self.pool.reserve_host(client, number, units)?;
+        let mut reserved = match log::step(
+            &mut self.pool,
+            PoolInput::ReserveHost {
+                client,
+                region: number,
+                units,
+            },
+        ) {
+            Some(Output::HostReserved(result)) => result?,
+            other => unreachable!("ReserveHost always responds with HostReserved, got {other:?}"),
+        };
         self.watch.acted(deployment, || {
             Input::ReserveHost(client, region.to_owned(), units)
         });
@@ -2589,19 +2541,40 @@ impl Deployment {
             && units - unreserved <= grow
         {
             let lacking = units - unreserved;
-            let grown = self.pool.grow_host(client, number, lacking);
+            let grown = match log::step(
+                &mut self.pool,
+                PoolInput::GrowHost {
+                    client,
+                    region: number,
+                    units: lacking,
+                },
+            ) {
+                Some(Output::HostGrown(grown)) => grown,
+                other => unreachable!("GrowHost always responds with HostGrown, got {other:?}"),
+            };
             self.watch.acted(deployment, || {
                 Input::GrowHost(client, region.to_owned(), lacking)
             });
             if grown == lacking {
-                reserved = self.pool.reserve_host(client, number, units)?;
+                reserved = match log::step(
+                    &mut self.pool,
+                    PoolInput::ReserveHost {
+                        client,
+                        region: number,
+                        units,
+                    },
+                ) {
+                    Some(Output::HostReserved(result)) => result?,
+                    other => {
+                        unreachable!("ReserveHost always responds with HostReserved, got {other:?}")
+                    }
+                };
                 self.watch.acted(deployment, || {
                     Input::ReserveHost(client, region.to_owned(), units)
                 });
             }
         }
         let active = self.pool.units_of(number);
-        self.host_units.insert(region.to_owned(), active);
         self.deliver(deployment);
         tracing::info!(
             deployment,
@@ -2624,7 +2597,18 @@ impl Deployment {
         client: ClientId,
         reservation: u64,
     ) -> Option<u32> {
-        let left = self.pool.end_reservation(client, reservation);
+        let left = match log::step(
+            &mut self.pool,
+            PoolInput::EndReservation {
+                client,
+                reservation,
+            },
+        ) {
+            Some(Output::ReservationEnded(left)) => left,
+            other => {
+                unreachable!("EndReservation always responds with ReservationEnded, got {other:?}")
+            }
+        };
         self.watch
             .acted(deployment, || Input::EndReservation(client, reservation));
         self.deliver(deployment);
@@ -2649,18 +2633,26 @@ impl Deployment {
         let Some(number) = self.pool.region_number(region) else {
             return (true, true);
         };
-        let (retired, unnamed) = self.pool.detach_host_budgeted(client, number, 0);
+        let (retired, unnamed) = match log::step(
+            &mut self.pool,
+            PoolInput::DetachHost {
+                client,
+                region: number,
+                budget: 0,
+            },
+        ) {
+            Some(Output::HostDetached { retired, unnamed }) => (retired, unnamed),
+            other => unreachable!("DetachHost always responds with HostDetached, got {other:?}"),
+        };
         self.watch.acted(deployment, || {
             Input::DetachHost(client, region.to_owned(), 0)
         });
         self.deliver(deployment);
         if unnamed {
-            if retired {
-                self.retiring.remove(region);
-                self.host_units.remove(region);
-            } else {
-                self.retiring.insert(region.to_owned());
-            }
+            self.regions.take(RegionBookInput::RecordRetire {
+                region: region.to_owned(),
+                retired,
+            });
         }
         tracing::info!(
             deployment,
@@ -2676,40 +2668,47 @@ impl Deployment {
     /// Collects [`Notice::HostRegionRetired`] notices for each retiring host region that is now
     /// retired and removes it from the retiring set.
     pub(super) fn take_retired(&mut self, deployment: &str) -> Vec<Notice> {
-        let pool = &self.pool;
-        // Check after the pool has processed releases, as for host region retirement.
-        // Notify once when the tail clears. The main loop then scans with the current set of holders.
-        let mut freed = false;
-        self.blocked_tails.retain(|region, segment| {
-            let Some(number) = pool.region_number(region) else {
-                return false;
-            };
-            let ready = pool.tail_free(number, *segment);
-            freed |= ready;
-            !ready
-        });
-        let done: Vec<String> = self
-            .retiring
-            .iter()
+        let mut cleared_tails = Vec::new();
+        let mut freed_tails = Vec::new();
+        for (region, segment) in self.regions.blocked_tails() {
+            match self.pool.region_number(&region) {
+                None => cleared_tails.push(region),
+                Some(number) if self.pool.tail_free(number, segment) => freed_tails.push(region),
+                Some(_) => {}
+            }
+        }
+        let retired_regions = self
+            .regions
+            .retiring_regions()
+            .into_iter()
             .filter(|region| {
-                pool.region_number(region)
-                    .is_none_or(|number| pool.retired(number))
+                self.pool
+                    .region_number(region)
+                    .is_none_or(|number| self.pool.retired(number))
             })
-            .cloned()
             .collect();
-        done.into_iter()
-            .map(|region| {
-                self.retiring.remove(&region);
-                self.host_units.remove(&region);
-                Notice::HostRegionRetired {
-                    deployment: deployment.to_owned(),
-                    region,
+        self.regions.take(RegionBookInput::Reconcile {
+            cleared_tails,
+            freed_tails,
+            retired_regions,
+        });
+        let mut notices = Vec::new();
+        while let Some(output) = self.regions.next() {
+            match output {
+                RegionBookOutput::HostRegionRetired { region } => {
+                    notices.push(Notice::HostRegionRetired {
+                        deployment: deployment.to_owned(),
+                        region,
+                    });
                 }
-            })
-            .chain(freed.then(|| Notice::TailFreed {
-                deployment: deployment.to_owned(),
-            }))
-            .collect()
+                RegionBookOutput::TailFreed => {
+                    notices.push(Notice::TailFreed {
+                        deployment: deployment.to_owned(),
+                    });
+                }
+            }
+        }
+        notices
     }
 
     /// Whether the host region `region` of this deployment's pool is retired.
@@ -2726,41 +2725,61 @@ impl Deployment {
     /// so any subsequent `Lane::Hot` `Request::Pin` from another epoch immediately observes the
     /// newly published entries without racing background maintenance slices.
     pub(super) fn commit_update(&mut self, deployment: &str, epoch: u64) -> Vec<Notice> {
-        self.pool.commit_update(epoch);
+        Machine::take(&mut self.pool, PoolInput::CommitUpdate(epoch));
         self.watch.acted(deployment, || Input::Publish(epoch));
         self.deliver(deployment)
     }
 
-    /// Rolls back the update of an epoch on trial ([`BufferPool::roll_back_budgeted`]).
+    /// Rolls back the update of an epoch on trial (`PoolInput::RollBack`).
     pub(super) fn roll_back(&mut self, deployment: &str, epoch: u64) {
-        self.pool.roll_back_budgeted(epoch, 0);
+        Machine::take(&mut self.pool, PoolInput::RollBack { epoch, budget: 0 });
         self.watch.acted(deployment, || Input::RollBack(epoch, 0));
     }
 
-    /// Marks the next key of a task done ([`BufferPool::done`]).
+    /// Marks the next key of a task done (`PoolInput::Done`).
     pub(super) fn done(&mut self, deployment: &str, task: (QueueId, RequestId), tokens: u16) {
-        self.pool.done(task, tokens);
+        Machine::take(
+            &mut self.pool,
+            PoolInput::Done {
+                queue: task.0,
+                request: task.1,
+                tokens,
+            },
+        );
         self.watch.acted(deployment, || Input::Done(task, tokens));
     }
 
-    /// Marks a task ended ([`BufferPool::ended`]).
+    /// Marks a task ended (`PoolInput::Ended`).
     pub(super) fn ended(&mut self, deployment: &str, task: (QueueId, RequestId), ok: bool) {
         self.task_tokens.remove(&task);
-        self.pool.ended(task, ok);
+        Machine::take(
+            &mut self.pool,
+            PoolInput::Ended {
+                queue: task.0,
+                request: task.1,
+                ok,
+            },
+        );
         self.watch.acted(deployment, || Input::Ended(task, ok));
     }
 
-    /// Marks a task's executor lost ([`BufferPool::lost`]).
+    /// Marks a task's executor lost (`PoolInput::Lost`).
     pub(super) fn lost(&mut self, deployment: &str, task: (QueueId, RequestId)) {
         self.task_tokens.remove(&task);
-        self.pool.lost(task);
+        Machine::take(
+            &mut self.pool,
+            PoolInput::Lost {
+                queue: task.0,
+                request: task.1,
+            },
+        );
         self.watch.acted(deployment, || Input::Lost(task));
     }
 
-    /// Records that `peer`'s connection closed ([`BufferPool::borrower_gone`]) and returns the
+    /// Records that `peer`'s connection closed (`PoolInput::BorrowerGone`) and returns the
     /// revocations asked for this deployment.
     pub(super) fn peer_gone(&mut self, deployment: &str, peer: u64) -> Vec<(String, Revoke)> {
-        let revocations = self.pool.borrower_gone(peer);
+        let revocations = log::step_borrower_gone(&mut self.pool, peer);
         self.watch.acted(deployment, || Input::BorrowerGone(peer));
         revocations
             .into_iter()
@@ -2768,14 +2787,14 @@ impl Deployment {
             .collect()
     }
 
-    /// Records that `revoke` completed ([`BufferPool::revoked`]).
+    /// Records that `revoke` completed (`PoolInput::Revoked`).
     pub(super) fn revoked(&mut self, deployment: &str, revoke: Revoke) {
         let (peer, lend) = (revoke.peer(), revoke.lend());
-        self.pool.revoked(revoke.revoked());
+        let _ = log::step(&mut self.pool, PoolInput::Revoked(revoke.revoked()));
         self.watch.acted(deployment, || Input::Revoked(peer, lend));
     }
 
-    /// Borrows the blocks of `session`'s owner `owner` for `peer` ([`BufferPool::borrow`]).
+    /// Borrows the blocks of `session`'s owner `owner` for `peer` (`PoolInput::Borrow`).
     pub(super) fn borrow(
         &mut self,
         deployment: &str,
@@ -2783,14 +2802,24 @@ impl Deployment {
         session: ClientId,
         owner: OwnerId,
     ) -> Option<LentBlocks> {
-        let lent = self.pool.borrow(peer, session, owner);
+        let lent = match log::step(
+            &mut self.pool,
+            PoolInput::Borrow {
+                peer,
+                client: session,
+                owner,
+            },
+        ) {
+            Some(Output::Borrowed(lent)) => lent,
+            other => unreachable!("Borrow always responds with Borrowed, got {other:?}"),
+        };
         self.watch
             .acted(deployment, || Input::Borrow(peer, session, owner));
         lent
     }
 
     /// Starts a single-borrow cross-host streaming follow of running owner `owner` of `session`
-    /// for `peer` ([`BufferPool::borrow_follow`]).
+    /// for `peer` (`PoolInput::BorrowFollow`).
     pub(super) fn borrow_follow(
         &mut self,
         deployment: &str,
@@ -2798,29 +2827,52 @@ impl Deployment {
         session: ClientId,
         owner: OwnerId,
     ) -> Option<LentBlocks> {
-        let lent = self.pool.borrow_follow(peer, session, owner);
+        let lent = match log::step(
+            &mut self.pool,
+            PoolInput::BorrowFollow {
+                peer,
+                client: session,
+                owner,
+            },
+        ) {
+            Some(Output::Borrowed(lent)) => lent,
+            other => unreachable!("BorrowFollow always responds with Borrowed, got {other:?}"),
+        };
         self.watch
             .acted(deployment, || Input::BorrowFollow(peer, session, owner));
         lent
     }
 
     /// Feeds the blocks a remote lender newly committed into a cross-host streaming follow
-    /// ([`BufferPool::follow_remote_batch`]): `(class, position, positions)`.
+    /// (`PoolInput::FollowBatch`): `(class, position, positions)`.
     pub(super) fn follow_remote_batch(
         &mut self,
         deployment: &str,
         task: (QueueId, RequestId),
         positions: Vec<(u8, u32, u32)>,
     ) {
-        self.pool.follow_remote_batch(task, positions.clone());
+        Machine::take(
+            &mut self.pool,
+            PoolInput::FollowBatch {
+                queue: task.0,
+                request: task.1,
+                positions: positions.clone(),
+            },
+        );
         self.watch
             .acted(deployment, || Input::FollowRemoteBatch(task, positions));
     }
 
     /// Notifies a cross-host streaming follow that its remote lender ended
-    /// ([`BufferPool::follow_remote_ended`]).
+    /// (`PoolInput::FollowEnded`).
     pub(super) fn follow_remote_ended(&mut self, deployment: &str, task: (QueueId, RequestId)) {
-        self.pool.follow_remote_ended(task);
+        Machine::take(
+            &mut self.pool,
+            PoolInput::FollowEnded {
+                queue: task.0,
+                request: task.1,
+            },
+        );
         self.watch
             .acted(deployment, || Input::FollowRemoteEnded(task));
     }
@@ -2833,21 +2885,27 @@ impl Deployment {
         }
     }
 
-    /// Records that `peer` returned its borrow of `lend` ([`BufferPool::release_borrows`]).
+    /// Records that `peer` returned its borrow of `lend` (`PoolInput::ReleaseBorrows`).
     pub(super) fn release_borrows(
         &mut self,
         deployment: &str,
         peer: u64,
         lend: (ClientId, OwnerId),
     ) {
-        self.pool.release_borrows(peer, lend);
+        let _ = log::step(&mut self.pool, PoolInput::ReleaseBorrows { peer, lend });
         self.watch
             .acted(deployment, || Input::ReleaseBorrows(peer, lend));
     }
 
-    /// Ends the lend of `session`'s owner `owner` ([`BufferPool::give_back`]).
+    /// Ends the lend of `session`'s owner `owner` (`PoolInput::GiveBack`).
     pub(super) fn give_back(&mut self, deployment: &str, session: ClientId, owner: OwnerId) {
-        self.pool.give_back(session, owner);
+        let _ = log::step(
+            &mut self.pool,
+            PoolInput::GiveBack {
+                client: session,
+                owner,
+            },
+        );
         self.watch
             .acted(deployment, || Input::GiveBack(session, owner));
     }
@@ -2868,8 +2926,8 @@ impl Deployment {
             || self.pool.has_remote_follows()
             || self
                 .queues
-                .values()
-                .any(|served| !served.broken && !served.deferred_hot.is_empty())
+                .iter()
+                .any(|(&id, served)| !served.broken && self.gate.has_deferred(id))
         {
             return false;
         }
@@ -2903,6 +2961,16 @@ impl Deployment {
         for (queue, served) in &self.queues {
             let pair = served.pair.duplicate().map_err(io::Error::other)?;
             descriptors.extend(pair.into_array());
+            let snap = self.gate.queue_snapshot(*queue);
+            let deferred_len = self.gate.deferred_len(*queue);
+            let mut deferred_hot = Vec::with_capacity(deferred_len);
+            for idx in 0..deferred_len {
+                if let Some((engine_id, request)) = self.gate.deferred_at(*queue, idx) {
+                    let mut record = Vec::new();
+                    request.encode(*engine_id, &mut record);
+                    deferred_hot.push(record);
+                }
+            }
             queues.push(QueueState {
                 queue: *queue,
                 completed: served
@@ -2914,48 +2982,36 @@ impl Deployment {
                 broken: served.broken,
                 version: served.version,
                 pending_cold: served.pending_cold.iter().cloned().collect(),
-                last_engine_id: served.last_engine_id,
-                next_pool_id: served.next_pool_id,
-                in_flight: served
-                    .in_flight
-                    .iter()
-                    .map(|(&pool_id, entry)| InFlightState {
-                        pool_id,
-                        lane: lane_code(entry.lane),
-                        engine_id: entry.engine_id.0,
-                        remaining: u32::try_from(entry.remaining).unwrap_or(u32::MAX),
-                        finish_copy: entry.finish_copy,
-                        set_target: entry.set_target,
+                last_engine_id: snap.as_ref().map_or([0; 2], |s| s.last_engine_id),
+                next_pool_id: snap.as_ref().map_or(1, |s| s.next_pool_id),
+                in_flight: snap
+                    .as_ref()
+                    .map(|s| {
+                        s.in_flight
+                            .iter()
+                            .map(|entry| InFlightState {
+                                pool_id: entry.pool_id,
+                                lane: gate_lane_code(entry.lane),
+                                engine_id: entry.engine_id.0,
+                                remaining: u32::try_from(entry.remaining).unwrap_or(u32::MAX),
+                                finish_copy: entry.finish_copy,
+                                set_target: entry.set_target,
+                            })
+                            .collect()
                     })
-                    .collect(),
-                active_copies: served
-                    .active_copies
-                    .iter()
-                    .map(|(&engine_id, &pool_id)| (engine_id, pool_id))
-                    .collect(),
-                deferred_hot: served
-                    .deferred_hot
-                    .iter()
-                    .map(|(engine_id, request)| {
-                        let mut record = Vec::new();
-                        request.encode(*engine_id, &mut record);
-                        record
-                    })
-                    .collect(),
+                    .unwrap_or_default(),
+                active_copies: snap.map_or_else(Vec::new, |s| s.active_copies),
+                deferred_hot,
             });
         }
         Ok(Boundary {
             records,
             next: self.next,
             queues,
-            retiring: self.retiring.iter().cloned().collect(),
-            blocked_tails: self.blocked_tails.clone().into_iter().collect(),
-            granted: self
-                .granted
-                .iter()
-                .map(|(entry, epoch)| (entry.clone(), *epoch))
-                .collect(),
-            seen: self.seen.iter().cloned().collect(),
+            retiring: self.regions.retiring_regions(),
+            blocked_tails: self.regions.blocked_tails(),
+            granted: self.regions.granted_entries(),
+            seen: self.regions.seen_entries(),
             session_class_tokens: self
                 .session_class_tokens
                 .iter()
@@ -2966,7 +3022,7 @@ impl Deployment {
                 .iter()
                 .map(|(&key, &tokens)| (key, tokens))
                 .collect(),
-            displaced: self.outstanding.displaced(),
+            displaced: self.gate.displaced_questions(),
             awaited: Some(Awaited::of(&self.pool)),
         })
     }
@@ -3018,19 +3074,55 @@ impl Deployment {
         // The server's options start a watch of the pool once it serves.
         let mut hosted = Self::new(deployment, limits, maintenance_slice, None);
         hosted.pool = pool;
+        hosted.gate = held.gate;
         hosted.outstanding = held.outstanding;
-        hosted.outstanding.absorb_displaced(boundary.displaced);
         hosted.next = boundary.next;
-        hosted.retiring = boundary.retiring.into_iter().collect();
-        hosted.blocked_tails = boundary.blocked_tails.into_iter().collect();
-        hosted.granted = boundary.granted.into_iter().collect();
-        hosted.seen = boundary.seen.into_iter().collect();
+        hosted.regions.take(RegionBookInput::Restore {
+            retiring: boundary.retiring,
+            blocked_tails: boundary.blocked_tails,
+            granted: boundary.granted,
+            seen: boundary.seen,
+        });
         hosted.session_class_tokens = boundary.session_class_tokens.into_iter().collect();
         hosted.task_tokens = boundary.task_tokens.into_iter().collect();
+        let mut gate_queues = Vec::with_capacity(boundary.queues.len());
         for queue in boundary.queues {
             let descriptors_of_queue = QueueDescriptors::take(descriptors)
                 .ok_or_else(|| failed("a queue pair's descriptors are missing".to_owned()))?;
             let pair = QueuePair::open(descriptors_of_queue, false).map_err(io::Error::other)?;
+            let deferred_hot = queue
+                .deferred_hot
+                .into_iter()
+                .map(|record| {
+                    Request::decode(&record).map_err(|error| {
+                        failed(format!(
+                            "deferred hot request of {deployment}'s queue {:?}: {error}",
+                            queue.queue
+                        ))
+                    })
+                })
+                .collect::<io::Result<Vec<_>>>()?;
+            gate_queues.push(QueueRestore {
+                queue: queue.queue,
+                last_engine_id: queue.last_engine_id,
+                next_pool_id: queue.next_pool_id.max(1),
+                in_flight: queue
+                    .in_flight
+                    .into_iter()
+                    .map(|entry| InFlightRecord {
+                        pool_id: entry.pool_id,
+                        lane: gate_lane_from_code(entry.lane),
+                        engine_id: RequestId(entry.engine_id),
+                        remaining: usize::try_from(entry.remaining)
+                            .unwrap_or(usize::MAX)
+                            .max(1),
+                        finish_copy: entry.finish_copy,
+                        set_target: entry.set_target,
+                    })
+                    .collect(),
+                active_copies: queue.active_copies,
+                deferred_hot,
+            });
             hosted.queues.insert(
                 queue.queue,
                 Queue {
@@ -3045,42 +3137,13 @@ impl Deployment {
                     pending_cold: queue.pending_cold.into(),
                     broken: queue.broken,
                     version: queue.version,
-                    last_engine_id: queue.last_engine_id,
-                    next_pool_id: queue.next_pool_id.max(1),
-                    in_flight: queue
-                        .in_flight
-                        .into_iter()
-                        .map(|entry| {
-                            (
-                                entry.pool_id,
-                                InFlight {
-                                    lane: lane_from_code(entry.lane),
-                                    engine_id: RequestId(entry.engine_id),
-                                    remaining: usize::try_from(entry.remaining)
-                                        .unwrap_or(usize::MAX)
-                                        .max(1),
-                                    finish_copy: entry.finish_copy,
-                                    set_target: entry.set_target,
-                                },
-                            )
-                        })
-                        .collect(),
-                    active_copies: queue.active_copies.into_iter().collect(),
-                    deferred_hot: queue
-                        .deferred_hot
-                        .into_iter()
-                        .map(|record| {
-                            Request::decode(&record).map_err(|error| {
-                                failed(format!(
-                                    "deferred hot request of {deployment}'s queue {:?}: {error}",
-                                    queue.queue
-                                ))
-                            })
-                        })
-                        .collect::<io::Result<VecDeque<_>>>()?,
                 },
             );
         }
+        hosted.gate.take(PoolGateInput::RestoreQueues {
+            queues: gate_queues,
+            displaced: boundary.displaced,
+        });
         Ok(hosted)
     }
 }

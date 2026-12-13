@@ -31,7 +31,7 @@ fn a_rank_refuses_a_launch_not_above_its_last_and_the_end_of_a_job_it_did_not_co
 
 #[test]
 fn the_word_rises_to_the_smallest_reported_number_and_never_falls() {
-    let mut word = Word::new(3);
+    let mut word = Watermark::new(3);
     assert_eq!(word.report(0, 5), (true, None));
     assert_eq!(word.report(1, 4), (true, None));
     assert_eq!(word.report(2, 6), (true, Some(4)));
@@ -47,7 +47,7 @@ fn the_word_rises_to_the_smallest_reported_number_and_never_falls() {
 #[test]
 #[should_panic(expected = "at least one reporter")]
 fn a_word_rejects_zero_reporters() {
-    let _ = Word::new(0);
+    let _ = Watermark::new(0);
 }
 
 #[test]

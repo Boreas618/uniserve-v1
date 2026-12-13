@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use proto::MappedMedia;
 use proto::media::ArtifactMedia as _;
-use service::{Connection, Lifeline};
+use service::{Connection, ParentDeathPipe};
 
 use super::protocol::{
     CALL_DEADLINE_OPTION, CHANNEL_OPTION, CPU_LIMIT_OPTION, DECODER_THREADS_OPTION,
@@ -173,7 +173,7 @@ impl Client {
     pub fn spawn_with_limits(executable: &Path, limits: ChildLimits) -> Result<Self> {
         let (ours, theirs) = UnixStream::pair()
             .map_err(|error| Error::Codec(format!("creating media socketpair: {error}")))?;
-        let lifeline = Lifeline::new()
+        let lifeline = ParentDeathPipe::new()
             .map_err(|error| Error::Codec(format!("creating media lifeline: {error}")))?;
         let reason = service::exit_reason::create()
             .map_err(|error| Error::Codec(format!("creating media exit reason file: {error}")))?;

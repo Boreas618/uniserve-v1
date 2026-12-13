@@ -233,7 +233,7 @@ mod latency {
 }
 
 mod agreement {
-    use controllers::agreement::Agreement;
+    use controllers::agreement::TokenAgreement;
 
     use super::*;
 
@@ -246,7 +246,7 @@ mod agreement {
 
     #[test]
     fn a_paired_call_counts_its_positions_the_ones_chosen_otherwise_and_those_past_a_near_tie() {
-        assert!(Agreement.enabled(&Function::new("Model::forward", false)));
+        assert!(TokenAgreement.enabled(&Function::new("Model::forward", false)));
 
         // At position 2 the candidate chose 7 where the reference chose 9, each among the
         // other's most likely tokens: a near tie. At position 3 it chose 8 where the reference
@@ -259,10 +259,11 @@ mod agreement {
             vec![5, 6, 9, 4],
             vec![vec![5], vec![6], vec![9, 7], vec![4, 8]],
         )));
-        let mut samples = close_probe(&mut Agreement, candidate).expect("probe closes");
+        let mut samples = close_probe(&mut TokenAgreement, candidate).expect("probe closes");
         // A call no other side computed is not judged.
         samples.extend(
-            close_probe(&mut Agreement, forward(vec![1, 2], Vec::new())).expect("probe closes"),
+            close_probe(&mut TokenAgreement, forward(vec![1, 2], Vec::new()))
+                .expect("probe closes"),
         );
 
         assert_eq!(
@@ -279,7 +280,7 @@ mod agreement {
     fn a_differing_choice_of_no_stated_candidates_departs() {
         let mut candidate = forward(vec![3], Vec::new());
         candidate.reference = Some(Box::new(forward(vec![4], Vec::new())));
-        let samples = close_probe(&mut Agreement, candidate).expect("probe closes");
+        let samples = close_probe(&mut TokenAgreement, candidate).expect("probe closes");
 
         assert_eq!(
             samples,

@@ -564,6 +564,136 @@ __global__ void __launch_bounds__(GR_THREADS, 2) k_gemm_reduce_coop(const __grid
 #endif
 }
 
+// =============================================================================================
+// Steps of 9 to DL_TOKENS tokens: the stream gate's down projection with its sums complete and the low-rank
+// activation, in one launch, in place of the split-K GEMM over every SM and `k_lowop`:
+//   low[t] = bf16(silu(d[t] / 4)) and inj[t] = bf16(d[t][320 .. 323]),   d[t] = down x[t].
+// A cluster of DL_PARTS CTAs owns one 128-row tile of `down`, each CTA a 1/DL_PARTS of K: before its dependency wait a
+// CTA copies its whole slice of the tile (40 K steps) into shared memory, after it the tokens' slice of x, and its
+// tensor cores accumulate the slice into tensor memory. The cluster then adds its CTAs' accumulators in rank order
+// through distributed shared memory, CTA j the tile's rows 8j .. 8j + 7, and writes `k_lowop`'s outputs from the
+// sums. No partial goes through global memory and no launch waits for one: the split over K stays inside clusters,
+// whose CTAs the launch places together. 48 CTAs take the 3 tiles, so the up projection after it stages its weights
+// on the SMs they leave.
+// =============================================================================================
+struct DownLowP {
+  const uint8_t* A;        // the down projection, tile-major (`weights.cuh`'s down_t)
+  const uint8_t* B;        // x in the operand layout [window][1280][NW][16 B]
+  uint8_t* lowop;          // out: [token tile][40][M][16 B]
+  uint16_t* inj;           // out: inj[t * inj_stride + j]
+  int T, NW, M, inj_stride;
+  Trace tr;
+};
+constexpr int DL_PARTS = 16;                        // CTAs of a cluster: the split over K
+constexpr int DL_KS = HC * HIDDEN / 16 / DL_PARTS;  // K steps a CTA takes (40)
+constexpr int DL_TOKENS = 32;                       // the most tokens a step may have: one tensor-memory block of 32
+constexpr int DL_TILES = (DOWN_ROWS + 127) / 128;   // 3 tiles, a cluster each
+constexpr int DL_THREADS = 256;
+constexpr uint32_t DL_W = DL_KS * 4096;             // a full tile's slice (bytes); the last tile's is smaller
+constexpr uint32_t DL_B = DL_KS * DL_TOKENS * 32;   // the tokens' slice of x at the widest window
+constexpr int DL_SMEM = 128 + DL_W + G_PAD + DL_B;
+static_assert(DL_KS * DL_PARTS == HC * HIDDEN / 16, "the cluster's CTAs split K evenly");
+static_assert(DL_TOKENS * 128 * 4 <= (int)DL_W, "the accumulators of every token fit in the weights' place");
+static_assert(DL_THREADS == 8 * DL_TOKENS, "a thread sums one (row, token) of a CTA's 8 rows");
+
+__global__ void __launch_bounds__(DL_THREADS, 1) k_down_low(const __grid_constant__ DownLowP p) {
+#if GDN_TARGET
+  HLSE_PDL_CONSTANT(p, A);  // a weight, read before the wait
+  extern __shared__ __align__(128) uint8_t sm[];
+  uint64_t* wbar = reinterpret_cast<uint64_t*>(sm);
+  uint64_t* bbar = wbar + 1;
+  uint64_t* done = wbar + 2;
+  uint32_t* tmaddr = reinterpret_cast<uint32_t*>(sm + 64);
+  uint8_t* ws = sm + 128;                 // the slice of the tile, then (after the products) the accumulators
+  uint8_t* xs = ws + DL_W + G_PAD;        // the tokens' slice of x
+  float* red = reinterpret_cast<float*>(ws);   // [token][128 rows]
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int part = (int)cluster_rank(), tile = (int)blockIdx.x / DL_PARTS;
+  const int groups = tile_groups(DOWN_ROWS, 128, tile);
+  const uint32_t a_step = groups * 256, b_step = p.NW * 32;
+  const int k0 = part * DL_KS;
+  trace_start(p.tr);
+  pdl_launch();
+  if (threadIdx.x == 0) {
+    mbar_init(wbar, 1); mbar_init(bbar, 1); mbar_init(done, 1);
+    fence_mbar_init();
+    // The tile's K steps are contiguous in the tile-major layout: one copy, single-use weights evicted first.
+    const uint8_t* src = p.A + (size_t)tile * 16 * 256 * (HC * HIDDEN / 16) + (size_t)k0 * a_step;
+    mbar_expect_tx(wbar, DL_KS * a_step);
+    bulk_g2s_hint(ws, src, DL_KS * a_step, wbar, policy_evict_first());
+  }
+  if (warp == 0) tmem_alloc_keep(tmaddr, 32);
+  pdl_wait();
+  trace_wait(p.tr);
+
+  if (threadIdx.x == 0) {
+    mbar_expect_tx(bbar, DL_KS * b_step);
+    bulk_g2s(xs, p.B + (size_t)2 * k0 * p.NW * 16, DL_KS * b_step, bbar);
+    fence_after();
+    const uint32_t tm = *tmaddr, idesc = idesc_bf16(128, p.NW);
+    mbar_wait(wbar, 0);
+    mbar_wait(bbar, 0);
+    uint32_t alo = dlo(smem_u32(ws), groups * 128), blo = dlo(smem_u32(xs), p.NW * 16);
+    for (int i = 0; i < DL_KS; i++) { mma_bf16_lo(tm, alo, blo, idesc, i != 0); alo += a_step >> 4; blo += b_step >> 4; }
+    mma_commit(done);
+    mbar_wait(done, 0);
+  }
+  __syncthreads();   // the accumulators are complete, and the tile's slice is no longer read
+  fence_after();
+  const uint32_t tm = *tmaddr;
+  // TMEM -> shared memory: a thread of quadrant q is row 32q + lane; the two warps of a quadrant take alternate
+  // groups of 8 tokens.
+  {
+    const int q = warp & 3, half = warp >> 2, r = q * 32 + lane;
+    const int ngrp = (p.T + 7) / 8;
+    for (int g = half; g < ngrp; g += 2) {
+      uint32_t u[8];
+      tmem_ld8u(tm + g * 8 + ((uint32_t)q << 21), u);
+      tmem_wait_ld();
+#pragma unroll
+      for (int j = 0; j < 8; j++) red[(g * 8 + j) * 128 + r] = __uint_as_float(u[j]);
+    }
+  }
+  cluster_sync();
+  // CTA `part` adds the cluster's accumulators of the tile's rows 8 part .. 8 part + 7, a (row, token) a thread.
+  const int i = threadIdx.x & 7, t = threadIdx.x >> 3;
+  const int row = tile * 128 + part * 8 + i;
+  float d = 0.f;
+  if (t < p.T && part * 8 < groups * 8) {
+    const float* local = red + t * 128 + part * 8 + i;
+    float v[DL_PARTS];
+#pragma unroll
+    for (int k = 0; k < DL_PARTS; k++) v[k] = ld_cluster(local, k);
+#pragma unroll
+    for (int k = 0; k < DL_PARTS; k++) d += v[k];
+  }
+  // `k_lowop`'s outputs: an 8-row column of the low-rank operand a token (lane i = 0 of its 8 stores it), and the
+  // injection logits.
+  float f = d * 0.25f;
+  f = f * sigmoid_fast(f);
+  const uint32_t bits = (uint32_t)f2bf(f);
+  uint32_t packed[4];
+#pragma unroll
+  for (int k = 0; k < 4; k++) {
+    const uint32_t lo = __shfl_sync(0xffffffffu, bits, (lane & ~7) + 2 * k);
+    const uint32_t hi = __shfl_sync(0xffffffffu, bits, (lane & ~7) + 2 * k + 1);
+    packed[k] = lo | (hi << 16);
+  }
+  if (t < p.T) {
+    if (row < HC_RANK && i == 0) {
+      const int w = t / p.M, n = t - w * p.M;
+      *reinterpret_cast<uint4*>(p.lowop + (((size_t)w * (HC_RANK / 8) + (row >> 3)) * p.M + n) * 16) =
+          make_uint4(packed[0], packed[1], packed[2], packed[3]);
+    } else if (row >= HC_RANK && row < DOWN_ROWS) {
+      p.inj[(size_t)t * p.inj_stride + (row - HC_RANK)] = f2bf(d);
+    }
+  }
+  cluster_sync();   // no CTA leaves while another reads its accumulators
+  if (warp == 0) tmem_dealloc(tm, 32);
+  trace_end(p.tr);
+#endif
+}
+
 // Split-K partial slice parameters for `k_gemm` cell `(g, w)`.
 __device__ __forceinline__ void splitk_cell(
     int nsm_gemm, int ngroup, int nwin, int g, int w, int& cta0, int& parts) {
@@ -2137,14 +2267,26 @@ int32_t refuse(hlse_gdn_layer_call* call, const char* message) {
   return 1;
 }
 
+// A launch of `grid` CTAs, in clusters of `cluster` CTAs along x when `cluster` > 1.
 template <class P>
-cudaError_t launch(void (*kernel)(P), const P& p, int grid, int threads, int smem, cudaStream_t s, bool pdl) {
+cudaError_t launch(void (*kernel)(P), const P& p, int grid, int threads, int smem, cudaStream_t s, bool pdl, int cluster = 1) {
   cudaLaunchConfig_t cfg = {};
   cfg.gridDim = dim3(grid); cfg.blockDim = dim3(threads); cfg.dynamicSmemBytes = smem; cfg.stream = s;
-  cudaLaunchAttribute attr[1];
-  attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-  attr[0].val.programmaticStreamSerializationAllowed = 1;
-  cfg.attrs = attr; cfg.numAttrs = pdl ? 1 : 0;
+  cudaLaunchAttribute attr[2];
+  int n = 0;
+  if (pdl) {
+    attr[n].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr[n].val.programmaticStreamSerializationAllowed = 1;
+    n++;
+  }
+  if (cluster > 1) {
+    attr[n].id = cudaLaunchAttributeClusterDimension;
+    attr[n].val.clusterDim.x = (unsigned)cluster;
+    attr[n].val.clusterDim.y = 1;
+    attr[n].val.clusterDim.z = 1;
+    n++;
+  }
+  cfg.attrs = attr; cfg.numAttrs = n;
   void* args[] = {(void*)&p};
   return cudaLaunchKernelExC(&cfg, (const void*)kernel, args);
 }
@@ -2164,6 +2306,7 @@ cudaError_t set_attributes() {
                                                  {(const void*)k_combine<4, false>, 4 * 322 * 16},
                                                  {(const void*)k_combine<4, true>, 4 * 322 * 16},
                                                  {(const void*)k_gemm, CHAIN_SMEM_MAX},
+                                                 {(const void*)k_down_low, DL_SMEM},
                                                  {(const void*)k_gemm_reduce_v4, 0}, {(const void*)k_gemm_reduce_coop, 0},
                                                  {(const void*)k_lowop<false>, 0}, {(const void*)k_lowop<true>, 0},
                                                  {(const void*)k_up_unfused, UP_SMEM_MAX}, {(const void*)k_up_fused, UP_SMEM_MAX},
@@ -2180,6 +2323,12 @@ cudaError_t set_attributes() {
     if (now.preferredShmemCarveout != cudaSharedmemCarveoutMaxShared) {
       if (cudaError_t e = cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared)) return e;
     }
+  }
+  // `k_down_low`'s clusters of DL_PARTS (16) CTAs exceed the portable cluster size.
+  cudaFuncAttributes now{};
+  if (cudaError_t e = cudaFuncGetAttributes(&now, (const void*)k_down_low)) return e;
+  if (now.nonPortableClusterSizeAllowed == 0) {
+    if (cudaError_t e = cudaFuncSetAttribute((const void*)k_down_low, cudaFuncAttributeNonPortableClusterSizeAllowed, 1)) return e;
   }
   return cudaSuccess;
 }
@@ -2209,6 +2358,7 @@ struct Runner {
   States st;
   int T, B, span, N, nsm, NWd, Mu, NWs, NW2;
   bool fuse_low;   // no k_lowop: the up projection works out its own operand
+  bool down_whole; // 9 to 32 tokens: down_low, the down projection's sums complete and the low-rank activation in one kernel
   bool fuse_sh;    // no kernel for the shared expert: the routing kernel does it
   bool first;      // the next launch is the first of this call: launched without programmatic dependence
   const char* failed = nullptr;
@@ -2219,8 +2369,8 @@ struct Runner {
   // The first kernel of a call waits for everything before it on the stream: what precedes it is no stage of this
   // layer, and its pre-wait part (the first combine's loads, the clearing of scratch) must not run beside it. Every
   // later kernel overlaps its predecessor and waits for it with griddepcontrol.wait.
-  template <class P> int go(void (*kernel)(P), const P& p, int grid, int threads, int smem, cudaStream_t stream, bool pdl = true) {
-    const cudaError_t e = launch(kernel, p, grid, threads, smem, stream, pdl && !first);
+  template <class P> int go(void (*kernel)(P), const P& p, int grid, int threads, int smem, cudaStream_t stream, bool pdl = true, int cluster = 1) {
+    const cudaError_t e = launch(kernel, p, grid, threads, smem, stream, pdl && !first, cluster);
     first = false;
     if (e != cudaSuccess) { failed = cudaGetErrorString(e); return 1; }
     return 0;
@@ -2305,13 +2455,28 @@ struct Runner {
     const int cgrid = min(2 * nsm, T * HC);
     return go(first ? k_combine<1, true> : k_combine<1, false>, p, cgrid, COMBINE_THREADS, 0, s);
   }
-  // `down_k` (TG=3) merges all 3 row tiles of `DOWN_ROWS` (324) into one group for maximum
-  // split-K parallelism whenever the split-K partial buffer fits within `PART_BYTES`; otherwise
-  // `down_t` (TG=1) cuts the per-CTA partial footprint by 3x so `gemm()` never exceeds `PART_BYTES`.
+  // Choose between `down_k` (TG=3, one group of all three 128-row tiles) and `down_t` (TG=1,
+  // three single-tile groups) by total memory traffic of `down()` and `lowop()` within
+  // `PART_BYTES`: weight reads are identical, `xop` activation reads scale with `ngroup`, and
+  // split-K partial writes (`k_gemm`) and reads (`k_lowop` / `k_gemm_reduce`) scale with `tg`.
   int down_tg() const {
+    const int nwin = N / NWd;
     const uint64_t tg3_part_bytes =
         static_cast<uint64_t>(nsm) * 3ULL * 128ULL * static_cast<uint64_t>(NWd) * 4ULL;
-    return tg3_part_bytes <= PART_BYTES ? 3 : 1;
+    if (tg3_part_bytes > PART_BYTES) return 1;
+    const auto traffic = [&](int tg) -> uint64_t {
+      const int ngroup = ((DOWN_ROWS + 127) / 128 + tg - 1) / tg;
+      const int ncell = ngroup * nwin;
+      const uint64_t xop_bytes =
+          static_cast<uint64_t>(ngroup) * static_cast<uint64_t>(T) * HC * HIDDEN * 2ULL;
+      if (nsm <= ncell) return xop_bytes;
+      const uint64_t part_write =
+          static_cast<uint64_t>(nsm) * static_cast<uint64_t>(tg) * 128ULL * static_cast<uint64_t>(NWd) * 4ULL;
+      const uint64_t part_read =
+          static_cast<uint64_t>(nsm / ncell) * static_cast<uint64_t>(DOWN_ROWS) * static_cast<uint64_t>(T) * 4ULL;
+      return xop_bytes + part_write + part_read;
+    };
+    return traffic(3) <= traffic(1) ? 3 : 1;
   }
   int down(int which) {
     // At T <= 8 (`fuse_low`), run the small cooperative reducer so `k_up<true>` CTAs do not each
@@ -2355,6 +2520,24 @@ struct Runner {
     const int lgrid = max(1, min(nsm, (nwarps + (LOW_THREADS / 32) - 1) / (LOW_THREADS / 32)));
     if (use_coop) return go(k_lowop<true>, p, lgrid, LOW_THREADS, 0, s);
     return go(k_lowop<false>, p, lgrid, LOW_THREADS, 0, s);
+  }
+  // 9 to 32 tokens (`down_whole`): `k_down_low` in place of `down` and `lowop`.
+  int down_low(int which) {
+    if (T > DL_TOKENS || NWd > DL_TOKENS || N != NWd) return fail("the clustered down projection takes at most 32 tokens");
+    DownLowP p{};
+    p.A = w<uint8_t>(kW.down_t[which]);
+    p.B = scr + (which ? kL.x2op : kL.x1op);
+    p.lowop = scr + kL.lowop;
+    p.inj = reinterpret_cast<uint16_t*>(which ? static_cast<uint8_t*>(call->logits_out) : scr + kL.inj1);
+    p.inj_stride = 4;
+    p.T = T; p.NW = NWd; p.M = Mu;
+    p.tr = Trace{nullptr, which ? S_DOWN2 : S_DOWN1};
+    return go(k_down_low, p, DL_TILES * DL_PARTS, DL_THREADS, DL_SMEM, s, true, DL_PARTS);
+  }
+  // The stream gate's down projection and its low-rank activation when `!fuse_low`.
+  int down_and_low(int which) {
+    if (down_whole) return down_low(which);
+    return down(which) || lowop(which);
   }
   int up(int which) {
     UpP p{};
@@ -2577,12 +2760,12 @@ struct Runner {
   // long-lived and several to an SM, keep the combine's (320 threads of some 160 registers each) off their SMs until
   // they finish, and the whole chain waits for those.
   int head() {
-    if (combine(0) || down(0) || (!fuse_low && lowop(0)) || up(0) || inproj() || gdn() || outproj() || allreduce(0) || combine(1)) return 1;
+    if (combine(0) || (fuse_low ? down(0) : down_and_low(0)) || up(0) || inproj() || gdn() || outproj() || allreduce(0) || combine(1)) return 1;
     return 0;
   }
   // The routed block after its combine, and its all-reduce.
   int tail() {
-    if (down(1) || (!fuse_low && lowop(1)) || up(1) || router() || route() || expert()) return 1;
+    if ((fuse_low ? down(1) : down_and_low(1)) || up(1) || router() || route() || expert()) return 1;
     if (!fuse_sh && shared()) return 1;
     return allreduce(1);
   }
@@ -2642,6 +2825,8 @@ int32_t run(hlse_gdn_layer_call* call, cudaStream_t stream) {
   // Up to 8 tokens the low-rank activation is part of the up projection's kernel: every CTA then repeats it for its
   // token tile, and an SM does only about 0.1 G tanh a second.
   r.fuse_low = r.T <= 8;
+  // From 9 to 32 tokens the down projection's split over K stays inside clusters (`k_down_low`).
+  r.down_whole = !r.fuse_low && r.T <= DL_TOKENS;
   // Up to 4 tokens the shared expert is part of the routing kernel.
   r.fuse_sh = r.T <= 4;
   // Part 3 (`tail`) starts with `down(1)` (k_gemm), whose pre-wait phase reads only immutable

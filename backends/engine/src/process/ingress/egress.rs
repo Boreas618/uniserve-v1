@@ -32,7 +32,7 @@ use service::{Connection, lock};
 /// backpressure never drop or crowd out daemon-visible state transitions (`Prepared`, `Switched`,
 /// `Committed`, `RolledBack`, `Parked`, `Serving`, `Drained`, `Fault`, `Stalled`, `Shrunk`).
 #[derive(Clone)]
-pub(crate) struct ProcessLink {
+pub(crate) struct DaemonLink {
     inner: Arc<ProcessLinkInner>,
 }
 
@@ -119,7 +119,7 @@ fn deliver_report(active: Option<&mut Connection>, frame: &Upstream) {
     }
 }
 
-impl ProcessLink {
+impl DaemonLink {
     /// Maximum droppable telemetry and outbound ask frames buffered before callers experience
     /// drops (telemetry) or backpressure (asks).
     const QUEUE_CAPACITY: usize = 256;
@@ -303,13 +303,13 @@ struct Waiting {
 
 /// The process interface's carrier of its packages' outbound connection asks.
 pub(crate) struct Relay {
-    link: ProcessLink,
+    link: DaemonLink,
     waiting: Mutex<Waiting>,
 }
 
 impl Relay {
     /// The relay of the interface whose write half is `link`.
-    pub(crate) fn new(link: ProcessLink) -> Self {
+    pub(crate) fn new(link: DaemonLink) -> Self {
         Self {
             link,
             waiting: Mutex::new(Waiting::default()),
@@ -505,7 +505,7 @@ mod tests {
     fn relay() -> (Arc<Relay>, crossbeam_channel::Receiver<Input>, Connection) {
         let (engine, daemon) = UnixStream::pair().unwrap();
         let engine = Connection::new(engine).unwrap();
-        let link = ProcessLink::new(engine.writer().unwrap()).unwrap();
+        let link = DaemonLink::new(engine.writer().unwrap()).unwrap();
         let relay = Arc::new(Relay::new(link));
         let (inbox, commands) = crossbeam_channel::unbounded();
         daemon::read_commands(0, engine, inbox, Arc::clone(&relay)).unwrap();
@@ -645,12 +645,12 @@ mod tests {
     #[test]
     fn lifecycle_reports_are_never_dropped_when_telemetry_floods_the_queue() {
         let (engine, daemon) = UnixStream::pair().unwrap();
-        let link = ProcessLink::new(Connection::new(engine).unwrap()).unwrap();
+        let link = DaemonLink::new(Connection::new(engine).unwrap()).unwrap();
         let mut daemon = Connection::new(daemon).unwrap();
 
         // Enqueue far more advisory telemetry reports than `QUEUE_CAPACITY` before the daemon
         // reads any frame, saturating the bounded traffic queue.
-        let flood = ProcessLink::QUEUE_CAPACITY * 4;
+        let flood = DaemonLink::QUEUE_CAPACITY * 4;
         for index in 0..flood {
             link.send_report(Report {
                 kind: Some(report::Kind::NonFiniteLogits(

@@ -108,14 +108,7 @@ pub(crate) fn lift_reclaim(
 ) -> Result<bool> {
     let (should_grow, workers) = {
         let mut state = lock(switch_host);
-        if !state.is_current_lift(gpu, lift_gen) {
-            return Ok(false);
-        }
-        state.active_gpus.remove(&gpu);
-        (
-            state.active_gpus.is_empty() && state.pending_reclaim.is_empty(),
-            state.worker_tracker(),
-        )
+        (state.confirm_lift(gpu, lift_gen), state.worker_tracker())
     };
     if !should_grow {
         return Ok(false);
@@ -125,8 +118,8 @@ pub(crate) fn lift_reclaim(
     {
         let state = lock(switch_host);
         if !state.is_current_lift(gpu, lift_gen)
-            || !state.active_gpus.is_empty()
-            || !state.pending_reclaim.is_empty()
+            || state.has_active_reclaim()
+            || state.has_pending_reclaim()
         {
             return Ok(false);
         }
@@ -648,8 +641,7 @@ fn finish_pass(
     let (reported_peers, interrupted) = {
         let mut state = lock(switch_host);
         if let Some(gid) = active_group {
-            let interrupted = state.is_group_cancelled(gid);
-            (state.finish_group(gid), interrupted)
+            state.finish_group(gid)
         } else if state.is_reclaim_cancelled(gpu, start_lift_epoch) {
             (Vec::new(), true)
         } else {

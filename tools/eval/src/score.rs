@@ -19,7 +19,7 @@ pub const ANSWER_MARKER: &str = "#### ";
 
 /// The form that decided one response's final answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Form {
+pub enum AnswerFormat {
     Marker,
     Boxed,
     None,
@@ -61,7 +61,7 @@ impl Number {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Answer {
     pub value: Option<Number>,
-    pub form: Form,
+    pub form: AnswerFormat,
 }
 
 #[expect(
@@ -102,17 +102,17 @@ pub fn extract_form(text: &str) -> Answer {
     {
         return Answer {
             value: parse_value(&captures["payload"]),
-            form: Form::Boxed,
+            form: AnswerFormat::Boxed,
         };
     }
     match marker {
         Some(marker) => Answer {
             value: parse_value(&text[marker + ANSWER_MARKER.len()..]),
-            form: Form::Marker,
+            form: AnswerFormat::Marker,
         },
         None => Answer {
             value: None,
-            form: Form::None,
+            form: AnswerFormat::None,
         },
     }
 }
@@ -161,9 +161,9 @@ pub fn score(records: &[&Record]) -> Score {
     for record in records.iter().filter(|record| record.is_success()) {
         let answer = record.with_generated_text(extract_form);
         match answer.form {
-            Form::Marker => score.by_marker += 1,
-            Form::Boxed => score.by_boxed += 1,
-            Form::None => score.without_form += 1,
+            AnswerFormat::Marker => score.by_marker += 1,
+            AnswerFormat::Boxed => score.by_boxed += 1,
+            AnswerFormat::None => score.without_form += 1,
         }
         let Some(value) = answer.value else {
             score.unparseable += 1;
@@ -188,7 +188,7 @@ mod tests {
         assert_eq!(extract("\\boxed{3}\n#### 18."), Some(Number::parse("18")));
         assert_eq!(extract("#### 1,234.50"), Some(Number::parse("1234.5")));
         assert_eq!(extract("#### $18"), Some(Number::parse("18.0")));
-        assert_eq!(extract_form("####20").form, Form::None);
+        assert_eq!(extract_form("####20").form, AnswerFormat::None);
         assert_eq!(extract("#### 18 apples"), None);
         assert_eq!(extract("#### The answer is 18"), None);
         assert_eq!(extract("#### 3\n\\boxed{\\frac{1}{2}}"), None);

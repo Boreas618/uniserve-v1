@@ -644,10 +644,10 @@ impl StopState {
 /// Only fills fields that are absent or `null` in `body`. When `apply_max_new_tokens` is true
 /// (chat completions), the checkpoint's `max_new_tokens` is stated as the request's
 /// `max_new_tokens` if the client stated neither `max_tokens` nor `max_completion_tokens`: a
-/// default the room the context leaves caps ([`TokenBound::Room`]), unlike a bound the client
+/// default the room the context leaves caps ([`TokenBound::Remaining`]), unlike a bound the client
 /// states, which the base refuses when the context cannot hold it.
 ///
-/// [`TokenBound::Room`]: hlse::request::TokenBound::Room
+/// [`TokenBound::Remaining`]: hlse::request::TokenBound::Remaining
 pub(crate) fn merge_generation_defaults(
     body: &mut Value,
     generation_config: &[u8],

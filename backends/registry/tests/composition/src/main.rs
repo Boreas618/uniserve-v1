@@ -1,25 +1,25 @@
 //! A deployment of the registry's composition tests: schedules mounted at child paths, which a
 //! schedule above them lends its decisions on to.
 //!
-//! - At `schedule`, `Hierarchical` by role; at `schedule/prefill`, `Arrival`; at
-//!   `schedule/decode`, `Arrival` that traps when it is lent the request [`MARKED`].
+//! - At `schedule`, `Hierarchical` by role; at `schedule/prefill`, `Fcfs`; at
+//!   `schedule/decode`, `Fcfs` that traps when it is lent the request [`MARKED`].
 //! - At `tenants`, `Hierarchical` by tenant: the requests of the isolation key `7` go to
 //!   `tenants/seven`, where nothing is mounted, and every other request to `tenants/others`, where
-//!   `Arrival` is.
+//!   `Fcfs` is.
 
 use hlse::decision::{Candidates, Pick};
 use hlse::register;
 use hlse::request::Request;
 use hlse::schedule::{Batch, Block, Budget, Group, Schedule, Shortage, Victim};
-use schedules::arrival::Arrival;
+use schedules::arrival::Fcfs;
 use schedules::hierarchical::{self, DECODE, Division, Hierarchical, PREFILL};
 
 /// The request whose decision makes the decode child trap.
 const MARKED: u64 = 999;
 
-/// `Arrival`, which traps when it is lent the request [`MARKED`].
+/// `Fcfs`, which traps when it is lent the request [`MARKED`].
 #[derive(Default)]
-struct Trapping(Arrival);
+struct Trapping(Fcfs);
 
 impl hlse::Checkpointable for Trapping {}
 
@@ -52,7 +52,7 @@ impl Schedule for Trapping {
 
 fn main() {
     hierarchical::register(Division::role(0.5));
-    hierarchical::register_child(PREFILL, Arrival::default());
+    hierarchical::register_child(PREFILL, Fcfs::default());
     hierarchical::register_child(DECODE, Trapping::default());
 
     register::policy::schedule_at(
@@ -62,12 +62,12 @@ fn main() {
             others: "tenants/others".to_owned(),
         }),
     );
-    hierarchical::register_child("tenants/others", Arrival::default());
+    hierarchical::register_child("tenants/others", Fcfs::default());
 
-    // A covered parent schedule: `Arrival` sits underneath a `Hierarchical` schedule whose
+    // A covered parent schedule: `Fcfs` sits underneath a `Hierarchical` schedule whose
     // `others` child traps on `MARKED`, so when the child faults the parent falls back to
-    // `Arrival` once the outer call returns.
-    register::policy::schedule_at("covered", Arrival::default());
+    // `Fcfs` once the outer call returns.
+    register::policy::schedule_at("covered", Fcfs::default());
     register::policy::schedule_at(
         "covered",
         Hierarchical::new(Division::Tenant {
@@ -75,6 +75,6 @@ fn main() {
             others: "covered/others".to_owned(),
         }),
     );
-    hierarchical::register_child("covered/seven", Arrival::default());
+    hierarchical::register_child("covered/seven", Fcfs::default());
     hierarchical::register_child("covered/others", Trapping::default());
 }

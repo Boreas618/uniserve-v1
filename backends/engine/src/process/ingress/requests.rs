@@ -398,7 +398,7 @@ impl EpochLoop {
             let taken: Vec<Arc<MappedMedia>> = media.by_ref().take(conditions).collect();
             // A request that arrives while others wait at the gate waits behind them, so the
             // gate releases in arrival order.
-            if self.requests.paused && self.lifecycle == Lifecycle::Serving {
+            if self.requests.paused && self.control.lifecycle() == Lifecycle::Serving {
                 self.requests.held.push_back((front, request, taken));
             } else {
                 self.admit(front, request, taken);
@@ -443,11 +443,24 @@ impl EpochLoop {
     fn admit(&mut self, front: usize, request: wire::Request, media: Vec<Arc<MappedMedia>>) {
         let id = request.id;
         let named = request.scheduler;
-        match self.lifecycle.admission() {
+        match self.control.admission() {
             Admission::Admit => {}
             Admission::HandBack => return self.hand_back(front, id),
-            Admission::Refuse(reason) => {
-                return self.reject(front, id, RejectionKind::Overloaded, reason.to_owned());
+            Admission::RefuseStarting => {
+                return self.reject(
+                    front,
+                    id,
+                    RejectionKind::Overloaded,
+                    "the engine is starting and serves nothing yet".to_owned(),
+                );
+            }
+            Admission::RefuseEnded => {
+                return self.reject(
+                    front,
+                    id,
+                    RejectionKind::Overloaded,
+                    "the engine serves nothing more".to_owned(),
+                );
             }
         }
         if self
@@ -1349,7 +1362,7 @@ mod tests {
     /// them: a window of 64 events never holds the 40 the predecessor took.
     #[test]
     fn a_takeover_counts_its_position_as_consumed_whichever_front_reports_first() {
-        platform::background::run(platform::Admission::Immediate, |background| {
+        platform::background::run(platform::Admission::Immediate, |_| {
             for report_first in [false, true] {
                 let (engine_front, _predecessor) = UnixStream::pair().unwrap();
                 let (engine_process, _daemon_process) = UnixStream::pair().unwrap();
@@ -1361,7 +1374,7 @@ mod tests {
 
                 // The predecessor's consumer takes 40 events and reports 32 of them.
                 generate(&mut main, 40);
-                main.input(background, consumed(0, PREDECESSOR, 32));
+                main.input(consumed(0, PREDECESSOR, 32));
                 assert_eq!(credit(&mailbox), 32);
 
                 // The successor attaches and takes the stream over at 40; the predecessor's report
@@ -1372,13 +1385,13 @@ mod tests {
                     engine_request: ENGINE.0,
                 });
                 if report_first {
-                    main.input(background, consumed(0, PREDECESSOR, 40));
+                    main.input(consumed(0, PREDECESSOR, 40));
                 }
-                main.input(background, frame(1, SUCCESSOR, takeover));
+                main.input(frame(1, SUCCESSOR, takeover));
                 if !report_first {
-                    main.input(background, consumed(0, PREDECESSOR, 40));
+                    main.input(consumed(0, PREDECESSOR, 40));
                 }
-                main.input(background, Input::FrontClosed(0));
+                main.input(Input::FrontClosed(0));
                 assert_eq!(
                     credit(&mailbox),
                     8,
@@ -1387,7 +1400,7 @@ mod tests {
 
                 // The request goes on streaming to the successor, whose reports count from 40.
                 generate(&mut main, 32);
-                main.input(background, consumed(1, SUCCESSOR, 72));
+                main.input(consumed(1, SUCCESSOR, 72));
                 assert_eq!(
                     credit(&mailbox),
                     32,
@@ -1435,7 +1448,7 @@ mod tests {
                 }
             });
 
-            main.input(background, Input::Terminate);
+            main.input(Input::Terminate);
             let ending = main.take_ending().expect("SIGTERM ends the control thread");
             assert!(main.end(background, ending).is_ok());
             scheduler.join().unwrap();
@@ -1487,11 +1500,11 @@ mod tests {
     /// neither, and gives neither to a scheduler.
     #[test]
     fn requests_that_reach_a_draining_engine_go_back_to_the_daemon_unadmitted() {
-        platform::background::run(platform::Admission::Immediate, |background| {
+        platform::background::run(platform::Admission::Immediate, |_| {
             let (engine_front, daemon_front) = UnixStream::pair().unwrap();
             let (engine_process, _daemon_process) = UnixStream::pair().unwrap();
             let (mut main, mailbox, _outputs) = serving(engine_front, engine_process);
-            main.lifecycle = Lifecycle::Serving;
+            main.enter_serving_for_test();
             // The operator paused admissions: the first request waits at the gate.
             main.requests.paused = true;
 
@@ -1517,10 +1530,10 @@ mod tests {
                     },
                 )),
             };
-            main.input(background, submit(7));
+            main.input(submit(7));
             let link = main.links.process_link;
-            main.input(background, Input::Command(link, Some(Box::new(drain))));
-            main.input(background, submit(8));
+            main.input(Input::Command(link, Some(Box::new(drain))));
+            main.input(submit(8));
 
             let mut daemon = Connection::new(daemon_front).unwrap();
             let mut seen = Vec::new();
@@ -1587,7 +1600,7 @@ mod tests {
 
     #[test]
     fn finished_stream_reclaims_immediately_when_consumed_reaches_terminal() {
-        platform::background::run(platform::Admission::Immediate, |background| {
+        platform::background::run(platform::Admission::Immediate, |_| {
             let (engine_front, _daemon_front) = UnixStream::pair().unwrap();
             let (engine_process, _daemon_process) = UnixStream::pair().unwrap();
             let (mut main, _mailbox, _outputs) = serving(engine_front, engine_process);
@@ -1608,11 +1621,11 @@ mod tests {
             assert!(main.requests.finished.contains_key(&ENGINE));
 
             // Partial Consumed keeps the unconsumed terminal event journaled.
-            main.input(background, consumed(0, PREDECESSOR, 2));
+            main.input(consumed(0, PREDECESSOR, 2));
             assert!(main.requests.finished.contains_key(&ENGINE));
 
             // Consumed reaching the terminal event immediately reclaims the finished journal and name.
-            main.input(background, consumed(0, PREDECESSOR, 3));
+            main.input(consumed(0, PREDECESSOR, 3));
             assert!(!main.requests.finished.contains_key(&ENGINE));
             assert!(!main.requests.named.contains_key(&(0, PREDECESSOR)));
         })
@@ -1623,7 +1636,7 @@ mod tests {
     /// reclaimed once the successor's consumer reports the terminal event.
     #[test]
     fn finished_stream_survives_front_close_and_reclaims_after_takeover_consumed() {
-        platform::background::run(platform::Admission::Immediate, |background| {
+        platform::background::run(platform::Admission::Immediate, |_| {
             let (engine_front, _predecessor) = UnixStream::pair().unwrap();
             let (engine_process, _daemon_process) = UnixStream::pair().unwrap();
             let (mut main, _mailbox, _outputs) = serving(engine_front, engine_process);
@@ -1640,7 +1653,7 @@ mod tests {
                 },
             )]);
             let _successor = attach_successor(&mut main);
-            main.input(background, Input::FrontClosed(0));
+            main.input(Input::FrontClosed(0));
             assert!(
                 main.requests.finished.contains_key(&ENGINE),
                 "finished journal must survive predecessor front close during execve"
@@ -1651,13 +1664,13 @@ mod tests {
                 events: 1,
                 engine_request: ENGINE.0,
             });
-            main.input(background, frame(1, SUCCESSOR, takeover));
+            main.input(frame(1, SUCCESSOR, takeover));
             assert!(main.requests.finished.contains_key(&ENGINE));
             assert_eq!(main.requests.named.get(&(1, SUCCESSOR)), Some(&ENGINE));
             assert!(!main.requests.named.contains_key(&(0, PREDECESSOR)));
 
             // Successor Consumed(3) immediately reclaims the finished journal.
-            main.input(background, consumed(1, SUCCESSOR, 3));
+            main.input(consumed(1, SUCCESSOR, 3));
             assert!(!main.requests.finished.contains_key(&ENGINE));
             assert!(!main.requests.named.contains_key(&(1, SUCCESSOR)));
         })
@@ -1668,7 +1681,7 @@ mod tests {
     /// journals over: they are reclaimed at its close.
     #[test]
     fn local_id_reuse_and_unattached_closed_front_reclaim_finished_journals() {
-        platform::background::run(platform::Admission::Immediate, |background| {
+        platform::background::run(platform::Admission::Immediate, |_| {
             let (engine_front, _daemon_front) = UnixStream::pair().unwrap();
             let (engine_process, _daemon_process) = UnixStream::pair().unwrap();
             let (mut main, _mailbox, _outputs) = serving(engine_front, engine_process);
@@ -1703,7 +1716,7 @@ mod tests {
                 },
             )]);
             assert!(main.requests.finished.contains_key(&second));
-            main.input(background, Input::FrontClosed(0));
+            main.input(Input::FrontClosed(0));
             assert!(!main.requests.finished.contains_key(&second));
             assert!(!main.requests.named.contains_key(&(0, PREDECESSOR)));
         })
@@ -1715,7 +1728,7 @@ mod tests {
     /// the requests it was handed over and they go on.
     #[test]
     fn a_front_closing_without_a_successor_cancels_its_requests() {
-        platform::background::run(platform::Admission::Immediate, |background| {
+        platform::background::run(platform::Admission::Immediate, |_| {
             for attached in [false, true] {
                 let (engine_front, _daemon_front) = UnixStream::pair().unwrap();
                 let (engine_process, _daemon_process) = UnixStream::pair().unwrap();
@@ -1737,7 +1750,6 @@ mod tests {
                 let _successor = attached.then(|| attach_successor(&mut main));
                 if attached {
                     main.input(
-                        background,
                         frame(
                             1,
                             SUCCESSOR,
@@ -1748,7 +1760,7 @@ mod tests {
                         ),
                     );
                 }
-                main.input(background, Input::FrontClosed(0));
+                main.input(Input::FrontClosed(0));
 
                 if attached {
                     assert!(mailbox.try_recv().is_err());
@@ -1773,7 +1785,7 @@ mod tests {
     /// it may take its requests back itself, and nothing is cancelled.
     #[test]
     fn a_successor_closing_before_its_takeovers_leaves_no_request_running() {
-        platform::background::run(platform::Admission::Immediate, |background| {
+        platform::background::run(platform::Admission::Immediate, |_| {
             for predecessor_closes in [true, false] {
                 let (engine_front, _daemon_front) = UnixStream::pair().unwrap();
                 let (engine_process, _daemon_process) = UnixStream::pair().unwrap();
@@ -1782,11 +1794,11 @@ mod tests {
 
                 let _successor = attach_successor(&mut main);
                 if predecessor_closes {
-                    main.input(background, Input::FrontClosed(0));
+                    main.input(Input::FrontClosed(0));
                 }
                 assert!(mailbox.try_recv().is_err());
 
-                main.input(background, Input::FrontClosed(1));
+                main.input(Input::FrontClosed(1));
                 if predecessor_closes {
                     assert!(matches!(
                         mailbox.try_recv(),

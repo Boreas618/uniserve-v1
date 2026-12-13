@@ -56,9 +56,28 @@ use std::time::Instant;
 
 use crossbeam_channel::{Receiver, Sender};
 use hlse_core::graph_lease::{
-    CaptureCoordinator, ColdFinishDecision, ColdFinishKind, ColdInstallDecision, ColdQuery,
-    InstallDecision, StashOutcome, WorkerKey,
+    CaptureCoordinator, CaptureInput, CaptureOutput, ColdFinishDecision, ColdFinishKind,
+    ColdInstallDecision, ColdQuery, InstallDecision, StashOutcome, WorkerKey,
 };
+use hlse_core::machine::Machine;
+
+#[inline]
+fn cc_step(cc: &mut CaptureCoordinator, input: CaptureInput) -> CaptureOutput {
+    cc.take(input);
+    let Some(out) = cc.next() else {
+        unreachable!("CaptureCoordinator::take must emit exactly one CaptureOutput")
+    };
+    out
+}
+
+#[inline]
+fn cc_ack(cc: &mut CaptureCoordinator, input: CaptureInput) -> bool {
+    match cc_step(cc, input) {
+        CaptureOutput::Ack => true,
+        CaptureOutput::Refused => false,
+        other => unreachable!("unexpected CaptureCoordinator output {other:?}"),
+    }
+}
 use ops::Generation;
 use platform::DeviceId;
 use service::lock;
@@ -1719,9 +1738,10 @@ impl CoordinatorInner {
 impl Readiness {
     /// Registers an initial default capture/planning instance for `runner` under `generation`.
     pub(crate) fn register_instance(&self, runner: usize, generation: u64) {
-        let _ = lock(&self.inner)
-            .coord
-            .register_instance(runner, generation);
+        let _ = cc_ack(
+            &mut lock(&self.inner).coord,
+            CaptureInput::RegisterInstance { runner, generation },
+        );
     }
 
     /// Submits background `Work` for `generation`, registering its lock-free interrupt flag and
@@ -1734,7 +1754,7 @@ impl Readiness {
     ) -> bool {
         let (admitted, cancelled_preplan_waiters) = {
             let mut inner = lock(&self.inner);
-            if !inner.coord.submit_work(generation) {
+            if !cc_ack(&mut inner.coord, CaptureInput::SubmitWork { generation }) {
                 inner.preplans_pending.remove(&generation);
                 let waiters = inner
                     .preplan_waiters
@@ -1784,7 +1804,7 @@ impl Readiness {
     pub(crate) fn shutdown(&self) {
         let (dropped_handles, dropped_cold, cancelled_waiters, cancelled_cold_waiters) = {
             let mut inner = lock(&self.inner);
-            inner.coord.shutdown();
+            let _ = cc_step(&mut inner.coord, CaptureInput::Shutdown);
             for flags in std::mem::take(&mut inner.cancel_flags).into_values() {
                 for flag in flags {
                     flag.store(true, Ordering::Release);
@@ -1836,8 +1856,14 @@ impl Readiness {
     pub(crate) fn cancel_background_older_than(&self, next: u64) {
         let (dropped_handles, dropped_cold, cancelled_cold_waiters) = {
             let mut inner = lock(&self.inner);
-            inner.coord.cancel_background_older_than(next);
-            inner.coord.cancel_in_flight_cold(next);
+            let _ = cc_step(
+                &mut inner.coord,
+                CaptureInput::CancelBackgroundOlderThan { next },
+            );
+            let _ = cc_step(
+                &mut inner.coord,
+                CaptureInput::CancelInFlightCold { below: next },
+            );
             let old_gens: Vec<u64> = inner
                 .cancel_flags
                 .keys()
@@ -1910,7 +1936,10 @@ impl Readiness {
     pub(crate) fn cancel_and_drain(&self, generation: u64) {
         let (dropped_handles, dropped_cold, cancelled_cold_waiters) = {
             let mut inner = lock(&self.inner);
-            inner.coord.cancel_and_drain(generation);
+            let _ = cc_step(
+                &mut inner.coord,
+                CaptureInput::CancelAndDrain { generation },
+            );
             if let Some(flags) = inner.cancel_flags.remove(&generation) {
                 for flag in flags {
                     flag.store(true, Ordering::Release);
@@ -1967,28 +1996,37 @@ impl Readiness {
 
     /// Enqueues a high-priority `Renew` replacing `runner`'s default instance with `generation`.
     pub(crate) fn enqueue_renew(&self, runner: usize, generation: u64) -> bool {
-        lock(&self.inner).coord.enqueue_renew(runner, generation)
+        cc_ack(
+            &mut lock(&self.inner).coord,
+            CaptureInput::EnqueueRenew { runner, generation },
+        )
     }
 
     /// Records completion of a high-priority `Renew` on the capture thread.
     pub(crate) fn run_renew_for(&self, runner: usize, generation: u64) {
-        let _ = lock(&self.inner).coord.run_renew_for(runner, generation);
+        let _ = cc_ack(
+            &mut lock(&self.inner).coord,
+            CaptureInput::RunRenewFor { runner, generation },
+        );
     }
 
     /// Whether any high-priority `Renew` is currently pending.
     pub(crate) fn has_pending_renew(&self) -> bool {
-        !lock(&self.inner).coord.renew_pending.is_empty()
+        !lock(&self.inner).coord.renew_pending().is_empty()
     }
 
     /// Admits queued background `Work` for `generation` onto the capture thread when no `Renew`
     /// is pending and no other `active_work` is running.
     pub(crate) fn start_bg_work_for(&self, generation: u64) -> bool {
-        lock(&self.inner).coord.start_bg_work_for(generation)
+        cc_ack(
+            &mut lock(&self.inner).coord,
+            CaptureInput::StartBgWorkFor { generation },
+        )
     }
 
     /// Clears `active_work` after `Work` and its `Work::instances` leases have been dropped.
     pub(crate) fn finish_active_work(&self) {
-        lock(&self.inner).coord.finish_active_work();
+        let _ = cc_step(&mut lock(&self.inner).coord, CaptureInput::FinishActiveWork);
     }
 
     /// Whether background work for `generation` was cancelled.
@@ -2011,7 +2049,7 @@ impl Readiness {
         inner.buckets.lookup(&key.1).is_some_and(|bid| {
             inner
                 .coord
-                .readiness_ready
+                .readiness_ready()
                 .contains_key(&(generation, (key.0, bid)))
         })
     }
@@ -2020,18 +2058,24 @@ impl Readiness {
     /// cross-node `StageCold -> Activate` synchronization (`true`) or deliver `Job::InstallCold`
     /// straight to this worker's queue (`false`).
     pub(crate) fn set_staged_cold_install(&self, staged: bool) {
-        lock(&self.inner).coord.set_staged_cold_install(staged);
+        let _ = cc_step(
+            &mut lock(&self.inner).coord,
+            CaptureInput::SetStagedColdInstall { staged },
+        );
     }
 
     /// Marks `generation` actively executing a cold capture on the capture thread (blocking
     /// `flush_drains` until [`Self::finish_active_cold`] runs).
     fn begin_active_cold(&self, generation: u64) -> bool {
-        lock(&self.inner).coord.begin_active_cold(generation)
+        cc_ack(
+            &mut lock(&self.inner).coord,
+            CaptureInput::BeginActiveCold { generation },
+        )
     }
 
     /// Clears `CaptureCoordinator::active_cold` after the capture thread drops its handles.
     fn finish_active_cold(&self) {
-        lock(&self.inner).coord.finish_active_cold();
+        let _ = cc_step(&mut lock(&self.inner).coord, CaptureInput::FinishActiveCold);
     }
 
     /// Permanently retires cold captures for generations strictly older than committed
@@ -2039,7 +2083,7 @@ impl Readiness {
     pub(crate) fn commit_generation(&self, generation: u64) {
         let (dropped_cold, cancelled_waiters) = {
             let mut inner = lock(&self.inner);
-            inner.coord.commit_cold(generation);
+            let _ = cc_step(&mut inner.coord, CaptureInput::CommitCold { generation });
             let old_cold_keys: Vec<(u64, WorkerKey)> = inner
                 .cold_handles
                 .keys()
@@ -2076,8 +2120,15 @@ impl Readiness {
     /// `evict_unused_matching`) by removing it from [`CaptureCoordinator::readiness_ready`].
     pub(crate) fn mark_evicted(&self, generation: u64, key: &Key) {
         let mut inner = lock(&self.inner);
-        let wk = inner.intern_key(key);
-        inner.coord.evict_ready(generation, wk);
+        let (runner, bucket) = inner.intern_key(key);
+        let _ = cc_step(
+            &mut inner.coord,
+            CaptureInput::EvictReady {
+                generation,
+                runner,
+                bucket,
+            },
+        );
     }
 
     /// Records a cold-capture admission/enqueue failure tombstone for `(generation, key)` and
@@ -2090,7 +2141,16 @@ impl Readiness {
             // If `enqueue_cold_capture` already admitted `(generation, wk)` into `cold_state`,
             // it already invoked `cold_notify` prior to `send_priority`. Only invoke `cold_notify`
             // here when failure happened before admission (e.g. missing capturer or kernels).
-            let was_in_flight = inner.coord.fail_cold(generation, wk);
+            let CaptureOutput::ColdFailed(was_in_flight) = cc_step(
+                &mut inner.coord,
+                CaptureInput::FailCold {
+                    generation,
+                    runner: wk.0,
+                    bucket: wk.1,
+                },
+            ) else {
+                unreachable!("FailCold must emit ColdFailed");
+            };
             let dropped = inner.cold_handles.remove(&(generation, wk));
             inner
                 .cold_failed_reasons
@@ -2128,10 +2188,17 @@ impl Readiness {
 
     /// Completes any pending drains whose capture-thread leases are zero.
     pub(crate) fn flush_drains(&self) -> Vec<u64> {
-        lock(&self.inner).coord.flush_drains()
+        let mut inner = lock(&self.inner);
+        let mut drained = Vec::new();
+        while let CaptureOutput::Drained(Some(g)) =
+            cc_step(&mut inner.coord, CaptureInput::CompleteNextDrain)
+        {
+            drained.push(g);
+        }
+        drained
     }
 
-    /// Records one completed background bucket through [`CaptureCoordinator::finish_bg_capture`].
+    /// Records one completed background bucket through [`CaptureCoordinator`].
     /// Returns `true` when stashed, `false` when dropped because `generation` was cancelled.
     pub(crate) fn finish_bg_capture(
         &self,
@@ -2143,8 +2210,16 @@ impl Readiness {
             let mut inner = lock(&self.inner);
             let wk = inner.intern_key(key);
             let has_graph = matches!(&result, Ok(Some(_)));
-            match inner.coord.finish_bg_capture(generation, wk, has_graph) {
-                StashOutcome::Stashed => {
+            match cc_step(
+                &mut inner.coord,
+                CaptureInput::FinishBgCapture {
+                    generation,
+                    runner: wk.0,
+                    bucket: wk.1,
+                    has_graph,
+                },
+            ) {
+                CaptureOutput::Stashed(StashOutcome::Stashed) => {
                     let cold_error = result.as_ref().err().map(ToString::to_string);
                     let prev = inner.handles.insert((generation, wk), result);
                     // Background `stash` satisfies `query_cold_status` while stashed; `readiness_ready`
@@ -2155,7 +2230,10 @@ impl Readiness {
                         .unwrap_or_default();
                     (true, prev, cold_waiters, cold_error)
                 }
-                StashOutcome::DroppedCancelled => (false, Some(result), Vec::new(), None),
+                CaptureOutput::Stashed(StashOutcome::DroppedCancelled) => {
+                    (false, Some(result), Vec::new(), None)
+                }
+                other => unreachable!("FinishBgCapture emitted unexpected {other:?}"),
             }
         };
         drop(dropped);
@@ -2191,11 +2269,16 @@ impl Readiness {
         let action = {
             let mut inner = lock(&self.inner);
             let wk = inner.intern_key(key);
+            let take_input = CaptureInput::TakeForInstall {
+                generation,
+                runner: wk.0,
+                bucket: wk.1,
+            };
             if inner.coord.is_bg_cancelled(generation) {
-                let _ = inner.coord.take_for_install(generation, wk);
+                let _ = cc_step(&mut inner.coord, take_input);
                 Action::Skip(inner.handles.remove(&(generation, wk)))
             } else if matches!(inner.handles.get(&(generation, wk)), Some(Err(_))) {
-                let _ = inner.coord.take_for_install(generation, wk);
+                let _ = cc_step(&mut inner.coord, take_input);
                 let Some(Err(error)) = inner.handles.remove(&(generation, wk)) else {
                     unreachable!("checked Err above")
                 };
@@ -2203,12 +2286,12 @@ impl Readiness {
                     .failed_reasons
                     .entry(generation)
                     .or_insert_with(|| error.to_string());
-                inner.coord.fail_readiness(generation);
+                let _ = cc_step(&mut inner.coord, CaptureInput::FailReadiness { generation });
                 let settled = inner.settle_generation(generation);
                 Action::Failed(error, settled)
             } else {
-                match inner.coord.take_for_install(generation, wk) {
-                    InstallDecision::Install { .. } => {
+                match cc_step(&mut inner.coord, take_input) {
+                    CaptureOutput::Install(InstallDecision::Install { .. }) => {
                         match inner.handles.remove(&(generation, wk)) {
                             Some(Ok(graph)) => Action::Install(graph),
                             Some(Err(error)) => {
@@ -2216,16 +2299,20 @@ impl Readiness {
                                     .failed_reasons
                                     .entry(generation)
                                     .or_insert_with(|| error.to_string());
-                                inner.coord.fail_readiness(generation);
+                                let _ = cc_step(
+                                    &mut inner.coord,
+                                    CaptureInput::FailReadiness { generation },
+                                );
                                 let settled = inner.settle_generation(generation);
                                 Action::Failed(error, settled)
                             }
                             None => Action::Skip(None),
                         }
                     }
-                    InstallDecision::AlreadyConsumed | InstallDecision::DropCancelled => {
-                        Action::Skip(inner.handles.remove(&(generation, wk)))
-                    }
+                    CaptureOutput::Install(
+                        InstallDecision::AlreadyConsumed | InstallDecision::DropCancelled,
+                    ) => Action::Skip(inner.handles.remove(&(generation, wk))),
+                    other => unreachable!("TakeForInstall emitted unexpected {other:?}"),
                 }
             }
         };
@@ -2264,25 +2351,40 @@ impl Readiness {
     ) -> (Option<u64>, Option<ColdNotify>) {
         let mut inner = lock(&self.inner);
         let wk = inner.intern_key(key);
-        let epoch = inner.coord.try_start_cold(generation, wk);
+        let CaptureOutput::ColdAdmitted(epoch) = cc_step(
+            &mut inner.coord,
+            CaptureInput::TryStartCold {
+                generation,
+                runner: wk.0,
+                bucket: wk.1,
+            },
+        ) else {
+            unreachable!("TryStartCold must emit ColdAdmitted");
+        };
         let notify = epoch.and_then(|_| inner.cold_notify.clone());
         (epoch, notify)
     }
 
-    /// Marks an in-flight cold capture cancelled through [`CaptureCoordinator::finish_cold`],
+    /// Marks an in-flight cold capture cancelled through [`CaptureCoordinator`],
     /// cancelling multi-rank cold-readiness waiters outside the coordinator lock only when this
     /// admission `epoch` still owned the `InFlight` entry.
     fn finish_cold_cancelled(&self, generation: u64, epoch: u64, key: &Key) {
         let waiters = {
             let mut inner = lock(&self.inner);
             let wk = inner.intern_key(key);
-            match inner
-                .coord
-                .finish_cold(generation, epoch, wk, ColdFinishKind::Cancelled)
-            {
-                ColdFinishDecision::DroppedCancelled {
+            match cc_step(
+                &mut inner.coord,
+                CaptureInput::FinishCold {
+                    generation,
+                    epoch,
+                    runner: wk.0,
+                    bucket: wk.1,
+                    kind: ColdFinishKind::Cancelled,
+                },
+            ) {
+                CaptureOutput::ColdFinished(ColdFinishDecision::DroppedCancelled {
                     settle_waiters: true,
-                } => inner
+                }) => inner
                     .cold_waiters
                     .remove(&(generation, wk))
                     .unwrap_or_default(),
@@ -2302,14 +2404,22 @@ impl Readiness {
         let waiters = {
             let mut inner = lock(&self.inner);
             let wk = inner.intern_key(key);
-            match inner
-                .coord
-                .finish_cold(generation, epoch, wk, ColdFinishKind::TransientRetry)
-            {
-                ColdFinishDecision::Retryable
-                | ColdFinishDecision::DroppedCancelled {
-                    settle_waiters: true,
-                } => inner
+            match cc_step(
+                &mut inner.coord,
+                CaptureInput::FinishCold {
+                    generation,
+                    epoch,
+                    runner: wk.0,
+                    bucket: wk.1,
+                    kind: ColdFinishKind::TransientRetry,
+                },
+            ) {
+                CaptureOutput::ColdFinished(
+                    ColdFinishDecision::Retryable
+                    | ColdFinishDecision::DroppedCancelled {
+                        settle_waiters: true,
+                    },
+                ) => inner
                     .cold_waiters
                     .remove(&(generation, wk))
                     .unwrap_or_default(),
@@ -2355,7 +2465,19 @@ impl Readiness {
             } else {
                 ColdFinishKind::PermanentFailure
             };
-            match inner.coord.finish_cold(generation, epoch, wk, kind) {
+            let CaptureOutput::ColdFinished(decision) = cc_step(
+                &mut inner.coord,
+                CaptureInput::FinishCold {
+                    generation,
+                    epoch,
+                    runner: wk.0,
+                    bucket: wk.1,
+                    kind,
+                },
+            ) else {
+                unreachable!("FinishCold must emit ColdFinished");
+            };
+            match decision {
                 ColdFinishDecision::Stashed { direct } => {
                     let Ok(graph) = result else {
                         unreachable!("Captured implies Ok(graph)")
@@ -2453,7 +2575,17 @@ impl Readiness {
         let (taken, dropped) = {
             let mut inner = lock(&self.inner);
             let wk = inner.intern_key(key);
-            match inner.coord.take_cold_for_install(generation, wk) {
+            let CaptureOutput::ColdInstall(decision) = cc_step(
+                &mut inner.coord,
+                CaptureInput::TakeColdForInstall {
+                    generation,
+                    runner: wk.0,
+                    bucket: wk.1,
+                },
+            ) else {
+                unreachable!("TakeColdForInstall must emit ColdInstall");
+            };
+            match decision {
                 ColdInstallDecision::Install => {
                     (inner.cold_handles.remove(&(generation, wk)), None)
                 }
@@ -2475,7 +2607,15 @@ impl Readiness {
         let (dropped, waiters, reason) = {
             let mut inner = lock(&self.inner);
             let wk = inner.intern_key(key);
-            inner.coord.discard_cold(generation, wk, permanent);
+            let _ = cc_step(
+                &mut inner.coord,
+                CaptureInput::DiscardCold {
+                    generation,
+                    runner: wk.0,
+                    bucket: wk.1,
+                    permanent,
+                },
+            );
             let dropped = inner.cold_handles.remove(&(generation, wk));
             let reason = if permanent {
                 let stored = inner
@@ -2554,9 +2694,15 @@ impl Readiness {
             } else {
                 inner.preplans_pending.remove(&generation);
             }
-            inner
-                .coord
-                .begin_readiness(generation, order_ids, fresh, foreground);
+            let _ = cc_step(
+                &mut inner.coord,
+                CaptureInput::BeginReadiness {
+                    generation,
+                    order: order_ids,
+                    fresh,
+                    foreground,
+                },
+            );
             inner.failed_reasons.remove(&generation);
             inner.settle_generation(generation)
         };
@@ -2609,7 +2755,7 @@ impl Readiness {
                 .preplan_waiters
                 .remove(&generation)
                 .unwrap_or_default();
-            inner.coord.fail_readiness(generation);
+            let _ = cc_step(&mut inner.coord, CaptureInput::FailReadiness { generation });
             (inner.settle_generation(generation), preplan_waiters, stored)
         };
         finish(settled);
@@ -2632,7 +2778,7 @@ impl Readiness {
             if !inner.preplans_pending.contains(&generation) {
                 return Ok(());
             }
-            if inner.coord.shut_down
+            if inner.coord.is_shut_down()
                 || inner.coord.is_retired(generation)
                 || inner.coord.is_bg_cancelled(generation)
             {
@@ -2662,7 +2808,14 @@ impl Readiness {
         let (settled, cold_waiters) = {
             let mut inner = lock(&self.inner);
             let wk = inner.intern_key(&key);
-            inner.coord.mark_ready(generation, wk);
+            let _ = cc_step(
+                &mut inner.coord,
+                CaptureInput::MarkReady {
+                    generation,
+                    runner: wk.0,
+                    bucket: wk.1,
+                },
+            );
             let cold_waiters = inner
                 .cold_waiters
                 .remove(&(generation, wk))
@@ -2689,7 +2842,7 @@ impl Readiness {
                 .preplan_waiters
                 .remove(&generation)
                 .unwrap_or_default();
-            inner.coord.fail_readiness(generation);
+            let _ = cc_step(&mut inner.coord, CaptureInput::FailReadiness { generation });
             (inner.settle_generation(generation), preplan_waiters, stored)
         };
         finish(settled);
@@ -2705,14 +2858,14 @@ impl Readiness {
         let cancelled_preplan_waiters = {
             let mut inner = lock(&self.inner);
             let mut to_forget: BTreeSet<u64> = BTreeSet::new();
-            for i in 0..inner.coord.readiness_order.len() {
-                let g = *inner.coord.readiness_order.key_at(i);
+            for i in 0..inner.coord.readiness_order().len() {
+                let g = *inner.coord.readiness_order().key_at(i);
                 if g <= generation {
                     to_forget.insert(g);
                 }
             }
-            for i in 0..inner.coord.readiness_failed.len() {
-                let g = *inner.coord.readiness_failed.key_at(i);
+            for i in 0..inner.coord.readiness_failed().len() {
+                let g = *inner.coord.readiness_failed().key_at(i);
                 if g <= generation {
                     to_forget.insert(g);
                 }
@@ -2744,7 +2897,10 @@ impl Readiness {
             }
             let mut cancelled_preplan_waiters = Vec::new();
             for g in to_forget {
-                inner.coord.forget_readiness(g);
+                let _ = cc_step(
+                    &mut inner.coord,
+                    CaptureInput::ForgetReadiness { generation: g },
+                );
                 inner.failed_reasons.remove(&g);
                 inner.waiters.remove(&g);
                 inner.preplans_pending.remove(&g);
@@ -2771,10 +2927,10 @@ impl Readiness {
     /// them no serving graph serves; `None` before its preparation began.
     pub(crate) fn order(&self, generation: u64) -> Option<(Vec<Key>, usize)> {
         let inner = lock(&self.inner);
-        let order = inner.coord.readiness_order.get(&generation)?;
+        let order = inner.coord.readiness_order().get(&generation)?;
         let fresh = inner
             .coord
-            .readiness_fresh
+            .readiness_fresh()
             .get(&generation)
             .copied()
             .unwrap_or(0);
@@ -2785,10 +2941,10 @@ impl Readiness {
     /// gate `Prepared` and initial switch (`groups[0]`); `None` before its preparation began.
     pub(crate) fn foreground(&self, generation: u64) -> Option<(Vec<Key>, usize)> {
         let inner = lock(&self.inner);
-        let order = inner.coord.readiness_order.get(&generation)?;
+        let order = inner.coord.readiness_order().get(&generation)?;
         let foreground = inner
             .coord
-            .readiness_foreground
+            .readiness_foreground()
             .get(&generation)
             .copied()
             .unwrap_or(0);

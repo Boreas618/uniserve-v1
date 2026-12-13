@@ -1116,7 +1116,7 @@ impl BufferPool {
     }
 
     /// Records what a group's workers wrote into its `completed` word.
-    pub fn advance(&mut self, client: ClientId, group: GroupId, completed: u64)
+    pub(crate) fn advance(&mut self, client: ClientId, group: GroupId, completed: u64)
         requires
             old(self).inv(),
         ensures

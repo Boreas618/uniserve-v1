@@ -78,12 +78,12 @@ pub struct Bounds {
 
 /// A moving average and how many values it took.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Record {
+struct Ewma {
     mean: f64,
     samples: u64,
 }
 
-impl Record {
+impl Ewma {
     /// Takes `value` into the average with weight `weight`; the first value is the average.
     fn update(&mut self, value: f64, weight: f64) {
         self.mean = match self.samples {
@@ -95,11 +95,11 @@ impl Record {
 }
 
 /// The controller and its records.
-pub struct Layout {
+pub struct Parallelism {
     bounds: Bounds,
     period: Duration,
     /// The throughput each layout measured, by its index in `bounds.layouts` and the range.
-    records: BTreeMap<(usize, usize), Record>,
+    records: BTreeMap<(usize, usize), Ewma>,
     /// `(layout, range)` pairs already tried or measured in that range so exploration is finite.
     tried: BTreeSet<(usize, usize)>,
     /// The layout that served at the last call and the call it was first seen serving at.
@@ -108,7 +108,7 @@ pub struct Layout {
     calls: u64,
 }
 
-impl Layout {
+impl Parallelism {
     /// The controller of `bounds`, sampling at `bounds.window` (at least one second), with nothing
     /// measured.
     pub fn new(bounds: Bounds) -> Self {
@@ -169,11 +169,11 @@ impl Layout {
     }
 }
 
-/// Magic header and version tag for [`Layout`] checkpoint snapshots.
+/// Magic header and version tag for [`Parallelism`] checkpoint snapshots.
 const CHECKPOINT_MAGIC: [u8; 4] = *b"LAYT";
 const CHECKPOINT_VERSION: u8 = 3;
 
-/// Wire payload stored by [`Layout`] through [`hlse::encode_checkpoint`]:
+/// Wire payload stored by [`Parallelism`] through [`hlse::encode_checkpoint`]:
 /// `(calls, serving, records, tried)`.
 type LayoutCheckpoint = (
     u64,
@@ -182,7 +182,7 @@ type LayoutCheckpoint = (
     Vec<(u64, u64)>,
 );
 
-impl hlse::Checkpointable for Layout {
+impl hlse::Checkpointable for Parallelism {
     fn save(&mut self) -> Vec<u8> {
         let serving = self.serving.map(|(layout, since)| (layout as u64, since));
         let records = self
@@ -235,7 +235,7 @@ impl hlse::Checkpointable for Layout {
             if layout < layout_count && range < range_count {
                 let mean = f64::from_bits(mean_bits);
                 if mean.is_finite() {
-                    records.insert((layout, range), Record { mean, samples });
+                    records.insert((layout, range), Ewma { mean, samples });
                 }
             }
         }
@@ -255,7 +255,7 @@ impl hlse::Checkpointable for Layout {
     }
 }
 
-impl Controller for Layout {
+impl Controller for Parallelism {
     fn period(&self) -> Duration {
         self.period
     }
@@ -344,7 +344,7 @@ impl Controller for Layout {
 
 /// Registers the controller `layout` with `bounds`.
 pub fn register(bounds: Bounds) {
-    register::policy::controller("layout", Layout::new(bounds));
+    register::policy::controller("layout", Parallelism::new(bounds));
 }
 
 #[cfg(test)]
@@ -367,7 +367,12 @@ mod tests {
         }
     }
 
-    fn tune_layout(base: &mut Base, layout: &mut Layout, tp: u32, dp: u32) -> Option<(u32, u32)> {
+    fn tune_layout(
+        base: &mut Base,
+        layout: &mut Parallelism,
+        tp: u32,
+        dp: u32,
+    ) -> Option<(u32, u32)> {
         base.options_mut().tensor_parallel_size = tp;
         base.options_mut().data_parallel_size = dp;
         let options = base.options_mut().clone();
@@ -407,7 +412,7 @@ mod tests {
     #[test]
     fn explores_each_unmeasured_layout_once_then_switches_only_past_margin() {
         let mut base = Base::default();
-        let mut layout = Layout::new(Bounds {
+        let mut layout = Parallelism::new(Bounds {
             layouts: vec![(4, 1), (2, 2), (1, 4)],
             running: vec![16.0],
             window: secs(60),
@@ -451,7 +456,7 @@ mod tests {
     #[test]
     fn returning_to_measured_range_reuses_records_across_checkpoints_without_reexploring() {
         let mut base = Base::default();
-        let mut layout = Layout::new(bounds());
+        let mut layout = Parallelism::new(bounds());
 
         // First visit to range 1 (running = 32): measure (2, 1) = 100 -> explore (1, 2) = 150.
         base.series(RUNNING, 32.0);
@@ -461,7 +466,7 @@ mod tests {
 
         // Simulate epoch switch: daemon persists state and restores it on the new epoch.
         let snap = layout.save();
-        let mut layout = Layout::new(bounds());
+        let mut layout = Parallelism::new(bounds());
         layout.restore(snap);
 
         base.series(TOKENS, 150.0);
@@ -474,7 +479,7 @@ mod tests {
         assert_eq!(tune_layout(&mut base, &mut layout, 1, 2), Some((2, 1)));
 
         let snap = layout.save();
-        let mut layout = Layout::new(bounds());
+        let mut layout = Parallelism::new(bounds());
         layout.restore(snap);
 
         base.series(TOKENS, 80.0);
@@ -488,7 +493,7 @@ mod tests {
         assert_eq!(tune_layout(&mut base, &mut layout, 2, 1), Some((1, 2)));
 
         let snap = layout.save();
-        let mut layout = Layout::new(bounds());
+        let mut layout = Parallelism::new(bounds());
         layout.restore(snap);
 
         base.series(TOKENS, 150.0);
@@ -501,7 +506,7 @@ mod tests {
     #[test]
     fn exploration_does_not_repeat_when_proposal_is_not_applied() {
         let mut base = Base::default();
-        let mut layout = Layout::new(bounds());
+        let mut layout = Parallelism::new(bounds());
         base.series(RUNNING, 32.0);
         base.series(TOKENS, 100.0);
 
@@ -517,7 +522,7 @@ mod tests {
     #[test]
     fn publishes_per_layout_per_range_throughput_gauges() {
         let mut base = Base::default();
-        let mut layout = Layout::new(bounds());
+        let mut layout = Parallelism::new(bounds());
         base.series(RUNNING, 32.0);
         base.series(TOKENS, 100.0);
 
@@ -530,7 +535,7 @@ mod tests {
         // After switching epochs and restoring checkpoint state, gauges for previously measured
         // layouts are emitted alongside newly measured layouts.
         let snap = layout.save();
-        let mut restored = Layout::new(bounds());
+        let mut restored = Parallelism::new(bounds());
         restored.restore(snap);
         base.clear_metrics();
         base.series(TOKENS, 150.0);
@@ -546,21 +551,21 @@ mod tests {
     #[test]
     fn ignores_trial_and_lifecycle_event_calls() {
         let mut base = Base::default();
-        let mut layout = Layout::new(bounds());
+        let mut layout = Parallelism::new(bounds());
         base.series(RUNNING, 32.0);
         base.series(TOKENS, 100.0);
 
         // Seed both layouts so a normal periodic call on (2, 1) would propose (1, 2).
         layout.records.insert(
             (0, 1),
-            Record {
+            Ewma {
                 mean: 100.0,
                 samples: 1,
             },
         );
         layout.records.insert(
             (1, 1),
-            Record {
+            Ewma {
                 mean: 150.0,
                 samples: 1,
             },
@@ -601,12 +606,12 @@ mod tests {
 
     #[test]
     fn layout_checkpoint_roundtrip_preserves_records_tried_serving_and_calls() {
-        let mut layout = Layout::new(bounds());
+        let mut layout = Parallelism::new(bounds());
         layout.calls = 12;
         layout.serving = Some((1, 5));
         layout.records.insert(
             (0, 1),
-            Record {
+            Ewma {
                 mean: 123.5,
                 samples: 4,
             },
@@ -615,13 +620,13 @@ mod tests {
         layout.tried.insert((1, 1));
         let snap = layout.save();
 
-        let mut restored = Layout::new(bounds());
+        let mut restored = Parallelism::new(bounds());
         restored.restore(snap);
         assert_eq!(restored.calls, 12);
         assert_eq!(restored.serving, Some((1, 5)));
         assert_eq!(
             restored.records.get(&(0, 1)),
-            Some(&Record {
+            Some(&Ewma {
                 mean: 123.5,
                 samples: 4,
             })
@@ -632,7 +637,7 @@ mod tests {
 
     #[test]
     fn layout_checkpoint_rejects_legacy_payload_and_prunes_out_of_bounds() {
-        let mut layout = Layout::new(bounds());
+        let mut layout = Parallelism::new(bounds());
         layout.calls = 7;
         layout.serving = Some((0, 3));
 
@@ -679,7 +684,7 @@ mod tests {
     #[test]
     fn idle_server_with_zero_running_requests_records_nothing_and_never_switches() {
         let mut base = Base::default();
-        let mut layout = Layout::new(bounds());
+        let mut layout = Parallelism::new(bounds());
         base.series(RUNNING, 0.0);
         base.series(TOKENS, 0.0);
 

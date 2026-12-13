@@ -112,9 +112,10 @@ fn peer_asks(parts: &[HostOverlapReport]) -> Vec<PeerAsk> {
 
 /// How one sanitizer GPU step is launched, decided once for all ranks of every host.
 enum HostDispatchOutcome {
-    /// No live serving route shares a GPU with the sanitizer on any host (idle or offloaded
-    /// GPUs): no serving step exists to order the step against, so each rank launches on its own
-    /// thread under the step's host-shared hold.
+    /// No live serving route shares a GPU with the sanitizer on any host (e.g., an epoch target
+    /// placed on non-overlapping GPUs or post-commit mid-switch handoff): no serving step exists
+    /// to order the step against, so each rank launches on its own thread under the step's
+    /// host-shared hold.
     Direct {
         actions: Vec<Option<SanitizerSlotAction>>,
         hold: Option<Arc<StepHold>>,

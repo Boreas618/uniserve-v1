@@ -252,7 +252,7 @@ impl Default for SamplingParams {
     fn default() -> Self {
         Self {
             n: 1,
-            max_tokens: TokenBound::Room { cap: None },
+            max_tokens: TokenBound::Remaining { cap: None },
             min_tokens: 0,
             temperature: 1.0,
             top_p: 1.0,
@@ -302,7 +302,7 @@ pub enum TokenBound {
     /// The room the context leaves after the prompt, at most `cap` when one is stated (a
     /// default such as a checkpoint's `max_new_tokens`, which the room cuts rather than
     /// refuses).
-    Room { cap: Option<u32> },
+    Remaining { cap: Option<u32> },
 }
 
 /// How many of a prompt's tokens are computed.

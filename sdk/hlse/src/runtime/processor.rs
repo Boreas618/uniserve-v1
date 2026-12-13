@@ -69,7 +69,7 @@ pub trait Processor: Sized + 'static {
     /// # Errors
     ///
     /// A conversation the model cannot be prompted with, naming the request's field at fault.
-    fn render(&self, messages: &Messages) -> std::result::Result<Prompt, Refusal>;
+    fn render(&self, messages: &Messages) -> std::result::Result<Prompt, RenderError>;
 
     /// Parses the completion so far into the message the API returns, as JSON: an object of
     /// `content`, `reasoning_content` and `tool_calls` (each `{"function": {"name",
@@ -119,9 +119,13 @@ pub trait Processor: Sized + 'static {
     ///
     /// A request the model or the deployment does not serve, naming the request's field at
     /// fault; the default refuses every request, for a model that generates no media.
-    fn process(&self, video: &Video, served: &Served) -> std::result::Result<Media, Refusal> {
+    fn process(
+        &self,
+        video: &Video,
+        served: &ProcessorLimits,
+    ) -> std::result::Result<Media, RenderError> {
         let _ = (video, served);
-        Err(Refusal::new("the model generates no media"))
+        Err(RenderError::new("the model generates no media"))
     }
 
     /// What the model generates for the deployment `served`, as JSON: its tasks, sizes,
@@ -132,7 +136,7 @@ pub trait Processor: Sized + 'static {
     ///
     /// A deployment the model does not serve; the default states none, for a model that
     /// generates no media.
-    fn capabilities(&self, served: &Served) -> Result<Vec<u8>> {
+    fn capabilities(&self, served: &ProcessorLimits) -> Result<Vec<u8>> {
         let _ = served;
         Err(Error::new("the model generates no media"))
     }
@@ -153,7 +157,7 @@ pub trait Processor: Sized + 'static {
     ///
     /// A deployment the model does not serve; the default states none, for a model that
     /// generates no media.
-    fn dummy_requests(&self, served: &Served) -> Result<Vec<Media>> {
+    fn dummy_requests(&self, served: &ProcessorLimits) -> Result<Vec<Media>> {
         let _ = served;
         Err(Error::new("the model generates no media"))
     }
@@ -212,7 +216,7 @@ pub enum ReferenceKind {
 /// for the processor (`mm_processor_kwargs`), a JSON object, empty when it states none, as a
 /// request's `extra_params` are; a processor refuses one it does not take.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct Served {
+pub struct ProcessorLimits {
     pub sizes: Vec<(u32, u32)>,
     pub max_seconds: Option<f64>,
     pub text_capacities: Vec<u32>,
@@ -314,14 +318,14 @@ pub struct Input {
 /// Why a conversation cannot be rendered: what a client reads, and the request's field at fault
 /// when one field is.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Refusal {
+pub struct RenderError {
     /// The request field at fault, when one field is (`messages`, `tools`).
     pub param: Option<String>,
     /// What is wrong.
     pub message: String,
 }
 
-impl Refusal {
+impl RenderError {
     /// A refusal naming no field.
     pub fn new(message: impl Into<String>) -> Self {
         Self {
@@ -339,7 +343,7 @@ impl Refusal {
     }
 }
 
-impl std::fmt::Display for Refusal {
+impl std::fmt::Display for RenderError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(&self.message)
     }
@@ -405,7 +409,7 @@ pub trait Processing {
         &self,
         processor: u64,
         messages: &Messages,
-    ) -> Result<std::result::Result<Prompt, Refusal>>;
+    ) -> Result<std::result::Result<Prompt, RenderError>>;
 
     /// `Processor::parse` of the opened processor.
     fn parse(&self, processor: u64, completion: &Completion) -> Result<Vec<u8>>;
@@ -421,14 +425,14 @@ pub trait Processing {
         &self,
         processor: u64,
         video: &Video,
-        served: &Served,
-    ) -> Result<std::result::Result<Media, Refusal>>;
+        served: &ProcessorLimits,
+    ) -> Result<std::result::Result<Media, RenderError>>;
 
     /// `Processor::capabilities` of the opened processor.
-    fn capabilities(&self, processor: u64, served: &Served) -> Result<Vec<u8>>;
+    fn capabilities(&self, processor: u64, served: &ProcessorLimits) -> Result<Vec<u8>>;
 
     /// `Processor::dummy_requests` of the opened processor.
-    fn dummy_requests(&self, processor: u64, served: &Served) -> Result<Vec<Media>>;
+    fn dummy_requests(&self, processor: u64, served: &ProcessorLimits) -> Result<Vec<Media>>;
 }
 
 crate::interface::define_interface_methods! {
@@ -484,21 +488,22 @@ impl Interface for dyn Processing {
 
             // process(processor, (video, served)) -> the media record, or why it is refused.
             methods::PROCESS => {
-                let (processor, (video, served)): (u64, (Video, Served)) = abi::decode(input)?;
+                let (processor, (video, served)): (u64, (Video, ProcessorLimits)) =
+                    abi::decode(input)?;
 
                 output(&processing.process(processor, &video, &served)?)
             }
 
             // capabilities(processor, served) -> what the model generates, as JSON.
             methods::CAPABILITIES => {
-                let (processor, served): (u64, Served) = abi::decode(input)?;
+                let (processor, served): (u64, ProcessorLimits) = abi::decode(input)?;
 
                 output(&processing.capabilities(processor, &served)?)
             }
 
             // dummy_requests(processor, served) -> the records of the largest requests.
             methods::DUMMY_REQUESTS => {
-                let (processor, served): (u64, Served) = abi::decode(input)?;
+                let (processor, served): (u64, ProcessorLimits) = abi::decode(input)?;
 
                 output(&processing.dummy_requests(processor, &served)?)
             }
@@ -519,12 +524,12 @@ impl Interface for dyn Processing {
 /// The [`Processing`] of the processor type `P`, owning its opened processor instances by opaque
 /// handle so handles never expose raw pointers across the guest boundary.
 #[cfg_attr(hlse_slice = "device", allow(dead_code))]
-pub(crate) struct Typed<P> {
+pub(crate) struct ErasedProcessor<P> {
     processors: Vec<(u64, P)>,
 }
 
 #[cfg_attr(hlse_slice = "device", allow(dead_code))]
-impl<P> Typed<P> {
+impl<P> ErasedProcessor<P> {
     pub(crate) const fn new() -> Self {
         Self {
             processors: Vec::new(),
@@ -533,7 +538,7 @@ impl<P> Typed<P> {
 }
 
 #[cfg_attr(hlse_slice = "device", allow(dead_code))]
-impl<P: Processor> Typed<P> {
+impl<P: Processor> ErasedProcessor<P> {
     fn processor(&self, handle: u64) -> Result<&P> {
         self.processors
             .iter()
@@ -542,7 +547,7 @@ impl<P: Processor> Typed<P> {
     }
 }
 
-impl<P: Processor> Processing for Typed<P> {
+impl<P: Processor> Processing for ErasedProcessor<P> {
     fn open(&mut self, checkpoint: &Checkpoint) -> Result<u64> {
         let processor = P::open(checkpoint)?;
         let handle = crate::register::next_guest_handle();
@@ -554,7 +559,7 @@ impl<P: Processor> Processing for Typed<P> {
         &self,
         processor: u64,
         messages: &Messages,
-    ) -> Result<std::result::Result<Prompt, Refusal>> {
+    ) -> Result<std::result::Result<Prompt, RenderError>> {
         Ok(self.processor(processor)?.render(messages))
     }
 
@@ -574,16 +579,16 @@ impl<P: Processor> Processing for Typed<P> {
         &self,
         processor: u64,
         video: &Video,
-        served: &Served,
-    ) -> Result<std::result::Result<Media, Refusal>> {
+        served: &ProcessorLimits,
+    ) -> Result<std::result::Result<Media, RenderError>> {
         Ok(self.processor(processor)?.process(video, served))
     }
 
-    fn capabilities(&self, processor: u64, served: &Served) -> Result<Vec<u8>> {
+    fn capabilities(&self, processor: u64, served: &ProcessorLimits) -> Result<Vec<u8>> {
         self.processor(processor)?.capabilities(served)
     }
 
-    fn dummy_requests(&self, processor: u64, served: &Served) -> Result<Vec<Media>> {
+    fn dummy_requests(&self, processor: u64, served: &ProcessorLimits) -> Result<Vec<Media>> {
         self.processor(processor)?.dummy_requests(served)
     }
 }
@@ -601,9 +606,9 @@ mod tests {
             Ok(Self)
         }
 
-        fn render(&self, messages: &Messages) -> std::result::Result<Prompt, Refusal> {
+        fn render(&self, messages: &Messages) -> std::result::Result<Prompt, RenderError> {
             if messages.json().is_empty() {
-                return Err(Refusal::of("messages", "no conversation"));
+                return Err(RenderError::of("messages", "no conversation"));
             }
             Ok(Prompt {
                 pieces: vec![
@@ -629,8 +634,8 @@ mod tests {
     }
 
     /// What the base reads back of `render` over `messages`, through the interface's dispatch.
-    fn rendered(messages: &[u8]) -> std::result::Result<Prompt, Refusal> {
-        let mut typed = Typed::<Placed>::new();
+    fn rendered(messages: &[u8]) -> std::result::Result<Prompt, RenderError> {
+        let mut typed = ErasedProcessor::<Placed>::new();
         let processing: &mut dyn Processing = &mut typed;
         let checkpoint = abi::encode(&0_u32).unwrap();
         let opened =
@@ -643,7 +648,7 @@ mod tests {
         let input = abi::encode(&(handle, Messages::new(messages.to_vec()))).unwrap();
         let reply =
             <dyn Processing as Interface>::dispatch(processing, methods::RENDER, &input).unwrap();
-        abi::decode::<std::result::Result<std::result::Result<Prompt, Refusal>, String>>(&reply)
+        abi::decode::<std::result::Result<std::result::Result<Prompt, RenderError>, String>>(&reply)
             .unwrap()
             .unwrap()
     }
@@ -688,15 +693,15 @@ mod tests {
             Ok(Self)
         }
 
-        fn render(&self, _messages: &Messages) -> std::result::Result<Prompt, Refusal> {
-            Err(Refusal::new("no conversation"))
+        fn render(&self, _messages: &Messages) -> std::result::Result<Prompt, RenderError> {
+            Err(RenderError::new("no conversation"))
         }
 
         fn parse(&self, _completion: &Completion) -> Result<Vec<u8>> {
             Ok(b"{}".to_vec())
         }
 
-        fn capabilities(&self, served: &Served) -> Result<Vec<u8>> {
+        fn capabilities(&self, served: &ProcessorLimits) -> Result<Vec<u8>> {
             Ok(served.options.clone())
         }
     }
@@ -705,7 +710,7 @@ mod tests {
     /// dispatch as the deployment states them, nested values included.
     #[test]
     fn a_deployment_s_processor_options_reach_the_processor() {
-        let mut typed = Typed::<Optioned>::new();
+        let mut typed = ErasedProcessor::<Optioned>::new();
         let processing: &mut dyn Processing = &mut typed;
         let checkpoint = abi::encode(&0_u32).unwrap();
         let opened =
@@ -716,10 +721,10 @@ mod tests {
             .unwrap();
 
         let options = br#"{"enlarge_references":true,"sizes":{"short_edge":1024}}"#.to_vec();
-        let served = Served {
+        let served = ProcessorLimits {
             sizes: vec![(1344, 768)],
             options: options.clone(),
-            ..Served::default()
+            ..ProcessorLimits::default()
         };
         let input = abi::encode(&(handle, served)).unwrap();
         let reply =
@@ -735,8 +740,8 @@ mod tests {
     /// another architecture without dereferencing raw addresses.
     #[test]
     fn handle_from_another_architecture_is_refused_safely() {
-        let mut placed = Typed::<Placed>::new();
-        let mut optioned = Typed::<Optioned>::new();
+        let mut placed = ErasedProcessor::<Placed>::new();
+        let mut optioned = ErasedProcessor::<Optioned>::new();
         let checkpoint = abi::encode(&0_u32).unwrap();
         let opened = <dyn Processing as Interface>::dispatch(
             &mut placed as &mut dyn Processing,
@@ -749,7 +754,7 @@ mod tests {
             .unwrap();
         assert_ne!(handle, 0);
 
-        let wrong_arch = abi::encode(&(handle, Served::default())).unwrap();
+        let wrong_arch = abi::encode(&(handle, ProcessorLimits::default())).unwrap();
         let err = <dyn Processing as Interface>::dispatch(
             &mut optioned as &mut dyn Processing,
             methods::CAPABILITIES,
@@ -762,7 +767,7 @@ mod tests {
             "unexpected error: {err}"
         );
 
-        let fabricated = abi::encode(&(u64::MAX, Served::default())).unwrap();
+        let fabricated = abi::encode(&(u64::MAX, ProcessorLimits::default())).unwrap();
         let err = <dyn Processing as Interface>::dispatch(
             &mut optioned as &mut dyn Processing,
             methods::CAPABILITIES,

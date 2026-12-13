@@ -128,7 +128,7 @@ impl WeightStore {
 
     /// The key this device's copy of `weight` is retained under.
     pub(super) fn key(&self, weight: &WeightKey) -> Key {
-        storage::key::device_weight(&storage_key(weight), &self.key_gpu)
+        storage::key::device_weight(&storage_key(weight), &self.gpu)
     }
 
     /// Whether a weight of `length` bytes shares an allocation with other weights rather than
@@ -195,9 +195,11 @@ impl WeightStore {
     }
 
     /// Registers `mapping` in the host-owned [`DeviceBufferRegistry`] outside `self.state` when
-    /// it backs live device memory (for zero-IPC intra-host weight derivation).
+    /// it backs live serving device memory (for zero-IPC intra-host weight derivation).
+    /// Read-only sanitizer stores skip registration so ephemeral verifier mappings never shadow
+    /// a serving epoch's live entries.
     pub(super) fn with_live_buffer(&self, key: Key, mut mapping: Mapping) -> Mapping {
-        if mapping.length > 0 && mapping.storage.device().is_some() {
+        if self.readonly.is_none() && mapping.length > 0 && mapping.storage.device().is_some() {
             let reg = self.client.device_buffers().register(
                 key,
                 LiveDeviceBuffer::from_storage(

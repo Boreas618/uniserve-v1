@@ -123,7 +123,17 @@ impl ResizeRig {
             }],
             schedulers: vec![vec![GroupId(0)]],
         };
-        let nums = pool.admit(CLIENT, &open).expect("admit dual arena");
+        Machine::take(
+            &mut pool,
+            hlse_core::buffer_pool::Input::Admit {
+                client: CLIENT,
+                open,
+            },
+        );
+        let nums = match pool.next_response() {
+            Some(Output::Admitted(res)) => res.expect("admit dual arena"),
+            other => panic!("expected Admitted, got {other:?}"),
+        };
         let rw = nums[0].0;
         let ro = nums[1].0;
         // Dual-arena `kv_rw` is epoch-private and unsegmented (full `[0, rw_pages)` quota seeded
@@ -139,22 +149,41 @@ impl ResizeRig {
                 )
             })
             .collect();
-        pool.grant_segments(ro, 0, &ro_segs, None)
-            .expect("grant ro");
-        pool.take(
-            QUEUE,
-            RequestId(1),
-            Request::Resize {
-                arena: u32::from(rw),
-                bytes: u64::from(rw_pages) * PAGE,
+        Machine::take(
+            &mut pool,
+            hlse_core::buffer_pool::Input::GrantSegments {
+                region: ro,
+                first: 0,
+                segments: ro_segs,
+                by_epoch: None,
             },
         );
-        pool.take(
-            QUEUE,
-            RequestId(2),
-            Request::Resize {
-                arena: u32::from(ro),
-                bytes: SCALE * PAGE,
+        match pool.next_response() {
+            Some(Output::Segment(res)) => res.expect("grant ro"),
+            other => panic!("expected Segment, got {other:?}"),
+        }
+        Machine::take(
+            &mut pool,
+            hlse_core::buffer_pool::Input::Request {
+                queue: QUEUE,
+                id: RequestId(1),
+                request: Request::Resize {
+                    arena: u32::from(rw),
+                    bytes: u64::from(rw_pages) * PAGE,
+                },
+                budget: usize::MAX,
+            },
+        );
+        Machine::take(
+            &mut pool,
+            hlse_core::buffer_pool::Input::Request {
+                queue: QUEUE,
+                id: RequestId(2),
+                request: Request::Resize {
+                    arena: u32::from(ro),
+                    bytes: SCALE * PAGE,
+                },
+                budget: usize::MAX,
             },
         );
         while pool.next_completion().is_some() {}
@@ -197,57 +226,50 @@ impl ResizeRig {
             .any(|m| matches!(m, QueuedMsg::Upcall { alloc: Some(_), .. }))
     }
 
+    fn send(&mut self, request: Request) {
+        let id = self.next_id();
+        Machine::take(
+            &mut self.pool,
+            hlse_core::buffer_pool::Input::Request {
+                queue: QUEUE,
+                id,
+                request,
+                budget: usize::MAX,
+            },
+        );
+    }
+
     fn seed_ro_full(&mut self) {
         let ow = self.next_owner;
         self.next_owner += 1;
-        let rid = self.next_id();
-        self.pool.take(
-            QUEUE,
-            rid,
-            Request::Attach {
-                owner: OwnerId(ow),
-                group: GroupId(0),
-            },
-        );
+        self.send(Request::Attach {
+            owner: OwnerId(ow),
+            group: GroupId(0),
+        });
         self.drain_immediate(false);
         let stamp = self.pool.group_completed(CLIENT, GroupId(0)).unwrap() + 1;
-        let rid = self.next_id();
-        self.pool.take(
-            QUEUE,
-            rid,
-            Request::Grow {
-                group: GroupId(0),
-                stamp,
-                items: vec![(OwnerId(ow), vec![(0, 1)])],
-            },
-        );
+        self.send(Request::Grow {
+            group: GroupId(0),
+            stamp,
+            items: vec![(OwnerId(ow), vec![(0, 1)])],
+        });
         self.drain_immediate(false);
         let key = Key([self.next_key; 32]);
         self.next_key = self.next_key.wrapping_add(1).max(1);
-        let rid = self.next_id();
-        self.pool.take(
-            QUEUE,
-            rid,
-            Request::Commit {
-                owner: OwnerId(ow),
-                class: 0,
-                at: 0,
-                key,
-                tokens: 1,
-                after: Vec::new(),
-            },
-        );
+        self.send(Request::Commit {
+            owner: OwnerId(ow),
+            class: 0,
+            at: 0,
+            key,
+            tokens: 1,
+            after: Vec::new(),
+        });
         self.drain_immediate(false);
         self.ro_keys.push(key);
-        let rid = self.next_id();
-        self.pool.take(
-            QUEUE,
-            rid,
-            Request::Detach {
-                owner: OwnerId(ow),
-                after: Vec::new(),
-            },
-        );
+        self.send(Request::Detach {
+            owner: OwnerId(ow),
+            after: Vec::new(),
+        });
         self.drain_immediate(false);
     }
 
@@ -298,70 +320,45 @@ impl ResizeRig {
     fn park_demand_now(&mut self, demand: &str) {
         let ow = self.next_owner;
         self.next_owner += 1;
-        let rid = self.next_id();
-        self.pool.take(
-            QUEUE,
-            rid,
-            Request::Attach {
-                owner: OwnerId(ow),
-                group: GroupId(0),
-            },
-        );
+        self.send(Request::Attach {
+            owner: OwnerId(ow),
+            group: GroupId(0),
+        });
         self.drain_immediate(true);
         let stamp = self.pool.group_completed(CLIENT, GroupId(0)).unwrap() + 1;
-        let rid = self.next_id();
-        self.pool.take(
-            QUEUE,
-            rid,
-            Request::Grow {
-                group: GroupId(0),
-                stamp,
-                items: vec![(OwnerId(ow), vec![(0, 1)])],
-            },
-        );
+        self.send(Request::Grow {
+            group: GroupId(0),
+            stamp,
+            items: vec![(OwnerId(ow), vec![(0, 1)])],
+        });
         self.drain_immediate(true);
         let key = Key([self.next_key; 32]);
         self.next_key = self.next_key.wrapping_add(1).max(1);
-        let rid = self.next_id();
-        self.pool.take(
-            QUEUE,
-            rid,
-            Request::Commit {
-                owner: OwnerId(ow),
-                class: 0,
-                at: 0,
-                key,
-                tokens: 1,
-                after: Vec::new(),
-            },
-        );
+        self.send(Request::Commit {
+            owner: OwnerId(ow),
+            class: 0,
+            at: 0,
+            key,
+            tokens: 1,
+            after: Vec::new(),
+        });
         // Reject `ro` allocation -> block stays parked in `unpublished`!
         self.drain_immediate(true);
         self.ro_keys.push(key);
-        let rid = self.next_id();
-        self.pool.take(
-            QUEUE,
-            rid,
-            Request::Detach {
-                owner: OwnerId(ow),
-                after: Vec::new(),
-            },
-        );
+        self.send(Request::Detach {
+            owner: OwnerId(ow),
+            after: Vec::new(),
+        });
         self.drain_immediate(true);
         self.demand_owners.insert(demand.to_owned(), ow);
     }
 
     fn resize_to(&mut self, new_size: u64, expected_retries: usize, ctx: &str) {
-        let rid = self.next_id();
         let bytes = new_size * SCALE * PAGE;
-        self.pool.take(
-            QUEUE,
-            rid,
-            Request::Resize {
-                arena: u32::from(self.ro),
-                bytes,
-            },
-        );
+        self.send(Request::Resize {
+            arena: u32::from(self.ro),
+            bytes,
+        });
         let mut saw_resized = false;
         let mut emitted_demands = 0usize;
         while let Some(out) = Machine::next(&mut self.pool) {
@@ -530,8 +527,7 @@ impl TraceReplay for Driver {
                 // Evict all cached keys in `ro` so shrink succeeds to `new_sz`.
                 if !rig.ro_keys.is_empty() {
                     let keys = std::mem::take(&mut rig.ro_keys);
-                    let rid = rig.next_id();
-                    rig.pool.take(QUEUE, rid, Request::Evict { keys });
+                    rig.send(Request::Evict { keys });
                     rig.drain_immediate(false);
                 }
                 let new_sz = post.get("poolSize").as_u64();

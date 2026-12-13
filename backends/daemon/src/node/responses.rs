@@ -368,8 +368,8 @@ async fn send_format_with(
                     match conns.respond(conn_id, generation, response) {
                         Ok(()) => true,
                         Err(
-                            hlse_core::connections::ConnectionFault::StaleGeneration { .. }
-                            | hlse_core::connections::ConnectionFault::EngineNotAlive,
+                            hlse_core::connections::ConnectionError::StaleGeneration { .. }
+                            | hlse_core::connections::ConnectionError::EngineNotAlive,
                         ) if attempt < FORMAT_ATTEMPTS => {
                             attempt += 1;
                             continue;

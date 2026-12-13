@@ -196,7 +196,6 @@ pub(super) fn open_sanitizer_ranks(
     (selected_slots, arena_placed_bytes): (u32, u64),
     selected_buckets: &[Bucket],
     baselines: &[u64],
-    offloaded: bool,
     cancel: &CancelSignal,
 ) -> Result<Vec<SanitizerRankMemory>> {
     if cancel.is_cancelled() {
@@ -219,7 +218,6 @@ pub(super) fn open_sanitizer_ranks(
                             (selected_slots, arena_placed_bytes),
                             selected_buckets,
                             baseline,
-                            offloaded,
                             cancel,
                         )
                     },
@@ -283,7 +281,6 @@ fn open_sanitizer_rank(
     (selected_slots, arena_placed_bytes): (u32, u64),
     selected_buckets: &[Bucket],
     baseline: u64,
-    offloaded: bool,
     cancel: &CancelSignal,
 ) -> Result<SanitizerRankMemory> {
     if cancel.is_cancelled() {
@@ -355,7 +352,7 @@ fn open_sanitizer_rank(
         host: vec![None; layout.classes.len()],
     })?;
     let cache = Arc::new(Mutex::new(cache));
-    if let Some(measured) = measure_sanitizer_bytes(device, offloaded, "open_poison_pool_arena")? {
+    if let Some(measured) = measure_sanitizer_bytes(device) {
         booked = booked.max(measured);
         reserve_outside(client, device, booked)?;
     }
@@ -416,7 +413,7 @@ fn open_sanitizer_rank(
     Forward::graphs(runner).adopt_profiles(&text.profiles);
 
     // Refresh exact measured sanitizer GPU memory after runner/stream/allocator setup.
-    if let Some(measured) = measure_sanitizer_bytes(device, offloaded, "open_sanitizer_rank")? {
+    if let Some(measured) = measure_sanitizer_bytes(device) {
         booked = booked.max(measured);
         reserve_outside(client, device, booked)?;
     }

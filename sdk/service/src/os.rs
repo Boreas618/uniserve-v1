@@ -55,14 +55,14 @@ pub fn pipe_cloexec_nonblock() -> io::Result<(OwnedFd, OwnedFd)> {
 ///
 /// Children inherit the read end (and exit on EOF via [`crate::follow_lifeline`]), while the
 /// supervisor retains the write end for its lifetime so any crash or exit immediately signals EOF.
-pub struct Lifeline {
+pub struct ParentDeathPipe {
     /// Read end inherited by supervised children (EOF signals supervisor exit).
     pub read: OwnedFd,
     /// Write end retained by the supervisor for its lifetime.
     pub write: OwnedFd,
 }
 
-impl Lifeline {
+impl ParentDeathPipe {
     /// Creates a new close-on-exec lifeline pipe.
     ///
     /// # Errors
@@ -818,7 +818,7 @@ mod tests {
 
     #[test]
     fn lifeline_round_trips_and_signals_eof_when_writer_drops() {
-        let Lifeline { read, write } = Lifeline::new().expect("create lifeline");
+        let ParentDeathPipe { read, write } = ParentDeathPipe::new().expect("create lifeline");
         let mut reader = File::from(read);
         let mut writer = File::from(write);
         writer.write_all(b"ok").expect("write lifeline");

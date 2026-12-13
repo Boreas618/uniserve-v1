@@ -8,7 +8,7 @@ use std::time::Instant;
 use ::service::{Checkpointable as _, Connection, ConnectionSnapshot, FdTable};
 use proto::process::{self, RetireReason, Spawn, to_host};
 
-use super::{Asker, Child, Key, LiveProcess, Reservation};
+use super::{Child, Key, LiveProcess, Requester, Reservation};
 
 /// Immediate outcome of [`super::Supervisor::spawn_or_defer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,13 +93,13 @@ pub(super) enum EpochState {
         spawn: Spawn,
         reserved: Vec<(u64, Reservation)>,
         cancelled: bool,
-        cancel_stop: Option<Asker>,
+        cancel_stop: Option<Requester>,
     },
     /// Actively serving inside this process.
     Running,
     /// Asked to stop or reported `FromHost::EpochExited` while the process drains to OS reap.
     Stopping {
-        report: Asker,
+        report: Requester,
         reason: Option<String>,
         reported_exit: Option<(i32, String)>,
         /// When this hosted epoch entered `Stopping`: used to avoid multiplexing new shared
@@ -367,7 +367,7 @@ pub(crate) struct EpochSnapshot {
     pub(crate) epoch: u64,
     pub(crate) gpus: BTreeSet<u32>,
     /// Present when stopping: `(report_asker, optional_daemon_reason)`.
-    pub(super) stopping: Option<(Asker, Option<String>)>,
+    pub(super) stopping: Option<(Requester, Option<String>)>,
 }
 
 /// Attaches the `--host-control` descriptor to `command` so the spawned shared `hlse engine`

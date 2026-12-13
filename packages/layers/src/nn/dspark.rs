@@ -38,7 +38,7 @@
 
 use std::ops::Range;
 
-use hlse::checkpoint::Selection;
+use hlse::checkpoint::AxisRuns;
 use hlse::model::Proposal;
 use hlse::progress::Drafting;
 use serde::Deserialize;
@@ -554,7 +554,7 @@ pub struct Step<'a> {
 
 /// The target's computations a DSpark drafter shares: its token embedding, which embeds the
 /// block, and its head, which projects the block's hidden states to the base logits.
-pub struct Target<'a> {
+pub struct TargetModules<'a> {
     pub embedding: &'a Embedding,
     pub head: &'a Head,
 }
@@ -674,8 +674,8 @@ impl Drafter {
             let kv_rows = [kv.range(kv_width)];
             let mut kv_modules: Vec<(Weights<'_>, &[Range<usize>])> =
                 Vec::with_capacity(config.num_hidden_layers * 2);
-            let whole: Selection<'_> = &[];
-            let mut k_norm_parts: Vec<(Weights<'_>, Selection<'_>)> =
+            let whole: AxisRuns<'_> = &[];
+            let mut k_norm_parts: Vec<(Weights<'_>, AxisRuns<'_>)> =
                 Vec::with_capacity(config.num_hidden_layers);
             for index in 0..config.num_hidden_layers {
                 let attn = weights.at("layers").at(index).at("self_attn");
@@ -751,7 +751,7 @@ impl Drafter {
     pub fn propose(
         &self,
         step: &Step<'_>,
-        target: &Target<'_>,
+        target: &TargetModules<'_>,
         context: &mut Context,
     ) -> Result<Proposal> {
         let rows = step.offsets.len().saturating_sub(1);

@@ -73,12 +73,12 @@ pub(super) open spec fn spec_record_eq(a: ConnectionRecord, b: ConnectionRecord)
 impl Connections {
     /// Verified fail-closed snapshot extraction used by [`Connections::snapshot`]:
     /// enforces `self.execing && handover.exec_count == self.exec_count` at runtime (returning
-    /// `Err(ConnectionFault::NotExecing)` otherwise) and returns listeners, live connections,
+    /// `Err(ConnectionError::NotExecing)` otherwise) and returns listeners, live connections,
     /// and closed ranges satisfying [`spec_handed_over`] with zero in-flight accept state.
     pub(super) fn snapshot_entries(
         &self,
         handover: &Handover,
-    ) -> (res: Result<SnapshotParts, ConnectionFault>)
+    ) -> (res: Result<SnapshotParts, ConnectionError>)
         requires
             self.inv(),
         ensures
@@ -97,11 +97,11 @@ impl Connections {
                     &&& forall|c: ConnId|
                         self.spec_flight(c).is_none() && self.spec_peek_off(c) == 0
                 }
-                Err(fault) => fault == ConnectionFault::NotExecing,
+                Err(fault) => fault == ConnectionError::NotExecing,
             },
     {
         if !self.execing || handover.exec_count != self.exec_count {
-            return Err(ConnectionFault::NotExecing);
+            return Err(ConnectionError::NotExecing);
         }
         let mut listeners: Vec<ListenerId> = Vec::with_capacity(self.listeners.len());
         let mut l: usize = 0;
@@ -184,7 +184,7 @@ impl Connections {
     fn build_restored_conns(
         entries: Vec<(ConnId, ConnectionRecord)>,
         closed_ranges: &Vec<(ConnId, ConnId)>,
-    ) -> (res: Result<RestoredConns, ConnectionFault>)
+    ) -> (res: Result<RestoredConns, ConnectionError>)
         requires
             ranges_wf(closed_ranges@),
         ensures
@@ -278,7 +278,7 @@ impl Connections {
                     proof {
                         assert(!handed);
                     }
-                    return Err(ConnectionFault::CorruptSnapshot(
+                    return Err(ConnectionError::CorruptSnapshot(
                         "snapshot contains a non-open connection record",
                     ));
                 }
@@ -287,7 +287,7 @@ impl Connections {
                 proof {
                     assert(!handed);
                 }
-                return Err(ConnectionFault::CorruptSnapshot(
+                return Err(ConnectionError::CorruptSnapshot(
                     "snapshot live connection overlaps closed ranges",
                 ));
             }
@@ -297,7 +297,7 @@ impl Connections {
                 proof {
                     assert(!handed);
                 }
-                return Err(ConnectionFault::CorruptSnapshot(
+                return Err(ConnectionError::CorruptSnapshot(
                     "snapshot connection offset overflows buffer length",
                 ));
             }
@@ -312,7 +312,7 @@ impl Connections {
                             assert(given[k].0 < given[j as int].0);
                         }
                     }
-                    return Err(ConnectionFault::CorruptSnapshot(
+                    return Err(ConnectionError::CorruptSnapshot(
                         "snapshot contains duplicate connection id",
                     ));
                 }
@@ -371,7 +371,7 @@ impl Connections {
         engine_alive: bool,
         engine_gen: EngineGen,
         loss_count: u64,
-    ) -> (res: Result<Self, ConnectionFault>)
+    ) -> (res: Result<Self, ConnectionError>)
         ensures
             spec_handed_over(entries@, closed@) ==> res.is_ok(),
             match res {
@@ -398,7 +398,7 @@ impl Connections {
             },
     {
         if !ranges_check(&closed) {
-            return Err(ConnectionFault::CorruptSnapshot(
+            return Err(ConnectionError::CorruptSnapshot(
                 "closed connection ranges are not well-formed",
             ));
         }
@@ -444,7 +444,7 @@ impl Connections {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
-pub struct HandoffSnapshot {
+pub struct ConnectionsCheckpoint {
     pub listeners: Vec<ListenerId>,
     pub connections: BTreeMap<ConnId, ConnectionRecord>,
     /// Coalesced inclusive ranges `[lo, hi]` of closed connection identities, which the next
@@ -461,11 +461,11 @@ impl Connections {
     /// listeners, every live connection with its offsets and unconsumed/unwritten bytes, the
     /// closed connection identities, and the exec, engine and loss counters.
     ///
-    /// Fails closed with [`ConnectionFault::NotExecing`] unless the machine is actively execing
+    /// Fails closed with [`ConnectionError::NotExecing`] unless the machine is actively execing
     /// and `handover.exec_count() == self.exec_count()`.
-    pub fn snapshot(&self, handover: &Handover) -> Result<HandoffSnapshot, ConnectionFault> {
+    pub fn snapshot(&self, handover: &Handover) -> Result<ConnectionsCheckpoint, ConnectionError> {
         let (listeners, entries, closed) = self.snapshot_entries(handover)?;
-        Ok(HandoffSnapshot {
+        Ok(ConnectionsCheckpoint {
             listeners,
             connections: entries.into_iter().collect(),
             closed,
@@ -484,12 +484,12 @@ impl Connections {
     /// (`try_restore_entries`, `lemma_inv_hands_over`); no accept is in flight and no output
     /// queued.
     ///
-    /// Fails closed with [`ConnectionFault::CorruptSnapshot`] on any malformed `closed` range,
+    /// Fails closed with [`ConnectionError::CorruptSnapshot`] on any malformed `closed` range,
     /// non-`Open` record, live/closed overlap, offset overflow, or duplicate connection ID.
     /// Nor did any handler peek a frame: [`Input::DaemonExecStart`] already cleared completed
     /// peeks, so the next image's first call on a connection hands the whole frame with a peek
     /// offset of 0 (C5).
-    pub fn restore(snapshot: HandoffSnapshot) -> Result<(Self, Resumed), ConnectionFault> {
+    pub fn restore(snapshot: ConnectionsCheckpoint) -> Result<(Self, Resumed), ConnectionError> {
         let exec_count = snapshot.exec_count;
         let machine = Self::try_restore_entries(
             snapshot.listeners,

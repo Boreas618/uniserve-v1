@@ -478,6 +478,7 @@ impl Updater {
             Self::step_wf(*old(self), *final(self)),
             spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
     {
+        self.settle_releasing_commit(host, launch, update);
         let lookup = match &self.active {
             Some(u) => match update {
                 Some(n) if n != u.number => None,

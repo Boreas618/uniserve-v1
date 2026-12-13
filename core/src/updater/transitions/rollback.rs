@@ -234,6 +234,7 @@ impl Updater {
             li = li + 1;
         }
         self.set_stage_and_emit(Stage::Abandoned);
+        self.emit_give_up_targets();
         // The target epoch's storage is reclaimed once its targets are proven ended. With an
         // effect in flight, its end comes first, and the abandon's claims start then.
         if self.continuation.is_none() {
@@ -543,6 +544,7 @@ impl Updater {
                 si = si + 1;
             }
         }
+        self.emit_give_up_targets();
         self.progress_rollback(now_ns);
         proof { self.lemma_wf_implies_spec_inv(); }
     }

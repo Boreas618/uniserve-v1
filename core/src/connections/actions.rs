@@ -578,7 +578,7 @@ impl Connections {
     pub open spec fn spec_stutter_fault(pre: Connections, post: Connections) -> bool {
         &&& Self::spec_all_state_unchanged(pre, post)
         &&& post.spec_refusals() == spec_sat_inc_u64(pre.spec_refusals())
-        &&& exists|f: ConnectionFault| post.spec_outputs() == pre.spec_outputs().push(Output::Fault(f))
+        &&& exists|f: ConnectionError| post.spec_outputs() == pre.spec_outputs().push(Output::Fault(f))
     }
 }
 

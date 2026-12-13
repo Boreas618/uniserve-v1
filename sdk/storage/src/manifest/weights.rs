@@ -47,7 +47,7 @@ pub struct RetainedStorage {
 }
 
 /// The GPUs of a host that hold each retained chunk, by the chunk's key.
-type Held = HashMap<Key, BTreeSet<Gpu>>;
+type ChunkGpus = HashMap<Key, BTreeSet<Gpu>>;
 
 /// What a reader takes from a manifest's text: its version, fingerprints
 /// and storages.
@@ -123,7 +123,7 @@ pub fn sources<E>(
 /// them while it opens the model, and select once it has the fingerprints
 /// ([`Retained::sources`]).
 pub struct Retained {
-    held: Held,
+    held: ChunkGpus,
     /// The manifests of a version this reader reads, in the order of their keys.
     manifests: Vec<Read>,
     bandwidths: Bandwidths,
@@ -357,8 +357,8 @@ fn parse<E>(
     deployment: &str,
     epochs: Option<&[u64]>,
     mut read: impl FnMut(Key) -> Result<Option<String>, E>,
-) -> Result<(Held, Vec<Read>), E> {
-    let mut held = Held::new();
+) -> Result<(ChunkGpus, Vec<Read>), E> {
+    let mut held = ChunkGpus::new();
     let mut keys = BTreeSet::new();
     for tensor in tensors
         .iter()
@@ -408,7 +408,7 @@ fn parse<E>(
 /// are selected on a thread of its own and merged in the manifests' order; a storage several
 /// manifests name is one source per GPU either way.
 fn select(
-    held: &Held,
+    held: &ChunkGpus,
     manifests: &[Read],
     fingerprints: &Fingerprints<'_>,
     remote_endpoint: Option<&str>,
@@ -444,7 +444,7 @@ fn select(
 /// The storages of one manifest [`select`] keeps, each with the GPU it is a source on and its
 /// serialized form.
 fn select_one(
-    held: &Held,
+    held: &ChunkGpus,
     manifest: &Read,
     fingerprints: &Fingerprints<'_>,
     remote_endpoint: Option<&str>,
