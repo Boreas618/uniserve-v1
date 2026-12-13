@@ -467,6 +467,39 @@ fn vec_remove_first_u64(v: &Vec<u64>, target: u64) -> (res: Vec<u64>) {
     out
 }
 
+fn held_remove_first(v: &mut Vec<u64>, head: &mut usize, target: u64)
+    requires
+        *old(head) <= old(v)@.len(),
+    ensures
+        *final(head) <= final(v)@.len(),
+{
+    if *head < v.len() && v[*head] == target {
+        *head = *head + 1;
+        if *head == v.len() {
+            v.clear();
+            *head = 0;
+        }
+        return;
+    }
+    let mut out: Vec<u64> = Vec::new();
+    let mut removed = false;
+    let mut i: usize = *head;
+    while i < v.len()
+        invariant
+            *head <= i <= v@.len(),
+        decreases v@.len() - i,
+    {
+        if !removed && v[i] == target {
+            removed = true;
+        } else {
+            out.push(v[i]);
+        }
+        i = i + 1;
+    }
+    *v = out;
+    *head = 0;
+}
+
 fn vec_clone_u64(v: &Vec<u64>) -> (res: Vec<u64>)
     ensures
         res@ == v@,
@@ -501,10 +534,12 @@ pub struct QueueOrder {
     owners: DenseMap<u64, OwnerEntry>,
     /// Metadata for all queued/stamping/fenced entries not yet posted.
     entries: DenseMap<u64, EntryMeta>,
-    /// Hot-lane ready queue of entry IDs.
+    /// Hot-lane ready queue of entry IDs and its O(1) front read cursor.
     held_hot: Vec<u64>,
-    /// Cold-lane ready queue of entry IDs.
+    held_hot_head: usize,
+    /// Cold-lane ready queue of entry IDs and its O(1) front read cursor.
     held_cold: Vec<u64>,
+    held_cold_head: usize,
     /// In-flight requests handed to workers for batch stamping, keyed by stamp key.
     stamping: DenseMap<u64, StampingEntry>,
     /// FIFO index of in-flight stamp keys per `Some(owner)` (strictly increasing key order).
@@ -519,6 +554,9 @@ pub struct QueueOrder {
     cold_evicts: Vec<ColdEvict>,
     /// Written requests awaiting completions, keyed by submission number.
     outstanding: DenseMap<u64, OutstandingEntry>,
+    /// Incremental completion-queue bytes owed by outstanding requests per lane (O(1) query).
+    owed_hot: u128,
+    owed_cold: u128,
     /// Unanswered item owners for multi-item `Grow`s, keyed by submission number.
     unanswered_items: DenseMap<u64, Vec<u64>>,
     /// Buffered unmapped mapping IDs per unattached owner.
@@ -543,6 +581,8 @@ impl QueueOrder {
             && self.next_mapping >= 1
             && self.owners.wf()
             && self.entries.wf()
+            && self.held_hot_head <= self.held_hot@.len()
+            && self.held_cold_head <= self.held_cold@.len()
             && self.stamping.wf()
             && self.stamping_by_owner.wf()
             && self.behind_grows.wf()
@@ -579,7 +619,9 @@ impl QueueOrder {
             owners: DenseMap::new(),
             entries: DenseMap::new(),
             held_hot: Vec::new(),
+            held_hot_head: 0,
             held_cold: Vec::new(),
+            held_cold_head: 0,
             stamping: DenseMap::new(),
             stamping_by_owner: DenseMap::new(),
             stamping_finish_keys: Vec::new(),
@@ -587,6 +629,8 @@ impl QueueOrder {
             behind_stamps: Vec::new(),
             cold_evicts: Vec::new(),
             outstanding: DenseMap::new(),
+            owed_hot: 0,
+            owed_cold: 0,
             unanswered_items: DenseMap::new(),
             unmapped: DenseMap::new(),
             given_up: Vec::new(),
@@ -765,15 +809,31 @@ impl QueueOrder {
     }
 
     /// Whether requests on `lane` are held locally or waiting behind stamps/grows.
-    pub fn holds_on(&self, lane: OrderLane) -> bool {
+    pub fn holds_on(&self, lane: OrderLane) -> bool
+        requires
+            self.spec_inv(),
+    {
         match lane {
             OrderLane::Hot => {
-                !self.held_hot.is_empty()
+                self.held_hot_head < self.held_hot.len()
                     || !self.behind_grows.is_empty()
                     || !self.behind_stamps.is_empty()
             }
-            OrderLane::Cold => !self.held_cold.is_empty(),
+            OrderLane::Cold => self.held_cold_head < self.held_cold.len(),
         }
+    }
+
+    /// Whether `entry` is currently a held/unsent `Evict` entry (O(1) lookup).
+    pub fn is_held_evict_entry(&self, entry: u64) -> bool
+        requires
+            self.spec_inv(),
+    {
+        self.entry_is_evict(entry)
+    }
+
+    /// Whether any written take-away records remain tracked for superseded-entry pruning (O(1)).
+    pub fn has_given_up(&self) -> bool {
+        !self.given_up.is_empty()
     }
 
     /// Whether any unsent `Evict` is still held locally (in either lane, behind stamps, or fenced).
@@ -784,11 +844,11 @@ impl QueueOrder {
         if !self.cold_evicts.is_empty() {
             return true;
         }
-        let mut i: usize = 0;
+        let mut i: usize = self.held_hot_head;
         while i < self.held_hot.len()
             invariant
                 self.spec_inv(),
-                i <= self.held_hot@.len(),
+                self.held_hot_head <= i <= self.held_hot@.len(),
             decreases self.held_hot@.len() - i,
         {
             if self.entry_is_evict(self.held_hot[i]) {
@@ -796,11 +856,11 @@ impl QueueOrder {
             }
             i = i + 1;
         }
-        let mut j: usize = 0;
+        let mut j: usize = self.held_cold_head;
         while j < self.held_cold.len()
             invariant
                 self.spec_inv(),
-                j <= self.held_cold@.len(),
+                self.held_cold_head <= j <= self.held_cold@.len(),
             decreases self.held_cold@.len() - j,
         {
             if self.entry_is_evict(self.held_cold[j]) {
@@ -852,11 +912,11 @@ impl QueueOrder {
             self.spec_inv(),
     {
         let mut out: Vec<u64> = Vec::new();
-        let mut i: usize = 0;
+        let mut i: usize = self.held_hot_head;
         while i < self.held_hot.len()
             invariant
                 self.spec_inv(),
-                i <= self.held_hot@.len(),
+                self.held_hot_head <= i <= self.held_hot@.len(),
             decreases self.held_hot@.len() - i,
         {
             let e = self.held_hot[i];
@@ -865,11 +925,11 @@ impl QueueOrder {
             }
             i = i + 1;
         }
-        let mut j: usize = 0;
+        let mut j: usize = self.held_cold_head;
         while j < self.held_cold.len()
             invariant
                 self.spec_inv(),
-                j <= self.held_cold@.len(),
+                self.held_cold_head <= j <= self.held_cold@.len(),
             decreases self.held_cold@.len() - j,
         {
             let e = self.held_cold[j];
@@ -908,33 +968,38 @@ impl QueueOrder {
     }
 
     /// Slice of entry IDs currently held on `lane`.
-    pub fn held(&self, lane: OrderLane) -> &[u64] {
+    pub fn held(&self, lane: OrderLane) -> &[u64]
+        requires
+            self.spec_inv(),
+    {
         match lane {
-            OrderLane::Hot => self.held_hot.as_slice(),
-            OrderLane::Cold => self.held_cold.as_slice(),
+            OrderLane::Hot => vstd::slice::slice_subrange(
+                self.held_hot.as_slice(),
+                self.held_hot_head,
+                self.held_hot.len(),
+            ),
+            OrderLane::Cold => vstd::slice::slice_subrange(
+                self.held_cold.as_slice(),
+                self.held_cold_head,
+                self.held_cold.len(),
+            ),
         }
     }
 
-    /// Total completion-queue bytes owed by outstanding requests on `lane`.
+    /// Total completion-queue bytes owed by outstanding requests on `lane` (O(1)).
     pub fn owed_bytes(&self, lane: OrderLane) -> u64
         requires
             self.spec_inv(),
     {
-        let mut owed: u64 = 0;
-        let mut i: usize = 0;
-        while i < self.outstanding.len()
-            invariant
-                self.outstanding.wf(),
-                i <= self.outstanding.keys_spec().len(),
-            decreases self.outstanding.keys_spec().len() - i,
-        {
-            let out = self.outstanding.val_at(i);
-            if out.lane == lane {
-                owed = owed.saturating_add(out.response_bytes);
-            }
-            i = i + 1;
+        let owed = match lane {
+            OrderLane::Hot => self.owed_hot,
+            OrderLane::Cold => self.owed_cold,
+        };
+        if owed > u64::MAX as u128 {
+            u64::MAX
+        } else {
+            owed as u64
         }
-        owed
     }
 
     /// Looks up the payload entry ID of an outstanding submission number.
@@ -1130,8 +1195,8 @@ impl QueueOrder {
                 b = b + 1;
             }
         }
-        self.collect_held_take_aways(&self.held_hot, owner, &mut taken);
-        self.collect_held_take_aways(&self.held_cold, owner, &mut taken);
+        self.collect_held_take_aways(&self.held_hot, self.held_hot_head, owner, &mut taken);
+        self.collect_held_take_aways(&self.held_cold, self.held_cold_head, owner, &mut taken);
         taken
     }
 
@@ -1146,15 +1211,22 @@ impl QueueOrder {
         }
     }
 
-    fn collect_held_take_aways(&self, held: &Vec<u64>, owner: u64, out: &mut Vec<TakeAway>)
+    fn collect_held_take_aways(
+        &self,
+        held: &Vec<u64>,
+        head: usize,
+        owner: u64,
+        out: &mut Vec<TakeAway>,
+    )
         requires
             self.entries.wf(),
+            head <= held@.len(),
     {
-        let mut i: usize = 0;
+        let mut i: usize = head;
         while i < held.len()
             invariant
                 self.entries.wf(),
-                i <= held@.len(),
+                head <= i <= held@.len(),
             decreases held@.len() - i,
         {
             if let Some(meta) = self.entries.get(&held[i]) {
@@ -1304,11 +1376,11 @@ impl QueueOrder {
         requires
             self.spec_inv(),
     {
-        let mut i: usize = 0;
+        let mut i: usize = self.held_hot_head;
         while i < self.held_hot.len()
             invariant
                 self.spec_inv(),
-                i <= self.held_hot@.len(),
+                self.held_hot_head <= i <= self.held_hot@.len(),
             decreases self.held_hot@.len() - i,
         {
             if let Some(meta) = self.entries.get(&self.held_hot[i]) {
@@ -1422,6 +1494,60 @@ impl QueueOrder {
         }
     }
 
+    fn add_owed(&mut self, lane: OrderLane, bytes: u64)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+            final(self).next_submission == old(self).next_submission,
+            final(self).next_entry == old(self).next_entry,
+            final(self).next_mapping == old(self).next_mapping,
+            final(self).owners == old(self).owners,
+            final(self).entries == old(self).entries,
+            final(self).outstanding == old(self).outstanding,
+            final(self).unanswered_items == old(self).unanswered_items,
+            final(self).unmapped == old(self).unmapped,
+            final(self).copies == old(self).copies,
+            final(self).last_completion_lane == old(self).last_completion_lane,
+            final(self).output.view() == old(self).output.view(),
+    {
+        match lane {
+            OrderLane::Hot => {
+                self.owed_hot = self.owed_hot.saturating_add(bytes as u128);
+            }
+            OrderLane::Cold => {
+                self.owed_cold = self.owed_cold.saturating_add(bytes as u128);
+            }
+        }
+    }
+
+    fn sub_owed(&mut self, lane: OrderLane, bytes: u64)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+            final(self).next_submission == old(self).next_submission,
+            final(self).next_entry == old(self).next_entry,
+            final(self).next_mapping == old(self).next_mapping,
+            final(self).owners == old(self).owners,
+            final(self).entries == old(self).entries,
+            final(self).outstanding == old(self).outstanding,
+            final(self).unanswered_items == old(self).unanswered_items,
+            final(self).unmapped == old(self).unmapped,
+            final(self).copies == old(self).copies,
+            final(self).last_completion_lane == old(self).last_completion_lane,
+            final(self).output.view() == old(self).output.view(),
+    {
+        match lane {
+            OrderLane::Hot => {
+                self.owed_hot = self.owed_hot.saturating_sub(bytes as u128);
+            }
+            OrderLane::Cold => {
+                self.owed_cold = self.owed_cold.saturating_sub(bytes as u128);
+            }
+        }
+    }
+
     fn growth_ended(&mut self, owner: u64)
         requires
             old(self).spec_inv(),
@@ -1435,6 +1561,26 @@ impl QueueOrder {
             final(self).outstanding == old(self).outstanding,
             final(self).output.view() == old(self).output.view(),
     {
+        if self.behind_stamps.is_empty() {
+            return;
+        }
+        let mut any_match = false;
+        let mut scan: usize = 0;
+        while scan < self.behind_stamps.len()
+            invariant
+                self.spec_inv(),
+                scan <= self.behind_stamps@.len(),
+            decreases self.behind_stamps@.len() - scan,
+        {
+            if vec_contains_u64(&self.behind_stamps[scan].growing, owner) {
+                any_match = true;
+                break;
+            }
+            scan = scan + 1;
+        }
+        if !any_match {
+            return;
+        }
         let mut owner_keys: Vec<u64> = Vec::new();
         if let Some(keys) = self.stamping_by_owner.get(&owner) {
             owner_keys = vec_clone_u64(keys);
@@ -1821,7 +1967,24 @@ impl QueueOrder {
             Some(o) if self.behind_grows.contains_key(&o) => Some(o),
             _ => None,
         };
-        if added.is_empty() && growing_owner.is_none() {
+        if (added.is_empty() && growing_owner.is_none()) || self.behind_stamps.is_empty() {
+            return;
+        }
+        let mut any_match = false;
+        let mut scan: usize = 0;
+        while scan < self.behind_stamps.len()
+            invariant
+                self.spec_inv(),
+                scan <= self.behind_stamps@.len(),
+            decreases self.behind_stamps@.len() - scan,
+        {
+            if vec_contains_u64(&self.behind_stamps[scan].waits, finished) {
+                any_match = true;
+                break;
+            }
+            scan = scan + 1;
+        }
+        if !any_match {
             return;
         }
         let mut next_bs: Vec<BehindStamp> = Vec::new();
@@ -1921,7 +2084,7 @@ impl QueueOrder {
             i = i + 1;
         }
 
-        let grow_start = self.held_hot.len();
+        let grow_start = self.held_hot.len() - self.held_hot_head;
         let mut f: usize = 0;
         while f < followed.len()
             invariant
@@ -1968,7 +2131,8 @@ impl QueueOrder {
         }
 
         let ghost pre_coal_out = self.output.view();
-        if self.held_hot.len() > grow_start && self.held_hot.len() - grow_start >= 2 {
+        let logical_len = self.held_hot.len() - self.held_hot_head;
+        if logical_len > grow_start && logical_len - grow_start >= 2 {
             self.output.push_back(OrderOutput::CoalesceWindow { from: grow_start });
             proof {
                 assert(self.output.view().subrange(0, out_before.len() as int)
@@ -1992,7 +2156,7 @@ impl QueueOrder {
             final(self).outstanding == old(self).outstanding,
             final(self).output.view() == old(self).output.view(),
     {
-        self.held_hot = vec_remove_first_u64(&self.held_hot, absorbed_entry);
+        held_remove_first(&mut self.held_hot, &mut self.held_hot_head, absorbed_entry);
         let _ = self.entries.remove(&absorbed_entry);
         if let Some(idx) = self.entries.find(&target_entry) {
             let mut meta = EntryMeta {
@@ -2023,10 +2187,10 @@ impl QueueOrder {
             return;
         }
         let mut next_hot: Vec<u64> = Vec::new();
-        let mut i: usize = 0;
+        let mut i: usize = self.held_hot_head;
         while i < self.held_hot.len()
             invariant
-                i <= self.held_hot@.len(),
+                self.held_hot_head <= i <= self.held_hot@.len(),
             decreases self.held_hot@.len() - i,
         {
             if !vec_contains_u64(&dropped, self.held_hot[i]) {
@@ -2035,12 +2199,13 @@ impl QueueOrder {
             i = i + 1;
         }
         self.held_hot = next_hot;
+        self.held_hot_head = 0;
 
         let mut next_cold: Vec<u64> = Vec::new();
-        let mut j: usize = 0;
+        let mut j: usize = self.held_cold_head;
         while j < self.held_cold.len()
             invariant
-                j <= self.held_cold@.len(),
+                self.held_cold_head <= j <= self.held_cold@.len(),
             decreases self.held_cold@.len() - j,
         {
             if !vec_contains_u64(&dropped, self.held_cold[j]) {
@@ -2049,6 +2214,7 @@ impl QueueOrder {
             j = j + 1;
         }
         self.held_cold = next_cold;
+        self.held_cold_head = 0;
 
         let mut next_bs: Vec<BehindStamp> = Vec::new();
         let mut k: usize = 0;
@@ -2198,6 +2364,27 @@ impl QueueOrder {
         }
 
         // 2. Promote `behind_stamps` entries whose stamps and `behind_grows` have all settled.
+        if self.behind_stamps.is_empty() {
+            return;
+        }
+        let mut any_ready = false;
+        let mut scan: usize = 0;
+        while scan < self.behind_stamps.len()
+            invariant
+                self.spec_inv(),
+                scan <= self.behind_stamps@.len(),
+            decreases self.behind_stamps@.len() - scan,
+        {
+            let bs = &self.behind_stamps[scan];
+            if bs.growing.is_empty() && self.all_waits_settled(&bs.waits) {
+                any_ready = true;
+                break;
+            }
+            scan = scan + 1;
+        }
+        if !any_ready {
+            return;
+        }
         let mut waiting: Vec<BehindStamp> = Vec::new();
         let mut promoted: Vec<(u64, OrderLane)> = Vec::new();
         let mut k: usize = 0;
@@ -2255,10 +2442,10 @@ impl QueueOrder {
     {
         match lane {
             OrderLane::Hot => {
-                self.held_hot = vec_remove_first_u64(&self.held_hot, entry);
+                held_remove_first(&mut self.held_hot, &mut self.held_hot_head, entry);
             }
             OrderLane::Cold => {
-                self.held_cold = vec_remove_first_u64(&self.held_cold, entry);
+                held_remove_first(&mut self.held_cold, &mut self.held_cold_head, entry);
             }
         }
         let number = self.alloc_submission();
@@ -2290,7 +2477,7 @@ impl QueueOrder {
         let is_evict = meta.is_evict();
         let is_release_or_detach = meta.is_release_or_detach();
         let outlives_owner = meta.outlives_owner();
-        self.outstanding.insert(
+        if let Some(prev) = self.outstanding.insert(
             number,
             OutstandingEntry {
                 owner: meta.owner,
@@ -2305,7 +2492,10 @@ impl QueueOrder {
                 attach_owner_group,
                 copy_kind: meta.copy_kind,
             },
-        );
+        ) {
+            self.sub_owed(prev.lane, prev.response_bytes);
+        }
+        self.add_owed(lane, response_bytes);
         if is_multi_grow {
             self.unanswered_items.insert(number, unanswered_owners);
         }
@@ -2371,11 +2561,11 @@ impl QueueOrder {
             return;
         }
         let mut gives_up_held = false;
-        let mut i: usize = 0;
+        let mut i: usize = self.held_hot_head;
         while i < self.held_hot.len()
             invariant
                 self.spec_inv(),
-                i <= self.held_hot@.len(),
+                self.held_hot_head <= i <= self.held_hot@.len(),
             decreases self.held_hot@.len() - i,
         {
             if self.entry_has_take_away(self.held_hot[i]) {
@@ -2384,8 +2574,25 @@ impl QueueOrder {
             }
             i = i + 1;
         }
+        if gives_up_held && self.cold_evicts[0].fence.is_none() {
+            return;
+        }
         let fence = self.next_submission;
         let earliest_unanswered = self.earliest_unanswered_take_away();
+        if !gives_up_held && earliest_unanswered.is_none() {
+            let mut k: usize = 0;
+            while k < self.cold_evicts.len()
+                invariant
+                    self.spec_inv(),
+                    k <= self.cold_evicts@.len(),
+                decreases self.cold_evicts@.len() - k,
+            {
+                self.held_cold.push(self.cold_evicts[k].entry);
+                k = k + 1;
+            }
+            self.cold_evicts.clear();
+            return;
+        }
         let mut passed = true;
         let mut remaining: Vec<ColdEvict> = Vec::new();
         let mut k: usize = 0;
@@ -2556,7 +2763,9 @@ impl QueueOrder {
                             let remaining = vec_remove_all_u64(&left, o);
                             if remaining.is_empty() {
                                 let _ = self.unanswered_items.remove(&number);
-                                let _ = self.outstanding.remove(&number);
+                                if let Some(removed) = self.outstanding.remove(&number) {
+                                    self.sub_owed(removed.lane, removed.response_bytes);
+                                }
                                 m_retire = true;
                             } else {
                                 self.unanswered_items.set_val(u_idx, remaining);
@@ -2586,6 +2795,7 @@ impl QueueOrder {
                         }
                         return;
                     };
+                    self.sub_owed(out.lane, out.response_bytes);
                     (
                         out.owner,
                         out.entry,

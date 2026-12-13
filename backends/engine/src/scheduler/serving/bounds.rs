@@ -94,6 +94,54 @@ use super::super::Scheduler;
 use super::super::catalogue::FastBuildHasher;
 use super::super::types::{BoundMode, Bounded, KeepFailure, TailState};
 
+/// Offset-indexed set of in-flight intra-arena compaction moves `(src_offset, dst_offset)`,
+/// providing O(1) insertion and O(1) amortized removal per freed page offset.
+#[derive(Default)]
+struct MovingSet {
+    next_id: u64,
+    pairs: HashMap<u64, (u64, u64), FastBuildHasher>,
+    by_offset: HashMap<u64, Vec<u64>, FastBuildHasher>,
+}
+
+impl MovingSet {
+    fn is_empty(&self) -> bool {
+        self.pairs.is_empty()
+    }
+
+    fn insert(&mut self, src: u64, dst: u64) {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        self.pairs.insert(id, (src, dst));
+        self.by_offset.entry(src).or_default().push(id);
+        if dst != src {
+            self.by_offset.entry(dst).or_default().push(id);
+        }
+    }
+
+    fn remove_offset(&mut self, offset: u64) {
+        let Some(ids) = self.by_offset.remove(&offset) else {
+            return;
+        };
+        for id in ids {
+            let Some((src, dst)) = self.pairs.remove(&id) else {
+                continue;
+            };
+            let other = if src == offset { dst } else { src };
+            if other != offset {
+                let empty = if let Some(list) = self.by_offset.get_mut(&other) {
+                    list.retain(|&entry| entry != id);
+                    list.is_empty()
+                } else {
+                    false
+                };
+                if empty {
+                    self.by_offset.remove(&other);
+                }
+            }
+        }
+    }
+}
+
 /// Event-driven progress phase of a [`BoundMode::Compact`] donor shrink.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CompactState {
@@ -169,7 +217,7 @@ pub(in crate::scheduler) struct Bound {
     compact: Option<CompactState>,
     /// In-flight intra-arena compaction moves `(src_offset, dst_offset)` on `arena`, cleared once
     /// `Completion::Freed` releases either the moved source or a failed destination.
-    moving: Vec<(u64, u64)>,
+    moving: MovingSet,
 }
 
 /// One live unheld cached tail block eligible for switch-time host offload.
@@ -182,7 +230,9 @@ pub(in crate::scheduler) struct TailCandidate {
 
 /// The keys of a reclaim bound's tail ([`BoundMode::Reclaim`]) as a set.
 fn tail_keys(tail: &[Key]) -> HashSet<Key, FastBuildHasher> {
-    tail.iter().copied().collect()
+    let mut keys = HashSet::with_capacity_and_hasher(tail.len(), FastBuildHasher);
+    keys.extend(tail.iter().copied());
+    keys
 }
 
 impl Scheduler {
@@ -210,7 +260,7 @@ impl Scheduler {
         }
         let shared = contexts.shared_entry(group, &digest)?;
         let block = shared.id?;
-        if self.blocks.catalogue.is_superseded(block) || self.blocks.catalogue.is_tail(block) {
+        if self.blocks.catalogue.is_superseded_or_tail(block) {
             return None;
         }
         let class = *self.arenas.contexts.get(shared.ctx)?;
@@ -228,17 +278,27 @@ impl Scheduler {
         blocks: &[storage::protocol::CachedBlock],
     ) -> Vec<u32> {
         let mut counts = Vec::new();
-        let mut seen: HashSet<Key, FastBuildHasher> = HashSet::default();
+        let mut seen: HashSet<Key, FastBuildHasher> =
+            HashSet::with_capacity_and_hasher(blocks.len(), FastBuildHasher);
+        let mut last_group: Option<(runtime::GroupId, usize)> = None;
         for cached in blocks {
             if cached.hosted || !seen.insert(cached.key) {
                 continue;
             }
-            let Some(group) = self
-                .groups
-                .iter()
-                .position(|group| group.id() == cached.group)
-            else {
-                continue;
+            let group = if let Some((id, idx)) = last_group
+                && id == cached.group
+            {
+                idx
+            } else {
+                let Some(idx) = self
+                    .groups
+                    .iter()
+                    .position(|group| group.id() == cached.group)
+                else {
+                    continue;
+                };
+                last_group = Some((cached.group, idx));
+                idx
             };
             let Some((_, class)) = self.host_copy_needed(group, cached.key) else {
                 continue;
@@ -263,30 +323,39 @@ impl Scheduler {
         let contexts = self.serving.contexts();
         let mut reclaims = Vec::new();
         let mut live = Vec::new();
+        let mut last_group: Option<(runtime::GroupId, usize)> = None;
         for cached in blocks {
-            let Some(group) = self
-                .groups
-                .iter()
-                .position(|group| group.id() == cached.group)
-            else {
-                continue;
+            let group = if let Some((id, idx)) = last_group
+                && id == cached.group
+            {
+                idx
+            } else {
+                let Some(idx) = self
+                    .groups
+                    .iter()
+                    .position(|group| group.id() == cached.group)
+                else {
+                    continue;
+                };
+                last_group = Some((cached.group, idx));
+                idx
             };
             let key = cached.key;
-            let Some(block) = contexts
-                .shared_entry(group, &key)
-                .and_then(|entry| entry.id)
-            else {
+            let digest = hlse_core::key::Key(key.0);
+            let Some(shared) = contexts.shared_entry(group, &digest) else {
                 continue;
             };
-            if contexts.holder_count(group, &key) != 0 {
+            let Some(block) = shared.id else {
+                continue;
+            };
+            if contexts.holder_count(group, &digest) != 0 {
                 continue;
             }
-            if cached.hosted
-                || self.blocks.catalogue.is_superseded(block)
-                || self.blocks.catalogue.is_tail(block)
-            {
+            if cached.hosted || self.blocks.catalogue.is_superseded_or_tail(block) {
                 reclaims.push(block);
-            } else if let Some((block, class)) = self.host_copy_needed(group, key) {
+            } else if !contexts.has_tier_block(&digest)
+                && let Some(&class) = self.arenas.contexts.get(shared.ctx)
+            {
                 live.push(TailCandidate {
                     group,
                     block,
@@ -445,7 +514,7 @@ impl Scheduler {
             yielded_owners: BTreeSet::new(),
             deferred_until: BTreeMap::new(),
             compact: None,
-            moving: Vec::new(),
+            moving: MovingSet::default(),
         });
         self.sync_expand_bound(arena);
     }
@@ -487,7 +556,7 @@ impl Scheduler {
             yielded_owners: BTreeSet::new(),
             deferred_until: BTreeMap::new(),
             compact: is_compact.then_some(CompactState::Resizing),
-            moving: Vec::new(),
+            moving: MovingSet::default(),
         });
         self.sync_expand_bound(arena);
     }
@@ -1477,7 +1546,7 @@ impl Scheduler {
             if bound.arena == page.arena
                 && (bound.compact.is_some() || page.offset.saturating_add(page.bytes) > bound.bytes)
             {
-                bound.moving.push((page.offset, dest.offset));
+                bound.moving.insert(page.offset, dest.offset);
                 if bound.compact.is_some() {
                     bound.compact = Some(CompactState::Preparing);
                 }
@@ -1495,20 +1564,26 @@ impl Scheduler {
         for bound in &mut self.arenas.bounds {
             let arena = bound.arena;
             let was_moving = !bound.moving.is_empty();
+            let probing = matches!(bound.compact, Some(CompactState::Probing { .. }));
+            if !was_moving && !probing {
+                continue;
+            }
             let mut touched = false;
             for page in pages {
                 if page.arena != arena {
                     continue;
                 }
                 touched = true;
-                bound
-                    .moving
-                    .retain(|&(src, dst)| src != page.offset && dst != page.offset);
+                if !bound.moving.is_empty() {
+                    bound.moving.remove_offset(page.offset);
+                } else if probing {
+                    break;
+                }
             }
             if was_moving && bound.moving.is_empty() {
                 bound.freed = true;
             }
-            if touched && matches!(bound.compact, Some(CompactState::Probing { .. })) {
+            if touched && probing {
                 bound.compact = Some(CompactState::Preparing);
             }
         }
@@ -1887,6 +1962,7 @@ impl Scheduler {
 
 #[cfg(test)]
 mod tests {
+    use super::MovingSet;
     use std::collections::BTreeMap;
     use std::num::NonZeroU32;
     use std::sync::{Arc, Mutex};
@@ -2950,7 +3026,7 @@ mod tests {
             yielded_owners: std::collections::BTreeSet::new(),
             deferred_until: std::collections::BTreeMap::new(),
             compact: None,
-            moving: Vec::new(),
+            moving: MovingSet::default(),
         });
         assert!(sched.is_yielding(req_id));
         assert!(sched.has_yielding());
@@ -2982,7 +3058,7 @@ mod tests {
             yielded_owners: std::collections::BTreeSet::new(),
             deferred_until: std::collections::BTreeMap::new(),
             compact: None,
-            moving: Vec::new(),
+            moving: MovingSet::default(),
         });
         assert!(sched.is_yielding(req_id));
         sched.end_bounds(Some(0));
@@ -3754,5 +3830,36 @@ mod tests {
             sched.tier.storing.contains_key(&unrelated_key),
             "unrelated host store remained active throughout both passes"
         );
+    }
+
+    #[test]
+    fn moving_set_tracks_and_clears_large_compaction_waves_by_either_endpoint() {
+        let mut moving = MovingSet::default();
+        assert!(moving.is_empty());
+
+        // Overlapping moves and self-offset edge cases clear cleanly via either endpoint.
+        moving.insert(100, 200);
+        moving.insert(200, 300);
+        moving.insert(400, 400);
+        moving.remove_offset(200);
+        assert!(!moving.is_empty());
+        moving.remove_offset(400);
+        assert!(moving.is_empty());
+
+        // M3-scale compaction wave: 18,343 moves cleared by 50,000 freed pages.
+        const MOVES: u64 = 18_343;
+        for i in 0..MOVES {
+            moving.insert(1_000_000 + i * 64, i * 64);
+        }
+        assert!(!moving.is_empty());
+        for i in 0..50_000u64 {
+            let offset = if i < MOVES {
+                1_000_000 + i * 64
+            } else {
+                10_000_000 + i * 64
+            };
+            moving.remove_offset(offset);
+        }
+        assert!(moving.is_empty());
     }
 }
