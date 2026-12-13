@@ -146,7 +146,7 @@ impl StartLock {
 }
 
 /// Upper bound on a single `/admin/query` JSON response body (64 MiB).
-const MAX_ADMIN_QUERY_BYTES: usize = 64 << 20;
+const MAX_ADMIN_QUERY_BYTES: usize = proto::MESSAGE_BYTES;
 
 /// Issues a read-only SQL statement against `/admin/query` on the leader's Unix `admin.sock`,
 /// bounding every I/O operation (using [`crate::config::AdminConfig`]'s `node_lease` per attempt,

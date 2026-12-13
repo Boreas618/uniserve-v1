@@ -9,8 +9,8 @@
 //! ([`Listener::bind_over`]).
 //!
 //! An exec of the daemon's process keeps each listening socket for the next image
-//! ([`Listener::hand_over`]), with the lock of a Unix socket, which the next image accepts on
-//! and owns from then on ([`Listener::resume`]).
+//! ([`Listener::checkpoint_in_place`]), with the lock of a Unix socket, which the next image
+//! accepts on and owns from then on ([`Listener::restore`]).
 
 use std::io::{ErrorKind, Result};
 use std::os::fd::AsFd as _;

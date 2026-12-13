@@ -689,8 +689,13 @@ impl EpochFollow {
             };
             let reason = match outcome {
                 Ok((index, Ok(client))) => {
-                    clients[index] = Some(Arc::new(client));
-                    continue;
+                    if let Some(slot) = clients.get_mut(index) {
+                        *slot = Some(Arc::new(client));
+                        continue;
+                    }
+                    format!(
+                        "joining the update's target returned out-of-range replica index {index}"
+                    )
                 }
                 Ok((_, Err(error))) => format!("the update's target did not join: {error:#}"),
                 Err(error) => format!("joining the update's target ended: {error}"),
@@ -758,17 +763,25 @@ impl EpochFollow {
                     continue;
                 };
                 let holder = self.previous.get(index).unwrap_or(first);
+                let (Some(client), Some(target)) = (clients.get(index), self.targets.get(index))
+                else {
+                    updater.done(|now_ns| {
+                        relaunch
+                            .failed(format!("target replica index {index} out of range"), now_ns)
+                    });
+                    continue;
+                };
                 let started = restart_target(
                     updater,
                     holder,
                     &self.control,
-                    &clients[index],
-                    self.targets[index].0.clone(),
+                    client,
+                    target.0.clone(),
                     vec![relaunch],
                 )
                 .await;
-                if let Some(started) = started {
-                    clients[index] = started;
+                if let (Some(started), Some(slot)) = (started, clients.get_mut(index)) {
+                    *slot = started;
                 }
             }
             tokio::select! {
@@ -986,9 +999,9 @@ impl EpochFollow {
                 continue;
             }
             let replica = (0..self.previous.len()).find(|index| {
-                self.before[*index]
-                    .0
-                    .as_ref()
+                self.before
+                    .get(*index)
+                    .and_then(|before| before.0.as_ref())
                     .is_some_and(|client| launches(client).contains(&relaunch.launch()))
             });
             match replica {
@@ -1003,23 +1016,34 @@ impl EpochFollow {
         }
         for (index, relaunches) in lost {
             let holder = if self.routed.is_empty() {
-                Arc::clone(&self.beside[index])
+                self.beside.get(index).cloned()
             } else {
-                Arc::clone(&self.routed[index])
+                self.routed.get(index).cloned()
+            };
+            let (Some(holder), Some(client), Some(target)) =
+                (holder, clients.get(index), self.targets.get(index))
+            else {
+                for relaunch in relaunches {
+                    updater.done(|now_ns| {
+                        relaunch
+                            .failed(format!("target replica index {index} out of range"), now_ns)
+                    });
+                }
+                continue;
             };
             let started = restart_target(
                 updater,
                 &holder,
                 &self.control,
-                &clients[index],
-                self.targets[index].0.clone(),
+                client,
+                target.0.clone(),
                 relaunches,
             )
             .await;
-            if let Some(started) = started {
-                clients[index] = started;
+            if let (Some(started), Some(slot)) = (started, clients.get_mut(index)) {
+                *slot = started;
                 if !self.returned && self.routed.is_empty() {
-                    holder.enter_update(Some(Arc::clone(&clients[index])), false);
+                    holder.enter_update(Some(Arc::clone(slot)), false);
                 } else if !self.returned {
                     let target_clients: Vec<_> = clients.iter().cloned().map(Some).collect();
                     let mut everyone = self.routed.clone();
@@ -1046,26 +1070,54 @@ impl EpochFollow {
         // settled) relaunching `index`; reading `snap.unserved` instead would misclassify a
         // previous engine whose `Drain` command failed delivery before rollback as already
         // settled on its first rollback relaunch attempt.
-        let first_attempt = self.relaunched[index].is_none();
+        let Some(first_attempt) = self.relaunched.get(index).map(Option::is_none) else {
+            for relaunch in relaunches {
+                updater.done(|now_ns| {
+                    relaunch.failed(
+                        format!("previous replica index {index} out of range"),
+                        now_ns,
+                    )
+                });
+            }
+            return;
+        };
         if first_attempt {
-            let replica = &self.previous[index];
+            let (Some(replica), Some(before)) = (self.previous.get(index), self.before.get(index))
+            else {
+                for relaunch in relaunches {
+                    updater.done(|now_ns| {
+                        relaunch.failed(
+                            format!("previous replica index {index} out of range"),
+                            now_ns,
+                        )
+                    });
+                }
+                return;
+            };
             let started = replica
-                .relaunch_previous(&self.control, self.before[index].1.clone())
+                .relaunch_previous(&self.control, before.1.clone())
                 .await;
-            self.relaunched[index] = Some(match started {
+            let outcome = match started {
                 Ok(started) => {
                     tokio::spawn(Arc::clone(replica).watch_engine(Arc::downgrade(&started)));
                     let launched = launches(&started);
-                    self.serving_again[index] = Some(started);
+                    if let Some(slot) = self.serving_again.get_mut(index) {
+                        *slot = Some(started);
+                    }
                     Ok(launched)
                 }
                 Err(error) => {
                     let reason = format!("the previous epoch did not start again: {error:#}");
                     tracing::error!(%reason, "the replica's previous engine is lost");
-                    self.serving_again[index] = None;
+                    if let Some(slot) = self.serving_again.get_mut(index) {
+                        *slot = None;
+                    }
                     Err(reason)
                 }
-            });
+            };
+            if let Some(slot) = self.relaunched.get_mut(index) {
+                *slot = Some(outcome);
+            }
         }
         let serving_targets = clients.get(index).map(|client| launches(client));
         let stopped = self.replica_previous_launches(index);
@@ -1074,7 +1126,7 @@ impl EpochFollow {
             let place = stopped
                 .iter()
                 .position(|launch| *launch == relaunch.launch());
-            let outcome = match &self.relaunched[index] {
+            let outcome = match self.relaunched.get(index).and_then(Option::as_ref) {
                 Some(Ok(launched)) => place
                     .and_then(|place| launched.get(place).copied())
                     .ok_or_else(|| {
@@ -1096,24 +1148,30 @@ impl EpochFollow {
                 }
             }
         }
-        if !matches!(self.relaunched[index], Some(Err(_))) || !first_attempt {
+        if !matches!(self.relaunched.get(index), Some(Some(Err(_)))) || !first_attempt {
             return;
         }
-        let replica = &self.previous[index];
+        let Some(replica) = self.previous.get(index) else {
+            return;
+        };
         if kept {
-            let client = Arc::clone(&clients[index]);
-            replica.set_serving_state(Some(self.targets[index].0.clone()), self.config.clone());
-            if self.routed.is_empty() {
-                tokio::spawn(Arc::clone(replica).watch_engine(Arc::downgrade(&client)));
+            if let (Some(client), Some(target)) = (clients.get(index), self.targets.get(index)) {
+                let client = Arc::clone(client);
+                replica.set_serving_state(Some(target.0.clone()), self.config.clone());
+                if self.routed.is_empty() {
+                    tokio::spawn(Arc::clone(replica).watch_engine(Arc::downgrade(&client)));
+                }
+                if let Some(slot) = self.serving_again.get_mut(index) {
+                    *slot = Some(client);
+                }
+                warn!(
+                    epoch = self.epoch,
+                    replica = replica.ordinal(),
+                    "the replica's previous engine did not start again; it stays on the target epoch"
+                );
             }
-            self.serving_again[index] = Some(client);
-            warn!(
-                epoch = self.epoch,
-                replica = replica.ordinal(),
-                "the replica's previous engine did not start again; it stays on the target epoch"
-            );
-        } else {
-            replica.set_serving_state(self.before[index].1.clone(), self.config_before.clone());
+        } else if let Some(before) = self.before.get(index) {
+            replica.set_serving_state(before.1.clone(), self.config_before.clone());
             replica.relaunch_lost();
         }
     }

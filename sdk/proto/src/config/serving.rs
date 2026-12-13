@@ -21,7 +21,7 @@ pub const REQUEST_HEAD_BYTES: usize = 64 << 10;
 /// The largest request body the HTTP server reads when the deployment states none
 /// (`server_config.max_request_body`), in bytes: room for a chat request that carries its
 /// images inline as base64 data URIs.
-pub const REQUEST_BODY_BYTES: usize = 64 << 20;
+pub const REQUEST_BODY_BYTES: usize = crate::MESSAGE_BYTES;
 
 /// The largest body a video submission (`POST /v1/videos`, `POST /v1/videos/sync`) may carry, in
 /// bytes: `max_request_body`, which holds the request's own fields, plus the base64 encoding (four

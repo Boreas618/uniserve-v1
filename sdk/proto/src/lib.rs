@@ -228,7 +228,7 @@ const HANDSHAKE_BYTES: usize = 64 << 10;
 /// which carries a request as the daemon's HTTP server admitted it (its body limit is 64 MiB),
 /// and a launch, which carries a deployment's configuration; media cross by descriptor or in
 /// parts. A longer length is a corrupt stream.
-const MESSAGE_BYTES: usize = 64 << 20;
+pub const MESSAGE_BYTES: usize = 64 << 20;
 
 /// The bytes of the spans one reply of a read of spans carries (`service::span::page`): an
 /// engine's `Spans` and a node's `NodeSpans`, half of what a message takes, which leaves the rest

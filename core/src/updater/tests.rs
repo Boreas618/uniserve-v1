@@ -70,64 +70,66 @@ fn generation_update_commits_on_tick_and_replays_deterministically() {
     let mut u = Updater::new();
     adopt_serving(&mut u);
 
-    let inputs = vec![
-        Input::Apply {
-            spec: gen_spec(),
-            now_ns: 10,
-        },
-        Input::Events {
-            events: vec![
-                EngineEvent::Report {
-                    host: "host-0".to_owned(),
-                    launch: 4,
-                    report: EngineReport::Prepared {
-                        generation: 2,
-                        uncompared: Vec::new(),
-                        update: 1,
+    let make_inputs = || {
+        vec![
+            Input::Apply {
+                spec: gen_spec(),
+                now_ns: 10,
+            },
+            Input::Events {
+                events: vec![
+                    EngineEvent::Report {
+                        host: "host-0".to_owned(),
+                        launch: 4,
+                        report: EngineReport::Prepared {
+                            generation: 2,
+                            uncompared: Vec::new(),
+                            update: 1,
+                        },
                     },
-                },
-                EngineEvent::Report {
-                    host: "host-1".to_owned(),
-                    launch: 5,
-                    report: EngineReport::Prepared {
-                        generation: 2,
-                        uncompared: Vec::new(),
-                        update: 1,
+                    EngineEvent::Report {
+                        host: "host-1".to_owned(),
+                        launch: 5,
+                        report: EngineReport::Prepared {
+                            generation: 2,
+                            uncompared: Vec::new(),
+                            update: 1,
+                        },
                     },
-                },
-            ],
-            now_ns: 20,
-        },
-        Input::Events {
-            events: vec![
-                EngineEvent::Report {
-                    host: "host-0".to_owned(),
-                    launch: 4,
-                    report: EngineReport::Switched {
-                        generation: 2,
-                        update: 1,
+                ],
+                now_ns: 20,
+            },
+            Input::Events {
+                events: vec![
+                    EngineEvent::Report {
+                        host: "host-0".to_owned(),
+                        launch: 4,
+                        report: EngineReport::Switched {
+                            generation: 2,
+                            update: 1,
+                        },
                     },
-                },
-                EngineEvent::Report {
-                    host: "host-1".to_owned(),
-                    launch: 5,
-                    report: EngineReport::Switched {
-                        generation: 2,
-                        update: 1,
+                    EngineEvent::Report {
+                        host: "host-1".to_owned(),
+                        launch: 5,
+                        report: EngineReport::Switched {
+                            generation: 2,
+                            update: 1,
+                        },
                     },
-                },
-            ],
-            now_ns: 30,
-        },
-        Input::Tick { now_ns: 1_030 },
-    ];
+                ],
+                now_ns: 30,
+            },
+            Input::Tick { now_ns: 1_030 },
+        ]
+    };
 
-    let mut trace = Vec::new();
-    for input in inputs {
-        u.take(input.clone());
+    let mut expected_outputs = Vec::new();
+    for input in make_inputs() {
+        u.take(input);
         let out = drain(&mut u);
         assert!(u.check().is_ok());
-        trace.push((input, out));
+        expected_outputs.push(out);
     }
     assert_eq!(u.stage_of(1), Some(Stage::Committed));
     assert_eq!(u.epochs()[&1].modules, "next");
@@ -135,6 +137,7 @@ fn generation_update_commits_on_tick_and_replays_deterministically() {
 
     let mut replay_u = Updater::new();
     adopt_serving(&mut replay_u);
+    let trace = make_inputs().into_iter().zip(expected_outputs);
     assert_eq!(
         harness::replay_checked(&mut replay_u, trace, Updater::check),
         Ok(4)
@@ -143,91 +146,149 @@ fn generation_update_commits_on_tick_and_replays_deterministically() {
 
 #[test]
 fn shared_harness_enumerates_generation_updater_without_invariant_violations() {
-    let mut start = Updater::new();
-    adopt_serving(&mut start);
-    start.take(Input::Apply {
-        spec: gen_spec(),
-        now_ns: 0,
-    });
-    let _ = drain(&mut start);
+    #[derive(Clone, Copy)]
+    enum Step {
+        Prepared0,
+        Prepared1,
+        Switched0,
+        Switched1,
+        Commit,
+        Rollback,
+    }
+
+    impl Step {
+        fn into_input(self) -> Input {
+            match self {
+                Self::Prepared0 => Input::Events {
+                    events: vec![EngineEvent::Report {
+                        host: "host-0".to_owned(),
+                        launch: 4,
+                        report: EngineReport::Prepared {
+                            generation: 2,
+                            uncompared: Vec::new(),
+                            update: 1,
+                        },
+                    }],
+                    now_ns: 10,
+                },
+                Self::Prepared1 => Input::Events {
+                    events: vec![EngineEvent::Report {
+                        host: "host-1".to_owned(),
+                        launch: 5,
+                        report: EngineReport::Prepared {
+                            generation: 2,
+                            uncompared: Vec::new(),
+                            update: 1,
+                        },
+                    }],
+                    now_ns: 10,
+                },
+                Self::Switched0 => Input::Events {
+                    events: vec![EngineEvent::Report {
+                        host: "host-0".to_owned(),
+                        launch: 4,
+                        report: EngineReport::Switched {
+                            generation: 2,
+                            update: 1,
+                        },
+                    }],
+                    now_ns: 20,
+                },
+                Self::Switched1 => Input::Events {
+                    events: vec![EngineEvent::Report {
+                        host: "host-1".to_owned(),
+                        launch: 5,
+                        report: EngineReport::Switched {
+                            generation: 2,
+                            update: 1,
+                        },
+                    }],
+                    now_ns: 20,
+                },
+                Self::Commit => Input::Commit { now_ns: 30 },
+                Self::Rollback => Input::Rollback {
+                    failure: Failure::new(FailureKind::Decision, "op".to_owned()),
+                    now_ns: 30,
+                },
+            }
+        }
+    }
+
+    struct EnumUpdater(Updater);
+
+    impl Machine for EnumUpdater {
+        type Input = Step;
+        type Output = Output;
+
+        fn take(&mut self, step: Step) {
+            self.0.take(step.into_input());
+        }
+
+        fn next(&mut self) -> Option<Output> {
+            self.0.next()
+        }
+    }
+
+    fn make_start() -> EnumUpdater {
+        let mut start = Updater::new();
+        adopt_serving(&mut start);
+        start.take(Input::Apply {
+            spec: gen_spec(),
+            now_ns: 0,
+        });
+        let _ = drain(&mut start);
+        EnumUpdater(start)
+    }
+
+    #[derive(Clone)]
+    struct Snap {
+        key: String,
+        ended: Vec<(u64, Stage)>,
+    }
 
     let alphabet = vec![
-        Input::Events {
-            events: vec![EngineEvent::Report {
-                host: "host-0".to_owned(),
-                launch: 4,
-                report: EngineReport::Prepared {
-                    generation: 2,
-                    uncompared: Vec::new(),
-                    update: 1,
-                },
-            }],
-            now_ns: 10,
-        },
-        Input::Events {
-            events: vec![EngineEvent::Report {
-                host: "host-1".to_owned(),
-                launch: 5,
-                report: EngineReport::Prepared {
-                    generation: 2,
-                    uncompared: Vec::new(),
-                    update: 1,
-                },
-            }],
-            now_ns: 10,
-        },
-        Input::Events {
-            events: vec![EngineEvent::Report {
-                host: "host-0".to_owned(),
-                launch: 4,
-                report: EngineReport::Switched {
-                    generation: 2,
-                    update: 1,
-                },
-            }],
-            now_ns: 20,
-        },
-        Input::Events {
-            events: vec![EngineEvent::Report {
-                host: "host-1".to_owned(),
-                launch: 5,
-                report: EngineReport::Switched {
-                    generation: 2,
-                    update: 1,
-                },
-            }],
-            now_ns: 20,
-        },
-        Input::Commit { now_ns: 30 },
-        Input::Rollback {
-            failure: Failure::new(FailureKind::Decision, "op".to_owned()),
-            now_ns: 30,
-        },
+        Step::Prepared0,
+        Step::Prepared1,
+        Step::Switched0,
+        Step::Switched1,
+        Step::Commit,
+        Step::Rollback,
     ];
 
     let mut ends = BTreeSet::new();
     let report = harness::enumerate(
-        start,
+        make_start(),
         6,
         harness::Exploration {
-            capture: Clone::clone,
-            rebuild: |s: &Updater, _: &[Input]| s.clone(),
-            state_key: |s: &Updater| {
-                format!(
-                    "{:?}|{:?}|{:?}",
-                    s.in_flight(),
-                    s.ended_updates(),
-                    s.active().map(|u| {
-                        let ack: std::collections::BTreeSet<usize> =
-                            u.acknowledged.iter().copied().collect();
-                        (ack, u.back, u.commit_asked)
-                    })
-                )
+            capture: |m: &EnumUpdater| {
+                let s = &m.0;
+                Snap {
+                    key: format!(
+                        "{:?}|{:?}|{:?}",
+                        s.in_flight(),
+                        s.ended_updates(),
+                        s.active().map(|u| {
+                            let ack: std::collections::BTreeSet<usize> =
+                                u.acknowledged.iter().copied().collect();
+                            (ack, u.back, u.commit_asked)
+                        })
+                    ),
+                    ended: s.ended_updates().to_vec(),
+                }
             },
-            alphabet: |_: &Updater| alphabet.clone(),
-            check: Updater::check,
-            visit: |t: harness::Transition<Updater, Input, Output>| {
-                for (_, stage) in t.post.ended_updates() {
+            rebuild: |_: &Snap, path: &[Step]| {
+                let mut m = make_start();
+                for &step in path {
+                    m.take(step);
+                    let _ = drain(&mut m);
+                }
+                m
+            },
+            state_key: |s: &Snap| s.key.clone(),
+            alphabet: |_: &EnumUpdater| alphabet.clone(),
+            check: |m: &EnumUpdater| m.0.check(),
+            visit: |t: harness::Transition<Snap, Step, Output>| {
+                for (_, stage) in &t.post.ended {
                     ends.insert(*stage);
                 }
             },
@@ -423,7 +484,7 @@ fn a_lost_command_of_an_ended_update_leaves_the_next_update_going() {
     assert_eq!(u.in_flight(), Some((2, Stage::Preparing)));
 
     // Update 1's rollback does not reach engine 4: nothing of update 2 changes.
-    u.take(lost.clone().undelivered("the link closed".to_owned(), 50));
+    u.take(lost.undelivered("the link closed".to_owned(), 50));
     let outputs = drain(&mut u);
     assert!(u.check().is_ok());
     assert!(

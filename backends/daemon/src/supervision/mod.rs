@@ -13,7 +13,7 @@
 //! and forwards the others to the member that owns the node (`service`).
 //!
 //! An exec hands a running daemon's service to the next image
-//! ([`Daemon::hand_over`], [`Daemon::resume`]): the next image goes on with
+//! ([`Daemon::checkpoint`], [`Daemon::restore`]): the next image goes on with
 //! its sockets, connections, processes and claims.
 
 mod claims;
@@ -467,16 +467,11 @@ impl Starting {
             options.nnodes == 1 || options.dist_init_addr.is_some(),
             "a deployment of several nodes needs the leader's address (`--dist-init-addr`)"
         );
-        let waker = Waker::new().context("creating the daemon's waker")?;
-        let wake = waker.wake();
+        let (stop, wake) = make_stop()?;
         Ok(Self {
             options,
             join,
-            stop: Stop {
-                requested: Arc::new(AtomicBool::new(false)),
-                checkpoint: Arc::new(AtomicBool::new(false)),
-                waker,
-            },
+            stop,
             wake,
         })
     }
@@ -708,27 +703,18 @@ impl Daemon {
         {
             *granted = node_lease;
         }
-        let waker = Waker::new().context("creating the daemon's waker")?;
-        let wake = waker.wake();
-        let requested = Arc::new(AtomicBool::new(false));
-        let checkpoint = Arc::new(AtomicBool::new(false));
-        let mut stop = Stop {
-            requested: Arc::clone(&requested),
-            checkpoint: Arc::clone(&checkpoint),
-            waker,
-        };
+        let (mut stop, wake) = make_stop()?;
+        let requested = Arc::clone(&stop.requested);
+        let checkpoint = Arc::clone(&stop.checkpoint);
         let leader = matches!(adopted.snapshot, ServiceSnapshot::Leader { .. });
         let LeaderEnds {
             service: ends,
             running,
         } = LeaderEnds::new(&wake);
-        let thread = std::thread::Builder::new()
-            .name("daemon".into())
-            .spawn(move || {
-                let served = service::restore(host, adopted, ends, network, &mut stop);
-                (served, stop)
-            })
-            .context("starting the daemon's service")?;
+        let thread = spawn_daemon_thread("starting the daemon's service", move || {
+            let served = service::restore(host, adopted, ends, network, &mut stop);
+            (served, stop)
+        })?;
         Ok(Self::running(
             address,
             requested,
@@ -1114,28 +1100,19 @@ impl Daemon {
     /// Resumes serving as a member from a live [`MemberState`], preserving its supervised
     /// processes, Storage Server, and leader connection.
     pub(crate) fn resume_member_state(state: MemberState) -> anyhow::Result<Self> {
-        let waker = Waker::new().context("creating the daemon's waker")?;
-        let wake = waker.wake();
-        let requested = Arc::new(AtomicBool::new(false));
-        let checkpoint = Arc::new(AtomicBool::new(false));
-        let mut stop = Stop {
-            requested: Arc::clone(&requested),
-            checkpoint: Arc::clone(&checkpoint),
-            waker,
-        };
-        let thread = std::thread::Builder::new()
-            .name("daemon".into())
-            .spawn(move || {
-                let served = service::serve_member(
-                    state.local,
-                    state.leader,
-                    state.version,
-                    state.lease,
-                    &mut stop,
-                );
-                (served, stop)
-            })
-            .context("resuming member daemon service")?;
+        let (mut stop, wake) = make_stop()?;
+        let requested = Arc::clone(&stop.requested);
+        let checkpoint = Arc::clone(&stop.checkpoint);
+        let thread = spawn_daemon_thread("resuming member daemon service", move || {
+            let served = service::serve_member(
+                state.local,
+                state.leader,
+                state.version,
+                state.lease,
+                &mut stop,
+            );
+            (served, stop)
+        })?;
         Ok(Self::running(
             None, requested, checkpoint, wake, thread, None,
         ))
@@ -1165,36 +1142,27 @@ impl Daemon {
     ) -> anyhow::Result<Self> {
         local.supervisor.rebind_to_updater();
         let address = process_listener.endpoint().to_string();
-        let waker = Waker::new().context("creating the daemon's waker")?;
-        let wake = waker.wake();
-        let requested = Arc::new(AtomicBool::new(false));
-        let checkpoint = Arc::new(AtomicBool::new(false));
-        let mut stop = Stop {
-            requested: Arc::clone(&requested),
-            checkpoint: Arc::clone(&checkpoint),
-            waker,
-        };
+        let (mut stop, wake) = make_stop()?;
+        let requested = Arc::clone(&stop.requested);
+        let checkpoint = Arc::clone(&stop.checkpoint);
         let LeaderEnds { service, running } = LeaderEnds::new(&wake);
         let joins = join
             .map(|listener| service::Joins::new(listener, node_lease, JOIN_WAIT, Some(deployment)));
-        let thread = std::thread::Builder::new()
-            .name("daemon".into())
-            .spawn(move || {
-                let served = service::serve_leader(
-                    service::LeaderStart {
-                        host,
-                        local,
-                        listener: process_listener,
-                        joins,
-                        node_lease,
-                        members: Vec::new(),
-                        updater: service,
-                    },
-                    &mut stop,
-                );
-                (served, stop)
-            })
-            .context("starting promoted leader daemon service")?;
+        let thread = spawn_daemon_thread("starting promoted leader daemon service", move || {
+            let served = service::serve_leader(
+                service::LeaderStart {
+                    host,
+                    local,
+                    listener: process_listener,
+                    joins,
+                    node_lease,
+                    members: Vec::new(),
+                    updater: service,
+                },
+                &mut stop,
+            );
+            (served, stop)
+        })?;
         Ok(Self::running(
             Some(address),
             requested,
@@ -1398,14 +1366,41 @@ fn bind_processes(address: IpAddr) -> anyhow::Result<Listener> {
     Listener::bind(&endpoint).with_context(|| format!("binding the process socket {endpoint}"))
 }
 
+/// Creates a fresh [`Stop`] handle pair and its [`Wake`] trigger for a daemon supervision thread.
+fn make_stop() -> anyhow::Result<(Stop, Wake)> {
+    let waker = Waker::new().context("creating the daemon's waker")?;
+    let wake = waker.wake();
+    let stop = Stop {
+        requested: Arc::new(AtomicBool::new(false)),
+        checkpoint: Arc::new(AtomicBool::new(false)),
+        waker,
+    };
+    Ok((stop, wake))
+}
+
+/// Spawns the named `"daemon"` supervision thread with consistent naming and error context.
+fn spawn_daemon_thread<F, T>(
+    context: &'static str,
+    f: F,
+) -> anyhow::Result<std::thread::JoinHandle<T>>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    std::thread::Builder::new()
+        .name("daemon".into())
+        .spawn(f)
+        .context(context)
+}
+
 /// The sockets the other nodes of a deployment reach its leader at: the join listener they join
 /// at and the process socket on the leader's address, which their engines connect to.
 ///
 /// A leader started as the one node of its deployment binds neither: its process socket is a
 /// Unix socket and it accepts no node. An update that makes it the leader of several nodes takes
 /// the daemon's exec ([`crate::config::hosts_effect`]), whose next image binds them before it goes
-/// on with anything ([`Network::bind`]) and hands them to the service it resumes
-/// ([`Daemon::resume`]), which accepts nodes from then on and serves its process socket there.
+/// on with anything ([`Network::bind`]) and hands them to the service it restores
+/// ([`Daemon::restore`]), which accepts nodes from then on and serves its process socket there.
 pub(crate) struct Network {
     /// The address the other nodes reach this node at.
     pub(crate) address: IpAddr,

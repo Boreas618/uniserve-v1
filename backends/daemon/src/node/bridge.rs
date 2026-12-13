@@ -369,7 +369,7 @@ impl Bridge {
                 response: self.host_responses().format_error(
                     504,
                     "request_timeout",
-                    "Request timed out before response head was sent",
+                    super::responses::HEAD_TIMEOUT_MESSAGE,
                     None,
                     true,
                 ),
@@ -639,9 +639,7 @@ impl Bridge {
             };
         };
 
-        let max_in_flight = server.max_concurrent_requests.map_or(usize::MAX, |limit| {
-            usize::try_from(limit.get()).unwrap_or(usize::MAX)
-        });
+        let max_in_flight = max_in_flight_limit(server);
         let Some(permit) = self.streams.try_admit(max_in_flight) else {
             self.recorder.requests().ended(true);
             return ByteDecision::Commit {
@@ -658,15 +656,7 @@ impl Bridge {
         };
 
         // Each choice's route, from the slots `HandleBytes` stated.
-        let target = |slot: Option<u32>| slot.and_then(|index| slots.get(index as usize).copied());
-        let routes = std::iter::once((task.prefill_slot, task.decode_slot))
-            .chain(
-                task.choices
-                    .iter()
-                    .map(|choice| (choice.prefill_slot, choice.decode_slot)),
-            )
-            .map(|(prefill, decode)| (target(prefill), target(decode)))
-            .collect();
+        let routes = compute_routes(&task, &slots);
         let Some(conns) = conns else {
             return ByteDecision::NeedMore;
         };
@@ -718,7 +708,7 @@ impl Bridge {
             .dial(
                 &reply_to.address,
                 &server.egress,
-                REPLY_DIAL_TIMEOUT,
+                crate::connections::egress::DIAL_TIMEOUT,
                 self.dialed.clone(),
             )
             .await
@@ -746,20 +736,10 @@ impl Bridge {
             };
         }
 
-        let max_in_flight = server.max_concurrent_requests.map_or(usize::MAX, |limit| {
-            usize::try_from(limit.get()).unwrap_or(usize::MAX)
-        });
+        let max_in_flight = max_in_flight_limit(server);
         let permit = self.streams.try_admit(max_in_flight);
         let overloaded = permit.is_none();
-        let target = |slot: Option<u32>| slot.and_then(|index| slots.get(index as usize).copied());
-        let routes = std::iter::once((task.prefill_slot, task.decode_slot))
-            .chain(
-                task.choices
-                    .iter()
-                    .map(|choice| (choice.prefill_slot, choice.decode_slot)),
-            )
-            .map(|(prefill, decode)| (target(prefill), target(decode)))
-            .collect();
+        let routes = compute_routes(&task, &slots);
         let (leader, recorder) = (Arc::clone(&self.leader), self.recorder.clone());
         let response_conns = Arc::clone(&conns);
         let request_timeout = server.request_timeout;
@@ -868,7 +848,31 @@ impl Bridge {
 
 /// How long the dial of a response's delivery address may take
 /// (`ComputeTask::reply_to`): the peer that sent the request listens for it.
-const REPLY_DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Admission limit derived from `server_config.max_concurrent_requests`.
+fn max_in_flight_limit(server: &ServerConfig) -> usize {
+    server.max_concurrent_requests.map_or(usize::MAX, |limit| {
+        usize::try_from(limit.get()).unwrap_or(usize::MAX)
+    })
+}
+
+type SlotRoute = (Option<(u32, u32)>, Option<(u32, u32)>);
+
+/// Resolves each choice's `(prefill, decode)` routing pair from the slot coordinates reported to
+/// the protocol handler.
+fn compute_routes(
+    task: &proto::request::wire::ComputeTask,
+    slots: &[(u32, u32)],
+) -> Vec<SlotRoute> {
+    let target = |slot: Option<u32>| slot.and_then(|index| slots.get(index as usize).copied());
+    std::iter::once((task.prefill_slot, task.decode_slot))
+        .chain(
+            task.choices
+                .iter()
+                .map(|choice| (choice.prefill_slot, choice.decode_slot)),
+        )
+        .map(|(prefill, decode)| (target(prefill), target(decode)))
+        .collect()
+}
 
 /// The node's own answer to `bytes`, the unread bytes of connection `conn_id` of `connections`,
 /// while no engine of its deployment serves them. `closed` is why no engine will serve until

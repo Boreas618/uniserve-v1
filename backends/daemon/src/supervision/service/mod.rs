@@ -1062,7 +1062,7 @@ pub(crate) enum SwitchoverOutcome {
 }
 
 /// Upper bound on planned leader switchover payload reassembly before allocation (`HandoverPart`).
-const MAX_SWITCHOVER_PAYLOAD_BYTES: usize = 64 << 20;
+const MAX_SWITCHOVER_PAYLOAD_BYTES: usize = proto::MESSAGE_BYTES;
 
 /// How long an old leader waits for the switchover target to finish adopting engines and send
 /// `HandoverDone`, derived from [`crate::supervision::supervisor::STOP_BOUND`].

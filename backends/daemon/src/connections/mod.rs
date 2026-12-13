@@ -11,14 +11,14 @@
 //! Protocol parsing (HTTP/1.1, OpenAI, SQL, Dynamo, OTLP, Prometheus) lives outside the daemon in
 //! wasm packages (`packages/*`); the daemon never parses HTTP or runs package code.
 //!
-//! Across an in-place `exec` ([`ConnectionManager::hand_over`]) every connection's reader and
+//! Across an in-place `exec` ([`ConnectionManager::checkpoint_in_place`]) every connection's reader and
 //! writer stop first, between two system calls and with every byte they read or wrote reported
 //! to the machine, so the handover states exactly what the next image goes on from: it reads
 //! what the sockets received meanwhile and writes every unwritten byte once. An exec that does
 //! not replace the image gives the machine back to this one ([`Held`]).
 
 pub mod command;
-mod egress;
+pub(crate) mod egress;
 pub(crate) mod inbound;
 pub(crate) mod listener;
 pub(crate) mod ready;
@@ -335,7 +335,7 @@ impl Drop for AcceptStop {
     }
 }
 
-/// The connections held for an exec's handover ([`ConnectionManager::hand_over`]): every
+/// The connections held for an exec's handover ([`ConnectionManager::checkpoint_in_place`]): every
 /// connection's reader and writer stopped, and the machine's [`Handover`]. A successful exec
 /// replaces the process and drops nothing; dropping it means the exec did not happen, and gives
 /// the machine and the connections back to this image: the handover's `failed` report, readers
