@@ -851,52 +851,68 @@ impl Deployment {
             }
         }
         turn.account();
+        // Flush completions produced during the hot/import/cold phase immediately so engines wake
+        // before any bounded maintenance slice runs.
+        for (queue, served) in &mut *turn.to.queues {
+            served.flush(deployment, *queue);
+        }
         if self.pool.has_pending_maintenance() {
-            let deadline = Instant::now() + maintenance_slice;
-            let mut quantum = 1usize;
-            let mut more = true;
-            while more {
-                let step_start = Instant::now();
-                let mut completed_item = false;
-                turn.watch
-                    .acted(deployment, || Input::StepMaintenance(quantum));
-                Machine::take(
-                    &mut self.pool,
-                    PoolInput::StepMaintenance { budget: quantum },
-                );
-                while let Some(output) = self.pool.next() {
-                    completed_item |= matches!(
-                        output,
-                        Output::Completion {
-                            completion: Completion::Listing { .. }
-                                | Completion::Evicted { .. }
-                                | Completion::Resized { .. },
-                            ..
-                        }
+            if !turn.started.is_empty() {
+                // Newly started tasks (such as handoff imports) need their `StartTask` notices
+                // dispatched immediately rather than waiting behind a full `maintenance_slice`;
+                // keep `busy = true` so maintenance resumes on the next turn.
+                turn.busy = true;
+            } else {
+                let deadline = Instant::now() + maintenance_slice;
+                let mut quantum = 1usize;
+                let mut more = true;
+                while more {
+                    let step_start = Instant::now();
+                    let mut completed_item = false;
+                    turn.watch
+                        .acted(deployment, || Input::StepMaintenance(quantum));
+                    Machine::take(
+                        &mut self.pool,
+                        PoolInput::StepMaintenance { budget: quantum },
                     );
-                    turn.perform(output);
+                    while let Some(output) = self.pool.next() {
+                        completed_item |= matches!(
+                            output,
+                            Output::Completion {
+                                completion: Completion::Listing { .. }
+                                    | Completion::Evicted { .. }
+                                    | Completion::Resized { .. },
+                                ..
+                            }
+                        );
+                        turn.perform(output);
+                    }
+                    turn.settle();
+                    more = self.pool.has_pending_maintenance();
+                    let now = Instant::now();
+                    if !more
+                        || turn.any_hot_signal()
+                        || turn.any_ready_deferred()
+                        || now >= deadline
+                    {
+                        break;
+                    }
+                    quantum = next_maintenance_quantum(
+                        quantum,
+                        now.saturating_duration_since(step_start),
+                        deadline.saturating_duration_since(now),
+                        completed_item,
+                    );
+                }
+                if !more && let Some(advance) = turn.again(true) {
+                    Machine::take(&mut self.pool, advance);
+                    while let Some(output) = self.pool.next() {
+                        turn.perform(output);
+                    }
                 }
                 turn.settle();
-                more = self.pool.has_pending_maintenance();
-                let now = Instant::now();
-                if !more || turn.any_hot_signal() || turn.any_ready_deferred() || now >= deadline {
-                    break;
-                }
-                quantum = next_maintenance_quantum(
-                    quantum,
-                    now.saturating_duration_since(step_start),
-                    deadline.saturating_duration_since(now),
-                    completed_item,
-                );
+                turn.busy |= more || self.pool.has_pending_maintenance();
             }
-            if !more && let Some(advance) = turn.again(true) {
-                Machine::take(&mut self.pool, advance);
-                while let Some(output) = self.pool.next() {
-                    turn.perform(output);
-                }
-            }
-            turn.settle();
-            turn.busy |= more || self.pool.has_pending_maintenance();
         }
         let Turn {
             busy,
@@ -921,8 +937,7 @@ impl Deployment {
                 // entered `outbox.started`: settle any surviving task inside the pool instead of
                 // dropping it in `start()` without calling `Ended`, which would pin its blocks and
                 // keep `BufferPool::tasks` true forever.
-                self.ended(deployment, task, false);
-                notices.extend(self.deliver(deployment));
+                notices.extend(self.ended(deployment, task, false));
                 cancelled_before_start.push(task);
                 continue;
             }
@@ -2790,8 +2805,15 @@ impl Deployment {
         self.watch.acted(deployment, || Input::Done(task, tokens));
     }
 
-    /// Marks a task ended (`PoolInput::Ended`).
-    pub(super) fn ended(&mut self, deployment: &str, task: (QueueId, RequestId), ok: bool) {
+    /// Records a task's end (`PoolInput::Ended`), immediately delivering and flushing any
+    /// resulting completions (such as `Completion::Imported`) so the waiting engine wakes without
+    /// waiting for a subsequent `Deployment::turn` or maintenance slice.
+    pub(super) fn ended(
+        &mut self,
+        deployment: &str,
+        task: (QueueId, RequestId),
+        ok: bool,
+    ) -> Vec<Notice> {
         self.task_tokens.remove(&task);
         Machine::take(
             &mut self.pool,
@@ -2802,6 +2824,11 @@ impl Deployment {
             },
         );
         self.watch.acted(deployment, || Input::Ended(task, ok));
+        let notices = self.deliver(deployment);
+        for (queue, served) in &mut self.queues {
+            served.flush(deployment, *queue);
+        }
+        notices
     }
 
     /// Marks a task's executor lost (`PoolInput::Lost`).
