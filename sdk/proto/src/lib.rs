@@ -86,7 +86,8 @@ pub mod process {
 /// The engine's other interfaces have windows of their own, each agreed at that interface's
 /// hello: the Storage Server's protocol (`storage::protocol::VERSIONS`) at the Storage Server,
 /// the buffer pool's runtime interface (`storage::runtime::VERSIONS`) when a session opens.
-pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(EPOCH_SLOTS, ADDED_WEIGHTS);
+pub const ENGINE_INTERFACE: service::Versions =
+    service::Versions::new(EPOCH_SLOTS, COLLECTIVE_LEASE);
 
 /// The version of the engine interface in which each node's supervisor keeps one resident
 /// `hlse engine` host process per build and multiplexes same-build epochs inside it over a local
@@ -111,6 +112,13 @@ pub const LIVE_TRANSFER: u32 = 45;
 /// version is not asked: the daemon cannot tell whether the modules keep the epoch's weights, and
 /// plans the update as an epoch, which is right for any change.
 pub const ADDED_WEIGHTS: u32 = 46;
+
+/// The version of the engine interface in which engines and the leader daemon exchange
+/// cluster-wide GPU collective execution leases (`process::Upstream::collective_lease` /
+/// `process::Downstream::collective_lease`) over the process link, backed by the Verus-verified
+/// `hlse_core::graph_lease::CollectiveLease` arbiter so overlapping multi-GPU collective groups
+/// across epochs, hosts, processes, and cross-process sanitizers never enter GPU AB-BA deadlock.
+pub const COLLECTIVE_LEASE: u32 = 47;
 
 /// The version of the engine interface a peer of the window `spoken` agrees on with a peer
 /// whose hello states `oldest` and `newest` ([`process::Hello`], [`request::wire::Hello`]): the
@@ -419,7 +427,7 @@ mod tests {
 
     /// The versions of the engine interface that the crate names, each of which a version check
     /// or a message handler uses.
-    const NAMED: [u32; 3] = [EPOCH_SLOTS, LIVE_TRANSFER, ADDED_WEIGHTS];
+    const NAMED: [u32; 4] = [EPOCH_SLOTS, LIVE_TRANSFER, ADDED_WEIGHTS, COLLECTIVE_LEASE];
 
     /// The window holds at least the previous release's version and the current one
     /// ([`ENGINE_INTERFACE`]), and it holds every version the crate names: raising the oldest past

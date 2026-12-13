@@ -870,6 +870,12 @@ impl EpochLoop {
             Err(error) => return self.operated(front, id, Err(error)),
         };
 
+        let route = self
+            .engine
+            .as_ref()
+            .and_then(|engine| engine.execution.groups.clone());
+        let cancel = Arc::clone(&self.cancel);
+
         // A change of the cache reports nothing beyond its success.
         match change {
             Ok(wire::CacheChange::Sleep) => {
@@ -878,7 +884,13 @@ impl EpochLoop {
                     front,
                     id,
                     move |background| {
-                        operations::sleep(background, &schedulers, &head, &binding).map(|()| None)
+                        let slept = operations::sleep(background, &schedulers, &head, &binding);
+                        if slept.is_ok()
+                            && let Some(route) = route.as_ref()
+                        {
+                            route.deactivate_collective_leases();
+                        }
+                        slept.map(|()| None)
                     },
                 ));
             }
@@ -888,6 +900,9 @@ impl EpochLoop {
                     front,
                     id,
                     move |background| {
+                        if let Some(route) = route.as_ref() {
+                            route.activate_collective_leases(Some(&cancel))?;
+                        }
                         operations::wake(background, &schedulers, &head, &binding).map(|_| None)
                     },
                 ));

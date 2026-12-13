@@ -38,6 +38,10 @@ pub(in crate::process) struct ControlLinks {
     pub(in crate::process) process_link: u64,
     /// Outbound egress relay shared with every process-link command reader.
     pub(in crate::process) egress_relay: Arc<egress::Relay>,
+    /// Cluster-wide GPU collective execution lease client (active when `agreed >=
+    /// proto::COLLECTIVE_LEASE`).
+    pub(in crate::process) collective_lease:
+        Option<Arc<super::collective_lease::CollectiveLeaseClient>>,
     /// Reader threads owned by this process (request fronts and process links), joined on clean
     /// exit after their sockets are shut down.
     pub(in crate::process) readers: Vec<JoinHandle<()>>,
@@ -71,9 +75,17 @@ impl ControlLinks {
         let writer = egress::DaemonLink::new(writer)
             .context("starting the process interface writer thread")?;
         let relay = Arc::new(egress::Relay::new(writer.clone()));
+        let collective_lease = (agreed.0 >= proto::COLLECTIVE_LEASE)
+            .then(|| super::collective_lease::CollectiveLeaseClient::new(Arc::new(writer.clone())));
         let readers = vec![
             daemon::read_requests(0, requests, inbox.clone())?,
-            daemon::read_commands(0, process, inbox, Arc::clone(&relay))?,
+            daemon::read_commands(
+                0,
+                process,
+                inbox,
+                Arc::clone(&relay),
+                collective_lease.clone(),
+            )?,
         ];
         Ok(Self {
             fronts: vec![Some(front)],
@@ -82,11 +94,27 @@ impl ControlLinks {
             process: writer,
             process_link: 0,
             egress_relay: relay,
+            collective_lease,
             readers,
             announced: None,
             fetches: Arc::default(),
             pending_operated: BTreeSet::new(),
         })
+    }
+
+    /// Returns the cluster-wide GPU collective execution lease client when supported by the
+    /// negotiated engine interface version.
+    pub(in crate::process) fn collective_lease_client(
+        &self,
+    ) -> Option<Arc<super::collective_lease::CollectiveLeaseClient>> {
+        self.collective_lease.clone()
+    }
+
+    /// Wakes every collective lease waiter once the active process link closes permanently.
+    pub(in crate::process) fn disconnect_collective_lease(&self) {
+        if let Some(client) = &self.collective_lease {
+            client.on_disconnect();
+        }
     }
 
     /// Returns the shared outbound egress interface passed to Wasm runtimes.
@@ -249,11 +277,19 @@ impl ControlLinks {
     ) -> Result<u64> {
         let next_link = self.process_link + 1;
         let writer = connection.writer()?;
-        let reader =
-            daemon::read_commands(next_link, connection, inbox, Arc::clone(&self.egress_relay))?;
+        let reader = daemon::read_commands(
+            next_link,
+            connection,
+            inbox,
+            Arc::clone(&self.egress_relay),
+            self.collective_lease.clone(),
+        )?;
         self.process_link = next_link;
         self.readers.push(reader);
         self.process.replace(writer);
+        if let Some(client) = &self.collective_lease {
+            client.on_reconnect();
+        }
         Ok(next_link)
     }
 
@@ -276,6 +312,7 @@ impl ControlLinks {
     /// Non-blocking fault shutdown: shuts down every live request front and the process link
     /// without waiting on reader joins.
     pub(in crate::process) fn shutdown_fault(&self) {
+        self.disconnect_collective_lease();
         for connection in self.fronts.iter().flatten() {
             connection.shutdown();
         }
@@ -285,6 +322,7 @@ impl ControlLinks {
     /// Orderly shutdown: shuts down every live front and the process link, then joins all reader
     /// threads.
     pub(in crate::process) fn shutdown_orderly(&mut self) {
+        self.disconnect_collective_lease();
         for connection in self.fronts.iter().flatten() {
             connection.shutdown();
         }

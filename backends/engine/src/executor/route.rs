@@ -442,11 +442,17 @@ pub struct Route {
     /// handles each ask under this lock, so once [`Self::stop_peer_slot_asks`] took it, no link
     /// thread holds the route or its workers: the engine's close finds them unshared.
     peer_asks_served: Arc<Mutex<bool>>,
+    /// Extra cluster-wide GPU collective lease holders bound to this epoch (such as an
+    /// `ExpertUnion` coupled holder owned by union rank 0) activated/deactivated with the route.
+    extra_leases: Vec<Arc<crate::process::control::collective_lease::CollectiveLeaseHolder>>,
+    /// Epoch cancel signal used to interrupt blocking collective lease acquisitions on shutdown.
+    cancel: Option<Arc<crate::process::control::host::CancelSignal>>,
     _cold: Option<ColdCoordinator>,
 }
 
 impl Drop for Route {
     fn drop(&mut self) {
+        self.deactivate_collective_leases();
         for group in &self.groups {
             for link in &group.remotes {
                 link.clear_slot_ask();
@@ -1019,6 +1025,10 @@ struct Group {
     /// Active peer-side prepare gates keyed by batch sequence, resolved by incoming
     /// `MainProcessRequest::ReleaseBatch` frames or aborted when the upstream peer link closes.
     prepared: Arc<Mutex<BTreeMap<u64, Arc<PrepareGate>>>>,
+    /// Cluster-wide GPU collective lease holder for this group when it executes multi-GPU
+    /// collectives (`>= 2` GPUs) independently of an `ExpertUnion`.
+    collective_lease:
+        Mutex<Option<Arc<crate::process::control::collective_lease::CollectiveLeaseHolder>>>,
 }
 
 impl Route {
@@ -1086,6 +1096,7 @@ impl Route {
                 remotes: links,
                 next: Mutex::new(GroupOrder::new()),
                 prepared: Arc::new(Mutex::new(BTreeMap::new())),
+                collective_lease: Mutex::new(None),
             }));
         }
 
@@ -1127,6 +1138,8 @@ impl Route {
             sanitizer_prepared: Arc::new(Mutex::new(BTreeMap::new())),
             asked_slots: Mutex::new(BTreeMap::new()),
             peer_asks_served: Arc::new(Mutex::new(true)),
+            extra_leases: Vec::new(),
+            cancel: crate::process::control::host::current_cancel(),
             _cold: cold,
         };
         if let Some(coordinator) = &route._cold {
@@ -1192,6 +1205,70 @@ impl Route {
     pub(crate) fn add_coupled_groups(&mut self, groups: BTreeSet<GroupId>) {
         if groups.len() > 1 {
             self.coupled_groups.push(groups);
+        }
+    }
+
+    /// Attaches a cluster-wide GPU collective lease holder to `group_id` for non-union multi-GPU
+    /// batch execution.
+    pub(crate) fn set_collective_lease(
+        &self,
+        group_id: GroupId,
+        holder: Arc<crate::process::control::collective_lease::CollectiveLeaseHolder>,
+    ) {
+        if let Some(group) = self
+            .groups
+            .iter()
+            .find(|group| group.watermark.group() == group_id)
+        {
+            *lock(&group.collective_lease) = Some(holder);
+        }
+    }
+
+    /// Registers an additional collective lease holder (such as an `ExpertUnion` coupled holder)
+    /// whose activation/deactivation tracks this route's serving lifecycle.
+    pub(crate) fn add_extra_collective_lease(
+        &mut self,
+        holder: Arc<crate::process::control::collective_lease::CollectiveLeaseHolder>,
+    ) {
+        self.extra_leases.push(holder);
+    }
+
+    /// Binds this epoch's cancellation signal so any blocking `Contended` collective lease wait
+    /// wakes immediately on epoch shutdown or fault.
+    pub(crate) fn set_cancel(&mut self, cancel: Arc<crate::process::control::host::CancelSignal>) {
+        self.cancel = Some(cancel);
+    }
+
+    /// Activates all GPU collective lease holders owned by this route (called on `Promote` before
+    /// schedulers open admission so overlapping predecessors begin yielding immediately).
+    pub(crate) fn activate_collective_leases(
+        &self,
+        cancel: Option<&crate::process::control::host::CancelSignal>,
+    ) -> Result<()> {
+        for group in &self.groups {
+            let holder = lock(&group.collective_lease).clone();
+            if let Some(holder) = holder {
+                holder.activate(cancel)?;
+            }
+        }
+        for holder in &self.extra_leases {
+            holder.activate(cancel)?;
+        }
+        Ok(())
+    }
+
+    /// Deactivates all GPU collective lease holders owned by this route (called once `Drain`
+    /// reaches zero in-flight batches and on `Route::drop`) so surviving overlapping epochs return
+    /// to exclusive fast-path execution immediately.
+    pub(crate) fn deactivate_collective_leases(&self) {
+        for group in &self.groups {
+            let holder = lock(&group.collective_lease).clone();
+            if let Some(holder) = holder {
+                holder.deactivate();
+            }
+        }
+        for holder in &self.extra_leases {
+            holder.deactivate();
         }
     }
 
@@ -1266,6 +1343,23 @@ impl Route {
         let group = self.group(batch.group)?;
         let named = alone(&batch)?;
 
+        // Acquire the cluster-wide GPU collective step lease STRICTLY BEFORE locking `group.next`
+        // (Lock Rank -1 < Route::next / LaunchBarrier (0) < driver_gate) for any multi-GPU
+        // non-empty, non-host collective batch owned by a non-union group.
+        let lease_guard = if named.is_none()
+            && !crate::worker::empty(&batch)
+            && !batch.shape.is_expert_join()
+            && group.host_work(&batch, named, false)?.is_none()
+        {
+            let holder = lock(&group.collective_lease).clone();
+            match holder {
+                Some(holder) => Some(holder.acquire_step(self.cancel.as_deref())?),
+                None => None,
+            }
+        } else {
+            None
+        };
+
         let mut order = lock(&group.next);
         order.ensure_healthy(group.watermark.group())?;
 
@@ -1277,7 +1371,14 @@ impl Route {
                 group.watermark.group().0
             )));
         };
-        group.hand(sequence, batch, named, false, None, &mut order)
+        group.hand(
+            (sequence, batch),
+            named,
+            false,
+            None,
+            lease_guard,
+            &mut order,
+        )
     }
 
     /// Hands `batch`, which the scheduler node numbered `sequence`, to this process's ranks of
@@ -1336,11 +1437,11 @@ impl Route {
         group.check(&batch, named, pass)?;
         order.sequencer.follow(sequence);
         group.hand(
-            sequence,
-            Arc::new(batch),
+            (sequence, Arc::new(batch)),
             named,
             pass,
             peer_prepare,
+            None,
             &mut order,
         )
     }
@@ -2241,11 +2342,11 @@ impl Group {
     /// in the batch's forward.
     fn hand(
         &self,
-        sequence: u64,
-        batch: Arc<ScheduleOutput>,
+        (sequence, batch): (u64, Arc<ScheduleOutput>),
         named: Option<u32>,
         pass: bool,
         peer_prepare: Option<PrepareCallback>,
+        lease_guard: Option<crate::process::control::collective_lease::StepLeaseGuard>,
         order: &mut GroupOrder,
     ) -> Result<Submission> {
         let host = self.host_work(&batch, named, pass)?;
@@ -2443,6 +2544,16 @@ impl Group {
         }
 
         running.extend(remote);
+        if let Some(guard) = lease_guard {
+            let tracker = crate::process::control::collective_lease::StepLeaseTracker::new(
+                running.len(),
+                guard,
+            );
+            for part in &running {
+                let tracker = Arc::clone(&tracker);
+                part.on_all_settled(move || tracker.part_finished());
+            }
+        }
         running.extend(passing);
         joined(running)
     }

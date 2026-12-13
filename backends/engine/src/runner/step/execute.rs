@@ -36,9 +36,15 @@ impl ModelRunner {
             return Ok(Event::pending(BatchOutput::default(), Vec::new(), Vec::new()).wait()?);
         }
 
-        let flight = self.launch(batch, tables, started)?;
-        let readback = self.flight.readback()?;
-        land(readback, &self.store, batch, flight)
+        let result = (|| -> Result<Event<Completed, BatchOutput>> {
+            let flight = self.launch(batch, tables, started)?;
+            let readback = self.flight.readback()?;
+            land(readback, &self.store, batch, flight)
+        })();
+        if let Some(member) = self.union.as_mut() {
+            member.release_step_lease();
+        }
+        result
     }
 
     /// Whether the step of `batch` may land after the runner launched the next one
@@ -910,7 +916,15 @@ impl Runner for ModelRunner {
             Some(member) => member.agree_barrier()?,
             None => None,
         } {
-            let _ = self.run_agreed_join(agreed)?;
+            let result = (|| -> Result<()> {
+                let _ = self.run_agreed_join(agreed)?;
+                let _ = self.active.graphs.observe()?;
+                Ok(())
+            })();
+            if let Some(member) = self.union.as_mut() {
+                member.release_step_lease();
+            }
+            result?;
         }
         Ok(())
     }

@@ -13,8 +13,10 @@ use platform::{Background, DeviceId, PinnedBuffer, Stream};
 use serde::{Deserialize, Serialize};
 use tensor::{DType, Tensor};
 
+use crate::process::control::collective_lease::{CollectiveLeaseHolder, StepLeaseGuard};
 use crate::process::control::host::{
-    CancelSignal, current_sanitizer_slots, overlapping_serving_routes,
+    CancelSignal, current_collective_lease, current_host_name, current_sanitizer_slots,
+    overlapping_serving_routes,
 };
 use crate::process::control::sanitizer_slot::{
     SanitizerSlotAction, SanitizerSlotRegistry, SlotWaitOutcome, StepHold,
@@ -60,6 +62,8 @@ struct HostOverlapReport {
     scheduler_epochs: Vec<(String, u64, u64)>,
     /// This host's name among the session's hosts (`SanitizerSlotRegistry::identity`).
     host: u64,
+    /// Canonical `(host_name, device_id)` pairs of every local sanitizer rank on this host.
+    local_gpus: Vec<(String, u32)>,
 }
 
 /// One overlapping serving epoch whose scheduler node takes no part in the sanitizer session:
@@ -81,6 +85,8 @@ struct ClusterOverlapPlan {
     /// peer-driven epoch is listed here, with the one host that asks its scheduler node.
     asks: Vec<PeerAsk>,
     token: u64,
+    /// Sorted, deduplicated `(host_name, device_id)` union of all sanitizer ranks cluster-wide.
+    all_gpus: Vec<(String, u32)>,
 }
 
 /// The asks of a step ([`PeerAsk`]): for each peer-driven epoch none of `parts` is the scheduler
@@ -110,15 +116,46 @@ fn peer_asks(parts: &[HostOverlapReport]) -> Vec<PeerAsk> {
         .collect()
 }
 
+/// Collective lease held across all local and remote ranks of a `HostDispatchOutcome::Direct`
+/// multi-GPU sanitizer step (e.g., cross-binary separate-process upgrades where `plan.token == 0`).
+struct DirectStepLease {
+    remaining: Mutex<usize>,
+    guard: Mutex<Option<StepLeaseGuard>>,
+}
+
+impl DirectStepLease {
+    fn new(local_ranks: usize, guard: Option<StepLeaseGuard>) -> Arc<Self> {
+        Arc::new(Self {
+            remaining: Mutex::new(local_ranks),
+            guard: Mutex::new(guard),
+        })
+    }
+
+    fn finish_rank(&self, peers: &Peers) {
+        let last = {
+            let mut rem = service::lock(&self.remaining);
+            *rem = rem.saturating_sub(1);
+            *rem == 0
+        };
+        if last {
+            if peers.spans_hosts() {
+                let _ = peers.agree(true, |_| true);
+            }
+            let _ = service::lock(&self.guard).take();
+        }
+    }
+}
+
 /// How one sanitizer GPU step is launched, decided once for all ranks of every host.
 enum HostDispatchOutcome {
     /// No live serving route shares a GPU with the sanitizer on any host (e.g., an epoch target
     /// placed on non-overlapping GPUs or post-commit mid-switch handoff): no serving step exists
     /// to order the step against, so each rank launches on its own thread under the step's
-    /// host-shared hold.
+    /// host-shared hold (and cluster-wide collective lease when `all_gpus.len() >= 2`).
     Direct {
         actions: Vec<Option<SanitizerSlotAction>>,
         hold: Option<Arc<StepHold>>,
+        lease: Option<Arc<DirectStepLease>>,
     },
     /// A live serving route shares at least one GPU with the sanitizer: the step is committed
     /// under `token` and every overlapping serving worker launches it in its place between two
@@ -177,11 +214,27 @@ fn replay_meetings(
 /// starts once the serving work issued before it has completed, and serving work issued after it
 /// starts once the step has completed, so a sanitizer step and a serving step are never resident
 /// on one GPU together.
+/// Cached `(gpus, holder)` pair for a sanitizer session's cross-process collective lease.
+type CachedSanitizerLease = (Vec<(String, u32)>, Arc<CollectiveLeaseHolder>);
+
 pub(super) struct StepSync {
     ranks: usize,
     cancel: Arc<CancelSignal>,
     state: Mutex<StepSyncState>,
     cv: Condvar,
+    /// Lazily activated cluster-wide collective lease holder for multi-GPU `Direct` sanitizer
+    /// steps (e.g. cross-binary separate-process upgrades). Deactivated on `Drop`.
+    lease_holder: Mutex<Option<CachedSanitizerLease>>,
+}
+
+impl Drop for StepSync {
+    fn drop(&mut self) {
+        if let Ok(slot) = self.lease_holder.get_mut()
+            && let Some((_, holder)) = slot.take()
+        {
+            holder.deactivate();
+        }
+    }
 }
 
 /// Aborts a [`StepSync`] if a rank thread exits early without calling [`Self::finish`].
@@ -229,6 +282,7 @@ impl StepSync {
                 withdrawable: None,
             }),
             cv: Condvar::new(),
+            lease_holder: Mutex::new(None),
         });
         let weak = Arc::downgrade(&sync);
         cancel.on_cancel(move || {
@@ -273,6 +327,35 @@ impl StepSync {
         self.cv.notify_all();
     }
 
+    /// Lazily activates a cluster-wide [`CollectiveLeaseHolder`] for `gpus` and acquires one
+    /// per-step [`StepLeaseGuard`] for a cross-process multi-GPU `Direct` sanitizer step.
+    fn acquire_direct_lease(&self, gpus: &[(String, u32)]) -> Result<Option<StepLeaseGuard>> {
+        if gpus.len() < 2 {
+            return Ok(None);
+        }
+        let Some(client) = current_collective_lease() else {
+            return Ok(None);
+        };
+        let holder = {
+            let mut slot = service::lock(&self.lease_holder);
+            match slot.as_ref() {
+                Some((existing_gpus, holder)) if existing_gpus.as_slice() == gpus => {
+                    Arc::clone(holder)
+                }
+                _ => {
+                    if let Some((_, old)) = slot.take() {
+                        old.deactivate();
+                    }
+                    let holder = client.holder(gpus.to_vec());
+                    *slot = Some((gpus.to_vec(), Arc::clone(&holder)));
+                    holder
+                }
+            }
+        };
+        holder.activate(Some(&self.cancel))?;
+        Ok(Some(holder.acquire_step(Some(&self.cancel))?))
+    }
+
     /// Rendezvous all local sanitizer ranks and dispatches each rank's pre-staged GPU step
     /// `launch` hardware-fenced through overlapping serving workers via `Job::SanitizerSlot`
     /// (when a live serving route shares any GPU with the sanitizer cluster-wide), or directly
@@ -288,6 +371,7 @@ impl StepSync {
         if self.cancel.is_cancelled() {
             bail!("sanitizer replay cancelled");
         }
+        let sync_stream = stream.clone();
         let action = SanitizerSlotAction::new(stream, mode, launch)
             .guarded_by(Arc::clone(self.cancel.remap_gate()));
         let (my_round, my_index, staged) = {
@@ -333,7 +417,7 @@ impl StepSync {
                 sync: self,
                 done: false,
             };
-            let outcome = dispatch_host_step(staged, peers, &self.cancel);
+            let outcome = dispatch_host_step(self, staged, peers, &self.cancel);
             match outcome {
                 Err(error) => {
                     guard.done = true;
@@ -346,7 +430,11 @@ impl StepSync {
                     self.cv.notify_all();
                     return Err(error);
                 }
-                Ok(HostDispatchOutcome::Direct { mut actions, hold }) => {
+                Ok(HostDispatchOutcome::Direct {
+                    mut actions,
+                    hold,
+                    lease,
+                }) => {
                     guard.done = true;
                     let my_action = {
                         let mut state = service::lock(&self.state);
@@ -356,6 +444,7 @@ impl StepSync {
                             self.cv.notify_all();
                             drop(state);
                             drop(hold);
+                            drop(lease);
                             bail!("{reason}");
                         }
                         if self.cancel.is_cancelled() {
@@ -364,6 +453,7 @@ impl StepSync {
                             self.cv.notify_all();
                             drop(state);
                             drop(hold);
+                            drop(lease);
                             bail!("sanitizer replay cancelled");
                         }
                         let my_action = actions[my_index]
@@ -373,6 +463,7 @@ impl StepSync {
                             state.dispatched = Some(HostDispatchOutcome::Direct {
                                 actions,
                                 hold: hold.clone(),
+                                lease: lease.clone(),
                             });
                             state.remaining_waiters = self.ranks - 1;
                         }
@@ -381,7 +472,14 @@ impl StepSync {
                         self.cv.notify_all();
                         my_action
                     };
-                    return my_action.execute_direct_under(hold).map_err(Into::into);
+                    let result = my_action.execute_direct_under(hold).map_err(Into::into);
+                    if let Some(lease) = lease {
+                        if let Some(s) = sync_stream.as_ref() {
+                            let _ = s.synchronize();
+                        }
+                        lease.finish_rank(peers);
+                    }
+                    return result;
                 }
                 Ok(HostDispatchOutcome::Slot { slots, token }) => {
                     guard.done = true;
@@ -425,11 +523,15 @@ impl StepSync {
             }
             if state.round > my_round {
                 let task = match state.dispatched.as_mut() {
-                    Some(HostDispatchOutcome::Direct { actions, hold }) => {
+                    Some(HostDispatchOutcome::Direct {
+                        actions,
+                        hold,
+                        lease,
+                    }) => {
                         let action = actions[my_index]
                             .take()
                             .ok_or_else(|| anyhow!("missing staged sanitizer action"))?;
-                        Ok((Some((action, hold.clone())), None))
+                        Ok((Some((action, hold.clone(), lease.clone())), None))
                     }
                     Some(HostDispatchOutcome::Slot { slots, token }) => {
                         Ok((None, Some((Arc::clone(slots), *token))))
@@ -451,7 +553,16 @@ impl StepSync {
         };
 
         match waiter_task {
-            (Some((action, hold)), None) => action.execute_direct_under(hold).map_err(Into::into),
+            (Some((action, hold, lease)), None) => {
+                let result = action.execute_direct_under(hold).map_err(Into::into);
+                if let Some(lease) = lease {
+                    if let Some(s) = sync_stream.as_ref() {
+                        let _ = s.synchronize();
+                    }
+                    lease.finish_rank(peers);
+                }
+                result
+            }
             (None, Some((slots, token))) => wait_slot_outcome(&slots, device, token),
             _ => bail!("invalid sanitizer step dispatch state"),
         }
@@ -484,16 +595,22 @@ fn wait_slot_outcome(slots: &SanitizerSlotRegistry, device: DeviceId, token: u64
 /// Host-level coordinator executed once per sanitizer GPU step after all `R` local sanitizer ranks
 /// finish staging their inputs and reach [`StepSync::dispatch_step`].
 fn dispatch_host_step(
+    sync: &StepSync,
     mut staged: Vec<(DeviceId, SanitizerSlotAction)>,
     peers: &Peers,
     cancel: &CancelSignal,
 ) -> Result<HostDispatchOutcome> {
     let slots = current_sanitizer_slots();
+    let host_name = current_host_name().unwrap_or_default();
     for attempt in 0..MAX_SLOT_RETRIES {
         if cancel.is_cancelled() {
             bail!("sanitizer replay cancelled");
         }
         let local_devices: Vec<DeviceId> = staged.iter().map(|(device, _)| *device).collect();
+        let local_gpus: Vec<(String, u32)> = local_devices
+            .iter()
+            .filter_map(|device| Some((host_name.clone(), u32::try_from(device.0).ok()?)))
+            .collect();
         let (overlapping_gpus, peer_driven_groups, scheduler_epochs) = match slots.as_ref() {
             Some(_) => {
                 let snap = overlapping_serving_routes(&local_devices, &[]);
@@ -517,12 +634,19 @@ fn dispatch_host_step(
                     peer_driven_groups,
                     scheduler_epochs,
                     host: leader_slots.map_or(0, |registry| registry.identity()),
+                    local_gpus,
                 },
                 |parts| {
                     let all_have_slots = parts.iter().all(|part| part.has_slots);
                     let total_overlap_gpus: usize =
                         parts.iter().map(|part| part.overlapping_gpus).sum();
                     let asks = peer_asks(&parts);
+                    let mut all_gpus: Vec<(String, u32)> = parts
+                        .iter()
+                        .flat_map(|part| part.local_gpus.iter().cloned())
+                        .collect();
+                    all_gpus.sort();
+                    all_gpus.dedup();
                     let mut all_peer_groups: Vec<(String, u64, u64, u8)> = parts
                         .into_iter()
                         .flat_map(|part| part.peer_driven_groups)
@@ -541,21 +665,67 @@ fn dispatch_host_step(
                         all_peer_groups,
                         asks,
                         token,
+                        all_gpus,
                     }
                 },
             )
             .map_err(|failure| anyhow!(failure.reason))?;
 
         if plan.token == 0 {
-            // No serving route shares a GPU with the step. One launch permit for the whole step,
-            // then its shared driver-gate hold ([`StepHold`]): never a permit per rank under an
-            // already held gate.
+            // No in-process serving route shares a GPU with the step. When this sanitizer spans
+            // >= 2 GPUs (e.g. a cross-binary separate-process upgrade overlapping another process's
+            // serving epoch), acquire the cluster-wide CollectiveLease before entering DriverGate.
+            let lease = if plan.all_gpus.len() >= 2 {
+                let is_leader = peers.as_member().is_none();
+                let mut leader_guard: Option<StepLeaseGuard> = None;
+                let leader_status: std::result::Result<bool, String> = if is_leader {
+                    match sync.acquire_direct_lease(&plan.all_gpus) {
+                        Ok(Some(guard)) => {
+                            leader_guard = Some(guard);
+                            Ok(true)
+                        }
+                        Ok(None) => Ok(false),
+                        Err(error) => Err(format!("{error:#}")),
+                    }
+                } else {
+                    Ok(false)
+                };
+                let agreed = if peers.spans_hosts() {
+                    peers
+                        .agree(leader_status, |parts| {
+                            let mut active = false;
+                            for part in parts {
+                                match part {
+                                    Ok(flag) => active |= flag,
+                                    Err(reason) => return Err(reason),
+                                }
+                            }
+                            Ok(active)
+                        })
+                        .map_err(|failure| anyhow!(failure.reason))?
+                } else {
+                    leader_status
+                };
+                match agreed {
+                    Ok(true) => Some(DirectStepLease::new(sync.ranks, leader_guard)),
+                    Ok(false) => None,
+                    Err(reason) => bail!("sanitizer collective lease failed: {reason}"),
+                }
+            } else {
+                None
+            };
+            // One launch permit for the whole step, then its shared driver-gate hold
+            // ([`StepHold`]): never a permit per rank under an already held gate.
             let hold = (staged.len() > 1).then(|| {
                 let gate = staged.iter().find_map(|(_, action)| action.remap_gate());
                 Arc::new(StepHold::acquire(gate, combined_mode(&staged)))
             });
             let actions = staged.into_iter().map(|(_, action)| Some(action)).collect();
-            return Ok(HostDispatchOutcome::Direct { actions, hold });
+            return Ok(HostDispatchOutcome::Direct {
+                actions,
+                hold,
+                lease,
+            });
         }
 
         let registry = slots

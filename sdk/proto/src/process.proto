@@ -1244,6 +1244,8 @@ message Upstream {
     Request request = 1;
     // The engine's report of its own state, unasked.
     Report report = 2;
+    // Cluster-wide GPU collective execution lease control (`proto::COLLECTIVE_LEASE`).
+    CollectiveLeaseRequest collective_lease = 3;
   }
 }
 
@@ -1252,7 +1254,77 @@ message Downstream {
   oneof kind {
     Reply reply = 1;
     Event event = 2;
+    // Cluster-wide GPU collective execution lease grant/revocation (`proto::COLLECTIVE_LEASE`).
+    CollectiveLeaseEvent collective_lease = 3;
   }
+}
+
+// Canonical physical GPU identity within the deployment cluster.
+message GpuRef {
+  string host = 1;
+  uint32 device = 2;
+}
+
+// Engine -> leader daemon GPU collective execution lease message (`proto::COLLECTIVE_LEASE`).
+message CollectiveLeaseRequest {
+  oneof kind {
+    CollectiveLeaseRegister register = 1;
+    CollectiveLeaseUnregister unregister = 2;
+    CollectiveLeaseYielded yielded = 3;
+    CollectiveLeaseAcquireStep acquire_step = 4;
+    CollectiveLeaseReleaseStep release_step = 5;
+  }
+}
+
+message CollectiveLeaseRegister {
+  uint64 holder = 1;
+  repeated GpuRef gpus = 2;
+}
+
+message CollectiveLeaseUnregister {
+  uint64 holder = 1;
+}
+
+message CollectiveLeaseYielded {
+  uint64 holder = 1;
+}
+
+message CollectiveLeaseAcquireStep {
+  uint64 holder = 1;
+  uint64 seq = 2;
+}
+
+message CollectiveLeaseReleaseStep {
+  uint64 holder = 1;
+  uint64 seq = 2;
+}
+
+// Leader daemon -> engine GPU collective execution lease event (`proto::COLLECTIVE_LEASE`).
+message CollectiveLeaseEvent {
+  oneof kind {
+    CollectiveLeaseRegistered registered = 1;
+    CollectiveLeaseRevokeExclusive revoke_exclusive = 2;
+    CollectiveLeaseGrantExclusive grant_exclusive = 3;
+    CollectiveLeaseStepGranted step_granted = 4;
+  }
+}
+
+message CollectiveLeaseRegistered {
+  uint64 holder = 1;
+  bool exclusive = 2;
+}
+
+message CollectiveLeaseRevokeExclusive {
+  uint64 holder = 1;
+}
+
+message CollectiveLeaseGrantExclusive {
+  uint64 holder = 1;
+}
+
+message CollectiveLeaseStepGranted {
+  uint64 holder = 1;
+  uint64 seq = 2;
 }
 
 // What travels from the leader to a member daemon: the engines' requests for

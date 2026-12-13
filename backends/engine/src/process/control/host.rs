@@ -48,6 +48,7 @@ use proto::process::{
 use service::{Connection, lock};
 use storage::runtime::GroupId;
 
+use super::collective_lease::CollectiveLeaseClient;
 use super::sanitizer_slot::SanitizerSlotRegistry;
 use super::{Input, state_shared_memory};
 use crate::executor::route::Route;
@@ -753,6 +754,8 @@ pub(crate) struct EpochContext {
     pub(crate) host_parts: Option<Arc<crate::storage::pool::host_pages::HostParts>>,
     pub(crate) active_epochs: Option<Arc<ActiveEpochs>>,
     pub(crate) sanitizer_slots: Option<Arc<SanitizerSlotRegistry>>,
+    pub(crate) collective_lease: Option<Arc<CollectiveLeaseClient>>,
+    pub(crate) host_name: Option<String>,
     pub(crate) epoch_key: Option<EpochKey>,
     pub(crate) cancel: Option<Arc<CancelSignal>>,
     /// The scope of an epoch that prepares beside a serving predecessor in this process: the
@@ -978,6 +981,16 @@ impl EpochContext {
 /// thread's [`EpochContext`], if any.
 pub(crate) fn current_sanitizer_slots() -> Option<Arc<SanitizerSlotRegistry>> {
     CURRENT_CONTEXT.with(|cell| cell.borrow().sanitizer_slots.clone())
+}
+
+/// Returns the calling epoch's cluster-wide GPU [`CollectiveLeaseClient`], if active.
+pub(crate) fn current_collective_lease() -> Option<Arc<CollectiveLeaseClient>> {
+    CURRENT_CONTEXT.with(|cell| cell.borrow().collective_lease.clone())
+}
+
+/// Returns the canonical host name of the calling engine process, if bound.
+pub(crate) fn current_host_name() -> Option<String> {
+    CURRENT_CONTEXT.with(|cell| cell.borrow().host_name.clone())
 }
 
 /// Publishes the calling epoch's serving [`WeightStore`]s into [`ActiveEpochs`] once loaded so

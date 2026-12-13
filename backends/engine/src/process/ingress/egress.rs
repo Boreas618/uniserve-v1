@@ -237,6 +237,27 @@ impl DaemonLink {
         }
     }
 
+    /// Enqueues a cluster-wide GPU collective lease request on the reliable control channel so
+    /// telemetry bursts or outbound ask backpressure never delay or drop lease handshakes.
+    pub(crate) fn send_collective_lease(
+        &self,
+        request: proto::process::CollectiveLeaseRequest,
+    ) -> Result<(), String> {
+        if !self.is_connected() {
+            return Err("the daemon closed this engine's process interface".to_owned());
+        }
+        let Some(senders) = self.inner.senders.as_ref() else {
+            return Err("the process-link writer has shut down".to_owned());
+        };
+        let frame = Box::new(Upstream {
+            kind: Some(upstream::Kind::CollectiveLease(request)),
+        });
+        senders
+            .control
+            .send(ControlOp::Report(frame))
+            .map_err(|_| "the process-link writer stopped before taking a lease request".to_owned())
+    }
+
     /// Sends an ask frame and waits up to `timeout` (when non-zero) for the socket write outcome.
     fn send_ask(&self, frame: Upstream, timeout: Duration) -> Result<(), String> {
         if !self.is_connected() {
@@ -508,7 +529,7 @@ mod tests {
         let link = DaemonLink::new(engine.writer().unwrap()).unwrap();
         let relay = Arc::new(Relay::new(link));
         let (inbox, commands) = crossbeam_channel::unbounded();
-        daemon::read_commands(0, engine, inbox, Arc::clone(&relay)).unwrap();
+        daemon::read_commands(0, engine, inbox, Arc::clone(&relay), None).unwrap();
         (relay, commands, Connection::new(daemon).unwrap())
     }
 

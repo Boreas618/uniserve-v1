@@ -888,6 +888,8 @@ impl EpochLoop {
         let schedulers = engine.inboxes();
         let head = engine.execution.head.clone();
         let binding = Arc::clone(&engine.execution.binding);
+        let route = engine.execution.groups.clone();
+        let cancel = Arc::clone(&self.cancel);
         let promoted = Instant::now();
         self.storage.promoted = Some(promoted);
         self.dispatch(FnJob::new(
@@ -895,6 +897,12 @@ impl EpochLoop {
             move |background| {
                 // The operations thread takes the opening after the jobs queued before it.
                 let queued_ms = promoted.elapsed().as_secs_f64() * 1e3;
+                // Register this epoch's multi-GPU collective leases with the leader daemon before
+                // opening scheduler admission so any co-resident draining epoch yields Exclusive
+                // mode before the first batch of this epoch enters CUDA submission.
+                if let Some(route) = route.as_ref() {
+                    route.activate_collective_leases(Some(&cancel))?;
+                }
                 let opened =
                     epoch::promote(background, &schedulers, head.as_ref(), &binding, readied);
                 if let Ok(opening) = &opened {
@@ -1420,11 +1428,21 @@ impl EpochLoop {
                     return;
                 }
                 let barriers = proc.jobs.scheduler_barriers();
+                let route = proc
+                    .engine
+                    .as_ref()
+                    .and_then(|engine| engine.execution.groups.clone());
                 proc.dispatch(FnJob::new(
                     Lane::Serial,
                     move |_| {
                         for barrier in barriers {
                             let _ = barrier.recv();
+                        }
+                        // All schedulers are idle (`running == 0 && in_flight == 0`): release
+                        // cluster-wide collective leases immediately so the promoted successor
+                        // returns to zero-overhead Exclusive mode.
+                        if let Some(route) = route.as_ref() {
+                            route.deactivate_collective_leases();
                         }
                     },
                     move |(), proc: &mut EpochLoop, _| proc.drained(epoch, drain_gen),
