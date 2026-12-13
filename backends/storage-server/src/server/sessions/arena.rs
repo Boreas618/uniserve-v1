@@ -272,26 +272,58 @@ fn build_links(
 /// entries do not divide; a byte no run of its rank holds; a region of a destination part no
 /// lender's rank holds over a measured link (stated with both layouts); a part whose encoding
 /// converts between the two sides.
+/// Token-position coverage of an import copy plan.
+///
+/// Production imports (`imports.rs`) can only construct [`ImportSpan::WholeBlocks`], copying every
+/// position of every imported block including zeroed tail padding. Destination `PageTable` entries
+/// installed by `Completion::Imported` (`reset = false`) rely on this invariant on hybrid
+/// (overwritten + appended) arenas so recycled pages never expose stale non-finite values in tail
+/// padding. Partial-prefix planning (`Prefix`) is compiled only under `#[cfg(test)]` and is
+/// explicitly refused on hybrid layouts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ImportSpan {
+    /// Copies every position of every imported block (including tail padding).
+    WholeBlocks,
+    /// Copies only token positions strictly below `top` (unit tests only; refused on hybrid
+    /// overwritten + appended arenas).
+    #[cfg(test)]
+    Prefix(u32),
+}
+
+impl ImportSpan {
+    fn top(self) -> u32 {
+        match self {
+            Self::WholeBlocks => u32::MAX,
+            #[cfg(test)]
+            Self::Prefix(top) => top,
+        }
+    }
+
+    fn is_whole_blocks(self) -> bool {
+        matches!(self, Self::WholeBlocks)
+    }
+}
+
 #[cfg(test)]
 pub(super) fn plan(
     source: &Lender,
     destination: &BTreeMap<u32, Rank>,
     blocks: &[Blocks<'_>],
-    (top, transport): (u32, Transport),
+    (span, transport): (ImportSpan, Transport),
     calibration: &CopyCosts,
 ) -> Result<Plan, String> {
-    plan_uncached(source, destination, blocks, (top, transport), calibration)
+    plan_uncached(source, destination, blocks, (span, transport), calibration)
 }
 
 /// [`plan`] accelerated by a verified 1-block [`TemplateCache`] for full-block unscaled imports
-/// from one region (`top == u32::MAX`, matching block sizes, disjoint source/target storage
-/// keys), falling back cleanly to [`plan_uncached`] for partial-top, re-paged, E4M3-scaled,
-/// several-region or overlapping-storage imports.
+/// from one region ([`ImportSpan::WholeBlocks`], matching block sizes, disjoint source/target
+/// storage keys), falling back cleanly to [`plan_uncached`] for re-paged, E4M3-scaled,
+/// several-region, overlapping-storage, or test-only partial-prefix imports.
 pub(super) fn plan_cached(
     source: &Lender,
     destination: &BTreeMap<u32, Rank>,
     blocks: &[Blocks<'_>],
-    (top, transport): (u32, Transport),
+    (span, transport): (ImportSpan, Transport),
     calibration: &CopyCosts,
     cache: &mut TemplateCache,
 ) -> Result<Plan, String> {
@@ -300,14 +332,14 @@ pub(super) fn plan_cached(
             ranks,
             destination,
             blocks,
-            (top, transport),
+            (span, transport),
             calibration,
             cache,
         )?
     {
         return Ok(plan);
     }
-    plan_uncached(source, destination, blocks, (top, transport), calibration)
+    plan_uncached(source, destination, blocks, (span, transport), calibration)
 }
 
 /// The lender's ranks when its lent blocks lie in one region.
@@ -343,9 +375,30 @@ fn plan_uncached(
     source: &Lender,
     destination: &BTreeMap<u32, Rank>,
     blocks: &[Blocks<'_>],
-    (top, transport): (u32, Transport),
+    (span, transport): (ImportSpan, Transport),
     costs: &CopyCosts,
 ) -> Result<Plan, String> {
+    if !span.is_whole_blocks() {
+        let has_overwritten = destination
+            .values()
+            .filter_map(|rank| rank.layout.as_ref())
+            .flat_map(|layout| &layout.paged)
+            .any(|class| class.positions == 0);
+        let has_appended = destination
+            .values()
+            .filter_map(|rank| rank.layout.as_ref())
+            .flat_map(|layout| &layout.paged)
+            .any(|class| class.positions > 0);
+        if has_overwritten && has_appended {
+            return Err(
+                "partial-top import is forbidden on hybrid (overwritten + appended) arenas: \
+                 Completion::Imported sets reset=false and requires ImportSpan::WholeBlocks \
+                 to preserve zeroed tail padding"
+                    .to_owned(),
+            );
+        }
+    }
+    let top = span.top();
     let bandwidths = &costs.bandwidths;
     let task_ns = costs.task_ns.unwrap_or_default();
     // Each region's ranks read the lent blocks that lie in it.
@@ -958,11 +1011,11 @@ fn try_plan_cached(
     source: &BTreeMap<u32, Rank>,
     destination: &BTreeMap<u32, Rank>,
     blocks: &[Blocks<'_>],
-    (top, transport): (u32, Transport),
+    (span, transport): (ImportSpan, Transport),
     calibration: &CopyCosts,
     cache: &mut TemplateCache,
 ) -> Result<Option<Plan>, String> {
-    if top != u32::MAX || blocks.is_empty() || source.is_empty() || destination.is_empty() {
+    if !span.is_whole_blocks() || blocks.is_empty() || source.is_empty() || destination.is_empty() {
         return Ok(None);
     }
 
@@ -2195,7 +2248,14 @@ mod tests {
             &lender("kv", &side(1, Some("lender:1"), from)),
             &side(2, None, to),
             &[blocks],
-            (top, Transport::Nixl),
+            (
+                if top == u32::MAX {
+                    super::ImportSpan::WholeBlocks
+                } else {
+                    super::ImportSpan::Prefix(top)
+                },
+                Transport::Nixl,
+            ),
             &measured,
         )
     }
@@ -2536,7 +2596,7 @@ mod tests {
             ),
             &side(2, None, &attention_ranks(1, 4, false)),
             &[blocks],
-            (8, Transport::Nixl),
+            (super::ImportSpan::Prefix(8), Transport::Nixl),
             &measured,
         ) else {
             panic!("an unreachable lender is planned");
@@ -2592,7 +2652,7 @@ mod tests {
             &lender("kv", &source),
             &destination,
             std::slice::from_ref(&blocks),
-            (8, Transport::Nixl),
+            (super::ImportSpan::Prefix(8), Transport::Nixl),
             &measured,
         ) else {
             panic!("unmeasured remote importing GPUs must be refused without fabricated fallback");
@@ -2611,7 +2671,7 @@ mod tests {
             &lender("kv", &source),
             &destination,
             std::slice::from_ref(&blocks),
-            (8, Transport::Nixl),
+            (super::ImportSpan::Prefix(8), Transport::Nixl),
             &measured,
         )
         .expect("local lender must reach remote importing ranks once peer reads are measured");
@@ -2777,7 +2837,7 @@ mod tests {
                 &lender("kv", &src_ranks),
                 &dst_ranks,
                 std::slice::from_ref(&blocks),
-                (u32::MAX, Transport::Nixl),
+                (super::ImportSpan::WholeBlocks, Transport::Nixl),
                 &measured,
             )
             .expect("uncached plan");
@@ -2785,7 +2845,7 @@ mod tests {
                 &lender("kv", &src_ranks),
                 &dst_ranks,
                 std::slice::from_ref(&blocks),
-                (u32::MAX, Transport::Nixl),
+                (super::ImportSpan::WholeBlocks, Transport::Nixl),
                 &measured,
                 cache,
             )
@@ -2962,7 +3022,7 @@ mod tests {
             &lender("kv", &local_src),
             &mixed_dst,
             std::slice::from_ref(&remote_blocks),
-            (u32::MAX, Transport::Nixl),
+            (super::ImportSpan::WholeBlocks, Transport::Nixl),
             &measured,
         )
         .expect("uncached remote target");
@@ -2970,7 +3030,7 @@ mod tests {
             &lender("kv", &local_src),
             &mixed_dst,
             std::slice::from_ref(&remote_blocks),
-            (u32::MAX, Transport::Nixl),
+            (super::ImportSpan::WholeBlocks, Transport::Nixl),
             &measured,
             &mut cache,
         )
@@ -2988,7 +3048,7 @@ mod tests {
             &lender("kv", &partial_src),
             &partial_dst,
             std::slice::from_ref(&remote_blocks),
-            (5, Transport::Nixl),
+            (super::ImportSpan::Prefix(5), Transport::Nixl),
             &measured,
             &mut fallback_cache,
         )
@@ -2997,7 +3057,7 @@ mod tests {
             &lender("kv", &partial_src),
             &partial_dst,
             std::slice::from_ref(&remote_blocks),
-            (5, Transport::Nixl),
+            (super::ImportSpan::Prefix(5), Transport::Nixl),
             &measured,
         )
         .expect("partial top ref");
@@ -3009,7 +3069,7 @@ mod tests {
             &lender("kv", &scaled_src),
             &scaled_dst,
             std::slice::from_ref(&remote_blocks),
-            (u32::MAX, Transport::Nixl),
+            (super::ImportSpan::WholeBlocks, Transport::Nixl),
             &measured,
             &mut fallback_cache,
         )
@@ -3018,7 +3078,7 @@ mod tests {
             &lender("kv", &scaled_src),
             &scaled_dst,
             std::slice::from_ref(&remote_blocks),
-            (u32::MAX, Transport::Nixl),
+            (super::ImportSpan::WholeBlocks, Transport::Nixl),
             &measured,
         )
         .expect("scaled ref");
@@ -3214,7 +3274,7 @@ mod tests {
             &lender(SWITCH, &host_side(&from)),
             &side(2, None, &to),
             std::slice::from_ref(&blocks),
-            (8, Transport::Nixl),
+            (super::ImportSpan::Prefix(8), Transport::Nixl),
             &measured,
             &mut cache,
         )
@@ -3287,14 +3347,14 @@ mod tests {
                 &lender("kv", &side(1, Some("lender:1"), &from)),
                 &side(2, None, &to),
                 &[from_device],
-                (8, Transport::Nixl),
+                (super::ImportSpan::Prefix(8), Transport::Nixl),
                 &measured,
             );
             let by_host = super::plan(
                 &lender(SWITCH, &host_side(&from)),
                 &side(2, None, &to),
                 &[from_host],
-                (8, Transport::Nixl),
+                (super::ImportSpan::Prefix(8), Transport::Nixl),
                 &measured,
             );
             let layout = format!("TP{ranks} blocks of {positions}");
@@ -3381,7 +3441,7 @@ mod tests {
                 &lender(SWITCH, &host_side(&from)),
                 &side(2, None, &to),
                 &[from_host],
-                (top, Transport::Nixl),
+                (super::ImportSpan::Prefix(top), Transport::Nixl),
                 &measured_with_host(ranks),
             )
             .unwrap_or_else(|refused| panic!("{layout}: {refused}"));
@@ -3420,7 +3480,7 @@ mod tests {
             &lender(SWITCH, &host_side(&small)),
             &side(2, None, &from),
             &[gathered],
-            (top, Transport::Nixl),
+            (super::ImportSpan::Prefix(top), Transport::Nixl),
             &measured_with_host(1),
         ) else {
             panic!("swapped-out blocks of two ranks gathered into one rank's blocks are planned");
@@ -3525,7 +3585,7 @@ mod tests {
                 &lender("kv", &side(1, Some("lender:1"), &from)),
                 &side(2, None, &to),
                 &[blocks],
-                (u32::MAX, Transport::Nixl),
+                (super::ImportSpan::WholeBlocks, Transport::Nixl),
                 &measured(to.len()),
             );
             let positions: Vec<u32> = imported.keys().copied().collect();
@@ -3556,7 +3616,7 @@ mod tests {
             &lender("kv", &side(1, Some("lender:1"), &from)),
             &side(2, None, &to),
             &[paired(&lent, &imported, (4, 2))],
-            (u32::MAX, Transport::Nixl),
+            (super::ImportSpan::WholeBlocks, Transport::Nixl),
             &measured(1),
         ) else {
             panic!("E4M3 pages gathered from two lender pages are planned");
@@ -3606,7 +3666,7 @@ mod tests {
             &regions,
             &side(2, None, &to),
             &[blocks],
-            (u32::MAX, Transport::Nixl),
+            (super::ImportSpan::WholeBlocks, Transport::Nixl),
             &measured_links(1),
         )
         .unwrap();
@@ -3623,6 +3683,63 @@ mod tests {
         assert_eq!(
             copied, expected,
             "the importer holds both regions' positions"
+        );
+    }
+
+    #[test]
+    fn hybrid_arena_refuses_partial_top_import_to_preserve_tail_zeroing() {
+        let appended = attention_ranks(1, 4, false)[0].clone();
+        let mut overwritten = appended.clone();
+        overwritten.class = 1;
+        overwritten.positions = 0;
+
+        let src_rank = rank(
+            1,
+            0,
+            Some("lender:1"),
+            vec![appended.clone(), overwritten.clone()],
+        );
+        let dst_rank = rank(2, 0, None, vec![appended, overwritten]);
+        let mut src_ranks = BTreeMap::new();
+        src_ranks.insert(0, src_rank);
+        let mut dst_ranks = BTreeMap::new();
+        dst_ranks.insert(0, dst_rank);
+
+        let (lent, imported) = (blocks(&[0, 1024]), blocks(&[2048, 3072]));
+        let lent_pages = named(&lent.1, 2 * LAYER);
+        let imported_pages = named(&imported.1, 2 * LAYER);
+        let blk = Blocks {
+            class: 0,
+            lent: (0..2).zip(lent_pages.iter().map(Vec::as_slice)).collect(),
+            imported: (0..2)
+                .zip(imported_pages.iter().map(Vec::as_slice))
+                .collect(),
+        };
+        let measured = measured_links(1);
+
+        let err = super::plan(
+            &lender("kv", &src_ranks),
+            &dst_ranks,
+            std::slice::from_ref(&blk),
+            (super::ImportSpan::Prefix(5), Transport::Nixl),
+            &measured,
+        )
+        .expect_err("hybrid arena must refuse partial-top import");
+        assert!(
+            err.contains("hybrid") && err.contains("WholeBlocks"),
+            "unexpected error: {err}"
+        );
+
+        let ok = super::plan(
+            &lender("kv", &src_ranks),
+            &dst_ranks,
+            std::slice::from_ref(&blk),
+            (super::ImportSpan::WholeBlocks, Transport::Nixl),
+            &measured,
+        );
+        assert!(
+            ok.is_ok(),
+            "whole-block import must succeed on hybrid arena: {ok:?}"
         );
     }
 }

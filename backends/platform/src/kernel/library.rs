@@ -211,10 +211,10 @@ impl Drop for LoadedLibrary {
             let driver = driver::driver()?;
             let _context = device.enter()?;
             let _plan = crate::driver_gate::enter_plan("cuLibraryUnload");
-            let _gate = crate::driver_gate::enter_driver_op(background, "cuLibraryUnload");
+            let gate = crate::driver_gate::enter_driver_op(background, "cuLibraryUnload");
             driver.check(
                 // SAFETY: the library is owned exclusively here and unloaded once on reset.
-                unsafe { driver.library_unload(raw as Handle) },
+                unsafe { driver.library_unload(&gate, raw as Handle) },
                 "cuLibraryUnload",
             )
         });

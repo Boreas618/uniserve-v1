@@ -43,13 +43,24 @@ static GRAPH_DRIVER_LOCK: Mutex<()> = Mutex::new(());
 /// RAII guard for a single leaf CUDA graph driver call.
 ///
 /// Acquires [`GRAPH_DRIVER_LOCK`] (rank 3) before `driver_gate::enter_driver_op` (rank 4), and
-/// drops `_gate` strictly BEFORE `_lock` and `_rank` (Rust field declaration drop order) so any
-/// waiting foreground collective submit / graph launch (Side A) always preempts ahead of the next
-/// queued background graph driver op.
+/// drops `driver_op` strictly BEFORE `_lock` and `graph_driver` (Rust field declaration drop order)
+/// so any waiting foreground collective submit / graph launch (Side A) always preempts ahead of
+/// the next queued background graph driver op.
 struct GraphDriverOpGuard {
-    _gate: crate::driver_gate::GateGuard,
+    driver_op: crate::driver_gate::DriverOpGuard,
     _lock: MutexGuard<'static, ()>,
-    _rank: crate::driver_gate::GateGuard,
+    graph_driver: crate::driver_gate::GraphDriverGuard,
+}
+
+impl GraphDriverOpGuard {
+    fn proof(
+        &self,
+    ) -> (
+        &crate::driver_gate::GraphDriverGuard,
+        &crate::driver_gate::DriverOpGuard,
+    ) {
+        (&self.graph_driver, &self.driver_op)
+    }
 }
 
 #[track_caller]
@@ -61,9 +72,9 @@ fn enter_graph_driver_op(reclaim: &Reclaim, tag: &'static str) -> GraphDriverOpG
         crate::driver_gate::enter_graph_driver(reclaim, || crate::lock(&GRAPH_DRIVER_LOCK));
     let gate = crate::driver_gate::enter_driver_op_admitted(reclaim, tag, site);
     GraphDriverOpGuard {
-        _gate: gate,
+        driver_op: gate,
         _lock: lock,
-        _rank: rank,
+        graph_driver: rank,
     }
 }
 
@@ -112,10 +123,10 @@ impl Drop for Core {
                 return Ok(());
             }
             driver::in_context(context.raw(), |driver| {
-                let _gate = enter_graph_driver_op(background, "cuGraphDestroy");
+                let gate = enter_graph_driver_op(background, "cuGraphDestroy");
                 driver.check(
                     // SAFETY: the graph is owned and destroyed once.
-                    unsafe { driver.graph_destroy(raw as Handle) },
+                    unsafe { driver.graph_destroy(gate.proof(), raw as Handle) },
                     "cuGraphDestroy",
                 )
             })
@@ -149,11 +160,11 @@ impl Graph {
         let _context = self.core.context.enter()?;
         let mut raw = std::ptr::null_mut();
         {
-            let _gate = enter_graph_driver_op(background, "cuGraphInstantiateWithFlags");
+            let gate = enter_graph_driver_op(background, "cuGraphInstantiateWithFlags");
             driver.check(
                 // SAFETY: the template graph is live; the driver writes one
                 // executable handle to the local `raw`.
-                unsafe { driver.graph_instantiate(&mut raw, self.core.raw, 0) },
+                unsafe { driver.graph_instantiate(gate.proof(), &mut raw, self.core.raw, 0) },
                 "cuGraphInstantiateWithFlags",
             )?;
         }
@@ -211,10 +222,10 @@ impl Graph {
         let _context = self.core.context.enter()?;
         let mut raw = std::ptr::null_mut();
         {
-            let _gate = enter_graph_driver_op(background, "cuGraphClone");
+            let gate = enter_graph_driver_op(background, "cuGraphClone");
             driver.check(
                 // SAFETY: the template is live; the driver writes the copy's handle to `raw`.
-                unsafe { driver.graph_clone(&mut raw, self.core.raw) },
+                unsafe { driver.graph_clone(gate.proof(), &mut raw, self.core.raw) },
                 "cuGraphClone",
             )?;
         }
@@ -412,11 +423,11 @@ impl GraphExec {
         // The launch resolves the executable in the stream's context; the
         // calling thread may have none.
         let _context = stream.enter()?;
-        let _submit = crate::driver_gate::enter_graph_launch();
+        let submit = crate::driver_gate::enter_graph_launch();
         driver.check(
             // SAFETY: the executable is live while this value is, and the
             // stream is a live handle.
-            unsafe { driver.graph_launch(self.raw, stream.handle()) },
+            unsafe { driver.graph_launch(&submit, self.raw, stream.handle()) },
             "cuGraphLaunch",
         )
     }
@@ -439,11 +450,13 @@ impl GraphExec {
             error_from_node: std::ptr::null_mut(),
         };
         let checked = {
-            let _gate = enter_graph_driver_op(background, "cuGraphExecUpdate_v2");
+            let gate = enter_graph_driver_op(background, "cuGraphExecUpdate_v2");
             driver.check(
                 // SAFETY: both handles are live while their values are; the driver writes the
                 // result into the local `info`.
-                unsafe { driver.graph_exec_update(self.raw, graph.core.raw, &mut info) },
+                unsafe {
+                    driver.graph_exec_update(gate.proof(), self.raw, graph.core.raw, &mut info)
+                },
                 "cuGraphExecUpdate_v2",
             )
         };
@@ -470,10 +483,10 @@ impl Drop for GraphExec {
                 return Ok(());
             }
             let result = driver::in_context(core.context.raw(), |driver| {
-                let _gate = enter_graph_driver_op(background, "cuGraphExecDestroy");
+                let gate = enter_graph_driver_op(background, "cuGraphExecDestroy");
                 driver.check(
                     // SAFETY: the executable is owned and destroyed once.
-                    unsafe { driver.graph_exec_destroy(raw as Handle) },
+                    unsafe { driver.graph_exec_destroy(gate.proof(), raw as Handle) },
                     "cuGraphExecDestroy",
                 )
             });
@@ -498,7 +511,7 @@ pub struct Capture {
     _context: DeviceGuard,
     // Keeps active stream captures mutually exclusive with native planning and
     // library loads until `cuStreamEndCapture` finishes in `end()` or `Drop`.
-    _capture_gate: crate::driver_gate::GateGuard,
+    capture_gate: crate::driver_gate::CaptureGuard,
 }
 
 /// `CUstreamCaptureMode`: how a capture interacts with CUDA calls from other
@@ -548,6 +561,7 @@ impl Capture {
             driver: &'static driver::Driver,
             stream: &'a Stream,
             context: PrimaryContext,
+            capture_gate: &'a crate::driver_gate::CaptureGuard,
             active: bool,
         }
         impl Drop for EndOnError<'_> {
@@ -559,8 +573,11 @@ impl Capture {
                 // SAFETY: capture began on this stream above; end it and release
                 // any returned graph so the stream returns to normal execution.
                 let status = unsafe {
-                    self.driver
-                        .stream_end_capture(self.stream.handle(), &mut raw)
+                    self.driver.stream_end_capture(
+                        self.capture_gate,
+                        self.stream.handle(),
+                        &mut raw,
+                    )
                 };
                 if status == sys::CUDA_SUCCESS && !raw.is_null() {
                     // `cuStreamEndCapture` transferred ownership of `raw` to us on unwind.
@@ -572,13 +589,14 @@ impl Capture {
         driver.check(
             // SAFETY: the stream is live and not capturing, by this type's
             // invariant.
-            unsafe { driver.stream_begin_capture(stream.handle(), mode.raw()) },
+            unsafe { driver.stream_begin_capture(&capture_gate, stream.handle(), mode.raw()) },
             "cuStreamBeginCapture",
         )?;
         let mut rollback = EndOnError {
             driver,
             stream,
             context: context.clone(),
+            capture_gate: &capture_gate,
             active: true,
         };
 
@@ -589,6 +607,7 @@ impl Capture {
             )));
         }
         rollback.active = false;
+        drop(rollback);
         Ok(Self {
             stream: stream.clone(),
             core: Arc::new(Core {
@@ -599,7 +618,7 @@ impl Capture {
             }),
             ended: false,
             _context: guard,
-            _capture_gate: capture_gate,
+            capture_gate,
         })
     }
 
@@ -614,7 +633,9 @@ impl Capture {
         self.ended = true;
         driver.check(
             // SAFETY: the capture is active on this stream, on this thread.
-            unsafe { driver.stream_end_capture(self.stream.handle(), &mut raw) },
+            unsafe {
+                driver.stream_end_capture(&self.capture_gate, self.stream.handle(), &mut raw)
+            },
             "cuStreamEndCapture",
         )?;
         if raw.is_null() {
@@ -644,7 +665,9 @@ impl Drop for Capture {
         if let Ok(driver) = driver::driver() {
             let mut raw = std::ptr::null_mut();
             // SAFETY: the capture is active on this stream, on this thread.
-            let status = unsafe { driver.stream_end_capture(self.stream.handle(), &mut raw) };
+            let status = unsafe {
+                driver.stream_end_capture(&self.capture_gate, self.stream.handle(), &mut raw)
+            };
             if status == sys::CUDA_SUCCESS && !raw.is_null() {
                 if raw == self.core.raw {
                     self.core.owned.store(true, Ordering::Release);
@@ -667,11 +690,11 @@ fn destroy_later(raw: Handle, context: PrimaryContext) {
             return Ok(());
         }
         driver::in_context(context.raw(), |driver| {
-            let _gate = enter_graph_driver_op(background, "cuGraphDestroy");
+            let gate = enter_graph_driver_op(background, "cuGraphDestroy");
             driver.check(
                 // SAFETY: the capture's end transferred the graph to this call, which destroys
                 // it once.
-                unsafe { driver.graph_destroy(raw as Handle) },
+                unsafe { driver.graph_destroy(gate.proof(), raw as Handle) },
                 "cuGraphDestroy",
             )
         })

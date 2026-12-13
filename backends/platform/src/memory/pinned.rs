@@ -129,11 +129,11 @@ impl Drop for Slab {
         let pointer = self.pointer.as_ptr() as usize;
         reclaim::defer(move |background| {
             in_context(context.raw(), |driver| {
-                let _gate = crate::driver_gate::enter_driver_op(background, "cuMemFreeHost");
+                let gate = crate::driver_gate::enter_driver_op(background, "cuMemFreeHost");
                 // SAFETY: `pointer` was allocated by `cuMemHostAlloc` in `context` and every
                 // `PinnedBuffer` holding an `Arc<Slab>` has already dropped.
                 driver.check(
-                    unsafe { driver.mem_free_host(pointer as *mut std::ffi::c_void) },
+                    unsafe { driver.mem_free_host(&gate, pointer as *mut std::ffi::c_void) },
                     "cuMemFreeHost",
                 )
             })
@@ -198,12 +198,13 @@ fn allocate_cuda_slab(
 
     let mut pointer = std::ptr::null_mut();
     {
-        let _gate = crate::driver_gate::enter_driver_op(background, "cuMemHostAlloc");
+        let gate = crate::driver_gate::enter_driver_op(background, "cuMemHostAlloc");
         driver.check(
             // SAFETY: the driver writes a newly allocated portable, device-mapped pinned host
             // pointer into `pointer`.
             unsafe {
                 driver.mem_host_alloc(
+                    &gate,
                     &mut pointer,
                     bytes,
                     sys::CU_MEMHOSTALLOC_PORTABLE | sys::CU_MEMHOSTALLOC_DEVICEMAP,
@@ -228,9 +229,9 @@ fn allocate_cuda_slab(
         },
         "cuMemHostGetDevicePointer_v2",
     ) {
-        let _gate = crate::driver_gate::enter_driver_op(background, "cuMemFreeHost");
+        let gate = crate::driver_gate::enter_driver_op(background, "cuMemFreeHost");
         // SAFETY: release the slab we just allocated before returning the error.
-        let _ = unsafe { driver.mem_free_host(pointer.as_ptr().cast()) };
+        let _ = unsafe { driver.mem_free_host(&gate, pointer.as_ptr().cast()) };
         return Err(error);
     }
 
