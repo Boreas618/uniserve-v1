@@ -3905,6 +3905,47 @@ fn a_failed_unreserved_store_drops_no_other_store() {
     assert_eq!((demoted.blocks, demoted.unkept), (1, None));
 }
 
+/// When a sibling DP session already stored or is filling a shared cached block in the host tier,
+/// `BufferPool::store` skips copying it and answers `Completion::Stored { keys: [] }`. A
+/// `DemoteUnheld` pass must reclaim the local device entry cleanly without reporting `unkept`.
+#[test]
+fn demote_unheld_reclaims_device_copy_without_error_when_pool_skips_already_hosted_block() {
+    let shared = Key([0x77; 32]);
+    let (mut sched, mut pool) = switch_host_with_cached(&[shared]);
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::DemoteUnheld(
+        0,
+        cached(0, 0, [shared]),
+        Reservations::new(vec![(0, 11, 8)]),
+        tx,
+    ));
+    sched.step();
+    let stores = host_stores(&drain_requests(&mut pool));
+    assert_eq!(stores.len(), 1, "{stores:?}");
+    let (store_id, keys, reservation) = stores[0].clone();
+    assert_eq!((keys, reservation), (vec![shared], Some(11)));
+
+    // Simulate the BufferPool skipping `shared` because another session already holds/fills it.
+    push_completion(&mut pool, store_id, Completion::Stored { keys: Vec::new() });
+    sched.step();
+    let requests = drain_requests(&mut pool);
+    let evicted: Vec<Key> = requests
+        .iter()
+        .filter_map(|(_, request)| match request {
+            PoolRequest::Evict { keys } => Some(keys.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(
+        evicted.contains(&shared),
+        "skipped already-hosted block must still evict its local device copy: {requests:?}"
+    );
+    let demoted = rx.try_recv().expect("demote_unheld completes cleanly");
+    assert_eq!(demoted.unkept, None);
+    assert!(sched.serving.contexts().shared_entry(0, &shared).is_none());
+}
+
 /// The blocks the scheduler forgets from the host tier have their host copies dropped: once a
 /// switch host region's class is detached, the scheduler no longer serves the copies the region
 /// holds, and the pool is asked to evict them.

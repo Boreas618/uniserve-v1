@@ -306,6 +306,17 @@ impl Scheduler {
                             });
                         }
                     }
+                    StoreEnd::Lost(StoreLoss::Skipped) => {
+                        // The pool had nothing to copy: either a sibling session already holds or
+                        // is filling the host copy, or this group's device copy is already gone.
+                        // Reclaim the local device entry cleanly without failing the demotion.
+                        if handled_blocks.insert(target.block) {
+                            self.reclaim_for_maintenance(target.block);
+                            self.take(Input::Reclaim {
+                                block: target.block,
+                            });
+                        }
+                    }
                     StoreEnd::Lost(loss) => {
                         let group = self.groups.get(target.group_idx).map(WorkerGroup::id);
                         let Some(demote) = self.tier.demoting_unheld.get_mut(&region) else {
@@ -354,7 +365,7 @@ impl Scheduler {
                 failed_buckets.insert(bucket);
             }
             let loss = match &effective_end {
-                StoreEnd::Held => None,
+                StoreEnd::Held | StoreEnd::Lost(StoreLoss::Skipped) => None,
                 StoreEnd::Lost(loss) => Some(KeepFailure::Store {
                     key,
                     loss: loss.clone(),
