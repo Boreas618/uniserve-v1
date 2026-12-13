@@ -761,6 +761,7 @@ impl EpochLoop {
     /// Requests an orderly shutdown if no failure is already recorded.
     pub(in crate::process) fn request_orderly(&mut self) {
         self.cancel.trigger();
+        self.jobs.begin_shutdown();
         self.start_cancel_tx = None;
         self.telemetry.next_start_progress = None;
         self.ending.get_or_insert(Ok(()));
@@ -769,6 +770,7 @@ impl EpochLoop {
     /// Marks `SIGTERM` termination so active requests leave as lost during orderly close.
     pub(in crate::process) fn request_terminate(&mut self) {
         self.cancel.trigger();
+        self.jobs.begin_shutdown();
         self.start_cancel_tx = None;
         self.telemetry.next_start_progress = None;
         self.terminated = true;
@@ -875,13 +877,17 @@ impl EpochLoop {
         // Clone static channel handles and pre-allocate select/watchdog buffers once outside the
         // control loop so steady-state event handling performs zero heap allocations per turn.
         let inbox = self.inbox.1.clone();
-        let completed = self.jobs.completions();
+        let completed = self
+            .jobs
+            .take_completions()
+            .ok_or_else(|| anyhow::anyhow!("control loop completion receiver already taken"))?;
         let mut outputs: Vec<Receiver<Output>> = Vec::new();
         let mut in_flight: Vec<Option<(Instant, Option<crate::batch::BatchId>)>> = Vec::new();
 
         loop {
             self.retune();
             if let Some(ending) = self.take_ending() {
+                drop(completed);
                 return self.end(background, ending);
             }
 
@@ -1116,9 +1122,7 @@ impl EpochLoop {
             Output::ScheduleRolledBack(reason) => {
                 self.schedule_rolled_back(scheduler, reason);
             }
-            Output::NumericalFault(batch, requests) => {
-                self.numerical_fault(batch, requests)
-            }
+            Output::NumericalFault(batch, requests) => self.numerical_fault(batch, requests),
             Output::Shrunk(region, units) => self.shrunk(region, units),
             Output::ExpandArena {
                 target,
@@ -1234,6 +1238,7 @@ impl EpochLoop {
         ending: Result<()>,
     ) -> std::result::Result<(), Failed> {
         self.cancel.trigger();
+        self.jobs.begin_shutdown();
         self.start_cancel_tx = None;
         self.telemetry.next_start_progress = None;
 
@@ -1371,19 +1376,28 @@ impl EpochLoop {
             self.metrics();
         }
         // Signal any in-flight trial bucket switcher before closing ranks so it wakes once workers
-        // stop, then join its thread cleanly below after `engine.close` finishes.
+        // stop, then join all background job threads and the switcher strictly BEFORE
+        // `EngineTeardown::finish` drops `WeightBinding`, flushes deferred CUDA unmaps, closes the
+        // Storage Server session, and reports `Stopped`.
         self.generations.stop_switching();
         // Every scheduler ends the requests it holds as aborted and stops; on orderly shutdown
         // their events are written before the engine states that it stopped (on a non-sticky
         // failure `EpochLoop::fail` already broadcast `EngineState::Failed` and `self.lose()`).
-        let closed = self.engine.take().map_or(Ok(()), |engine| {
-            engine.close(background, |_, output| {
+        let closed = if let Some(engine) = self.engine.take() {
+            let (compute, teardown) = engine.close_compute(background, |_, output| {
                 if orderly && let Output::Events(events) = output {
                     self.events(events);
                 }
-            })
-        });
-        self.generations.finish_switching();
+            });
+            teardown.abort_rank_storage();
+            self.jobs.join_all();
+            self.generations.finish_switching();
+            compute.and(teardown.finish(background))
+        } else {
+            self.jobs.join_all();
+            self.generations.finish_switching();
+            Ok(())
+        };
         if orderly {
             self.announce(false);
         }
@@ -2107,6 +2121,129 @@ mod tests {
             transition: EpochTransition::none(),
             observability: Observability::for_config(config, None),
         }
+    }
+
+    /// Orderly shutdown must quiesce and join both `Lane::Serial` and `Lane::Detached` background
+    /// jobs holding `Arc<WeightBinding>` clones strictly BEFORE `StorageTeardown::finish` drops
+    /// `WeightBinding`, closes the Storage Server session, and announces `EngineState::Stopped`,
+    /// while dropping unstarted queued jobs without running them.
+    #[test]
+    fn orderly_end_quiesces_serial_and_detached_binding_holders_before_storage_teardown_and_stopped()
+     {
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let (engine_requests, daemon_requests) =
+                std::os::unix::net::UnixStream::pair().unwrap();
+            let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
+            let launch = testkit::serving::launch();
+            let mut main = EpochLoop::new(
+                Connection::new(engine_requests).unwrap(),
+                std::num::NonZeroU32::MIN,
+                proto::Version(proto::ENGINE_INTERFACE.newest()),
+                Connection::new(engine_process).unwrap(),
+                launch.clone(),
+            )
+            .unwrap();
+
+            let binding_released_before_session = Arc::new(AtomicBool::new(false));
+            let binding_weak_slot: Arc<
+                Mutex<Option<std::sync::Weak<crate::process::topology::binding::WeightBinding>>>,
+            > = Arc::new(Mutex::new(None));
+            let session_flag = Arc::clone(&binding_released_before_session);
+            let session_weak = Arc::clone(&binding_weak_slot);
+            let engine = started_test_engine(
+                &launch.engine_config,
+                Box::new(move || {
+                    let weak = std::sync::Weak::clone(
+                        service::lock(&session_weak)
+                            .as_ref()
+                            .expect("weak binding installed"),
+                    );
+                    session_flag.store(weak.upgrade().is_none(), Ordering::Release);
+                    Ok(())
+                }),
+            );
+            let binding_weak = Arc::downgrade(&engine.execution.binding);
+            *service::lock(&binding_weak_slot) = Some(std::sync::Weak::clone(&binding_weak));
+
+            // Mirror `dispatch_grow_round` (2 clones on `Lane::Serial`) + `on_reclaim` (1 clone on
+            // `Lane::Detached`) holding `Arc<WeightBinding>` while blocked on `cancel`.
+            let serial_binding_a = Arc::clone(&engine.execution.binding);
+            let serial_binding_b = Arc::clone(&engine.execution.binding);
+            let detached_binding = Arc::clone(&engine.execution.binding);
+            main.engine = Some(engine);
+
+            let (serial_entered_tx, serial_entered_rx) = crossbeam_channel::bounded::<()>(1);
+            let (detached_entered_tx, detached_entered_rx) = crossbeam_channel::bounded::<()>(1);
+            let serial_cancel = Arc::clone(&main.cancel);
+            let detached_cancel = Arc::clone(&main.cancel);
+            let queued_ran = Arc::new(AtomicBool::new(false));
+            let queued_ran_flag = Arc::clone(&queued_ran);
+
+            main.dispatch(jobs::SilentJob::serial(move |_| {
+                let _hold_a = serial_binding_a;
+                let _hold_b = serial_binding_b;
+                let _ = serial_entered_tx.send(());
+                serial_cancel.wait();
+            }));
+            main.dispatch(jobs::SilentJob::serial(move |_| {
+                queued_ran_flag.store(true, Ordering::Release);
+            }));
+            main.dispatch(jobs::FnJob::new(
+                jobs::Lane::Detached("reclaim"),
+                move |_| {
+                    let _hold = detached_binding;
+                    let _ = detached_entered_tx.send(());
+                    detached_cancel.wait();
+                },
+                |(), _, _| {},
+            ));
+
+            serial_entered_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("serial job entered");
+            detached_entered_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("detached job entered");
+            assert_eq!(binding_weak.strong_count(), 4);
+
+            let began = std::time::Instant::now();
+            assert!(
+                main.end(background, Ok(())).is_ok(),
+                "orderly shutdown must succeed"
+            );
+            assert!(
+                began.elapsed() < std::time::Duration::from_secs(2),
+                "orderly end took too long: {:?}",
+                began.elapsed()
+            );
+            assert!(
+                binding_released_before_session.load(Ordering::Acquire),
+                "WeightBinding must drop strictly before StorageTeardown closes the session"
+            );
+            assert!(
+                !queued_ran.load(Ordering::Acquire),
+                "unstarted queued serial job must be dropped after cancel triggers"
+            );
+
+            let mut daemon = Connection::new(daemon_requests).unwrap();
+            let mut saw_stopped = false;
+            while let Ok(Some(frame)) =
+                daemon.recv::<wire::FromEngine>(std::time::Duration::from_secs(1))
+            {
+                if matches!(
+                    frame.kind,
+                    Some(from_engine::Kind::State(state))
+                        if state.state == wire::EngineState::Stopped as i32
+                ) {
+                    saw_stopped = true;
+                    break;
+                }
+            }
+            assert!(
+                saw_stopped,
+                "EngineState::Stopped must be announced after binding release"
+            );
+        });
     }
 
     /// Builds a `Succession::Judged` sanitizer refusal matching `P5` (`d_mean > mean_bound`)

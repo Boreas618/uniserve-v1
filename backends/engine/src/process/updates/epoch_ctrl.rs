@@ -84,6 +84,15 @@ impl EpochLoop {
                 if let Err(error) = &result
                     && !crate::error::has_partial_unmap(error)
                 {
+                    if crate::process::control::host::epoch_shutting_down() {
+                        tracing::debug!(
+                            gpu = %platform::DeviceUuid(gpu),
+                            bytes,
+                            error = %format!("{error:#}"),
+                            "Storage Server GPU reclaim unwound during epoch shutdown"
+                        );
+                        return Ok(());
+                    }
                     // A failed pass says nothing about what the epoch could still give back, so
                     // it is reported as a failure with its cause, never as an exhausted epoch.
                     let reason = format!("{error:#}");
