@@ -129,11 +129,11 @@ pub(super) struct GoldenRank {
     pub(super) watch: Arc<Watch>,
     /// Reusable page-locked host staging for batched async replay step readback.
     pub(super) readback: PinnedReadback,
-    /// The page-locked staging one step of the rank's runner carves from the process's
-    /// reservation ([`crate::runner::Runner::host_staging`]), reserved for as long as the rank
-    /// lives: a replay or diagnostic step may run on a serving worker's thread, which carves and
-    /// allocates none, so the room it carves is held here beside the serving batches' own.
-    pub(super) _staging: Option<PinnedReservation>,
+    /// The page-locked staging one step of the rank's runner carves from its exclusive
+    /// reservation ([`crate::runner::Runner::host_staging`]), held for as long as the rank lives
+    /// and entered on whichever thread (sanitizer rank or serving worker) runs its replay or
+    /// diagnostic step.
+    pub(super) staging: Option<Arc<PinnedReservation>>,
     /// Cached `GoldenRef` full-batch outputs on the active `CalibratedPlan`; `None` on ranks that
     /// compute no logits (non-final pipeline stages or dedicated expert ranks).
     pub(super) golden_outputs: Option<SuiteOutputs>,
@@ -182,7 +182,7 @@ pub(super) struct SanitizerRankMemory {
     /// The stream the runner computes on.
     pub(super) stream: Stream,
     /// The page-locked staging one step of the runner carves ([`reserve_staging`]).
-    pub(super) staging: Option<PinnedReservation>,
+    pub(super) staging: Option<Arc<PinnedReservation>>,
 }
 
 /// Opens every rank loaded onto [`crate::process::topology::ranks::Backing::Sanitizer`], each on a
@@ -504,7 +504,7 @@ pub(super) fn init_golden_ranks(
                         differences: false,
                         watch,
                         readback: PinnedReadback::new(device),
-                        _staging: memory.staging,
+                        staging: memory.staging,
                         golden_outputs: None,
                         golden_poison: None,
                     })
@@ -723,14 +723,14 @@ pub(super) fn reserve_staging(
     background: &Background,
     device: DeviceId,
     bytes: u64,
-) -> Result<Option<PinnedReservation>> {
+) -> Result<Option<Arc<PinnedReservation>>> {
     if bytes == 0 {
         return Ok(None);
     }
     let bytes = usize::try_from(bytes).context("a sanitizer staging past the address space")?;
     let reserved = platform::reserve_pinned(background, device, bytes)
         .with_context(|| format!("reserving {bytes} bytes of page-locked staging on {device}"))?;
-    Ok(Some(reserved))
+    Ok(Some(Arc::new(reserved)))
 }
 
 pub(super) fn reset_region(region: &Arc<Storage>, stream: &Stream) -> Result<()> {

@@ -686,10 +686,15 @@ impl Runner for MediaRunner {
     }
 
     /// A call's eager staging or extra input slot ([`Graphs::host_staging`]), and one copy of a
-    /// request's buffer or prompt to or from the host, which completes before the next starts.
+    /// request's buffer or prompt to or from the host (aligned to the slab alignment), which
+    /// completes before the next starts.
     fn host_staging(&self) -> u64 {
         let staging = u64::try_from(self.staging).unwrap_or(u64::MAX);
-        self.graphs.host_staging(staging) + self.request
+        let request = self
+            .request
+            .checked_next_multiple_of(ops::allocator::ALIGNMENT)
+            .unwrap_or(u64::MAX);
+        self.graphs.host_staging(staging).saturating_add(request)
     }
 
     fn prepare_inputs(&mut self, batch: &ScheduleOutput, _tables: &PageTable) -> Result<Bucket> {
