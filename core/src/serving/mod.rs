@@ -153,10 +153,15 @@ pub mod control;
 mod frames;
 mod links;
 mod ops;
+pub mod order;
 pub use control::{Control, ControlInput, ControlOutput, Halt, PagePlaces, PageSize};
 pub use ops::{
     Answer, ShortageContext, cache_role_reclaimable, plan_shortage_relief,
     reclaim_unheld_after_preempt_allowed,
+};
+pub use order::{
+    CompletionKind, CopyKind, EntryMeta, OrderInput, OrderLane, OrderOutput, QueueOrder,
+    RequestKind, ReturnedStampItem, StampingRef, TakeAway,
 };
 #[cfg(test)]
 mod tests;
