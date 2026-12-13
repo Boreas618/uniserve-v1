@@ -1736,6 +1736,7 @@ impl Scheduler {
         // owner's any more.
         self.allocator.forget_owner(owner);
         self.handoff.in_place.remove(&owner);
+        self.handoff.already_sealed.remove(&owner);
         self.handoff.adoptions_done.remove(&owner);
         let waits: Vec<(usize, u64)> = after
             .iter()
@@ -2824,6 +2825,7 @@ impl Scheduler {
                     self.handoff.adopted.remove(&owner);
                     self.handoff.adoptions_done.remove(&owner);
                     self.handoff.in_place.remove(&owner);
+                    self.handoff.already_sealed.remove(&owner);
                     let id = token.request();
                     self.clear_entry_owner(id, owner);
                     self.refuse(
@@ -2844,6 +2846,7 @@ impl Scheduler {
                     self.handoff.adopted.remove(&owner);
                     self.handoff.adoptions_done.remove(&owner);
                     self.handoff.in_place.remove(&owner);
+                    self.handoff.already_sealed.remove(&owner);
                     let id = token.request();
                     self.clear_entry_owner(id, owner);
                     self.refuse(

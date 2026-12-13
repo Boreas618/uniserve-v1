@@ -553,6 +553,10 @@ pub(super) struct HandoffState {
     pub(super) adoptions_done: HashSet<OwnerId>,
     /// Blocks a continuation's owner took in place from its lent owner (`(class, position)`).
     pub(super) in_place: HashMap<OwnerId, BlockRanges>,
+    /// Full appended blocks already mounted with `Block::committed = true` by `BufferPool::imported`
+    /// (streaming pre-copy follows and completed handoff imports), so `seal_blocks` skips
+    /// redundant `Request::Seal` traffic for them while still sealing newly decoded private blocks.
+    pub(super) already_sealed: HashMap<OwnerId, BlockRanges>,
     /// Verified config-switch pre-copy state machine (`core/src/handoff.rs`).
     pub(super) precopy_gate: hlse_core::handoff::PrecopyGate,
     /// Pure I/O reply channel and start timestamp for an active pre-copy (phase lives strictly in
@@ -598,6 +602,7 @@ impl HandoffState {
             adopted: HashMap::new(),
             adoptions_done: HashSet::new(),
             in_place: HashMap::new(),
+            already_sealed: HashMap::new(),
             precopy_gate: hlse_core::handoff::PrecopyGate::new(),
             precopy_handle: None,
             abandoned_follows: HashSet::new(),

@@ -1419,6 +1419,7 @@ impl Scheduler {
     /// steps' `Grow`s, which follow these releases on the queue pair, place those positions anew.
     pub(super) fn release_adopted(&mut self, owner: OwnerId) {
         self.handoff.in_place.remove(&owner);
+        self.handoff.already_sealed.remove(&owner);
         self.handoff.adoptions_done.remove(&owner);
         let Some(held) = self.handoff.adopted.remove(&owner) else {
             return;

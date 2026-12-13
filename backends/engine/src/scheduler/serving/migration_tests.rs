@@ -2338,3 +2338,131 @@ fn returning_for_group_isolates_dp_groups_and_ignores_streaming_follows() {
         "long-lived streaming Import {{ follow: true }} on group 0 must not block preemption"
     );
 }
+
+/// Regression for M4 cross-layout `Request::Seal` storm: when a non-publishing cross-layout
+/// continuation (`same_root = false`) lands `Import` for full blocks `0..3` plus partial tail
+/// tokens (`56` tokens with `block_size = 16`, i.e. 3 full blocks + 8 tail tokens),
+/// `BufferPool::imported` already mounts those imported full blocks with `Block::committed = true`.
+/// `complete_import` must therefore suppress redundant `Request::Seal` traffic for blocks `0..3`
+/// while still emitting `Request::Seal` once subsequent decode steps fill block `3` (`64` tokens).
+#[test]
+fn cross_layout_import_suppresses_redundant_seal_but_seals_newly_decoded_block() {
+    let mut fix = TwoGroupFixture::new_attention_only(Some(Duration::from_secs(30)));
+    fix.sched.handoff.can_seal = true;
+
+    // Cross-layout lend (`root != Some(lend_root(0))`) -> `writes = false` -> `Output::Seal`.
+    // 32 prompt + 24 prior generated = 56 tokens; 55 lent tokens = 3 full blocks (0..48) +
+    // 7 tokens into block 3, leaving 1 token to decode immediately.
+    fix.sched.apply(Message::AddRequest(
+        Request::Generation(Box::new(GenerationRequest {
+            request_id: RequestId(10),
+            prompt_token_ids: (100..132).collect(),
+            multimodal_inputs: Default::default(),
+            sampling: SamplingParams::default(),
+            max_und_tokens: 64,
+            priority: 0,
+            cache: CachePolicy::default(),
+            generated_token_ids: (700..724).collect(),
+            adapter: 0,
+            transfer: false,
+            lend: Some(proto::request::Lend {
+                endpoint: Some("10.0.0.2:9000".to_owned()),
+                session: 99,
+                owner: 501,
+                tokens: 55,
+                root: Some([0xEE; 32]),
+            }),
+            extras: Default::default(),
+            trace: 0,
+        })),
+        std::num::NonZeroU32::new(64).expect("nonzero window"),
+        Vec::new(),
+    ));
+
+    let mut import_landed = false;
+    let mut decode_steps = 0usize;
+    let mut seals_before_decode: Vec<u32> = Vec::new();
+    let mut seals_after_decode: Vec<u32> = Vec::new();
+
+    for _ in 0..40 {
+        fix.sched.step();
+        let reqs = fix.drain_pool_requests();
+        for (pid, req) in reqs {
+            match req {
+                PoolRequest::Attach { group, .. } => {
+                    let g = group.0 as usize;
+                    let slot = fix.next_slot[g];
+                    fix.next_slot[g] += 1;
+                    fix.push_completion(pid, Completion::Attached { slot });
+                }
+                PoolRequest::Import { .. } => {
+                    fix.push_completion(pid, Completion::Imported { pages: Vec::new() });
+                    import_landed = true;
+                }
+                PoolRequest::Grow { items, .. } => {
+                    for (o, reaches) in items {
+                        let through = reaches.iter().map(|&(_, t)| t).max().unwrap_or(0);
+                        fix.push_completion(
+                            pid,
+                            Completion::Place {
+                                owner: o,
+                                blocks: Vec::new(),
+                                through,
+                            },
+                        );
+                    }
+                }
+                PoolRequest::Seal { at, .. } => {
+                    if decode_steps == 0 {
+                        seals_before_decode.push(at);
+                    } else {
+                        seals_after_decode.push(at);
+                    }
+                    fix.push_completion(pid, Completion::Done);
+                }
+                _ => {}
+            }
+        }
+
+        // Run decode steps until position reaches 64 (filling block 3).
+        for batch in fix.take_batches() {
+            decode_steps += 1;
+            let calls = batch
+                .requests
+                .iter()
+                .map(|_| CallOutput {
+                    status: CallStatus::Ok,
+                    error_code: None,
+                    error_message: None,
+                    tokens: vec![903],
+                    committed: 1,
+                    token_logprobs: Vec::new(),
+                    prompt_logprobs: Vec::new(),
+                    media_output: None,
+                })
+                .collect();
+            fix.sched.apply(Message::Output(
+                batch,
+                Ok(BatchOutput {
+                    calls,
+                    timing: TimingCounters::default(),
+                    forward_stats: None,
+                }),
+            ));
+        }
+        if seals_after_decode.contains(&3) {
+            break;
+        }
+    }
+
+    assert!(import_landed, "cross-layout handoff import must complete");
+    assert!(
+        seals_before_decode.is_empty(),
+        "already-imported full blocks 0..3 must not emit redundant Request::Seal, got {seals_before_decode:?}"
+    );
+    assert_eq!(
+        seals_after_decode,
+        vec![3],
+        "newly decoded block 3 (reaching 64 tokens) must still emit Request::Seal without re-sealing 0..3"
+    );
+}
