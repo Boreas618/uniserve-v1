@@ -34,6 +34,7 @@ pub mod harness;
 pub mod key;
 pub mod ledger;
 pub mod machine;
+pub mod reclaim;
 pub mod regions;
 pub mod registry;
 #[cfg(any(test, feature = "verification"))]
@@ -65,6 +66,7 @@ pub use handles::{Access, Extent, Handle, HandleInfo, Handles};
 pub use key::Key;
 pub use ledger::Term;
 pub use machine::{Backend, Machine};
+pub use reclaim::ReclaimControl;
 pub use regions::PermissionMap;
 pub use registry::{Binding, Registry};
 pub use requests::Requests;
