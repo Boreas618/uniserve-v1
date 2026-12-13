@@ -174,6 +174,38 @@ impl Waiter {
         }
     }
 
+    /// Whether this waiter is a pure transient Transfer Server `StorageTag::Staging` reservation
+    /// (`limit == None`, `outside_limit == None`, all tags are `StorageTag::Staging`) whose
+    /// physical shortfall on `location` is currently `0`.
+    fn is_ready_transient_transfer_staging(
+        &self,
+        server: &Server,
+        client: ClientId,
+        location: LocationId,
+    ) -> bool {
+        let Self::Quota {
+            owner: WindowOwner::TransferServer,
+            location: waiter_loc,
+            limit: None,
+            outside_limit: None,
+            tags,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        if *waiter_loc != location
+            || tags.is_empty()
+            || !tags.iter().all(|&(tag, _)| tag == StorageTag::Staging)
+        {
+            return false;
+        }
+        let caller = self.caller(server, client);
+        let (add, in_quota) =
+            server.reservation_raise_delta(WindowOwner::TransferServer, location, tags);
+        add == 0 || server.physical_shortfall(caller, location, add, in_quota, None) == 0
+    }
+
     /// Caller identity for reclaim target filtering (`Caller::Host` for Transfer Server,
     /// `Caller::Deployment` for unepoched daemon control-plane operations such as `Restore`).
     fn caller(&self, server: &Server, client: ClientId) -> Caller {
@@ -1821,17 +1853,46 @@ impl Server {
         Ok(Handling::ok(Response::PendingExpired { expired }))
     }
 
-    /// Whether a guarded admission on `location` by `owner` must wait behind an active device
-    /// window, an earlier FIFO pending request on `location`, or an unabsorbed overrun on
-    /// `location`.
-    pub(super) fn must_queue_on(&self, location: LocationId, owner: WindowOwner) -> bool {
+    /// Whether `items` on behalf of `owner` is a pure transient Transfer Server RDMA staging
+    /// reservation (`StorageTag::Staging` only, with no quota limit change).
+    ///
+    /// Transient RDMA staging is freed immediately on transfer completion and is required for a
+    /// predecessor epoch's cross-host P/D `StandingLend` to drain and satisfy a waiting successor
+    /// epoch's reclaim demand; when `!window_busy && overrun == 0 && physical_shortfall == 0`,
+    /// it must not head-of-line block behind an epoch waiting in `ReclaimQueue::pending_on`.
+    pub(super) fn is_transient_transfer_staging(
+        owner: WindowOwner,
+        limit: Option<u64>,
+        outside_limit: Option<u64>,
+        items: &[(StorageTag, u64)],
+    ) -> bool {
+        matches!(owner, WindowOwner::TransferServer)
+            && limit.is_none()
+            && outside_limit.is_none()
+            && !items.is_empty()
+            && items.iter().all(|&(tag, _)| tag == StorageTag::Staging)
+    }
+
+    /// Whether an active device measurement window held by another owner or an unabsorbed overrun
+    /// on `location` prevents immediate admission (even for transient Transfer Server staging).
+    pub(super) fn window_or_overrun_blocks(
+        &self,
+        location: LocationId,
+        owner: WindowOwner,
+    ) -> bool {
         let window_busy = match self.reclaim.queue.window_holder(location) {
             Some(holder) => holder != owner,
             None => false,
         };
-        window_busy
+        window_busy || self.reclaim.overrun_on(location) > 0
+    }
+
+    /// Whether a guarded admission on `location` by `owner` must wait behind an active device
+    /// window, an earlier FIFO pending request on `location`, or an unabsorbed overrun on
+    /// `location`.
+    pub(super) fn must_queue_on(&self, location: LocationId, owner: WindowOwner) -> bool {
+        self.window_or_overrun_blocks(location, owner)
             || !self.reclaim.queue.pending_on(location).is_empty()
-            || self.reclaim.overrun_on(location) > 0
     }
 
     /// Whether `caller` is currently targeted by an active reclaim demand on `location` in the
@@ -3623,6 +3684,61 @@ impl Server {
         self.renotify_remaining_shortfall(location, gap, allow_transfer_ctx);
     }
 
+    /// Resolves any queued transient Transfer Server `StorageTag::Staging` waiter on `location`
+    /// whose physical shortfall is `0` behind a blocked FIFO head (`window_holder == None` and
+    /// `overrun == 0`), advancing [`ReclaimQueue`] strictly through
+    /// `ReclaimInput::Resolve { id, granted: true }`.
+    ///
+    /// Returns `true` if at least one staging waiter was resolved so the caller should re-run
+    /// its resolution pass.
+    fn try_resolve_ready_transfer_staging(&mut self, location: LocationId, skip_id: u64) -> bool {
+        let candidates: Vec<u64> = self
+            .reclaim
+            .queue
+            .pending_on(location)
+            .into_iter()
+            .filter(|&id| id != skip_id)
+            .collect();
+        let mut progressed = false;
+        for staging_id in candidates {
+            let ready = self.reclaim.pending.get(&staging_id).is_some_and(|p| {
+                p.waiter
+                    .is_ready_transient_transfer_staging(self, p.client, location)
+            });
+            if !ready {
+                continue;
+            }
+            let Some(payload) = self.reclaim.pending.remove(&staging_id) else {
+                continue;
+            };
+            match payload
+                .waiter
+                .try_complete(self, payload.client, payload.request_id)
+            {
+                WaiterOutcome::Replied(cid) => {
+                    if self.transfer_staging_bytes_on(location) > 0
+                        && self.reclaim.queue.is_transfer_reclaim_in_flight(location)
+                    {
+                        self.step_coordinator(ReclaimStep::ClearTransferReclaim { gpu: location });
+                    }
+                    self.step_reclaim(ReclaimInput::Resolve {
+                        id: staging_id,
+                        granted: true,
+                    });
+                    self.serve_queue(cid);
+                    progressed = true;
+                }
+                WaiterOutcome::RetryLater { .. } => {
+                    self.reclaim.pending.insert(staging_id, payload);
+                }
+                WaiterOutcome::HandedOff | WaiterOutcome::GroupAborted => {
+                    unreachable!("transient transfer staging waiter is always Waiter::Quota")
+                }
+            }
+        }
+        progressed
+    }
+
     /// Attempts to resolve pending entries on `location` in strict FIFO order while no device
     /// window is held on `location`.
     fn try_resolve_pending(&mut self, location: LocationId) {
@@ -3781,6 +3897,9 @@ impl Server {
                             .get(&head_id)
                             .is_none_or(|p| !p.waiter.is_transfer_server());
                         self.renotify_remaining_shortfall(location, remaining, allow_transfer_ctx);
+                    }
+                    if self.try_resolve_ready_transfer_staging(location, head_id) {
+                        continue;
                     }
                     return;
                 }
