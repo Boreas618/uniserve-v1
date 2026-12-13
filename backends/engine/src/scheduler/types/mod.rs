@@ -306,20 +306,22 @@ pub enum BoundMode {
     /// block's place, so every request that may map a cached page past the bound gives way.
     Yield,
     /// A borrower may need the answer before it can return the loan.
-    /// Only the second pass may save and preempt the remaining holders: `yields` then states
-    /// the published blocks whose pages lie past the bound, as the pool resolved the region's
-    /// tail pages by address (`Message::TailPages`). The scheduler places pages but does not
-    /// know which page a mapped cached block occupies, so these keys alone tell which running
-    /// requests hold pages past the bound and which of their blocks the host must keep before
-    /// they give way; the blocks below the bound stay on the device. `reservations` are those
-    /// the engine made for the host copies of the tail ([`Message::TailDemand`]): every host
+    /// `tail` states the published blocks whose pages lie past the bound, as the pool resolved
+    /// the region's tail pages by address (`Message::TailPages`). The scheduler places pages but
+    /// does not know which page a mapped cached block occupies — and read-only shared blocks carry
+    /// no `OwnerLedger` owner — so both passes use `tail` to identify which running requests hold
+    /// pages past the bound: the first pass (`yields: false`) reports their count in
+    /// [`Bounded::Held`], and the second pass (`yields: true`) saves those tail blocks to the host
+    /// and preempts their holders (blocks below the bound stay on the device). `reservations` are
+    /// those the engine made for the host copies of the tail ([`Message::TailDemand`]): every host
     /// store the bound issues to keep a block of the tail takes its units from them, both the
     /// yield's and, in a pass that does not yield, the store of a block that lost its last
     /// holder while the bound waited. A reclaim bound is sent with no deadline: the scheduler
     /// answers it once its region is within it, or as held as soon as no release it issued can
     /// move the region further (`serving::bounds`).
     Reclaim {
-        yields: Option<Arc<[Key]>>,
+        tail: Arc<[Key]>,
+        yields: bool,
         reservations: Reservations,
     },
     /// A donor arena shrink that evicts unheld cached blocks below the bound and compacts
@@ -330,23 +332,25 @@ pub enum BoundMode {
 
 impl BoundMode {
     pub(super) fn yields(&self) -> bool {
-        matches!(
-            self,
-            Self::Yield
-                | Self::Reclaim {
-                    yields: Some(_),
-                    ..
-                }
-        )
+        matches!(self, Self::Yield | Self::Reclaim { yields: true, .. })
     }
 
-    /// The published blocks past the bound whose holders give way, when the mode states them.
+    /// The published blocks past a reclaim bound, used by both passes to identify running
+    /// requests holding unowned read-only cached blocks past the bound.
+    pub(super) fn reclaim_tail(&self) -> Option<&[Key]> {
+        match self {
+            Self::Reclaim { tail, .. } => Some(tail),
+            Self::Wait | Self::Yield | Self::Compact => None,
+        }
+    }
+
+    /// The published blocks past the bound whose holders give way, when the mode yields them.
     pub(super) fn yielded_tail(&self) -> Option<&[Key]> {
         match self {
             Self::Reclaim {
-                yields: Some(tail), ..
+                tail, yields: true, ..
             } => Some(tail),
-            Self::Wait | Self::Yield | Self::Reclaim { yields: None, .. } | Self::Compact => None,
+            Self::Wait | Self::Yield | Self::Reclaim { yields: false, .. } | Self::Compact => None,
         }
     }
 

@@ -476,6 +476,32 @@ impl Pair {
         !self.outstanding.is_empty()
     }
 
+    /// Whether any `Release` or `Detach` request is still awaiting stamping, queued behind a
+    /// `Grow`, held for ring space, or unanswered by the buffer pool.
+    pub(super) fn has_pending_releases(&self) -> bool {
+        let is_release = |request: &runtime::Request| {
+            matches!(
+                request,
+                runtime::Request::Release { .. } | runtime::Request::Detach { .. }
+            )
+        };
+        self.pending_stamps
+            .iter()
+            .any(|(_, reqs)| reqs.iter().any(is_release))
+            || self.stamping.values().any(|s| {
+                is_release(&s.request) || s.following.iter().any(|(req, _)| is_release(req))
+            })
+            || self
+                .behind_grows
+                .values()
+                .any(|(_, reqs)| reqs.iter().any(|(req, _)| is_release(req)))
+            || self.held_iter().any(is_release)
+            || self
+                .outstanding
+                .values()
+                .any(|(_, req, _, _)| is_release(req))
+    }
+
     /// Whether an `Evict` waits to be written, behind releases or in order, or for its response.
     pub(super) fn evicting(&self) -> bool {
         let evict = |request: &runtime::Request| matches!(request, runtime::Request::Evict { .. });

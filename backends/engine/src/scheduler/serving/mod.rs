@@ -1637,6 +1637,36 @@ impl Scheduler {
         for home in freed {
             self.unhold(Some(home));
         }
+        if let Some(group) = self.groups.get_mut(index)
+            && group.deferred_until > 0
+            && returned >= group.deferred_until
+        {
+            group.deferred_until = 0;
+            if !self.arenas.bounds.is_empty() {
+                self.approach_bounds(None);
+            }
+        }
+    }
+
+    /// Records that a pool `Release`, `Detach`, or `Finish` answer deferred releasing its pages
+    /// or block pins behind `after`'s in-flight batches (`BufferPool::retire`). Bounds wait for
+    /// these batches to return before sending `SetTarget` or settling `Bounded::Held`.
+    pub(in crate::scheduler) fn note_deferred_retire(&mut self, after: &[(GroupId, u64)]) {
+        for &(group, stamp) in after {
+            if let Some(index) = self.group_index(group)
+                && self.groups[index].returned() < stamp
+            {
+                self.groups[index].deferred_until = self.groups[index].deferred_until.max(stamp);
+            }
+        }
+    }
+
+    /// Whether any group still has a batch in flight behind a deferred `Release`, `Detach`, or
+    /// `Finish` stamp whose pages or block pins `BufferPool::advance` has not yet released.
+    pub(in crate::scheduler) fn has_deferred_retires(&self) -> bool {
+        self.groups
+            .iter()
+            .any(|group| group.returned() < group.deferred_until)
     }
 }
 
@@ -2237,9 +2267,10 @@ impl Scheduler {
                 self.resized(*arena, bytes, given);
             }
             (
-                runtime::Request::Release { .. } | runtime::Request::Detach { .. },
+                runtime::Request::Release { after, .. } | runtime::Request::Detach { after, .. },
                 Completion::Done,
             ) => {
+                self.note_deferred_retire(after);
                 self.handle_release_done();
             }
             (runtime::Request::SetTarget { arena, bytes }, Completion::Refused { cause }) => {

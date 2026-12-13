@@ -225,12 +225,13 @@ impl ReleaseContext<'_> {
         scheduler: usize,
         region: u8,
         kept: u32,
+        tail: std::sync::Arc<[storage::Key]>,
         reservations: Reservations,
     ) -> Result<Option<Bounded>> {
         ask_bound_event_driven(
             inbox,
             (scheduler, region, kept),
-            (self.switch_host, reservations),
+            (self.switch_host, tail, reservations),
             (self.gpu, self.start_lift_epoch, self.active_group),
         )
     }
@@ -248,7 +249,11 @@ pub(super) fn ask_bound_with_state(
     ask_bound_event_driven(
         inbox,
         (scheduler, region, kept),
-        (switch_host, Reservations::default()),
+        (
+            switch_host,
+            std::sync::Arc::from([]),
+            Reservations::default(),
+        ),
         (gpu, start_lift_epoch, None),
     )
 }
@@ -256,7 +261,11 @@ pub(super) fn ask_bound_with_state(
 fn ask_bound_event_driven(
     inbox: &Sender<Message>,
     (scheduler, region, kept): (usize, u8, u32),
-    (switch_host, reservations): (&Mutex<ReclaimState>, Reservations),
+    (switch_host, tail, reservations): (
+        &Mutex<ReclaimState>,
+        std::sync::Arc<[storage::Key]>,
+        Reservations,
+    ),
     (gpu, start_lift_epoch, active_group): ([u8; 16], u64, Option<u64>),
 ) -> Result<Option<Bounded>> {
     let Some((waiter_id, cancel_rx)) =
@@ -271,7 +280,8 @@ fn ask_bound_event_driven(
             kept,
             None,
             BoundMode::Reclaim {
-                yields: None,
+                tail,
+                yields: false,
                 reservations,
             },
             reply_tx,
@@ -1097,6 +1107,7 @@ fn reclaim_claimed_regions(
                         candidate.scheduler,
                         candidate.number,
                         partial_kept,
+                        std::sync::Arc::from([]),
                         Reservations::default(),
                     )?;
                     match outcome {
@@ -1229,8 +1240,8 @@ fn reclaim_claimed_regions(
                         let Some(SavedTail {
                             first: pos,
                             kept: unpinned_kept,
+                            blocks,
                             reservations,
-                            ..
                         }) = offload_tail_unheld(
                             &release_ctx,
                             inbox,
@@ -1252,6 +1263,7 @@ fn reclaim_claimed_regions(
                             candidate.scheduler,
                             candidate.number,
                             unpinned_kept,
+                            blocks,
                             reservations.reservations(),
                         )?;
                         // The bound replied: its stores ended, and so do the tail's reservations.
@@ -1366,8 +1378,8 @@ fn reclaim_claimed_regions(
         let Some(SavedTail {
             first,
             kept,
+            blocks,
             reservations,
-            ..
         }) = offload_tail_unheld(
             &release_ctx,
             inbox,
@@ -1389,6 +1401,7 @@ fn reclaim_claimed_regions(
             candidate.scheduler,
             candidate.number,
             kept,
+            blocks,
             reservations.reservations(),
         )?;
         // The bound replied: its stores ended, and so do the tail's reservations.
@@ -1479,7 +1492,7 @@ fn reclaim_claimed_regions(
     if !is_cancelled() && freed_bytes < bytes && !pinned.is_empty() {
         /// A yielding bound under way: its candidate, the first segment and units it keeps, the
         /// peer of a dual region, its reply, the reservations its stores take, which end once the
-        /// bound replied or was lifted, and the published blocks past it whose holders give way.
+        /// bound replied or was lifted, the published blocks past it, and whether it yields.
         type BoundEntry<'r> = (
             ReclaimCandidate,
             usize,
@@ -1487,7 +1500,8 @@ fn reclaim_claimed_regions(
             Option<u8>,
             crossbeam_channel::Receiver<Bounded>,
             host::HostReservations<'r>,
-            Option<std::sync::Arc<[storage::Key]>>,
+            std::sync::Arc<[storage::Key]>,
+            bool,
         );
 
         /// RAII guard lifting `Message::Bound` for every still-waiting candidate on any exit path
@@ -1610,11 +1624,10 @@ fn reclaim_claimed_regions(
             };
             // The running requests that hold the blocks past the bound give way once the host
             // keeps them, their stores taking the units the tail reserved; the scheduler learns
-            // which they are from the blocks themselves.
-            let yields = tail
-                .as_ref()
-                .is_some_and(|state| state.past_running > 0)
-                .then_some(blocks);
+            // which they are from the blocks themselves (read-only published blocks carry no
+            // `OwnerLedger` owner, so `past_running` is 0 even when running requests hold them).
+            let yields =
+                tail.as_ref().is_some_and(|state| state.past_running > 0) || !blocks.is_empty();
             for &(_, _, units) in &candidate.table[first..] {
                 promised =
                     promised.saturating_add(u64::from(units).saturating_mul(candidate.unit_bytes));
@@ -1626,7 +1639,8 @@ fn reclaim_claimed_regions(
                     kept,
                     None,
                     BoundMode::Reclaim {
-                        yields: yields.clone(),
+                        tail: std::sync::Arc::clone(&blocks),
+                        yields,
                         reservations: reservations.reservations(),
                     },
                     reply_tx,
@@ -1639,6 +1653,7 @@ fn reclaim_claimed_regions(
                 dual_peer,
                 reply_rx,
                 reservations,
+                blocks,
                 yields,
             ));
         }
@@ -1658,7 +1673,7 @@ fn reclaim_claimed_regions(
                 let chosen = {
                     let mut select = Select::new();
                     let cancel_idx = select.recv(&cancel_rx);
-                    for (_, _, _, _, rx, _, _) in &waiting.entries {
+                    for (_, _, _, _, rx, _, _, _) in &waiting.entries {
                         select.recv(rx);
                     }
                     let oper = select.select();
@@ -1678,7 +1693,7 @@ fn reclaim_claimed_regions(
                 };
                 // The bound replied: its stores ended, and its reservations end with this entry,
                 // unless it found them short and is bound again with renewed ones.
-                let (mut candidate, first, kept, dual_peer, _, mut reservations, yields) =
+                let (mut candidate, first, kept, dual_peer, _, mut reservations, blocks, yields) =
                     waiting.entries.remove(pos);
                 let inbox = schedulers
                     .get(candidate.scheduler)
@@ -1752,7 +1767,8 @@ fn reclaim_claimed_regions(
                                         kept,
                                         None,
                                         BoundMode::Reclaim {
-                                            yields: yields.clone(),
+                                            tail: std::sync::Arc::clone(&blocks),
+                                            yields,
                                             reservations: reservations.reservations(),
                                         },
                                         reply_tx,
@@ -1765,6 +1781,7 @@ fn reclaim_claimed_regions(
                                     dual_peer,
                                     reply_rx,
                                     reservations,
+                                    blocks,
                                     yields,
                                 ));
                             }
