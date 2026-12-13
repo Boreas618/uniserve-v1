@@ -2071,7 +2071,7 @@ impl Scheduler {
                 || self.has_pending_deferred_retires(&self.arenas.bounds[index])
                 || self.allocator.has_unstarted(arena)
                 || self.pair.has_moves()
-                || !self.tier.listing.is_empty()
+                || self.tier.has_pending_listings()
                 || evictions_in_flight
                 || copies_reading_arena;
 

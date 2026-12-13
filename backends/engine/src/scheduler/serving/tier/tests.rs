@@ -5,6 +5,7 @@ use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use hlse_core::Machine as _;
 use hlse_core::contexts::KeyForm;
 use proto::config::{DeviceKind, KvCacheConfig, SchedulerConfig, WorkerGroupConfig};
 use proto::request::{
@@ -5883,4 +5884,383 @@ fn host_load_shortage_during_reverse_rw_to_ro_defers_and_expands_rw_when_ro_sett
         )),
         "settling reverse RwToRo must immediately request RoToRw ExpandArena for deferred kv_rw shortage"
     );
+}
+
+fn drain_requests_on(
+    pool: &mut QueuePair,
+    lane: storage::queue::Lane,
+) -> Vec<(PoolRequestId, PoolRequest)> {
+    let mut out = Vec::new();
+    let mut record = Vec::new();
+    while pool.next_request_on(lane, &mut record).unwrap() {
+        out.push(PoolRequest::decode(&record).unwrap());
+    }
+    out
+}
+
+fn push_completion_on(
+    pool: &mut QueuePair,
+    lane: storage::queue::Lane,
+    id: PoolRequestId,
+    completion: Completion,
+) {
+    let mut record = Vec::new();
+    completion.encode(id, &mut record);
+    assert!(pool.complete_on(lane, &record).unwrap());
+}
+
+fn continuation_request(id: u64, prompt: Vec<u32>, generated: Vec<u32>) -> Request {
+    Request::Generation(Box::new(GenerationRequest {
+        request_id: ProtoRequestId(id),
+        trace: 0,
+        prompt_token_ids: prompt,
+        multimodal_inputs: MultimodalInputs::default(),
+        sampling: SamplingParams::default(),
+        max_und_tokens: 8,
+        priority: 0,
+        cache: CachePolicy {
+            read: true,
+            write: true,
+            ..CachePolicy::default()
+        },
+        generated_token_ids: generated,
+        adapter: 0,
+        transfer: false,
+        lend: None,
+        extras: Default::default(),
+    }))
+}
+
+/// While online GPU traffic is active (`online_step_time().is_some()`), multiple concurrent
+/// continuation arrivals arriving in the same step must coalesce into a single `Request::List`
+/// on `Lane::Cold`, defer reconciliation into `PendingListing` (keeping
+/// `is_awaiting_arrival_list` true until completion), resume every coalesced arrival once
+/// reconciled, and emit a fresh `Request::List` for any later arrival after `post_pair()`.
+#[test]
+fn concurrent_continuation_arrivals_coalesce_single_cold_list_and_reconcile_incrementally() {
+    let (mut sched, mut pool, _) = make_dual_host_tier_scheduler(16);
+    finish_listing(&mut sched, &mut pool, Vec::new());
+
+    // Activate one online request + measured step time so continuation listings pace on `Lane::Cold`.
+    sched.apply(Message::AddRequest(
+        gen_request(1, vec![10, 11, 12, 13]),
+        NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    sched
+        .exec
+        .step_times
+        .insert(("decode".to_owned(), 1, 1), 5_000);
+    sched.step();
+    for (id, req) in drain_requests(&mut pool) {
+        if matches!(req, PoolRequest::Attach { .. }) {
+            push_completion(&mut pool, id, Completion::Attached { slot: 0 });
+        }
+    }
+    sched.step();
+    let _ = drain_requests(&mut pool);
+
+    // Compute the exact cached prefix block digest for 4 concurrent continuations sharing a prompt.
+    let prompt: Vec<u32> = (100..120).collect();
+    let computation = sched.serving.contexts().computation();
+    let decls = sched.serving.contexts().decls().to_vec();
+    let mut full_tokens = prompt.clone();
+    full_tokens.push(999);
+    let chained = hlse_core::contexts::Chained::new(
+        Vec::new(),
+        full_tokens,
+        Vec::new(),
+        16,
+        computation,
+        &decls,
+    )
+    .expect("chained digests");
+    let block0_appended = Key(chained.block_digests()[0][0].0);
+
+    // Submit 4 concurrent continuations in one step while unpaused so `admit()` admits all 4
+    // together and coalesces their `Output::List` emissions into 1 `Request::List` on `Lane::Cold`.
+    for req_id in 10..14u64 {
+        sched.apply(Message::AddRequest(
+            continuation_request(req_id, prompt.clone(), vec![999]),
+            NonZeroU32::new(16).unwrap(),
+            Vec::new(),
+        ));
+    }
+    sched.step();
+
+    // Must emit ZERO `Request::List` on `Lane::Hot` and EXACTLY ONE coalesced `Request::List` on
+    // `Lane::Cold`.
+    let hot_reqs = drain_requests_on(&mut pool, storage::queue::Lane::Hot);
+    let cold_reqs = drain_requests_on(&mut pool, storage::queue::Lane::Cold);
+    assert!(
+        !hot_reqs
+            .iter()
+            .any(|(_, req)| matches!(req, PoolRequest::List)),
+        "online continuation arrivals must not submit Request::List on Lane::Hot: {hot_reqs:?}"
+    );
+    let cold_lists: Vec<PoolRequestId> = cold_reqs
+        .iter()
+        .filter_map(|&(id, ref req)| matches!(req, PoolRequest::List).then_some(id))
+        .collect();
+    assert_eq!(
+        cold_lists.len(),
+        1,
+        "4 concurrent continuation arrivals must coalesce into 1 Request::List on Lane::Cold"
+    );
+
+    // Pause further batch dispatch while verifying incremental `PendingListing` reconciliation.
+    sched.control.take(hlse_core::serving::ControlInput::Pause);
+    // Answer the single cold `Request::List` with `block0_appended`. A preempted step must enqueue
+    // the reconciliation into `PendingListing` without blocking pre-dispatch.
+    push_completion_on(
+        &mut pool,
+        storage::queue::Lane::Cold,
+        cold_lists[0],
+        Completion::Listing {
+            keys: vec![(block0_appended, 0, 16, 0, 1, 0)],
+        },
+    );
+    sched.step_with_yield(&mut || true);
+    assert!(
+        sched.has_ready_background(),
+        "online Listing::Arrival must defer into post-dispatch PendingListing"
+    );
+    for req_id in 10..14u64 {
+        let id = ProtoRequestId(req_id);
+        assert!(
+            sched.tier.is_awaiting_arrival_list(id),
+            "continuation {req_id} must stay guarded by is_awaiting_arrival_list during PendingListing"
+        );
+    }
+
+    // Complete deferred reconciliation incrementally: every coalesced arrival must learn `block0_key`
+    // and match its cached 16-token prefix (`computed == 16`).
+    for _ in 0..8 {
+        sched.step();
+        if !sched.has_ready_background() {
+            break;
+        }
+    }
+    assert!(!sched.has_ready_background());
+    for req_id in 10..14u64 {
+        let id = ProtoRequestId(req_id);
+        assert!(!sched.tier.is_awaiting_arrival_list(id));
+        assert_eq!(
+            sched.serving.view(id).map(|view| view.computed),
+            Some(16),
+            "coalesced continuation {req_id} must match cached prefix block 0"
+        );
+    }
+
+    // Resume admission: a 5th continuation arriving AFTER `post_pair()` must submit a fresh
+    // `Request::List` rather than coalescing into any previously posted listing (preserving
+    // linearizability).
+    sched.control.take(hlse_core::serving::ControlInput::Resume);
+    sched.apply(Message::AddRequest(
+        continuation_request(20, prompt, vec![999]),
+        NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    sched.step();
+    let cold_after = drain_requests_on(&mut pool, storage::queue::Lane::Cold);
+    assert_eq!(
+        cold_after
+            .iter()
+            .filter(|(_, req)| matches!(req, PoolRequest::List))
+            .count(),
+        1,
+        "post-flush continuation must submit a fresh Request::List"
+    );
+}
+
+/// In `PendingListing`, a long run of cheap already-known keys must NOT inflate the mutation
+/// quantum when the scan reaches a contiguous burst of newly learned keys or forgotten blocks,
+/// and all blocks must still reconcile accurately across bounded slices.
+#[test]
+fn pending_listing_isolates_mutation_quantum_after_large_skip_run() {
+    let (mut sched, mut pool, _, _) = make_hybrid_scheduler();
+    finish_listing(&mut sched, &mut pool, Vec::new());
+
+    let make_key = |tag: u8, idx: u32| {
+        let mut raw = [0u8; 32];
+        raw[..4].copy_from_slice(&idx.to_le_bytes());
+        raw[31] = tag;
+        Key(raw)
+    };
+
+    // Pre-populate 1,500 already-known blocks plus 150 soon-to-be-unlisted blocks.
+    let known: Vec<Key> = (0..1_500u32).map(|i| make_key(0xA1, i)).collect();
+    let vanished: Vec<Key> = (0..150u32).map(|i| make_key(0xA2, i)).collect();
+    let initial: Vec<_> = known
+        .iter()
+        .chain(vanished.iter())
+        .map(|&k| (k, 0u8, 16u16, 0u8, 1u64, 0u64))
+        .collect();
+    sched.apply(Message::Relist);
+    finish_listing(&mut sched, &mut pool, initial);
+
+    // Activate online request + measured step time.
+    sched.apply(Message::AddRequest(
+        gen_request(1, vec![1, 2, 3, 4]),
+        NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    sched
+        .exec
+        .step_times
+        .insert(("decode".to_owned(), 1, 1), 1_000);
+
+    // Deliver a `Listing::Catalogue { forget: true }` containing all 1,500 already-known keys
+    // followed by 400 brand-new keys (omitting the 150 `vanished` keys).
+    let fresh: Vec<Key> = (0..400u32).map(|i| make_key(0xA3, i)).collect();
+    let listing_keys: Vec<_> = known
+        .iter()
+        .chain(fresh.iter())
+        .map(|&k| (k, 0u8, 16u16, 0u8, 1u64, 0u64))
+        .collect();
+
+    sched.list_catalogue(true);
+    sched.post_pair().unwrap();
+    let list_id = drain_requests_on(&mut pool, storage::queue::Lane::Cold)
+        .into_iter()
+        .find_map(|(id, req)| matches!(req, PoolRequest::List).then_some(id))
+        .expect("list_catalogue submits Request::List on Lane::Cold");
+    push_completion_on(
+        &mut pool,
+        storage::queue::Lane::Cold,
+        list_id,
+        Completion::Listing { keys: listing_keys },
+    );
+
+    // Preempted step enqueues `PendingListing` without running any slice yet.
+    sched.step_with_yield(&mut || true);
+    assert!(sched.has_ready_background());
+
+    // Advance with a tight 150 us budget: the fast skip run over 1,500 known keys must NOT inflate
+    // `mut_pacer` into dumping all 400 new mutations + 150 forgets in a single slice.
+    let deadline = Some(Instant::now() + std::time::Duration::from_micros(150));
+    sched.advance_pending_listings(deadline, &mut || false);
+    let learned_after_first_slice = fresh
+        .iter()
+        .filter(|k| sched.blocks.catalogue.id_of(k).is_some())
+        .count();
+    let vanished_still_known = vanished
+        .iter()
+        .filter(|k| sched.blocks.catalogue.id_of(k).is_some())
+        .count();
+    assert!(
+        sched.has_ready_background()
+            && (learned_after_first_slice < fresh.len() || vanished_still_known > 0),
+        "tight bounded slice after 1,500 skips must yield mid-reconciliation rather than dumping \
+         all mutations in one inflated quantum (learned={learned_after_first_slice}/{}, vanished_left={vanished_still_known})",
+        fresh.len()
+    );
+
+    // Drain to completion across subsequent slices and verify exact reconciliation.
+    for _ in 0..256 {
+        sched.advance_pending_listings(
+            Some(Instant::now() + std::time::Duration::from_millis(5)),
+            &mut || false,
+        );
+        if !sched.has_ready_background() {
+            break;
+        }
+    }
+    assert!(!sched.has_ready_background());
+    assert!(
+        fresh
+            .iter()
+            .all(|k| sched.blocks.catalogue.id_of(k).is_some()),
+        "all 400 fresh keys must be learned"
+    );
+    assert!(
+        vanished
+            .iter()
+            .all(|k| sched.blocks.catalogue.id_of(k).is_none()),
+        "all 150 unlisted keys must be forgotten"
+    );
+    assert!(
+        known
+            .iter()
+            .all(|k| sched.blocks.catalogue.id_of(k).is_some()),
+        "all 1,500 known keys must remain present"
+    );
+}
+
+/// Bulk `preempt_yielding` and `readmit` loops must guarantee forward progress (`>= 1` request per
+/// slice), yield once the online step deadline expires returning `more_work == true`, and finish
+/// every request cleanly across subsequent steps without dropping any.
+#[test]
+fn bulk_preempt_yielding_and_readmit_pace_within_online_step_budget() {
+    let (mut sched, mut pool, _) = make_dual_host_tier_scheduler(16);
+    finish_listing(&mut sched, &mut pool, Vec::new());
+
+    // Admit 4 requests directly without launching GPU batches (`preemptible` is true for all 4).
+    let ids: Vec<ProtoRequestId> = (1..=4).map(ProtoRequestId).collect();
+    for &id in &ids {
+        sched.apply(Message::AddRequest(
+            gen_request(id.0, vec![10 + id.0 as u32, 20, 30, 40]),
+            NonZeroU32::new(16).unwrap(),
+            Vec::new(),
+        ));
+    }
+    sched.admit();
+    sched.post_pair().unwrap();
+    for (req_id, req) in drain_requests(&mut pool) {
+        if matches!(req, PoolRequest::Attach { .. }) {
+            push_completion(&mut pool, req_id, Completion::Attached { slot: 0 });
+        }
+    }
+    sched.control.take(hlse_core::serving::ControlInput::Pause);
+    sched.step();
+    let _ = drain_requests(&mut pool);
+    for &id in &ids {
+        assert!(
+            sched.serving.view(id).is_some() && !sched.serving.preempted().contains(&id),
+            "request {} must be admitted before yielding",
+            id.0
+        );
+    }
+
+    // Mark all 4 requests yielding.
+    for &id in &ids {
+        sched
+            .control
+            .take(hlse_core::serving::ControlInput::MarkYielding { request: id });
+    }
+
+    // With an already-expired deadline, `preempt_yielding` must preempt exactly 1 request per call
+    // and return `true` until the last yielding request is preempted.
+    for step_idx in 1..=ids.len() {
+        let more = sched.preempt_yielding(Some(Instant::now()));
+        assert_eq!(
+            sched.serving.preempted().len(),
+            step_idx,
+            "step {step_idx} must preempt exactly 1 yielding request under an expired deadline"
+        );
+        assert_eq!(
+            more,
+            step_idx < ids.len(),
+            "more_work must be true iff remaining immediately preemptible requests exist"
+        );
+    }
+
+    // Clear per-group shortage flag so readmission is allowed, then pace `readmit` across 4 slices.
+    sched
+        .control
+        .take(hlse_core::serving::ControlInput::ClearShortages);
+    for step_idx in 1..=ids.len() {
+        let more = sched.readmit(ids.clone(), Some(Instant::now()));
+        assert_eq!(
+            sched.serving.preempted().len(),
+            ids.len() - step_idx,
+            "step {step_idx} must readmit exactly 1 preempted request under an expired deadline"
+        );
+        assert_eq!(
+            more,
+            step_idx < ids.len(),
+            "readmit must report more_work while additional eligible preempted requests remain"
+        );
+    }
+    assert!(sched.serving.preempted().is_empty());
 }
