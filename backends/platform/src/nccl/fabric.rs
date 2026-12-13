@@ -490,17 +490,18 @@ fn defer_retired_carved(
                     if reclaim::discarding() {
                         return local;
                     }
-                    let _op = crate::driver_gate::enter_driver_op(background, "cuMemUnmap");
+                    let op = crate::driver_gate::enter_driver_op(background, "cuMemUnmap");
                     // SAFETY: each `[addr, addr + bytes)` matches a single `cuMemMap(addr, gran)`
                     // issued by `carve_unlocked`.
-                    local = local
-                        .and(driver.check(unsafe { driver.mem_unmap(addr, bytes) }, "cuMemUnmap"));
+                    local = local.and(
+                        driver.check(unsafe { driver.mem_unmap(&op, addr, bytes) }, "cuMemUnmap"),
+                    );
                 }
                 if !reclaim::discarding() {
-                    let _op = crate::driver_gate::enter_driver_op(background, "cuMemAddressFree");
+                    let op = crate::driver_gate::enter_driver_op(background, "cuMemAddressFree");
                     // SAFETY: all granule slices of `carved.team` were unmapped above.
                     local = local.and(driver.check(
-                        unsafe { driver.mem_address_free(carved.team, total_bytes) },
+                        unsafe { driver.mem_address_free(&op, carved.team, total_bytes) },
                         "cuMemAddressFree",
                     ));
                 }
@@ -841,12 +842,12 @@ impl FabricTeam {
                 for g in 0..num_granules {
                     let phys = {
                         let _window = private::lock_device_window(background, device);
-                        let _gate = crate::driver_gate::enter_driver_op(background, "cuMemCreate");
+                        let gate = crate::driver_gate::enter_driver_op(background, "cuMemCreate");
                         let mut raw_phys = 0_u64;
                         driver.check(
                             // SAFETY: driver allocates one `global_gran`-sized fabric physical granule.
                             unsafe {
-                                driver.mem_create(&mut raw_phys, global_gran, &alloc_prop, 0)
+                                driver.mem_create(&gate, &mut raw_phys, global_gran, &alloc_prop, 0)
                             },
                             "cuMemCreate",
                         )?;
@@ -922,10 +923,10 @@ impl FabricTeam {
                 for (addr, bytes) in
                     unmap_granule_ranges(init_uc.address(), mapped_init, global_gran)
                 {
-                    let _op = crate::driver_gate::enter_driver_op(background, "cuMemUnmap");
+                    let op = crate::driver_gate::enter_driver_op(background, "cuMemUnmap");
                     // SAFETY: each `[addr, addr + bytes)` matches one `cuMemMap(addr, global_gran)`
                     // call above.
-                    let _ = unsafe { driver.mem_unmap(addr, bytes) };
+                    let _ = unsafe { driver.mem_unmap(&op, addr, bytes) };
                 }
                 drop(init_uc);
                 map_init_res?;
@@ -1269,9 +1270,9 @@ impl FabricTeam {
         let unmap_all = |addrs: &[u64]| {
             let _ = in_context(first_ctx, |driver| {
                 for &addr in addrs {
-                    let _op = crate::driver_gate::enter_driver_op(background, "cuMemUnmap");
+                    let op = crate::driver_gate::enter_driver_op(background, "cuMemUnmap");
                     // SAFETY: every address in `addrs` was mapped for `gran` bytes above.
-                    let _ = unsafe { driver.mem_unmap(addr, gran) };
+                    let _ = unsafe { driver.mem_unmap(&op, addr, gran) };
                 }
                 Ok(())
             });
@@ -1445,19 +1446,20 @@ impl Drop for FabricTeam {
                         if reclaim::discarding() {
                             return local;
                         }
-                        let _op = crate::driver_gate::enter_driver_op(background, "cuMemUnmap");
+                        let op = crate::driver_gate::enter_driver_op(background, "cuMemUnmap");
                         // SAFETY: each `[addr, addr + bytes)` matches a single
                         // `cuMemMap(addr, gran)` issued by `carve_unlocked`.
                         local = local.and(
-                            driver.check(unsafe { driver.mem_unmap(addr, bytes) }, "cuMemUnmap"),
+                            driver
+                                .check(unsafe { driver.mem_unmap(&op, addr, bytes) }, "cuMemUnmap"),
                         );
                     }
                     if !reclaim::discarding() {
-                        let _op =
+                        let op =
                             crate::driver_gate::enter_driver_op(background, "cuMemAddressFree");
                         // SAFETY: all granule slices of `carved.team` were unmapped above.
                         local = local.and(driver.check(
-                            unsafe { driver.mem_address_free(carved.team, total_bytes) },
+                            unsafe { driver.mem_address_free(&op, carved.team, total_bytes) },
                             "cuMemAddressFree",
                         ));
                     }
@@ -1480,20 +1482,20 @@ impl Drop for FabricTeam {
                     let mut local = Ok(());
                     if slice.mc_base != 0 {
                         if !reclaim::discarding() {
-                            let _op = crate::driver_gate::enter_driver_op(background, "cuMemUnmap");
+                            let op = crate::driver_gate::enter_driver_op(background, "cuMemUnmap");
                             // SAFETY: `mc_base` was mapped whole-range for `arena_bytes` in
                             // Phase 3a (`cuMemUnmap` requires exact whole-mapping match).
                             local = local.and(driver.check(
-                                unsafe { driver.mem_unmap(slice.mc_base, arena_bytes) },
+                                unsafe { driver.mem_unmap(&op, slice.mc_base, arena_bytes) },
                                 "cuMemUnmap",
                             ));
                         }
                         if !reclaim::discarding() {
-                            let _op =
+                            let op =
                                 crate::driver_gate::enter_driver_op(background, "cuMemAddressFree");
                             // SAFETY: `mc_base` was reserved for `arena_bytes`.
                             local = local.and(driver.check(
-                                unsafe { driver.mem_address_free(slice.mc_base, arena_bytes) },
+                                unsafe { driver.mem_address_free(&op, slice.mc_base, arena_bytes) },
                                 "cuMemAddressFree",
                             ));
                         }
@@ -1537,10 +1539,11 @@ impl Drop for FabricTeam {
                         if reclaim::discarding() {
                             return local;
                         }
-                        let _op = crate::driver_gate::enter_driver_op(background, "cuMemRelease");
+                        let op = crate::driver_gate::enter_driver_op(background, "cuMemRelease");
                         // SAFETY: owned by this process and unbound/unmapped above.
                         local = local.and(
-                            driver.check(unsafe { driver.mem_release(handle) }, "cuMemRelease"),
+                            driver
+                                .check(unsafe { driver.mem_release(&op, handle) }, "cuMemRelease"),
                         );
                     }
                     local
@@ -1618,15 +1621,15 @@ impl Drop for BoundLocal {
                 let _ = in_context(context.raw(), |driver| {
                     if mc_base != 0 {
                         {
-                            let _op = crate::driver_gate::enter_driver_op(background, "cuMemUnmap");
+                            let op = crate::driver_gate::enter_driver_op(background, "cuMemUnmap");
                             // SAFETY: `mc_base` was mapped whole-range for `arena_bytes` in Phase 3a.
-                            let _ = unsafe { driver.mem_unmap(mc_base, arena_bytes) };
+                            let _ = unsafe { driver.mem_unmap(&op, mc_base, arena_bytes) };
                         }
                         {
-                            let _op =
+                            let op =
                                 crate::driver_gate::enter_driver_op(background, "cuMemAddressFree");
                             // SAFETY: `mc_base` was reserved for `arena_bytes`.
-                            let _ = unsafe { driver.mem_address_free(mc_base, arena_bytes) };
+                            let _ = unsafe { driver.mem_address_free(&op, mc_base, arena_bytes) };
                         }
                     }
                     if bound_granules > 0 {

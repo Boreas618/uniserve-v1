@@ -490,7 +490,9 @@ impl TableOrder {
         match completion {
             // No batch reads what a `Freed` changes: the translations of places pages left.
             Completion::Freed { .. } => {}
-            Completion::Copy { .. } | Completion::Move { .. } => self.every = self.last,
+            Completion::Copy { .. } | Completion::Move { .. } | Completion::Repoint { .. } => {
+                self.every = self.last
+            }
             _ => {
                 self.slots.insert(slot, self.last);
             }

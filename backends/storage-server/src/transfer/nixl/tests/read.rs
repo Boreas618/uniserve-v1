@@ -402,7 +402,11 @@ fn read_into_device_mapped_again(
         read_spans(agent, peer, source, destination);
         assert_expected(&download(background, device, &allocation, REGION_BYTES));
         drop(registration);
-        range.release_segment(background, 0).unwrap();
+        let fence = platform::StreamFence::unexposed(device);
+        range
+            .release_segment(background, &fence, 0)
+            .unwrap()
+            .into_detached();
     }
 }
 

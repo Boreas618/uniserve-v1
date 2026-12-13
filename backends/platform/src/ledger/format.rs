@@ -108,6 +108,16 @@ impl DeviceLedger {
             DeviceInput::GiveBack { unit: u } | DeviceInput::Grow { unit: u } => {
                 format!("{op} unit={}", unit(u))
             }
+            DeviceInput::ForgetPoint { point: p } => format!("{op} p={}", point(p)),
+            DeviceInput::AddRank => format!("{op} rank"),
+            DeviceInput::AddRange { direct } => format!("{op} direct={}", flag(direct)),
+            DeviceInput::AddReadOnlyRange { direct } => {
+                format!("{op} ro_direct={}", flag(direct))
+            }
+            DeviceInput::AddGuardRange => format!("{op} guard"),
+            DeviceInput::AddUnit => format!("{op} unit"),
+            DeviceInput::AddEntry { stream: s } => format!("{op} s={}", stream(s)),
+            DeviceInput::AddStream => format!("{op} stream"),
         }
     }
 }

@@ -49,6 +49,8 @@ struct PendingRpcs {
     task_waiters: HashMap<u64, mpsc::Sender<storage::Result<(u64, TaskStatus)>>>,
     task_completed: HashMap<u64, (u64, TaskStatus)>,
     terminal: Option<TerminalError>,
+    /// Set by [`FullDuplex::abort`] when the owning epoch cancelled/shut down this transport.
+    aborted: bool,
 }
 
 struct EventQueueState {
@@ -220,6 +222,7 @@ impl FullDuplex {
                 task_waiters: HashMap::new(),
                 task_completed: HashMap::new(),
                 terminal: None,
+                aborted: false,
             }),
             events: EventQueue::new(buffer_events),
         });
@@ -327,11 +330,17 @@ impl FullDuplex {
     /// descriptor so the Storage Server immediately cancels any parked allocation/reclaim
     /// requests for this client instead of holding engine background threads until revocation.
     pub(super) fn abort(&self) {
+        lock(&self.shared.pending).aborted = true;
         self.shared.fail_all(TerminalError::Io(
             IoErrorKind::Interrupted,
             "the epoch shut down".to_owned(),
         ));
         let _ = rustix::net::shutdown(&self.close_fd, rustix::net::Shutdown::Both);
+    }
+
+    /// Whether [`Self::abort`] was called on this transport during epoch cancellation/shutdown.
+    pub(super) fn is_aborted(&self) -> bool {
+        lock(&self.shared.pending).aborted
     }
 
     pub(super) fn reserve(

@@ -384,8 +384,25 @@ spec fn given_up_unique(given_up: Seq<GivenUp>) -> bool {
     forall|i: int, j: int| 0 <= i < j < given_up.len() ==> given_up[i] != given_up[j]
 }
 
-spec fn u64_contains(xs: Seq<u64>, target: u64) -> bool {
+pub open spec fn u64_contains(xs: Seq<u64>, target: u64) -> bool {
     exists|i: int| 0 <= i < xs.len() && xs[i] == target
+}
+
+pub open spec fn loc_contains(xs: Seq<LocationId>, target: LocationId) -> bool {
+    exists|i: int| 0 <= i < xs.len() && xs[i] == target
+}
+
+spec fn credits_contains(credits: Seq<(Handover, Credit)>, pair: Handover) -> bool {
+    exists|i: int| 0 <= i < credits.len() && (#[trigger] credits[i]).0 == pair
+}
+
+spec fn credit_of(credits: Seq<(Handover, Credit)>, pair: Handover) -> Option<Credit> {
+    if credits_contains(credits, pair) {
+        let i = choose|i: int| 0 <= i < credits.len() && (#[trigger] credits[i]).0 == pair;
+        Some(credits[i].1)
+    } else {
+        None
+    }
 }
 
 spec fn given_up_contains(xs: Seq<GivenUp>, dep: DeploymentId, claim: u64, epoch: EpochId) -> bool {
@@ -650,6 +667,10 @@ fn insert_credit_sorted(credits: &mut Vec<(Handover, Credit)>, pair: Handover)
     ensures
         credits_sorted(final(credits)@),
         credits_valid(final(credits)@),
+        forall|p: Handover|
+            #[trigger] credits_contains(final(credits)@, p) <==> (
+                credits_contains(old(credits)@, p) || p == pair
+            ),
 {
     let len = credits.len();
     let mut pos: usize = 0;
@@ -657,6 +678,7 @@ fn insert_credit_sorted(credits: &mut Vec<(Handover, Credit)>, pair: Handover)
         invariant
             0 <= pos <= len,
             len == credits@.len(),
+            credits@ == old(credits)@,
             credits_sorted(credits@),
             credits_valid(credits@),
             forall|k: int| 0 <= k < pos ==> handover_lt(credits@[k].0, pair),
@@ -666,6 +688,9 @@ fn insert_credit_sorted(credits: &mut Vec<(Handover, Credit)>, pair: Handover)
     {
         let cur = credits[pos].0;
         if handover_eq_exec(cur, pair) {
+            proof {
+                assert(old(credits)@[pos as int].0 == pair);
+            }
             return;
         }
         if handover_lt_exec(pair, cur) {
@@ -751,6 +776,29 @@ fn insert_credit_sorted(credits: &mut Vec<(Handover, Credit)>, pair: Handover)
                     assert(next@[k] == credits@[k - 1]);
                 }
             };
+        };
+        assert forall|p: Handover|
+            #[trigger] credits_contains(next@, p) <==> (credits_contains(credits@, p) || p == pair) by {
+            if credits_contains(next@, p) {
+                let k = choose|k: int| 0 <= k < next@.len() && (#[trigger] next@[k]).0 == p;
+                if k < pos as int {
+                    assert(credits@[k].0 == p);
+                } else if k == pos as int {
+                    assert(p == pair);
+                } else {
+                    assert(credits@[k - 1].0 == p);
+                }
+            }
+            if credits_contains(credits@, p) {
+                let k = choose|k: int| 0 <= k < credits@.len() && (#[trigger] credits@[k]).0 == p;
+                if k < pos as int {
+                    assert(next@[k].0 == p);
+                } else {
+                    assert(next@[k + 1].0 == p);
+                }
+            } else if p == pair {
+                assert(next@[pos as int].0 == pair);
+            }
         };
     }
     *credits = next;
@@ -879,6 +927,36 @@ impl CreditBook {
         epoch: EpochId,
     ) -> bool {
         spec_leaving(self.given_up@, self.succeeded@, deployment, state, epoch)
+    }
+
+    /// Whether `pair` is currently open in this book.
+    pub closed spec fn spec_has_handover(&self, pair: Handover) -> bool {
+        credits_contains(self.credits@, pair)
+    }
+
+    /// Credit currently tracked for `pair`, if open.
+    pub closed spec fn spec_credit(&self, pair: Handover) -> Option<Credit> {
+        credit_of(self.credits@, pair)
+    }
+
+    /// Whether `(deployment, claim, epoch)` was noted as succeeded.
+    pub closed spec fn spec_is_succeeded(
+        &self,
+        deployment: DeploymentId,
+        claim: u64,
+        epoch: EpochId,
+    ) -> bool {
+        given_up_contains(self.succeeded@, deployment, claim, epoch)
+    }
+
+    /// Whether `pair` is active under `state` and this book's `given_up`/`succeeded` sets.
+    pub closed spec fn spec_is_pair_active(&self, pair: Handover, state: DeploymentEpochs) -> bool {
+        spec_pair_active(self.given_up@, self.succeeded@, pair, state)
+    }
+
+    /// Pending output queue view.
+    pub closed spec fn spec_outputs(&self) -> Seq<CreditOutput> {
+        self.outputs.view()
     }
 
     /// Creates an empty [`CreditBook`].
@@ -1015,14 +1093,48 @@ impl CreditBook {
             old(self).wf(),
         ensures
             final(self).wf(),
+            final(self).given_up@ == old(self).given_up@,
+            final(self).succeeded@ == old(self).succeeded@,
+            final(self).outputs.view() == old(self).outputs.view(),
+            forall|p: Handover|
+                #[trigger] final(self).spec_has_handover(p) <==> (
+                    old(self).spec_has_handover(p)
+                        || (p.gpu == gpu
+                            && p.deployment == deployment
+                            && p.source == source
+                            && p.claim == state.claim
+                            && p.target != source
+                            && u64_contains(targets@, p.target)
+                            && old(self).spec_is_pair_active(p, state))
+                ),
     {
         let mut i: usize = 0;
         while i < targets.len()
             invariant
                 0 <= i <= targets@.len(),
                 self.wf(),
+                self.given_up@ == old(self).given_up@,
+                self.succeeded@ == old(self).succeeded@,
+                self.outputs.view() == old(self).outputs.view(),
+                forall|p: Handover|
+                    #[trigger] credits_contains(self.credits@, p) <==> (
+                        credits_contains(old(self).credits@, p)
+                            || (p.gpu == gpu
+                                && p.deployment == deployment
+                                && p.source == source
+                                && p.claim == state.claim
+                                && p.target != source
+                                && u64_contains(targets@.subrange(0, i as int), p.target)
+                                && spec_pair_active(
+                                    old(self).given_up@,
+                                    old(self).succeeded@,
+                                    p,
+                                    state,
+                                ))
+                    ),
             decreases targets@.len() - i,
         {
+            let ghost before_credits = self.credits@;
             let target = targets[i];
             if target != source {
                 let pair = Handover {
@@ -1037,6 +1149,63 @@ impl CreditBook {
                 }
             }
             i += 1;
+            proof {
+                assert forall|t: u64|
+                    u64_contains(targets@.subrange(0, i as int), t)
+                        <==> (u64_contains(targets@.subrange(0, (i - 1) as int), t)
+                            || target == t) by {
+                    if u64_contains(targets@.subrange(0, i as int), t) {
+                        let k = choose|k: int|
+                            0 <= k < i && (#[trigger] targets@.subrange(0, i as int)[k]) == t;
+                        if k < (i - 1) as int {
+                            assert(targets@.subrange(0, (i - 1) as int)[k] == t);
+                        }
+                    }
+                    if u64_contains(targets@.subrange(0, (i - 1) as int), t) {
+                        let k = choose|k: int|
+                            0 <= k < i - 1
+                                && (#[trigger] targets@.subrange(0, (i - 1) as int)[k]) == t;
+                        assert(targets@.subrange(0, i as int)[k] == t);
+                    } else if target == t {
+                        assert(targets@.subrange(0, i as int)[(i - 1) as int] == t);
+                    }
+                };
+                assert forall|p: Handover|
+                    #[trigger] credits_contains(self.credits@, p) <==> (
+                        credits_contains(old(self).credits@, p)
+                            || (p.gpu == gpu
+                                && p.deployment == deployment
+                                && p.source == source
+                                && p.claim == state.claim
+                                && p.target != source
+                                && u64_contains(targets@.subrange(0, i as int), p.target)
+                                && spec_pair_active(
+                                    old(self).given_up@,
+                                    old(self).succeeded@,
+                                    p,
+                                    state,
+                                ))
+                    ) by {
+                    assert(credits_contains(before_credits, p) <==> (
+                        credits_contains(old(self).credits@, p)
+                            || (p.gpu == gpu
+                                && p.deployment == deployment
+                                && p.source == source
+                                && p.claim == state.claim
+                                && p.target != source
+                                && u64_contains(targets@.subrange(0, (i - 1) as int), p.target)
+                                && spec_pair_active(
+                                    old(self).given_up@,
+                                    old(self).succeeded@,
+                                    p,
+                                    state,
+                                ))
+                    ));
+                };
+            }
+        }
+        proof {
+            assert(targets@.subrange(0, targets@.len() as int) =~= targets@);
         }
     }
 
@@ -1051,6 +1220,53 @@ impl CreditBook {
             old(self).wf(),
         ensures
             final(self).wf(),
+            final(self).outputs.view().len() > old(self).outputs.view().len(),
+            if exists|i: int|
+                0 <= i < epochs@.len()
+                    && (!u64_contains(state.epochs@, epochs@[i])
+                        || u64_contains(state.published@, epochs@[i]))
+            {
+                final(self).credits@ == old(self).credits@
+                    && final(self).given_up@ == old(self).given_up@
+                    && match final(self).outputs.view().last() {
+                        CreditOutput::GiveUpRefused { .. } => true,
+                        _ => false,
+                    }
+            } else {
+                (forall|d: DeploymentId, c: u64, e: EpochId|
+                    final(self).spec_is_given_up(d, c, e) <==> (
+                        old(self).spec_is_given_up(d, c, e)
+                            || (d == deployment && c == state.claim && u64_contains(epochs@, e))
+                    ))
+                    && (forall|p: Handover|
+                        #[trigger] final(self).spec_has_handover(p)
+                            ==> !(p.deployment == deployment && u64_contains(epochs@, p.target)))
+                    && (forall|g: LocationId, src: EpochId, tgt: EpochId|
+                        (loc_contains(gpus@, g)
+                            && u64_contains(epochs@, src)
+                            && u64_contains(state.published@, tgt)
+                            && src != tgt
+                            && final(self).spec_is_pair_active(
+                                Handover {
+                                    gpu: g,
+                                    deployment,
+                                    source: src,
+                                    target: tgt,
+                                    claim: state.claim,
+                                },
+                                state,
+                            )) ==> final(self).spec_has_handover(Handover {
+                            gpu: g,
+                            deployment,
+                            source: src,
+                            target: tgt,
+                            claim: state.claim,
+                        }))
+                    && match final(self).outputs.view().last() {
+                        CreditOutput::GivenUp { deployment: d, .. } => d == deployment,
+                        _ => false,
+                    }
+            },
     {
         // Validate that every epoch is held and unpublished before mutating any state.
         let mut vi: usize = 0;
@@ -1058,11 +1274,22 @@ impl CreditBook {
             invariant
                 0 <= vi <= epochs@.len(),
                 self.wf(),
+                self.credits@ == old(self).credits@,
+                self.given_up@ == old(self).given_up@,
+                self.outputs.view() == old(self).outputs.view(),
+                forall|k: int|
+                    0 <= k < vi ==> (u64_contains(state.epochs@, epochs@[k])
+                        && !u64_contains(state.published@, epochs@[k])),
             decreases epochs@.len() - vi,
         {
             let epoch = epochs[vi];
             if !contains_u64(&state.epochs, epoch) || contains_u64(&state.published, epoch) {
                 self.outputs.push_back(CreditOutput::GiveUpRefused { epoch });
+                proof {
+                    assert(0 <= vi < epochs@.len()
+                        && (!u64_contains(state.epochs@, epochs@[vi as int])
+                            || u64_contains(state.published@, epochs@[vi as int])));
+                }
                 return;
             }
             vi += 1;
@@ -1074,14 +1301,77 @@ impl CreditBook {
             invariant
                 0 <= gi <= epochs@.len(),
                 self.wf(),
+                self.credits@ == old(self).credits@,
+                self.outputs.view() == old(self).outputs.view(),
+                forall|d: DeploymentId, c: u64, e: EpochId|
+                    given_up_contains(self.given_up@, d, c, e) <==> (
+                        given_up_contains(old(self).given_up@, d, c, e)
+                            || (d == deployment
+                                && c == state.claim
+                                && u64_contains(epochs@.subrange(0, gi as int), e))
+                    ),
             decreases epochs@.len() - gi,
         {
+            let ghost prev_gu = self.given_up@;
             let epoch = epochs[gi];
             if !contains_given_up(&self.given_up, deployment, state.claim, epoch) {
                 self.given_up.push((deployment, state.claim, epoch));
             }
             gi += 1;
+            proof {
+                assert forall|e: EpochId|
+                    u64_contains(epochs@.subrange(0, gi as int), e)
+                        <==> (u64_contains(epochs@.subrange(0, (gi - 1) as int), e)
+                            || epoch == e) by {
+                    if u64_contains(epochs@.subrange(0, gi as int), e) {
+                        let k = choose|k: int|
+                            0 <= k < gi && (#[trigger] epochs@.subrange(0, gi as int)[k]) == e;
+                        if k < (gi - 1) as int {
+                            assert(epochs@.subrange(0, (gi - 1) as int)[k] == e);
+                        }
+                    }
+                    if u64_contains(epochs@.subrange(0, (gi - 1) as int), e) {
+                        let k = choose|k: int|
+                            0 <= k < gi - 1
+                                && (#[trigger] epochs@.subrange(0, (gi - 1) as int)[k]) == e;
+                        assert(epochs@.subrange(0, gi as int)[k] == e);
+                    } else if epoch == e {
+                        assert(epochs@.subrange(0, gi as int)[(gi - 1) as int] == e);
+                    }
+                };
+                assert forall|d: DeploymentId, c: u64, e: EpochId|
+                    given_up_contains(self.given_up@, d, c, e) <==> (
+                        given_up_contains(old(self).given_up@, d, c, e)
+                            || (d == deployment
+                                && c == state.claim
+                                && u64_contains(epochs@.subrange(0, gi as int), e))
+                    ) by {
+                    assert(given_up_contains(prev_gu, d, c, e) <==> (
+                        given_up_contains(old(self).given_up@, d, c, e)
+                            || (d == deployment
+                                && c == state.claim
+                                && u64_contains(epochs@.subrange(0, (gi - 1) as int), e))
+                    ));
+                    if given_up_contains(self.given_up@, d, c, e) {
+                        let k = choose|k: int|
+                            0 <= k < self.given_up@.len() && self.given_up@[k] == (d, c, e);
+                        if k < prev_gu.len() {
+                            assert(prev_gu[k] == (d, c, e));
+                        }
+                    }
+                    if given_up_contains(prev_gu, d, c, e) {
+                        let k = choose|k: int| 0 <= k < prev_gu.len() && prev_gu[k] == (d, c, e);
+                        assert(self.given_up@[k] == (d, c, e));
+                    } else if d == deployment && c == state.claim && epoch == e {
+                        assert(self.given_up@[prev_gu.len() as int] == (d, c, e));
+                    }
+                };
+            }
         }
+        proof {
+            assert(epochs@.subrange(0, epochs@.len() as int) =~= epochs@);
+        }
+        let ghost final_gu = self.given_up@;
 
         // Close every open booking whose target was given up, keeping remaining pairs sorted.
         let mut affected_gpus: Vec<LocationId> = Vec::new();
@@ -1092,12 +1382,17 @@ impl CreditBook {
             invariant
                 0 <= ci <= len,
                 len == self.credits@.len(),
+                self.given_up@ == final_gu,
                 credits_sorted(self.credits@),
                 credits_valid(self.credits@),
                 credits_sorted(kept@),
                 credits_valid(kept@),
                 forall|k: int| 0 <= k < kept@.len() ==> ci < len ==> handover_lt(kept@[k].0, self.credits@[ci as int].0),
+                forall|k: int|
+                    0 <= k < kept@.len() ==> !(kept@[k].0.deployment == deployment
+                        && u64_contains(epochs@, kept@[k].0.target)),
                 self.outputs.wf(),
+                self.outputs.view().len() >= old(self).outputs.view().len(),
             decreases len - ci,
         {
             let (pair, credit) = self.credits[ci];
@@ -1155,11 +1450,28 @@ impl CreditBook {
             invariant
                 0 <= ui <= gpus@.len(),
                 self.wf(),
+                self.given_up@ == final_gu,
+                self.outputs.view().len() >= old(self).outputs.view().len(),
+                forall|k: int|
+                    0 <= k < self.credits@.len() ==> !(self.credits@[k].0.deployment == deployment
+                        && u64_contains(epochs@, self.credits@[k].0.target)),
+                forall|k: int| 0 <= k < ui ==> loc_contains(affected_gpus@, gpus@[k]),
             decreases gpus@.len() - ui,
         {
+            let ghost prev_aff = affected_gpus@;
             let gpu = gpus[ui];
             if !contains_u32(&affected_gpus, gpu) {
                 affected_gpus.push(gpu);
+                proof {
+                    assert forall|k: int| 0 <= k < ui + 1 implies loc_contains(affected_gpus@, gpus@[k]) by {
+                        if k < ui as int {
+                            let m = choose|m: int| 0 <= m < prev_aff.len() && prev_aff[m] == gpus@[k];
+                            assert(affected_gpus@[m] == gpus@[k]);
+                        } else {
+                            assert(affected_gpus@[prev_aff.len() as int] == gpu);
+                        }
+                    };
+                }
             }
             ui += 1;
         }
@@ -1170,22 +1482,201 @@ impl CreditBook {
             invariant
                 0 <= ai <= affected_gpus@.len(),
                 self.wf(),
+                self.given_up@ == final_gu,
+                self.outputs.view().len() >= old(self).outputs.view().len(),
+                forall|k: int|
+                    0 <= k < epochs@.len() ==> !u64_contains(state.published@, epochs@[k]),
+                forall|p: Handover|
+                    #[trigger] credits_contains(self.credits@, p)
+                        ==> !(p.deployment == deployment && u64_contains(epochs@, p.target)),
+                forall|a: int, src: EpochId, tgt: EpochId|
+                    (0 <= a < ai
+                        && u64_contains(epochs@, src)
+                        && u64_contains(state.published@, tgt)
+                        && src != tgt
+                        && spec_pair_active(
+                            final_gu,
+                            self.succeeded@,
+                            Handover {
+                                gpu: affected_gpus@[a],
+                                deployment,
+                                source: src,
+                                target: tgt,
+                                claim: state.claim,
+                            },
+                            state,
+                        )) ==> credits_contains(
+                        self.credits@,
+                        Handover {
+                            gpu: affected_gpus@[a],
+                            deployment,
+                            source: src,
+                            target: tgt,
+                            claim: state.claim,
+                        },
+                    ),
             decreases affected_gpus@.len() - ai,
         {
             let gpu = affected_gpus[ai];
             let mut si: usize = 0;
             while si < epochs.len()
                 invariant
+                    0 <= ai < affected_gpus@.len(),
+                    gpu == affected_gpus@[ai as int],
                     0 <= si <= epochs@.len(),
                     self.wf(),
+                    self.given_up@ == final_gu,
+                    self.outputs.view().len() >= old(self).outputs.view().len(),
+                    forall|k: int|
+                        0 <= k < epochs@.len() ==> !u64_contains(state.published@, epochs@[k]),
+                    forall|p: Handover|
+                        #[trigger] credits_contains(self.credits@, p)
+                            ==> !(p.deployment == deployment && u64_contains(epochs@, p.target)),
+                    forall|a: int, src: EpochId, tgt: EpochId|
+                        (0 <= a < ai
+                            && u64_contains(epochs@, src)
+                            && u64_contains(state.published@, tgt)
+                            && src != tgt
+                            && spec_pair_active(
+                                final_gu,
+                                self.succeeded@,
+                                Handover {
+                                    gpu: affected_gpus@[a],
+                                    deployment,
+                                    source: src,
+                                    target: tgt,
+                                    claim: state.claim,
+                                },
+                                state,
+                            )) ==> credits_contains(
+                            self.credits@,
+                            Handover {
+                                gpu: affected_gpus@[a],
+                                deployment,
+                                source: src,
+                                target: tgt,
+                                claim: state.claim,
+                            },
+                        ),
+                    forall|s: int, tgt: EpochId|
+                        (0 <= s < si
+                            && u64_contains(state.published@, tgt)
+                            && epochs@[s] != tgt
+                            && spec_pair_active(
+                                final_gu,
+                                self.succeeded@,
+                                Handover {
+                                    gpu,
+                                    deployment,
+                                    source: epochs@[s],
+                                    target: tgt,
+                                    claim: state.claim,
+                                },
+                                state,
+                            )) ==> credits_contains(
+                            self.credits@,
+                            Handover {
+                                gpu,
+                                deployment,
+                                source: epochs@[s],
+                                target: tgt,
+                                claim: state.claim,
+                            },
+                        ),
                 decreases epochs@.len() - si,
             {
                 let source = epochs[si];
                 let mut ti: usize = 0;
                 while ti < state.published.len()
                     invariant
+                        0 <= ai < affected_gpus@.len(),
+                        gpu == affected_gpus@[ai as int],
+                        0 <= si < epochs@.len(),
+                        source == epochs@[si as int],
                         0 <= ti <= state.published@.len(),
                         self.wf(),
+                        self.given_up@ == final_gu,
+                        self.outputs.view().len() >= old(self).outputs.view().len(),
+                        forall|k: int|
+                            0 <= k < epochs@.len() ==> !u64_contains(state.published@, epochs@[k]),
+                        forall|p: Handover|
+                            #[trigger] credits_contains(self.credits@, p)
+                                ==> !(p.deployment == deployment && u64_contains(epochs@, p.target)),
+                        forall|a: int, src: EpochId, tgt: EpochId|
+                            (0 <= a < ai
+                                && u64_contains(epochs@, src)
+                                && u64_contains(state.published@, tgt)
+                                && src != tgt
+                                && spec_pair_active(
+                                    final_gu,
+                                    self.succeeded@,
+                                    Handover {
+                                        gpu: affected_gpus@[a],
+                                        deployment,
+                                        source: src,
+                                        target: tgt,
+                                        claim: state.claim,
+                                    },
+                                    state,
+                                )) ==> credits_contains(
+                                self.credits@,
+                                Handover {
+                                    gpu: affected_gpus@[a],
+                                    deployment,
+                                    source: src,
+                                    target: tgt,
+                                    claim: state.claim,
+                                },
+                            ),
+                        forall|s: int, tgt: EpochId|
+                            (0 <= s < si
+                                && u64_contains(state.published@, tgt)
+                                && epochs@[s] != tgt
+                                && spec_pair_active(
+                                    final_gu,
+                                    self.succeeded@,
+                                    Handover {
+                                        gpu,
+                                        deployment,
+                                        source: epochs@[s],
+                                        target: tgt,
+                                        claim: state.claim,
+                                    },
+                                    state,
+                                )) ==> credits_contains(
+                                self.credits@,
+                                Handover {
+                                    gpu,
+                                    deployment,
+                                    source: epochs@[s],
+                                    target: tgt,
+                                    claim: state.claim,
+                                },
+                            ),
+                        forall|t: int|
+                            (0 <= t < ti
+                                && source != state.published@[t]
+                                && spec_pair_active(
+                                    final_gu,
+                                    self.succeeded@,
+                                    Handover {
+                                        gpu,
+                                        deployment,
+                                        source,
+                                        target: state.published@[t],
+                                        claim: state.claim,
+                                    },
+                                    state,
+                                )) ==> credits_contains(
+                                self.credits@,
+                                Handover {
+                                    gpu,
+                                    deployment,
+                                    source,
+                                    target: state.published@[t],
+                                    claim: state.claim,
+                                },
+                            ),
                     decreases state.published@.len() - ti,
                 {
                     let target = state.published[ti];
@@ -1199,6 +1690,16 @@ impl CreditBook {
                         };
                         if check_pair_active(&self.given_up, &self.succeeded, pair, &state) {
                             insert_credit_sorted(&mut self.credits, pair);
+                            proof {
+                                assert(!u64_contains(epochs@, target)) by {
+                                    if u64_contains(epochs@, target) {
+                                        let k = choose|k: int|
+                                            0 <= k < epochs@.len() && epochs@[k] == target;
+                                        assert(state.published@[ti as int] == target);
+                                        assert(u64_contains(state.published@, epochs@[k]));
+                                    }
+                                };
+                            }
                         }
                     }
                     ti += 1;
@@ -1213,6 +1714,34 @@ impl CreditBook {
             deployment,
             gpu_count: affected_gpus.len(),
         });
+        proof {
+            assert forall|g: LocationId, src: EpochId, tgt: EpochId|
+                (loc_contains(gpus@, g)
+                    && u64_contains(epochs@, src)
+                    && u64_contains(state.published@, tgt)
+                    && src != tgt
+                    && self.spec_is_pair_active(
+                        Handover {
+                            gpu: g,
+                            deployment,
+                            source: src,
+                            target: tgt,
+                            claim: state.claim,
+                        },
+                        state,
+                    )) implies self.spec_has_handover(Handover {
+                    gpu: g,
+                    deployment,
+                    source: src,
+                    target: tgt,
+                    claim: state.claim,
+                }) by {
+                let gi = choose|k: int| 0 <= k < gpus@.len() && gpus@[k] == g;
+                assert(loc_contains(affected_gpus@, gpus@[gi]));
+                let a = choose|a: int| 0 <= a < affected_gpus@.len() && affected_gpus@[a] == g;
+                assert(affected_gpus@[a] == g);
+            };
+        }
     }
 
     fn do_settle(
@@ -1228,6 +1757,19 @@ impl CreditBook {
             old(self).wf(),
         ensures
             final(self).wf(),
+            final(self).given_up@ == old(self).given_up@,
+            forall|p: Handover|
+                (p.gpu != gpu || p.deployment != deployment)
+                    ==> final(self).spec_credit(p) == old(self).spec_credit(p),
+            forall|p: Handover|
+                (p.gpu == gpu && p.deployment == deployment) ==> (
+                    #[trigger] final(self).spec_has_handover(p) <==> (
+                        old(self).spec_has_handover(p) && match state {
+                            Some(s) => old(self).spec_is_pair_active(p, s),
+                            None => false,
+                        }
+                    )
+                ),
     {
         let (storage_before, storage_after) = storage;
         let storage_freed = storage_before.saturating_sub(storage_after);
@@ -1243,11 +1785,27 @@ impl CreditBook {
             invariant
                 0 <= ci <= len,
                 len == self.credits@.len(),
+                self.credits@ == old(self).credits@,
+                self.given_up@ == old(self).given_up@,
                 credits_sorted(self.credits@),
                 credits_valid(self.credits@),
                 credits_sorted(kept@),
                 credits_valid(kept@),
                 forall|k: int| 0 <= k < kept@.len() ==> ci < len ==> handover_lt(kept@[k].0, self.credits@[ci as int].0),
+                forall|p: Handover|
+                    (p.gpu != gpu || p.deployment != deployment) ==> (
+                        credit_of(kept@, p) == credit_of(self.credits@.subrange(0, ci as int), p)
+                    ),
+                forall|p: Handover|
+                    (p.gpu == gpu && p.deployment == deployment) ==> (
+                        #[trigger] credits_contains(kept@, p) <==> (
+                            credits_contains(self.credits@.subrange(0, ci as int), p)
+                                && match state {
+                                    Some(s) => spec_pair_active(self.given_up@, self.succeeded@, p, s),
+                                    None => false,
+                                }
+                        )
+                    ),
                 given_up_unique(self.given_up@),
                 given_up_unique(self.succeeded@),
                 self.outputs.wf(),
@@ -1279,6 +1837,138 @@ impl CreditBook {
                             }
                         };
                     }
+                    assert forall|p: Handover|
+                        (p.gpu != gpu || p.deployment != deployment) implies (
+                            credit_of(kept@, p)
+                                == credit_of(self.credits@.subrange(0, (ci + 1) as int), p)
+                        ) by {
+                        if p == pair {
+                            assert(kept@[old_kept.len() as int] == (pair, credit));
+                            let j1 = choose|j: int|
+                                0 <= j < kept@.len() && (#[trigger] kept@[j]).0 == pair;
+                            if j1 != old_kept.len() as int {
+                                lemma_handover_lt_trichotomy(kept@[j1].0, kept@[old_kept.len() as int].0);
+                            }
+                            assert(self.credits@.subrange(0, (ci + 1) as int)[ci as int] == (pair, credit));
+                            let j2 = choose|j: int|
+                                0 <= j < ci + 1
+                                    && (#[trigger] self.credits@.subrange(0, (ci + 1) as int)[j]).0
+                                        == pair;
+                            if j2 != ci as int {
+                                lemma_handover_lt_trichotomy(self.credits@[j2].0, self.credits@[ci as int].0);
+                            }
+                        } else {
+                            assert(credits_contains(kept@, p) <==> credits_contains(old_kept, p)) by {
+                                if credits_contains(kept@, p) {
+                                    let k = choose|k: int|
+                                        0 <= k < kept@.len() && (#[trigger] kept@[k]).0 == p;
+                                    assert(k < old_kept.len());
+                                    assert(old_kept[k].0 == p);
+                                }
+                                if credits_contains(old_kept, p) {
+                                    let k = choose|k: int|
+                                        0 <= k < old_kept.len() && (#[trigger] old_kept[k]).0 == p;
+                                    assert(kept@[k].0 == p);
+                                }
+                            };
+                            assert(credits_contains(self.credits@.subrange(0, (ci + 1) as int), p)
+                                <==> credits_contains(self.credits@.subrange(0, ci as int), p)) by {
+                                if credits_contains(self.credits@.subrange(0, (ci + 1) as int), p) {
+                                    let k = choose|k: int|
+                                        0 <= k < ci + 1
+                                            && (#[trigger] self.credits@.subrange(0, (ci + 1) as int)[k]).0
+                                                == p;
+                                    assert(k < ci as int);
+                                    assert(self.credits@.subrange(0, ci as int)[k].0 == p);
+                                }
+                                if credits_contains(self.credits@.subrange(0, ci as int), p) {
+                                    let k = choose|k: int|
+                                        0 <= k < ci
+                                            && (#[trigger] self.credits@.subrange(0, ci as int)[k]).0
+                                                == p;
+                                    assert(self.credits@.subrange(0, (ci + 1) as int)[k].0 == p);
+                                }
+                            };
+                            if credits_contains(old_kept, p) {
+                                let k0 = choose|k: int|
+                                    0 <= k < old_kept.len() && (#[trigger] old_kept[k]).0 == p;
+                                let k1 = choose|k: int|
+                                    0 <= k < kept@.len() && (#[trigger] kept@[k]).0 == p;
+                                if k0 != k1 {
+                                    lemma_handover_lt_trichotomy(kept@[k0].0, kept@[k1].0);
+                                }
+                                let m0 = choose|m: int|
+                                    0 <= m < ci && old_kept[k0] == self.credits@[m];
+                                assert(self.credits@.subrange(0, ci as int)[m0].0 == p);
+                                assert(credits_contains(self.credits@.subrange(0, ci as int), p));
+                                let s0 = choose|k: int|
+                                    0 <= k < ci
+                                        && (#[trigger] self.credits@.subrange(0, ci as int)[k]).0
+                                            == p;
+                                let s1 = choose|k: int|
+                                    0 <= k < ci + 1
+                                        && (#[trigger] self.credits@.subrange(0, (ci + 1) as int)[k]).0
+                                            == p;
+                                if s0 != s1 {
+                                    lemma_handover_lt_trichotomy(self.credits@[s0].0, self.credits@[s1].0);
+                                }
+                            } else {
+                                assert(!credits_contains(self.credits@.subrange(0, ci as int), p)) by {
+                                    if credits_contains(self.credits@.subrange(0, ci as int), p) {
+                                        let s0 = choose|k: int|
+                                            0 <= k < ci
+                                                && (#[trigger] self.credits@.subrange(0, ci as int)[k]).0
+                                                    == p;
+                                        assert(credit_of(self.credits@.subrange(0, ci as int), p).is_some());
+                                        assert(credit_of(old_kept, p).is_none());
+                                    }
+                                };
+                            }
+                        }
+                    };
+                    assert forall|p: Handover|
+                        (p.gpu == gpu && p.deployment == deployment) implies (
+                            #[trigger] credits_contains(kept@, p) <==> (
+                                credits_contains(self.credits@.subrange(0, (ci + 1) as int), p)
+                                    && match state {
+                                        Some(s) => spec_pair_active(self.given_up@, self.succeeded@, p, s),
+                                        None => false,
+                                    }
+                            )
+                        ) by {
+                        assert(p != pair);
+                        assert(credits_contains(kept@, p) <==> credits_contains(old_kept, p)) by {
+                            if credits_contains(kept@, p) {
+                                let k = choose|k: int|
+                                    0 <= k < kept@.len() && (#[trigger] kept@[k]).0 == p;
+                                assert(k < old_kept.len());
+                                assert(old_kept[k].0 == p);
+                            }
+                            if credits_contains(old_kept, p) {
+                                let k = choose|k: int|
+                                    0 <= k < old_kept.len() && (#[trigger] old_kept[k]).0 == p;
+                                assert(kept@[k].0 == p);
+                            }
+                        };
+                        assert(credits_contains(self.credits@.subrange(0, (ci + 1) as int), p)
+                            <==> credits_contains(self.credits@.subrange(0, ci as int), p)) by {
+                            if credits_contains(self.credits@.subrange(0, (ci + 1) as int), p) {
+                                let k = choose|k: int|
+                                    0 <= k < ci + 1
+                                        && (#[trigger] self.credits@.subrange(0, (ci + 1) as int)[k]).0
+                                            == p;
+                                assert(k < ci as int);
+                                assert(self.credits@.subrange(0, ci as int)[k].0 == p);
+                            }
+                            if credits_contains(self.credits@.subrange(0, ci as int), p) {
+                                let k = choose|k: int|
+                                    0 <= k < ci
+                                        && (#[trigger] self.credits@.subrange(0, ci as int)[k]).0
+                                            == p;
+                                assert(self.credits@.subrange(0, (ci + 1) as int)[k].0 == p);
+                            }
+                        };
+                    };
                 }
                 ci += 1;
                 continue;
@@ -1302,6 +1992,74 @@ impl CreditBook {
                             lemma_handover_lt_transitive(kept@[k].0, pair, self.credits@[ci + 1].0);
                         };
                     }
+                    assert forall|p: Handover|
+                        (p.gpu != gpu || p.deployment != deployment) implies (
+                            credit_of(kept@, p)
+                                == credit_of(self.credits@.subrange(0, (ci + 1) as int), p)
+                        ) by {
+                        assert(p != pair);
+                        assert(credits_contains(self.credits@.subrange(0, (ci + 1) as int), p)
+                            <==> credits_contains(self.credits@.subrange(0, ci as int), p)) by {
+                            if credits_contains(self.credits@.subrange(0, (ci + 1) as int), p) {
+                                let k = choose|k: int|
+                                    0 <= k < ci + 1
+                                        && (#[trigger] self.credits@.subrange(0, (ci + 1) as int)[k]).0
+                                            == p;
+                                assert(k < ci as int);
+                                assert(self.credits@.subrange(0, ci as int)[k].0 == p);
+                            }
+                            if credits_contains(self.credits@.subrange(0, ci as int), p) {
+                                let k = choose|k: int|
+                                    0 <= k < ci
+                                        && (#[trigger] self.credits@.subrange(0, ci as int)[k]).0
+                                            == p;
+                                assert(self.credits@.subrange(0, (ci + 1) as int)[k].0 == p);
+                            }
+                        };
+                        if credits_contains(self.credits@.subrange(0, ci as int), p) {
+                            let s0 = choose|k: int|
+                                0 <= k < ci
+                                    && (#[trigger] self.credits@.subrange(0, ci as int)[k]).0 == p;
+                            let s1 = choose|k: int|
+                                0 <= k < ci + 1
+                                    && (#[trigger] self.credits@.subrange(0, (ci + 1) as int)[k]).0
+                                        == p;
+                            if s0 != s1 {
+                                lemma_handover_lt_trichotomy(self.credits@[s0].0, self.credits@[s1].0);
+                            }
+                        }
+                    };
+                    assert forall|p: Handover|
+                        (p.gpu == gpu && p.deployment == deployment) implies (
+                            #[trigger] credits_contains(kept@, p) <==> (
+                                credits_contains(self.credits@.subrange(0, (ci + 1) as int), p)
+                                    && match state {
+                                        Some(s) => spec_pair_active(self.given_up@, self.succeeded@, p, s),
+                                        None => false,
+                                    }
+                            )
+                        ) by {
+                        if p != pair {
+                            assert(credits_contains(self.credits@.subrange(0, (ci + 1) as int), p)
+                                <==> credits_contains(self.credits@.subrange(0, ci as int), p)) by {
+                                if credits_contains(self.credits@.subrange(0, (ci + 1) as int), p) {
+                                    let k = choose|k: int|
+                                        0 <= k < ci + 1
+                                            && (#[trigger] self.credits@.subrange(0, (ci + 1) as int)[k]).0
+                                                == p;
+                                    assert(k < ci as int);
+                                    assert(self.credits@.subrange(0, ci as int)[k].0 == p);
+                                }
+                                if credits_contains(self.credits@.subrange(0, ci as int), p) {
+                                    let k = choose|k: int|
+                                        0 <= k < ci
+                                            && (#[trigger] self.credits@.subrange(0, ci as int)[k]).0
+                                                == p;
+                                    assert(self.credits@.subrange(0, (ci + 1) as int)[k].0 == p);
+                                }
+                            };
+                        }
+                    };
                 }
                 ci += 1;
                 continue;
@@ -1391,8 +2149,129 @@ impl CreditBook {
                         }
                     };
                 }
+                assert forall|p: Handover|
+                    (p.gpu != gpu || p.deployment != deployment) implies (
+                        credit_of(kept@, p)
+                            == credit_of(self.credits@.subrange(0, (ci + 1) as int), p)
+                    ) by {
+                    assert(p != pair);
+                    assert(credits_contains(kept@, p) <==> credits_contains(old_kept, p)) by {
+                        if credits_contains(kept@, p) {
+                            let k = choose|k: int|
+                                0 <= k < kept@.len() && (#[trigger] kept@[k]).0 == p;
+                            assert(k < old_kept.len());
+                            assert(old_kept[k].0 == p);
+                        }
+                        if credits_contains(old_kept, p) {
+                            let k = choose|k: int|
+                                0 <= k < old_kept.len() && (#[trigger] old_kept[k]).0 == p;
+                            assert(kept@[k].0 == p);
+                        }
+                    };
+                    assert(credits_contains(self.credits@.subrange(0, (ci + 1) as int), p)
+                        <==> credits_contains(self.credits@.subrange(0, ci as int), p)) by {
+                        if credits_contains(self.credits@.subrange(0, (ci + 1) as int), p) {
+                            let k = choose|k: int|
+                                0 <= k < ci + 1
+                                    && (#[trigger] self.credits@.subrange(0, (ci + 1) as int)[k]).0
+                                        == p;
+                            assert(k < ci as int);
+                            assert(self.credits@.subrange(0, ci as int)[k].0 == p);
+                        }
+                        if credits_contains(self.credits@.subrange(0, ci as int), p) {
+                            let k = choose|k: int|
+                                0 <= k < ci
+                                    && (#[trigger] self.credits@.subrange(0, ci as int)[k]).0 == p;
+                            assert(self.credits@.subrange(0, (ci + 1) as int)[k].0 == p);
+                        }
+                    };
+                    if credits_contains(old_kept, p) {
+                        let k0 = choose|k: int|
+                            0 <= k < old_kept.len() && (#[trigger] old_kept[k]).0 == p;
+                        let k1 = choose|k: int|
+                            0 <= k < kept@.len() && (#[trigger] kept@[k]).0 == p;
+                        if k0 != k1 {
+                            lemma_handover_lt_trichotomy(kept@[k0].0, kept@[k1].0);
+                        }
+                        let m0 = choose|m: int|
+                            0 <= m < ci && old_kept[k0] == self.credits@[m];
+                        assert(self.credits@.subrange(0, ci as int)[m0].0 == p);
+                        assert(credits_contains(self.credits@.subrange(0, ci as int), p));
+                        let s0 = choose|k: int|
+                            0 <= k < ci
+                                && (#[trigger] self.credits@.subrange(0, ci as int)[k]).0 == p;
+                        let s1 = choose|k: int|
+                            0 <= k < ci + 1
+                                && (#[trigger] self.credits@.subrange(0, (ci + 1) as int)[k]).0
+                                    == p;
+                        if s0 != s1 {
+                            lemma_handover_lt_trichotomy(self.credits@[s0].0, self.credits@[s1].0);
+                        }
+                    } else {
+                        assert(!credits_contains(self.credits@.subrange(0, ci as int), p)) by {
+                            if credits_contains(self.credits@.subrange(0, ci as int), p) {
+                                let s0 = choose|k: int|
+                                    0 <= k < ci
+                                        && (#[trigger] self.credits@.subrange(0, ci as int)[k]).0
+                                            == p;
+                                assert(credit_of(self.credits@.subrange(0, ci as int), p).is_some());
+                                assert(credit_of(old_kept, p).is_none());
+                            }
+                        };
+                    }
+                };
+                assert forall|p: Handover|
+                    (p.gpu == gpu && p.deployment == deployment) implies (
+                        #[trigger] credits_contains(kept@, p) <==> (
+                            credits_contains(self.credits@.subrange(0, (ci + 1) as int), p)
+                                && match state {
+                                    Some(s) => spec_pair_active(self.given_up@, self.succeeded@, p, s),
+                                    None => false,
+                                }
+                        )
+                    ) by {
+                    if p == pair {
+                        assert(kept@[old_kept.len() as int].0 == pair);
+                        assert(self.credits@.subrange(0, (ci + 1) as int)[ci as int].0 == pair);
+                    } else {
+                        assert(credits_contains(kept@, p) <==> credits_contains(old_kept, p)) by {
+                            if credits_contains(kept@, p) {
+                                let k = choose|k: int|
+                                    0 <= k < kept@.len() && (#[trigger] kept@[k]).0 == p;
+                                assert(k < old_kept.len());
+                                assert(old_kept[k].0 == p);
+                            }
+                            if credits_contains(old_kept, p) {
+                                let k = choose|k: int|
+                                    0 <= k < old_kept.len() && (#[trigger] old_kept[k]).0 == p;
+                                assert(kept@[k].0 == p);
+                            }
+                        };
+                        assert(credits_contains(self.credits@.subrange(0, (ci + 1) as int), p)
+                            <==> credits_contains(self.credits@.subrange(0, ci as int), p)) by {
+                            if credits_contains(self.credits@.subrange(0, (ci + 1) as int), p) {
+                                let k = choose|k: int|
+                                    0 <= k < ci + 1
+                                        && (#[trigger] self.credits@.subrange(0, (ci + 1) as int)[k]).0
+                                            == p;
+                                assert(k < ci as int);
+                                assert(self.credits@.subrange(0, ci as int)[k].0 == p);
+                            }
+                            if credits_contains(self.credits@.subrange(0, ci as int), p) {
+                                let k = choose|k: int|
+                                    0 <= k < ci
+                                        && (#[trigger] self.credits@.subrange(0, ci as int)[k]).0
+                                            == p;
+                                assert(self.credits@.subrange(0, (ci + 1) as int)[k].0 == p);
+                            }
+                        };
+                    }
+                };
             }
             ci += 1;
+        }
+        proof {
+            assert(self.credits@.subrange(0, len as int) =~= self.credits@);
         }
         self.credits = kept;
     }
@@ -1402,19 +2281,97 @@ impl CreditBook {
             old(self).wf(),
         ensures
             final(self).wf(),
+            final(self).credits@ == old(self).credits@,
+            final(self).given_up@ == old(self).given_up@,
+            final(self).outputs.view() == old(self).outputs.view(),
+            forall|d: DeploymentId, c: u64, e: EpochId|
+                final(self).spec_is_succeeded(d, c, e) <==> (
+                    old(self).spec_is_succeeded(d, c, e)
+                        || (d == deployment && c == claim && u64_contains(epochs@, e))
+                ),
     {
         let mut i: usize = 0;
         while i < epochs.len()
             invariant
                 0 <= i <= epochs@.len(),
                 self.wf(),
+                self.credits@ == old(self).credits@,
+                self.given_up@ == old(self).given_up@,
+                self.outputs.view() == old(self).outputs.view(),
+                forall|d: DeploymentId, c: u64, e: EpochId|
+                    given_up_contains(self.succeeded@, d, c, e) <==> (
+                        given_up_contains(old(self).succeeded@, d, c, e)
+                            || (d == deployment
+                                && c == claim
+                                && u64_contains(epochs@.subrange(0, i as int), e))
+                    ),
             decreases epochs@.len() - i,
         {
+            let ghost before_succ = self.succeeded@;
             let epoch = epochs[i];
             if !contains_given_up(&self.succeeded, deployment, claim, epoch) {
                 self.succeeded.push((deployment, claim, epoch));
             }
             i += 1;
+            proof {
+                assert forall|d: DeploymentId, c: u64, e: EpochId|
+                    given_up_contains(self.succeeded@, d, c, e) <==> (
+                        given_up_contains(old(self).succeeded@, d, c, e)
+                            || (d == deployment
+                                && c == claim
+                                && u64_contains(epochs@.subrange(0, i as int), e))
+                    ) by {
+                    if given_up_contains(self.succeeded@, d, c, e) {
+                        let k = choose|k: int|
+                            0 <= k < self.succeeded@.len()
+                                && (#[trigger] self.succeeded@[k]) == (d, c, e);
+                        if k < before_succ.len() {
+                            assert(before_succ[k] == (d, c, e));
+                            if u64_contains(epochs@.subrange(0, (i - 1) as int), e) {
+                                let m = choose|m: int|
+                                    0 <= m < i - 1
+                                        && (#[trigger] epochs@.subrange(0, (i - 1) as int)[m]) == e;
+                                assert(epochs@.subrange(0, i as int)[m] == e);
+                            }
+                        } else {
+                            assert((d, c, e) == (deployment, claim, epoch));
+                            assert(epochs@.subrange(0, i as int)[(i - 1) as int] == epoch);
+                        }
+                    }
+                    if given_up_contains(old(self).succeeded@, d, c, e) {
+                        let k = choose|k: int|
+                            0 <= k < before_succ.len() && (#[trigger] before_succ[k]) == (d, c, e);
+                        assert(self.succeeded@[k] == (d, c, e));
+                    } else if d == deployment
+                        && c == claim
+                        && u64_contains(epochs@.subrange(0, i as int), e)
+                    {
+                        let m = choose|m: int|
+                            0 <= m < i && (#[trigger] epochs@.subrange(0, i as int)[m]) == e;
+                        if m < (i - 1) as int {
+                            assert(epochs@.subrange(0, (i - 1) as int)[m] == e);
+                            assert(given_up_contains(before_succ, d, c, e));
+                            let k = choose|k: int|
+                                0 <= k < before_succ.len()
+                                    && (#[trigger] before_succ[k]) == (d, c, e);
+                            assert(self.succeeded@[k] == (d, c, e));
+                        } else {
+                            assert(e == epoch);
+                            if given_up_contains(before_succ, d, c, e) {
+                                let k = choose|k: int|
+                                    0 <= k < before_succ.len()
+                                        && (#[trigger] before_succ[k]) == (d, c, e);
+                                assert(self.succeeded@[k] == (d, c, e));
+                            } else {
+                                assert(self.succeeded@[before_succ.len() as int] == (d, c, e));
+                            }
+                        }
+                    }
+                };
+            }
+        }
+        proof {
+            assert(epochs@.subrange(0, epochs@.len() as int) =~= epochs@);
         }
     }
 
@@ -1423,6 +2380,12 @@ impl CreditBook {
             old(self).wf(),
         ensures
             final(self).wf(),
+            final(self).credits@ == old(self).credits@,
+            final(self).outputs.view() == old(self).outputs.view(),
+            forall|d: DeploymentId, c: u64, e: EpochId|
+                final(self).spec_is_given_up(d, c, e) <==> (
+                    old(self).spec_is_given_up(d, c, e) && !(d == deployment && e == epoch)
+                ),
     {
         self.given_up = retain_not_epoch(&self.given_up, deployment, epoch);
         self.succeeded = retain_not_epoch(&self.succeeded, deployment, epoch);
@@ -1438,6 +2401,10 @@ fn retain_not_epoch(
         given_up_unique(entries@),
     ensures
         given_up_unique(kept@),
+        forall|d: DeploymentId, c: u64, e: EpochId|
+            given_up_contains(kept@, d, c, e) <==> (
+                given_up_contains(entries@, d, c, e) && !(d == deployment && e == epoch)
+            ),
 {
     let mut kept: Vec<GivenUp> = Vec::new();
     let len = entries.len();
@@ -1449,6 +2416,11 @@ fn retain_not_epoch(
             given_up_unique(entries@),
             given_up_unique(kept@),
             forall|k: int| 0 <= k < kept@.len() ==> exists|m: int| 0 <= m < i && (#[trigger] kept@[k]) == entries@[m],
+            forall|d: DeploymentId, c: u64, e: EpochId|
+                given_up_contains(kept@, d, c, e) <==> (
+                    given_up_contains(entries@.subrange(0, i as int), d, c, e)
+                        && !(d == deployment && e == epoch)
+                ),
         decreases len - i,
     {
         let entry = entries[i];
@@ -1478,9 +2450,78 @@ fn retain_not_epoch(
                         assert(0 <= i < i + 1 && kept@[k] == entries@[i as int]);
                     }
                 };
+                assert forall|d: DeploymentId, c: u64, e: EpochId|
+                    given_up_contains(kept@, d, c, e) <==> (
+                        given_up_contains(entries@.subrange(0, (i + 1) as int), d, c, e)
+                            && !(d == deployment && e == epoch)
+                    ) by {
+                    if given_up_contains(kept@, d, c, e) {
+                        let k = choose|k: int|
+                            0 <= k < kept@.len() && kept@[k] == (d, c, e);
+                        if k < old_kept.len() {
+                            assert(old_kept[k] == (d, c, e));
+                            assert(given_up_contains(old_kept, d, c, e));
+                            assert(given_up_contains(entries@.subrange(0, i as int), d, c, e));
+                            let m = choose|m: int|
+                                0 <= m < i
+                                    && (#[trigger] entries@.subrange(0, i as int)[m])
+                                        == (d, c, e);
+                            assert(entries@.subrange(0, (i + 1) as int)[m] == (d, c, e));
+                        } else {
+                            assert(entries@.subrange(0, (i + 1) as int)[i as int] == (d, c, e));
+                        }
+                    }
+                    if given_up_contains(entries@.subrange(0, (i + 1) as int), d, c, e)
+                        && !(d == deployment && e == epoch)
+                    {
+                        let m = choose|m: int|
+                            0 <= m < i + 1
+                                && (#[trigger] entries@.subrange(0, (i + 1) as int)[m])
+                                    == (d, c, e);
+                        if m < i as int {
+                            assert(entries@.subrange(0, i as int)[m] == (d, c, e));
+                            assert(given_up_contains(entries@.subrange(0, i as int), d, c, e));
+                            assert(given_up_contains(old_kept, d, c, e));
+                            let k = choose|k: int|
+                                0 <= k < old_kept.len() && old_kept[k] == (d, c, e);
+                            assert(kept@[k] == (d, c, e));
+                        } else {
+                            assert(kept@[old_kept.len() as int] == (d, c, e));
+                        }
+                    }
+                };
+            }
+        } else {
+            proof {
+                assert forall|d: DeploymentId, c: u64, e: EpochId|
+                    given_up_contains(kept@, d, c, e) <==> (
+                        given_up_contains(entries@.subrange(0, (i + 1) as int), d, c, e)
+                            && !(d == deployment && e == epoch)
+                    ) by {
+                    if given_up_contains(kept@, d, c, e) {
+                        let m = choose|m: int|
+                            0 <= m < i
+                                && (#[trigger] entries@.subrange(0, i as int)[m])
+                                    == (d, c, e);
+                        assert(entries@.subrange(0, (i + 1) as int)[m] == (d, c, e));
+                    }
+                    if given_up_contains(entries@.subrange(0, (i + 1) as int), d, c, e)
+                        && !(d == deployment && e == epoch)
+                    {
+                        let m = choose|m: int|
+                            0 <= m < i + 1
+                                && (#[trigger] entries@.subrange(0, (i + 1) as int)[m])
+                                    == (d, c, e);
+                        assert(m < i as int);
+                        assert(entries@.subrange(0, i as int)[m] == (d, c, e));
+                    }
+                };
             }
         }
         i += 1;
+    }
+    proof {
+        assert(entries@.subrange(0, len as int) =~= entries@);
     }
     kept
 }
@@ -1499,8 +2540,132 @@ impl Machine for CreditBook {
         self.wf()
     }
 
-    open spec fn spec_step(_pre: Self, post: Self, _input: Self::Input) -> bool {
-        post.wf()
+    open spec fn spec_step(pre: Self, post: Self, input: Self::Input) -> bool {
+        &&& pre.wf()
+        &&& post.wf()
+        &&& match input {
+            CreditInput::Open {
+                gpu,
+                deployment,
+                source,
+                targets,
+                state,
+            } => {
+                &&& forall|d: DeploymentId, c: u64, e: EpochId|
+                    post.spec_is_given_up(d, c, e) <==> pre.spec_is_given_up(d, c, e)
+                &&& post.spec_outputs() == pre.spec_outputs()
+                &&& forall|p: Handover|
+                    #[trigger] post.spec_has_handover(p) <==> (
+                        pre.spec_has_handover(p)
+                            || (p.gpu == gpu
+                                && p.deployment == deployment
+                                && p.source == source
+                                && p.claim == state.claim
+                                && p.target != source
+                                && u64_contains(targets@, p.target)
+                                && pre.spec_is_pair_active(p, state))
+                    )
+            }
+            CreditInput::GiveUp {
+                deployment,
+                epochs,
+                gpus,
+                state,
+            } => {
+                &&& post.spec_outputs().len() > pre.spec_outputs().len()
+                &&& if exists|i: int|
+                    0 <= i < epochs@.len()
+                        && (!u64_contains(state.epochs@, epochs@[i])
+                            || u64_contains(state.published@, epochs@[i]))
+                {
+                    (forall|p: Handover| post.spec_credit(p) == pre.spec_credit(p))
+                        && (forall|d: DeploymentId, c: u64, e: EpochId|
+                            post.spec_is_given_up(d, c, e) <==> pre.spec_is_given_up(d, c, e))
+                        && match post.spec_outputs().last() {
+                            CreditOutput::GiveUpRefused { .. } => true,
+                            _ => false,
+                        }
+                } else {
+                    (forall|d: DeploymentId, c: u64, e: EpochId|
+                        post.spec_is_given_up(d, c, e) <==> (
+                            pre.spec_is_given_up(d, c, e)
+                                || (d == deployment && c == state.claim && u64_contains(epochs@, e))
+                        ))
+                        && (forall|p: Handover|
+                            #[trigger] post.spec_has_handover(p)
+                                ==> !(p.deployment == deployment && u64_contains(epochs@, p.target)))
+                        && (forall|g: LocationId, src: EpochId, tgt: EpochId|
+                            (loc_contains(gpus@, g)
+                                && u64_contains(epochs@, src)
+                                && u64_contains(state.published@, tgt)
+                                && src != tgt
+                                && post.spec_is_pair_active(
+                                    Handover {
+                                        gpu: g,
+                                        deployment,
+                                        source: src,
+                                        target: tgt,
+                                        claim: state.claim,
+                                    },
+                                    state,
+                                )) ==> post.spec_has_handover(Handover {
+                                gpu: g,
+                                deployment,
+                                source: src,
+                                target: tgt,
+                                claim: state.claim,
+                            }))
+                        && match post.spec_outputs().last() {
+                            CreditOutput::GivenUp { deployment: d, .. } => d == deployment,
+                            _ => false,
+                        }
+                }
+            }
+            CreditInput::Settle {
+                gpu,
+                deployment,
+                state,
+                ..
+            } => {
+                &&& forall|d: DeploymentId, c: u64, e: EpochId|
+                    post.spec_is_given_up(d, c, e) <==> pre.spec_is_given_up(d, c, e)
+                &&& forall|p: Handover|
+                    (p.gpu != gpu || p.deployment != deployment)
+                        ==> post.spec_credit(p) == pre.spec_credit(p)
+                &&& forall|p: Handover|
+                    (p.gpu == gpu && p.deployment == deployment) ==> (
+                        #[trigger] post.spec_has_handover(p) <==> (
+                            pre.spec_has_handover(p) && match state {
+                                Some(s) => pre.spec_is_pair_active(p, s),
+                                None => false,
+                            }
+                        )
+                    )
+            }
+            CreditInput::NoteSucceeded {
+                deployment,
+                claim,
+                epochs,
+            } => {
+                &&& forall|p: Handover| post.spec_credit(p) == pre.spec_credit(p)
+                &&& forall|d: DeploymentId, c: u64, e: EpochId|
+                    post.spec_is_given_up(d, c, e) <==> pre.spec_is_given_up(d, c, e)
+                &&& post.spec_outputs() == pre.spec_outputs()
+                &&& forall|d: DeploymentId, c: u64, e: EpochId|
+                    post.spec_is_succeeded(d, c, e) <==> (
+                        pre.spec_is_succeeded(d, c, e)
+                            || (d == deployment && c == claim && u64_contains(epochs@, e))
+                    )
+            }
+            CreditInput::EpochRetired { deployment, epoch } => {
+                &&& forall|p: Handover| post.spec_credit(p) == pre.spec_credit(p)
+                &&& post.spec_outputs() == pre.spec_outputs()
+                &&& forall|d: DeploymentId, c: u64, e: EpochId|
+                    post.spec_is_given_up(d, c, e) <==> (
+                        pre.spec_is_given_up(d, c, e) && !(d == deployment && e == epoch)
+                    )
+            }
+        }
     }
 
     fn take(&mut self, input: CreditInput) {

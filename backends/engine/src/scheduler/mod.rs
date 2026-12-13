@@ -149,6 +149,9 @@ pub enum Message {
     /// From the executor: the requests a group's workers applied to its device block tables,
     /// each with the group's stamp, and the stamped `Finish` of each copy they ran.
     Submit(Vec<runtime::Request>),
+    /// From the executor: worker forward observations completed outside a batch result (for
+    /// example host-tier copy stream time drained when a copy completion stamp lands).
+    Observed(proto::report::ForwardStats),
     /// From the executor: a job of a worker group outside a batch, a `map` or a `stamp`, failed.
     /// The group's device block tables lack what the scheduler counts on, so it fails at once.
     Failed(Error),
@@ -423,6 +426,7 @@ impl Message {
             Self::Consumed(..) => "Consumed",
             Self::Output(..) => "Output",
             Self::Submit(..) => "Submit",
+            Self::Observed(..) => "Observed",
             Self::Failed(..) => "Failed",
             Self::Pause(..) => "Pause",
             Self::Halt(..) => "Halt",
@@ -1172,6 +1176,7 @@ impl Scheduler {
                 spans::applied(id, started);
             }
             Message::Submit(requests) => self.pair.stamped(requests),
+            Message::Observed(forward) => self.count_forward_stats(&forward),
             Message::Failed(error) => self.fail(error),
             Message::Pause(reply) => {
                 self.control.take(ControlInput::Pause);

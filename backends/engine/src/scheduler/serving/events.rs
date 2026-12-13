@@ -202,7 +202,9 @@ impl Scheduler {
                             }
                             MediaCallOutcome::NotMedia => {}
                         }
-                        self.count_speculation(&batch, row, call);
+                        if batch.shape.mode.is_progress() {
+                            self.count_speculation(&batch, row, call);
+                        }
                         if let Some(entry) = self.requests.get_mut(id) {
                             if entry.input.sampling.generated_logprobs_requested() {
                                 entry.delivery.scores =
@@ -1232,6 +1234,191 @@ mod tests {
                 Some(Event::Error { message }) if message.contains("without producing a media artifact")
             ),
             "expected descriptive Event::Error terminal, got {terminal:?}"
+        );
+    }
+
+    /// Regression test: multi-token ingest (`prefill`) batches and single-token decode batches
+    /// completing through `Scheduler::update` must never pollute `spec_verify_*` counters; only
+    /// device-progress verification rows carrying drafts after their first input token count.
+    #[test]
+    fn update_counts_speculation_only_for_progress_verification_rows() {
+        use std::sync::atomic::Ordering;
+
+        use proto::report::live;
+        use service::AtomicPage;
+
+        let (mut sched, _pool, _submitted, _out_rx) = make_scheduler();
+        let page = Arc::new(AtomicPage::create(live::SLOTS).unwrap());
+        let reader = AtomicPage::open(&page.descriptor().unwrap(), live::SLOTS).unwrap();
+        sched.set_live_page(Arc::clone(&page));
+
+        let make_batch = |id: u64,
+                          function: &'static str,
+                          mode: StepMode,
+                          row_tokens: &[usize]|
+         -> ScheduleOutput {
+            let mut query_offsets = Vec::with_capacity(row_tokens.len() + 1);
+            query_offsets.push(0);
+            let mut calls = Vec::with_capacity(row_tokens.len());
+            let mut requests = Vec::with_capacity(row_tokens.len());
+            let mut total = 0usize;
+            for (idx, &len) in row_tokens.iter().enumerate() {
+                total += len;
+                query_offsets.push(total as i32);
+                calls.push(crate::batch::Row {
+                    slot: idx as u32,
+                    function: Cow::Borrowed(function),
+                    cache_group: 0,
+                    rows: idx as u32..(idx + 1) as u32,
+                });
+                requests.push(proto::request::RequestId((idx + 1) as u64));
+            }
+            ScheduleOutput {
+                id: BatchId(id),
+                group: GroupId(0),
+                function: Cow::Borrowed(function),
+                kernels: 1,
+                schedule: 1,
+                revision: 1,
+                copy_budget: 0,
+                shape: Shape {
+                    function: Cow::Borrowed(function),
+                    mode,
+                    rows: row_tokens.len() as u32,
+                    tokens: total as u32,
+                    extent: BatchExtent::None,
+                },
+                requests,
+                columns: Columns {
+                    rows: crate::batch::Rows {
+                        calls,
+                        query_offsets,
+                        ..crate::batch::Rows::default()
+                    },
+                    input_ids: (0..total as i32).collect(),
+                    ..Columns::default()
+                },
+                media: Vec::new(),
+                new_slots: Vec::new(),
+            }
+        };
+        let ok_call = |tokens: Vec<u32>| CallOutput {
+            status: CallStatus::Ok,
+            error_code: None,
+            error_message: None,
+            committed: tokens.len() as u32,
+            tokens,
+            token_logprobs: Vec::new(),
+            prompt_logprobs: Vec::new(),
+            media_output: None,
+        };
+        let run_batch = |sched: &mut Scheduler, batch: ScheduleOutput, calls: Vec<CallOutput>| {
+            let positions: Vec<usize> = (0..batch.requests.len()).collect();
+            sched.groups[0].in_flight += 1;
+            sched
+                .exec
+                .batches
+                .insert(batch.id, ((0, batch.id.0 as usize), positions));
+            sched.update(
+                batch,
+                Ok(BatchOutput {
+                    calls,
+                    timing: TimingCounters::default(),
+                    forward_stats: None,
+                }),
+            );
+        };
+
+        // 1. Multi-token chunked prefill write (no token committed) and final prefill (18 prompt
+        //    tokens, 1 token committed) must NOT increment any speculation counter.
+        run_batch(
+            &mut sched,
+            make_batch(1, "prefill", StepMode::PREFILL_WRITE, &[16]),
+            vec![ok_call(Vec::new())],
+        );
+        run_batch(
+            &mut sched,
+            make_batch(2, "prefill", StepMode::PREFILL_GREEDY, &[18]),
+            vec![ok_call(vec![42])],
+        );
+        run_batch(
+            &mut sched,
+            make_batch(3, "prefill", StepMode::PREFILL_OUTPUT, &[12]),
+            vec![ok_call(vec![43])],
+        );
+        run_batch(
+            &mut sched,
+            make_batch(4, "prefill", StepMode::PREFILL_SCORED, &[10]),
+            vec![ok_call(vec![44])],
+        );
+
+        // 2. Plain 1-token decode rows must NOT increment any speculation counter.
+        run_batch(
+            &mut sched,
+            make_batch(5, "decode", StepMode::DECODE_GREEDY, &[1, 1]),
+            vec![ok_call(vec![50]), ok_call(vec![51])],
+        );
+        run_batch(
+            &mut sched,
+            make_batch(6, "decode", StepMode::DECODE_SAMPLED, &[1]),
+            vec![ok_call(vec![52])],
+        );
+
+        assert!(
+            sched.obs.stats.worker_forward_stats.is_none(),
+            "prefill and plain decode batches must not create spec_verify forward stats"
+        );
+        assert_eq!(reader.load(live::SPEC_VERIFY_ROWS, Ordering::Acquire), 0);
+        assert_eq!(
+            reader.load(live::SPEC_VERIFY_DRAFT_TOKENS, Ordering::Acquire),
+            0
+        );
+        assert_eq!(
+            reader.load(live::SPEC_VERIFY_ACCEPTED_TOKENS, Ordering::Acquire),
+            0
+        );
+        assert_eq!(
+            reader.load(live::SPEC_VERIFY_COMMITTED_TOKENS, Ordering::Acquire),
+            0
+        );
+
+        // 3. Mixed progress verify batch: row 0 is a plain 1-token decode (0 drafts), row 1
+        //    verifies 4 drafts (5 tokens) with 3 accepted + 1 bonus = 4 committed.
+        run_batch(
+            &mut sched,
+            make_batch(7, "verify", StepMode::DECODE_GREEDY, &[1, 5]),
+            vec![ok_call(vec![60]), ok_call(vec![61, 62, 63, 64])],
+        );
+        // 4. Sampled verification batch with 3 drafts (4 tokens), 1 accepted + 1 bonus = 2 committed.
+        run_batch(
+            &mut sched,
+            make_batch(8, "verify", StepMode::DECODE_SAMPLED, &[4]),
+            vec![ok_call(vec![70, 71])],
+        );
+
+        let fwd = sched
+            .obs
+            .stats
+            .worker_forward_stats
+            .as_ref()
+            .expect("verify batches must populate worker_forward_stats");
+        assert_eq!(fwd.spec_verify_rows, 2);
+        assert_eq!(fwd.spec_verify_draft_tokens, 7);
+        assert_eq!(fwd.spec_verify_accepted_tokens, 4);
+        assert_eq!(fwd.spec_verify_rejected_tokens, 3);
+        assert_eq!(fwd.spec_verify_committed_tokens, 6);
+        assert_eq!(reader.load(live::SPEC_VERIFY_ROWS, Ordering::Acquire), 2);
+        assert_eq!(
+            reader.load(live::SPEC_VERIFY_DRAFT_TOKENS, Ordering::Acquire),
+            7
+        );
+        assert_eq!(
+            reader.load(live::SPEC_VERIFY_ACCEPTED_TOKENS, Ordering::Acquire),
+            4
+        );
+        assert_eq!(
+            reader.load(live::SPEC_VERIFY_COMMITTED_TOKENS, Ordering::Acquire),
+            6
         );
     }
 }

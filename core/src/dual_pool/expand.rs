@@ -120,6 +120,19 @@ pub fn rw_headroom_units(rw_reserve_units: u32, quantum_units: u32) -> (u: u32)
     lookahead_watermark_units(rw_reserve_units, quantum_units)
 }
 
+/// High-water threshold (in segments) above which `kv_rw` retains surplus segments beyond its
+/// held units, its step reserve headroom, and a two-quantum hysteresis band so `RwToRo` and
+/// `RoToRw` shifts never overlap across integer-unit rounding boundaries.
+pub open spec fn spec_rw_high_units(
+    rw_held_units: u32,
+    rw_reserve_units: u32,
+    quantum_units: u32,
+) -> int {
+    (rw_held_units as int)
+        + (spec_rw_headroom_units(rw_reserve_units, quantum_units) as int)
+        + 2 * (quantum_units as int)
+}
+
 /// Active in-flight expansion emitted by [`DualExpandPolicy`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExpandFlight {
@@ -575,6 +588,73 @@ impl DualExpandPolicy {
                     && !p.ro_bounded
                     && !p.rw_quota_exhausted
                     && p.rw_mapped < p.pool_ceiling_units
+            }
+            None => false,
+        }
+    }
+
+    /// Spec counterpart of [`Self::should_defer_ro_eviction`].
+    pub open spec fn spec_should_defer_ro_eviction(
+        &self,
+        ro_arena: u32,
+        rw_held_units: u32,
+        rw_reserve_units: u32,
+    ) -> bool {
+        exists|i: int| 0 <= i < self.spec_pairs().len() && {
+            let p = #[trigger] self.spec_pairs()[i];
+            &&& p.ro_arena == ro_arena
+            &&& !p.ro_bounded
+            &&& !p.rw_donor_pinned
+            &&& (self.spec_draining()
+                || p.ro_sessions > 1
+                || p.rw_sessions > 1
+                || p.rw_resizing
+                || p.ro_resizing)
+            &&& (p.rw_mapped as int)
+                >= spec_rw_high_units(rw_held_units, rw_reserve_units, p.quantum_units)
+        }
+    }
+
+    /// Whether an immutable dual-arena (`ro_arena`) should defer in-place LRU eviction rather than
+    /// recycling cold cached blocks when `RwToRo` expansion is only temporarily suppressed by a
+    /// coexisting session (`ro_sessions > 1` or `rw_sessions > 1`), an active non-bounded drain,
+    /// or a transient resize, while `kv_rw` still retains surplus segments above
+    /// [`spec_rw_high_units`] and is not pinned or bounded.
+    ///
+    /// Unified-memory law: newly committed blocks stay parked in `kv_rw` (zero spin via verified
+    /// publish backpressure) instead of evicting shared prefix blocks from `kv_ro` during a brief
+    /// epoch handover; the instant `rw_mapped < rw_high`, this returns `false` and `kv_ro`
+    /// recycles cold unheld blocks normally.
+    pub fn should_defer_ro_eviction(
+        &self,
+        ro_arena: u32,
+        rw_held_units: u32,
+        rw_reserve_units: u32,
+    ) -> (defer: bool)
+        requires
+            self.inv(),
+        ensures
+            defer == self.spec_should_defer_ro_eviction(ro_arena, rw_held_units, rw_reserve_units),
+    {
+        match self.find_pair(ro_arena) {
+            Some(i) => {
+                let p = self.pairs[i];
+                if p.ro_arena != ro_arena || p.ro_bounded || p.rw_donor_pinned {
+                    return false;
+                }
+                let temporary_hold = self.draining
+                    || p.ro_sessions > 1
+                    || p.rw_sessions > 1
+                    || p.rw_resizing
+                    || p.ro_resizing;
+                if !temporary_hold {
+                    return false;
+                }
+                let headroom = rw_headroom_units(rw_reserve_units, p.quantum_units);
+                let rw_keep: u64 =
+                    (rw_held_units as u64) + (headroom as u64) + (p.quantum_units as u64);
+                let rw_high: u64 = rw_keep + (p.quantum_units as u64);
+                (p.rw_mapped as u64) >= rw_high
             }
             None => false,
         }
@@ -2395,5 +2475,62 @@ mod tests {
                 rule: ExpandRule::SharedSession,
             }]
         );
+    }
+
+    #[test]
+    fn should_defer_ro_eviction_protects_shared_ro_while_rw_has_surplus_and_resumes_when_tight() {
+        let mut pol = DualExpandPolicy::new();
+        pol.take(ExpandInput::RegisterPair {
+            rw_arena: 0,
+            ro_arena: 1,
+            rw_mapped: 7,
+            ro_mapped: 5,
+            pool_units: 12,
+            pool_ceiling_units: 12,
+            quantum_units: 1,
+        });
+        assert!(drain(&mut pol).is_empty());
+
+        // Single-session steady state (`ro_sessions == 1`, not draining): never defer.
+        assert!(!pol.should_defer_ro_eviction(1, 1, 1));
+
+        // Coexisting epoch (`ro_sessions == 2`) with `rw_mapped = 7 >= rw_high = 1 + 1 + 2 = 4`:
+        // defer LRU eviction in `kv_ro` so newly committed blocks park in surplus `kv_rw`.
+        pol.take(ExpandInput::SetSessions {
+            arena: 1,
+            sessions: 2,
+            version: 1,
+        });
+        assert!(pol.should_defer_ro_eviction(1, 1, 1));
+        assert!(pol.should_defer_ro_eviction(1, 4, 1));
+
+        // Once `kv_rw` fills past `rw_high` (`rw_held = 5`, `rw_high = 8 > 7`), stop deferring so
+        // `kv_ro` recycles cold unheld blocks and prevents `kv_rw` starvation.
+        assert!(!pol.should_defer_ro_eviction(1, 5, 1));
+
+        // Active shrinking bound on `kv_ro` or pinned `kv_rw` donor overrides deferral.
+        pol.take(ExpandInput::SetBounded {
+            arena: 1,
+            bounded: true,
+        });
+        assert!(!pol.should_defer_ro_eviction(1, 1, 1));
+        pol.take(ExpandInput::SetBounded {
+            arena: 1,
+            bounded: false,
+        });
+        assert!(pol.should_defer_ro_eviction(1, 1, 1));
+
+        // Peer closes (`ro_sessions == 1`): deferral ends so `RwToRo` can expand immediately.
+        pol.take(ExpandInput::SetSessions {
+            arena: 1,
+            sessions: 1,
+            version: 2,
+        });
+        assert!(!pol.should_defer_ro_eviction(1, 1, 1));
+
+        // Lending/shrinking drain with surplus `kv_rw` also avoids evicting shared `kv_ro`.
+        pol.take(ExpandInput::SetDraining { draining: true });
+        assert!(pol.should_defer_ro_eviction(1, 1, 1));
+        assert!(!pol.should_defer_ro_eviction(1, 5, 1));
     }
 }

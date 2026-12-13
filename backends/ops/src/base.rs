@@ -1398,6 +1398,38 @@ const ENDS: usize = 16;
 ///
 /// Dropping the last group over a communicator leaks the communicator, as dropping a
 /// [`Communicator`] does: its owner destroys it in an orderly end with [`Group::destroy`].
+/// `!Send` / `!Sync` RAII access to a [`Group`]'s [`Communicator`] bound to a specific [`Stream`].
+///
+/// When `stream` is actively capturing, acquires `driver_gate::try_enter_capture_nccl` (`GATE`
+/// Side B, rank 4) **before** locking `Group::communicator`, and drops the communicator lock
+/// strictly before releasing `GATE` (preserving the acyclic `CapturePlan (2) < DriverGate (4) <
+/// Group::communicator` order shared with `GroupMode::Eager`). This makes concurrent host access
+/// to the same `ncclComm_t` between background `Group::beside()` capture and foreground
+/// `StepExecution::GraphLaunch` (`GroupMode::GraphSubmit`, `GATE` Side A) impossible.
+///
+/// ```compile_fail,E0277
+/// fn require_send<T: Send>() {}
+/// require_send::<ops::CommunicatorGuard<'static>>();
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn require_sync<T: Sync>() {}
+/// require_sync::<ops::CommunicatorGuard<'static>>();
+/// ```
+pub struct CommunicatorGuard<'a> {
+    // Declared before `_capture_gate` so the mutex releases before `GATE Side B` exits.
+    guard: MutexGuard<'a, Communicator>,
+    _capture_gate: Option<platform::driver_gate::DriverOpGuard>,
+}
+
+impl std::ops::Deref for CommunicatorGuard<'_> {
+    type Target = Communicator;
+
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
 pub struct Group {
     communicator: Arc<Mutex<Communicator>>,
     /// The stream a started collective runs on, beside the forward's own, so a module's compute
@@ -1413,6 +1445,10 @@ pub struct Group {
     /// Where the group's ranks in this process meet before each collective launch outside a
     /// capture ([`Group::with_meet`]); `None` for a group with no other rank in this process.
     meet: Option<Arc<Meeting>>,
+    /// Whether this group was created via [`Group::beside`] for background stream capture.
+    /// A beside group carries no host meeting, cannot destroy/abort the shared communicator, and
+    /// refuses non-capturing NCCL launches.
+    beside: bool,
 }
 
 impl Group {
@@ -1449,6 +1485,7 @@ impl Group {
                 .collect(),
             end_nodes: Mutex::new(vec![None; ENDS]),
             meet: None,
+            beside: false,
         }
     }
 
@@ -1494,7 +1531,7 @@ impl Group {
     ///
     /// [`Error::Platform`] when the side stream cannot be created on the communicator's device.
     pub fn beside(&self) -> Result<Self> {
-        let device = self.communicator().device();
+        let device = self.lock_communicator().device();
         // Preserve the parent group's hardware stream priority so serving capture keeps
         // `side_priority` while colocated sanitizer groups remain strictly at `least` priority.
         let priority = self.side.priority()?;
@@ -1509,12 +1546,19 @@ impl Group {
                 .collect(),
             end_nodes: Mutex::new(vec![None; ENDS]),
             meet: None,
+            beside: true,
         })
+    }
+
+    /// Whether this group was created via [`Group::beside`] for background stream capture.
+    #[must_use]
+    pub fn is_beside(&self) -> bool {
+        self.beside
     }
 
     /// This rank's index in the communicator and the communicator's member count.
     pub(crate) fn place(&self) -> (u64, u64) {
-        let communicator = self.communicator();
+        let communicator = self.lock_communicator();
 
         // NCCL reports both as non-negative `int`s.
         (
@@ -1523,27 +1567,97 @@ impl Group {
         )
     }
 
-    /// The communicator, for one call: the collectives of this module, and the point-to-point
-    /// operations a runner issues on its own stream. A panic while it was held leaves nothing
-    /// half-issued that this type could repair, so a poisoned lock gives the communicator as it
-    /// stands.
-    pub fn communicator(&self) -> MutexGuard<'_, Communicator> {
+    /// This rank's index in the communicator.
+    #[must_use]
+    pub fn rank(&self) -> i32 {
+        self.lock_communicator().rank()
+    }
+
+    /// Total member count of the communicator.
+    #[must_use]
+    pub fn size(&self) -> i32 {
+        self.lock_communicator().size()
+    }
+
+    /// The communicator's shared symmetric heap, if NVSwitch multicast was initialized.
+    #[must_use]
+    pub fn symmetric(&self) -> Option<platform::nccl::SymmetricHeap> {
+        self.lock_communicator().symmetric()
+    }
+
+    fn lock_communicator(&self) -> MutexGuard<'_, Communicator> {
         self.communicator
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Acquires stream-gated access to this group's [`Communicator`] for issuing NCCL operations on
+    /// `stream`.
+    ///
+    /// - When `stream` is actively capturing (`CaptureStatus::Active`), acquires
+    ///   [`platform::driver_gate::try_enter_capture_nccl`] (`GATE` Side B) **before** locking the
+    ///   communicator mutex, strictly serializing background NCCL graph capture against foreground
+    ///   `GroupMode::GraphSubmit` (`StepExecution::GraphLaunch`) and solo `GraphExec::launch`.
+    /// - When `stream` is not capturing (`CaptureStatus::None`), refuses calls on a [`Group::beside`]
+    ///   group (which carries no host [`Meeting`] and is restricted exclusively to stream capture).
+    /// - Refuses calls on an invalidated capturing stream.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Platform`] if reading capture status fails; [`Error::Collective`] if a capture
+    /// call runs outside an active `platform::Capture` scope, if a `beside` group attempts an
+    /// uncaptured NCCL call, or if `stream`'s capture is invalidated.
+    pub fn communicator_for(&self, stream: &Stream) -> Result<CommunicatorGuard<'_>> {
+        let capture_gate = match stream.capture_status()? {
+            CaptureStatus::Active => {
+                let gate = platform::driver_gate::try_enter_capture_nccl(
+                    "ops::Group::communicator_for",
+                )
+                .map_err(|err| Error::Collective {
+                    collective: "communicator_for",
+                    problem: format!(
+                        "NCCL capture on a capturing stream requires an active platform::Capture \
+                         scope ({err:?})"
+                    ),
+                })?;
+                Some(gate)
+            }
+            CaptureStatus::None => {
+                if self.beside {
+                    return Err(Error::Collective {
+                        collective: "communicator_for",
+                        problem: "a beside group cannot issue uncaptured NCCL collectives \
+                                  (no host meeting; capture streams only)"
+                            .to_owned(),
+                    });
+                }
+                None
+            }
+            CaptureStatus::Invalidated => {
+                return Err(Error::Collective {
+                    collective: "communicator_for",
+                    problem: "refused NCCL call on an invalidated capturing stream".to_owned(),
+                });
+            }
+        };
+        let guard = self.lock_communicator();
+        Ok(CommunicatorGuard {
+            guard,
+            _capture_gate: capture_gate,
+        })
     }
 
     /// Returns a non-owning, thread-safe [`platform::nccl::AbortHandle`] for this group's
     /// communicator so epoch shutdown can abort stuck collectives before joining worker threads
     /// without retaining an extra strong reference to [`Group`].
     pub fn abort_handle(&self) -> platform::nccl::AbortHandle {
-        self.communicator().abort_handle()
+        self.lock_communicator().abort_handle()
     }
 
     /// Whether this group's communicator has already been aborted via [`Self::abort`] or
     /// [`platform::nccl::AbortHandle::abort`].
     pub fn is_aborted(&self) -> bool {
-        self.communicator().is_aborted()
+        self.lock_communicator().is_aborted()
     }
 
     /// Destroys the group's communicator once its side stream completed
@@ -1565,6 +1679,12 @@ impl Group {
     /// which leaves the communicator to it; the side stream's or NCCL's failure, after which the
     /// communicator's remaining resources are leaked.
     pub fn destroy(self, background: &platform::Background) -> Result<()> {
+        if self.beside {
+            return Err(Error::Unsupported {
+                operation: "destroying a group's communicator",
+                reason: "a group beside another does not own communicator teardown".to_owned(),
+            });
+        }
         if !self.is_aborted() {
             self.side.synchronize()?;
         }
@@ -1592,6 +1712,12 @@ impl Group {
     /// [`Error::Unsupported`] while a group beside this one ([`Group::beside`]) is still held,
     /// or NCCL's abort failure.
     pub fn abort(self, background: &platform::Background) -> Result<()> {
+        if self.beside {
+            return Err(Error::Unsupported {
+                operation: "aborting a group's communicator",
+                reason: "a group beside another does not own communicator teardown".to_owned(),
+            });
+        }
         let communicator =
             Arc::into_inner(self.communicator).ok_or_else(|| Error::Unsupported {
                 operation: "aborting a group's communicator",
@@ -1612,6 +1738,12 @@ impl Group {
     /// [`Error::Unsupported`] while a group beside this one ([`Group::beside`]) is still held,
     /// or NCCL's abort failure.
     pub fn abort_deferred(self, reclaim: &platform::Reclaim) -> Result<()> {
+        if self.beside {
+            return Err(Error::Unsupported {
+                operation: "aborting a group's communicator",
+                reason: "a group beside another does not own communicator teardown".to_owned(),
+            });
+        }
         let communicator =
             Arc::into_inner(self.communicator).ok_or_else(|| Error::Unsupported {
                 operation: "aborting a group's communicator",

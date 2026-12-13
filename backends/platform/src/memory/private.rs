@@ -913,7 +913,7 @@ pub fn request_reclaim(device: DeviceId, bytes: u64) -> Result<bool> {
 /// immediately instead of deadlocking.
 pub struct DeviceWindow {
     entry: Arc<DeviceEntry>,
-    _rank_guard: crate::driver_gate::GateGuard,
+    _rank_guard: crate::driver_gate::DeviceWindowGuard,
 }
 
 impl Drop for DeviceWindow {

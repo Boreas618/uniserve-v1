@@ -1079,11 +1079,14 @@ fn a_segment_created_within_its_length_maps_that_many_bytes_and_again_at_another
             .map(drop)
         }
         .unwrap();
-        stream.synchronize().unwrap();
+        let fence = platform::StreamFence::synchronize_stream(background, &stream).unwrap();
         assert_eq!(read(&host), [3; 8]);
 
         // Released and created again at three granularities, whose last bytes the device reaches.
-        segmented.release_segment(background, 1).unwrap();
+        segmented
+            .release_segment(background, &fence, 1)
+            .unwrap()
+            .into_detached();
         assert!(!segmented.is_mapped(1));
         segmented
             .create_segment_within(background, 1, 3 * granularity)
@@ -1097,9 +1100,12 @@ fn a_segment_created_within_its_length_maps_that_many_bytes_and_again_at_another
                 .map(drop)
                 .unwrap();
         }
-        stream.synchronize().unwrap();
+        let fence = platform::StreamFence::synchronize_stream(background, &stream).unwrap();
         assert_eq!(read(&host), [5; 8]);
-        segmented.release_segment(background, 1).unwrap();
+        segmented
+            .release_segment(background, &fence, 1)
+            .unwrap()
+            .into_detached();
     })
 }
 
@@ -1125,8 +1131,15 @@ fn a_pitched_fill_across_a_released_segment_is_refused() {
         let _descriptors: Vec<_> = (0..4)
             .map(|index| segmented.create_segment(background, index).unwrap())
             .collect();
-        segmented.release_segment(background, 1).unwrap();
-        segmented.release_segment(background, 3).unwrap();
+        let unexposed = platform::StreamFence::unexposed(DEVICE);
+        segmented
+            .release_segment(background, &unexposed, 1)
+            .unwrap()
+            .into_detached();
+        segmented
+            .release_segment(background, &unexposed, 3)
+            .unwrap()
+            .into_detached();
         let pitch = 2 * granularity;
         // SAFETY: each row lies inside a mapped segment.
         let spanning = unsafe {
@@ -1282,8 +1295,15 @@ fn a_pitched_copy_across_a_released_segment_is_refused() {
         let _descriptors: Vec<_> = (0..4)
             .map(|index| segmented.create_segment(background, index).unwrap())
             .collect();
-        segmented.release_segment(background, 1).unwrap();
-        segmented.release_segment(background, 3).unwrap();
+        let unexposed = platform::StreamFence::unexposed(DEVICE);
+        segmented
+            .release_segment(background, &unexposed, 1)
+            .unwrap()
+            .into_detached();
+        segmented
+            .release_segment(background, &unexposed, 3)
+            .unwrap()
+            .into_detached();
         let pitch = 2 * granularity;
         let width = granularity / 2;
         let target = DeviceAllocation::linear(background, DEVICE, 2 * width).unwrap();
@@ -1403,7 +1423,11 @@ fn a_created_segment_is_counted_as_created_until_it_is_released() {
         // What the process holds of its own leaves the created segment out.
         assert!(held - platform::created_bytes(DEVICE) < before + bytes as u64 / 2);
 
-        segmented.release_segment(background, 0).unwrap();
+        let unexposed = platform::StreamFence::unexposed(DEVICE);
+        segmented
+            .release_segment(background, &unexposed, 0)
+            .unwrap()
+            .into_detached();
         // `release` unmaps the segment at once and queues the creating handle for
         // the reclaimer; both `created_bytes` and NVML drop the storage once
         // `cuMemRelease` completes when the queue has been drained.
@@ -1542,7 +1566,7 @@ fn a_released_segment_is_mapped_again_at_its_address() {
             .map(drop)
             .unwrap()
         };
-        stream.synchronize().unwrap();
+        let fence = platform::StreamFence::synchronize_stream(background, &stream).unwrap();
         let bytes = read(&host);
         for index in 0..3 {
             assert!(
@@ -1554,8 +1578,14 @@ fn a_released_segment_is_mapped_again_at_its_address() {
 
         // The last segment leaves both mappings; a new one takes its place at
         // the same addresses, and the others keep their bytes.
-        segmented.release_segment(background, 2).unwrap();
-        other.release_segment(background, 2).unwrap();
+        segmented
+            .release_segment(background, &fence, 2)
+            .unwrap()
+            .into_detached();
+        other
+            .release_segment(background, &fence, 2)
+            .unwrap()
+            .into_detached();
         assert!(!segmented.is_mapped(2) && segmented.is_mapped(1));
         drop(descriptors);
         let _fresh = segmented.create_segment(background, 2).unwrap();
@@ -1649,10 +1679,13 @@ fn a_captured_graph_reads_remapped_storage_without_changing_shared_bytes() {
             .unwrap();
         let read_back = capture.end().unwrap().instantiate(background).unwrap();
         read_back.launch(&stream).unwrap();
-        stream.synchronize().unwrap();
+        let fence = platform::StreamFence::synchronize_stream(background, &stream).unwrap();
         assert_eq!(read(&host), vec![7; bytes]);
 
-        active.release_segments(background, &[0, 1]).unwrap();
+        active
+            .release_segments(background, &fence, &[0, 1])
+            .unwrap()
+            .into_detached();
         active
             .import_segments(background, &[(0, &descriptors[0]), (1, &descriptors[1])])
             .unwrap();

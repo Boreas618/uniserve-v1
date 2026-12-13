@@ -870,6 +870,7 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).topology.sessions == old(self).topology.sessions,
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
             final(self).store.cache == old(self).store.cache,
@@ -979,6 +980,7 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).topology.sessions == old(self).topology.sessions,
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
             final(self).store.cache == old(self).store.cache,
@@ -1101,6 +1103,7 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).topology.sessions == old(self).topology.sessions,
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
             final(self).store.cache == old(self).store.cache,
@@ -1423,6 +1426,7 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).topology.sessions == old(self).topology.sessions,
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
             final(self).store.cache == old(self).store.cache,
@@ -1566,6 +1570,7 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).topology.sessions == old(self).topology.sessions,
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
             final(self).store.cache == old(self).store.cache,
@@ -1942,6 +1947,7 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).topology.sessions == old(self).topology.sessions,
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
             final(self).store.cache == old(self).store.cache,
@@ -2740,6 +2746,54 @@ impl BufferPool {
                     == seq_sum(old(self).store.cache.vals_spec(), f_entry_host_refs(b))
             },
     {
+        self.reclaim_with(id, None);
+    }
+
+    /// Reclaims one reference to `id`, either releasing its pages or starting zero-copy page-table
+    /// repoint flights to `repoint_to` when this drops the final reference (`refs == 1`).
+    #[verifier::spinoff_prover]
+    pub(crate) fn reclaim_with(&mut self, id: BlockId, repoint_to: Option<Vec<crate::storage::Page>>)
+        requires
+            old(self).inv(),
+            held_at(old(self)._ghost_held@, id) >= 1,
+            held_at(old(self)._ghost_priv@, id) < held_at(old(self)._ghost_held@, id),
+            held_at(old(self)._ghost_commit@, id) < held_at(old(self)._ghost_held@, id),
+        ensures
+            forall|b: BlockId| #[trigger] device_copies_kept(old(self).store.cache.map_view(), final(self).store.cache.map_view(), b),
+            final(self).inv(),
+            held_eq(final(self)._ghost_held@, held_dec(old(self)._ghost_held@, id, 1)),
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
+            keeps_pending_commits(*old(self), *final(self)),
+            keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).handoffs.lends == old(self).handoffs.lends,
+            final(self).paging.placing == old(self).paging.placing,
+            blocks_runs_monotone_free(old(self).store.blocks@, final(self).store.blocks@),
+            reclaim_frame(*old(self), *final(self)),
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).handoffs.imported_sources.dom_spec().subset_of(old(self).handoffs.imported_sources.dom_spec()),
+            final(self).store.blocks@.len() == old(self).store.blocks@.len(),
+            forall|b: BlockId| #[trigger] held_at(final(self)._ghost_held@, b) >= 1 ==> {
+                &&& (b as int) < final(self).store.blocks@.len()
+                &&& final(self).store.blocks@[b as int].is_some()
+                &&& old(self).store.blocks@[b as int].is_some()
+                &&& final(self).store.blocks@[b as int].unwrap().valid == old(self).store.blocks@[b as int].unwrap().valid
+                &&& final(self).store.blocks@[b as int].unwrap().runs@ == old(self).store.blocks@[b as int].unwrap().runs@
+                &&& final(self).store.blocks@[b as int].unwrap().paged == old(self).store.blocks@[b as int].unwrap().paged
+                &&& seq_sum(final(self).store.cache.vals_spec(), f_entry_device_refs(b))
+                    == seq_sum(old(self).store.cache.vals_spec(), f_entry_device_refs(b))
+                &&& seq_sum(final(self).store.cache.vals_spec(), f_entry_host_refs(b))
+                    == seq_sum(old(self).store.cache.vals_spec(), f_entry_host_refs(b))
+            },
+    {
         proof {
             // The cache so far keeps every copy it had.
             lemma_kept_refl(self.store.cache.map_view());
@@ -2907,7 +2961,7 @@ impl BufferPool {
             }
         }
         // Last reference: its runs go back to their regions, its pages to their ledger.
-        self.reclaim_last(id);
+        self.reclaim_last_with(id, repoint_to);
         proof {
             assert forall|b: BlockId| held_at(self._ghost_held@, b) >= 1 implies
                 (b as int) < self.store.blocks@.len() && self.store.blocks@[b as int].is_some()
@@ -2918,8 +2972,9 @@ impl BufferPool {
     }
 
     /// Reclaims the final reference to live block `id` (`refs == 1`): clears its slot,
-    /// returns its runs to their regions (and closed regions to quota), and releases its pages.
-    fn reclaim_last(&mut self, id: BlockId)
+    /// returns its runs to their regions (and closed regions to quota), and either releases its
+    /// pages or starts zero-copy page-table repoint flights to `repoint_to`.
+    pub(crate) fn reclaim_last_with(&mut self, id: BlockId, repoint_to: Option<Vec<crate::storage::Page>>)
         requires
             old(self).inv(),
             held_at(old(self)._ghost_held@, id) >= 1,
@@ -3285,7 +3340,10 @@ impl BufferPool {
             }
             j = j + 1;
         }
-        self.release_pages(paged);
+        match repoint_to {
+            Some(dest) => self.repoint_pages(paged, dest),
+            None => self.release_pages(paged),
+        }
     }
 
     /// Takes block `id` out of the cache when it is a copy of a closed region whose only holder
@@ -3415,6 +3473,7 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).topology.sessions == old(self).topology.sessions,
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
             final(self).store.cache == old(self).store.cache,

@@ -336,6 +336,12 @@ impl EpochLoop {
         let mut engine = match started {
             Ok(engine) => engine,
             Err(error) => {
+                if error
+                    .downcast_ref::<crate::process::topology::start::StartupCleanupError>()
+                    .is_some()
+                {
+                    self.sticky_fault = true;
+                }
                 let reason = format!("{error:#}");
                 let fault =
                     lifecycle::fault(proto::process::FaultKind::Start, reason.clone(), None);

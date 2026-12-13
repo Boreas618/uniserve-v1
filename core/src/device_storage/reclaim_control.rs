@@ -253,9 +253,35 @@ fn check_failures_unique(xs: &Vec<(LocationId, ProcId, String)>) -> (res: bool)
     true
 }
 
+spec fn gpu_list_has(xs: Seq<LocationId>, gpu: LocationId) -> bool {
+    exists|i: int| 0 <= i < xs.len() && xs[i] == gpu
+}
+
+spec fn in_flight_has(
+    xs: Seq<(LocationId, DeploymentId, EpochId, u64)>,
+    gpu: LocationId,
+    dep: DeploymentId,
+    ep: EpochId,
+) -> bool {
+    exists|i: int|
+        0 <= i < xs.len() && (#[trigger] xs[i]).0 == gpu && xs[i].1 == dep && xs[i].2 == ep
+}
+
+spec fn deferred_has(xs: Seq<(LocationId, ProcId)>, gpu: LocationId, proc_id: ProcId) -> bool {
+    exists|i: int| 0 <= i < xs.len() && (#[trigger] xs[i]).0 == gpu && xs[i].1 == proc_id
+}
+
+spec fn failure_has(
+    xs: Seq<(LocationId, ProcId, String)>,
+    gpu: LocationId,
+    proc_id: ProcId,
+) -> bool {
+    exists|i: int| 0 <= i < xs.len() && (#[trigger] xs[i]).0 == gpu && xs[i].1 == proc_id
+}
+
 fn contains_gpu(xs: &Vec<LocationId>, gpu: LocationId) -> (res: bool)
     ensures
-        res == exists|i: int| 0 <= i < xs@.len() && xs@[i] == gpu,
+        res == gpu_list_has(xs@, gpu),
 {
     let mut i: usize = 0;
     while i < xs.len()
@@ -277,11 +303,32 @@ fn insert_gpu_unique(xs: &mut Vec<LocationId>, gpu: LocationId) -> (inserted: bo
         gpus_unique(old(xs)@),
     ensures
         gpus_unique(final(xs)@),
+        inserted <==> !gpu_list_has(old(xs)@, gpu),
+        forall|g: LocationId|
+            gpu_list_has(final(xs)@, g) <==> (gpu_list_has(old(xs)@, g) || g == gpu),
 {
     if contains_gpu(xs, gpu) {
         return false;
     }
+    let ghost prev = xs@;
     xs.push(gpu);
+    proof {
+        assert forall|g: LocationId|
+            gpu_list_has(xs@, g) <==> (gpu_list_has(prev, g) || g == gpu) by {
+            if gpu_list_has(xs@, g) {
+                let k = choose|k: int| 0 <= k < xs@.len() && xs@[k] == g;
+                if k < prev.len() {
+                    assert(prev[k] == g);
+                }
+            }
+            if gpu_list_has(prev, g) {
+                let k = choose|k: int| 0 <= k < prev.len() && prev[k] == g;
+                assert(xs@[k] == g);
+            } else if g == gpu {
+                assert(xs@[prev.len() as int] == g);
+            }
+        };
+    }
     true
 }
 
@@ -290,6 +337,8 @@ fn remove_gpu(xs: &mut Vec<LocationId>, gpu: LocationId)
         gpus_unique(old(xs)@),
     ensures
         gpus_unique(final(xs)@),
+        forall|g: LocationId|
+            gpu_list_has(final(xs)@, g) <==> (gpu_list_has(old(xs)@, g) && g != gpu),
 {
     let mut kept: Vec<LocationId> = Vec::new();
     let len = xs.len();
@@ -301,6 +350,9 @@ fn remove_gpu(xs: &mut Vec<LocationId>, gpu: LocationId)
             gpus_unique(xs@),
             gpus_unique(kept@),
             forall|k: int| 0 <= k < kept@.len() ==> exists|m: int| 0 <= m < i && (#[trigger] kept@[k]) == xs@[m],
+            forall|g: LocationId|
+                #[trigger] gpu_list_has(kept@, g) <==> (gpu_list_has(xs@.subrange(0, i as int), g)
+                    && g != gpu),
         decreases len - i,
     {
         let cur = xs[i];
@@ -328,9 +380,61 @@ fn remove_gpu(xs: &mut Vec<LocationId>, gpu: LocationId)
                         assert(0 <= i < i + 1 && kept@[k] == xs@[i as int]);
                     }
                 };
+                assert forall|g: LocationId|
+                    gpu_list_has(kept@, g) <==> (gpu_list_has(xs@.subrange(0, (i + 1) as int), g)
+                        && g != gpu) by {
+                    if gpu_list_has(kept@, g) {
+                        let k = choose|k: int| 0 <= k < kept@.len() && kept@[k] == g;
+                        if k < old_kept.len() {
+                            assert(old_kept[k] == g);
+                            assert(gpu_list_has(old_kept, g));
+                            let m = choose|m: int|
+                                0 <= m < i && (#[trigger] xs@.subrange(0, i as int)[m]) == g;
+                            assert(xs@.subrange(0, (i + 1) as int)[m] == g);
+                        } else {
+                            assert(xs@.subrange(0, (i + 1) as int)[i as int] == g);
+                        }
+                    }
+                    if gpu_list_has(xs@.subrange(0, (i + 1) as int), g) && g != gpu {
+                        let m = choose|m: int|
+                            0 <= m < i + 1
+                                && (#[trigger] xs@.subrange(0, (i + 1) as int)[m]) == g;
+                        if m < i as int {
+                            assert(xs@.subrange(0, i as int)[m] == g);
+                            assert(gpu_list_has(xs@.subrange(0, i as int), g));
+                            assert(gpu_list_has(old_kept, g));
+                            let k = choose|k: int| 0 <= k < old_kept.len() && old_kept[k] == g;
+                            assert(kept@[k] == g);
+                        } else {
+                            assert(kept@[old_kept.len() as int] == g);
+                        }
+                    }
+                };
+            }
+        } else {
+            proof {
+                assert forall|g: LocationId|
+                    gpu_list_has(kept@, g) <==> (gpu_list_has(xs@.subrange(0, (i + 1) as int), g)
+                        && g != gpu) by {
+                    if gpu_list_has(kept@, g) {
+                        let m = choose|m: int|
+                            0 <= m < i && (#[trigger] xs@.subrange(0, i as int)[m]) == g;
+                        assert(xs@.subrange(0, (i + 1) as int)[m] == g);
+                    }
+                    if gpu_list_has(xs@.subrange(0, (i + 1) as int), g) && g != gpu {
+                        let m = choose|m: int|
+                            0 <= m < i + 1
+                                && (#[trigger] xs@.subrange(0, (i + 1) as int)[m]) == g;
+                        assert(m < i as int);
+                        assert(xs@.subrange(0, i as int)[m] == g);
+                    }
+                };
             }
         }
         i += 1;
+    }
+    proof {
+        assert(xs@.subrange(0, len as int) =~= xs@);
     }
     *xs = kept;
 }
@@ -524,7 +628,7 @@ impl ReclaimControl {
     }
 
     /// Records or raises the in-flight byte demand for `(gpu, deployment, epoch)`.
-    pub(crate) fn note_in_flight(
+    fn note_in_flight(
         &mut self,
         gpu: LocationId,
         deployment: DeploymentId,
@@ -535,6 +639,11 @@ impl ReclaimControl {
             old(self).wf(),
         ensures
             final(self).wf(),
+            final(self).deferred_exhausted@ == old(self).deferred_exhausted@,
+            final(self).reclaim_failures@ == old(self).reclaim_failures@,
+            final(self).transfer_reclaim_in_flight@ == old(self).transfer_reclaim_in_flight@,
+            final(self).transfer_pinned_transient == old(self).transfer_pinned_transient,
+            final(self).freed_gpus@ == old(self).freed_gpus@,
     {
         if bytes == 0 {
             return;
@@ -566,7 +675,7 @@ impl ReclaimControl {
     }
 
     /// Clears the in-flight marker for `(gpu, deployment, epoch)`.
-    pub(crate) fn clear_in_flight(
+    fn clear_in_flight(
         &mut self,
         gpu: LocationId,
         deployment: DeploymentId,
@@ -576,6 +685,16 @@ impl ReclaimControl {
             old(self).wf(),
         ensures
             final(self).wf(),
+            forall|g: LocationId, d: DeploymentId, e: EpochId|
+                #[trigger] in_flight_has(final(self).in_flight_reclaim@, g, d, e) <==> (
+                    in_flight_has(old(self).in_flight_reclaim@, g, d, e)
+                        && !(g == gpu && d == deployment && e == epoch)
+                ),
+            final(self).deferred_exhausted@ == old(self).deferred_exhausted@,
+            final(self).reclaim_failures@ == old(self).reclaim_failures@,
+            final(self).transfer_reclaim_in_flight@ == old(self).transfer_reclaim_in_flight@,
+            final(self).transfer_pinned_transient == old(self).transfer_pinned_transient,
+            final(self).freed_gpus@ == old(self).freed_gpus@,
     {
         let mut kept: Vec<(LocationId, DeploymentId, EpochId, u64)> = Vec::new();
         let len = self.in_flight_reclaim.len();
@@ -589,6 +708,11 @@ impl ReclaimControl {
                 forall|k: int|
                     0 <= k < kept@.len() ==> exists|m: int|
                         0 <= m < i && (#[trigger] kept@[k]) == self.in_flight_reclaim@[m],
+                forall|g: LocationId, d: DeploymentId, e: EpochId|
+                    #[trigger] in_flight_has(kept@, g, d, e) <==> (
+                        in_flight_has(self.in_flight_reclaim@.subrange(0, i as int), g, d, e)
+                            && !(g == gpu && d == deployment && e == epoch)
+                    ),
             decreases len - i,
         {
             let cur = self.in_flight_reclaim[i];
@@ -624,19 +748,140 @@ impl ReclaimControl {
                             assert(0 <= i < i + 1 && kept@[k] == self.in_flight_reclaim@[i as int]);
                         }
                     };
+                    assert forall|g: LocationId, d: DeploymentId, e: EpochId|
+                        #[trigger] in_flight_has(kept@, g, d, e) <==> (
+                            in_flight_has(
+                                self.in_flight_reclaim@.subrange(0, (i + 1) as int),
+                                g,
+                                d,
+                                e,
+                            ) && !(g == gpu && d == deployment && e == epoch)
+                        ) by {
+                        if in_flight_has(kept@, g, d, e) {
+                            let k = choose|k: int|
+                                0 <= k < kept@.len() && (#[trigger] kept@[k]).0 == g
+                                    && kept@[k].1 == d && kept@[k].2 == e;
+                            if k < old_kept.len() {
+                                assert(old_kept[k].0 == g && old_kept[k].1 == d
+                                    && old_kept[k].2 == e);
+                                assert(in_flight_has(old_kept, g, d, e));
+                                assert(in_flight_has(
+                                    self.in_flight_reclaim@.subrange(0, i as int),
+                                    g,
+                                    d,
+                                    e,
+                                ));
+                                let m = choose|m: int|
+                                    0 <= m < i && (#[trigger] self.in_flight_reclaim@.subrange(
+                                        0,
+                                        i as int,
+                                    )[m]).0 == g && self.in_flight_reclaim@.subrange(0, i as int)[m].1
+                                        == d && self.in_flight_reclaim@.subrange(0, i as int)[m].2
+                                        == e;
+                                assert(self.in_flight_reclaim@.subrange(0, (i + 1) as int)[m].0
+                                    == g);
+                            } else {
+                                assert(self.in_flight_reclaim@.subrange(0, (i + 1) as int)[i as int].0
+                                    == g);
+                            }
+                        }
+                        if in_flight_has(
+                            self.in_flight_reclaim@.subrange(0, (i + 1) as int),
+                            g,
+                            d,
+                            e,
+                        ) && !(g == gpu && d == deployment && e == epoch)
+                        {
+                            let m = choose|m: int|
+                                0 <= m < i + 1
+                                    && (#[trigger] self.in_flight_reclaim@.subrange(
+                                        0,
+                                        (i + 1) as int,
+                                    )[m]).0 == g
+                                    && self.in_flight_reclaim@.subrange(0, (i + 1) as int)[m].1 == d
+                                    && self.in_flight_reclaim@.subrange(0, (i + 1) as int)[m].2
+                                        == e;
+                            if m < i as int {
+                                assert(self.in_flight_reclaim@.subrange(0, i as int)[m].0 == g);
+                                assert(in_flight_has(
+                                    self.in_flight_reclaim@.subrange(0, i as int),
+                                    g,
+                                    d,
+                                    e,
+                                ));
+                                assert(in_flight_has(old_kept, g, d, e));
+                                let k = choose|k: int|
+                                    0 <= k < old_kept.len() && (#[trigger] old_kept[k]).0 == g
+                                        && old_kept[k].1 == d && old_kept[k].2 == e;
+                                assert(kept@[k].0 == g && kept@[k].1 == d && kept@[k].2 == e);
+                            } else {
+                                assert(kept@[old_kept.len() as int].0 == g);
+                            }
+                        }
+                    };
+                }
+            } else {
+                proof {
+                    assert forall|g: LocationId, d: DeploymentId, e: EpochId|
+                        #[trigger] in_flight_has(kept@, g, d, e) <==> (
+                            in_flight_has(
+                                self.in_flight_reclaim@.subrange(0, (i + 1) as int),
+                                g,
+                                d,
+                                e,
+                            ) && !(g == gpu && d == deployment && e == epoch)
+                        ) by {
+                        if in_flight_has(kept@, g, d, e) {
+                            let m = choose|m: int|
+                                0 <= m < i && (#[trigger] self.in_flight_reclaim@.subrange(
+                                    0,
+                                    i as int,
+                                )[m]).0 == g && self.in_flight_reclaim@.subrange(0, i as int)[m].1
+                                    == d && self.in_flight_reclaim@.subrange(0, i as int)[m].2 == e;
+                            assert(self.in_flight_reclaim@.subrange(0, (i + 1) as int)[m].0 == g);
+                        }
+                        if in_flight_has(
+                            self.in_flight_reclaim@.subrange(0, (i + 1) as int),
+                            g,
+                            d,
+                            e,
+                        ) && !(g == gpu && d == deployment && e == epoch)
+                        {
+                            let m = choose|m: int|
+                                0 <= m < i + 1
+                                    && (#[trigger] self.in_flight_reclaim@.subrange(
+                                        0,
+                                        (i + 1) as int,
+                                    )[m]).0 == g
+                                    && self.in_flight_reclaim@.subrange(0, (i + 1) as int)[m].1 == d
+                                    && self.in_flight_reclaim@.subrange(0, (i + 1) as int)[m].2
+                                        == e;
+                            assert(m < i as int);
+                            assert(self.in_flight_reclaim@.subrange(0, i as int)[m].0 == g);
+                        }
+                    };
                 }
             }
             i += 1;
+        }
+        proof {
+            assert(self.in_flight_reclaim@.subrange(0, len as int) =~= self.in_flight_reclaim@);
         }
         self.in_flight_reclaim = kept;
     }
 
     /// Clears all in-flight markers for `(deployment, epoch)` across all GPUs.
-    pub(crate) fn clear_epoch_in_flight(&mut self, deployment: DeploymentId, epoch: EpochId)
+    fn clear_epoch_in_flight(&mut self, deployment: DeploymentId, epoch: EpochId)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
+            forall|g: LocationId| !in_flight_has(final(self).in_flight_reclaim@, g, deployment, epoch),
+            final(self).deferred_exhausted@ == old(self).deferred_exhausted@,
+            final(self).reclaim_failures@ == old(self).reclaim_failures@,
+            final(self).transfer_reclaim_in_flight@ == old(self).transfer_reclaim_in_flight@,
+            final(self).transfer_pinned_transient == old(self).transfer_pinned_transient,
+            final(self).freed_gpus@ == old(self).freed_gpus@,
     {
         let mut kept: Vec<(LocationId, DeploymentId, EpochId, u64)> = Vec::new();
         let len = self.in_flight_reclaim.len();
@@ -647,6 +892,8 @@ impl ReclaimControl {
                 len == self.in_flight_reclaim@.len(),
                 in_flight_wf(self.in_flight_reclaim@),
                 in_flight_wf(kept@),
+                forall|k: int|
+                    0 <= k < kept@.len() ==> (kept@[k].1 != deployment || kept@[k].2 != epoch),
                 forall|k: int|
                     0 <= k < kept@.len() ==> exists|m: int|
                         0 <= m < i && (#[trigger] kept@[k]) == self.in_flight_reclaim@[m],
@@ -701,11 +948,17 @@ impl ReclaimControl {
     // -----------------------------------------------------------------------
 
     /// Defers an `exhausted: true` report from `proc_id` on `gpu` (deduplicated).
-    pub(crate) fn defer_exhausted(&mut self, gpu: LocationId, proc_id: ProcId)
+    fn defer_exhausted(&mut self, gpu: LocationId, proc_id: ProcId)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
+            deferred_has(final(self).deferred_exhausted@, gpu, proc_id),
+            final(self).in_flight_reclaim@ == old(self).in_flight_reclaim@,
+            final(self).reclaim_failures@ == old(self).reclaim_failures@,
+            final(self).transfer_reclaim_in_flight@ == old(self).transfer_reclaim_in_flight@,
+            final(self).transfer_pinned_transient == old(self).transfer_pinned_transient,
+            final(self).freed_gpus@ == old(self).freed_gpus@,
     {
         let mut i: usize = 0;
         while i < self.deferred_exhausted.len()
@@ -721,19 +974,39 @@ impl ReclaimControl {
         {
             let cur = self.deferred_exhausted[i];
             if cur.0 == gpu && cur.1 == proc_id {
+                proof {
+                    assert(self.deferred_exhausted@[i as int].0 == gpu
+                        && self.deferred_exhausted@[i as int].1 == proc_id);
+                }
                 return;
             }
             i += 1;
         }
+        let ghost prev_len = self.deferred_exhausted@.len();
         self.deferred_exhausted.push((gpu, proc_id));
+        proof {
+            assert(self.deferred_exhausted@[prev_len as int].0 == gpu
+                && self.deferred_exhausted@[prev_len as int].1 == proc_id);
+        }
     }
 
     /// Removes a deferred exhausted report for `(gpu, proc_id)`.
-    pub(crate) fn clear_deferred_head(&mut self, gpu: LocationId, proc_id: ProcId)
+    fn clear_deferred_head(&mut self, gpu: LocationId, proc_id: ProcId)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
+            !deferred_has(final(self).deferred_exhausted@, gpu, proc_id),
+            forall|g: LocationId, p: ProcId|
+                (g != gpu || p != proc_id) ==> (
+                    deferred_has(final(self).deferred_exhausted@, g, p)
+                        ==> deferred_has(old(self).deferred_exhausted@, g, p)
+                ),
+            final(self).in_flight_reclaim@ == old(self).in_flight_reclaim@,
+            final(self).reclaim_failures@ == old(self).reclaim_failures@,
+            final(self).transfer_reclaim_in_flight@ == old(self).transfer_reclaim_in_flight@,
+            final(self).transfer_pinned_transient == old(self).transfer_pinned_transient,
+            final(self).freed_gpus@ == old(self).freed_gpus@,
     {
         let mut kept: Vec<(LocationId, ProcId)> = Vec::new();
         let len = self.deferred_exhausted.len();
@@ -744,6 +1017,7 @@ impl ReclaimControl {
                 len == self.deferred_exhausted@.len(),
                 pairs_unique(self.deferred_exhausted@),
                 pairs_unique(kept@),
+                forall|k: int| 0 <= k < kept@.len() ==> !(kept@[k].0 == gpu && kept@[k].1 == proc_id),
                 forall|k: int|
                     0 <= k < kept@.len() ==> exists|m: int|
                         0 <= m < i && (#[trigger] kept@[k]) == self.deferred_exhausted@[m],
@@ -790,11 +1064,17 @@ impl ReclaimControl {
     }
 
     /// Removes and returns all deferred exhausted `proc_id`s on `gpu` in FIFO order.
-    pub(crate) fn take_deferred_on(&mut self, gpu: LocationId) -> (res: Vec<ProcId>)
+    fn take_deferred_on(&mut self, gpu: LocationId) -> (res: Vec<ProcId>)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
+            forall|p: ProcId| !deferred_has(final(self).deferred_exhausted@, gpu, p),
+            final(self).in_flight_reclaim@ == old(self).in_flight_reclaim@,
+            final(self).reclaim_failures@ == old(self).reclaim_failures@,
+            final(self).transfer_reclaim_in_flight@ == old(self).transfer_reclaim_in_flight@,
+            final(self).transfer_pinned_transient == old(self).transfer_pinned_transient,
+            final(self).freed_gpus@ == old(self).freed_gpus@,
     {
         let mut taken: Vec<ProcId> = Vec::new();
         let mut kept: Vec<(LocationId, ProcId)> = Vec::new();
@@ -806,6 +1086,7 @@ impl ReclaimControl {
                 len == self.deferred_exhausted@.len(),
                 pairs_unique(self.deferred_exhausted@),
                 pairs_unique(kept@),
+                forall|k: int| 0 <= k < kept@.len() ==> kept@[k].0 != gpu,
                 forall|k: int|
                     0 <= k < kept@.len() ==> exists|m: int|
                         0 <= m < i && (#[trigger] kept@[k]) == self.deferred_exhausted@[m],
@@ -908,11 +1189,17 @@ impl ReclaimControl {
     // -----------------------------------------------------------------------
 
     /// Records or replaces the last failed reclaim cause for `(gpu, proc_id)`.
-    pub(crate) fn record_failure(&mut self, gpu: LocationId, proc_id: ProcId, reason: String)
+    fn record_failure(&mut self, gpu: LocationId, proc_id: ProcId, reason: String)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
+            failure_has(final(self).reclaim_failures@, gpu, proc_id),
+            final(self).in_flight_reclaim@ == old(self).in_flight_reclaim@,
+            final(self).deferred_exhausted@ == old(self).deferred_exhausted@,
+            final(self).transfer_reclaim_in_flight@ == old(self).transfer_reclaim_in_flight@,
+            final(self).transfer_pinned_transient == old(self).transfer_pinned_transient,
+            final(self).freed_gpus@ == old(self).freed_gpus@,
     {
         let len = self.reclaim_failures.len();
         let mut i: usize = 0;
@@ -930,19 +1217,34 @@ impl ReclaimControl {
         {
             if self.reclaim_failures[i].0 == gpu && self.reclaim_failures[i].1 == proc_id {
                 self.reclaim_failures.set(i, (gpu, proc_id, reason));
+                proof {
+                    assert(self.reclaim_failures@[i as int].0 == gpu
+                        && self.reclaim_failures@[i as int].1 == proc_id);
+                }
                 return;
             }
             i += 1;
         }
+        let ghost prev_len = self.reclaim_failures@.len();
         self.reclaim_failures.push((gpu, proc_id, reason));
+        proof {
+            assert(self.reclaim_failures@[prev_len as int].0 == gpu
+                && self.reclaim_failures@[prev_len as int].1 == proc_id);
+        }
     }
 
     /// Clears the last failed reclaim cause for `(gpu, proc_id)`.
-    pub(crate) fn clear_failure(&mut self, gpu: LocationId, proc_id: ProcId)
+    fn clear_failure(&mut self, gpu: LocationId, proc_id: ProcId)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
+            !failure_has(final(self).reclaim_failures@, gpu, proc_id),
+            final(self).in_flight_reclaim@ == old(self).in_flight_reclaim@,
+            final(self).deferred_exhausted@ == old(self).deferred_exhausted@,
+            final(self).transfer_reclaim_in_flight@ == old(self).transfer_reclaim_in_flight@,
+            final(self).transfer_pinned_transient == old(self).transfer_pinned_transient,
+            final(self).freed_gpus@ == old(self).freed_gpus@,
     {
         let mut kept: Vec<(LocationId, ProcId, String)> = Vec::new();
         let len = self.reclaim_failures.len();
@@ -953,6 +1255,7 @@ impl ReclaimControl {
                 len == self.reclaim_failures@.len(),
                 failures_unique(self.reclaim_failures@),
                 failures_unique(kept@),
+                forall|k: int| 0 <= k < kept@.len() ==> !(kept@[k].0 == gpu && kept@[k].1 == proc_id),
                 forall|k: int|
                     0 <= k < kept@.len() ==> exists|m: int|
                         0 <= m < i
@@ -1021,11 +1324,17 @@ impl ReclaimControl {
     // -----------------------------------------------------------------------
 
     /// Removes all deferred-exhausted and failure-cause records owned by disconnected `proc_id`.
-    pub(crate) fn remove_proc(&mut self, proc_id: ProcId)
+    fn remove_proc(&mut self, proc_id: ProcId)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
+            forall|g: LocationId| !deferred_has(final(self).deferred_exhausted@, g, proc_id),
+            forall|g: LocationId| !failure_has(final(self).reclaim_failures@, g, proc_id),
+            final(self).in_flight_reclaim@ == old(self).in_flight_reclaim@,
+            final(self).transfer_reclaim_in_flight@ == old(self).transfer_reclaim_in_flight@,
+            final(self).transfer_pinned_transient == old(self).transfer_pinned_transient,
+            final(self).freed_gpus@ == old(self).freed_gpus@,
     {
         let mut kept_def: Vec<(LocationId, ProcId)> = Vec::new();
         let dlen = self.deferred_exhausted.len();
@@ -1036,6 +1345,7 @@ impl ReclaimControl {
                 dlen == self.deferred_exhausted@.len(),
                 pairs_unique(self.deferred_exhausted@),
                 pairs_unique(kept_def@),
+                forall|k: int| 0 <= k < kept_def@.len() ==> kept_def@[k].1 != proc_id,
                 forall|k: int|
                     0 <= k < kept_def@.len() ==> exists|m: int|
                         0 <= m < di && (#[trigger] kept_def@[k]) == self.deferred_exhausted@[m],
@@ -1091,6 +1401,7 @@ impl ReclaimControl {
                 flen == self.reclaim_failures@.len(),
                 failures_unique(self.reclaim_failures@),
                 failures_unique(kept_fail@),
+                forall|k: int| 0 <= k < kept_fail@.len() ==> kept_fail@[k].1 != proc_id,
                 forall|k: int|
                     0 <= k < kept_fail@.len() ==> exists|m: int|
                         0 <= m < fi
@@ -1156,7 +1467,7 @@ impl ReclaimControl {
 
     /// Arms a Transfer Server context release on `gpu`. Returns `true` iff a fresh
     /// `SendTransferReclaim` output should be emitted.
-    pub(crate) fn arm_transfer_reclaim(
+    fn arm_transfer_reclaim(
         &mut self,
         gpu: LocationId,
         bytes: u64,
@@ -1166,6 +1477,21 @@ impl ReclaimControl {
             old(self).wf(),
         ensures
             final(self).wf(),
+            final(self).in_flight_reclaim@ == old(self).in_flight_reclaim@,
+            final(self).deferred_exhausted@ == old(self).deferred_exhausted@,
+            final(self).reclaim_failures@ == old(self).reclaim_failures@,
+            final(self).transfer_pinned_transient == old(self).transfer_pinned_transient,
+            final(self).freed_gpus@ == old(self).freed_gpus@,
+            emit <==> (bytes > 0 && context_bytes_nonzero
+                && !gpu_list_has(old(self).transfer_reclaim_in_flight@, gpu)),
+            forall|g: LocationId|
+                #[trigger] gpu_list_has(final(self).transfer_reclaim_in_flight@, g) <==> if bytes == 0 {
+                    gpu_list_has(old(self).transfer_reclaim_in_flight@, g)
+                } else if !context_bytes_nonzero {
+                    gpu_list_has(old(self).transfer_reclaim_in_flight@, g) && g != gpu
+                } else {
+                    gpu_list_has(old(self).transfer_reclaim_in_flight@, g) || g == gpu
+                },
     {
         if bytes == 0 {
             return false;
@@ -1179,7 +1505,7 @@ impl ReclaimControl {
 
     /// Requests a Transfer Server context release on `gpu` when `releasable`. Returns `true` iff
     /// a fresh `SendTransferReclaim` output should be emitted.
-    pub(crate) fn request_transfer_reclaim(
+    fn request_transfer_reclaim(
         &mut self,
         gpu: LocationId,
         bytes: u64,
@@ -1190,6 +1516,25 @@ impl ReclaimControl {
             old(self).wf(),
         ensures
             final(self).wf(),
+            final(self).in_flight_reclaim@ == old(self).in_flight_reclaim@,
+            final(self).deferred_exhausted@ == old(self).deferred_exhausted@,
+            final(self).reclaim_failures@ == old(self).reclaim_failures@,
+            final(self).transfer_pinned_transient == old(self).transfer_pinned_transient,
+            final(self).freed_gpus@ == old(self).freed_gpus@,
+            emit <==> (bytes > 0 && releasable
+                && !gpu_list_has(old(self).transfer_reclaim_in_flight@, gpu)),
+            forall|g: LocationId|
+                #[trigger] gpu_list_has(final(self).transfer_reclaim_in_flight@, g) <==> if bytes == 0 {
+                    gpu_list_has(old(self).transfer_reclaim_in_flight@, g)
+                } else if !releasable {
+                    if !context_bytes_nonzero {
+                        gpu_list_has(old(self).transfer_reclaim_in_flight@, g) && g != gpu
+                    } else {
+                        gpu_list_has(old(self).transfer_reclaim_in_flight@, g)
+                    }
+                } else {
+                    gpu_list_has(old(self).transfer_reclaim_in_flight@, g) || g == gpu
+                },
     {
         if bytes == 0 {
             return false;
@@ -1203,29 +1548,50 @@ impl ReclaimControl {
         insert_gpu_unique(&mut self.transfer_reclaim_in_flight, gpu)
     }
 
-    pub(crate) fn clear_transfer_reclaim(&mut self, gpu: LocationId)
+    fn clear_transfer_reclaim(&mut self, gpu: LocationId)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
+            forall|g: LocationId|
+                #[trigger] gpu_list_has(final(self).transfer_reclaim_in_flight@, g) <==> (
+                    gpu_list_has(old(self).transfer_reclaim_in_flight@, g) && g != gpu
+                ),
+            final(self).in_flight_reclaim@ == old(self).in_flight_reclaim@,
+            final(self).deferred_exhausted@ == old(self).deferred_exhausted@,
+            final(self).reclaim_failures@ == old(self).reclaim_failures@,
+            final(self).transfer_pinned_transient == old(self).transfer_pinned_transient,
+            final(self).freed_gpus@ == old(self).freed_gpus@,
     {
         remove_gpu(&mut self.transfer_reclaim_in_flight, gpu);
     }
 
-    pub(crate) fn set_transfer_pinned_transient(&mut self, gpu: Option<LocationId>)
+    fn set_transfer_pinned_transient(&mut self, gpu: Option<LocationId>)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
+            final(self).transfer_pinned_transient == gpu,
+            final(self).in_flight_reclaim@ == old(self).in_flight_reclaim@,
+            final(self).deferred_exhausted@ == old(self).deferred_exhausted@,
+            final(self).reclaim_failures@ == old(self).reclaim_failures@,
+            final(self).transfer_reclaim_in_flight@ == old(self).transfer_reclaim_in_flight@,
+            final(self).freed_gpus@ == old(self).freed_gpus@,
     {
         self.transfer_pinned_transient = gpu;
     }
 
-    pub(crate) fn on_transfer_server_gone(&mut self)
+    fn on_transfer_server_gone(&mut self)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
+            final(self).transfer_reclaim_in_flight@.len() == 0,
+            final(self).transfer_pinned_transient.is_none(),
+            final(self).in_flight_reclaim@ == old(self).in_flight_reclaim@,
+            final(self).deferred_exhausted@ == old(self).deferred_exhausted@,
+            final(self).reclaim_failures@ == old(self).reclaim_failures@,
+            final(self).freed_gpus@ == old(self).freed_gpus@,
     {
         self.transfer_reclaim_in_flight = Vec::new();
         self.transfer_pinned_transient = None;
@@ -1247,29 +1613,54 @@ impl ReclaimControl {
     // Freed GPU tracking
     // -----------------------------------------------------------------------
 
-    pub(crate) fn note_freed_gpu(&mut self, gpu: LocationId)
+    fn note_freed_gpu(&mut self, gpu: LocationId)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
+            forall|g: LocationId|
+                #[trigger] gpu_list_has(final(self).freed_gpus@, g) <==> (
+                    gpu_list_has(old(self).freed_gpus@, g) || g == gpu
+                ),
+            final(self).in_flight_reclaim@ == old(self).in_flight_reclaim@,
+            final(self).deferred_exhausted@ == old(self).deferred_exhausted@,
+            final(self).reclaim_failures@ == old(self).reclaim_failures@,
+            final(self).transfer_reclaim_in_flight@ == old(self).transfer_reclaim_in_flight@,
+            final(self).transfer_pinned_transient == old(self).transfer_pinned_transient,
     {
         let _ = insert_gpu_unique(&mut self.freed_gpus, gpu);
     }
 
-    pub(crate) fn clear_freed_gpu(&mut self, gpu: LocationId)
+    fn clear_freed_gpu(&mut self, gpu: LocationId)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
+            forall|g: LocationId|
+                #[trigger] gpu_list_has(final(self).freed_gpus@, g) <==> (
+                    gpu_list_has(old(self).freed_gpus@, g) && g != gpu
+                ),
+            final(self).in_flight_reclaim@ == old(self).in_flight_reclaim@,
+            final(self).deferred_exhausted@ == old(self).deferred_exhausted@,
+            final(self).reclaim_failures@ == old(self).reclaim_failures@,
+            final(self).transfer_reclaim_in_flight@ == old(self).transfer_reclaim_in_flight@,
+            final(self).transfer_pinned_transient == old(self).transfer_pinned_transient,
     {
         remove_gpu(&mut self.freed_gpus, gpu);
     }
 
-    pub(crate) fn drain_freed_gpus(&mut self) -> (res: Vec<LocationId>)
+    fn drain_freed_gpus(&mut self) -> (res: Vec<LocationId>)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
+            res@ == old(self).freed_gpus@,
+            final(self).freed_gpus@.len() == 0,
+            final(self).in_flight_reclaim@ == old(self).in_flight_reclaim@,
+            final(self).deferred_exhausted@ == old(self).deferred_exhausted@,
+            final(self).reclaim_failures@ == old(self).reclaim_failures@,
+            final(self).transfer_reclaim_in_flight@ == old(self).transfer_reclaim_in_flight@,
+            final(self).transfer_pinned_transient == old(self).transfer_pinned_transient,
     {
         let drained = copy_vec(&self.freed_gpus);
         self.freed_gpus = Vec::new();
@@ -1410,6 +1801,43 @@ impl ReclaimCoordinator {
     /// Structural invariant preserved across every [`Machine::take`] step.
     pub closed spec fn wf(&self) -> bool {
         self.queue.wf() && self.control.wf() && self.outputs.wf()
+    }
+
+    pub closed spec fn spec_queue(&self) -> ReclaimQueue {
+        self.queue
+    }
+
+    pub closed spec fn spec_has_in_flight(
+        &self,
+        gpu: LocationId,
+        dep: DeploymentId,
+        ep: EpochId,
+    ) -> bool {
+        in_flight_has(self.control.in_flight_reclaim@, gpu, dep, ep)
+    }
+
+    pub closed spec fn spec_has_deferred(&self, gpu: LocationId, proc_id: ProcId) -> bool {
+        deferred_has(self.control.deferred_exhausted@, gpu, proc_id)
+    }
+
+    pub closed spec fn spec_has_failure(&self, gpu: LocationId, proc_id: ProcId) -> bool {
+        failure_has(self.control.reclaim_failures@, gpu, proc_id)
+    }
+
+    pub closed spec fn spec_transfer_in_flight(&self, gpu: LocationId) -> bool {
+        gpu_list_has(self.control.transfer_reclaim_in_flight@, gpu)
+    }
+
+    pub closed spec fn spec_transfer_pinned(&self) -> Option<LocationId> {
+        self.control.transfer_pinned_transient
+    }
+
+    pub closed spec fn spec_has_freed_gpu(&self, gpu: LocationId) -> bool {
+        gpu_list_has(self.control.freed_gpus@, gpu)
+    }
+
+    pub closed spec fn spec_outputs(&self) -> Seq<ReclaimEvent> {
+        self.outputs.view()
     }
 
     /// Creates an empty [`ReclaimCoordinator`].
@@ -1609,12 +2037,50 @@ impl ReclaimCoordinator {
             old(self).wf(),
         ensures
             final(self).wf(),
+            final(self).queue.spec_same_state(old(self).queue),
+            final(self).queue.spec_output_len() == 0,
+            final(self).control.reclaim_failures@ == old(self).control.reclaim_failures@,
+            final(self).control.transfer_reclaim_in_flight@
+                == old(self).control.transfer_reclaim_in_flight@,
+            final(self).control.transfer_pinned_transient
+                == old(self).control.transfer_pinned_transient,
+            final(self).control.freed_gpus@ == old(self).control.freed_gpus@,
+            forall|g: LocationId, p: ProcId|
+                deferred_has(final(self).control.deferred_exhausted@, g, p)
+                    ==> deferred_has(old(self).control.deferred_exhausted@, g, p),
+            final(self).outputs.view().len() >= old(self).outputs.view().len(),
     {
-        while let Some(out) = self.queue.pop_output()
+        proof {
+            self.queue.lemma_same_state_refl();
+        }
+        loop
             invariant
                 self.wf(),
+                self.queue.spec_same_state(old(self).queue),
+                self.control.reclaim_failures@ == old(self).control.reclaim_failures@,
+                self.control.transfer_reclaim_in_flight@
+                    == old(self).control.transfer_reclaim_in_flight@,
+                self.control.transfer_pinned_transient
+                    == old(self).control.transfer_pinned_transient,
+                self.control.freed_gpus@ == old(self).control.freed_gpus@,
+                forall|g: LocationId, p: ProcId|
+                    deferred_has(self.control.deferred_exhausted@, g, p)
+                        ==> deferred_has(old(self).control.deferred_exhausted@, g, p),
+                self.outputs.view().len() >= old(self).outputs.view().len(),
+            ensures
+                self.queue.spec_output_len() == 0,
             decreases self.queue.spec_output_len(),
         {
+            let ghost before_pop = self.queue;
+            let Some(out) = self.queue.pop_output() else {
+                proof {
+                    ReclaimQueue::lemma_same_state_trans(self.queue, before_pop, old(self).queue);
+                }
+                break;
+            };
+            proof {
+                ReclaimQueue::lemma_same_state_trans(self.queue, before_pop, old(self).queue);
+            }
             match out {
                 ReclaimOutput::SendReclaim {
                     proc_id,
@@ -1644,6 +2110,20 @@ impl ReclaimCoordinator {
             old(self).wf(),
         ensures
             final(self).wf(),
+            final(self).queue == old(self).queue,
+            !deferred_has(final(self).control.deferred_exhausted@, gpu, proc_id),
+            forall|g: LocationId, p: ProcId|
+                deferred_has(final(self).control.deferred_exhausted@, g, p)
+                    ==> deferred_has(old(self).control.deferred_exhausted@, g, p),
+            clear_failure ==> !failure_has(final(self).control.reclaim_failures@, gpu, proc_id),
+            !clear_failure ==> final(self).control.reclaim_failures@
+                == old(self).control.reclaim_failures@,
+            final(self).control.transfer_reclaim_in_flight@
+                == old(self).control.transfer_reclaim_in_flight@,
+            final(self).control.transfer_pinned_transient
+                == old(self).control.transfer_pinned_transient,
+            final(self).control.freed_gpus@ == old(self).control.freed_gpus@,
+            final(self).outputs.view() == old(self).outputs.view(),
     {
         if clear_failure {
             self.control.clear_failure(gpu, proc_id);
@@ -1659,6 +2139,23 @@ impl ReclaimCoordinator {
             old(self).wf(),
         ensures
             final(self).wf(),
+            final(self).queue.spec_output_len() == 0,
+            exists|mid: ReclaimQueue|
+                ReclaimQueue::spec_step(old(self).queue, mid, input)
+                    && final(self).queue.spec_same_state(mid),
+            match input {
+                ReclaimInput::ProcGone { proc_id } => (forall|g: LocationId|
+                    !final(self).spec_has_deferred(g, proc_id)
+                        && !final(self).spec_has_failure(g, proc_id)),
+                ReclaimInput::TransferServerGone => (forall|g: LocationId|
+                    !final(self).spec_transfer_in_flight(g))
+                    && final(self).spec_transfer_pinned().is_none(),
+                ReclaimInput::Reclaimed { proc_id, gpu, .. } => {
+                    !final(self).spec_has_deferred(gpu, proc_id)
+                        && !final(self).spec_has_failure(gpu, proc_id)
+                }
+                _ => true,
+            },
     {
         match &input {
             ReclaimInput::EpochRetired { deployment, epoch } => {
@@ -1683,7 +2180,12 @@ impl ReclaimCoordinator {
             _ => {}
         }
         self.queue.take(input);
+        let ghost mid_q = self.queue;
         self.drain_queue_outputs();
+        proof {
+            assert(ReclaimQueue::spec_step(old(self).queue, mid_q, input)
+                && self.queue.spec_same_state(mid_q));
+        }
     }
 
     fn do_notify_shortfall(
@@ -1696,6 +2198,27 @@ impl ReclaimCoordinator {
             old(self).wf(),
         ensures
             final(self).wf(),
+            final(self).queue == old(self).queue,
+            final(self).control.reclaim_failures@ == old(self).control.reclaim_failures@,
+            final(self).control.transfer_reclaim_in_flight@
+                == old(self).control.transfer_reclaim_in_flight@,
+            final(self).control.transfer_pinned_transient
+                == old(self).control.transfer_pinned_transient,
+            final(self).control.freed_gpus@ == old(self).control.freed_gpus@,
+            final(self).spec_outputs().len() >= old(self).spec_outputs().len(),
+            final(self).spec_outputs().subrange(0, old(self).spec_outputs().len() as int)
+                == old(self).spec_outputs(),
+            bytes == 0 ==> (final(self).spec_outputs() == old(self).spec_outputs()
+                && final(self).control.in_flight_reclaim@ == old(self).control.in_flight_reclaim@),
+            forall|idx: int|
+                old(self).spec_outputs().len() <= idx < final(self).spec_outputs().len() ==> match #[trigger] final(self).spec_outputs()[idx] {
+                    ReclaimEvent::Queue(ReclaimOutput::SendReclaim {
+                        gpu: og,
+                        bytes: ob,
+                        ..
+                    }) => og == gpu && ob == bytes,
+                    _ => false,
+                },
     {
         if bytes == 0 {
             return;
@@ -1757,19 +2280,47 @@ impl ReclaimCoordinator {
             invariant
                 0 <= ni <= to_note@.len(),
                 self.wf(),
+                self.queue == old(self).queue,
+                self.control.reclaim_failures@ == old(self).control.reclaim_failures@,
+                self.control.transfer_reclaim_in_flight@
+                    == old(self).control.transfer_reclaim_in_flight@,
+                self.control.transfer_pinned_transient
+                    == old(self).control.transfer_pinned_transient,
+                self.control.freed_gpus@ == old(self).control.freed_gpus@,
+                self.outputs.view() == old(self).outputs.view(),
             decreases to_note@.len() - ni,
         {
             let (dep, ep) = to_note[ni];
             self.control.note_in_flight(gpu, dep, ep, bytes);
             ni += 1;
         }
+        let ghost out_before = old(self).outputs.view();
         let mut mi: usize = 0;
         while mi < to_emit.len()
             invariant
                 0 <= mi <= to_emit@.len(),
                 self.wf(),
+                self.queue == old(self).queue,
+                self.control.reclaim_failures@ == old(self).control.reclaim_failures@,
+                self.control.transfer_reclaim_in_flight@
+                    == old(self).control.transfer_reclaim_in_flight@,
+                self.control.transfer_pinned_transient
+                    == old(self).control.transfer_pinned_transient,
+                self.control.freed_gpus@ == old(self).control.freed_gpus@,
+                self.outputs.view().len() >= out_before.len(),
+                self.outputs.view().subrange(0, out_before.len() as int) == out_before,
+                forall|idx: int|
+                    out_before.len() <= idx < self.outputs.view().len() ==> match #[trigger] self.outputs.view()[idx] {
+                        ReclaimEvent::Queue(ReclaimOutput::SendReclaim {
+                            gpu: og,
+                            bytes: ob,
+                            ..
+                        }) => og == gpu && ob == bytes,
+                        _ => false,
+                    },
             decreases to_emit@.len() - mi,
         {
+            let ghost prev_out = self.outputs.view();
             let (pid, dep, ep) = to_emit[mi];
             self.control.clear_deferred_head(gpu, pid);
             self.outputs
@@ -1780,6 +2331,22 @@ impl ReclaimCoordinator {
                     epoch: ep,
                     bytes,
                 }));
+            proof {
+                assert(self.outputs.view().subrange(0, out_before.len() as int) =~= out_before);
+                assert forall|idx: int|
+                    out_before.len() <= idx < self.outputs.view().len() implies match #[trigger] self.outputs.view()[idx] {
+                        ReclaimEvent::Queue(ReclaimOutput::SendReclaim {
+                            gpu: og,
+                            bytes: ob,
+                            ..
+                        }) => og == gpu && ob == bytes,
+                        _ => false,
+                    } by {
+                    if idx < prev_out.len() {
+                        assert(self.outputs.view()[idx] == prev_out[idx]);
+                    }
+                };
+            }
             mi += 1;
         }
     }
@@ -1795,6 +2362,22 @@ impl ReclaimCoordinator {
             old(self).wf(),
         ensures
             final(self).wf(),
+            reason.is_some() ==> final(self).spec_has_failure(gpu, proc_id),
+            defer_exhausted ==> (final(self).spec_has_deferred(gpu, proc_id)
+                && final(self).queue == old(self).queue
+                && final(self).outputs.view() == old(self).outputs.view()),
+            !defer_exhausted ==> (!final(self).spec_has_deferred(gpu, proc_id)
+                && final(self).queue.spec_output_len() == 0
+                && exists|mid: ReclaimQueue|
+                    ReclaimQueue::spec_step(
+                        old(self).queue,
+                        mid,
+                        ReclaimInput::Reclaimed {
+                            proc_id,
+                            gpu,
+                            exhausted: true,
+                        },
+                    ) && final(self).queue.spec_same_state(mid)),
     {
         if let Some(cause) = reason {
             self.control.record_failure(gpu, proc_id, cause);
@@ -1808,7 +2391,19 @@ impl ReclaimCoordinator {
                 gpu,
                 exhausted: true,
             });
+            let ghost mid_q = self.queue;
             self.drain_queue_outputs();
+            proof {
+                assert(ReclaimQueue::spec_step(
+                    old(self).queue,
+                    mid_q,
+                    ReclaimInput::Reclaimed {
+                        proc_id,
+                        gpu,
+                        exhausted: true,
+                    },
+                ) && self.queue.spec_same_state(mid_q));
+            }
         }
     }
 
@@ -1817,6 +2412,7 @@ impl ReclaimCoordinator {
             old(self).wf(),
         ensures
             final(self).wf(),
+            forall|p: ProcId| !final(self).spec_has_deferred(gpu, p),
     {
         let heads = self.control.take_deferred_on(gpu);
         let mut hi: usize = 0;
@@ -1824,6 +2420,7 @@ impl ReclaimCoordinator {
             invariant
                 0 <= hi <= heads@.len(),
                 self.wf(),
+                forall|p: ProcId| !deferred_has(self.control.deferred_exhausted@, gpu, p),
             decreases heads@.len() - hi,
         {
             let pid = heads[hi];
@@ -1858,17 +2455,76 @@ impl ReclaimCoordinator {
             old(self).wf(),
         ensures
             final(self).wf(),
+            final(self).queue == old(self).queue,
+            forall|g: LocationId| !final(self).spec_has_freed_gpu(g),
+            final(self).spec_outputs().len()
+                == old(self).spec_outputs().len() + old(self).control.freed_gpus@.len(),
+            final(self).spec_outputs().subrange(0, old(self).spec_outputs().len() as int)
+                == old(self).spec_outputs(),
+            forall|g: LocationId|
+                old(self).spec_has_freed_gpu(g) <==> exists|idx: int|
+                    old(self).spec_outputs().len() <= idx < final(self).spec_outputs().len()
+                        && (#[trigger] final(self).spec_outputs()[idx])
+                            == (ReclaimEvent::FreedGpu { gpu: g }),
     {
+        let ghost out_before = old(self).outputs.view();
         let gpus = self.control.drain_freed_gpus();
         let mut i: usize = 0;
         while i < gpus.len()
             invariant
                 0 <= i <= gpus@.len(),
+                gpus@ == old(self).control.freed_gpus@,
                 self.wf(),
+                self.queue == old(self).queue,
+                self.control.freed_gpus@.len() == 0,
+                self.outputs.view().len() == out_before.len() + i,
+                self.outputs.view().subrange(0, out_before.len() as int) == out_before,
+                forall|k: int|
+                    0 <= k < i ==> (#[trigger] self.outputs.view()[out_before.len() + k])
+                        == (ReclaimEvent::FreedGpu { gpu: gpus@[k] }),
             decreases gpus@.len() - i,
         {
+            let ghost prev_out = self.outputs.view();
             self.outputs.push_back(ReclaimEvent::FreedGpu { gpu: gpus[i] });
+            proof {
+                assert(self.outputs.view().subrange(0, out_before.len() as int) =~= out_before);
+                assert forall|k: int|
+                    0 <= k < i + 1 implies (#[trigger] self.outputs.view()[out_before.len() + k])
+                        == (ReclaimEvent::FreedGpu { gpu: gpus@[k] }) by {
+                    if k < i as int {
+                        assert(self.outputs.view()[out_before.len() + k]
+                            == prev_out[out_before.len() + k]);
+                    }
+                };
+            }
             i += 1;
+        }
+        proof {
+            assert forall|g: LocationId|
+                old(self).spec_has_freed_gpu(g) <==> exists|idx: int|
+                    out_before.len() <= idx < self.outputs.view().len()
+                        && (#[trigger] self.outputs.view()[idx])
+                            == (ReclaimEvent::FreedGpu { gpu: g }) by {
+                if old(self).spec_has_freed_gpu(g) {
+                    let k = choose|k: int| 0 <= k < gpus@.len() && gpus@[k] == g;
+                    let idx = out_before.len() + k;
+                    assert(self.outputs.view()[idx] == ReclaimEvent::FreedGpu { gpu: g });
+                }
+                if exists|idx: int|
+                    out_before.len() <= idx < self.outputs.view().len()
+                        && (#[trigger] self.outputs.view()[idx])
+                            == (ReclaimEvent::FreedGpu { gpu: g })
+                {
+                    let idx = choose|idx: int|
+                        out_before.len() <= idx < self.outputs.view().len()
+                            && (#[trigger] self.outputs.view()[idx])
+                                == ReclaimEvent::FreedGpu { gpu: g };
+                    let k = idx - out_before.len();
+                    assert(self.outputs.view()[out_before.len() + k]
+                        == ReclaimEvent::FreedGpu { gpu: gpus@[k] });
+                    assert(gpus@[k] == g);
+                }
+            };
         }
     }
 }
@@ -1887,11 +2543,177 @@ impl Machine for ReclaimCoordinator {
         self.wf()
     }
 
-    open spec fn spec_step(_pre: Self, post: Self, _input: Self::Input) -> bool {
-        post.wf()
+    open spec fn spec_step(pre: Self, post: Self, input: Self::Input) -> bool {
+        &&& pre.wf()
+        &&& post.wf()
+        &&& match input {
+            ReclaimStep::Queue(q_in) => {
+                &&& post.spec_queue().spec_output_len() == 0
+                &&& exists|mid: ReclaimQueue|
+                    ReclaimQueue::spec_step(pre.spec_queue(), mid, q_in)
+                        && post.spec_queue().spec_same_state(mid)
+                &&& match q_in {
+                    ReclaimInput::ProcGone { proc_id } => (forall|g: LocationId|
+                        !post.spec_has_deferred(g, proc_id) && !post.spec_has_failure(g, proc_id)),
+                    ReclaimInput::TransferServerGone => (forall|g: LocationId|
+                        !post.spec_transfer_in_flight(g))
+                        && post.spec_transfer_pinned().is_none(),
+                    ReclaimInput::Reclaimed { proc_id, gpu, .. } => {
+                        !post.spec_has_deferred(gpu, proc_id)
+                            && !post.spec_has_failure(gpu, proc_id)
+                    }
+                    _ => true,
+                }
+            }
+            ReclaimStep::NotifyShortfall { gpu, bytes, .. } => {
+                &&& post.spec_queue() == pre.spec_queue()
+                &&& post.spec_outputs().len() >= pre.spec_outputs().len()
+                &&& post.spec_outputs().subrange(0, pre.spec_outputs().len() as int)
+                    == pre.spec_outputs()
+                &&& (bytes == 0 ==> post.spec_outputs() == pre.spec_outputs())
+                &&& forall|idx: int|
+                    pre.spec_outputs().len() <= idx < post.spec_outputs().len() ==> match #[trigger] post.spec_outputs()[idx] {
+                        ReclaimEvent::Queue(ReclaimOutput::SendReclaim {
+                            gpu: og,
+                            bytes: ob,
+                            ..
+                        }) => og == gpu && ob == bytes,
+                        _ => false,
+                    }
+            }
+            ReclaimStep::ClearInFlightReclaim {
+                gpu,
+                deployment,
+                epoch,
+            } => {
+                &&& post.spec_queue() == pre.spec_queue()
+                &&& post.spec_outputs() == pre.spec_outputs()
+                &&& forall|g: LocationId, d: DeploymentId, e: EpochId|
+                    post.spec_has_in_flight(g, d, e) <==> (
+                        pre.spec_has_in_flight(g, d, e)
+                            && !(g == gpu && d == deployment && e == epoch)
+                    )
+            }
+            ReclaimStep::ReclaimFailed {
+                proc_id,
+                gpu,
+                reason,
+                defer_exhausted,
+            } => {
+                &&& (reason.is_some() ==> post.spec_has_failure(gpu, proc_id))
+                &&& (defer_exhausted ==> (post.spec_has_deferred(gpu, proc_id)
+                    && post.spec_queue() == pre.spec_queue()
+                    && post.spec_outputs() == pre.spec_outputs()))
+                &&& (!defer_exhausted ==> (!post.spec_has_deferred(gpu, proc_id)
+                    && post.spec_queue().spec_output_len() == 0
+                    && exists|mid: ReclaimQueue|
+                        ReclaimQueue::spec_step(
+                            pre.spec_queue(),
+                            mid,
+                            ReclaimInput::Reclaimed {
+                                proc_id,
+                                gpu,
+                                exhausted: true,
+                            },
+                        ) && post.spec_queue().spec_same_state(mid)))
+            }
+            ReclaimStep::DeferExhausted { proc_id, gpu } => {
+                &&& post.spec_queue() == pre.spec_queue()
+                &&& post.spec_outputs() == pre.spec_outputs()
+                &&& !post.spec_has_failure(gpu, proc_id)
+                &&& post.spec_has_deferred(gpu, proc_id)
+            }
+            ReclaimStep::FlushDeferredExhausted { gpu, .. } => {
+                forall|p: ProcId| !post.spec_has_deferred(gpu, p)
+            }
+            ReclaimStep::ArmTransferReclaim {
+                gpu,
+                bytes,
+                context_bytes_nonzero,
+            } => {
+                let emit = bytes > 0 && context_bytes_nonzero && !pre.spec_transfer_in_flight(gpu);
+                &&& post.spec_queue() == pre.spec_queue()
+                &&& forall|g: LocationId|
+                    post.spec_transfer_in_flight(g) <==> if bytes == 0 {
+                        pre.spec_transfer_in_flight(g)
+                    } else if !context_bytes_nonzero {
+                        pre.spec_transfer_in_flight(g) && g != gpu
+                    } else {
+                        pre.spec_transfer_in_flight(g) || g == gpu
+                    }
+                &&& post.spec_outputs() == if emit {
+                    pre.spec_outputs().push(ReclaimEvent::SendTransferReclaim { gpu, bytes })
+                } else {
+                    pre.spec_outputs()
+                }
+            }
+            ReclaimStep::RequestTransferReclaim {
+                gpu,
+                bytes,
+                releasable,
+                context_bytes_nonzero,
+            } => {
+                let emit = bytes > 0 && releasable && !pre.spec_transfer_in_flight(gpu);
+                &&& post.spec_queue() == pre.spec_queue()
+                &&& forall|g: LocationId|
+                    post.spec_transfer_in_flight(g) <==> if bytes == 0 {
+                        pre.spec_transfer_in_flight(g)
+                    } else if !releasable {
+                        if !context_bytes_nonzero {
+                            pre.spec_transfer_in_flight(g) && g != gpu
+                        } else {
+                            pre.spec_transfer_in_flight(g)
+                        }
+                    } else {
+                        pre.spec_transfer_in_flight(g) || g == gpu
+                    }
+                &&& post.spec_outputs() == if emit {
+                    pre.spec_outputs().push(ReclaimEvent::SendTransferReclaim { gpu, bytes })
+                } else {
+                    pre.spec_outputs()
+                }
+            }
+            ReclaimStep::ClearTransferReclaim { gpu } => {
+                &&& post.spec_queue() == pre.spec_queue()
+                &&& post.spec_outputs() == pre.spec_outputs()
+                &&& forall|g: LocationId|
+                    post.spec_transfer_in_flight(g) <==> (pre.spec_transfer_in_flight(g)
+                        && g != gpu)
+            }
+            ReclaimStep::SetTransferPinnedTransient { gpu } => {
+                &&& post.spec_queue() == pre.spec_queue()
+                &&& post.spec_outputs() == pre.spec_outputs()
+                &&& post.spec_transfer_pinned() == gpu
+            }
+            ReclaimStep::NoteFreedGpu { gpu } => {
+                &&& post.spec_queue() == pre.spec_queue()
+                &&& post.spec_outputs() == pre.spec_outputs()
+                &&& forall|g: LocationId|
+                    post.spec_has_freed_gpu(g) <==> (pre.spec_has_freed_gpu(g) || g == gpu)
+            }
+            ReclaimStep::ClearFreedGpu { gpu } => {
+                &&& post.spec_queue() == pre.spec_queue()
+                &&& post.spec_outputs() == pre.spec_outputs()
+                &&& forall|g: LocationId|
+                    post.spec_has_freed_gpu(g) <==> (pre.spec_has_freed_gpu(g) && g != gpu)
+            }
+            ReclaimStep::DrainFreedGpus => {
+                &&& post.spec_queue() == pre.spec_queue()
+                &&& forall|g: LocationId| !post.spec_has_freed_gpu(g)
+                &&& post.spec_outputs().len() >= pre.spec_outputs().len()
+                &&& post.spec_outputs().subrange(0, pre.spec_outputs().len() as int)
+                    == pre.spec_outputs()
+                &&& forall|g: LocationId|
+                    pre.spec_has_freed_gpu(g) <==> exists|idx: int|
+                        pre.spec_outputs().len() <= idx < post.spec_outputs().len()
+                            && (#[trigger] post.spec_outputs()[idx])
+                                == (ReclaimEvent::FreedGpu { gpu: g })
+            }
+        }
     }
 
     fn take(&mut self, input: ReclaimStep) {
+        let ghost pre = *self;
         match input {
             ReclaimStep::Queue(q_in) => {
                 self.do_queue_input(q_in);
@@ -1909,6 +2731,13 @@ impl Machine for ReclaimCoordinator {
                 epoch,
             } => {
                 self.control.clear_in_flight(gpu, deployment, epoch);
+                proof {
+                    assert forall|g: LocationId, d: DeploymentId, e: EpochId|
+                        self.spec_has_in_flight(g, d, e) <==> (
+                            pre.spec_has_in_flight(g, d, e)
+                                && !(g == gpu && d == deployment && e == epoch)
+                        ) by {};
+                }
             }
             ReclaimStep::ReclaimFailed {
                 proc_id,
@@ -1940,6 +2769,16 @@ impl Machine for ReclaimCoordinator {
                     self.outputs
                         .push_back(ReclaimEvent::SendTransferReclaim { gpu, bytes });
                 }
+                proof {
+                    assert forall|g: LocationId|
+                        self.spec_transfer_in_flight(g) <==> if bytes == 0 {
+                            pre.spec_transfer_in_flight(g)
+                        } else if !context_bytes_nonzero {
+                            pre.spec_transfer_in_flight(g) && g != gpu
+                        } else {
+                            pre.spec_transfer_in_flight(g) || g == gpu
+                        } by {};
+                }
             }
             ReclaimStep::RequestTransferReclaim {
                 gpu,
@@ -1956,18 +2795,47 @@ impl Machine for ReclaimCoordinator {
                     self.outputs
                         .push_back(ReclaimEvent::SendTransferReclaim { gpu, bytes });
                 }
+                proof {
+                    assert forall|g: LocationId|
+                        self.spec_transfer_in_flight(g) <==> if bytes == 0 {
+                            pre.spec_transfer_in_flight(g)
+                        } else if !releasable {
+                            if !context_bytes_nonzero {
+                                pre.spec_transfer_in_flight(g) && g != gpu
+                            } else {
+                                pre.spec_transfer_in_flight(g)
+                            }
+                        } else {
+                            pre.spec_transfer_in_flight(g) || g == gpu
+                        } by {};
+                }
             }
             ReclaimStep::ClearTransferReclaim { gpu } => {
                 self.control.clear_transfer_reclaim(gpu);
+                proof {
+                    assert forall|g: LocationId|
+                        self.spec_transfer_in_flight(g) <==> (pre.spec_transfer_in_flight(g)
+                            && g != gpu) by {};
+                }
             }
             ReclaimStep::SetTransferPinnedTransient { gpu } => {
                 self.control.set_transfer_pinned_transient(gpu);
             }
             ReclaimStep::NoteFreedGpu { gpu } => {
                 self.control.note_freed_gpu(gpu);
+                proof {
+                    assert forall|g: LocationId|
+                        self.spec_has_freed_gpu(g) <==> (pre.spec_has_freed_gpu(g) || g == gpu)
+                    by {};
+                }
             }
             ReclaimStep::ClearFreedGpu { gpu } => {
                 self.control.clear_freed_gpu(gpu);
+                proof {
+                    assert forall|g: LocationId|
+                        self.spec_has_freed_gpu(g) <==> (pre.spec_has_freed_gpu(g) && g != gpu)
+                    by {};
+                }
             }
             ReclaimStep::DrainFreedGpus => {
                 self.do_drain_freed_gpus();

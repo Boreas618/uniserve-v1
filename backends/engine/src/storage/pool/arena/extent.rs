@@ -9,7 +9,7 @@ use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 
-use platform::{DeviceRange, Lease};
+use platform::{DeviceRange, Lease, ReadWrite};
 
 use crate::error::{Error, Result};
 use crate::process::control::host::CancelSignal;
@@ -385,6 +385,57 @@ impl Extent {
                 Lease::new(Arc::new(launched), range)
             }
         })
+    }
+
+    /// Base-private [`Lease<ReadWrite>`] for `[kernel_offset, kernel_offset + bytes)` inside
+    /// `ImmutableArena`'s writable alias (`immut_rw`), tracked in `Extent`'s `live` and `ro_live`
+    /// lease ledger just like [`Self::lease`].
+    ///
+    /// Every write into `ImmutableArena` (host-to-device restore, placed-block clear, or
+    /// `MutableArena -> ImmutableArena` publish) holds a `Launched` token until its GPU event
+    /// completes, so `wait_ro_returned` and `wait_all_returned` wait for all in-flight writes
+    /// before any VMM unmap, park, or migration.
+    pub(crate) fn write_lease_at(
+        &self,
+        kernel_offset: u64,
+        bytes: u64,
+    ) -> Result<Lease<ReadWrite>> {
+        let storage = self
+            .0
+            .storage
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .ok_or(Error::State(
+                "the arena holds no live storage for ImmutableArena write_lease_at",
+            ))?;
+        let span_end = kernel_offset
+            .checked_add(bytes)
+            .ok_or_else(|| Error::Invalid("ImmutableArena write_lease_at overflows u64".into()))?;
+        let mut ledger = self.ledger();
+        let end = ledger.bytes;
+        let ro_end = ledger.ro_bytes;
+        if span_end > ro_end {
+            return Err(Error::Invalid(format!(
+                "ImmutableArena write lease [{kernel_offset}, {span_end}) exceeds held extent \
+                 {ro_end}"
+            )));
+        }
+        *ledger.live.entry(end).or_default() += 1;
+        *ledger.ro_live.entry(ro_end).or_default() += 1;
+        let launch = ledger.next_launch;
+        ledger.next_launch += 1;
+        ledger.launches.insert(launch);
+        drop(ledger);
+        let launched = Arc::new(Launched {
+            held: Arc::clone(&self.0),
+            end,
+            ro_end,
+            launch,
+            _storage: Some(Arc::clone(&storage)),
+        });
+        // SAFETY: `launched` owns `_storage: Some(Arc<Storage>)`, keeping `Storage` and its
+        // `DualMapping` alive for at least as long as any clone of the returned `Lease<ReadWrite>`.
+        unsafe { storage.write_lease_at_owned(launched, kernel_offset, bytes) }
     }
 
     /// Non-blocking check: whether zero live launch leases currently reach past byte `from`.

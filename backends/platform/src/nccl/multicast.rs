@@ -307,19 +307,19 @@ impl SharedMulticast {
             let step = in_context(context.raw(), |driver| {
                 let mut local = Ok(());
                 {
-                    let _gate = crate::driver_gate::enter_driver_op(reclaim, "cuMemUnmap");
+                    let gate = crate::driver_gate::enter_driver_op(reclaim, "cuMemUnmap");
                     // SAFETY: `[mc_base, mc_base + total_bytes)` matches the single whole-object
                     // `cuMemMap(mc_base, total_bytes, 0, mc_handle, 0)` in `create_batched`.
                     local = local.and(driver.check(
-                        unsafe { driver.mem_unmap(*mc_base, total_bytes) },
+                        unsafe { driver.mem_unmap(&gate, *mc_base, total_bytes) },
                         "cuMemUnmap",
                     ));
                 }
                 if !reclaim::discarding() {
-                    let _gate = crate::driver_gate::enter_driver_op(reclaim, "cuMemAddressFree");
+                    let gate = crate::driver_gate::enter_driver_op(reclaim, "cuMemAddressFree");
                     // SAFETY: `mc_base` was reserved for `total_bytes` and unmapped above.
                     local = local.and(driver.check(
-                        unsafe { driver.mem_address_free(*mc_base, total_bytes) },
+                        unsafe { driver.mem_address_free(&gate, *mc_base, total_bytes) },
                         "cuMemAddressFree",
                     ));
                 }
@@ -328,11 +328,13 @@ impl SharedMulticast {
             result = result.and(step);
         }
         if !reclaim::discarding() {
-            let _gate = crate::driver_gate::enter_driver_op(reclaim, "cuMemRelease");
+            let gate = crate::driver_gate::enter_driver_op(reclaim, "cuMemRelease");
             // SAFETY: every referencing `MulticastBuffer` unbound its range before dropping its
             // `Arc<Self>` and every multicast VA view was unmapped above.
-            result =
-                result.and(driver.check(unsafe { driver.mem_release(mc_handle) }, "cuMemRelease"));
+            result = result.and(driver.check(
+                unsafe { driver.mem_release(&gate, mc_handle) },
+                "cuMemRelease",
+            ));
         }
         result
     }
@@ -475,14 +477,14 @@ impl StagingMulticast {
             }
             let _ = in_context(context.raw(), |driver| {
                 {
-                    let _gate = crate::driver_gate::enter_driver_op(reclaim, "cuMemUnmap");
+                    let gate = crate::driver_gate::enter_driver_op(reclaim, "cuMemUnmap");
                     // SAFETY: `[mc_base, mc_base + total_bytes)` matches one `cuMemMap` call.
-                    let _ = unsafe { driver.mem_unmap(*mc_base, total_bytes) };
+                    let _ = unsafe { driver.mem_unmap(&gate, *mc_base, total_bytes) };
                 }
                 {
-                    let _gate = crate::driver_gate::enter_driver_op(reclaim, "cuMemAddressFree");
+                    let gate = crate::driver_gate::enter_driver_op(reclaim, "cuMemAddressFree");
                     // SAFETY: `mc_base` was reserved for `total_bytes` in this staging batch.
-                    let _ = unsafe { driver.mem_address_free(*mc_base, total_bytes) };
+                    let _ = unsafe { driver.mem_address_free(&gate, *mc_base, total_bytes) };
                 }
                 Ok(())
             });
@@ -497,9 +499,9 @@ impl StagingMulticast {
                 }
                 let _ = in_context(slice.context.raw(), |driver| {
                     if slice.uc_addr != 0 {
-                        let _gate = crate::driver_gate::enter_driver_op(reclaim, "cuMemUnmap");
+                        let gate = crate::driver_gate::enter_driver_op(reclaim, "cuMemUnmap");
                         // SAFETY: `[uc_addr, uc_addr + entry.bytes)` matches one `cuMemMap` call.
-                        let _ = unsafe { driver.mem_unmap(slice.uc_addr, entry.bytes) };
+                        let _ = unsafe { driver.mem_unmap(&gate, slice.uc_addr, entry.bytes) };
                     }
                     if driver.supports_multicast() {
                         let _gate =
@@ -514,9 +516,9 @@ impl StagingMulticast {
                             )
                         };
                     }
-                    let _gate = crate::driver_gate::enter_driver_op(reclaim, "cuMemRelease");
+                    let gate = crate::driver_gate::enter_driver_op(reclaim, "cuMemRelease");
                     // SAFETY: `slice.phys_handle` is owned exclusively by this staging entry.
-                    let _ = unsafe { driver.mem_release(slice.phys_handle) };
+                    let _ = unsafe { driver.mem_release(&gate, slice.phys_handle) };
                     Ok(())
                 });
             }
@@ -524,9 +526,9 @@ impl StagingMulticast {
                 let team_bytes = entry.bytes * num_devices;
                 let first = entry.slices.first().map(|slice| &slice.context);
                 let free = |driver: &'static Driver| {
-                    let _gate = crate::driver_gate::enter_driver_op(reclaim, "cuMemAddressFree");
+                    let gate = crate::driver_gate::enter_driver_op(reclaim, "cuMemAddressFree");
                     // SAFETY: `entry.team` was reserved for `team_bytes` and unmapped above.
-                    let _ = unsafe { driver.mem_address_free(entry.team, team_bytes) };
+                    let _ = unsafe { driver.mem_address_free(&gate, entry.team, team_bytes) };
                     Ok(())
                 };
                 let _ = match first {
@@ -539,9 +541,9 @@ impl StagingMulticast {
         // 3. Release the multicast object handle, then drop entries (lowering `PrivateReservation`s
         //    after every `cuMemRelease` completed).
         if !reclaim::discarding() {
-            let _gate = crate::driver_gate::enter_driver_op(reclaim, "cuMemRelease");
+            let gate = crate::driver_gate::enter_driver_op(reclaim, "cuMemRelease");
             // SAFETY: all device bindings were unbound above.
-            let _ = unsafe { driver.mem_release(mc_handle) };
+            let _ = unsafe { driver.mem_release(&gate, mc_handle) };
         }
         drop(entries);
     }
@@ -705,7 +707,7 @@ impl MulticastBuffer {
                                 );
                                 let mut phys_handle = 0u64;
                                 {
-                                    let _gate = crate::driver_gate::enter_driver_op(
+                                    let gate = crate::driver_gate::enter_driver_op(
                                         background,
                                         "cuMemCreate",
                                     );
@@ -713,6 +715,7 @@ impl MulticastBuffer {
                                         // SAFETY: driver creates a `bytes`-sized physical allocation on `device`.
                                         unsafe {
                                             driver.mem_create(
+                                                &gate,
                                                 &mut phys_handle,
                                                 bytes,
                                                 &alloc_prop,
@@ -953,11 +956,11 @@ impl Drop for MulticastBuffer {
                 let step = in_context(slice.context.raw(), |driver| {
                     let mut local = Ok(());
                     if slice.uc_addr != 0 {
-                        let _gate = crate::driver_gate::enter_driver_op(background, "cuMemUnmap");
+                        let gate = crate::driver_gate::enter_driver_op(background, "cuMemUnmap");
                         // SAFETY: `[uc_addr, uc_addr + bytes)` matches the single whole-entry
                         // `cuMemMap(uc_addr, bytes, 0, phys_handle, 0)` from `create_batched`.
                         local = local.and(driver.check(
-                            unsafe { driver.mem_unmap(slice.uc_addr, bytes) },
+                            unsafe { driver.mem_unmap(&gate, slice.uc_addr, bytes) },
                             "cuMemUnmap",
                         ));
                     }
@@ -978,10 +981,10 @@ impl Drop for MulticastBuffer {
                         ));
                     }
                     if !reclaim::discarding() {
-                        let _gate = crate::driver_gate::enter_driver_op(background, "cuMemRelease");
+                        let gate = crate::driver_gate::enter_driver_op(background, "cuMemRelease");
                         // SAFETY: `slice.phys_handle` is owned exclusively by this buffer.
                         local = local.and(driver.check(
-                            unsafe { driver.mem_release(slice.phys_handle) },
+                            unsafe { driver.mem_release(&gate, slice.phys_handle) },
                             "cuMemRelease",
                         ));
                     }
@@ -994,11 +997,11 @@ impl Drop for MulticastBuffer {
                 let team_bytes = bytes * slices.len();
                 let first = slices.first().map(|slice| &slice.context);
                 let free = |driver: &'static Driver| {
-                    let _gate = crate::driver_gate::enter_driver_op(background, "cuMemAddressFree");
+                    let gate = crate::driver_gate::enter_driver_op(background, "cuMemAddressFree");
                     driver.check(
                         // SAFETY: every rank's place in the team range was unmapped above
                         // and the range was reserved by this buffer.
-                        unsafe { driver.mem_address_free(team, team_bytes) },
+                        unsafe { driver.mem_address_free(&gate, team, team_bytes) },
                         "cuMemAddressFree",
                     )
                 };
@@ -1986,20 +1989,20 @@ pub(super) fn map_and_grant_at(
     handle: u64,
     access: &[sys::CUmemAccessDesc],
 ) -> Result<()> {
-    let _gate = crate::driver_gate::enter_driver_op(background, "cuMemMap");
+    let gate = crate::driver_gate::enter_driver_op(background, "cuMemMap");
     driver.check(
         // SAFETY: `addr` was reserved for `bytes` and is not yet mapped; `offset` and `bytes`
         // are multiples of the allocation granularity.
-        unsafe { driver.mem_map(addr, bytes, offset, handle, 0) },
+        unsafe { driver.mem_map(&gate, addr, bytes, offset, handle, 0) },
         "cuMemMap",
     )?;
     if let Err(err) = driver.check(
         // SAFETY: `addr` is mapped for `bytes`; `access` holds `access.len()` descriptors.
-        unsafe { driver.mem_set_access(addr, bytes, access.as_ptr(), access.len()) },
+        unsafe { driver.mem_set_access(&gate, addr, bytes, access.as_ptr(), access.len()) },
         "cuMemSetAccess",
     ) {
         // SAFETY: unwind the mapping created immediately above.
-        let _ = unsafe { driver.mem_unmap(addr, bytes) };
+        let _ = unsafe { driver.mem_unmap(&gate, addr, bytes) };
         return Err(err);
     }
     Ok(())

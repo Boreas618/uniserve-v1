@@ -6,7 +6,7 @@ use hlse_core::machine::Machine;
 use hlse_core::replay::{JsonValue, ReplayDriver, StepAction, TraceReplay, TraceStep};
 use hlse_core::storage::{
     BlockState, Cause, Class, Completion, Context, GroupId, Lender, Medium, Open, OwnerId, Page,
-    Region, Request, RequestId, Stamps, TransportCode, VERSIONS,
+    REPOINT, Region, Request, RequestId, Stamps, TransportCode, VERSIONS,
 };
 
 const UNIT_BYTES: u64 = 4096;
@@ -420,7 +420,7 @@ impl Driver {
         for ep in &epochs {
             let client = epoch_to_client[ep];
             let mut regions: Vec<Region> = Vec::new();
-            let mut index_of = |regions: &mut Vec<Region>, name: &str| -> u8 {
+            let index_of = |regions: &mut Vec<Region>, name: &str| -> u8 {
                 if let Some(at) = regions.iter().position(|r| r.name == name) {
                     return at as u8;
                 }
@@ -466,9 +466,12 @@ impl Driver {
                 context: Some(Context::Appended { positions: 1 }),
                 pages: vec![(UNIT_BYTES, UNIT_BYTES)],
             };
+            // `KvCore.tla` models R4 private duplicate retention on duplicate commits rather than
+            // zero-copy `Completion::Repoint` (`REPOINT` = 25); negotiate `REPOINT - 1` so the
+            // pool executes the exact R4 duplicate-retention contract the model specifies.
             let open = Open {
                 oldest: VERSIONS.oldest(),
-                newest: Some(VERSIONS.newest()),
+                newest: Some(REPOINT - 1),
                 epoch: epoch_to_num[ep],
                 trial: trial.contains(ep),
                 regions: regions.clone(),
@@ -1118,6 +1121,7 @@ impl Driver {
                         group: gm.gid,
                         keys: vec![key],
                         tier: Medium::Host,
+                        reservation: None,
                     },
                 );
                 self.drain_outputs();
@@ -1385,8 +1389,7 @@ impl Driver {
                 let accepted =
                     prev.get("ostate").tla_fn_get(o).as_str() == "live" && self.cfg.owner_epoch[o] == ep;
 
-                self.pool
-                    .take(q, rid, Request::Detach { owner: oid, after });
+                self.take_request(q, rid, Request::Detach { owner: oid, after });
                 self.drain_outputs();
 
                 if accepted {
@@ -2178,12 +2181,16 @@ impl Driver {
                 self.take_request(
                     q,
                     rid,
-                    Request::Resize {
+                    Request::SetTarget {
                         arena: u32::from(reg),
                         bytes: u64::from(stated) * UNIT_BYTES,
                     },
                 );
                 self.drain_outputs();
+                while self.pool.has_pending_maintenance() {
+                    Machine::take(&mut self.pool, Input::StepMaintenance { budget: 1 });
+                    self.drain_outputs();
+                }
                 let new_units = self.pool.region_units(reg);
                 assert_eq!(new_units, target, "step {step_idx} {act}({u_tla}): units {new_units} != {target}");
                 self.exp_completions.push((
@@ -2286,6 +2293,7 @@ impl Driver {
                         group: gm.gid,
                         keys: vec![key],
                         tier: Medium::Remote,
+                        reservation: None,
                     },
                 );
                 self.drain_outputs();
@@ -2474,6 +2482,25 @@ impl Driver {
         }
     }
 
+    fn region_is_open(&self, st: &JsonValue, r: u8) -> bool {
+        let lost: BTreeSet<&str> = st
+            .get("lost")
+            .as_tla_set()
+            .iter()
+            .map(|v| v.as_str())
+            .collect();
+        let is_open_epoch = |ep: &str| -> bool {
+            !lost.contains(ep) && st.get("trial").tla_fn_get(ep).as_str() != "rolled"
+        };
+        if self.cfg.host_region == Some(r) {
+            return self.cfg.epochs.iter().any(|ep| is_open_epoch(ep));
+        }
+        self.cfg
+            .groups
+            .iter()
+            .any(|gm| (gm.kv_region == r || gm.slot_region == r) && is_open_epoch(&gm.epoch))
+    }
+
     fn is_moving_tla(&self, st: &JsonValue, o: &str) -> bool {
         st.get("tasks")
             .as_tla_set()
@@ -2576,25 +2603,35 @@ impl Driver {
         let all_regions: BTreeSet<u8> = self.rust_unit_to_tla.keys().map(|&(r, _)| r).collect();
         for r in all_regions {
             let rust_units = self.pool.region_units(r);
-            let tla_r_mem = tla_mem
-                .iter()
-                .filter(|u| self.tla_unit_to_rust[*u].0 == r)
-                .count() as u32;
-            assert_eq!(
-                rust_units, tla_r_mem,
-                "cfg={} trace={trace_idx} step={step_idx} ({act}): region {r} units {rust_units} != tla member {tla_r_mem}",
-                self.cfg.name
-            );
             let rust_free = self.rust_free_units_in(r).len() as u32;
-            let tla_r_free = tla_free
-                .iter()
-                .filter(|u| self.tla_unit_to_rust[*u].0 == r)
-                .count() as u32;
-            assert_eq!(
-                rust_free, tla_r_free,
-                "cfg={} trace={trace_idx} step={step_idx} ({act}): region {r} free {rust_free} != tla free {tla_r_free}",
-                self.cfg.name
-            );
+            if self.region_is_open(st, r) {
+                let tla_r_mem = tla_mem
+                    .iter()
+                    .filter(|u| self.tla_unit_to_rust[*u].0 == r)
+                    .count() as u32;
+                assert_eq!(
+                    rust_units, tla_r_mem,
+                    "cfg={} trace={trace_idx} step={step_idx} ({act}): region {r} units {rust_units} != tla member {tla_r_mem}",
+                    self.cfg.name
+                );
+                let tla_r_free = tla_free
+                    .iter()
+                    .filter(|u| self.tla_unit_to_rust[*u].0 == r)
+                    .count() as u32;
+                assert_eq!(
+                    rust_free, tla_r_free,
+                    "cfg={} trace={trace_idx} step={step_idx} ({act}): region {r} free {rust_free} != tla free {tla_r_free}",
+                    self.cfg.name
+                );
+            } else {
+                // Closed regions retire all free units back to their space quota,
+                // leaving only any still-referenced blocks until they drop.
+                assert_eq!(
+                    rust_free, 0,
+                    "cfg={} trace={trace_idx} step={step_idx} ({act}): closed region {r} retained {rust_free} free units",
+                    self.cfg.name
+                );
+            }
             let mut priv_c = 0u32;
             let mut shar_c = 0u32;
             let mut ret_c = 0u32;
@@ -2607,12 +2644,34 @@ impl Driver {
                     }
                 }
             }
-            assert_eq!(
-                rust_free + priv_c + shar_c + ret_c,
-                rust_units,
-                "cfg={} trace={trace_idx} step={step_idx} ({act}): P7 capacity identity failed in region {r}: free={rust_free} priv={priv_c} shar={shar_c} ret={ret_c} != units={rust_units}",
-                self.cfg.name
-            );
+            let is_kv = self.cfg.kv_regions.iter().any(|kr| kr.region_id == r);
+            if self.region_is_open(st, r) || !is_kv {
+                assert_eq!(
+                    rust_free + priv_c + shar_c + ret_c,
+                    rust_units,
+                    "cfg={} trace={trace_idx} step={step_idx} ({act}): P7 capacity identity failed in region {r}: free={rust_free} priv={priv_c} shar={shar_c} ret={ret_c} != units={rust_units}",
+                    self.cfg.name
+                );
+            } else {
+                // Closed paged KV arenas return all `Region::free` runs to quota (`units == 0`)
+                // while still-referenced retired blocks remain tracked in the arena ledger until
+                // their last holder drops (`region_reusable` checks `arena_ledger.is_none()`).
+                let tla_r_mem = tla_mem
+                    .iter()
+                    .filter(|u| self.tla_unit_to_rust[*u].0 == r)
+                    .count() as u32;
+                assert_eq!(
+                    rust_units, 0,
+                    "cfg={} trace={trace_idx} step={step_idx} ({act}): closed KV arena {r} still has units={rust_units}",
+                    self.cfg.name
+                );
+                assert!(
+                    priv_c + shar_c + ret_c <= tla_r_mem,
+                    "cfg={} trace={trace_idx} step={step_idx} ({act}): closed KV arena {r} block count {} exceeds tla member {tla_r_mem}",
+                    self.cfg.name,
+                    priv_c + shar_c + ret_c
+                );
+            }
         }
 
         // 4. Full line-for-line canonical state projection (`replay_stated`) agreement!
@@ -2696,6 +2755,9 @@ impl Driver {
         let mut by_reg: BTreeMap<u8, Vec<u32>> = BTreeMap::new();
         for u in &tla_free {
             let (r, idx) = self.tla_unit_to_rust[u];
+            if !self.region_is_open(st, r) {
+                continue;
+            }
             by_reg.entry(r).or_default().push(idx);
         }
         let mut free_tokens: Vec<String> = Vec::new();

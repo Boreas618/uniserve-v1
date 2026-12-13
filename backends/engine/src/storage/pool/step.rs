@@ -328,6 +328,44 @@ impl StepPages {
         }
         Some(out)
     }
+
+    /// Number of spare ring pages kept per request slot (`0` when step pages are absent or
+    /// unslotted).
+    pub(crate) fn spares_per_slot(&self, slots: u32) -> u32 {
+        if slots == 0 || !self.counts.pages.is_multiple_of(slots) {
+            return 0;
+        }
+        self.counts.pages / slots
+    }
+
+    /// Arena byte offset of `field_idx`'s `spare_idx`-th spare page for 1-based request `slot`, or
+    /// `None` when step pages do not cover `(slot, spare_idx, field_idx)`.
+    pub(crate) fn slot_spare_offset(
+        &self,
+        layout: &CacheLayout,
+        slot: u32,
+        slots: u32,
+        field_idx: usize,
+        spare_idx: u32,
+    ) -> Option<u64> {
+        let spares_per_slot = self.spares_per_slot(slots);
+        if slot == 0
+            || spares_per_slot == 0
+            || spare_idx >= spares_per_slot
+            || self.chunks.is_empty()
+            || self.chunk_pages == 0
+        {
+            return None;
+        }
+        let page = layout.fields.get(field_idx)?;
+        let index = (slot - 1)
+            .checked_mul(spares_per_slot)?
+            .checked_add(spare_idx)?;
+        let chunk_idx = (index / self.chunk_pages) as usize;
+        let local = index % self.chunk_pages;
+        let base = *self.chunks.get(chunk_idx)?.field_bases.get(field_idx)?;
+        base.checked_add(u64::from(local).checked_mul(page.bytes)?)
+    }
 }
 
 #[cfg(test)]
@@ -535,5 +573,32 @@ mod tests {
         let saved_coexisting = pages.bytes() - pages.chunks()[0].length;
         assert_eq!(saved_coexisting, (15 * 1474) << 20);
         assert!(saved_coexisting > 21u64 << 30);
+
+        // `slot_spare_offset` must match the flattened `spares()` table for every `(slot, spare, field)`
+        // and reject out-of-range indices cleanly.
+        let total = slots * spares_per_slot;
+        let flat = pages.spares(&layout, total).unwrap();
+        assert_eq!(pages.spares_per_slot(slots), spares_per_slot);
+        for slot in [1u32, 8, 9, 128] {
+            for spare in 0..spares_per_slot {
+                let page_idx = ((slot - 1) * spares_per_slot + spare) as usize;
+                for field in [0usize, 1, layout.fields.len() - 1] {
+                    let expected = flat[field * total as usize + page_idx] as u64;
+                    assert_eq!(
+                        pages.slot_spare_offset(&layout, slot, slots, field, spare),
+                        Some(expected)
+                    );
+                }
+            }
+        }
+        assert_eq!(pages.slot_spare_offset(&layout, 0, slots, 0, 0), None);
+        assert_eq!(
+            pages.slot_spare_offset(&layout, 1, slots, 0, spares_per_slot),
+            None
+        );
+        assert_eq!(
+            pages.slot_spare_offset(&layout, slots + 1, slots, 0, 0),
+            None
+        );
     }
 }

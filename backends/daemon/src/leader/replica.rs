@@ -641,10 +641,55 @@ impl Replica {
         self.retire_stale_fraction_boost();
     }
 
-    /// Releases this replica from an epoch update and restarts standby monitoring if requested.
+    /// Releases this replica from an epoch update, immediately evicting and recovering any dead
+    /// engine left on its hold after ending while the update owned it, or restarting standby
+    /// monitoring otherwise.
     pub(super) fn leave_update(self: &Arc<Self>, resume_standby: bool) {
         self.following.store(false, Ordering::SeqCst);
-        if resume_standby {
+        if !resume_standby || self.stopping.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Some(lost_client) = self.hold.client()
+            && let Some(loss) = current_engine_loss(&lost_client)
+        {
+            warn!(
+                engine = lost_client.engine(),
+                epoch = lost_client.epoch(),
+                reason = %loss.reason,
+                "an engine left on the replica's hold ended during the epoch update; resuming \
+                 loss recovery"
+            );
+            // Evict the dead client from `hold` synchronously so no concurrent health check,
+            // admission, or `hlse serve` observes a dead launch handle before recovery acquires
+            // `self.replacing`.
+            self.hold.set_target(GateTarget::Holding);
+            if self.stopping.load(Ordering::SeqCst) {
+                self.hold
+                    .close_permanently("the daemon is shutting down".to_owned());
+                return;
+            }
+            let replica = Arc::clone(self);
+            tokio::spawn(async move {
+                let replacing = replica.replacing.lock().await;
+                if replica.stopping.load(Ordering::SeqCst) {
+                    replica
+                        .hold
+                        .close_permanently("the daemon is shutting down".to_owned());
+                    return;
+                }
+                if replica.following.load(Ordering::SeqCst)
+                    || replica.hold.state() != GateState::Holding
+                {
+                    return;
+                }
+                if let Some(replacement) = replica
+                    .recover_after_loss(replacing, lost_client, loss)
+                    .await
+                {
+                    replica.watch_engine(Arc::downgrade(&replacement)).await;
+                }
+            });
+        } else {
             self.start_standby();
         }
     }
@@ -2488,129 +2533,145 @@ impl Replica {
                 );
                 return;
             }
-            let observed_fault = lost_client.observed_fault(loss.host.as_deref());
-            let (fault_host, failure) = match observed_fault {
-                Some((host, fault)) => (
-                    host.or_else(|| loss.host.clone()),
-                    proto::admin::Failure::of_fault(&fault),
+            match self.recover_after_loss(replacing, lost_client, loss).await {
+                Some(replacement) => client = Arc::downgrade(&replacement),
+                None => return,
+            }
+        }
+    }
+
+    /// Executes the single replica loss-recovery sequence under `replacing` once `lost_client`
+    /// is owned by this replica (either observed directly by [`Self::watch_engine`] or handed
+    /// back already ended at [`Self::leave_update`]): proves process termination, checks GPU
+    /// health for failover, promotes a standby or launches a replacement, and returns the new
+    /// serving client when recovery succeeded.
+    async fn recover_after_loss(
+        self: &Arc<Self>,
+        replacing: tokio::sync::MutexGuard<'_, ()>,
+        lost_client: Arc<EngineClient>,
+        loss: EngineLoss,
+    ) -> Option<Arc<EngineClient>> {
+        let observed_fault = lost_client.observed_fault(loss.host.as_deref());
+        let (fault_host, failure) = match observed_fault {
+            Some((host, fault)) => (
+                host.or_else(|| loss.host.clone()),
+                proto::admin::Failure::of_fault(&fault),
+            ),
+            None => (
+                loss.host.clone(),
+                proto::admin::Failure::new(
+                    proto::admin::FailureKind::ProcessExit,
+                    loss.reason.clone(),
                 ),
-                None => (
-                    loss.host.clone(),
-                    proto::admin::Failure::new(
-                        proto::admin::FailureKind::ProcessExit,
-                        loss.reason.clone(),
-                    ),
-                ),
-            };
-            let ended = lost_client.terminate().await;
-            drop(lost_client);
-            if self.stopping.load(Ordering::SeqCst) {
-                tracing::info!(
-                    reason = %loss.reason,
-                    "daemon shutdown started while terminating lost engine; not restarting"
-                );
-                return;
-            }
-            if let Err(unproven) = ended {
-                let reason = format!(
-                    "the engine was lost ({}) and its end is not proven, so nothing replaces \
-                     it: {unproven}",
-                    loss.reason
-                );
-                tracing::error!(%reason, "no engine serves requests");
-                self.hold.set_target(GateTarget::Closed(reason));
-                return;
-            }
-            if self.defer_relaunch(&loss.reason) {
-                return;
-            }
-            // Live NVML recovery action is the sole source of truth for whether a GPU is
-            // unrecoverable: never relaunch or promote on a GPU requiring hardware recovery.
-            let unusable = self.detect_unusable_gpus().await;
-            if !unusable.is_empty() {
-                self.trigger_failover(replacing, &loss.reason, unusable)
-                    .await;
-                return;
-            }
-            // The failure domain's rules decide the replacement of an epoch that serves; an epoch
-            // being prepared or on trial keeps no standby, and starts again at fresh numbers.
-            let relaunches = if self.serves_serving_epoch() {
-                match self.replace_lost(fault_host.as_deref(), &failure).await {
-                    Replacement::Promoted(promoted) => {
-                        tracing::info!(
-                            reason = %loss.reason,
-                            "the standby promoted in place; it serves"
-                        );
-                        client = Arc::downgrade(&promoted);
-                        continue;
-                    }
-                    Replacement::Relaunch(relaunches) => relaunches,
+            ),
+        };
+        let ended = lost_client.terminate().await;
+        drop(lost_client);
+        if self.stopping.load(Ordering::SeqCst) {
+            tracing::info!(
+                reason = %loss.reason,
+                "daemon shutdown started while terminating lost engine; not restarting"
+            );
+            return None;
+        }
+        if let Err(unproven) = ended {
+            let reason = format!(
+                "the engine was lost ({}) and its end is not proven, so nothing replaces \
+                 it: {unproven}",
+                loss.reason
+            );
+            tracing::error!(%reason, "no engine serves requests");
+            self.hold.set_target(GateTarget::Closed(reason));
+            return None;
+        }
+        if self.defer_relaunch(&loss.reason) {
+            return None;
+        }
+        // Live NVML recovery action is the sole source of truth for whether a GPU is
+        // unrecoverable: never relaunch or promote on a GPU requiring hardware recovery.
+        let unusable = self.detect_unusable_gpus().await;
+        if !unusable.is_empty() {
+            self.trigger_failover(replacing, &loss.reason, unusable)
+                .await;
+            return None;
+        }
+        // The failure domain's rules decide the replacement of an epoch that serves; an epoch
+        // being prepared or on trial keeps no standby, and starts again at fresh numbers.
+        let relaunches = if self.serves_serving_epoch() {
+            match self.replace_lost(fault_host.as_deref(), &failure).await {
+                Replacement::Promoted(promoted) => {
+                    tracing::info!(
+                        reason = %loss.reason,
+                        "the standby promoted in place; it serves"
+                    );
+                    return Some(promoted);
                 }
-            } else {
-                None
-            };
-            tracing::error!(reason = %loss.reason, "the engine was lost; starting another");
-            match self.launch_replacement(relaunches.as_deref()).await {
-                Ok((relaunched, guard))
-                    if self.launches_held.load(Ordering::SeqCst)
-                        || self.stopping.load(Ordering::SeqCst) =>
-                {
-                    let stopping = self.stopping.load(Ordering::SeqCst);
-                    // The rollback or daemon shutdown was decided while this engine started: end
-                    // it cleanly instead of exposing it as serving.
-                    let ended = relaunched.terminate().await;
-                    drop(relaunched);
-                    if stopping {
-                        if let Err(unproven) = ended {
-                            tracing::warn!(
-                                %unproven,
-                                "the engine relaunched as daemon shutdown started did not end \
-                                 provably"
-                            );
-                        }
-                        guard.close("the daemon is shutting down".to_owned());
-                        return;
-                    }
+                Replacement::Relaunch(relaunches) => relaunches,
+            }
+        } else {
+            None
+        };
+        tracing::error!(reason = %loss.reason, "the engine was lost; starting another");
+        match self.launch_replacement(relaunches.as_deref()).await {
+            Ok((relaunched, guard))
+                if self.launches_held.load(Ordering::SeqCst)
+                    || self.stopping.load(Ordering::SeqCst) =>
+            {
+                let stopping = self.stopping.load(Ordering::SeqCst);
+                // The rollback or daemon shutdown was decided while this engine started: end
+                // it cleanly instead of exposing it as serving.
+                let ended = relaunched.terminate().await;
+                drop(relaunched);
+                if stopping {
                     if let Err(unproven) = ended {
-                        let reason = format!(
-                            "the engine relaunched as the rollback was decided did not end \
-                             provably, so nothing replaces it: {unproven}"
+                        tracing::warn!(
+                            %unproven,
+                            "the engine relaunched as daemon shutdown started did not end \
+                             provably"
                         );
-                        tracing::error!(%reason, "no engine serves requests");
-                        guard.close(reason);
-                        return;
                     }
-                    self.defer_relaunch(&loss.reason);
-                    guard.disarm();
-                    return;
-                }
-                Ok((relaunched, guard)) => {
-                    self.complete_replacement(&relaunched, relaunches.as_deref(), guard)
-                        .await;
-                    client = Arc::downgrade(&relaunched);
-                }
-                Err((_, guard)) if self.stopping.load(Ordering::SeqCst) => {
                     guard.close("the daemon is shutting down".to_owned());
-                    return;
+                    return None;
                 }
-                Err((error, guard)) => {
-                    // Re-check live NVML health in case the hardware recovery state became
-                    // visible during relaunch (`Gpus::claim` refused it).
-                    let unusable = self.detect_unusable_gpus().await;
-                    if !unusable.is_empty() {
-                        guard.disarm();
-                        self.trigger_failover(replacing, &loss.reason, unusable)
-                            .await;
-                        return;
-                    }
+                if let Err(unproven) = ended {
                     let reason = format!(
-                        "the engine was lost ({}) and did not start again: {error:#}",
-                        loss.reason
+                        "the engine relaunched as the rollback was decided did not end \
+                         provably, so nothing replaces it: {unproven}"
                     );
                     tracing::error!(%reason, "no engine serves requests");
                     guard.close(reason);
-                    return;
+                    return None;
                 }
+                self.defer_relaunch(&loss.reason);
+                guard.disarm();
+                None
+            }
+            Ok((relaunched, guard)) => {
+                self.complete_replacement(&relaunched, relaunches.as_deref(), guard)
+                    .await;
+                Some(relaunched)
+            }
+            Err((_, guard)) if self.stopping.load(Ordering::SeqCst) => {
+                guard.close("the daemon is shutting down".to_owned());
+                None
+            }
+            Err((error, guard)) => {
+                // Re-check live NVML health in case the hardware recovery state became
+                // visible during relaunch (`Gpus::claim` refused it).
+                let unusable = self.detect_unusable_gpus().await;
+                if !unusable.is_empty() {
+                    guard.disarm();
+                    self.trigger_failover(replacing, &loss.reason, unusable)
+                        .await;
+                    return None;
+                }
+                let reason = format!(
+                    "the engine was lost ({}) and did not start again: {error:#}",
+                    loss.reason
+                );
+                tracing::error!(%reason, "no engine serves requests");
+                guard.close(reason);
+                None
             }
         }
     }
@@ -2669,6 +2730,47 @@ impl Replica {
 struct EngineLoss {
     host: Option<String>,
     reason: String,
+}
+
+/// Inspects `client`'s state watches (scheduler head and every multi-host peer) without blocking
+/// and returns [`EngineLoss`] if any rank has already reached a terminal state (`Failed`,
+/// `Stopped`, or closed watch channel).
+fn current_engine_loss(client: &EngineClient) -> Option<EngineLoss> {
+    let watches = client.state_watches();
+    if watches.is_empty() {
+        return Some(EngineLoss {
+            host: None,
+            reason: "the engine process ended".to_owned(),
+        });
+    }
+    for (host, states) in watches {
+        match states.borrow().clone() {
+            EngineState::Failed(error) => {
+                return Some(EngineLoss {
+                    host,
+                    reason: format!("the engine failed: {error}"),
+                });
+            }
+            EngineState::Stopped => {
+                return Some(EngineLoss {
+                    host,
+                    reason: "the engine process ended".to_owned(),
+                });
+            }
+            EngineState::Starting
+            | EngineState::Parked
+            | EngineState::Serving
+            | EngineState::Draining => {
+                if states.has_changed().is_err() {
+                    return Some(EngineLoss {
+                        host,
+                        reason: "the engine process ended".to_owned(),
+                    });
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Publishes the epoch `served` names at the Storage Server of every host of its world, when the

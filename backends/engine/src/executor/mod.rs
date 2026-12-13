@@ -358,8 +358,11 @@ fn wait(group: GroupId, waits: &Receiver<Wait>, inbox: &Sender<Message>, copies:
             }
 
             Wait::Stamp(submission) | Wait::Ends(submission) => match returned(submission) {
-                Ok((_, stamped)) => {
+                Ok((output, stamped)) => {
                     let _ = inbox.send(Message::Submit(stamped));
+                    if let Some(forward) = output.forward_stats {
+                        let _ = inbox.send(Message::Observed(forward));
+                    }
                 }
                 Err((failure, _)) => {
                     let failure = format!(

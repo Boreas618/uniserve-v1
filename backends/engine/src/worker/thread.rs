@@ -19,13 +19,28 @@ use super::{
     COUNT_PERIOD, Change, ControlOperation, Counters, Error, Fault, Job, PassGate, PassGuard,
     Profiled, Reshape, Result, Started, Watermark, alone, empty, forwards,
 };
-use crate::batch::{BatchOutput, ScheduleOutput};
+use crate::batch::{BatchOutput, ErrorCode, ScheduleOutput};
 use crate::profiling;
 use crate::runner::Runner;
 use crate::runner::buckets::Bucket;
 use crate::runner::graphs::Retargeted;
-use crate::storage::pool::{BlockCopy, PageTable};
+use crate::storage::pool::{BlockCopy, NumericalFaultContext, PageTable};
 use platform::Background;
+
+/// Step-sequence window retained for cold-path `NumericalFault` correlation: covers the faulted
+/// batch and the overlapping in-flight pipeline predecessor (2-step pipelining depth).
+const FAULT_WINDOW_STEPS: u64 = 2;
+
+/// Pending single-shot forensic snapshot captured when a completed batch observes
+/// [`ErrorCode::NumericalFault`], executed on the cold path right after `Thread::turn` returns
+/// where `&Background` is in scope and before `Queue::complete` releases the faulted slots.
+struct PendingNumericalFault {
+    batch: u64,
+    sequence: u64,
+    runner: usize,
+    function: String,
+    slots: Vec<u32>,
+}
 
 /// The retarget plans of a generation's modules, each by the key of the module it replaces.
 type Retargets = Vec<(Key, crate::runner::graphs::RetargetPlan)>;
@@ -73,17 +88,20 @@ struct CopyLanding {
     set: u64,
     copied: Event<Pending>,
     deferred: Vec<crate::runner::DeferredCopy>,
+    timing: Arc<profiling::copies::CopyTiming>,
     ends: Arc<CopyEnds>,
     queue: Arc<Queue>,
 }
 
 impl CopyLanding {
     /// Submits any deferred host-tier copies off `hlse.worker.execute`, waits until the device
-    /// ran the set's copies, publishes its end, and resumes every job parked for it.
+    /// ran the set's copies, folds the completed copy timing into the rank's [`CopyTiming`],
+    /// publishes its end, and resumes every job parked for it.
     fn land(mut self) {
         let mut ok = true;
+        let mut timed = Vec::new();
         for submit in self.deferred {
-            match submit() {
+            match submit(&self.timing, &mut timed) {
                 Ok(pending) => self.copied.join(pending),
                 Err(error) => {
                     tracing::warn!(
@@ -96,14 +114,21 @@ impl CopyLanding {
                 }
             }
         }
-        if let Err(error) = self.copied.wait() {
-            tracing::error!(
-                set = self.set,
-                %error,
-                "the block copies that started with a batch did not end on the device; they are \
-                 reported failed"
-            );
-            ok = false;
+        // Fold elapsed device time strictly before publishing completion so any `Job::Copied`
+        // stamp awakened by `ends.publish` observes the completed copy time immediately.
+        match (ok, self.copied.wait()) {
+            (true, Ok(completed)) => self.timing.complete_after(timed, &completed),
+            (false, Ok(_)) => self.timing.complete_on_error(timed),
+            (_, Err(error)) => {
+                tracing::error!(
+                    set = self.set,
+                    %error,
+                    "the block copies that started with a batch did not end on the device; they \
+                     are reported failed"
+                );
+                ok = false;
+                self.timing.complete_on_error(timed);
+            }
         }
         for id in self.ends.publish(self.set, ok) {
             self.queue.resume(ParkKey::Copies(id));
@@ -235,6 +260,8 @@ pub(super) struct Thread {
     /// The thread that observes the end of the block copies the rank started beside its batches
     /// and publishes it in [`Thread::ends`]. Spawned lazily with the first copy.
     copy_lander: Option<crate::runner::Lander<CopyLanding>>,
+    /// Per-rank host-tier copy timing shared between this worker thread and its copy lander.
+    copy_timing: Arc<profiling::copies::CopyTiming>,
     /// The end of the rank's block copies, as the copy lander publishes it.
     ends: Arc<CopyEnds>,
     /// Every block copy the rank started whose `Finish` it has not applied, by the number of the
@@ -252,15 +279,30 @@ pub(super) struct Thread {
     runner_by_function: HashMap<String, usize>,
     /// By runner, tokens and requests of a batch: the time from the launch of the last such
     /// batch to the landing of its outputs, which predicts when the next such batch ends.
-    /// The page-locked staging reserved for each batch in flight, by its submission's number:
-    /// what its step carves ([`Runner::host_staging`] and [`Runner::staging`]), held until
-    /// the batch ended ([`Thread::reserve_staging`]).
-    staging: HashMap<u64, platform::PinnedReservation>,
+    /// The page-locked staging reserved for each job in flight, by its submission's number:
+    /// what a batch step carves ([`Runner::host_staging`] and [`Runner::staging`]) or what a
+    /// stamp/switch/rollback settle carves (`Graphs::eager_staging`), held until the job ended
+    /// ([`Thread::reserve_staging`], [`Thread::reserve_settle_staging`]) and entered on this
+    /// worker thread for the duration of each turn.
+    staging: HashMap<u64, Arc<platform::PinnedReservation>>,
     /// For each runner, by its index, whether the executables its steps found stale are being
     /// instantiated off this thread ([`Thread::catch_up`]): set when the plans leave, cleared
     /// when the instantiated executables are installed.
     renewing: HashMap<usize, Arc<AtomicBool>>,
     step_times: HashMap<(usize, usize, usize), Duration>,
+    /// Moves `(sequence, from, to)` carried within the active 2-step pipeline window; populated
+    /// only when `carry_moves` executes non-empty moves and read only on a cold `NumericalFault`.
+    recent_moves: Vec<(u64, storage::runtime::Page, storage::runtime::Page)>,
+    /// Checkpoint state restores `(sequence, slot, position)` issued within the active 2-step
+    /// pipeline window; populated only when a batch carries `state_copies` and read only on a
+    /// cold `NumericalFault`.
+    recent_state_copies: Vec<(u64, u32, u32)>,
+    /// Single-shot forensic snapshot queued by `Thread::ended` strictly when a step observes
+    /// `ErrorCode::NumericalFault`, drained in `Thread::run` before completing the submission.
+    pending_numerical_fault: Option<PendingNumericalFault>,
+    /// Ensures at most one full arena readback snapshot runs per worker epoch (avoiding duplicate
+    /// dumps on the immediately pipelined follow-up batch).
+    numerical_fault_diagnosed: bool,
 }
 
 /// The moves carried out with one batch: their `Moved`, and the pending work over their copies'
@@ -395,6 +437,7 @@ impl Thread {
             stamp_lander: None,
             next_stamp: 0,
             copy_lander: None,
+            copy_timing: Arc::new(profiling::copies::CopyTiming::new()),
             ends: Arc::new(CopyEnds::default()),
             copying: HashMap::new(),
             copy_set_remaining: HashMap::new(),
@@ -403,6 +446,10 @@ impl Thread {
             step_times: HashMap::new(),
             staging: HashMap::new(),
             renewing: HashMap::new(),
+            recent_moves: Vec::new(),
+            recent_state_copies: Vec::new(),
+            pending_numerical_fault: None,
+            numerical_fault_diagnosed: false,
         }
     }
 
@@ -515,23 +562,34 @@ impl Thread {
                 job_range,
                 job.batch().map(|batch| batch.id.0),
             );
-            // A batch's step carves its page-locked staging from what is reserved for it: the
-            // worker reserves it here, before the batch's first turn, with its capability, and
-            // only this batch waits for the reservation.
-            if let Job::Execute { batch, .. } = &job
-                && let Err(error) = self.reserve_staging(background, number, batch)
-            {
+            // A job that carves page-locked staging (a batch step, or a stamp/switch/rollback
+            // that may settle rotated state rings via `Graphs::run_eager`) reserves its own
+            // exclusive staging slab here before its turn and binds it to this worker thread for
+            // the turn so no job can steal from or fragment another's reservation.
+            let reserve_result = match &job {
+                Job::Execute { batch, .. } => self.reserve_staging(background, number, batch),
+                Job::Stamp { .. } | Job::Copied { .. } | Job::Switch(_) | Job::Rollback(_)
+                    if !self.staging.contains_key(&number) =>
+                {
+                    self.reserve_settle_staging(background, number)
+                }
+                _ => Ok(()),
+            };
+            if let Err(error) = reserve_result {
                 drop(range);
-                tracing::warn!(device = ?self.device, %error, "a batch's staging was not reserved");
+                tracing::warn!(device = ?self.device, %error, "a job's staging was not reserved");
                 self.queue.complete(submission, Err(error));
                 continue;
             }
+            let staging = self.staging.get(&number).cloned();
+            let _staging = staging.as_deref().map(platform::PinnedReservation::enter);
             let turn = self.turn(
                 job,
                 &submission,
                 started.saturating_duration_since(submitted),
                 lent,
             );
+            drop(_staging);
             drop(range);
             let turn_wall_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
             if turn_wall_us >= service::loop_stall_threshold_us() {
@@ -576,6 +634,9 @@ impl Thread {
                 }
                 Ok(Turn::Complete(returned)) => {
                     self.staging.remove(&number);
+                    if let Some(fault) = self.pending_numerical_fault.take() {
+                        self.diagnose_numerical_fault(background, &fault);
+                    }
                     self.queue.complete(submission, Ok(returned));
                 }
                 Ok(Turn::Detached) => {
@@ -625,7 +686,27 @@ impl Thread {
         let bytes = usize::try_from(bytes)
             .map_err(|_| Error::Invariant(format!("a step's staging of {bytes} bytes")))?;
         let reserved = platform::reserve_pinned(background, device, bytes)?;
-        self.staging.insert(number, reserved);
+        self.staging.insert(number, Arc::new(reserved));
+        Ok(())
+    }
+
+    /// Reserves the page-locked staging a stamp, shape switch, or shape rollback may carve when
+    /// settling rotated state rings via [`Graphs::run_eager`]: the sum of each runner's base eager
+    /// staging (`Graphs::eager_staging(0)`).
+    fn reserve_settle_staging(&mut self, background: &Background, number: u64) -> Result<()> {
+        let Some(device) = self.device else {
+            return Ok(());
+        };
+        let bytes = self.runners.iter().fold(0_u64, |acc, runner| {
+            acc.saturating_add(runner.graphs().eager_staging(0))
+        });
+        if bytes == 0 {
+            return Ok(());
+        }
+        let bytes = usize::try_from(bytes)
+            .map_err(|_| Error::Invariant(format!("a settle's staging of {bytes} bytes")))?;
+        let reserved = platform::reserve_pinned(background, device, bytes)?;
+        self.staging.insert(number, Arc::new(reserved));
         Ok(())
     }
 
@@ -1019,7 +1100,7 @@ impl Thread {
 
                 let index = self.runner_of(&batch.function)?;
                 let output = self.runners[index].execute(&batch, &self.tables);
-                let ended = self.ended(&batch, sequence, output, copies, queued)?;
+                let ended = self.ended(index, &batch, sequence, output, copies, queued)?;
 
                 let launch_to_landing = Duration::from_micros(ended.value.0.timing.device_us);
                 if !launch_to_landing.is_zero() {
@@ -1071,10 +1152,11 @@ impl Thread {
                     Error::Invariant("stamp resumed before its settle event completed".into())
                 })?;
                 result?;
-                Ok(ControlFlow::Break(Ended::value((
-                    BatchOutput::default(),
-                    requests,
-                ))))
+                let output = BatchOutput {
+                    forward_stats: self.copy_timing.forward_stats(),
+                    ..BatchOutput::default()
+                };
+                Ok(ControlFlow::Break(Ended::value((output, requests))))
             }
             Job::AttachHostRegions { regions, parts } => {
                 self.tables.attach_host_regions(&regions, &parts);
@@ -1360,10 +1442,11 @@ impl Thread {
         }
 
         if settled.is_complete()? {
-            return Ok(ControlFlow::Break(Ended::value((
-                BatchOutput::default(),
-                requests,
-            ))));
+            let output = BatchOutput {
+                forward_stats: self.copy_timing.forward_stats(),
+                ..BatchOutput::default()
+            };
+            return Ok(ControlFlow::Break(Ended::value((output, requests))));
         }
 
         let id = self.next_stamp;
@@ -1457,6 +1540,15 @@ impl Thread {
             && !is_alone
         {
             self.carry_moves((sequence, batch.copy_budget), tables);
+        }
+        if !batch.columns.state_copies.is_empty() {
+            let seq = sequence.unwrap_or(self.numbered.launched());
+            self.recent_state_copies
+                .retain(|(prev, _, _)| seq.saturating_sub(*prev) <= FAULT_WINDOW_STEPS);
+            for copy in &batch.columns.state_copies {
+                self.recent_state_copies
+                    .push((seq, copy.slot, copy.position));
+            }
         }
         let writing = service::span::now();
         // The table writes and resets every runner issued on its stream end with the batch,
@@ -1575,6 +1667,7 @@ impl Thread {
 
         let output = self.runners[index].execute(&batch, &self.tables);
         let result = self.ended(
+            index,
             &batch,
             sequence.unwrap_or(self.numbered.launched()),
             output,
@@ -1597,6 +1690,7 @@ impl Thread {
     /// whose starts the batch's settlement carries ([`Thread::settle`]).
     fn ended(
         &mut self,
+        runner: usize,
         batch: &ScheduleOutput,
         sequence: u64,
         output: Result<Event<Completed, BatchOutput>>,
@@ -1657,9 +1751,34 @@ impl Thread {
                 ran,
                 step_us,
                 self.markers.as_deref(),
+                Some(self.copy_timing.as_ref()),
             );
         }
         self.counters.steps.fetch_add(1, Ordering::Relaxed);
+
+        if !self.numerical_fault_diagnosed
+            && output
+                .calls
+                .iter()
+                .any(|call| call.error_code == Some(ErrorCode::NumericalFault))
+        {
+            let mut slots: Vec<u32> = output
+                .calls
+                .iter()
+                .zip(&batch.columns.rows.calls)
+                .filter(|(out, _)| out.error_code == Some(ErrorCode::NumericalFault))
+                .map(|(_, call)| call.slot)
+                .collect();
+            slots.sort_unstable();
+            slots.dedup();
+            self.pending_numerical_fault = Some(PendingNumericalFault {
+                batch: batch.id.0,
+                sequence,
+                runner,
+                function: batch.function.to_string(),
+                slots,
+            });
+        }
 
         // A media call is seconds of work a few times per request, so one line each is the
         // request's timeline; a token batch's would be the log.
@@ -1890,9 +2009,15 @@ impl Thread {
         };
 
         let mut moved = Vec::with_capacity(moves.len());
+        self.recent_moves
+            .retain(|(prev, _, _)| sequence.saturating_sub(*prev) <= FAULT_WINDOW_STEPS);
         for (page_move, zero_copy) in &moves {
             let ok = page_move.possible && (!page_move.copies || *zero_copy || issued);
             self.tables.moved(page_move, ok);
+            if ok {
+                self.recent_moves
+                    .push((sequence, page_move.page, page_move.to));
+            }
             let mut request = PageTable::moved_request(page_move, ok, Vec::new());
             add_stamp(&mut request, group, sequence);
             moved.push(request);
@@ -1900,6 +2025,52 @@ impl Thread {
         let carried = self.moved.entry(sequence).or_default();
         carried.moved.extend(moved);
         carried.copies.extend(completion);
+    }
+
+    /// Runs the single-shot cold-path forensic snapshot for a step that observed
+    /// [`ErrorCode::NumericalFault`] before completing the worker submission.
+    fn diagnose_numerical_fault(&mut self, background: &Background, fault: &PendingNumericalFault) {
+        if self.numerical_fault_diagnosed {
+            return;
+        }
+        self.numerical_fault_diagnosed = true;
+
+        let recent_moves: Vec<(u64, storage::runtime::Page, storage::runtime::Page)> = self
+            .recent_moves
+            .iter()
+            .copied()
+            .filter(|(seq, _, _)| {
+                *seq <= fault.sequence && fault.sequence.saturating_sub(*seq) <= FAULT_WINDOW_STEPS
+            })
+            .collect();
+        let recent_state_copies: Vec<(u64, u32, u32)> = self
+            .recent_state_copies
+            .iter()
+            .copied()
+            .filter(|(seq, _, _)| {
+                *seq <= fault.sequence && fault.sequence.saturating_sub(*seq) <= FAULT_WINDOW_STEPS
+            })
+            .collect();
+        let ctx = NumericalFaultContext {
+            batch: fault.batch,
+            sequence: fault.sequence,
+            function: &fault.function,
+            slots: &fault.slots,
+            recent_moves: &recent_moves,
+            recent_state_copies: &recent_state_copies,
+        };
+        tracing::error!(
+            rank = self.rank,
+            device = ?self.device,
+            batch = fault.batch,
+            sequence = fault.sequence,
+            function = %fault.function,
+            slots = ?fault.slots,
+            recent_moves = recent_moves.len(),
+            recent_state_copies = recent_state_copies.len(),
+            "NumericalFault forensic snapshot: starting single-shot per-rank dump"
+        );
+        self.runners[fault.runner].diagnose_numerical_fault(background, &self.tables, &ctx);
     }
 
     /// Starts, beside the batch numbered `sequence` that runner `index` runs next, every copy no
@@ -2057,6 +2228,7 @@ impl Thread {
             set,
             copied,
             deferred,
+            timing: Arc::clone(&self.copy_timing),
             ends: Arc::clone(&self.ends),
             queue: Arc::clone(&self.queue),
         };

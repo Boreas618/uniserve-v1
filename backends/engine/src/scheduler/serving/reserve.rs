@@ -854,11 +854,16 @@ impl Scheduler {
             }
             // Step 2 (steady state `free_pool == 0`): unified memory, so `ro` takes the writable
             // half's surplus before it evicts a cached block. The shift runs on the update thread;
-            // while it is in flight the publishes that lack room wait in `rw`, which the policy
-            // keeps above its held units, its step reserve and a hysteresis band.
+            // while it is in flight (or temporarily deferred by `SharedSession`/`Draining` while
+            // `rw` retains surplus above `rw_high`), the publishes that lack room stay parked in
+            // `rw` instead of evicting shared prefix blocks from `ro`.
             let rw_reserve = rw_reserve_bytes.get(&rw).copied().unwrap_or(0);
-            if !ro_bounded && self.grow_immutable(ro, lack_bytes, rw_reserve) {
-                continue;
+            if !ro_bounded {
+                match self.grow_immutable(ro, lack_bytes, rw_reserve) {
+                    super::super::arenas::ImmutableGrowth::Expanding
+                    | super::super::arenas::ImmutableGrowth::Deferred => continue,
+                    super::super::arenas::ImmutableGrowth::Evict => {}
+                }
             }
             // Step 3 (the policy refused the shift, or an active shrinking bound on `ro`): recycle
             // cold unheld cached blocks in `ro` by in-place LRU eviction (zero VMM calls).
@@ -1084,9 +1089,13 @@ impl Scheduler {
             if self.immutable_awaiting_growth(ro) {
                 return;
             }
-            // Unified memory: the writable half's surplus before any cached block.
-            if self.grow_immutable(ro, missing_bytes, self.dual_rw_reserve_bytes(rw)) {
-                return;
+            // Unified memory: the writable half's surplus before any cached block; while `RwToRo`
+            // is temporarily suppressed (`SharedSession`/`Draining`) and `rw` retains surplus,
+            // keep publishes parked in `rw` rather than evicting shared `ro` prefix blocks.
+            match self.grow_immutable(ro, missing_bytes, self.dual_rw_reserve_bytes(rw)) {
+                super::super::arenas::ImmutableGrowth::Expanding
+                | super::super::arenas::ImmutableGrowth::Deferred => return,
+                super::super::arenas::ImmutableGrowth::Evict => {}
             }
         }
         for index in 0..self.groups.len() {
@@ -1106,7 +1115,7 @@ impl Scheduler {
     /// Exact scheduled-batch reserve bytes required in mutable arena `rw` across all groups that
     /// map it, so reactive publish relief (`relieve_immutable_publish`) respects the same
     /// `rw_keep` floor as proactive [`Self::refill_immutable`].
-    fn dual_rw_reserve_bytes(&self, rw: u32) -> u64 {
+    pub(in crate::scheduler) fn dual_rw_reserve_bytes(&self, rw: u32) -> u64 {
         let mut need = Places::default();
         for index in 0..self.groups.len() {
             for class in self.class_rooms(index) {

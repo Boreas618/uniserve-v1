@@ -137,7 +137,13 @@ impl EntryMeta {
     }
 
     /// Whether this request is a `Reply` or `Moved` (owes zero completion-queue bytes).
-    pub fn is_reply(&self) -> bool {
+    pub fn is_reply(&self) -> (res: bool)
+        ensures
+            res <==> match self.kind {
+                RequestKind::ReplyOrMoved => true,
+                _ => false,
+            },
+    {
         matches!(self.kind, RequestKind::ReplyOrMoved)
     }
 
@@ -596,12 +602,68 @@ impl QueueOrder {
         self.next_submission
     }
 
+    pub closed spec fn spec_next_entry(&self) -> u64 {
+        self.next_entry
+    }
+
+    pub closed spec fn spec_next_mapping(&self) -> u64 {
+        self.next_mapping
+    }
+
     pub closed spec fn spec_copy_count(&self) -> nat {
         self.copies.keys_spec().len()
     }
 
     pub closed spec fn spec_owner_has_slot(&self, owner: u64) -> bool {
         self.owners.dom_spec().contains(owner) && self.owners.map_view()[owner].slot.is_some()
+    }
+
+    pub closed spec fn spec_owners_dom(&self) -> Set<u64> {
+        self.owners.dom_spec()
+    }
+
+    pub closed spec fn spec_owner_unattached(&self, owner: u64) -> bool {
+        self.owners.dom_spec().contains(owner) && self.owners.map_view()[owner].slot.is_none()
+    }
+
+    pub closed spec fn spec_entries_dom(&self) -> Set<u64> {
+        self.entries.dom_spec()
+    }
+
+    pub closed spec fn spec_entry_is_reply(&self, entry: u64) -> bool {
+        self.entries.dom_spec().contains(entry)
+            && match self.entries.map_view()[entry].kind {
+                RequestKind::ReplyOrMoved => true,
+                _ => false,
+            }
+    }
+
+    pub closed spec fn spec_outstanding_dom(&self) -> Set<u64> {
+        self.outstanding.dom_spec()
+    }
+
+    pub closed spec fn spec_unmapped_dom(&self) -> Set<u64> {
+        self.unmapped.dom_spec()
+    }
+
+    pub closed spec fn spec_copies_dom(&self) -> Set<u64> {
+        self.copies.dom_spec()
+    }
+
+    pub closed spec fn spec_copy_deadline(&self, copy: u64) -> Option<u64> {
+        self.copies.map_view()[copy].deadline_ns
+    }
+
+    pub closed spec fn spec_given_up_len(&self) -> nat {
+        self.given_up@.len()
+    }
+
+    pub closed spec fn spec_last_completion_lane(&self) -> Option<OrderLane> {
+        self.last_completion_lane
+    }
+
+    pub closed spec fn spec_outputs(&self) -> Seq<OrderOutput> {
+        self.output.view()
     }
 
     // ------------------------------------------------------------------------
@@ -1168,7 +1230,11 @@ impl QueueOrder {
             old(self).spec_inv(),
         ensures
             final(self).spec_inv(),
+            res == old(self).next_entry,
             res >= 1,
+            final(self).next_entry == old(self).next_entry.saturating_add(1),
+            final(self).next_submission == old(self).next_submission,
+            final(self).next_mapping == old(self).next_mapping,
             final(self).owners == old(self).owners,
             final(self).entries == old(self).entries,
             final(self).unmapped == old(self).unmapped,
@@ -1176,9 +1242,11 @@ impl QueueOrder {
             final(self).unanswered_items == old(self).unanswered_items,
             final(self).stamping == old(self).stamping,
             final(self).stamping_by_owner == old(self).stamping_by_owner,
+            final(self).last_completion_lane == old(self).last_completion_lane,
             final(self).behind_grows == old(self).behind_grows,
             final(self).copies == old(self).copies,
             final(self).filling == old(self).filling,
+            final(self).output.view() == old(self).output.view(),
     {
         let id = self.next_entry;
         self.next_entry = self.next_entry.saturating_add(1);
@@ -1190,7 +1258,11 @@ impl QueueOrder {
             old(self).spec_inv(),
         ensures
             final(self).spec_inv(),
+            res == old(self).next_submission,
             res >= 1,
+            final(self).next_submission == old(self).next_submission.saturating_add(1),
+            final(self).next_entry == old(self).next_entry,
+            final(self).next_mapping == old(self).next_mapping,
             final(self).owners == old(self).owners,
             final(self).entries == old(self).entries,
             final(self).unmapped == old(self).unmapped,
@@ -1198,9 +1270,11 @@ impl QueueOrder {
             final(self).unanswered_items == old(self).unanswered_items,
             final(self).stamping == old(self).stamping,
             final(self).stamping_by_owner == old(self).stamping_by_owner,
+            final(self).last_completion_lane == old(self).last_completion_lane,
             final(self).behind_grows == old(self).behind_grows,
             final(self).copies == old(self).copies,
             final(self).filling == old(self).filling,
+            final(self).output.view() == old(self).output.view(),
     {
         let id = self.next_submission;
         self.next_submission = self.next_submission.saturating_add(1);
@@ -1212,7 +1286,11 @@ impl QueueOrder {
             old(self).spec_inv(),
         ensures
             final(self).spec_inv(),
+            res == old(self).next_mapping,
             res >= 1,
+            final(self).next_mapping == old(self).next_mapping.saturating_add(1),
+            final(self).next_submission == old(self).next_submission,
+            final(self).next_entry == old(self).next_entry,
             final(self).owners == old(self).owners,
             final(self).entries == old(self).entries,
             final(self).unmapped == old(self).unmapped,
@@ -1220,9 +1298,11 @@ impl QueueOrder {
             final(self).unanswered_items == old(self).unanswered_items,
             final(self).stamping == old(self).stamping,
             final(self).stamping_by_owner == old(self).stamping_by_owner,
+            final(self).last_completion_lane == old(self).last_completion_lane,
             final(self).behind_grows == old(self).behind_grows,
             final(self).copies == old(self).copies,
             final(self).filling == old(self).filling,
+            final(self).output.view() == old(self).output.view(),
     {
         let id = self.next_mapping;
         self.next_mapping = self.next_mapping.saturating_add(1);
@@ -1297,11 +1377,23 @@ impl QueueOrder {
             final(self).spec_inv(),
             !final(self).owners.dom_spec().contains(owner),
             !final(self).unmapped.dom_spec().contains(owner),
+            final(self).next_entry == old(self).next_entry,
+            final(self).next_submission == old(self).next_submission,
+            final(self).entries == old(self).entries,
+            final(self).outstanding == old(self).outstanding,
+            final(self).last_completion_lane == old(self).last_completion_lane,
+            final(self).output.view().len() >= old(self).output.view().len(),
+            final(self).output.view().subrange(0, old(self).output.view().len() as int)
+                == old(self).output.view(),
     {
         let _ = self.owners.remove(&owner);
         if let Some(mapping_ids) = self.unmapped.remove(&owner) {
             if !mapping_ids.is_empty() {
                 self.output.push_back(OrderOutput::DiscardUnmapped { mapping_ids });
+                proof {
+                    assert(self.output.view().subrange(0, old(self).output.view().len() as int)
+                        =~= old(self).output.view());
+                }
             }
         }
     }
@@ -1318,6 +1410,15 @@ impl QueueOrder {
             old(self).spec_inv(),
         ensures
             final(self).spec_inv(),
+            final(self).next_entry == old(self).next_entry,
+            final(self).next_submission >= old(self).next_submission,
+            final(self).owners == old(self).owners,
+            final(self).entries == old(self).entries,
+            final(self).unmapped == old(self).unmapped,
+            final(self).outstanding == old(self).outstanding,
+            final(self).output.view().len() >= old(self).output.view().len(),
+            final(self).output.view().subrange(0, old(self).output.view().len() as int)
+                == old(self).output.view(),
     {
         let key = self.alloc_submission();
         added_keys.push(key);
@@ -1350,6 +1451,10 @@ impl QueueOrder {
             },
         );
         self.output.push_back(OrderOutput::SendStamp { group, entry });
+        proof {
+            assert(self.output.view().subrange(0, old(self).output.view().len() as int)
+                =~= old(self).output.view());
+        }
     }
 
     fn growth_ended(&mut self, owner: u64)
@@ -1357,6 +1462,13 @@ impl QueueOrder {
             old(self).spec_inv(),
         ensures
             final(self).spec_inv(),
+            final(self).next_entry == old(self).next_entry,
+            final(self).next_submission == old(self).next_submission,
+            final(self).owners == old(self).owners,
+            final(self).entries == old(self).entries,
+            final(self).unmapped == old(self).unmapped,
+            final(self).outstanding == old(self).outstanding,
+            final(self).output.view() == old(self).output.view(),
     {
         let mut owner_keys: Vec<u64> = Vec::new();
         if let Some(keys) = self.stamping_by_owner.get(&owner) {
@@ -1410,6 +1522,15 @@ impl QueueOrder {
             old(self).spec_inv(),
         ensures
             final(self).spec_inv(),
+            final(self).next_entry == old(self).next_entry,
+            final(self).next_submission >= old(self).next_submission,
+            final(self).owners == old(self).owners,
+            final(self).entries == old(self).entries,
+            final(self).unmapped == old(self).unmapped,
+            final(self).outstanding == old(self).outstanding,
+            final(self).output.view().len() >= old(self).output.view().len(),
+            final(self).output.view().subrange(0, old(self).output.view().len() as int)
+                == old(self).output.view(),
     {
         if let Some(key) = self.latest_stamping(owner) {
             if let Some(idx) = self.stamping.find(&key) {
@@ -1446,7 +1567,17 @@ impl QueueOrder {
             old(self).spec_inv(),
         ensures
             final(self).spec_inv(),
+            final(self).next_entry == old(self).next_entry,
+            final(self).next_submission >= old(self).next_submission,
+            final(self).owners == old(self).owners,
+            final(self).entries == old(self).entries,
+            final(self).unmapped == old(self).unmapped,
+            final(self).outstanding == old(self).outstanding,
+            final(self).output.view().len() >= old(self).output.view().len(),
+            final(self).output.view().subrange(0, old(self).output.view().len() as int)
+                == old(self).output.view(),
     {
+        let ghost out_before = old(self).output.view();
         let (is_detach, gives_up, needs_stamp, req_owner) = match self.entries.get(&entry) {
             Some(meta) => (
                 meta.is_detach(),
@@ -1463,9 +1594,18 @@ impl QueueOrder {
                     while i < bg.waiting.len()
                         invariant
                             self.spec_inv(),
+                            self.next_entry == old(self).next_entry,
+                            self.next_submission >= old(self).next_submission,
+                            self.owners == old(self).owners,
+                            self.entries == old(self).entries,
+                            self.unmapped == old(self).unmapped,
+                            self.outstanding == old(self).outstanding,
+                            self.output.view().len() >= out_before.len(),
+                            self.output.view().subrange(0, out_before.len() as int) == out_before,
                             i <= bg.waiting@.len(),
                         decreases bg.waiting@.len() - i,
                     {
+                        let ghost prev_out = self.output.view();
                         let earlier = bg.waiting[i];
                         let (e_stamp, e_req_owner) = match self.entries.get(&earlier) {
                             Some(m) => (m.needs_stamp(), m.owner),
@@ -1479,12 +1619,17 @@ impl QueueOrder {
                             e_req_owner,
                             added_keys,
                         );
+                        proof {
+                            assert(self.output.view().subrange(0, out_before.len() as int)
+                                =~= prev_out.subrange(0, out_before.len() as int));
+                        }
                         i = i + 1;
                     }
                     self.growth_ended(owner);
                 }
             }
         }
+        let ghost mid_out = self.output.view();
         if let Some((owner, group)) = owned {
             if let Some(idx) = self.behind_grows.find(&owner) {
                 let mut bg = BehindGrow {
@@ -1503,6 +1648,10 @@ impl QueueOrder {
                 return;
             }
             self.enqueue_after_growth(entry, owner, group, needs_stamp, req_owner, added_keys);
+            proof {
+                assert(self.output.view().subrange(0, out_before.len() as int)
+                    =~= mid_out.subrange(0, out_before.len() as int));
+            }
             return;
         }
         self.held_hot.push(entry);
@@ -1553,9 +1702,32 @@ impl QueueOrder {
             old(self).spec_inv(),
         ensures
             final(self).spec_inv(),
+            final(self).next_entry == old(self).next_entry.saturating_add(1),
+            final(self).next_submission >= old(self).next_submission,
+            final(self).entries.dom_spec().contains(old(self).next_entry),
+            final(self).outstanding == old(self).outstanding,
+            final(self).output.view().len() > old(self).output.view().len(),
+            final(self).output.view().subrange(0, old(self).output.view().len() as int)
+                == old(self).output.view(),
+            final(self).output.view()[old(self).output.view().len() as int]
+                == (OrderOutput::Stored {
+                entry: old(self).next_entry,
+            }),
+            !direct_cold ==> match meta.kind {
+                RequestKind::Attach { owner, .. } => final(self).owners.dom_spec().contains(owner),
+                RequestKind::Detach { owner } => !final(self).owners.dom_spec().contains(owner)
+                    && !final(self).unmapped.dom_spec().contains(owner),
+                _ => true,
+            },
     {
+        let ghost out_before = old(self).output.view();
         let entry = self.alloc_entry();
         self.output.push_back(OrderOutput::Stored { entry });
+        let ghost after_store_out = self.output.view();
+        proof {
+            assert(after_store_out.subrange(0, out_before.len() as int) =~= out_before);
+            assert(after_store_out[out_before.len() as int] == OrderOutput::Stored { entry });
+        }
 
         if direct_cold {
             self.entries.insert(entry, meta);
@@ -1581,6 +1753,12 @@ impl QueueOrder {
 
         if let RequestKind::Detach { owner: d_owner } = kind {
             self.remove_owner_and_unmapped(d_owner);
+            proof {
+                assert(self.output.view().subrange(0, out_before.len() as int)
+                    =~= after_store_out.subrange(0, out_before.len() as int));
+                assert(self.output.view()[out_before.len() as int]
+                    == after_store_out[out_before.len() as int]);
+            }
         }
 
         self.entries.insert(entry, meta);
@@ -1626,8 +1804,15 @@ impl QueueOrder {
             (Some(o), Some(g)) => Some((o, g)),
             _ => None,
         };
+        let ghost pre_enq_out = self.output.view();
         let mut added_keys: Vec<u64> = Vec::new();
         self.enqueue_entry(entry, owned, &mut added_keys);
+        proof {
+            assert(self.output.view().subrange(0, out_before.len() as int)
+                =~= pre_enq_out.subrange(0, out_before.len() as int));
+            assert(self.output.view()[out_before.len() as int]
+                == pre_enq_out[out_before.len() as int]);
+        }
     }
 
     fn remove_stamp_key_from_indexes(&mut self, key: u64, owner: Option<u64>, req_owner: Option<u64>)
@@ -1635,6 +1820,10 @@ impl QueueOrder {
             old(self).spec_inv(),
         ensures
             final(self).spec_inv(),
+            final(self).next_entry == old(self).next_entry,
+            final(self).next_submission == old(self).next_submission,
+            final(self).outstanding == old(self).outstanding,
+            final(self).output.view() == old(self).output.view(),
     {
         if let Some(o) = owner {
             if let Some(idx) = self.stamping_by_owner.find(&o) {
@@ -1658,6 +1847,10 @@ impl QueueOrder {
             old(self).spec_inv(),
         ensures
             final(self).spec_inv(),
+            final(self).next_entry == old(self).next_entry,
+            final(self).next_submission == old(self).next_submission,
+            final(self).outstanding == old(self).outstanding,
+            final(self).output.view() == old(self).output.view(),
     {
         let growing_owner = match owner {
             Some(o) if self.behind_grows.contains_key(&o) => Some(o),
@@ -1716,15 +1909,28 @@ impl QueueOrder {
             old(self).spec_inv(),
         ensures
             final(self).spec_inv(),
+            final(self).next_entry >= old(self).next_entry,
+            final(self).next_submission >= old(self).next_submission,
+            final(self).outstanding == old(self).outstanding,
+            final(self).output.view().len() >= old(self).output.view().len(),
+            final(self).output.view().subrange(0, old(self).output.view().len() as int)
+                == old(self).output.view(),
     {
+        let ghost out_before = old(self).output.view();
         let mut followed: Vec<(u64, Option<u64>, u32, Vec<u64>)> = Vec::new();
         let mut i: usize = 0;
         while i < items.len()
             invariant
                 self.spec_inv(),
+                self.next_entry >= old(self).next_entry,
+                self.next_submission == old(self).next_submission,
+                self.outstanding == old(self).outstanding,
+                self.output.view().len() >= out_before.len(),
+                self.output.view().subrange(0, out_before.len() as int) == out_before,
                 i <= items@.len(),
             decreases items@.len() - i,
         {
+            let ghost prev_out = self.output.view();
             match &items[i] {
                 ReturnedStampItem::Matched { key } => {
                     let k = *key;
@@ -1741,6 +1947,10 @@ impl QueueOrder {
                     self.output.push_back(OrderOutput::Stored { entry });
                     self.entries.insert(entry, meta.clone());
                     self.held_hot.push(entry);
+                    proof {
+                        assert(self.output.view().subrange(0, out_before.len() as int)
+                            =~= prev_out.subrange(0, out_before.len() as int));
+                    }
                 }
             }
             i = i + 1;
@@ -1751,6 +1961,11 @@ impl QueueOrder {
         while f < followed.len()
             invariant
                 self.spec_inv(),
+                self.next_entry >= old(self).next_entry,
+                self.next_submission >= old(self).next_submission,
+                self.outstanding == old(self).outstanding,
+                self.output.view().len() >= out_before.len(),
+                self.output.view().subrange(0, out_before.len() as int) == out_before,
                 f <= followed@.len(),
             decreases followed@.len() - f,
         {
@@ -1767,18 +1982,33 @@ impl QueueOrder {
             while j < following_entries.len()
                 invariant
                     self.spec_inv(),
+                    self.next_entry >= old(self).next_entry,
+                    self.next_submission >= old(self).next_submission,
+                    self.outstanding == old(self).outstanding,
+                    self.output.view().len() >= out_before.len(),
+                    self.output.view().subrange(0, out_before.len() as int) == out_before,
                     j <= following_entries@.len(),
                 decreases following_entries@.len() - j,
             {
+                let ghost prev_out = self.output.view();
                 self.enqueue_entry(following_entries[j], owned, &mut added_keys);
+                proof {
+                    assert(self.output.view().subrange(0, out_before.len() as int)
+                        =~= prev_out.subrange(0, out_before.len() as int));
+                }
                 j = j + 1;
             }
             self.stamp_followed(key, owner, &added_keys);
             f = f + 1;
         }
 
+        let ghost pre_coal_out = self.output.view();
         if self.held_hot.len() > grow_start && self.held_hot.len() - grow_start >= 2 {
             self.output.push_back(OrderOutput::CoalesceWindow { from: grow_start });
+            proof {
+                assert(self.output.view().subrange(0, out_before.len() as int)
+                    =~= pre_coal_out.subrange(0, out_before.len() as int));
+            }
         }
     }
 
@@ -1792,6 +2022,10 @@ impl QueueOrder {
             old(self).spec_inv(),
         ensures
             final(self).spec_inv(),
+            !final(self).entries.dom_spec().contains(absorbed_entry),
+            final(self).next_submission == old(self).next_submission,
+            final(self).outstanding == old(self).outstanding,
+            final(self).output.view() == old(self).output.view(),
     {
         self.held_hot = vec_remove_first_u64(&self.held_hot, absorbed_entry);
         let _ = self.entries.remove(&absorbed_entry);
@@ -1815,6 +2049,10 @@ impl QueueOrder {
             old(self).spec_inv(),
         ensures
             final(self).spec_inv(),
+            forall|i: int| 0 <= i < dropped@.len() ==> !final(self).entries.dom_spec().contains(dropped@[i]),
+            final(self).next_submission == old(self).next_submission,
+            final(self).outstanding == old(self).outstanding,
+            final(self).output.view() == old(self).output.view(),
     {
         if dropped.is_empty() {
             return;
@@ -1886,6 +2124,10 @@ impl QueueOrder {
             invariant
                 self.spec_inv(),
                 d <= dropped@.len(),
+                self.next_submission == old(self).next_submission,
+                self.outstanding == old(self).outstanding,
+                self.output.view() == old(self).output.view(),
+                forall|z: int| 0 <= z < d ==> !self.entries.dom_spec().contains(dropped@[z]),
             decreases dropped@.len() - d,
         {
             let _ = self.entries.remove(&dropped[d]);
@@ -1922,7 +2164,15 @@ impl QueueOrder {
             old(self).spec_inv(),
         ensures
             final(self).spec_inv(),
+            final(self).next_submission >= old(self).next_submission,
+            final(self).outstanding == old(self).outstanding,
+            final(self).owners == old(self).owners,
+            final(self).entries == old(self).entries,
+            final(self).output.view().len() >= old(self).output.view().len(),
+            final(self).output.view().subrange(0, old(self).output.view().len() as int)
+                == old(self).output.view(),
     {
+        let ghost out_before = old(self).output.view();
         // 1. Release owners whose unanswered `Grow`s have completed.
         let mut ready_owners: Vec<u64> = Vec::new();
         let mut i: usize = 0;
@@ -1942,6 +2192,12 @@ impl QueueOrder {
         while r < ready_owners.len()
             invariant
                 self.spec_inv(),
+                self.next_submission >= old(self).next_submission,
+                self.outstanding == old(self).outstanding,
+                self.owners == old(self).owners,
+                self.entries == old(self).entries,
+                self.output.view().len() >= out_before.len(),
+                self.output.view().subrange(0, out_before.len() as int) == out_before,
                 r <= ready_owners@.len(),
             decreases ready_owners@.len() - r,
         {
@@ -1952,10 +2208,21 @@ impl QueueOrder {
                 while j < bg.waiting.len()
                     invariant
                         self.spec_inv(),
+                        self.next_submission >= old(self).next_submission,
+                        self.outstanding == old(self).outstanding,
+                        self.owners == old(self).owners,
+                        self.entries == old(self).entries,
+                        self.output.view().len() >= out_before.len(),
+                        self.output.view().subrange(0, out_before.len() as int) == out_before,
                         j <= bg.waiting@.len(),
                     decreases bg.waiting@.len() - j,
                 {
+                    let ghost prev_out = self.output.view();
                     self.enqueue_entry(bg.waiting[j], Some((owner, bg.group)), &mut added_keys);
+                    proof {
+                        assert(self.output.view().subrange(0, out_before.len() as int)
+                            =~= prev_out.subrange(0, out_before.len() as int));
+                    }
                     j = j + 1;
                 }
                 if !self.behind_grows.contains_key(&owner) {
@@ -2011,6 +2278,15 @@ impl QueueOrder {
             old(self).spec_inv(),
         ensures
             final(self).spec_inv(),
+            final(self).next_submission == old(self).next_submission.saturating_add(1),
+            !final(self).entries.dom_spec().contains(entry),
+            final(self).output.view() == old(self).output.view(),
+            (old(self).entries.dom_spec().contains(entry)
+                && !old(self).spec_entry_is_reply(entry))
+                ==> final(self).outstanding.dom_spec().contains(old(self).next_submission),
+            (!old(self).entries.dom_spec().contains(entry)
+                || old(self).spec_entry_is_reply(entry))
+                ==> final(self).outstanding == old(self).outstanding,
     {
         match lane {
             OrderLane::Hot => {
@@ -2120,6 +2396,11 @@ impl QueueOrder {
             old(self).spec_inv(),
         ensures
             final(self).spec_inv(),
+            final(self).next_submission == old(self).next_submission,
+            final(self).outstanding == old(self).outstanding,
+            final(self).owners == old(self).owners,
+            final(self).entries == old(self).entries,
+            final(self).output.view() == old(self).output.view(),
     {
         if self.cold_evicts.is_empty() {
             return;
@@ -2180,6 +2461,9 @@ impl QueueOrder {
             old(self).spec_inv(),
         ensures
             final(self).spec_inv(),
+            final(self).outstanding == old(self).outstanding,
+            final(self).last_completion_lane == old(self).last_completion_lane,
+            final(self).output.view().len() >= old(self).output.view().len(),
             !final(self).copies.dom_spec().contains(copy),
             forall|c: u64|
                 #[trigger] final(self).copies.dom_spec().contains(c) ==> (
@@ -2240,6 +2524,21 @@ impl QueueOrder {
             old(self).spec_inv(),
         ensures
             final(self).spec_inv(),
+            final(self).output.view().len() > old(self).output.view().len(),
+            !old(self).outstanding.dom_spec().contains(number) ==> (
+                final(self).outstanding.dom_spec() == old(self).outstanding.dom_spec()
+                    && final(self).output.view() == old(self).output.view().push(
+                        OrderOutput::UnknownCompletion { number },
+                    )
+            ),
+            old(self).outstanding.dom_spec().contains(number) ==> {
+                &&& final(self).last_completion_lane.is_some()
+                &&& (matches!(kind, CompletionKind::FollowedProgress)
+                    ==> final(self).outstanding.dom_spec() == old(self).outstanding.dom_spec())
+                &&& ((!matches!(kind, CompletionKind::FollowedProgress)
+                    && !old(self).unanswered_items.dom_spec().contains(number))
+                    ==> !final(self).outstanding.dom_spec().contains(number))
+            },
     {
         // Step 1: Resolve the outstanding request (handling FollowedProgress & multi-item Grow).
         let (resolved_owner, entry, lane, retire_entry, is_multi_grow_item, outlives_owner, attach_owner_group, copy_kind) =
@@ -2317,6 +2616,9 @@ impl QueueOrder {
                     let _ = self.unanswered_items.remove(&number);
                     let Some(out) = self.outstanding.remove(&number) else {
                         self.output.push_back(OrderOutput::UnknownCompletion { number });
+                        proof {
+                            assert(self.outstanding.dom_spec() =~= old(self).outstanding.dom_spec());
+                        }
                         return;
                     };
                     (
@@ -2449,6 +2751,24 @@ impl QueueOrder {
             old(self).spec_inv(),
         ensures
             final(self).spec_inv(),
+            final(self).next_submission == old(self).next_submission,
+            final(self).outstanding == old(self).outstanding,
+            final(self).owners == old(self).owners,
+            if old(self).spec_owner_unattached(owner) {
+                final(self).next_mapping == old(self).next_mapping.saturating_add(1)
+                    && final(self).unmapped.dom_spec().contains(owner)
+                    && final(self).output.view() == old(self).output.view().push(
+                        OrderOutput::UnmappedBuffered {
+                            mapping_id: Some(old(self).next_mapping),
+                        },
+                    )
+            } else {
+                final(self).next_mapping == old(self).next_mapping
+                    && final(self).unmapped == old(self).unmapped
+                    && final(self).output.view() == old(self).output.view().push(
+                        OrderOutput::UnmappedBuffered { mapping_id: None },
+                    )
+            },
     {
         let can_buffer = match self.owners.get(&owner) {
             Some(entry) => entry.slot.is_none(),
@@ -2482,6 +2802,11 @@ impl QueueOrder {
             old(self).spec_inv(),
         ensures
             final(self).spec_inv(),
+            final(self).given_up@.len() <= old(self).given_up@.len(),
+            final(self).next_submission == old(self).next_submission,
+            final(self).outstanding == old(self).outstanding,
+            final(self).owners == old(self).owners,
+            final(self).output.view() == old(self).output.view(),
     {
         if self.given_up.is_empty() {
             return;
@@ -2545,6 +2870,7 @@ impl QueueOrder {
             invariant
                 earliest.wf(),
                 g <= self.given_up@.len(),
+                kept@.len() <= g,
             decreases self.given_up@.len() - g,
         {
             let rec = self.given_up[g];
@@ -2686,8 +3012,146 @@ impl Machine for QueueOrder {
         self.spec_inv()
     }
 
-    open spec fn spec_step(_prev: Self, next: Self, _input: Self::Input) -> bool {
-        next.spec_inv()
+    open spec fn spec_step(prev: Self, next: Self, input: Self::Input) -> bool {
+        &&& prev.spec_inv()
+        &&& next.spec_inv()
+        &&& match input {
+            OrderInput::Submit {
+                meta,
+                direct_cold,
+                ..
+            } => {
+                &&& next.spec_next_entry() == prev.spec_next_entry().saturating_add(1)
+                &&& next.spec_next_submission() >= prev.spec_next_submission()
+                &&& next.spec_entries_dom().contains(prev.spec_next_entry())
+                &&& next.spec_outstanding_dom() == prev.spec_outstanding_dom()
+                &&& next.spec_outputs().len() > prev.spec_outputs().len()
+                &&& next.spec_outputs().subrange(0, prev.spec_outputs().len() as int)
+                    == prev.spec_outputs()
+                &&& next.spec_outputs()[prev.spec_outputs().len() as int]
+                    == (OrderOutput::Stored {
+                    entry: prev.spec_next_entry(),
+                })
+                &&& (!direct_cold ==> match meta.kind {
+                    RequestKind::Attach { owner, .. } => next.spec_owners_dom().contains(owner),
+                    RequestKind::Detach { owner } => !next.spec_owners_dom().contains(owner)
+                        && !next.spec_unmapped_dom().contains(owner),
+                    _ => true,
+                })
+            }
+            OrderInput::StampsReturned { .. } => {
+                &&& next.spec_next_entry() >= prev.spec_next_entry()
+                &&& next.spec_next_submission() >= prev.spec_next_submission()
+                &&& next.spec_outstanding_dom() == prev.spec_outstanding_dom()
+                &&& next.spec_outputs().len() >= prev.spec_outputs().len()
+                &&& next.spec_outputs().subrange(0, prev.spec_outputs().len() as int)
+                    == prev.spec_outputs()
+            }
+            OrderInput::MergeHeldGrow {
+                absorbed_entry, ..
+            } => {
+                &&& !next.spec_entries_dom().contains(absorbed_entry)
+                &&& next.spec_next_submission() == prev.spec_next_submission()
+                &&& next.spec_outstanding_dom() == prev.spec_outstanding_dom()
+                &&& next.spec_outputs() == prev.spec_outputs()
+            }
+            OrderInput::CancelHeldEvicts { dropped } => {
+                &&& forall|i: int|
+                    0 <= i < dropped@.len() ==> !next.spec_entries_dom().contains(dropped@[i])
+                &&& next.spec_next_submission() == prev.spec_next_submission()
+                &&& next.spec_outstanding_dom() == prev.spec_outstanding_dom()
+                &&& next.spec_outputs() == prev.spec_outputs()
+            }
+            OrderInput::PreparePost => {
+                &&& next.spec_next_submission() >= prev.spec_next_submission()
+                &&& next.spec_outstanding_dom() == prev.spec_outstanding_dom()
+                &&& next.spec_owners_dom() == prev.spec_owners_dom()
+                &&& next.spec_entries_dom() == prev.spec_entries_dom()
+                &&& next.spec_outputs().len() >= prev.spec_outputs().len()
+                &&& next.spec_outputs().subrange(0, prev.spec_outputs().len() as int)
+                    == prev.spec_outputs()
+            }
+            OrderInput::CommitPosted { entry, .. } => {
+                &&& next.spec_next_submission() == prev.spec_next_submission().saturating_add(1)
+                &&& !next.spec_entries_dom().contains(entry)
+                &&& next.spec_outputs() == prev.spec_outputs()
+                &&& ((prev.spec_entries_dom().contains(entry) && !prev.spec_entry_is_reply(entry))
+                    ==> next.spec_outstanding_dom().contains(prev.spec_next_submission()))
+                &&& ((!prev.spec_entries_dom().contains(entry) || prev.spec_entry_is_reply(entry))
+                    ==> next.spec_outstanding_dom() == prev.spec_outstanding_dom())
+            }
+            OrderInput::FenceColdEvicts => {
+                &&& next.spec_next_submission() == prev.spec_next_submission()
+                &&& next.spec_outstanding_dom() == prev.spec_outstanding_dom()
+                &&& next.spec_owners_dom() == prev.spec_owners_dom()
+                &&& next.spec_entries_dom() == prev.spec_entries_dom()
+                &&& next.spec_outputs() == prev.spec_outputs()
+            }
+            OrderInput::UnsolicitedCompletion => {
+                &&& next.spec_last_completion_lane().is_none()
+                &&& next.spec_next_submission() == prev.spec_next_submission()
+                &&& next.spec_outstanding_dom() == prev.spec_outstanding_dom()
+                &&& next.spec_owners_dom() == prev.spec_owners_dom()
+                &&& next.spec_outputs() == prev.spec_outputs()
+            }
+            OrderInput::Complete { number, kind } => {
+                &&& next.spec_outputs().len() > prev.spec_outputs().len()
+                &&& (!prev.spec_outstanding_dom().contains(number) ==> (
+                    next.spec_outstanding_dom() == prev.spec_outstanding_dom()
+                        && next.spec_outputs() == prev.spec_outputs().push(
+                            OrderOutput::UnknownCompletion { number },
+                        )
+                ))
+                &&& (prev.spec_outstanding_dom().contains(number) ==> (
+                    next.spec_last_completion_lane().is_some()
+                        && (matches!(kind, CompletionKind::FollowedProgress)
+                            ==> next.spec_outstanding_dom() == prev.spec_outstanding_dom())
+                ))
+            }
+            OrderInput::BufferUnmapped { owner } => {
+                &&& next.spec_next_submission() == prev.spec_next_submission()
+                &&& next.spec_outstanding_dom() == prev.spec_outstanding_dom()
+                &&& next.spec_owners_dom() == prev.spec_owners_dom()
+                &&& if prev.spec_owner_unattached(owner) {
+                    next.spec_next_mapping() == prev.spec_next_mapping().saturating_add(1)
+                        && next.spec_unmapped_dom().contains(owner)
+                        && next.spec_outputs() == prev.spec_outputs().push(
+                            OrderOutput::UnmappedBuffered {
+                                mapping_id: Some(prev.spec_next_mapping()),
+                            },
+                        )
+                } else {
+                    next.spec_next_mapping() == prev.spec_next_mapping()
+                        && next.spec_unmapped_dom() == prev.spec_unmapped_dom()
+                        && next.spec_outputs() == prev.spec_outputs().push(
+                            OrderOutput::UnmappedBuffered { mapping_id: None },
+                        )
+                }
+            }
+            OrderInput::PruneGivenUp => {
+                &&& next.spec_given_up_len() <= prev.spec_given_up_len()
+                &&& next.spec_next_submission() == prev.spec_next_submission()
+                &&& next.spec_outstanding_dom() == prev.spec_outstanding_dom()
+                &&& next.spec_owners_dom() == prev.spec_owners_dom()
+                &&& next.spec_outputs() == prev.spec_outputs()
+            }
+            OrderInput::Lent { owner } => {
+                &&& !next.spec_owners_dom().contains(owner)
+                &&& !next.spec_unmapped_dom().contains(owner)
+                &&& next.spec_next_submission() == prev.spec_next_submission()
+                &&& next.spec_outstanding_dom() == prev.spec_outstanding_dom()
+                &&& next.spec_outputs().len() >= prev.spec_outputs().len()
+                &&& next.spec_outputs().subrange(0, prev.spec_outputs().len() as int)
+                    == prev.spec_outputs()
+            }
+            OrderInput::TickCopies { now_ns } => {
+                forall|copy: u64|
+                    next.spec_copies_dom().contains(copy) ==> match next.spec_copy_deadline(copy) {
+                        Some(due) => due > now_ns,
+                        None => true,
+                    }
+            }
+        }
     }
 
     fn take(&mut self, input: Self::Input) {

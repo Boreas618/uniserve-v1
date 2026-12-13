@@ -53,6 +53,9 @@ struct ResizeRig {
     demand_owners: BTreeMap<String, u64>,
     /// Count of real `ResizeBeforeUpcall` ordered retries observed directly from `Machine::next()`.
     real_retries: usize,
+    /// The pages `ro` may hold (`MaxSize` scaled): a shrink converges in at most one maintenance
+    /// slice per page plus the finishing slice.
+    ro_limit: u64,
 }
 
 impl ResizeRig {
@@ -167,7 +170,7 @@ impl ResizeRig {
             hlse_core::buffer_pool::Input::Request {
                 queue: QUEUE,
                 id: RequestId(1),
-                request: Request::Resize {
+                request: Request::SetTarget {
                     arena: u32::from(rw),
                     bytes: u64::from(rw_pages) * PAGE,
                 },
@@ -179,7 +182,7 @@ impl ResizeRig {
             hlse_core::buffer_pool::Input::Request {
                 queue: QUEUE,
                 id: RequestId(2),
-                request: Request::Resize {
+                request: Request::SetTarget {
                     arena: u32::from(ro),
                     bytes: SCALE * PAGE,
                 },
@@ -206,6 +209,7 @@ impl ResizeRig {
             ro_keys: Vec::new(),
             demand_owners: BTreeMap::new(),
             real_retries: 0,
+            ro_limit: u64::from(ro_limit),
         };
         // Fill all `SCALE` initial pages of `ro` so `ro` starts full and subsequent commits park in `unpublished`.
         for _ in 0..SCALE {
@@ -355,13 +359,29 @@ impl ResizeRig {
 
     fn resize_to(&mut self, new_size: u64, expected_retries: usize, ctx: &str) {
         let bytes = new_size * SCALE * PAGE;
-        self.send(Request::Resize {
+        self.send(Request::SetTarget {
             arena: u32::from(self.ro),
             bytes,
         });
         let mut saw_resized = false;
         let mut emitted_demands = 0usize;
-        while let Some(out) = Machine::next(&mut self.pool) {
+        let mut slices = 0u64;
+        loop {
+            let Some(out) = Machine::next(&mut self.pool) else {
+                if saw_resized || !self.pool.has_pending_maintenance() {
+                    break;
+                }
+                slices += 1;
+                assert!(
+                    slices <= self.ro_limit + 1,
+                    "{ctx}: shrink to {bytes} bytes did not converge within ro_limit + 1 slices"
+                );
+                Machine::take(
+                    &mut self.pool,
+                    hlse_core::buffer_pool::Input::StepMaintenance { budget: 1 },
+                );
+                continue;
+            };
             match out {
                 Output::Completion {
                     completion: Completion::Resized { bytes: got },

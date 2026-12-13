@@ -131,6 +131,7 @@ impl TraceState {
             rw_mapped: rw_init * POLICY_SCALE,
             ro_mapped: POLICY_SCALE,
             pool_units: (1 + rw_init) * POLICY_SCALE,
+            pool_ceiling_units: (cap as u32) * POLICY_SCALE,
             quantum_units: 1,
         });
         let out = drain_policy(&mut policy);
@@ -472,11 +473,18 @@ fn main() {
                     "SetSessions" => {
                         let n: u32 = arg1.parse().expect("sessions");
                         st.sessions = n;
-                        let version = st.next_version();
+                        let ro_version = st.next_version();
                         st.policy.take(ExpandInput::SetSessions {
                             arena: RO_ARENA,
                             sessions: n,
-                            version,
+                            version: ro_version,
+                        });
+                        assert!(drain_policy(&mut st.policy).is_empty());
+                        let rw_version = st.next_version();
+                        st.policy.take(ExpandInput::SetSessions {
+                            arena: RW_ARENA,
+                            sessions: n,
+                            version: rw_version,
                         });
                         assert!(drain_policy(&mut st.policy).is_empty());
                         if n > 1 {

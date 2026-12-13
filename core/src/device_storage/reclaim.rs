@@ -2212,16 +2212,46 @@ impl ReclaimQueue {
     }
 
     /// Number of queued outputs waiting to be popped.
-    pub(crate) closed spec fn spec_output_len(&self) -> nat {
+    pub closed spec fn spec_output_len(&self) -> nat {
         self.outputs.view().len()
     }
 
-    /// Pops one queued output, decreasing [`Self::spec_output_len`] by one when `Some`.
+    /// Whether `self` and `other` have identical queue state (ignoring pending outputs).
+    pub closed spec fn spec_same_state(&self, other: Self) -> bool {
+        &&& self.live_procs@ == other.live_procs@
+        &&& self.windows@ == other.windows@
+        &&& self.window_waiters@ == other.window_waiters@
+        &&& self.pending@ == other.pending@
+        &&& self.overruns@ == other.overruns@
+        &&& self.reclaimable_epochs@ == other.reclaimable_epochs@
+        &&& self.demands@ == other.demands@
+    }
+
+    /// Reflexivity of [`Self::spec_same_state`].
+    pub proof fn lemma_same_state_refl(self)
+        ensures
+            self.spec_same_state(self),
+    {
+    }
+
+    /// Transitivity of [`Self::spec_same_state`].
+    pub proof fn lemma_same_state_trans(a: Self, b: Self, c: Self)
+        requires
+            a.spec_same_state(b),
+            b.spec_same_state(c),
+        ensures
+            a.spec_same_state(c),
+    {
+    }
+
+    /// Pops one queued output, decreasing [`Self::spec_output_len`] by one when `Some`
+    /// while leaving all non-output queue state unchanged.
     pub(crate) fn pop_output(&mut self) -> (res: Option<ReclaimOutput>)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
+            final(self).spec_same_state(*old(self)),
             match res {
                 Some(_) => final(self).spec_output_len() < old(self).spec_output_len(),
                 None => final(self).spec_output_len() == 0,

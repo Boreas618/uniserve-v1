@@ -991,6 +991,155 @@ impl DeviceModel {
         }
     }
 
+    /// Dynamic registration of a fresh rank (`reported` batch `0`), or `Rule::Capacity` if full.
+    pub open spec fn spec_add_rank(pre: DeviceModel, post: DeviceModel) -> bool {
+        if pre.spec_reported().len() >= usize::MAX - 1 {
+            Self::spec_refused(pre, post, Rule::Capacity)
+        } else {
+            &&& post.spec_items() == pre.spec_items()
+            &&& post.spec_passed() == pre.spec_passed()
+            &&& post.spec_lost() == pre.spec_lost()
+            &&& post.spec_horizon() == pre.spec_horizon()
+            &&& post.spec_observed() == pre.spec_observed()
+            &&& post.spec_uses() == pre.spec_uses()
+            &&& post.spec_points() == pre.spec_points()
+            &&& post.spec_forgotten() == pre.spec_forgotten()
+            &&& post.spec_reported() == pre.spec_reported().push(0u64)
+            &&& post.spec_leases() == pre.spec_leases()
+            &&& post.spec_ranges() == pre.spec_ranges()
+            &&& Self::spec_same_tables(pre, post)
+            &&& post.spec_outputs() == pre.spec_outputs()
+        }
+    }
+
+    /// Dynamic registration of a fresh range, or `Rule::Capacity` if full.
+    pub open spec fn spec_add_range(
+        pre: DeviceModel,
+        post: DeviceModel,
+        direct: bool,
+        read_only: bool,
+        guard: bool,
+    ) -> bool {
+        if pre.spec_ranges().len() >= usize::MAX - 1 {
+            Self::spec_refused(pre, post, Rule::Capacity)
+        } else {
+            &&& post.spec_items() == pre.spec_items()
+            &&& post.spec_passed() == pre.spec_passed()
+            &&& post.spec_lost() == pre.spec_lost()
+            &&& post.spec_horizon() == pre.spec_horizon()
+            &&& post.spec_observed() == pre.spec_observed()
+            &&& post.spec_uses() == pre.spec_uses()
+            &&& post.spec_points() == pre.spec_points()
+            &&& post.spec_forgotten() == pre.spec_forgotten()
+            &&& post.spec_reported() == pre.spec_reported()
+            &&& post.spec_leases() == pre.spec_leases()
+            &&& post.spec_ranges() == pre.spec_ranges().push(RangeRecord {
+                direct,
+                read_only,
+                guard,
+                mapping: if direct { Mapping::Free } else { Mapping::Owned },
+                epoch: 0,
+                written: None,
+                remapped: 0,
+            })
+            &&& Self::spec_same_tables(pre, post)
+            &&& post.spec_outputs() == pre.spec_outputs()
+        }
+    }
+
+    /// Dynamic registration of a fresh held arena unit, or `Rule::Capacity` if full.
+    pub open spec fn spec_add_unit(pre: DeviceModel, post: DeviceModel) -> bool {
+        if pre.spec_units().len() >= usize::MAX - 1 {
+            Self::spec_refused(pre, post, Rule::Capacity)
+        } else {
+            &&& post.spec_items() == pre.spec_items()
+            &&& post.spec_passed() == pre.spec_passed()
+            &&& post.spec_lost() == pre.spec_lost()
+            &&& post.spec_horizon() == pre.spec_horizon()
+            &&& post.spec_observed() == pre.spec_observed()
+            &&& post.spec_uses() == pre.spec_uses()
+            &&& post.spec_points() == pre.spec_points()
+            &&& post.spec_forgotten() == pre.spec_forgotten()
+            &&& post.spec_reported() == pre.spec_reported()
+            &&& post.spec_leases() == pre.spec_leases()
+            &&& post.spec_ranges() == pre.spec_ranges()
+            &&& post.spec_entry_streams() == pre.spec_entry_streams()
+            &&& post.spec_stream_has_entries() == pre.spec_stream_has_entries()
+            &&& post.spec_units() == pre.spec_units().push(UnitRecord { held: true, grown: 0, stamp: 0 })
+            &&& post.spec_tbl() == pre.spec_tbl()
+            &&& post.spec_dtbl() == pre.spec_dtbl()
+            &&& post.spec_twrites() == pre.spec_twrites()
+            &&& post.spec_fault() == pre.spec_fault()
+            &&& post.spec_outputs() == pre.spec_outputs()
+        }
+    }
+
+    /// Dynamic registration of a fresh empty device-table entry owned by `stream`, or
+    /// `Rule::Capacity` if `stream` is out of bounds or the table is full.
+    pub open spec fn spec_add_entry(pre: DeviceModel, post: DeviceModel, stream: usize) -> bool {
+        if stream >= pre.spec_items().len() || pre.spec_entry_streams().len() >= usize::MAX - 1 {
+            Self::spec_refused(pre, post, Rule::Capacity)
+        } else {
+            &&& post.spec_items() == pre.spec_items()
+            &&& post.spec_passed() == pre.spec_passed()
+            &&& post.spec_lost() == pre.spec_lost()
+            &&& post.spec_horizon() == pre.spec_horizon()
+            &&& post.spec_observed() == pre.spec_observed()
+            &&& post.spec_uses() == pre.spec_uses()
+            &&& post.spec_points() == pre.spec_points()
+            &&& post.spec_forgotten() == pre.spec_forgotten()
+            &&& post.spec_reported() == pre.spec_reported()
+            &&& post.spec_leases() == pre.spec_leases()
+            &&& post.spec_ranges() == pre.spec_ranges()
+            &&& post.spec_entry_streams() == pre.spec_entry_streams().push(stream)
+            &&& post.spec_stream_has_entries() == pre.spec_stream_has_entries().update(stream as int, true)
+            &&& post.spec_units() == pre.spec_units()
+            &&& post.spec_tbl() == pre.spec_tbl().push(TableSlot { unit: None, grown: 0 })
+            &&& post.spec_dtbl() == pre.spec_dtbl().push(TableSlot { unit: None, grown: 0 })
+            &&& post.spec_twrites() == pre.spec_twrites()
+            &&& post.spec_fault() == pre.spec_fault()
+            &&& post.spec_outputs() == pre.spec_outputs()
+        }
+    }
+
+    /// Dynamic registration of a fresh empty stream, or `Rule::Capacity` if full.
+    pub open spec fn spec_add_stream(pre: DeviceModel, post: DeviceModel) -> bool {
+        if pre.spec_items().len() >= usize::MAX - 1 {
+            Self::spec_refused(pre, post, Rule::Capacity)
+        } else {
+            let old_n = pre.spec_items().len();
+            let new_n = (old_n + 1) as nat;
+            &&& post.spec_items() == pre.spec_items().push(Seq::<Item>::empty())
+            &&& post.spec_passed() == pre.spec_passed().push(0usize)
+            &&& post.spec_lost() == pre.spec_lost().push(false)
+            &&& post.spec_horizon().len() == new_n
+            &&& forall|s: int| 0 <= s < old_n ==>
+                #[trigger] post.spec_horizon()[s] == pre.spec_horizon()[s].push(0usize)
+            &&& post.spec_horizon()[old_n as int] == Seq::new(new_n, |_j: int| 0usize)
+            &&& post.spec_observed() == pre.spec_observed().push(0usize)
+            &&& post.spec_uses() == pre.spec_uses()
+            &&& post.spec_points().len() == pre.spec_points().len()
+            &&& forall|p: int| 0 <= p < pre.spec_points().len() ==>
+                #[trigger] post.spec_points()[p] == (
+                    pre.spec_points()[p].0,
+                    pre.spec_points()[p].1,
+                    pre.spec_points()[p].2.push(0usize),
+                )
+            &&& post.spec_forgotten() == pre.spec_forgotten()
+            &&& post.spec_reported() == pre.spec_reported()
+            &&& post.spec_leases() == pre.spec_leases()
+            &&& post.spec_ranges() == pre.spec_ranges()
+            &&& post.spec_entry_streams() == pre.spec_entry_streams()
+            &&& post.spec_stream_has_entries() == pre.spec_stream_has_entries().push(false)
+            &&& post.spec_units() == pre.spec_units()
+            &&& post.spec_tbl() == pre.spec_tbl()
+            &&& post.spec_dtbl() == pre.spec_dtbl()
+            &&& post.spec_twrites() == pre.spec_twrites()
+            &&& post.spec_fault() == pre.spec_fault()
+            &&& post.spec_outputs() == pre.spec_outputs()
+        }
+    }
+
     /// `Next` of `Device.tla`, by input.
     pub open spec fn spec_device_next(pre: DeviceModel, post: DeviceModel, input: DeviceInput) -> bool {
         match input {
@@ -1012,6 +1161,14 @@ impl DeviceModel {
             DeviceInput::SetEntry { entry, unit } => Self::spec_set_entry(pre, post, entry, unit),
             DeviceInput::GiveBack { unit } => Self::spec_give_back(pre, post, unit),
             DeviceInput::Grow { unit } => Self::spec_grow(pre, post, unit),
+            DeviceInput::ForgetPoint { point } => Self::spec_forget_point(pre, post, point),
+            DeviceInput::AddRank => Self::spec_add_rank(pre, post),
+            DeviceInput::AddRange { direct } => Self::spec_add_range(pre, post, direct, false, false),
+            DeviceInput::AddReadOnlyRange { direct } => Self::spec_add_range(pre, post, direct, true, false),
+            DeviceInput::AddGuardRange => Self::spec_add_range(pre, post, true, false, true),
+            DeviceInput::AddUnit => Self::spec_add_unit(pre, post),
+            DeviceInput::AddEntry { stream } => Self::spec_add_entry(pre, post, stream),
+            DeviceInput::AddStream => Self::spec_add_stream(pre, post),
         }
     }
 

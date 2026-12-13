@@ -94,6 +94,9 @@ pub struct PageMove {
     pub copies: bool,
     /// Whether the rank can carry the move out: it maps both places, or neither.
     pub possible: bool,
+    /// Whether the repointed entry targets a shared read-only block (`Completion::Repoint`),
+    /// forcing `writable = false, reset = false` even when `to` resides in a mutable arena.
+    pub read_only: bool,
 }
 
 /// A position of the tables: its slot, its class, and its position in the class.
@@ -558,9 +561,13 @@ impl PageTable {
             } else {
                 (false, false)
             };
-            let charge = if is_alias { 0 } else { next.page.bytes };
+            let charge = if !next.copies || is_alias {
+                0
+            } else {
+                next.page.bytes
+            };
             let after = bytes.saturating_add(charge);
-            if budget > 0 && charge > 0 && !started.is_empty() && after > budget {
+            if budget > 0 && !is_alias && !started.is_empty() && after > budget {
                 break;
             }
             bytes = after;
@@ -581,7 +588,7 @@ impl PageTable {
         if !ok {
             return;
         }
-        let published_ro = self.is_immutable_page(&moved.to);
+        let read_only = moved.read_only || self.is_immutable_page(&moved.to);
 
         self.carried.moved(moved.page, moved.to);
 
@@ -605,7 +612,7 @@ impl PageTable {
                         repointed = true;
                     }
                 }
-                if repointed && published_ro {
+                if repointed && read_only {
                     *writable = false;
                 }
             }
@@ -622,17 +629,28 @@ impl PageTable {
                     *page = moved.to;
                     repointed = true;
                 }
-                if repointed && published_ro {
+                if repointed && read_only {
                     entry.writable = false;
                     entry.reset = false;
                 }
                 self.dirty.insert(*key);
             }
         }
-        self.named
-            .entry(place(&moved.to))
-            .or_default()
-            .extend(positions);
+        let holders = self.named.entry(place(&moved.to)).or_default();
+        holders.extend(positions);
+        if holders.len() > 1 {
+            // Any physical page referenced by more than one position is shared (`Held::Shared`)
+            // and must remain read-only across every holder.
+            for &key in holders.iter() {
+                if let Some(entry) = self.entries.get_mut(&key)
+                    && (entry.writable || entry.reset)
+                {
+                    entry.writable = false;
+                    entry.reset = false;
+                    self.dirty.insert(key);
+                }
+            }
+        }
     }
 
     /// Applies one buffer-pool `(request, completion)` pair to the host authority.
@@ -646,6 +664,7 @@ impl PageTable {
         let Some(request) = request else {
             return match completion {
                 Completion::Move { id, page, to, .. } => self.queue_move(*id, *page, *to),
+                Completion::Repoint { id, page, to, .. } => self.queue_repoint(*id, *page, *to),
                 Completion::Freed { pages } => {
                     self.check_freed(pages)?;
                     self.carried.freed(pages);
@@ -932,6 +951,7 @@ impl PageTable {
                 | Completion::Cloned
                 | Completion::Replicated { .. }
                 | Completion::Move { .. }
+                | Completion::Repoint { .. }
                 | Completion::Freed { .. },
             ) => Err(Error::Invalid(format!(
                 "{completion:?} does not respond {request:?}"
@@ -1235,6 +1255,31 @@ impl PageTable {
                 to,
                 copies,
                 possible,
+                read_only: false,
+            },
+            self.position,
+        ));
+        Ok(())
+    }
+
+    fn queue_repoint(&mut self, id: u64, page: Page, to: Page) -> Result<()> {
+        check_page(&page)?;
+        check_page(&to)?;
+        if to.bytes != page.bytes {
+            return Err(Error::Invalid(format!(
+                "repoint {id} redirects a page of {} bytes into one of {}",
+                page.bytes, to.bytes
+            )));
+        }
+        let (from_here, to_here) = (self.mine(&page)?, self.mine(&to)?);
+        self.moves.push_back((
+            PageMove {
+                id,
+                page,
+                to,
+                copies: false,
+                possible: from_here == to_here,
+                read_only: true,
             },
             self.position,
         ));
@@ -1245,10 +1290,27 @@ impl PageTable {
         self.slots.entry(owner).or_insert((slot, false));
         self.named.reserve(entries.len());
 
-        for (class, position, pages, writable) in entries {
+        for (class, position, pages, mut writable) in entries {
             let key = (slot, class, position);
             for page in &pages {
-                self.named.entry(place(page)).or_default().insert(key);
+                let holders = self.named.entry(place(page)).or_default();
+                holders.insert(key);
+                if holders.len() > 1 {
+                    // A physical page referenced by more than one table position is shared
+                    // (`Held::Shared` in `BufferPool`, e.g. `imported_sources` dedup inside
+                    // `MutableArena`) and must never remain writable for any holder.
+                    writable = false;
+                    for &other in holders.iter() {
+                        if other != key
+                            && let Some(existing) = self.entries.get_mut(&other)
+                            && (existing.writable || existing.reset)
+                        {
+                            existing.writable = false;
+                            existing.reset = false;
+                            self.dirty.insert(other);
+                        }
+                    }
+                }
             }
             self.entries.insert(
                 key,

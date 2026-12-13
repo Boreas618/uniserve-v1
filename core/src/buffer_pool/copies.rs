@@ -453,6 +453,7 @@ impl BufferPool {
             super::keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).topology.sessions == old(self).topology.sessions,
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
             final(self).store.cache == old(self).store.cache,
@@ -586,6 +587,7 @@ impl BufferPool {
             final(self).workload.copies == old(self).workload.copies,
             final(self).handoffs.borrows == old(self).handoffs.borrows,
             final(self).paging.placing == old(self).paging.placing,
+            final(self).topology.sessions == old(self).topology.sessions,
             super::blocks_runs_monotone_free(old(self).store.blocks@, final(self).store.blocks@),
             final(self).store.blocks@.len() == old(self).store.blocks@.len(),
             forall|b: BlockId| #[trigger] held_at(final(self)._ghost_held@, b) >= 1 ==> {
@@ -662,6 +664,7 @@ impl BufferPool {
                 self.workload.copies == old(self).workload.copies,
                 self.handoffs.borrows == old(self).handoffs.borrows,
                 self.paging.placing == old(self).paging.placing,
+                self.topology.sessions == old(self).topology.sessions,
                 super::blocks_runs_monotone_free(old(self).store.blocks@, self.store.blocks@),
                 self.store.blocks@.len() == old(self).store.blocks@.len(),
                 0 <= r <= copy.reads@.len(),
@@ -1971,6 +1974,7 @@ impl BufferPool {
 
     /// The copies of a load: one per source, in order, each writing the device block it fills or
     /// the next of `blocks`, and holding the host copy it reads.
+    #[verifier::spinoff_prover]
     fn load_copies(
         &mut self,
         sources: &Vec<(Key, BlockId, Option<BlockId>)>,
@@ -3557,6 +3561,7 @@ impl BufferPool {
             final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
             final(self).handoffs.borrows == old(self).handoffs.borrows,
             final(self).paging.placing == old(self).paging.placing,
+            final(self).topology.sessions == old(self).topology.sessions,
             super::blocks_runs_monotone_free(old(self).store.blocks@, final(self).store.blocks@),
             final(self).workload.copies.map_view() =~= old(self).workload.copies.map_view().remove((queue, copy)),
     {
@@ -3673,6 +3678,7 @@ impl BufferPool {
                 self.workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
                 self.handoffs.borrows == old(self).handoffs.borrows,
                 self.paging.placing == old(self).paging.placing,
+                self.topology.sessions == old(self).topology.sessions,
                 super::blocks_runs_monotone_free(old(self).store.blocks@, self.store.blocks@),
                 self.workload.copies.map_view() =~= old(self).workload.copies.map_view().remove((queue, copy)),
                 forall|b: BlockId| #[trigger] held_at(old(self)._ghost_priv@, b) <= held_at(old(self)._ghost_held@, b),
@@ -3883,6 +3889,7 @@ impl BufferPool {
             final(self).workload.copies == old(self).workload.copies,
             final(self).handoffs.borrows == old(self).handoffs.borrows,
             final(self).paging.placing == old(self).paging.placing,
+            final(self).topology.sessions == old(self).topology.sessions,
             super::blocks_runs_monotone_free(old(self).store.blocks@, final(self).store.blocks@),
             final(self).store.blocks@.len() == old(self).store.blocks@.len(),
             forall|b: BlockId| b != cp.write ==>
@@ -4131,6 +4138,7 @@ impl BufferPool {
             final(self).workload.copies == old(self).workload.copies,
             final(self).handoffs.borrows == old(self).handoffs.borrows,
             final(self).paging.placing == old(self).paging.placing,
+            final(self).topology.sessions == old(self).topology.sessions,
             super::blocks_runs_monotone_free(old(self).store.blocks@, final(self).store.blocks@),
             final(self).store.blocks@.len() == old(self).store.blocks@.len(),
             forall|b: BlockId| b != held.block_id_spec() ==>
@@ -4336,7 +4344,7 @@ impl BufferPool {
             super::lemma_made_by_visible(self.topology.sessions.map_view(), self.topology.trial.map_view(), client);
         }
         let cidx = self.cache_ensure(key, class, 0);
-        if self.store.entry_copy_in_at(cidx, region).is_some() {
+        if self.entry_has_copy_for(client, cidx, region, copy.write) {
             // R4: the key gained a device block meanwhile; this block stays private to the owner,
             // its loaded bytes final: it is marked committed (`Block::committed`).
             self.set_block_committed(copy.write);

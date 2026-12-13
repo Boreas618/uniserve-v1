@@ -9,9 +9,9 @@ use crate::{Error, Result};
 
 pub use hlse_core::storage::{
     ADMISSION, Cause, Class, Completion, Context, Demand, GROUPS, Group, GroupId, Groups,
-    HostAttachment, Lender, Location, Medium, Open, Opened, OwnerId, Page, Region, Registers,
-    Request, RequestId, SEAL, Segments, Stamps, TransportCode, VERSIONS, Versions, WireError,
-    number,
+    HostAttachment, Lender, Location, Medium, Open, Opened, OwnerId, Page, REPOINT, Region,
+    Registers, Request, RequestId, SEAL, Segments, Stamps, TransportCode, VERSIONS, Versions,
+    WireError, number,
 };
 
 impl From<WireError> for Error {
@@ -534,6 +534,12 @@ mod tests {
                 page: page(0, 3),
                 to: Location::Page(page(0, 9)),
                 after: vec![(GroupId(0), 5)],
+            },
+            Completion::Repoint {
+                id: 3,
+                page: page(0, 4),
+                to: page(1, 2),
+                after: vec![(GroupId(0), 6)],
             },
             Completion::Freed {
                 pages: vec![page(0, 3)],

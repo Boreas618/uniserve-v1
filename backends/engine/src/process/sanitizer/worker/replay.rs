@@ -1089,48 +1089,52 @@ fn run_replay_suite(
     run: ReplayRun,
     (sync, cancel, graphed_buckets, peers): (&StepSync, &CancelSignal, &BTreeSet<usize>, &Peers),
 ) -> Result<RankSuiteResult> {
-    let (runner, union_owner, region, kernels, cache, tables, poison_layout) = match candidate {
-        Some(candidate) => {
-            let kernels = Arc::clone(&candidate.kernels);
-            let (cache, tables, poison_layout) = match candidate.pool.as_ref() {
-                Some(pool) => (
-                    pool.cache.as_deref().unwrap_or(&rank.cache),
-                    &pool.tables,
-                    &pool.poison_layout,
-                ),
-                None => (&*rank.cache, &rank.tables, &rank.poison_layout),
-            };
-            match candidate.replacement.as_ref() {
-                Some((_, runner, region, _)) => (
-                    Arc::clone(runner),
-                    Some(Arc::clone(&rank.runner)),
-                    region.as_ref().map_or(&rank.region, |(region, _)| region),
-                    kernels,
-                    cache,
-                    tables,
-                    poison_layout,
-                ),
-                None => (
-                    Arc::clone(&rank.runner),
-                    None,
-                    &rank.region,
-                    kernels,
-                    cache,
-                    tables,
-                    poison_layout,
-                ),
+    let (runner, union_owner, region, kernels, cache, tables, poison_layout, staging) =
+        match candidate {
+            Some(candidate) => {
+                let kernels = Arc::clone(&candidate.kernels);
+                let (cache, tables, poison_layout) = match candidate.pool.as_ref() {
+                    Some(pool) => (
+                        pool.cache.as_deref().unwrap_or(&rank.cache),
+                        &pool.tables,
+                        &pool.poison_layout,
+                    ),
+                    None => (&*rank.cache, &rank.tables, &rank.poison_layout),
+                };
+                match candidate.replacement.as_ref() {
+                    Some((_, runner, region, _)) => (
+                        Arc::clone(runner),
+                        Some(Arc::clone(&rank.runner)),
+                        region.as_ref().map_or(&rank.region, |(region, _)| region),
+                        kernels,
+                        cache,
+                        tables,
+                        poison_layout,
+                        candidate.staging.clone().or_else(|| rank.staging.clone()),
+                    ),
+                    None => (
+                        Arc::clone(&rank.runner),
+                        None,
+                        &rank.region,
+                        kernels,
+                        cache,
+                        tables,
+                        poison_layout,
+                        rank.staging.clone(),
+                    ),
+                }
             }
-        }
-        None => (
-            Arc::clone(&rank.runner),
-            None,
-            &rank.region,
-            Arc::clone(&rank.kernels),
-            &*rank.cache,
-            &rank.tables,
-            &rank.poison_layout,
-        ),
-    };
+            None => (
+                Arc::clone(&rank.runner),
+                None,
+                &rank.region,
+                Arc::clone(&rank.kernels),
+                &*rank.cache,
+                &rank.tables,
+                &rank.poison_layout,
+                rank.staging.clone(),
+            ),
+        };
     let mut side = RankSide {
         background,
         runner,
@@ -1142,6 +1146,7 @@ fn run_replay_suite(
         tables,
         stream: &rank.stream,
         readback: &mut rank.readback,
+        staging,
         kernels,
         watch: &rank.watch,
         rank_index,
@@ -1223,6 +1228,7 @@ struct RankSide<'a> {
     tables: &'a PageTable,
     stream: &'a Stream,
     readback: &'a mut PinnedReadback,
+    staging: Option<Arc<platform::PinnedReservation>>,
     kernels: Arc<ops::Generation>,
     watch: &'a Arc<Watch>,
     rank_index: usize,
@@ -1257,6 +1263,10 @@ impl ReplaySide for RankSide<'_> {
             .collect();
         service::lock(self.cache).poison_arena(self.stream, POISON_WORD, &active_runs)?;
         reset_region(self.region, self.stream)?;
+        let _staging = self
+            .staging
+            .as_deref()
+            .map(platform::PinnedReservation::enter);
         service::lock(&self.runner)
             .start_probe_slots(&plan.steps[0].columns, &plan.active_slots)?;
         Ok(())
@@ -1285,6 +1295,11 @@ impl ReplaySide for RankSide<'_> {
         let graphed = self.graphed_buckets.contains(&step.bucket);
 
         let launched = Instant::now();
+        let _staging = self
+            .staging
+            .as_deref()
+            .map(platform::PinnedReservation::enter);
+        let step_staging = self.staging.clone();
         match &self.union_owner {
             Some(owner) => service::lock(owner).prepare_shadow_exchange(bucket)?,
             None => service::lock(&self.runner).prepare_shadow_exchange(bucket)?,
@@ -1302,8 +1317,14 @@ impl ReplaySide for RankSide<'_> {
                     || runner.shadow_forward(bucket).map(drop),
                 ),
                 |stream, mode, launch| {
-                    sync.dispatch_step(device, Some(stream), mode, peers, launch)
-                        .map_err(|error| crate::error::Error::Invariant(format!("{error:#}")))
+                    let launch_staging = step_staging.clone();
+                    sync.dispatch_step(device, Some(stream), mode, peers, move || {
+                        let _staging = launch_staging
+                            .as_deref()
+                            .map(platform::PinnedReservation::enter);
+                        launch()
+                    })
+                    .map_err(|error| crate::error::Error::Invariant(format!("{error:#}")))
                 },
                 |outputs, stream| {
                     let Some((chosen, logits)) = outputs else {
@@ -1333,6 +1354,7 @@ impl ReplaySide for RankSide<'_> {
             let bucket_owned = bucket.clone();
             let out_slot: Arc<Mutex<Option<(Tensor, Tensor)>>> = Arc::new(Mutex::new(None));
             let out_writer = Arc::clone(&out_slot);
+            let launch_staging = step_staging.clone();
             let launch_result = sync
                 .dispatch_step(
                     device,
@@ -1340,6 +1362,9 @@ impl ReplaySide for RankSide<'_> {
                     GroupMode::Eager,
                     peers,
                     move || {
+                        let _staging = launch_staging
+                            .as_deref()
+                            .map(platform::PinnedReservation::enter);
                         let runner = service::lock(&runner_arc);
                         let outputs = Forward::graphs(&*runner).execute_shadow_eager_body(
                             &*runner,
@@ -1402,6 +1427,10 @@ impl ReplaySide for RankSide<'_> {
         if self.cancel.is_cancelled() {
             bail!("sanitizer replay cancelled");
         }
+        let _staging = self
+            .staging
+            .as_deref()
+            .map(platform::PinnedReservation::enter);
         Ok(service::lock(&self.runner).set_probe_futures(slot, futures)?)
     }
 
@@ -1409,6 +1438,10 @@ impl ReplaySide for RankSide<'_> {
         if self.cancel.is_cancelled() {
             bail!("sanitizer replay cancelled");
         }
+        let _staging = self
+            .staging
+            .as_deref()
+            .map(platform::PinnedReservation::enter);
         Ok(service::lock(&self.runner).set_probe_futures_batch(updates)?)
     }
 

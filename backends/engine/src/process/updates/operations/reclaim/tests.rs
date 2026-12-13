@@ -303,35 +303,36 @@ fn local_copy_pipeline_overlaps_submissions_without_blocking_on_prior_completion
         };
 
         let (tx, rx) = crossbeam_channel::unbounded();
-        for n in 1..=6u64 {
-            tx.send((n, vec![make_span(n)])).expect("send local copy");
-        }
-        // Include a non-local fallback item interleaved in the stream.
-        tx.send((
-            7,
-            vec![Span {
-                source: Region::Tensor {
-                    key: Key([0xFFu8; 32]),
-                    at: Some(Location::Device { gpu: gpu0 }),
-                },
-                source_offset: 0,
-                destination: Region::Tensor {
-                    key: k_dst,
-                    at: Some(Location::Device { gpu: gpu1 }),
-                },
-                destination_offset: 0,
-                bytes: 64,
-                rows: 0,
-                source_pitch: 0,
-                destination_pitch: 0,
-            }],
-        ))
-        .expect("send fallback item");
-        drop(tx);
+        // Send item #1 first so burst #1 reaches the waiter thread, then feed items #2..#7 from
+        // inside `on_done(1)`: a serial submit-then-wait loop would deadlock here, while the
+        // pipelined submitter advances through follow-up bursts even when ready items coalesce.
+        tx.send((1, vec![make_span(1)])).expect("send local copy 1");
+        let follow_ups: Vec<(u64, Vec<Span>)> = (2..=6u64)
+            .map(|n| (n, vec![make_span(n)]))
+            .chain(std::iter::once((
+                7,
+                vec![Span {
+                    source: Region::Tensor {
+                        key: Key([0xFFu8; 32]),
+                        at: Some(Location::Device { gpu: gpu0 }),
+                    },
+                    source_offset: 0,
+                    destination: Region::Tensor {
+                        key: k_dst,
+                        at: Some(Location::Device { gpu: gpu1 }),
+                    },
+                    destination_offset: 0,
+                    bytes: 64,
+                    rows: 0,
+                    source_pitch: 0,
+                    destination_pitch: 0,
+                }],
+            )))
+            .collect();
+        let tx_cell = Mutex::new(Some((tx, follow_ups)));
 
-        // Hold completion #1 in `on_done` until the submitter has already submitted all 6 GPU items.
-        // A serial submit-then-wait loop would deadlock here; the pipelined submitter advances
-        // through #2..#6 immediately and notifies the condvar.
+        // Hold completion #1 in `on_done` until the submitter has already submitted follow-up
+        // work (`submitted >= 2`, regardless of how items #2..#7 coalesce into bursts).
         let submitted = Arc::new((Mutex::new(0usize), Condvar::new()));
         let submitted_for_rt = Arc::clone(&submitted);
         let submitted_for_done = Arc::clone(&submitted);
@@ -352,10 +353,16 @@ fn local_copy_pipeline_overlaps_submissions_without_blocking_on_prior_completion
             &registry,
             move |number, ok, fallback| {
                 if number == 1 {
+                    if let Some((tx, items)) = tx_cell.lock().expect("lock").take() {
+                        for item in items {
+                            tx.send(item).expect("send follow-up local copy");
+                        }
+                        drop(tx);
+                    }
                     let (lock_cnt, cv) = &*submitted_for_done;
                     let count = lock_cnt.lock().expect("lock");
                     let (guard, timed_out) = cv
-                        .wait_timeout_while(count, Duration::from_secs(2), |c| *c < 6)
+                        .wait_timeout_while(count, Duration::from_secs(2), |c| *c < 2)
                         .expect("wait");
                     assert!(
                         !timed_out.timed_out(),
@@ -372,7 +379,7 @@ fn local_copy_pipeline_overlaps_submissions_without_blocking_on_prior_completion
             },
         );
 
-        assert!(first_blocked.load(Ordering::Acquire) >= 6);
+        assert!(first_blocked.load(Ordering::Acquire) >= 2);
         let mut results = seen_done.lock().expect("lock").clone();
         results.sort_by_key(|&(n, _, _)| n);
         assert_eq!(

@@ -361,6 +361,7 @@ impl BufferPool {
                 < groups_deferred_weight(old(self).workload.groups.vals_spec()) + after_in@.len() + 1,
             super::borrows_preserved(*old(self), *final(self)),
             super::live_copies_preserved_except_finish(*old(self), *final(self), work),
+            super::closed_sessions_placing_clean(*old(self), *final(self)),
     {
         let ghost orig_work = work;
         let mut after = after_in;
@@ -907,6 +908,7 @@ impl BufferPool {
                 <= groups_deferred_weight(old(self).workload.groups.vals_spec()) + 1,
             super::borrows_preserved(*old(self), *final(self)),
             super::live_copies_preserved(*old(self), *final(self)),
+            super::closed_sessions_placing_clean(*old(self), *final(self)),
     {
         let to = match &work {
             Deferred::Replicate { to, .. } => *to,
@@ -914,6 +916,7 @@ impl BufferPool {
                 self.drop_deferred(work);
                 proof {
                     super::lemma_reclaim_frame_preserves(*old(self), *self);
+                    super::lemma_reclaim_frame_closed_placing(*old(self), *self);
                 }
                 return;
             }
@@ -1143,6 +1146,7 @@ impl BufferPool {
             self.drop_deferred(work);
             proof {
                 super::lemma_reclaim_frame_preserves(*old(self), *self);
+                super::lemma_reclaim_frame_closed_placing(*old(self), *self);
             }
         }
     }
@@ -1289,6 +1293,7 @@ impl BufferPool {
             final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
             super::borrows_preserved(*old(self), *final(self)),
             super::live_copies_preserved(*old(self), *final(self)),
+            super::closed_sessions_placing_clean(*old(self), *final(self)),
     {
         self.settle_loop();
         let ghost after_loop = *self;
@@ -1296,11 +1301,14 @@ impl BufferPool {
         let ghost after_ret = *self;
         proof {
             super::lemma_reclaim_frame_preserves(after_loop, after_ret);
+            super::lemma_reclaim_frame_closed_placing(after_loop, after_ret);
+            super::lemma_closed_sessions_placing_clean_trans(*old(self), after_loop, after_ret);
             super::lemma_borrows_preserved_trans(*old(self), after_loop, after_ret);
             super::lemma_live_copies_preserved_trans(*old(self), after_loop, after_ret);
         }
         self.advance_all_follows();
         proof {
+            super::lemma_closed_sessions_placing_clean_trans(*old(self), after_ret, *self);
             super::lemma_borrows_preserved_trans(*old(self), after_ret, *self);
             super::lemma_live_copies_preserved_trans(*old(self), after_ret, *self);
         }
@@ -1320,12 +1328,14 @@ impl BufferPool {
             final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
             super::borrows_preserved(*old(self), *final(self)),
             super::live_copies_preserved(*old(self), *final(self)),
+            super::closed_sessions_placing_clean(*old(self), *final(self)),
     {
         let ghost orig_gh = self._ghost_held@;
         let ghost orig_gp = self._ghost_priv@;
         let ghost orig_gc = self._ghost_commit@;
         proof {
             super::lemma_preserved_refl(*self);
+            super::lemma_closed_sessions_placing_clean_refl(*self);
         }
         let mut keep_going = true;
         while keep_going
@@ -1340,6 +1350,7 @@ impl BufferPool {
                 self.workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
                 super::borrows_preserved(*old(self), *self),
                 super::live_copies_preserved(*old(self), *self),
+                super::closed_sessions_placing_clean(*old(self), *self),
             decreases groups_deferred_weight(self.workload.groups.vals_spec()), if keep_going { 1int } else { 0int },
         {
             let ghost iter_start = *self;
@@ -1407,6 +1418,7 @@ impl BufferPool {
                     self.store.blocks@ == iter_start.store.blocks@,
                     self.workload.copies == iter_start.workload.copies,
                     self.paging.placing == iter_start.paging.placing,
+                    self.topology.sessions == iter_start.topology.sessions,
                     forall|t: (QueueId, RequestId)| #[trigger] super::copy_task_live(iter_start, t) ==>
                         !super::task_has_deferred_finish(self.workload.groups, t),
                     forall|t: (QueueId, RequestId), k: int|
@@ -1446,6 +1458,7 @@ impl BufferPool {
                         self.store.blocks@ == iter_start.store.blocks@,
                         self.workload.copies == iter_start.workload.copies,
                         self.paging.placing == iter_start.paging.placing,
+                        self.topology.sessions == iter_start.topology.sessions,
                         forall|t: (QueueId, RequestId)| #[trigger] super::copy_task_live(iter_start, t) ==>
                             !super::task_has_deferred_finish(self.workload.groups, t),
                         forall|t: (QueueId, RequestId), k: int|
@@ -1730,6 +1743,7 @@ impl BufferPool {
                     ),
                     super::borrows_preserved(iter_start, *self),
                     super::live_copies_preserved(iter_start, *self),
+                    super::closed_sessions_placing_clean(iter_start, *self),
                     forall|t: (QueueId, RequestId), k: int|
                         #[trigger] super::copy_task_live(iter_start, t) && 0 <= k < due.view().len() ==>
                             !super::deferred_is_finish_for((#[trigger] due.view()[k]).1, t),
@@ -1803,6 +1817,11 @@ impl BufferPool {
                         // The stamp of one group is reached: on to the next.
                         self.defer(client, rest, work);
                         proof {
+                            super::lemma_closed_sessions_placing_clean_trans(
+                                iter_start,
+                                before_step,
+                                *self,
+                            );
                             super::lemma_borrows_preserved_trans(iter_start, before_step, *self);
                             super::lemma_live_copies_preserved_step_except_finish(
                                 iter_start,
@@ -1822,6 +1841,16 @@ impl BufferPool {
                                         assert(keeps_pending_commits(before_step, mid_step));
                                         assert(keeps_pending_commits(mid_step, *self));
                                     };
+                                    super::lemma_closed_sessions_placing_clean_trans(
+                                        before_step,
+                                        mid_step,
+                                        *self,
+                                    );
+                                    super::lemma_closed_sessions_placing_clean_trans(
+                                        iter_start,
+                                        before_step,
+                                        *self,
+                                    );
                                     super::lemma_borrows_preserved_trans(before_step, mid_step, *self);
                                     super::lemma_borrows_preserved_trans(iter_start, before_step, *self);
                                     super::lemma_live_copies_except_finish_trans(
@@ -1840,6 +1869,11 @@ impl BufferPool {
                             }
                             None => {
                                 proof {
+                                    super::lemma_closed_sessions_placing_clean_trans(
+                                        iter_start,
+                                        before_step,
+                                        *self,
+                                    );
                                     super::lemma_borrows_preserved_trans(iter_start, before_step, *self);
                                     super::lemma_live_copies_preserved_step_except_finish(
                                         iter_start,
@@ -1879,6 +1913,7 @@ impl BufferPool {
                 }
             }
             proof {
+                super::lemma_closed_sessions_placing_clean_trans(*old(self), iter_start, *self);
                 super::lemma_borrows_preserved_trans(*old(self), iter_start, *self);
                 super::lemma_live_copies_preserved_trans(*old(self), iter_start, *self);
             }
@@ -1930,6 +1965,7 @@ impl BufferPool {
             },
             super::borrows_preserved(*old(self), *final(self)),
             super::live_copies_preserved_except_finish(*old(self), *final(self), work),
+            super::closed_sessions_placing_clean(*old(self), *final(self)),
     {
         let ghost orig_work = work;
         let ghost pre_gh = self._ghost_held@;
@@ -1945,6 +1981,7 @@ impl BufferPool {
                         keeps_outputs(*old(self), *self),
                         super::reclaim_frame(*old(self), *self),
                         self.workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
+                        self.topology.sessions == old(self).topology.sessions,
                         self.workload.now == old(self).workload.now,
                         self.topology.regions@.len() == old(self).topology.regions@.len(),
                         self.workload.groups == old(self).workload.groups,
@@ -1987,6 +2024,7 @@ impl BufferPool {
                 proof {
                     assert(blocks@.subrange(0, blocks@.len() as int) =~= blocks@);
                     super::lemma_reclaim_frame_preserves(*old(self), *self);
+                    super::lemma_reclaim_frame_closed_placing(*old(self), *self);
                 }
                 None
             }
@@ -2001,10 +2039,11 @@ impl BufferPool {
                 tokens,
                 ..
             } => {
-                let completion = self.share((queue.0, owner), class, at, block, key, tokens);
+                let completion = self.share(queue, owner, class, at, block, key, tokens);
                 self.complete(queue, request, completion);
                 proof {
                     super::lemma_reclaim_frame_preserves(*old(self), *self);
+                    super::lemma_reclaim_frame_closed_placing(*old(self), *self);
                 }
                 None
             }
@@ -2018,6 +2057,7 @@ impl BufferPool {
                 self.complete(queue, request, completion);
                 proof {
                     super::lemma_reclaim_frame_preserves(*old(self), *self);
+                    super::lemma_reclaim_frame_closed_placing(*old(self), *self);
                 }
                 None
             }
@@ -2054,6 +2094,7 @@ impl BufferPool {
                 self.lent(queue, request, owner, lease);
                 proof {
                     super::lemma_reclaim_frame_preserves(*old(self), *self);
+                    super::lemma_reclaim_frame_closed_placing(*old(self), *self);
                 }
                 None
             }
@@ -2109,6 +2150,7 @@ impl BufferPool {
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
+            final(self).topology.sessions == old(self).topology.sessions,
             super::reclaim_frame(*old(self), *final(self)),
     {
         self.disown_block(block);
@@ -2147,10 +2189,12 @@ impl BufferPool {
 
     /// A commit takes effect: the private block becomes shared under its key.
     /// Consumes the commit's 1 reference to `block` from `ghost_held` and 1 token from `ghost_commit`.
+    #[allow(clippy::too_many_arguments)]
     #[verifier::spinoff_prover]
     fn share(
         &mut self,
-        (client, owner): (ClientId, OwnerId),
+        queue: QueueId,
+        owner: OwnerId,
         class: u8,
         at: u32,
         block: BlockId,
@@ -2168,7 +2212,7 @@ impl BufferPool {
             owner_priv_at_ok(
                 old(self).workload.owners.vals_spec(),
                 old(self).workload.owners.map_view(),
-                client,
+                queue.0,
                 owner,
                 class,
                 at,
@@ -2185,14 +2229,16 @@ impl BufferPool {
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
+            final(self).topology.sessions == old(self).topology.sessions,
             super::reclaim_frame(*old(self), *final(self)),
     {
+        let client = queue.0;
         let region = self.store.region(block);
         let found_cache = self.store.cache_find(&key);
         let cached = match found_cache {
             Some(cidx0) => {
                 self.store.cache.val_at(cidx0).class != class
-                    || self.store.entry_copy_in_at(cidx0, region).is_some()
+                    || self.entry_has_copy_for(client, cidx0, region, block)
             }
             None => false,
         };
@@ -2207,10 +2253,85 @@ impl BufferPool {
         }
         // The commit's reference passes to the entry, or is let go.
         self.disown_block(block);
-        // R4: a key that is cached keeps its block; this one stays private, its bytes as final
-        // as the cached block's: it is marked committed, so that its owner's committed positions
-        // are read by position (`Request::Owners`, a running owner's import, `Request::Take`).
+        // R4: a key that is cached keeps its block. For sessions supporting zero-copy
+        // `Completion::Repoint` (`>= REPOINT`), when the owner still holds `block` privately with
+        // no other reader (`refs == 2`) and a compatible cached device copy exists, atomically
+        // switch the owner's table position to `Held::Shared(existing)` and repoint `block`'s
+        // pages zero-copy before reclaiming `block`. Otherwise keep `block` as a private
+        // committed duplicate (R4 fallback).
         if cached {
+            if let Some(cidx0) = found_cache {
+                if self.topology.repoint_supported(client)
+                    && self.store.cache.val_at(cidx0).class == class
+                    && self.can_repoint_duplicate_block(queue, block)
+                {
+                    let mut dup_oidx: Option<usize> = None;
+                    if let Some(oidx) = self.workload.owners_find(client, owner) {
+                        proof {
+                            self.workload.owners.lemma_map_view_at(oidx as int);
+                        }
+                        if (class as usize) < self.workload.owners.val_at(oidx).tables.len() {
+                            if let Some(Held::Private(other)) =
+                                table_get(self.workload.owners.val_at(oidx).tables[class as usize].as_slice(), at)
+                            {
+                                if other == block {
+                                    dup_oidx = Some(oidx);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(oidx) = dup_oidx {
+                        if let Some((existing, dest_pages)) =
+                            self.entry_repoint_target(queue, cidx0, region, block)
+                        {
+                            proof {
+                                assert(block_roles_ok_fields(
+                                    self.store.cache.vals_spec(),
+                                    self.workload.owners.vals_spec(),
+                                    self.workload.groups.vals_spec(),
+                                    self.store.holds.vals_spec(),
+                                    self.workload.copies.vals_spec(),
+                                    self.handoffs.imported_sources.vals_spec(),
+                                    self._ghost_held@,
+                                    self._ghost_priv@,
+                                    self._ghost_commit@,
+                                    existing,
+                                ));
+                                assert(block_roles_ok_fields(
+                                    self.store.cache.vals_spec(),
+                                    self.workload.owners.vals_spec(),
+                                    self.workload.groups.vals_spec(),
+                                    self.store.holds.vals_spec(),
+                                    self.workload.copies.vals_spec(),
+                                    self.handoffs.imported_sources.vals_spec(),
+                                    self._ghost_held@,
+                                    self._ghost_priv@,
+                                    self._ghost_commit@,
+                                    block,
+                                ));
+                            }
+                            self.disown_block(block);
+                            self.retain_block(existing);
+                            self.share_repoint_swap(
+                                (client, owner),
+                                (class, at),
+                                block,
+                                existing,
+                                oidx,
+                            );
+                            if let Some((ex_ledger, ex_set)) = self.store.page_set(existing) {
+                                let _ = self.ledger_take(
+                                    ex_ledger,
+                                    super::arena::Input::Pin { queue, block: ex_set },
+                                );
+                            }
+                            self.reclaim(block);
+                            self.reclaim_with(block, Some(dest_pages));
+                            return Completion::Duplicate;
+                        }
+                    }
+                }
+            }
             proof {
                 let ghost pre_gc = self._ghost_commit@;
                 assert(block_roles_ok_fields(
@@ -2365,6 +2486,7 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).topology.sessions == old(self).topology.sessions,
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
             final(self).handoffs.borrows == old(self).handoffs.borrows,
@@ -2374,6 +2496,7 @@ impl BufferPool {
     {
         // Atomically transition `block` from waiting-commit private to device-cached shared
         // (updating both the owner table pin and the cache device entry together).
+        let _ = block;
         let ghost pre_owners = self.workload.owners.vals_spec();
         let ghost pre_owners_map = self.workload.owners.map_view();
         let ghost pre_cache = self.store.cache.vals_spec();
@@ -2739,6 +2862,516 @@ impl BufferPool {
             );
         }
         self.mark_block_unheld(block);
+    }
+
+    /// Whether private paged `block` (with `refs == 2`: owner + commit) has all of its pages in
+    /// `queue`'s leased ledger(s) and eligible to start zero-copy `Input::Repoint` flights.
+    fn can_repoint_duplicate_block(&self, queue: QueueId, block: BlockId) -> bool
+        requires
+            self.inv(),
+    {
+        if block >= self.store.blocks.len() {
+            return false;
+        }
+        let Some(blk) = &self.store.blocks[block] else {
+            return false;
+        };
+        if blk.refs != 2 || blk.runs.len() > 0 {
+            return false;
+        }
+        let Some(paged) = &blk.paged else {
+            return false;
+        };
+        if paged.pages.len() == 0 {
+            return false;
+        }
+        let fallback: super::LedgerId = (paged.ledger, paged.tag);
+        let mut i: usize = 0;
+        while i < paged.pages.len()
+            invariant
+                self.inv(),
+                0 <= i <= paged.pages@.len(),
+            decreases paged.pages@.len() - i,
+        {
+            let p = match paged.pages[i] {
+                crate::storage::Location::Page(p) => p,
+                crate::storage::Location::Tier(_) => return false,
+            };
+            let owner_ledger: super::LedgerId = if p.arena <= 255 {
+                match self.arena_ledger(p.arena as u8) {
+                    Some(lidx) => *self.paging.ledgers.key_at(lidx),
+                    None => fallback,
+                }
+            } else {
+                fallback
+            };
+            let Some(lidx) = self.paging.ledger_find(owner_ledger) else {
+                return false;
+            };
+            proof {
+                self.paging.ledgers.lemma_map_view_at(lidx as int);
+            }
+            let ledger = self.paging.ledgers.val_at(lidx);
+            let lessee = ledger.lessee();
+            if lessee.0 != queue.0 || lessee.1 != queue.1 {
+                return false;
+            }
+            if !ledger.can_repoint(paged.set, &paged.pages) {
+                return false;
+            }
+            i = i + 1;
+        }
+        true
+    }
+
+    /// Atomically replaces `(_client, _owner)`'s private position `(class, at)` from
+    /// `Held::Private(block)` to `Held::Shared(existing)`, moving `block`'s owner reference into
+    /// `_ghost_held` (for immediate reclamation), consuming the caller's retained `_ghost_held`
+    /// reference on `existing`, and consuming the commit's `_ghost_commit` token on `block`.
+    #[verifier::spinoff_prover]
+    fn share_repoint_swap(
+        &mut self,
+        (_client, _owner): (ClientId, OwnerId),
+        (class, at): (u8, u32),
+        block: BlockId,
+        existing: BlockId,
+        oidx: usize,
+    )
+        requires
+            old(self).inv(),
+            existing != block,
+            held_at(old(self)._ghost_held@, block) >= 1,
+            held_at(old(self)._ghost_commit@, block) >= 1,
+            held_at(old(self)._ghost_held@, existing) >= 1,
+            held_at(old(self)._ghost_priv@, existing) < held_at(old(self)._ghost_held@, existing),
+            held_at(old(self)._ghost_commit@, existing) < held_at(old(self)._ghost_held@, existing),
+            (existing as int) < old(self).store.blocks@.len(),
+            old(self).store.blocks@[existing as int].is_some(),
+            !old(self).on_host_spec(existing),
+            seq_sum(old(self).store.cache.vals_spec(), f_entry_device_refs(existing)) == 1,
+            block_seen_map(
+                old(self).store.cache.map_view(),
+                old(self).topology.sessions.map_view(),
+                existing,
+                _client,
+            ),
+            owner_priv_at_ok(
+                old(self).workload.owners.vals_spec(),
+                old(self).workload.owners.map_view(),
+                _client,
+                _owner,
+                class,
+                at,
+                block,
+            ),
+            oidx < old(self).workload.owners.keys_spec().len(),
+            old(self).workload.owners.keys_spec()[oidx as int] == (_client, _owner),
+            (class as usize) < old(self).workload.owners.vals_spec()[oidx as int].tables@.len(),
+            table_lookup_spec(
+                old(self).workload.owners.vals_spec()[oidx as int].tables@[class as int]@,
+                at,
+            ) == Some(Held::Private(block)),
+        ensures
+            final(self).inv(),
+            held_eq(
+                final(self)._ghost_held@,
+                held_inc(held_dec(old(self)._ghost_held@, existing, 1), block, 1),
+            ),
+            held_eq(final(self)._ghost_commit@, held_dec(old(self)._ghost_commit@, block, 1)),
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            keeps_pending_commits(*old(self), *final(self)),
+            keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).handoffs.lends == old(self).handoffs.lends,
+            final(self).paging.placing == old(self).paging.placing,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).store.blocks@ == old(self).store.blocks@,
+            final(self).store.cache == old(self).store.cache,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+    {
+        let _ = block;
+        let ghost pre_owners = self.workload.owners.vals_spec();
+        let ghost pre_owners_map = self.workload.owners.map_view();
+        let ghost pre_gh = self._ghost_held@;
+        let ghost pre_gc = self._ghost_commit@;
+        proof {
+            self.workload.owners.lemma_wf_lens();
+            self.store.cache.lemma_wf_lens();
+            self.handoffs.imported_sources.lemma_wf_lens();
+        }
+        let mut found = Owner {
+            group: GroupId(0),
+            slot: 0,
+            tables: Vec::new(),
+            moving: false,
+        };
+        let ghost okey = self.workload.owners.keys_spec()[oidx as int];
+        let ghost pre_found_tables = self.workload.owners.vals_spec()[oidx as int].tables@;
+        self.workload.owners.swap_val(oidx, &mut found);
+        let ghost pre_tbl = found.tables@[class as int]@;
+        let _prev_h = table_insert(
+            &mut found.tables[class as usize],
+            at,
+            Held::Shared(existing),
+        );
+        proof {
+            assert(_prev_h == Some(Held::Private(block)));
+            assert(pre_tbl == pre_owners[oidx as int].tables@[class as int]@);
+            assert forall|b: BlockId| #[trigger] seq_sum(found.tables@[class as int]@, f_held_refs(b))
+                + (if b == block { 1nat } else { 0nat })
+                == seq_sum(pre_owners[oidx as int].tables@[class as int]@, f_held_refs(b))
+                    + (if b == existing { 1nat } else { 0nat })
+            by {
+                assert(owner_table_refs(found.tables@[class as int]@, b)
+                    + (if b == block { 1nat } else { 0nat })
+                    == owner_table_refs(pre_tbl, b)
+                        + (if b == existing { 1nat } else { 0nat }));
+            };
+            assert forall|b: BlockId| #[trigger] seq_sum(found.tables@[class as int]@, f_held_priv_refs(b))
+                + (if b == block { 1nat } else { 0nat })
+                == seq_sum(pre_owners[oidx as int].tables@[class as int]@, f_held_priv_refs(b))
+            by {
+                assert(owner_table_priv_refs(found.tables@[class as int]@, b)
+                    + (if b == block { 1nat } else { 0nat })
+                    == owner_table_priv_refs(pre_tbl, b));
+            };
+            assert forall|b: BlockId| #[trigger] seq_sum(found.tables@[class as int]@, f_held_shared_refs(b))
+                == seq_sum(pre_owners[oidx as int].tables@[class as int]@, f_held_shared_refs(b))
+                    + (if b == existing { 1nat } else { 0nat })
+            by {
+                assert(owner_table_shared_refs(found.tables@[class as int]@, b)
+                    == owner_table_shared_refs(pre_tbl, b)
+                        + (if b == existing { 1nat } else { 0nat }));
+            };
+        }
+        let ghost new_found = found;
+        self.workload.owners.swap_val(oidx, &mut found);
+        proof {
+            self.workload.owners.lemma_map_view_at(oidx as int);
+            assert(_prev_h == Some(Held::Private(block)));
+            assert(okey == (_client, _owner));
+            assert(self.workload.owners.map_view() =~= pre_owners_map.insert(okey, new_found));
+            assert(self.workload.owners.vals_spec() =~= pre_owners.update(oidx as int, new_found));
+            assert(new_found.tables@ =~= pre_found_tables.update(class as int, new_found.tables@[class as int]));
+
+            // Sorted tables preserved.
+            assert(owner_tables_wf(self.workload.owners.map_view())) by {
+                assert forall|ok: (ClientId, OwnerId), c: int|
+                    #![trigger self.workload.owners.map_view()[ok].tables@[c]]
+                    self.workload.owners.map_view().dom().contains(ok)
+                        && 0 <= c < self.workload.owners.map_view()[ok].tables@.len()
+                implies table_sorted(self.workload.owners.map_view()[ok].tables@[c]@) by {
+                    if ok != okey {
+                        assert(self.workload.owners.map_view()[ok].tables@[c] == pre_owners_map[ok].tables@[c]);
+                    } else if c != class as int {
+                        assert(new_found.tables@[c] == pre_owners_map[okey].tables@[c]);
+                    }
+                };
+            };
+
+            // Host blocks lent invariant preserved: `existing` is not on host (`!on_host_spec(existing)`).
+            assert forall|p: u32| #[trigger] owner_names_host(new_found, class as int, p, self.store.blocks@, self.topology.regions@)
+                implies owner_names_host(pre_owners_map[okey], class as int, p, self.store.blocks@, self.topology.regions@)
+                    || self.handoffs.lends.dom_spec().contains(okey)
+            by {
+                if p != at {
+                    assert(table_lookup_spec(new_found.tables@[class as int]@, p)
+                        == table_lookup_spec(pre_found_tables[class as int]@, p));
+                } else {
+                    assert(table_lookup_spec(new_found.tables@[class as int]@, at) == Some(Held::Shared(existing)));
+                    assert(!self.on_host_spec(existing));
+                }
+            };
+            lemma_host_blocks_lent_table(
+                pre_owners_map,
+                self.workload.owners.map_view(),
+                okey,
+                new_found,
+                class as int,
+                self.handoffs.lends.dom_spec(),
+                self.store.blocks@,
+                self.topology.regions@,
+            );
+
+            // Per-block owner refcount deltas.
+            assert(owner_table_priv_refs(pre_tbl, block) >= 1);
+            assert(owner_table_refs(pre_tbl, block) >= 1);
+            lemma_seq_sum_at(pre_found_tables, class as int, f_owner_table_priv_refs(block));
+            lemma_seq_sum_at(pre_owners, oidx as int, f_owner_priv_refs(block));
+            lemma_seq_sum_at(pre_found_tables, class as int, f_owner_table_refs(block));
+            lemma_seq_sum_at(pre_owners, oidx as int, f_owner_refs(block));
+            assert forall|b: BlockId|
+                #[trigger] seq_sum(self.workload.owners.vals_spec(), f_owner_refs(b))
+                    + (if b == block { 1nat } else { 0nat })
+                    == seq_sum(pre_owners, f_owner_refs(b))
+                        + (if b == existing { 1nat } else { 0nat })
+            by {
+                lemma_seq_sum_update(pre_owners, oidx as int, new_found, f_owner_refs(b));
+                lemma_seq_sum_update(pre_found_tables, class as int, new_found.tables@[class as int], f_owner_table_refs(b));
+            };
+            assert forall|b: BlockId|
+                #[trigger] seq_sum(self.workload.owners.vals_spec(), f_owner_priv_refs(b))
+                    + (if b == block { 1nat } else { 0nat })
+                    == seq_sum(pre_owners, f_owner_priv_refs(b))
+            by {
+                lemma_seq_sum_update(pre_owners, oidx as int, new_found, f_owner_priv_refs(b));
+                lemma_seq_sum_update(pre_found_tables, class as int, new_found.tables@[class as int], f_owner_table_priv_refs(b));
+            };
+            assert forall|b: BlockId|
+                #[trigger] seq_sum(self.workload.owners.vals_spec(), f_owner_shared_refs(b))
+                    == seq_sum(pre_owners, f_owner_shared_refs(b))
+                        + (if b == existing { 1nat } else { 0nat })
+            by {
+                lemma_seq_sum_update(pre_owners, oidx as int, new_found, f_owner_shared_refs(b));
+                lemma_seq_sum_update(pre_found_tables, class as int, new_found.tables@[class as int], f_owner_table_shared_refs(b));
+            };
+            assert forall|b: BlockId|
+                #[trigger] seq_sum(self.workload.owners.vals_spec(), f_owner_slot_refs(b))
+                    == seq_sum(pre_owners, f_owner_slot_refs(b))
+            by {
+                lemma_seq_sum_update(pre_owners, oidx as int, new_found, f_owner_slot_refs(b));
+            };
+
+            // Update ghost maps.
+            self._ghost_held = Ghost(held_inc(held_dec(pre_gh, existing, 1), block, 1));
+            self._ghost_commit = Ghost(held_dec(pre_gc, block, 1));
+
+            // Refs invariant holds for every block.
+            assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
+                self.store.blocks@,
+                self._ghost_held@,
+                self.store.cache.vals_spec(),
+                self.workload.owners.vals_spec(),
+                self.workload.groups.vals_spec(),
+                self.store.holds.vals_spec(),
+                self.handoffs.borrows.vals_spec(),
+                self.paging.placing.vals_spec(),
+                self.workload.copies.vals_spec(),
+                self.handoffs.imported_sources.vals_spec(),
+                b,
+            ) by {
+                assert(block_refs_ok_fields(
+                    self.store.blocks@,
+                    pre_gh,
+                    self.store.cache.vals_spec(),
+                    pre_owners,
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.handoffs.borrows.vals_spec(),
+                    self.paging.placing.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
+                    b,
+                ));
+            };
+
+            // Roles invariant holds for every block.
+            assert forall|b: BlockId| #[trigger] block_roles_ok_fields(
+                self.store.cache.vals_spec(),
+                self.workload.owners.vals_spec(),
+                self.workload.groups.vals_spec(),
+                self.store.holds.vals_spec(),
+                self.workload.copies.vals_spec(),
+                self.handoffs.imported_sources.vals_spec(),
+                self._ghost_held@,
+                self._ghost_priv@,
+                self._ghost_commit@,
+                b,
+            ) by {
+                assert(block_roles_ok_fields(
+                    self.store.cache.vals_spec(),
+                    pre_owners,
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
+                    pre_gh,
+                    self._ghost_priv@,
+                    pre_gc,
+                    b,
+                ));
+            };
+
+            // `pins_visible_wf`: the only newly pinned block is `existing` on `(_client, _owner)`,
+            // and `block_seen_map(..., existing, _client)` holds.
+            assert forall|o: (ClientId, OwnerId), b: BlockId|
+                #[trigger] owner_pins(self.workload.owners.map_view(), o, b)
+                implies owner_pins(pre_owners_map, o, b) || (o == okey && b == existing)
+            by {
+                if o == okey {
+                    lemma_seq_sum_update(
+                        pre_found_tables,
+                        class as int,
+                        new_found.tables@[class as int],
+                        f_owner_table_shared_refs(b),
+                    );
+                } else {
+                    assert(self.workload.owners.map_view()[o] == pre_owners_map[o]);
+                }
+            };
+            reveal(pins_visible_wf);
+            assert forall|k: Key, d: int|
+                self.store.cache.map_view().dom().contains(k)
+                    && 0 <= d < self.store.cache.map_view()[k].device@.len()
+                implies device_pins_visible(
+                    self.workload.owners.map_view(),
+                    self.topology.sessions.map_view(),
+                    #[trigger] self.store.cache.map_view()[k].device@[d],
+                )
+            by {
+                let copy = self.store.cache.map_view()[k].device@[d];
+                assert(device_pins_visible(pre_owners_map, self.topology.sessions.map_view(), copy));
+                assert forall|o: (ClientId, OwnerId)|
+                    #[trigger] owner_pins(self.workload.owners.map_view(), o, copy.0)
+                    implies spec_visible_client(self.topology.sessions.map_view(), copy.1, o.0)
+                by {
+                    if !owner_pins(pre_owners_map, o, copy.0) {
+                        assert(o == okey && copy.0 == existing);
+                    }
+                };
+            };
+
+            // `imported_sources_wf`: `existing` is in device cache (`cd == 1 ==> imp == 0`), so no
+            // `imported_sources` entry points to `existing`.
+            assert forall|i: int|
+                0 <= i < self.handoffs.imported_sources.keys_spec().len()
+                    && self.handoffs.imported_sources.vals_spec()[i] == existing
+            implies (#[trigger] self.handoffs.imported_sources.keys_spec()[i]).client == _client
+            by {
+                lemma_seq_sum_at(self.handoffs.imported_sources.vals_spec(), i, f_bid_count(existing));
+                assert(block_roles_ok_fields(
+                    self.store.cache.vals_spec(),
+                    self.workload.owners.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
+                    self._ghost_held@,
+                    self._ghost_priv@,
+                    self._ghost_commit@,
+                    existing,
+                ));
+            };
+            lemma_imported_sources_owners(
+                self.handoffs.imported_sources.keys_spec(),
+                self.handoffs.imported_sources.vals_spec(),
+                self.store.blocks@,
+                pre_owners_map,
+                self.workload.owners.map_view(),
+                self.topology.sessions.map_view(),
+                _client,
+                |b: BlockId| b == existing,
+            );
+
+            // `deferred_commits_wf`, `keeps_pending_commits`, `slot_copies_wf`, and
+            // `owners_priv_valid_wf` are preserved because only `(_client, _owner)`'s table
+            // entry `(class, at)` changed from `Held::Private(block)` to `Held::Shared(existing)`.
+            assert(block_roles_ok_fields(
+                self.store.cache.vals_spec(),
+                pre_owners,
+                self.workload.groups.vals_spec(),
+                self.store.holds.vals_spec(),
+                self.workload.copies.vals_spec(),
+                self.handoffs.imported_sources.vals_spec(),
+                pre_gh,
+                self._ghost_priv@,
+                pre_gc,
+                block,
+            ));
+            assert(seq_sum(self.workload.owners.vals_spec(), f_owner_priv_refs(block)) == 0);
+            assert(deferred_commits_wf(
+                self.workload.groups.vals_spec(),
+                self.workload.owners.vals_spec(),
+                self.workload.owners.map_view(),
+                self.store.blocks@,
+            )) by {
+                assert forall|gi: int, di: int|
+                    0 <= gi < self.workload.groups.vals_spec().len()
+                        && 0 <= di < (#[trigger] self.workload.groups.vals_spec()[gi]).deferred@.len()
+                implies deferred_item_wf(
+                    self.workload.owners.vals_spec(),
+                    self.workload.owners.map_view(),
+                    self.store.blocks@,
+                    (#[trigger] self.workload.groups.vals_spec()[gi].deferred@[di]).1,
+                ) by {
+                    let d = self.workload.groups.vals_spec()[gi].deferred@[di].1;
+                    assert(deferred_item_wf(pre_owners, pre_owners_map, self.store.blocks@, d));
+                    match d {
+                        Deferred::Commit { queue: dq, owner: oid, class: c2, at: at2, block: b2, .. } => {
+                            if seq_sum(self.workload.owners.vals_spec(), f_owner_priv_refs(b2)) > 0 {
+                                assert(b2 != block);
+                                if (dq.0, oid) == okey && c2 == class && at2 == at {
+                                    assert(table_lookup_spec(pre_found_tables[class as int]@, at)
+                                        == Some(Held::Private(block)));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                };
+            };
+            assert forall|c: ClientId, ow: OwnerId, cls: u8, a: u32, b2: BlockId|
+                #![trigger owner_priv_at_ok(self.workload.owners.vals_spec(), self.workload.owners.map_view(), c, ow, cls, a, b2)]
+                held_at(self._ghost_commit@, b2) >= 1
+                    && owner_priv_at_ok(pre_owners, pre_owners_map, c, ow, cls, a, b2)
+            implies owner_priv_at_ok(self.workload.owners.vals_spec(), self.workload.owners.map_view(), c, ow, cls, a, b2) by {
+                if seq_sum(self.workload.owners.vals_spec(), f_owner_priv_refs(b2)) > 0 {
+                    assert(b2 != block);
+                    if (c, ow) == okey && cls == class && a == at {
+                        assert(table_lookup_spec(pre_found_tables[class as int]@, at)
+                            == Some(Held::Private(block)));
+                    }
+                }
+            };
+            assert(slot_copies_wf(self.workload.copies.map_view(), self.workload.owners.map_view())) by {
+                assert forall|task: (QueueId, RequestId), ci: int|
+                    self.workload.copies.map_view().dom().contains(task)
+                        && 0 <= ci < (#[trigger] self.workload.copies.map_view()[task])@.len()
+                implies {
+                    let cp = (#[trigger] self.workload.copies.map_view()[task]@[ci]);
+                    match cp.to {
+                        Target::Slot { owner: ow } => {
+                            &&& !cp.fill
+                            &&& forall|c2: ClientId, o2: OwnerId|
+                                #![trigger self.workload.owners.map_view()[(c2, o2)]]
+                                self.workload.owners.map_view().dom().contains((c2, o2))
+                                    && self.workload.owners.map_view()[(c2, o2)].slot == cp.write
+                                    ==> c2 == task.0.0 && o2 == ow
+                        }
+                        _ => true,
+                    }
+                } by {
+                    let cp = self.workload.copies.map_view()[task]@[ci];
+                    match cp.to {
+                        Target::Slot { owner: ow } => {
+                            assert forall|c2: ClientId, o2: OwnerId|
+                                #![trigger self.workload.owners.map_view()[(c2, o2)]]
+                                self.workload.owners.map_view().dom().contains((c2, o2))
+                                    && self.workload.owners.map_view()[(c2, o2)].slot == cp.write
+                            implies c2 == task.0.0 && o2 == ow by {
+                                assert(pre_owners_map[(c2, o2)].slot == cp.write);
+                            };
+                        }
+                        _ => {}
+                    }
+                };
+            };
+            super::lemma_owners_priv_valid_wf_table(
+                pre_owners,
+                self.workload.owners.vals_spec(),
+                self.store.blocks@,
+                oidx as int,
+                class as int,
+                at,
+                Held::Shared(existing),
+            );
+        }
     }
 
 
