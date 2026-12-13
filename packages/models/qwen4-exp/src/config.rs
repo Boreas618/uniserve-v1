@@ -1,6 +1,6 @@
 //! The fields of `config.json` the model reads.
 
-use hlse::context::{Context, Slice};
+use hlse::context::{AxisRange, Context};
 use hlse::prelude::{DType, Result, Split};
 use layers::nn::{
     AttentionConfig, GatedDeltaConfig, LinearAttentionConfig, MtpConfig, NgramConfig, PleConfig,
@@ -157,7 +157,7 @@ impl PleModelConfig {
 
     /// Overwritten context of the PLE convolution windows over streams of `streams_width`.
     /// Every tensor-parallel rank computes the same reduced n-gram streams and keeps the full
-    /// window (`Slice::whole(streams_width)`), so cross-TP handoffs copy it cleanly.
+    /// window (`AxisRange::whole(streams_width)`), so cross-TP handoffs copy it cleanly.
     #[must_use]
     pub fn context(&self, streams_width: usize, dtype: DType) -> Context {
         let window = (self.ple_conv_kernel_size - 1) * self.ngram_size;
@@ -165,7 +165,7 @@ impl PleModelConfig {
             self.ple_layer_ids.len(),
             &[(WINDOW, dtype, &[window, streams_width])],
         )
-        .shard(WINDOW, 1, &[Slice::whole(streams_width)])
+        .shard(WINDOW, 1, &[AxisRange::whole(streams_width)])
     }
 }
 
@@ -258,7 +258,7 @@ impl TextConfig {
 
     /// The appended context of every attention layer on a rank that holds `kv_heads` of the
     /// layer's key/value heads, in `dtype`.
-    pub fn attention_context(&self, kv_heads: Slice, dtype: DType) -> Context {
+    pub fn attention_context(&self, kv_heads: AxisRange, dtype: DType) -> Context {
         self.attention_layers_context(self.layers_of(LayerType::FullAttention), kv_heads, dtype)
     }
 
@@ -266,12 +266,12 @@ impl TextConfig {
     /// decoder stack's, or the drafter's one layer.
     ///
     /// Keys and values are split across tensor-parallel ranks by `kv_heads`, while the indexer is
-    /// replicated on every rank (`Slice::whole(indexer_head_dim)`), so cross-TP handoffs map
+    /// replicated on every rank (`AxisRange::whole(indexer_head_dim)`), so cross-TP handoffs map
     /// every field without treating any of them as rank-local.
     pub fn attention_layers_context(
         &self,
         layers: usize,
-        kv_heads: Slice,
+        kv_heads: AxisRange,
         dtype: DType,
     ) -> Context {
         let entry = [kv_heads.count, self.attention.head_dim];
@@ -290,7 +290,7 @@ impl TextConfig {
         .shard(
             INDEX_KEYS,
             0,
-            &[Slice::whole(self.indexer.indexer_head_dim)],
+            &[AxisRange::whole(self.indexer.indexer_head_dim)],
         )
     }
 
@@ -331,8 +331,12 @@ impl TextConfig {
                 (RING_POSITIONS, DType::I32, &[capacity, lanes]),
             ],
         )
-        .shard(RING_KEYS, 1, &[Slice::whole(self.indexer.indexer_head_dim)])
-        .shard(RING_POSITIONS, 1, &[Slice::whole(lanes)])
+        .shard(
+            RING_KEYS,
+            1,
+            &[AxisRange::whole(self.indexer.indexer_head_dim)],
+        )
+        .shard(RING_POSITIONS, 1, &[AxisRange::whole(lanes)])
     }
 }
 
@@ -436,9 +440,9 @@ mod tests {
         text.mtp.expect_layers("Qwen3.8 Flash Next", 1).unwrap();
 
         // Every attention, PLE, ring, and MTP context field must declare an explicit tensor-parallel
-        // shard (head slice for KV, `Slice::whole` for replicated indexer/PLE/ring tensors) so
+        // shard (head slice for KV, `AxisRange::whole` for replicated indexer/PLE/ring tensors) so
         // cross-TP handoffs (e.g. TP8 <-> TP4) map every field without `Part::local` refusals.
-        let kv_tp8 = Slice::of(
+        let kv_tp8 = AxisRange::of(
             layers::nn::kv_split(
                 Split { index: 5, parts: 8 },
                 text.attention.num_attention_heads,
@@ -449,7 +453,7 @@ mod tests {
         );
         assert_eq!(
             kv_tp8,
-            Slice {
+            AxisRange {
                 extent: 4,
                 start: 2,
                 count: 1
@@ -462,7 +466,7 @@ mod tests {
         assert_eq!(kv.shard_of(1).unwrap().slices, [kv_tp8]);
         assert_eq!(
             kv.shard_of(2).unwrap().slices,
-            [Slice::whole(text.indexer.indexer_head_dim)]
+            [AxisRange::whole(text.indexer.indexer_head_dim)]
         );
 
         let mtp_kv = text.attention_layers_context(1, kv_tp8, DType::Bf16);
@@ -472,15 +476,15 @@ mod tests {
         assert_eq!(ple.fields().len(), 1);
         assert_eq!(
             ple.shard_of(0).unwrap().slices,
-            [Slice::whole(text.hyper.streams_width(text.hidden_size))]
+            [AxisRange::whole(text.hyper.streams_width(text.hidden_size))]
         );
 
         let ring = text.ring_context(DType::Bf16);
         assert_eq!(ring.fields().len(), 2);
         assert_eq!(
             ring.shard_of(0).unwrap().slices,
-            [Slice::whole(text.indexer.indexer_head_dim)]
+            [AxisRange::whole(text.indexer.indexer_head_dim)]
         );
-        assert_eq!(ring.shard_of(1).unwrap().slices, [Slice::whole(4)]);
+        assert_eq!(ring.shard_of(1).unwrap().slices, [AxisRange::whole(4)]);
     }
 }

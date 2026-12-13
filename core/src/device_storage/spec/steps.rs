@@ -13,8 +13,8 @@ broadcast use {
 };
 
 pub(crate) proof fn lemma_step_allocate_preserves(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     proc_id: ProcId,
     storage: StorageId,
     location: LocationId,
@@ -60,8 +60,8 @@ pub(crate) proof fn lemma_step_allocate_preserves(
 }
 
 pub(crate) proof fn lemma_step_allocated_preserves(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     storage: StorageId,
     observed: nat,
 )
@@ -124,8 +124,8 @@ pub(crate) proof fn lemma_step_allocated_preserves(
 }
 
 pub(crate) proof fn lemma_step_unallocate_preserves(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     storage: StorageId,
 )
     requires
@@ -161,8 +161,8 @@ pub(crate) proof fn lemma_step_unallocate_preserves(
 }
 
 pub(crate) proof fn lemma_step_allocate_batch_preserves(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     proc_id: ProcId,
     location: LocationId,
     batch: Map<StorageId, nat>,
@@ -214,8 +214,8 @@ pub(crate) proof fn lemma_step_allocate_batch_preserves(
 }
 
 pub(crate) proof fn lemma_step_allocated_batch_preserves(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     batch: Map<StorageId, nat>,
 )
     requires
@@ -289,8 +289,8 @@ pub(crate) proof fn lemma_step_allocated_batch_preserves(
 }
 
 pub(crate) proof fn lemma_step_unallocate_batch_preserves(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     storages: Set<StorageId>,
 )
     requires
@@ -331,8 +331,8 @@ pub(crate) proof fn lemma_step_unallocate_batch_preserves(
 }
 
 pub(crate) proof fn lemma_step_derive_preserves(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     proc_id: ProcId,
     storage: StorageId,
     key: TensorKey,
@@ -381,8 +381,8 @@ pub(crate) proof fn lemma_step_derive_preserves(
 }
 
 pub(crate) proof fn lemma_step_derived_preserves(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     storage: StorageId,
     observed: Option<nat>,
 )
@@ -521,7 +521,7 @@ pub(crate) proof fn lemma_step_derived_preserves(
 /// Adding the retainer of process `p` to copies `p` sees keeps `tensor_inv`: a copy `p` sees is
 /// published by `p`'s deployment, whose retainers it may hold, and nothing else of it changes.
 pub(crate) proof fn lemma_retain_listed_tensor_inv(
-    pre: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
     p: ProcId,
     listed: Set<(TensorKey, LocationId)>,
 )
@@ -530,10 +530,10 @@ pub(crate) proof fn lemma_retain_listed_tensor_inv(
         pre.procs.contains_key(p),
         listed.subset_of(spec_get_found(pre, p, listed)),
     ensures
-        (DeviceStorageSpec { tensors: spec_retain_listed(pre.tensors, pre.retainer_of(p), listed), ..pre }).tensor_inv(),
+        (SpecDeviceStorage { tensors: spec_retain_listed(pre.tensors, pre.retainer_of(p), listed), ..pre }).tensor_inv(),
 {
     let ret = pre.retainer_of(p);
-    let post = DeviceStorageSpec { tensors: spec_retain_listed(pre.tensors, ret, listed), ..pre };
+    let post = SpecDeviceStorage { tensors: spec_retain_listed(pre.tensors, ret, listed), ..pre };
     assert forall|id: (TensorKey, LocationId)| #[trigger] listed.contains(id) implies
         pre.tensors.contains_key(id) && pre.tensors[id].publisher.0 == ret.0
     by {
@@ -563,8 +563,8 @@ pub(crate) proof fn lemma_retain_listed_tensor_inv(
 }
 
 pub(crate) proof fn lemma_step_retain_preserves(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     proc_id: ProcId,
     keys: Set<(TensorKey, LocationId)>,
 )
@@ -579,7 +579,7 @@ pub(crate) proof fn lemma_step_retain_preserves(
 {
     let ret = pre.retainer_of(proc_id);
     let listed = spec_get_found(pre, proc_id, keys);
-    let mid = DeviceStorageSpec { tensors: spec_retain_listed(pre.tensors, ret, listed), ..pre };
+    let mid = SpecDeviceStorage { tensors: spec_retain_listed(pre.tensors, ret, listed), ..pre };
     assert(listed.subset_of(spec_get_found(pre, proc_id, listed)));
     lemma_retain_listed_tensor_inv(pre, proc_id, listed);
     lemma_drop_settle_tensor_inv(mid, post, gone_retain(ret, listed));
@@ -623,8 +623,8 @@ pub(crate) proof fn lemma_step_retain_preserves(
 }
 
 pub(crate) proof fn lemma_step_unretain_preserves(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     proc_id: ProcId,
     dropped: Set<(TensorKey, LocationId)>,
 )
@@ -665,8 +665,8 @@ pub(crate) proof fn lemma_step_unretain_preserves(
 }
 
 pub(crate) proof fn lemma_step_fenced_preserves(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     proc_id: ProcId,
 )
     requires
@@ -679,7 +679,7 @@ pub(crate) proof fn lemma_step_fenced_preserves(
         spec_retired_step(pre, post),
 {
     // `Fenced(p)` is `Die(p)` followed by `ShootDone(p)`.
-    let mid = choose|mid: DeviceStorageSpec|
+    let mid = choose|mid: SpecDeviceStorage|
         spec_proc_died(pre, mid, proc_id) && #[trigger] spec_shoot_done(mid, post, proc_id);
     assert(spec_proc_died(pre, mid, proc_id));
     lemma_step_misc_preserves(pre, mid);
@@ -701,8 +701,8 @@ pub(crate) proof fn lemma_step_fenced_preserves(
 }
 
 pub(crate) proof fn lemma_step_shoot_failed_preserves(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     proc_id: ProcId,
 )
     requires
@@ -730,13 +730,13 @@ pub(crate) proof fn lemma_step_shoot_failed_preserves(
     lemma_device_kept(pre, post, None);
     lemma_outside_shrunk(pre, post);
     assert(post.no_lost_outside()) by {
-        reveal(DeviceStorageSpec::no_lost_outside);
+        reveal(SpecDeviceStorage::no_lost_outside);
     };
 }
 
 pub(crate) proof fn lemma_step_move_begin_preserves(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     head: HeadId,
     targets: Map<StorageId, (StorageId, LocationId, Option<LocationId>)>,
 )
@@ -786,8 +786,8 @@ pub(crate) proof fn lemma_step_move_begin_preserves(
 }
 
 pub(crate) proof fn lemma_step_relocate_preserves(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     source: StorageId,
     target: StorageId,
     observed: nat,
@@ -996,8 +996,8 @@ pub(crate) proof fn lemma_step_relocate_preserves(
 }
 
 pub(crate) proof fn lemma_step_sessions_preserves(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
 )
     requires
         pre.spec_inv(),
@@ -1048,8 +1048,8 @@ pub(crate) proof fn lemma_step_sessions_preserves(
 }
 
 pub(crate) proof fn lemma_step_prune_preserves(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     procs: Set<ProcId>,
     heads: Set<HeadId>,
 )
@@ -1095,7 +1095,7 @@ pub(crate) proof fn lemma_step_prune_preserves(
     lemma_device_kept(pre, post, None);
     lemma_outside_shrunk(pre, post);
     assert(post.no_lost_outside()) by {
-        reveal(DeviceStorageSpec::no_lost_outside);
+        reveal(SpecDeviceStorage::no_lost_outside);
     };
 }
 

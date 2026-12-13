@@ -254,7 +254,7 @@ impl WorkerScope {
         }
     }
 
-    pub(crate) open spec fn spec_sum_of(self, s: DeviceStorageSpec, d: DeploymentId, g: LocationId) -> nat {
+    pub(crate) open spec fn spec_sum_of(self, s: SpecDeviceStorage, d: DeploymentId, g: LocationId) -> nat {
         match self {
             WorkerScope::Inside => s.worker_bytes(d, g),
             WorkerScope::Outside => s.worker_outside_bytes(d, g),
@@ -264,7 +264,7 @@ impl WorkerScope {
 
     pub(crate) open spec fn spec_keys_of(
         self,
-        s: DeviceStorageSpec,
+        s: SpecDeviceStorage,
         d: DeploymentId,
         g: LocationId,
     ) -> Set<(ScopeId, EpochId, ItemId)> {
@@ -338,12 +338,12 @@ impl DeviceStorage {
     }
 
     /// Abstract mathematical TLA+ state view of `self`.
-    pub(crate) open spec fn spec_view(&self) -> DeviceStorageSpec {
+    pub(crate) open spec fn spec_view(&self) -> SpecDeviceStorage {
         let dm = kv_map(self.deployments@);
         let pm = kv_map(self.procs@);
         let lm = kv_map(self.limits@);
         let lostm = kv_map(self.lost@);
-        DeviceStorageSpec {
+        SpecDeviceStorage {
             heads: kv_map(self.heads@),
             deployments: Map::new(dm.dom(), |d: DeploymentId| dm[d].spec_view()),
             procs: Map::new(pm.dom(), |p: ProcId| pm[p].spec_view()),
@@ -367,7 +367,7 @@ impl DeviceStorage {
 
     /// The state of `DeviceStorage.tla` the machine is at (`spec_view`), as public contracts
     /// state it.
-    pub closed spec fn abstract_state(&self) -> DeviceStorageSpec {
+    pub closed spec fn abstract_state(&self) -> SpecDeviceStorage {
         self.spec_view()
     }
 
@@ -504,7 +504,7 @@ impl DeviceStorage {
             final(self).wf_struct(),
             (idx as int) < final(self).deployments@.len(),
             final(self).deployments@[idx as int].0 == d,
-            final(self).spec_view() == (DeviceStorageSpec {
+            final(self).spec_view() == (SpecDeviceStorage {
                 deployments: if old(self).spec_view().deployments.contains_key(d) {
                     old(self).spec_view().deployments
                 } else {
@@ -546,7 +546,7 @@ impl DeviceStorage {
     }
 
     // -----------------------------------------------------------------------
-    // Predicates matching `DeviceStorageSpec`
+    // Predicates matching `SpecDeviceStorage`
     // -----------------------------------------------------------------------
 
     pub(crate) fn is_connected(&self, p: ProcId) -> (res: bool)
@@ -633,7 +633,7 @@ impl DeviceStorage {
         !self.deployments[d_idx].1.is_private_epoch(t.publisher.1)
     }
 
-    /// Whether the epoch that published `t` was discarded ([`DeviceStorageSpec::dropped`]).
+    /// Whether the epoch that published `t` was discarded ([`SpecDeviceStorage::dropped`]).
     pub(crate) fn dropped(&self, t: &TensorRecord) -> (res: bool)
         requires
             self.wf_struct(),
@@ -653,7 +653,7 @@ impl DeviceStorage {
         vec_set_contains(&self.deployments[d_idx].1.discarded, t.publisher.1)
     }
 
-    /// Whether every retainer of `t` reads `c` ([`DeviceStorageSpec::seen_by`]).
+    /// Whether every retainer of `t` reads `c` ([`SpecDeviceStorage::seen_by`]).
     pub(crate) fn seen_by(&self, t: &TensorRecord, c: &TensorRecord) -> (res: bool)
         requires
             self.wf_struct(),
@@ -736,7 +736,7 @@ impl DeviceStorage {
     }
 
     // -----------------------------------------------------------------------
-    // Quota usage & limit computation (verified exact against `DeviceStorageSpec`)
+    // Quota usage & limit computation (verified exact against `SpecDeviceStorage`)
     // -----------------------------------------------------------------------
 
     pub(crate) open spec fn ov_view(
@@ -941,7 +941,7 @@ impl DeviceStorage {
         proc_ov: Option<(usize, Seq<((LocationId, ItemId), u64)>)>,
         lost_ov: Option<(usize, Seq<((LocationId, ItemId), u64)>)>,
         max_entries: DenseMap<(DeploymentId, (ScopeId, EpochId, ItemId)), u64>,
-        spec_s: DeviceStorageSpec,
+        spec_s: SpecDeviceStorage,
         dep_filter: Option<DeploymentId>,
         gpu: LocationId,
         p: (DeploymentId, (ScopeId, EpochId, ItemId)),
@@ -1082,7 +1082,7 @@ impl DeviceStorage {
         proc_ov: Option<(usize, Seq<((LocationId, ItemId), u64)>)>,
         lost_ov: Option<(usize, Seq<((LocationId, ItemId), u64)>)>,
         max_entries: DenseMap<(DeploymentId, (ScopeId, EpochId, ItemId)), u64>,
-        spec_s: DeviceStorageSpec,
+        spec_s: SpecDeviceStorage,
         dep_filter: Option<DeploymentId>,
         gpu: LocationId,
         p: (DeploymentId, (ScopeId, EpochId, ItemId)),
@@ -1215,7 +1215,7 @@ impl DeviceStorage {
         proc_ov: Option<(usize, Seq<((LocationId, ItemId), u64)>)>,
         lost_ov: Option<(usize, Seq<((LocationId, ItemId), u64)>)>,
         max_entries: DenseMap<(DeploymentId, (ScopeId, EpochId, ItemId)), u64>,
-        spec_s: DeviceStorageSpec,
+        spec_s: SpecDeviceStorage,
         dep_filter: Option<DeploymentId>,
         gpu: LocationId,
     )
@@ -1293,7 +1293,7 @@ impl DeviceStorage {
         &self,
         proc_ov: Option<&(usize, SlotMap)>,
         lost_ov: Option<&(usize, SlotMap)>,
-        _spec_s: Ghost<DeviceStorageSpec>,
+        _spec_s: Ghost<SpecDeviceStorage>,
         dep_filter: Option<DeploymentId>,
         gpu: LocationId,
     ) -> (res: DenseMap<(DeploymentId, (ScopeId, EpochId, ItemId)), u64>)
@@ -1583,7 +1583,7 @@ impl DeviceStorage {
 
     proof fn lemma_dep_pairs_sum(
         max_entries: DenseMap<(DeploymentId, (ScopeId, EpochId, ItemId)), u64>,
-        spec_s: DeviceStorageSpec,
+        spec_s: SpecDeviceStorage,
         deployment: DeploymentId,
         gpu: LocationId,
         scope: WorkerScope,
@@ -1635,7 +1635,7 @@ impl DeviceStorage {
         &self,
         proc_ov: Option<&(usize, SlotMap)>,
         lost_ov: Option<&(usize, SlotMap)>,
-        spec_s: Ghost<DeviceStorageSpec>,
+        spec_s: Ghost<SpecDeviceStorage>,
         deployment: DeploymentId,
         gpu: LocationId,
         scope: WorkerScope,
@@ -1751,7 +1751,7 @@ impl DeviceStorage {
         &self,
         proc_ov: Option<&(usize, SlotMap)>,
         lost_ov: Option<&(usize, SlotMap)>,
-        spec_s: Ghost<DeviceStorageSpec>,
+        spec_s: Ghost<SpecDeviceStorage>,
         deployment: DeploymentId,
         gpu: LocationId,
         all: bool,
@@ -1794,7 +1794,7 @@ impl DeviceStorage {
         &self,
         proc_ov: Option<&(usize, SlotMap)>,
         lost_ov: Option<&(usize, SlotMap)>,
-        spec_s: Ghost<DeviceStorageSpec>,
+        spec_s: Ghost<SpecDeviceStorage>,
         deployment: DeploymentId,
         gpu: LocationId,
     ) -> (res: Option<u64>)
@@ -1817,7 +1817,7 @@ impl DeviceStorage {
 
     pub(crate) fn ts_bytes_checked(
         ts_res: &SlotMap,
-        _spec_s: Ghost<DeviceStorageSpec>,
+        _spec_s: Ghost<SpecDeviceStorage>,
         gpu: LocationId,
     ) -> (res: Option<u64>)
         requires
@@ -1914,7 +1914,7 @@ impl DeviceStorage {
         proc_ov: Option<&(usize, SlotMap)>,
         lost_ov: Option<&(usize, SlotMap)>,
         ts_res: &SlotMap,
-        spec_s: Ghost<DeviceStorageSpec>,
+        spec_s: Ghost<SpecDeviceStorage>,
     ) -> (res: Option<u64>)
         requires
             self.wf_struct(),
@@ -2018,7 +2018,7 @@ impl DeviceStorage {
     pub(crate) fn device_storage_bytes_checked(
         &self,
         gpu: LocationId,
-        _spec_s: Ghost<DeviceStorageSpec>,
+        _spec_s: Ghost<SpecDeviceStorage>,
     ) -> (res: Option<u64>)
         requires
             self.wf_struct(),
@@ -2146,7 +2146,7 @@ impl DeviceStorage {
 
     pub(crate) proof fn lemma_device_worker_map_sum(
         max_entries: DenseMap<(DeploymentId, (ScopeId, EpochId, ItemId)), u64>,
-        spec_s: DeviceStorageSpec,
+        spec_s: SpecDeviceStorage,
         gpu: LocationId,
     )
         requires
@@ -2216,7 +2216,7 @@ impl DeviceStorage {
         );
     }
 
-    pub(crate) proof fn lemma_device_usage_split(spec_s: DeviceStorageSpec, gpu: LocationId)
+    pub(crate) proof fn lemma_device_usage_split(spec_s: SpecDeviceStorage, gpu: LocationId)
         ensures
             set_sum(spec_s.holders(), |d: DeploymentId| spec_s.storage_bytes(d, gpu))
                 + set_sum(spec_s.holders(), |d: DeploymentId| spec_s.worker_all_bytes(d, gpu))
@@ -2252,7 +2252,7 @@ impl DeviceStorage {
         &self,
         proc_ov: Option<&(usize, SlotMap)>,
         lost_ov: Option<&(usize, SlotMap)>,
-        spec_s: Ghost<DeviceStorageSpec>,
+        spec_s: Ghost<SpecDeviceStorage>,
         gpu: LocationId,
     ) -> (res: Option<u64>)
         requires
@@ -2349,7 +2349,7 @@ impl DeviceStorage {
         proc_ov: Option<&(usize, SlotMap)>,
         lost_ov: Option<&(usize, SlotMap)>,
         ts_res: &SlotMap,
-        spec_s: Ghost<DeviceStorageSpec>,
+        spec_s: Ghost<SpecDeviceStorage>,
     ) -> (res: Option<u64>)
         requires
             self.wf_struct(),

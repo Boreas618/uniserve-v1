@@ -1,7 +1,7 @@
 //! The model: open, declare, next, forward.
 
 use hlse::compute::collective;
-use hlse::context::{self, Slice};
+use hlse::context::{self, AxisRange};
 use layers::nn::{
     Columns, DraftStep, Embedding, Head, HyperConnection, HyperStreams, Rotary, kv_split,
     ngram_context, sample, token_history,
@@ -63,7 +63,7 @@ pub struct Qwen4Exp {
     /// the drafter shares.
     rope: Rotary,
     /// The key/value heads slice this rank keeps of every attention layer.
-    kv_heads: Slice,
+    kv_heads: AxisRange,
     /// The tensor split the rank's gated delta layers split their heads over.
     tensor: Split,
     /// The element type of the activations the recurrent contexts keep.
@@ -241,7 +241,7 @@ impl Model for Qwen4Exp {
             text.attention.num_attention_heads,
             text.attention.num_key_value_heads,
         )?;
-        let kv_heads = Slice::of(kv, text.attention.num_key_value_heads);
+        let kv_heads = AxisRange::of(kv, text.attention.num_key_value_heads);
 
         // The drafter reads the model's embedding and head; it is loaded only when the
         // deployment drafts, its contexts declared whenever the checkpoint carries it.

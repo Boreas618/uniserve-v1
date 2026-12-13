@@ -32,7 +32,7 @@ pub(crate) type Planned = (StorageId, LocationId, Option<LocationId>, u64);
 
 /// Whether `p` is a copy a move of deployment `d` may make in `pre`: its source holds read-only
 /// tensors of `d` alone (`spec_movable`) and lies elsewhere than its target.
-pub(crate) open spec fn planned_ok(pre: DeviceStorageSpec, d: DeploymentId, p: Planned) -> bool {
+pub(crate) open spec fn planned_ok(pre: SpecDeviceStorage, d: DeploymentId, p: Planned) -> bool {
     &&& spec_movable(pre, d, p.0)
     &&& pre.storages[p.0].location != p.1
     &&& pre.storages[p.0].size == p.3 as nat
@@ -69,7 +69,7 @@ pub(crate) open spec fn count_at(m: DenseMap<LocationId, u64>, g: LocationId) ->
 /// Whether the storages of `d` at `g` take `a` more bytes in `pre`: the ledger's counter holds
 /// them, when `g` is a GPU every limit `d` states there holds its usage with them, and when `g`
 /// is calibrated its room holds what the ledger counts there with them.
-pub(crate) open spec fn admitted(pre: DeviceStorageSpec, d: DeploymentId, g: LocationId, a: nat) -> bool {
+pub(crate) open spec fn admitted(pre: SpecDeviceStorage, d: DeploymentId, g: LocationId, a: nat) -> bool {
     &&& pre.storage_bytes(d, g) + a <= u64::MAX
     &&& pre.gpu_locations.contains(g) ==> forall|e: EpochId|
         #[trigger] pre.limits.contains_key((d, g, e)) && pre.limits[(d, g, e)] > 0
@@ -79,7 +79,7 @@ pub(crate) open spec fn admitted(pre: DeviceStorageSpec, d: DeploymentId, g: Loc
 
 /// The storages a move's `targets` create: each the size of its source, pending for the move.
 pub(crate) open spec fn target_storages(
-    pre: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
     d: DeploymentId,
     targets: Map<StorageId, (StorageId, LocationId, Option<LocationId>)>,
 ) -> Map<StorageId, SpecStorage> {
@@ -116,7 +116,7 @@ pub(crate) open spec fn plan_targets(
 
 /// The next target, numbered after every storage and every target before it, is fresh.
 pub(crate) proof fn lemma_target_fresh(
-    pre: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
     d: DeploymentId,
     plan: Seq<Planned>,
     made: Seq<StorageId>,
@@ -144,7 +144,7 @@ pub(crate) proof fn lemma_target_fresh(
 
 /// Adding the next target `t` of the copies `plan`, record `st`, extends the storages by it.
 pub(crate) proof fn lemma_target_added(
-    pre: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
     d: DeploymentId,
     plan: Seq<Planned>,
     made: Seq<StorageId>,
@@ -197,8 +197,8 @@ pub(crate) open spec fn move_input(head: HeadId, epoch: EpochId, host: Option<Lo
 
 /// A move's begin creating `targets` is the step its input names.
 pub(crate) proof fn lemma_take_move(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     head: HeadId,
     epoch: EpochId,
     host: Option<LocationId>,
@@ -227,8 +227,8 @@ pub(crate) proof fn lemma_take_move(
 /// A step that creates the targets `made` of the copies `plan` for a move, frees none and starts
 /// no fence, answered by one copy per target, makes the effects it states.
 pub(crate) proof fn lemma_effects_moves(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     out: Seq<Output>,
     plan: Seq<Planned>,
     made: Seq<StorageId>,
@@ -298,7 +298,7 @@ pub(crate) proof fn lemma_effects_moves(
 /// relocated so far): each is keyed anew by `loc` and lies in `target`, or merges its retainers
 /// into the copy of its key already at `loc`.
 pub(crate) open spec fn relocating(
-    pre: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
     source: StorageId,
     target: StorageId,
     loc: LocationId,
@@ -324,7 +324,7 @@ pub(crate) open spec fn relocating(
 }
 
 /// Whether `done` are copies of `source`, which lies elsewhere than `loc`.
-pub(crate) open spec fn relocation_scope(pre: DeviceStorageSpec, source: StorageId, loc: LocationId, done: Set<TensorId>) -> bool {
+pub(crate) open spec fn relocation_scope(pre: SpecDeviceStorage, source: StorageId, loc: LocationId, done: Set<TensorId>) -> bool {
     &&& pre.spec_inv()
     &&& pre.storages.contains_key(source)
     &&& pre.storages[source].location != loc
@@ -332,7 +332,7 @@ pub(crate) open spec fn relocation_scope(pre: DeviceStorageSpec, source: Storage
 }
 
 /// A copy of `source` lies at the source's location.
-pub(crate) proof fn lemma_copy_at_source(pre: DeviceStorageSpec, source: StorageId, x: TensorId)
+pub(crate) proof fn lemma_copy_at_source(pre: SpecDeviceStorage, source: StorageId, x: TensorId)
     requires
         pre.spec_inv(),
         pre.tensors.contains_key(x),
@@ -345,7 +345,7 @@ pub(crate) proof fn lemma_copy_at_source(pre: DeviceStorageSpec, source: Storage
 }
 
 /// Before any copy is relocated, the tensors are those of `pre`.
-pub(crate) proof fn lemma_relocating_empty(pre: DeviceStorageSpec, source: StorageId, target: StorageId, loc: LocationId)
+pub(crate) proof fn lemma_relocating_empty(pre: SpecDeviceStorage, source: StorageId, target: StorageId, loc: LocationId)
     ensures
         relocating(pre, source, target, loc, Set::empty()) =~= pre.tensors,
 {
@@ -362,7 +362,7 @@ pub(crate) proof fn lemma_relocating_empty(pre: DeviceStorageSpec, source: Stora
 /// Relocating one more copy `x` of `source`: it goes from the source's location, and its key at
 /// `loc` lies in `target`, or the copy already there takes over its retainers.
 pub(crate) proof fn lemma_relocating_step(
-    pre: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
     source: StorageId,
     target: StorageId,
     loc: LocationId,
@@ -483,7 +483,7 @@ pub(crate) proof fn lemma_relocating_step(
 
 /// Once every copy of `source` is relocated, the tensors are `spec_relocated`.
 pub(crate) proof fn lemma_relocating_all(
-    pre: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
     source: StorageId,
     target: StorageId,
     loc: LocationId,
@@ -510,7 +510,7 @@ pub(crate) proof fn lemma_relocating_all(
 /// guard). `moves` tells whether any copy lies in `target` afterwards (a key with no copy at
 /// `loc` yet), and then the quota of `d` at `loc` holds `target` at its observed size.
 pub(crate) open spec fn relocation_ok(
-    pre: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
     source: StorageId,
     target: StorageId,
     loc: LocationId,
@@ -541,8 +541,8 @@ pub(crate) open spec fn relocation_ok(
 
 /// Proves a `MoveBegin` step's invariant and `spec_take` from pure spec states.
 proof fn lemma_do_move_step(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     head: HeadId,
     d: DeploymentId,
     epoch: EpochId,
@@ -559,7 +559,7 @@ proof fn lemma_do_move_step(
         next0 + plan.len() <= u64::MAX,
         forall|j: int| 0 <= j < plan.len() ==> planned_ok(pre, d, #[trigger] plan[j]),
         forall|g: LocationId| admitted(pre, d, g, added_at(plan, plan.len() as int, g)),
-        post == (DeviceStorageSpec { storages: post.storages, ..pre }),
+        post == (SpecDeviceStorage { storages: post.storages, ..pre }),
         post.storages == pre.storages.union_prefer_right(target_storages(
             pre, d, plan_targets(plan, numbered(next0, plan.len() as int), next0))),
         forall|g: LocationId| #[trigger] post.storage_bytes(d, g)
@@ -967,7 +967,7 @@ impl DeviceStorage {
         d: DeploymentId,
         plan: &Vec<Planned>,
         tag: u64,
-        Ghost(pre): Ghost<DeviceStorageSpec>,
+        Ghost(pre): Ghost<SpecDeviceStorage>,
     )
         requires
             old(self).wf_struct(),
@@ -977,7 +977,7 @@ impl DeviceStorage {
             forall|g: LocationId| pre.storage_bytes(d, g) + added_at(plan@, plan@.len() as int, g) <= u64::MAX,
         ensures
             final(self).wf_struct(),
-            final(self).spec_view() == (DeviceStorageSpec { storages: final(self).spec_view().storages, ..pre }),
+            final(self).spec_view() == (SpecDeviceStorage { storages: final(self).spec_view().storages, ..pre }),
             final(self).spec_view().storages == pre.storages.union_prefer_right(target_storages(
                 pre, d, plan_targets(plan@, numbered(old(self).next_storage, plan@.len() as int), old(self).next_storage))),
             forall|g: LocationId| #[trigger] final(self).spec_view().storage_bytes(d, g)
@@ -1012,7 +1012,7 @@ impl DeviceStorage {
                 forall|s: StorageId| #[trigger] pre.storages.contains_key(s) ==> s < next0,
                 forall|j: int| 0 <= j < plan@.len() ==> planned_ok(pre, d, #[trigger] plan@[j]),
                 forall|g: LocationId| pre.storage_bytes(d, g) + added_at(plan@, plan@.len() as int, g) <= u64::MAX,
-                self.spec_view() == (DeviceStorageSpec { storages: self.spec_view().storages, ..pre }),
+                self.spec_view() == (SpecDeviceStorage { storages: self.spec_view().storages, ..pre }),
                 made.len() == k,
                 forall|j: int| 0 <= j < k ==> #[trigger] made[j] as int == next0 as int + j,
                 self.spec_view().storages == pre.storages.union_prefer_right(target_storages(pre, d, plan_targets(plan@, made, next0))),
@@ -1067,7 +1067,7 @@ impl DeviceStorage {
                 assert(now.storages =~= cur.insert(t, st));
                 assert forall|g: LocationId| #[trigger] now.storage_bytes(d, g) == pre.storage_bytes(d, g) + added_at(plan@, k + 1, g) by {
                     lemma_owned_bytes_insert(cur, t, st, d, g);
-                    let pv = DeviceStorageSpec { storages: cur, ..pre };
+                    let pv = SpecDeviceStorage { storages: cur, ..pre };
                     assert(pv.storage_bytes(d, g) == pre.storage_bytes(d, g) + added_at(plan@, k as int, g));
                     assert(pv.storages_of(d, g) =~= owned(cur, d, g));
                     assert(now.storages_of(d, g) =~= owned(now.storages, d, g));
@@ -1075,7 +1075,7 @@ impl DeviceStorage {
                 assert forall|dd: DeploymentId, g: LocationId| dd != d implies
                     #[trigger] now.storage_bytes(dd, g) == pre.storage_bytes(dd, g) by {
                     lemma_owned_bytes_insert(cur, t, st, dd, g);
-                    let pv = DeviceStorageSpec { storages: cur, ..pre };
+                    let pv = SpecDeviceStorage { storages: cur, ..pre };
                     assert(pv.storage_bytes(dd, g) == pre.storage_bytes(dd, g));
                     assert(pv.storages_of(dd, g) =~= owned(cur, dd, g));
                     assert(now.storages_of(dd, g) =~= owned(now.storages, dd, g));
@@ -1389,7 +1389,7 @@ impl DeviceStorage {
         Ghost(source): Ghost<StorageId>,
         target: StorageId,
         loc: LocationId,
-        Ghost(pre): Ghost<DeviceStorageSpec>,
+        Ghost(pre): Ghost<SpecDeviceStorage>,
     )
         requires
             old(self).wf_struct(),
@@ -1403,7 +1403,7 @@ impl DeviceStorage {
             old(self).devices.locations@.contains(loc),
         ensures
             final(self).wf_struct(),
-            final(self).spec_view() == (DeviceStorageSpec { tensors: final(self).spec_view().tensors, ..pre }),
+            final(self).spec_view() == (SpecDeviceStorage { tensors: final(self).spec_view().tensors, ..pre }),
             final(self).spec_view().tensors == relocating(pre, source, target, loc, ids@.to_set()),
             final(self).queued() == old(self).queued(),
             final(self).next_storage == old(self).next_storage,
@@ -1425,7 +1425,7 @@ impl DeviceStorage {
                 forall|x: TensorId| #[trigger] ids@.contains(x) ==> pre.tensors.contains_key(x) && pre.tensors[x].storage == source,
                 self.devices.locations@.contains(loc),
                 0 <= k <= ids@.len(),
-                self.spec_view() == (DeviceStorageSpec { tensors: self.spec_view().tensors, ..pre }),
+                self.spec_view() == (SpecDeviceStorage { tensors: self.spec_view().tensors, ..pre }),
                 self.spec_view().tensors == relocating(pre, source, target, loc, ids@.subrange(0, k as int).to_set()),
                 self.queued() == old(self).queued(),
                 self.next_storage == old(self).next_storage,
@@ -1659,7 +1659,7 @@ impl DeviceStorage {
             } else {
                 assert(post.storages =~= rest.remove(target));
             }
-            assert(post == (DeviceStorageSpec { tensors: post.tensors, storages: post.storages, ..pre }));
+            assert(post == (SpecDeviceStorage { tensors: post.tensors, storages: post.storages, ..pre }));
             lemma_move_completed(pre, post, source, target, loc, d, tsize as nat, observed as nat, ids@, moves);
             lemma_step_relocate_preserves(pre, post, source, target, observed as nat);
             assert(released_ok(pre, post, rel, 0)) by {
@@ -1689,8 +1689,8 @@ impl DeviceStorage {
 /// A move's copy whose end `relocation` admitted, with its copies relocated and its source and
 /// (when no copy lies in it) its target freed, is the step `Relocate` of `DeviceStorage.tla`.
 pub(crate) proof fn lemma_move_completed(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     source: StorageId,
     target: StorageId,
     loc: LocationId,
@@ -1708,7 +1708,7 @@ pub(crate) proof fn lemma_move_completed(
         pre.storages[target].location == loc,
         pre.storages[target].size == tsize,
         relocation_ok(pre, source, target, loc, d, tsize, observed, ids, moves),
-        post == (DeviceStorageSpec { tensors: post.tensors, storages: post.storages, ..pre }),
+        post == (SpecDeviceStorage { tensors: post.tensors, storages: post.storages, ..pre }),
         post.tensors == spec_relocated(pre, source, target, loc),
         moves ==> post.storages == pre.storages.remove(source).insert(
             target, SpecStorage { size: observed, state: StorageState::Retained, ..pre.storages[target] }),
@@ -1729,7 +1729,7 @@ pub(crate) proof fn lemma_move_completed(
 
 /// Once relocated, a copy lies in `target` exactly when a key had no copy at `loc`.
 pub(crate) proof fn lemma_relocated_target(
-    pre: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
     source: StorageId,
     target: StorageId,
     loc: LocationId,
@@ -1791,7 +1791,7 @@ pub(crate) proof fn lemma_relocated_target(
 }
 
 /// Once relocated, no copy lies in `source`.
-pub(crate) proof fn lemma_relocated_source(pre: DeviceStorageSpec, source: StorageId, target: StorageId, loc: LocationId)
+pub(crate) proof fn lemma_relocated_source(pre: SpecDeviceStorage, source: StorageId, target: StorageId, loc: LocationId)
     requires
         pre.spec_inv(),
         pre.storages.contains_key(source),
@@ -1828,10 +1828,10 @@ pub(crate) proof fn lemma_relocated_source(pre: DeviceStorageSpec, source: Stora
 }
 
 /// Changing only the tensors and the storages changes a quota by its storage bytes alone.
-pub(crate) proof fn lemma_usage_frame(pre: DeviceStorageSpec, post: DeviceStorageSpec, d: DeploymentId, g: LocationId)
+pub(crate) proof fn lemma_usage_frame(pre: SpecDeviceStorage, post: SpecDeviceStorage, d: DeploymentId, g: LocationId)
     requires
         pre.spec_inv(),
-        post == (DeviceStorageSpec { tensors: post.tensors, storages: post.storages, ..pre }),
+        post == (SpecDeviceStorage { tensors: post.tensors, storages: post.storages, ..pre }),
     ensures
         post.usage(d, g) + pre.storage_bytes(d, g) == pre.usage(d, g) + post.storage_bytes(d, g),
         post.worker_bytes(d, g) == pre.worker_bytes(d, g),
@@ -1845,8 +1845,8 @@ pub(crate) proof fn lemma_usage_frame(pre: DeviceStorageSpec, post: DeviceStorag
 /// grew by the target's observed size over the size asked for when a copy lies in the target,
 /// and shrank by the size asked for otherwise.
 pub(crate) proof fn lemma_relocate_fits(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     source: StorageId,
     target: StorageId,
     loc: LocationId,
@@ -1863,7 +1863,7 @@ pub(crate) proof fn lemma_relocate_fits(
         pre.storages[target].location == loc,
         pre.storages[target].size == tsize,
         relocation_ok(pre, source, target, loc, d, tsize, observed, ids, moves),
-        post == (DeviceStorageSpec { tensors: post.tensors, storages: post.storages, ..pre }),
+        post == (SpecDeviceStorage { tensors: post.tensors, storages: post.storages, ..pre }),
         moves ==> post.storages == pre.storages.remove(source).insert(
             target, SpecStorage { size: observed, state: StorageState::Retained, ..pre.storages[target] }),
         !moves ==> post.storages == pre.storages.remove(source).remove(target),
