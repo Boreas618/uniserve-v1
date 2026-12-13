@@ -644,6 +644,28 @@ pub(crate) type Loading = (
     JoinHandle<Result<(String, Option<String>)>>,
 );
 
+/// Startup failed and its failed-start storage cleanup (`platform::reclaim::flush` or
+/// `head.close`) also failed, leaving deferred device releases or the Storage Server session
+/// unretired. Control-loop callers escalate this error to a sticky host fault so a shared resident
+/// engine process never stays alive with leaked device mappings or an unclosed session.
+#[derive(Debug)]
+pub(crate) struct StartupCleanupError {
+    cause: anyhow::Error,
+    cleanup: String,
+}
+
+impl std::fmt::Display for StartupCleanupError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}: {:#}", self.cleanup, self.cause)
+    }
+}
+
+impl std::error::Error for StartupCleanupError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.cause.as_ref())
+    }
+}
+
 /// The connection stays alive until the engine takes the session or all the
 /// rank, worker and peer resources of a failed start have been dropped.
 struct Startup<'a> {
@@ -689,16 +711,19 @@ impl Startup<'_> {
         {
             // A resident process may serve a sibling epoch indefinitely. Explicitly
             // end this session once every deferred unmap has succeeded. On failure
-            // the server still has to follow the process until its mappings vanish.
+            // the caller escalates to a sticky fault so the process does not linger
+            // with unretired mappings or an unclosed session.
             if let Err(reclaim) = platform::reclaim::flush(background) {
-                return Err(error.context(format!(
-                    "releasing device mappings after startup failed: {reclaim:#}"
-                )));
+                return Err(anyhow::Error::new(StartupCleanupError {
+                    cause: error,
+                    cleanup: format!("releasing device mappings after startup failed: {reclaim:#}"),
+                }));
             }
             if let Err(close) = head.close() {
-                return Err(error.context(format!(
-                    "ending the storage session after startup failed: {close:#}"
-                )));
+                return Err(anyhow::Error::new(StartupCleanupError {
+                    cause: error,
+                    cleanup: format!("ending the storage session after startup failed: {close:#}"),
+                }));
             }
         }
         Err(error)
