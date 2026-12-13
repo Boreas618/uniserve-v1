@@ -234,7 +234,7 @@ pub open spec fn spec_handover(
     pre: SpecTransfer,
     post: SpecTransfer,
 ) -> bool {
-    &&& forall|p: ProcId| #[trigger] pre.storage.procs.contains_key(p) ==> pre.storage.procs[p].shoot != ShootState::Killing
+    &&& forall|p: ProcId| #[trigger] pre.storage.procs.contains_key(p) ==> pre.storage.procs[p].shoot != RevocationState::Killing
     &&& forall|t: u64| #[trigger] pre.tasks.contains_key(t) ==>
         (pre.tasks[t].st == SpecTaskState::Free || pre.tasks[t].st == SpecTaskState::Done)
     &&& spec_ts_reset(pre.storage, post.storage)

@@ -28,7 +28,7 @@ pub mod refinement;
 
 pub use capture::{
     BucketId, CaptureAction, CaptureCoordinator, CaptureInput, CaptureOutput, ColdFinishDecision,
-    ColdFinishKind, ColdInstallDecision, ColdQuery, ColdState, GenId, InstallDecision,
+    ColdFinishKind, ColdInstallDecision, ColdQuery, ColdState, Generation, InstallDecision,
     OnDemandDecision, RunnerId, StashOutcome, WorkerKey,
 };
 pub use gate::{

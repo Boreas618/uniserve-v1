@@ -2706,7 +2706,7 @@ pub open spec fn writer_storages(s: DeviceStorageSpec, proc_id: ProcId) -> Set<S
     )
 }
 
-/// Storages of `Private` tensors whose current writer has finished fencing (`ShootState::Done`,
+/// Storages of `Private` tensors whose current writer has finished fencing (`RevocationState::Done`,
 /// implying `!alive` by `proc_inv`).
 pub open spec fn fenced_writer_storages(s: DeviceStorageSpec) -> Set<StorageId> {
     s.storages.dom().filter(
@@ -2714,7 +2714,7 @@ pub open spec fn fenced_writer_storages(s: DeviceStorageSpec) -> Set<StorageId> 
             s.storages[sto].state == StorageState::Retained
             && is_private_storage(s, sto)
             && match s.tensors[private_tensor_of(s, sto)].writer {
-                Some(w) => s.procs.contains_key(w) && s.procs[w].shoot == ShootState::Done,
+                Some(w) => s.procs.contains_key(w) && s.procs[w].shoot == RevocationState::Done,
                 None => false,
             },
     )
@@ -5319,7 +5319,7 @@ pub proof fn theorem_device_storage_fenced_ends_loan(
         track_inv(post, h_post),
         model::reachable(abstraction(h_pre), abstraction(h_post)),
         !post.procs[proc_id].alive,
-        post.procs[proc_id].shoot == ShootState::Done,
+        post.procs[proc_id].shoot == RevocationState::Done,
         ({
             let sto = pre.tensors[id].storage;
             let g = h_pre.slots[sto].state->loan;
@@ -5343,7 +5343,7 @@ pub proof fn theorem_device_storage_fenced_ends_loan(
     let mid = choose|mid: DeviceStorageSpec|
         spec_proc_died(pre, mid, proc_id) && #[trigger] spec_shoot_done(mid, post, proc_id);
     assert(!mid.procs[proc_id].alive);
-    assert(!post.procs[proc_id].alive && post.procs[proc_id].shoot == ShootState::Done);
+    assert(!post.procs[proc_id].alive && post.procs[proc_id].shoot == RevocationState::Done);
     let sto = pre.tensors[id].storage;
     assert(pre.tensors[id].access == TensorAccess::Private);
     lemma_private_storage_unique(pre, sto, id);

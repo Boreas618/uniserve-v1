@@ -1411,19 +1411,19 @@ pub(crate) proof fn lemma_step_get_or_promote_preserves(
                             if q != p {
                                 assert(t0.wrote.contains(q));
                                 assert(t0.writer == Some(q));
-                                if !(pre.procs.contains_key(q) && pre.procs[q].shoot == ShootState::Done) {
+                                if !(pre.procs.contains_key(q) && pre.procs[q].shoot == RevocationState::Done) {
                                     let f_ids = found.filter(|fid: (TensorKey, LocationId)|
                                         pre.tensors.contains_key(fid)
                                         && pre.tensors[fid].access == TensorAccess::Private
                                         && match pre.tensors[fid].writer {
                                             Some(w) => w != p
-                                                && !(pre.procs.contains_key(w) && pre.procs[w].shoot == ShootState::Done),
+                                                && !(pre.procs.contains_key(w) && pre.procs[w].shoot == RevocationState::Done),
                                             None => false,
                                         });
                                     assert(f_ids.contains(id));
                                     assert(pre.write_victims(p, found).contains(q));
                                 }
-                                assert(pre.procs[q].shoot == ShootState::Done);
+                                assert(pre.procs[q].shoot == RevocationState::Done);
                                 assert(!pre.procs[q].alive);
                             }
                         };
@@ -1470,10 +1470,10 @@ pub(crate) proof fn lemma_step_get_or_promote_preserves(
                 assert(t0.wrote.contains(q));
                 if post.procs[q].alive && t0.writer == Some(q) {
                     let f_ids = ids.filter(|fid: (TensorKey, LocationId)| match pre.tensors[fid].writer {
-                        Some(w) => w != p && !(pre.procs.contains_key(w) && pre.procs[w].shoot == ShootState::Done),
+                        Some(w) => w != p && !(pre.procs.contains_key(w) && pre.procs[w].shoot == RevocationState::Done),
                         None => false,
                     });
-                    if !(pre.procs.contains_key(q) && pre.procs[q].shoot == ShootState::Done) {
+                    if !(pre.procs.contains_key(q) && pre.procs[q].shoot == RevocationState::Done) {
                         assert(f_ids.contains(id));
                         assert(spec_promote_victims(pre, p, ids).contains(q));
                     }

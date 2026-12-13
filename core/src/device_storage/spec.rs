@@ -298,7 +298,7 @@ pub ghost struct SpecProc {
     pub epoch: EpochId,
     pub claim: nat,
     pub alive: bool,
-    pub shoot: ShootState,
+    pub shoot: RevocationState,
     /// Only strictly positive reservations are present (missing key means 0 bytes).
     pub reservations: Map<(LocationId, ItemId), nat>,
 }
@@ -535,7 +535,7 @@ impl DeviceStorageSpec {
     pub open spec fn claim_victims(self, d: DeploymentId) -> Set<ProcId> {
         let claim = self.dep_of(d).claim;
         self.procs.dom().filter(|p: ProcId|
-            self.procs[p].shoot != ShootState::Done
+            self.procs[p].shoot != RevocationState::Done
             && self.procs[p].identity.deployment == d
             && (self.procs[p].lifecycle == ProcLifecycle::Connected
                 || (self.is_holder(d, p) && (self.procs[p].claim != claim || claim == 0))))
@@ -548,7 +548,7 @@ impl DeviceStorageSpec {
             && self.tensors[id].access == TensorAccess::Private
             && match self.tensors[id].writer {
                 Some(w) => w != p
-                    && !(self.procs.contains_key(w) && self.procs[w].shoot == ShootState::Done),
+                    && !(self.procs.contains_key(w) && self.procs[w].shoot == RevocationState::Done),
                 None => false,
             }
         ).map(|id: (TensorKey, LocationId)| match self.tensors[id].writer {
@@ -830,7 +830,7 @@ impl DeviceStorageSpec {
         forall|p: ProcId| #[trigger] self.procs.contains_key(p) ==> {
             let st = self.procs[p];
             &&& st.lifecycle != ProcLifecycle::Idle
-            &&& (st.shoot == ShootState::Done ==> !st.alive)
+            &&& (st.shoot == RevocationState::Done ==> !st.alive)
             &&& forall|slot: (LocationId, ItemId)|
                 #[trigger] st.reservations.contains_key(slot) ==> st.reservations[slot] > 0
         }

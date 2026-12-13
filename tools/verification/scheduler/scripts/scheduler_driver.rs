@@ -120,7 +120,7 @@ impl TraceReplay for SchedulerReplay {
         let outputs = match input.get("kind").as_str() {
             "init" => Vec::new(),
             "demand" => {
-                s.take(Input::Demand {
+                s.take(Input::PendingPositions {
                     request: RequestId(input.get("request").as_u64()),
                     pending: input.get("pending").as_u64() as u32,
                 });

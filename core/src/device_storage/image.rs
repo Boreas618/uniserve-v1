@@ -847,14 +847,14 @@ impl DeviceStorage {
                 forall|j: int| 0 <= j < i ==> {
                     let st = (#[trigger] self.procs@[j]).1;
                     &&& st.lifecycle != ProcLifecycle::Idle
-                    &&& (st.shoot == ShootState::Done ==> !st.alive)
+                    &&& (st.shoot == RevocationState::Done ==> !st.alive)
                     &&& (st.reservations@.len() > 0 ==> st.lifecycle == ProcLifecycle::Connected)
                 },
             decreases self.procs@.len() - i,
         {
             let st = &self.procs[i].1;
             if matches!(st.lifecycle, ProcLifecycle::Idle)
-                || (matches!(st.shoot, ShootState::Done) && st.alive)
+                || (matches!(st.shoot, RevocationState::Done) && st.alive)
                 || (st.reservations.len() > 0 && !matches!(st.lifecycle, ProcLifecycle::Connected)) {
                 return false;
             }
@@ -865,7 +865,7 @@ impl DeviceStorage {
             assert forall|p: ProcId| #[trigger] sv.procs.contains_key(p) implies {
                 let st = sv.procs[p];
                 &&& st.lifecycle != ProcLifecycle::Idle
-                &&& (st.shoot == ShootState::Done ==> !st.alive)
+                &&& (st.shoot == RevocationState::Done ==> !st.alive)
                 &&& forall|slot: (LocationId, ItemId)| #[trigger] st.reservations.contains_key(slot) ==> st.reservations[slot] > 0
             } by {
                 let j = lemma_kv_index(self.procs@, p);

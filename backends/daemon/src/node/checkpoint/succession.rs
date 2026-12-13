@@ -5,7 +5,7 @@
 //! Unix socket pair at that descriptor. The two speak in four steps, the predecessor serving on
 //! through the first two:
 //!
-//! 1. **Proposal.** The predecessor states what the successor would go on with: the handoff's
+//! 1. **CheckpointOffer.** The predecessor states what the successor would go on with: the handoff's
 //!    format, the versions its connections speak and the configurations it would serve with. The
 //!    successor checks that it reads all of it and binds what it serves at a new address, then
 //!    answers that it accepts or why it refuses, and ends when it refuses.
@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 use service::{Connection, HandoverReply};
 use tracing::{info, warn};
 
-use super::Proposal;
+use super::CheckpointOffer;
 
 /// The option of `hlse serve` that names the successor's end of its channel to the predecessor.
 pub const OPTION: &str = "succeed";
@@ -45,8 +45,8 @@ pub const OPTION: &str = "succeed";
 /// What the predecessor sends its successor, in this order.
 #[derive(Debug, Serialize, Deserialize)]
 enum ToSuccessor {
-    /// What the successor would go on with ([`Proposal`]).
-    Propose(Proposal),
+    /// What the successor would go on with ([`CheckpointOffer`]).
+    Propose(CheckpointOffer),
     /// The frame carries the successor's end of the channel the node's storage server passes
     /// itself on through.
     Storage,
@@ -98,7 +98,7 @@ pub(super) struct Successor {
 
 /// Why a successor did not serve the boundary it was sent, with the storage server it handed
 /// back, when it had taken it over.
-pub(super) struct Refusal {
+pub(super) struct CheckpointError {
     pub(super) error: anyhow::Error,
     pub(super) storage: Option<Box<storage_server::Storage>>,
 }
@@ -148,7 +148,7 @@ impl Successor {
     /// # Errors
     ///
     /// Why the successor refuses it, after which it ends; or its channel failed.
-    pub(super) fn propose(&mut self, proposal: Proposal) -> anyhow::Result<()> {
+    pub(super) fn propose(&mut self, proposal: CheckpointOffer) -> anyhow::Result<()> {
         self.channel
             .deliver(&ToSuccessor::Propose(proposal))
             .context("sending the successor the proposal")?;
@@ -223,7 +223,7 @@ impl Successor {
         checkpoint: Vec<u8>,
         descriptors: &[BorrowedFd<'_>],
         node: &str,
-    ) -> Result<(), Refusal> {
+    ) -> Result<(), CheckpointError> {
         // Carry the serialized boundary in a memfd appended after the checkpoint's descriptors so
         // multi-megabyte active stream sessions cross in one page-cache pass instead of chunked
         // Unix-socket writes.
@@ -247,22 +247,24 @@ impl Successor {
         // Only a refusal hands the storage server back here; on every other failure the caller
         // abandons the successor ([`Self::abandon`]), which hands it back if it can.
         if let Err(error) = sent {
-            return Err(Refusal {
+            return Err(CheckpointError {
                 error,
                 storage: None,
             });
         }
         match self.answer() {
             Ok((HandoverReply::Serving { .. }, _)) => Ok(()),
-            Ok((HandoverReply::Refused { reason }, channel)) => Err(Refusal {
+            Ok((HandoverReply::Refused { reason }, channel)) => Err(CheckpointError {
                 error: anyhow::anyhow!("the successor does not serve the boundary: {reason}"),
                 storage: self.take_back(node, channel).map(Box::new),
             }),
-            Ok((HandoverReply::Accepted | HandoverReply::Prepared(()), _)) => Err(Refusal {
-                error: anyhow::anyhow!("the successor answered the boundary out of turn"),
-                storage: None,
-            }),
-            Err(error) => Err(Refusal {
+            Ok((HandoverReply::Accepted | HandoverReply::Prepared(()), _)) => {
+                Err(CheckpointError {
+                    error: anyhow::anyhow!("the successor answered the boundary out of turn"),
+                    storage: None,
+                })
+            }
+            Err(error) => Err(CheckpointError {
                 error,
                 storage: None,
             }),
@@ -430,7 +432,7 @@ impl Predecessor {
     /// # Errors
     ///
     /// Fails when the channel ends or the proposal does not read.
-    pub(super) fn proposal(&mut self) -> anyhow::Result<Proposal> {
+    pub(super) fn proposal(&mut self) -> anyhow::Result<CheckpointOffer> {
         match self.channel.recv_next::<ToSuccessor>() {
             Ok(ToSuccessor::Propose(proposal)) => Ok(proposal),
             Ok(other) => anyhow::bail!("the predecessor sent {other:?} before its proposal"),

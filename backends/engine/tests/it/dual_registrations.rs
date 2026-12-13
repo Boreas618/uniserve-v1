@@ -211,7 +211,7 @@ fn core_machines_compose_for_multi_in_flight_speculative_verification() {
         request: RequestId(1),
     });
     while reqs.next().is_some() {}
-    sched.take(SchedInput::Demand {
+    sched.take(SchedInput::PendingPositions {
         request: RequestId(1),
         pending: 5,
     });
@@ -265,7 +265,7 @@ fn core_machines_compose_for_multi_in_flight_speculative_verification() {
     assert!(sched.next().is_none());
 
     // Step 2: multi-token speculative verification (bound 4, 3 drafts accepted + 1 bonus = 4 tokens).
-    sched.take(SchedInput::Demand {
+    sched.take(SchedInput::PendingPositions {
         request: RequestId(1),
         pending: 4,
     });

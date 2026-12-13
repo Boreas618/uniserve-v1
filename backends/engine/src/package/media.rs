@@ -38,14 +38,14 @@ use service::span::{self, Stage};
 /// request asks for it ([`configure_probes`]): a probe waits for a free place before it starts
 /// and frees it when it ends, so the probes of concurrent requests share the places.
 #[derive(Debug)]
-pub(crate) struct Probes {
+pub(crate) struct MediaProbeLimits {
     timeout: Duration,
     /// The probes that may start now; a probe waits on `freed` while none may.
     free: Mutex<usize>,
     freed: Condvar,
 }
 
-impl Probes {
+impl MediaProbeLimits {
     /// The bound `media` states: its `probe_timeout`, and `max_concurrent_probes` places, or as
     /// many as the process's available parallelism (its CPU set and quota) when it states none.
     pub(crate) fn new(media: &proto::config::MediaConfig) -> Self {
@@ -62,7 +62,7 @@ impl Probes {
 
     /// A place to probe one medium in, waiting until one is free; the place frees when the
     /// returned guard drops.
-    pub(crate) fn place(&self) -> Place<'_> {
+    pub(crate) fn place(&self) -> Permit<'_> {
         let mut free = self.free.lock().unwrap_or_else(PoisonError::into_inner);
         while *free == 0 {
             free = self
@@ -71,14 +71,14 @@ impl Probes {
                 .unwrap_or_else(PoisonError::into_inner);
         }
         *free -= 1;
-        Place(self)
+        Permit(self)
     }
 }
 
-/// A probe's place among the [`Probes`] places, held until it drops.
-pub(crate) struct Place<'a>(&'a Probes);
+/// A probe's place among the [`MediaProbeLimits`] places, held until it drops.
+pub(crate) struct Permit<'a>(&'a MediaProbeLimits);
 
-impl Drop for Place<'_> {
+impl Drop for Permit<'_> {
     fn drop(&mut self) {
         *self.0.free.lock().unwrap_or_else(PoisonError::into_inner) += 1;
         self.0.freed.notify_one();
@@ -87,18 +87,18 @@ impl Drop for Place<'_> {
 
 /// The probe bound of this process: the one [`configure_probes`] stated, else the bound of a
 /// deployment that states no media options.
-static PROBES: OnceLock<Probes> = OnceLock::new();
+static PROBES: OnceLock<MediaProbeLimits> = OnceLock::new();
 
 /// States the probe bound of this process from its deployment's `media`. An engine process
 /// serves the one deployment its launch states, so the bound is stated once, when the process
 /// starts and before any package probes; a later statement changes nothing.
 pub(crate) fn configure_probes(media: &proto::config::MediaConfig) {
-    let _ = PROBES.set(Probes::new(media));
+    let _ = PROBES.set(MediaProbeLimits::new(media));
 }
 
 /// The probe bound of this process ([`PROBES`]).
-fn probes() -> &'static Probes {
-    PROBES.get_or_init(|| Probes::new(&proto::config::MediaConfig::default()))
+fn probes() -> &'static MediaProbeLimits {
+    PROBES.get_or_init(|| MediaProbeLimits::new(&proto::config::MediaConfig::default()))
 }
 
 /// The most bytes one media call returns to a package: the result is copied into the package's
@@ -536,7 +536,7 @@ mod tests {
             max_concurrent_probes: NonZeroUsize::new(1),
             ..proto::config::MediaConfig::default()
         };
-        let probes = std::sync::Arc::new(Probes::new(&media));
+        let probes = std::sync::Arc::new(MediaProbeLimits::new(&media));
         let held = probes.place();
 
         let (started, start) = std::sync::mpsc::channel();
