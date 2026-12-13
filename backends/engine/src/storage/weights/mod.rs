@@ -255,7 +255,7 @@ struct State {
     /// awaiting [`WeightStore::finish`], or ephemeral packs for read-only stores.
     packs: Vec<Pack>,
     /// Unpublished Storage Server allocations backing whole-granularity candidate-only weights
-    /// loaded into a read-only store (`WeightStore::new_readonly_from`).
+    /// loaded into a read-only store (`WeightStore::new_readonly`).
     ephemeral_storages: BTreeMap<Key, u64>,
     /// Writable model-table staging across initial load, serving, and replacement commit/rollback.
     tables: TableStaging,
@@ -295,12 +295,8 @@ pub struct WeightStore {
     client: Arc<StorageClient>,
     /// The device this store's weights are mapped on.
     device: DeviceId,
-    /// The UUID of the device's GPU, where writable/ephemeral allocations live.
+    /// The UUID of the device's GPU, where its retained and ephemeral weight allocations live.
     gpu: [u8; 16],
-    /// The UUID of the GPU whose retained Storage Server keys this store looks up. Equal to
-    /// `gpu` for serving and colocated sanitizer ranks, and set to the serving rank's GPU UUID
-    /// when an offloaded sanitizer rank zero-copy maps weights read-only over NVLink P2P.
-    key_gpu: [u8; 16],
     /// The granularity the Storage Server imports a retained allocation in, on the device.
     granularity: usize,
     /// The stream the store's copies run on, beside the streams the rank serves on.
@@ -308,7 +304,7 @@ pub struct WeightStore {
     /// The rank's offloaded layer stack, whose weights the store holds in host storage; unset
     /// for a rank that keeps every weight in device storage.
     offload: OnceLock<Arc<HostLayers>>,
-    /// For a read-only store ([`Self::new_readonly_from`]), the keys the Storage Server retained on
+    /// For a read-only store ([`Self::new_readonly`]), the keys the Storage Server retained on
     /// the device when the store was made: the only weights it maps from the server. `None` for a
     /// store that publishes its weights there.
     readonly: Option<BTreeSet<Key>>,
@@ -338,7 +334,6 @@ impl WeightStore {
             client,
             device,
             gpu,
-            key_gpu: gpu,
             granularity,
             stream: Stream::with_transfer_priority(device)?,
             offload: OnceLock::new(),
@@ -348,31 +343,27 @@ impl WeightStore {
         })
     }
 
-    /// A store over `client` that maps on `device` the weights the Storage Server retains on
-    /// `weight_source` read-only (zero-copy over local HBM when `device == weight_source`, or
-    /// zero-copy read-only over P2P VMM when `device` is an offloaded idle GPU with peer access),
-    /// and never changes what the server retains or what its quota holds.
+    /// A store over `client` that maps on `device` the weights the Storage Server retains on that
+    /// same device read-only (zero-copy over local HBM), and never changes what the server retains
+    /// or what its quota holds.
     ///
-    /// When `weight_source == device` and a colocated serving epoch inside this process already
-    /// holds mapped read-only [`WeightStore`] entries on `device` (`ActiveEpochs`), those live
-    /// `Arc<Storage>` mappings are seeded directly into `state.mapped` (0 Storage Server `Get`
-    /// IPCs, 0 `cuMemImportFromShareableHandle`, 0 `cuMemMap`, 0 `cuMemSetAccess`). Any weight
-    /// absent from the seeded set falls back to Storage Server `Get` or ephemeral allocation.
+    /// When a colocated serving epoch inside this process already holds mapped read-only
+    /// [`WeightStore`] entries on `device` (`ActiveEpochs`), those live `Arc<Storage>` mappings
+    /// are seeded directly into `state.mapped` (0 Storage Server `Get` IPCs, 0
+    /// `cuMemImportFromShareableHandle`, 0 `cuMemMap`, 0 `cuMemSetAccess`). Any weight absent from
+    /// the seeded set falls back to Storage Server `Get` on `device` or ephemeral allocation.
     ///
     /// # Errors
     ///
-    /// As [`Self::new`], or a listing or GPU UUID lookup the server refuses.
-    pub(crate) fn new_readonly_from(
+    /// As [`Self::new`], or a listing the server refuses.
+    pub(crate) fn new_readonly(
         client: Arc<StorageClient>,
         device: DeviceId,
-        weight_source: DeviceId,
         serving: &[Arc<Self>],
         stream_scope: Option<platform::StreamScope>,
     ) -> Result<Self> {
         let mut store = Self::new(client, device)?;
-        if weight_source != device {
-            store.key_gpu = store.client.gpu(weight_source)?;
-        } else if !serving.is_empty() {
+        if !serving.is_empty() {
             let reused = store.seed_from_serving(serving, store.client.cancel(), stream_scope);
             if reused > 0 {
                 tracing::info!(
@@ -390,7 +381,7 @@ impl WeightStore {
     }
 
     /// Seeds this read-only store's `state.mapped` directly from already-mapped live serving
-    /// stores on the exact same device (`self.device == source.device && self.key_gpu == source.key_gpu`),
+    /// stores on the exact same device (`self.device == source.device && self.gpu == source.gpu`),
     /// cloning each [`Mapping`]'s `Arc<Storage>`, `offset`, and `length` with `registration: None`
     /// so dropping the borrower never unregisters the serving store's `DeviceBufferRegistry` entry.
     ///
@@ -413,7 +404,7 @@ impl WeightStore {
         for source in sources {
             if std::ptr::eq(self, source.as_ref())
                 || source.device != self.device
-                || source.key_gpu != self.key_gpu
+                || source.gpu != self.gpu
             {
                 continue;
             }
@@ -870,7 +861,7 @@ impl WeightStore {
         &self.client
     }
 
-    /// Whether the store publishes nothing ([`Self::new_readonly_from`]).
+    /// Whether the store publishes nothing ([`Self::new_readonly`]).
     pub(crate) fn is_readonly(&self) -> bool {
         self.readonly.is_some()
     }

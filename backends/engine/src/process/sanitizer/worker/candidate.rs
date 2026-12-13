@@ -27,7 +27,7 @@ use super::super::replay::{ReplayPlan, SuiteOutputs};
 use super::Failure;
 use super::memory::{
     SANITIZER_UNIT, reserve_outside, sanitizer_cache_config, sanitizer_comparison,
-    settle_nvml_outside, vmm_granularity,
+    settle_sanitizer_outside, vmm_granularity,
 };
 use super::modules::compile_and_load;
 use super::rank::{GoldenRank, collect_rank_results, reset_region, spawn_rank};
@@ -161,7 +161,6 @@ pub(super) fn build_replaced_candidates(
     compiler: &Arc<crate::modules::kernels::Compiler>,
     generation: u64,
     sources: &Arc<ops::compute::Sources>,
-    offloaded: bool,
     cancel: &CancelSignal,
 ) -> std::result::Result<Vec<Candidate>, Failure> {
     if cancel.is_cancelled() {
@@ -205,10 +204,9 @@ pub(super) fn build_replaced_candidates(
                                 "sanitizer cancelled after compiling candidate modules",
                             ));
                         }
-                        let _ = settle_nvml_outside(
+                        let _ = settle_sanitizer_outside(
                             rank.client.as_deref(),
                             rank.device,
-                            offloaded,
                             "load_replaced_modules",
                         )
                         .map_err(|error| Failure::clean(format!("{error:#}")))?;
@@ -262,7 +260,6 @@ pub(super) fn build_remodeled_candidates(
     (buckets, required_pages): (&[Bucket], Option<&[u32]>),
     generation: u64,
     (sources, stated): (&Arc<ops::compute::Sources>, &GraphOptions),
-    offloaded: bool,
     cancel: &CancelSignal,
 ) -> std::result::Result<Vec<Candidate>, Failure> {
     if cancel.is_cancelled() {
@@ -290,7 +287,6 @@ pub(super) fn build_remodeled_candidates(
                         (&*rank, index),
                         generation,
                         (sources, stated),
-                        offloaded,
                         cancel,
                     )
                 })
@@ -339,8 +335,7 @@ pub(super) fn build_remodeled_candidates(
             .unwrap_or_else(|| Failure::clean("remodeling failed"));
         let _ = platform::reclaim::flush();
         for (client, device) in released_devices {
-            let _ =
-                settle_nvml_outside(client, device, offloaded, "abort_remodel_activation_region");
+            let _ = settle_sanitizer_outside(client, device, "abort_remodel_activation_region");
         }
         given_back(ranks);
         return Err(failure);
@@ -357,7 +352,6 @@ fn remodel_rank(
     (rank, index): (&GoldenRank, usize),
     generation: u64,
     (sources, stated): (&Arc<ops::compute::Sources>, &GraphOptions),
-    offloaded: bool,
     cancel: &CancelSignal,
 ) -> std::result::Result<Candidate, Failure> {
     if cancel.is_cancelled() {
@@ -666,7 +660,7 @@ fn remodel_rank(
             )));
         }
     };
-    let _ = settle_nvml_outside(client, rank.device, offloaded, "remodel_candidate")
+    let _ = settle_sanitizer_outside(client, rank.device, "remodel_candidate")
         .map_err(|error| Failure::clean(format!("{error:#}")))?;
 
     tracing::info!(
@@ -771,7 +765,6 @@ pub(super) fn release_candidates(
     candidates: Vec<Candidate>,
     abandon: bool,
     phase: &str,
-    offloaded: bool,
 ) -> std::result::Result<(), Failure> {
     let mut released_devices = Vec::new();
     for (rank, candidate) in ranks.iter().zip(candidates) {
@@ -795,7 +788,7 @@ pub(super) fn release_candidates(
     }
     release_unused_modules(compiler);
     for (client, device) in released_devices {
-        let _ = settle_nvml_outside(client, device, offloaded, phase);
+        let _ = settle_sanitizer_outside(client, device, phase);
     }
     Ok(())
 }

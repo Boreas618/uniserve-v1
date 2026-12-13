@@ -8,9 +8,8 @@
 //!   `PrimaryContext` with full physical SMs (no Green Context SM reduction) using hardware
 //!   least-priority streams (`Stream::with_sanitizer_priority`) and least-priority NCCL
 //!   collectives (`ops::Group::with_least_priority`), yielding on-device compute scheduling to
-//!   live serving (`serving` / `side` streams) and transfers (`transfer` streams). When disjoint
-//!   healthy idle GPUs with P2P access exist on the host, automatically offloads onto them with
-//!   zero-copy read-only P2P weight mapping.
+//!   live serving (`serving` / `side` streams) and transfers (`transfer` streams), and reusing
+//!   each serving rank's local HBM weights read-only zero-copy.
 //! - **Graphed replay & zero serving-stall teardown**: Captures decode and repeated replay
 //!   buckets into CUDA graphs launched under `GroupMode::GraphSubmit` (concurrent with live
 //!   serving `GraphSubmit`), isolates per-session streams (`StreamScope`), kernel sources

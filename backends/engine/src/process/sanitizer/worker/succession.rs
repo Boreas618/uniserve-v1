@@ -20,7 +20,7 @@ use super::super::replay::{
 };
 use super::Failure;
 use super::candidate::{build_remodeled_candidates, needs_wider_pages, release_candidates};
-use super::memory::settle_nvml_outside;
+use super::memory::settle_sanitizer_outside;
 use super::replay::{
     ReplayRun, calibrate, merge_calibration_baselines, needs_forced_rerun,
     project_published_row_prefix, resolve_publish_baseline, run_replay_suites,
@@ -287,10 +287,9 @@ impl Session {
         let tally = replayed?;
 
         for rank in &self.ranks {
-            let _ = settle_nvml_outside(
+            let _ = settle_sanitizer_outside(
                 rank.client.as_deref(),
                 rank.device,
-                self.offloaded,
                 "after_golden_calibration",
             )
             .map_err(|error| Failure::clean(format!("{error:#}")))?;
@@ -962,7 +961,6 @@ impl Session {
                     (&plan.buckets, required_pages),
                     PREDECESSOR_STEPS,
                     (&sources, replay_options),
-                    session.offloaded,
                     cancel,
                 )
             },
@@ -999,7 +997,6 @@ impl Session {
                     candidates,
                     true,
                     "release_predecessor_steps",
-                    session.offloaded,
                 )
             },
             |session| {

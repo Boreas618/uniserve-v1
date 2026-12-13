@@ -34,7 +34,7 @@ use super::candidate::{
     compare_operators_offline, golden_kernel_entries, judged, release_candidates,
     same_model_options,
 };
-use super::memory::{discover_sanitizer_placement, settle_nvml_outside, settle_sanitizer_devices};
+use super::memory::{settle_sanitizer_devices, settle_sanitizer_outside};
 use super::modules::{discover_open_keys, load_golden_modules, preload_open_key_modules};
 use super::rank::{GoldenRank, init_golden_ranks, open_sanitizer_ranks, teardown_ranks};
 use super::replay::{ReplayRun, evaluate_candidate_tally, run_replay_suites};
@@ -46,7 +46,6 @@ use super::{Built, Failure, meeting};
 /// GPU's room (`DeviceBound`).
 pub(super) struct Session {
     pub(super) compiler: Arc<crate::modules::kernels::Compiler>,
-    pub(super) offloaded: bool,
     pub(super) ranks: Vec<GoldenRank>,
     /// Every real batch the session was started with: the pinned batch is a form of one of them,
     /// and self-calibration also replays the others that the ranks' memory holds.
@@ -88,28 +87,7 @@ impl Session {
             );
         }
 
-        let mut launch = prepare_golden_launch(spec);
-        let placement = discover_sanitizer_placement(&launch.devices);
-        let offloaded = placement.offloaded;
-        let weight_sources: Vec<DeviceId> = if offloaded {
-            tracing::info!(
-                serving = ?launch.devices,
-                offload = ?placement.devices,
-                "sanitizer offloaded onto idle GPUs with zero-copy P2P read-only weight mapping"
-            );
-            // Each rank maps its weights from the device the deployment serves it on, so those
-            // devices are read, in the ranks' order, before the ranks are placed elsewhere.
-            let serving_devices = crate::process::topology::ranks::members(&launch)?
-                .into_iter()
-                .map(|(_, _, _, device)| device)
-                .collect();
-            // The deployment places each rank on a serving device; the sanitizer's ranks are
-            // the same ranks on the devices it serves instead.
-            placement.place(&mut launch);
-            serving_devices
-        } else {
-            Vec::new()
-        };
+        let launch = prepare_golden_launch(spec);
 
         crate::modules::kernels::serve(&launch)?;
         let (_preloaded_contexts, preloaded_devices) = retain_primary_contexts(&launch)?;
@@ -158,21 +136,15 @@ impl Session {
             .map(|rank| rank.with_slots(slots + 1).with_buckets(served.clone()))
             .collect();
 
-        let mut loaded = load_golden_ranks(
-            spec,
-            &launch,
-            &compiler,
-            model_runners,
-            &preloaded_devices,
-            &weight_sources,
-        )?;
+        let mut loaded =
+            load_golden_ranks(spec, &launch, &compiler, model_runners, &preloaded_devices)?;
         let loaded_devices: Vec<DeviceId> = loaded
             .iter()
             .filter_map(|rank| rank.model_runner.device())
             .collect();
         settle_sanitizer_devices(&loaded_devices)?;
 
-        let baselines = measure_post_warmup_baselines(&loaded, offloaded)?;
+        let baselines = measure_post_warmup_baselines(&loaded)?;
 
         let vocabulary = loaded[0].text()?.model.vocabulary();
         let shape = ReplayShape {
@@ -191,7 +163,6 @@ impl Session {
             baselines,
             &mut loaded,
             (&shape, page),
-            offloaded,
             progress,
             peers,
         )?;
@@ -225,7 +196,6 @@ impl Session {
 
         Ok(Self {
             compiler,
-            offloaded,
             ranks,
             batches: spec.batches.clone(),
             replay_tokens: spec.replay_tokens,
@@ -489,7 +459,6 @@ impl Session {
                 &self.compiler,
                 generation,
                 &sources,
-                self.offloaded,
                 cancel,
             )?,
             false => build_remodeled_candidates(
@@ -498,7 +467,6 @@ impl Session {
                 (&self.plan.full.buckets, None),
                 generation,
                 (&sources, stated),
-                self.offloaded,
                 cancel,
             )?,
         };
@@ -515,7 +483,6 @@ impl Session {
             candidates,
             true,
             "release_candidate_activation_region",
-            self.offloaded,
         )
     }
 
@@ -527,7 +494,6 @@ impl Session {
                 staged.candidates,
                 false,
                 "discard_staged_activation_region",
-                self.offloaded,
             )?;
         }
         Ok(())
@@ -766,7 +732,6 @@ fn size_and_warm_golden(
     baselines: Vec<u64>,
     loaded: &mut [LoadedRank],
     (shape, page): (&ReplayShape, u32),
-    offloaded: bool,
     progress: &Progress,
     peers: &Peers,
 ) -> Result<(Vec<GoldenRank>, CalibratedPlan, Duration)> {
@@ -804,7 +769,6 @@ fn size_and_warm_golden(
         poison_layout.total_bytes,
         &plan.all_buckets,
         &baselines,
-        offloaded,
         cancel,
     )?;
 
@@ -863,12 +827,7 @@ fn size_and_warm_golden(
     let devices: Vec<DeviceId> = ranks.iter().map(|rank| rank.device).collect();
     settle_sanitizer_devices(&devices)?;
     for rank in ranks.iter() {
-        settle_nvml_outside(
-            rank.client.as_deref(),
-            rank.device,
-            offloaded,
-            "after_golden_full",
-        )?;
+        settle_sanitizer_outside(rank.client.as_deref(), rank.device, "after_golden_full")?;
     }
     for (rank, (outputs, poison)) in ranks.iter_mut().zip(full_outputs) {
         rank.golden_outputs = outputs;
@@ -1033,7 +992,6 @@ fn load_golden_ranks(
     compiler: &crate::modules::kernels::Compiler,
     model_runners: Vec<ModelRunner>,
     preloaded_devices: &[DeviceId],
-    weight_sources: &[DeviceId],
 ) -> Result<Vec<LoadedRank>> {
     let open_keys = discover_open_keys(&model_runners);
     let rank_meeting = meeting(spec)?;
@@ -1044,7 +1002,6 @@ fn load_golden_ranks(
                 storage: &spec.storage,
                 compiler: None,
                 engine_id: super::super::SANITIZER_ENGINE_ID,
-                weight_sources,
                 room: spec.room.as_ref(),
             },
             launch,
@@ -1066,7 +1023,6 @@ fn load_golden_ranks(
                 storage: &spec.storage,
                 compiler: Some(compiler),
                 engine_id: super::super::SANITIZER_ENGINE_ID,
-                weight_sources,
                 room: spec.room.as_ref(),
             },
             launch,
@@ -1079,15 +1035,14 @@ fn load_golden_ranks(
     }
 }
 
-fn measure_post_warmup_baselines(loaded: &[LoadedRank], offloaded: bool) -> Result<Vec<u64>> {
+fn measure_post_warmup_baselines(loaded: &[LoadedRank]) -> Result<Vec<u64>> {
     let mut baselines: Vec<u64> = Vec::with_capacity(loaded.len());
     for rank in loaded {
         let device = rank
             .model_runner
             .device()
             .context("a sanitizer rank serves no device")?;
-        let measured =
-            settle_nvml_outside(rank.client.as_deref(), device, offloaded, "load_golden_ref")?;
+        let measured = settle_sanitizer_outside(rank.client.as_deref(), device, "load_golden_ref")?;
         baselines.push(measured.unwrap_or(0));
         tracing::info!(
             device = device.0,
