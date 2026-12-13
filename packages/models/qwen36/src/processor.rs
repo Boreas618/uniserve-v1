@@ -253,7 +253,7 @@ mod tests {
 
         assert_eq!(
             prompt.pieces,
-            [hlse::processor::Piece::Markup(format!(
+            [hlse::processor::PromptItem::Markup(format!(
                 "<|im_start|>user\n{IMAGE_MARKUP}and{IMAGE_MARKUP}what differs?<|im_end|>\n<|im_start|>assistant"
             ))]
         );

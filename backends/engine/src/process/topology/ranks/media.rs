@@ -37,7 +37,7 @@ use crate::runner::step::StepConfig;
 /// block, and a block of units dealt over its ranks. Functions belonging solely to declared blocks
 /// absent from `stated` are omitted so a worker group never advertises unplaced functions.
 fn function_placements(
-    declared: &[hlse::model::Block],
+    declared: &[hlse::model::Submodel],
     stated: &BTreeMap<String, proto::config::BlockConfig>,
 ) -> (Vec<String>, BTreeMap<String, Placement>) {
     let mut functions: Vec<String> = Vec::new();
@@ -83,7 +83,7 @@ fn function_placements(
 /// Every function placed in the group under `stated` (in declaration order), and the subset that
 /// the rank at `position` computes.
 fn rank_functions(
-    declared: &[hlse::model::Block],
+    declared: &[hlse::model::Submodel],
     stated: &BTreeMap<String, proto::config::BlockConfig>,
     position: usize,
 ) -> (Vec<String>, Vec<String>) {
@@ -537,19 +537,19 @@ mod tests {
     #[test]
     fn split_block_media_ranks_compute_only_their_own_functions() {
         let declared = vec![
-            hlse::model::Block {
+            hlse::model::Submodel {
                 name: "text_encoder".to_owned(),
                 components: vec!["text_encoder".to_owned()],
                 functions: vec!["encode_prompt".to_owned()],
                 partition: hlse::model::Partition::Mesh(Vec::new()),
             },
-            hlse::model::Block {
+            hlse::model::Submodel {
                 name: "transformer".to_owned(),
                 components: vec!["transformer".to_owned()],
                 functions: vec!["start".to_owned(), "denoise".to_owned()],
                 partition: hlse::model::Partition::Mesh(Vec::new()),
             },
-            hlse::model::Block {
+            hlse::model::Submodel {
                 name: "video_decoder".to_owned(),
                 components: vec!["video_decoder".to_owned()],
                 functions: vec!["decode_video".to_owned()],
@@ -583,19 +583,19 @@ mod tests {
     #[test]
     fn a_group_advertises_only_the_functions_of_its_stated_blocks() {
         let declared = vec![
-            hlse::model::Block {
+            hlse::model::Submodel {
                 name: "text_encoder".to_owned(),
                 components: vec!["text_encoder".to_owned()],
                 functions: vec!["encode_prompt".to_owned()],
                 partition: hlse::model::Partition::Mesh(Vec::new()),
             },
-            hlse::model::Block {
+            hlse::model::Submodel {
                 name: "transformer".to_owned(),
                 components: vec!["transformer".to_owned()],
                 functions: vec!["start".to_owned(), "denoise".to_owned()],
                 partition: hlse::model::Partition::Mesh(Vec::new()),
             },
-            hlse::model::Block {
+            hlse::model::Submodel {
                 name: "video_decoder".to_owned(),
                 components: vec!["video_decoder".to_owned()],
                 functions: vec!["decode_video".to_owned()],

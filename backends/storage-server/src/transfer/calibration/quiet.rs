@@ -176,7 +176,7 @@ impl std::fmt::Display for Blocker {
 
 /// A GPU on which the measurement's storage does not fit beside what it holds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Refusal {
+pub struct InsufficientStorageError {
     /// The GPU, by NVML's identifier.
     pub gpu: String,
     /// The device storage the measurement would create there, in bytes.
@@ -185,7 +185,7 @@ pub struct Refusal {
     pub free: u64,
 }
 
-impl std::fmt::Display for Refusal {
+impl std::fmt::Display for InsufficientStorageError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             formatter,
@@ -216,7 +216,7 @@ pub enum Verdict {
     },
     /// The measurement's storage does not fit on a GPU: nothing was measured past the pass that
     /// found it.
-    Refused { refusal: Refusal },
+    Refused { refusal: InsufficientStorageError },
     /// The measurement's copies passed their bound ([`bound`]) and were stopped: nothing is kept.
     Overran { copy_ms: u64, bound_ms: u64 },
     /// The step was given no GPU, so nothing judges its paths quiet: nothing was measured, and
@@ -228,7 +228,7 @@ pub enum Verdict {
 #[derive(Debug)]
 pub enum Stop {
     /// Its storage does not fit on a GPU.
-    Refused(Refusal),
+    Refused(InsufficientStorageError),
     /// Its copies passed their bound ([`bound`]): they had taken `copies` against `bound`.
     Overran { copies: Duration, bound: Duration },
     /// It failed.
@@ -270,7 +270,7 @@ impl<'a> Room<'a> {
         for &(gpu, needed) in needs {
             let free = self.monitor.free(gpu)?;
             if needed > free {
-                return Err(Stop::Refused(Refusal {
+                return Err(Stop::Refused(InsufficientStorageError {
                     gpu: gpu.to_string(),
                     needed,
                     free,
@@ -774,7 +774,7 @@ mod tests {
         assert_eq!(
             verdict,
             Verdict::Refused {
-                refusal: Refusal {
+                refusal: InsufficientStorageError {
                     gpu: TIMED.to_string(),
                     needed: host.free + 1,
                     free: host.free,

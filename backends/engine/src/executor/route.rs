@@ -103,7 +103,7 @@ struct ColdPending {
     in_flight: BTreeMap<ColdItem, ColdRoundPhase>,
 }
 
-/// Shared state for the threadless, event-driven [`ColdCoordinator`].
+/// Shared state for the threadless, event-driven [`LazyCaptureCoordinator`].
 ///
 /// Holds ONLY [`Weak`] references to groups so dropping [`Route`] releases every strong
 /// `Arc<Group>`, `Arc<Worker>`, and `Arc<Remote>` immediately with zero detached waiter threads.
@@ -362,11 +362,11 @@ impl ColdCoordinatorState {
 
 /// Threadless, event-driven cold-bucket activation coordinator for all multi-rank [`Route`] groups
 /// (single-node multi-rank TP, local+remote multi-node TP, and remote-only multi-node TP).
-struct ColdCoordinator {
+struct LazyCaptureCoordinator {
     state: Arc<ColdCoordinatorState>,
 }
 
-impl ColdCoordinator {
+impl LazyCaptureCoordinator {
     fn new(groups: BTreeMap<GroupId, Weak<Group>>) -> Self {
         Self {
             state: Arc::new(ColdCoordinatorState {
@@ -404,7 +404,7 @@ impl ColdCoordinator {
     }
 }
 
-impl Drop for ColdCoordinator {
+impl Drop for LazyCaptureCoordinator {
     fn drop(&mut self) {
         self.state.stopped.store(true, Ordering::Release);
         {
@@ -447,7 +447,7 @@ pub struct Route {
     extra_leases: Vec<Arc<crate::process::control::collective_lease::CollectiveLeaseHolder>>,
     /// Epoch cancel signal used to interrupt blocking collective lease acquisitions on shutdown.
     cancel: Option<Arc<crate::process::control::host::CancelSignal>>,
-    _cold: Option<ColdCoordinator>,
+    _cold: Option<LazyCaptureCoordinator>,
 }
 
 impl Drop for Route {
@@ -1127,7 +1127,7 @@ impl Route {
         let cold = if multi_rank.is_empty() {
             None
         } else {
-            Some(ColdCoordinator::new(multi_rank))
+            Some(LazyCaptureCoordinator::new(multi_rank))
         };
         // Construct `Route` before attaching callbacks and sending `StageColdInstall` so any error
         // during handshake deterministically detaches worker/remote callbacks via `Drop for Route`.
@@ -1156,7 +1156,7 @@ impl Route {
                 }
                 // Register peer-side unsolicited `ColdAdmitted` handlers BEFORE sending
                 // `StageColdInstall` so any cold admission on any remote peer (including
-                // remote-only multi-node groups and asymmetric warmup) feeds `ColdCoordinator`
+                // remote-only multi-node groups and asymmetric warmup) feeds `LazyCaptureCoordinator`
                 // with exact `(runner, bucket)` keys and participant identity.
                 let remote_base = group.workers.len();
                 for (index, link) in group.remotes.iter().enumerate() {

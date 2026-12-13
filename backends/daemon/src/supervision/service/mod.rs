@@ -58,8 +58,8 @@ pub(crate) use renewal::LeaseRenewer;
 
 use crate::supervision::lease::Lease;
 use crate::supervision::supervisor::{
-    ExitTargets, LiveProcess, PreviousImage, Reaped, Requester, SpawnOutcome, Supervisor,
-    SupervisorSnapshot, claimant_from_wire, owner_to_wire,
+    ExitTargets, LiveProcess, PreviousImage, Requester, SpawnOutcome, Supervisor,
+    SupervisorSnapshot, Termination, claimant_from_wire, owner_to_wire,
 };
 use crate::supervision::{EngineHello, Start};
 
@@ -214,7 +214,7 @@ impl Local {
 
     /// Polls supervised exits and reconciles GPU retention against the Storage Server whenever an
     /// exit leaves GPUs pinned solely by retention.
-    pub(super) fn exits(&mut self) -> Vec<(ExitTargets, Reaped)> {
+    pub(super) fn exits(&mut self) -> Vec<(ExitTargets, Termination)> {
         let exits = self.supervisor.exits();
         if !exits.is_empty() && self.supervisor.has_idle_retained_gpus() {
             self.reconcile_retention();
@@ -939,8 +939,8 @@ impl Links {
 /// lifecycle (both the launch's requester and any distinct explicit stop's requester).
 fn report_exit(
     targets: ExitTargets,
-    reaped: Reaped,
-    exits: &Sender<Reaped>,
+    reaped: Termination,
+    exits: &Sender<Termination>,
     wake: &Sender<()>,
     peers: &mut HashMap<u64, Peer>,
 ) {
@@ -1034,7 +1034,7 @@ pub(crate) struct Updater {
     /// engine it starts and records the version in its process row.
     pub(crate) greetings: Sender<EngineHello>,
     /// Every supervised process that exited, for the updater's switch.
-    pub(crate) exits: Sender<Reaped>,
+    pub(crate) exits: Sender<Termination>,
     /// Every engine a node started for another asker than the updater (the daemon's engine
     /// control), which the updater records beside its own launches.
     pub(crate) started: Sender<Start>,

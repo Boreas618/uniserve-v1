@@ -10,7 +10,7 @@ use crate::context::Context;
 use crate::interface::{self, Interface, output, unknown};
 use crate::kernel::{Kernel, Op};
 use crate::mesh::DeviceMesh;
-use crate::model::{AdapterFormat, Batch, Block, Contexts, Forward, Model, Outputs, Workspace};
+use crate::model::{AdapterFormat, Batch, Contexts, Forward, Model, Outputs, Submodel, Workspace};
 use crate::request::Request;
 use crate::runner::Runner;
 use crate::tensor::Tensor;
@@ -20,7 +20,7 @@ use crate::{Error, Result, abi};
 /// A model as the loop calls it: its type's functions without its type.
 pub trait Architecture {
     /// `Model::blocks` of the architecture's model, of the checkpoint the base lent.
-    fn blocks(&self, checkpoint: &Checkpoint) -> Result<Vec<Block>>;
+    fn blocks(&self, checkpoint: &Checkpoint) -> Result<Vec<Submodel>>;
 
     /// `Model::adapter_format` of the architecture's model.
     fn adapter_format(&self) -> Option<AdapterFormat>;
@@ -221,7 +221,7 @@ impl<M: Model> ErasedModel<M> {
 }
 
 impl<M: Model> Architecture for ErasedModel<M> {
-    fn blocks(&self, checkpoint: &Checkpoint) -> Result<Vec<Block>> {
+    fn blocks(&self, checkpoint: &Checkpoint) -> Result<Vec<Submodel>> {
         M::blocks(checkpoint)
     }
 

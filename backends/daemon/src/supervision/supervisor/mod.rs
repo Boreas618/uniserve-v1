@@ -112,7 +112,7 @@ impl Key {
         status: ExitStatus,
         reason: String,
         retire_reason: RetireReason,
-    ) -> (Requester, Reaped) {
+    ) -> (Requester, Termination) {
         self.make_reaped(
             host,
             status.to_string(),
@@ -130,7 +130,7 @@ impl Key {
         code: i32,
         reason: String,
         retire_reason: RetireReason,
-    ) -> (Requester, Reaped) {
+    ) -> (Requester, Termination) {
         self.make_reaped(
             host,
             format!("exit status: {code}"),
@@ -148,7 +148,7 @@ impl Key {
         code: i32,
         reason: String,
         retire_reason: RetireReason,
-    ) -> (Requester, Reaped) {
+    ) -> (Requester, Termination) {
         self.make_reaped(
             host,
             format!("exit status: {code}"),
@@ -165,7 +165,7 @@ impl Key {
         reason: String,
         kind: ExitKind,
         retire_reason: RetireReason,
-    ) -> (Requester, Reaped) {
+    ) -> (Requester, Termination) {
         let Self {
             asker,
             group,
@@ -182,7 +182,7 @@ impl Key {
             reason,
             retire_reason: retire_reason as i32,
         };
-        (asker, Reaped { exit, kind })
+        (asker, Termination { exit, kind })
     }
 }
 
@@ -256,7 +256,7 @@ pub enum ExitKind {
 
 /// The evidence that a supervised epoch or OS process ended. Only the supervisor makes one
 /// ([`Supervisor::exits`]); a member daemon's report is relayed to the leader
-/// ([`Reaped::relayed`]). It is the one input that ends an epoch for the updater: no timeout,
+/// ([`Termination::relayed`]). It is the one input that ends an epoch for the updater: no timeout,
 /// closed connection, or failed stop makes one.
 ///
 /// Nothing outside the supervisor can make one: its fields are private and it has no public
@@ -264,24 +264,24 @@ pub enum ExitKind {
 ///
 /// ```compile_fail,E0451
 /// let exit = proto::process::Exit::default();
-/// let _forged = daemon::supervision::Reaped { exit };
+/// let _forged = daemon::supervision::Termination { exit };
 /// ```
 ///
-/// What is made of one is read through [`Reaped::exit`]:
+/// What is made of one is read through [`Termination::exit`]:
 ///
 /// ```
-/// fn launch(reaped: &daemon::supervision::Reaped) -> u64 {
+/// fn launch(reaped: &daemon::supervision::Termination) -> u64 {
 ///     reaped.exit().generation
 /// }
 /// # let _ = launch;
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Reaped {
+pub struct Termination {
     exit: Exit,
     kind: ExitKind,
 }
 
-impl Reaped {
+impl Termination {
     /// The exit report: the node, group, rank, launch generation, exit status, and stated reason.
     pub fn exit(&self) -> &Exit {
         &self.exit
@@ -629,7 +629,7 @@ impl Supervisor {
             })?;
         let use_previous =
             self.select_previous(spawn.generation, &launch.engine_config.executable)?;
-        let placement = Placement::of(&launch, self.gpus.devices())
+        let placement = LaunchGpus::of(&launch, self.gpus.devices())
             .map_err(|error| format!("placing engine {}: {error}", spawn.generation))?;
         let shared = !use_previous && !is_standby(&launch);
         // CUPTI is subscribed or kept unloaded once per OS process, as its first epoch starts:
@@ -713,7 +713,7 @@ impl Supervisor {
         client_request_id: u64,
         spawn: &Spawn,
         launch: proto::config::EngineArgs,
-        placement: Placement,
+        placement: LaunchGpus,
     ) -> Result<SpawnOutcome, String> {
         self.gpus.claim(&placement.gpus).map_err(|refusal| {
             self.release_unused_gpus();
@@ -835,7 +835,7 @@ impl Supervisor {
         key: Key,
         spawn: &Spawn,
         launch: &proto::config::EngineArgs,
-        placement: Placement,
+        placement: LaunchGpus,
         mode: ProcessMode,
     ) -> Result<u32, String> {
         let use_previous = mode == ProcessMode::PreviousBuild;
@@ -1372,7 +1372,7 @@ impl Supervisor {
     /// Processes all incoming `FromHost` messages on `--host-control` channels, dispatches queued
     /// spawns once `HostHello` arrives, retries safe fallbacks, reaps exited OS processes, and
     /// settles stops. Never blocks.
-    pub(crate) fn exits(&mut self) -> Vec<(ExitTargets, Reaped)> {
+    pub(crate) fn exits(&mut self) -> Vec<(ExitTargets, Termination)> {
         let now = Instant::now();
         let mut reported = Vec::new();
         let mut retry_spawns = Vec::new();
@@ -1640,7 +1640,7 @@ impl Supervisor {
         &mut self,
         process_id: u64,
         now: Instant,
-        reported: &mut Vec<(ExitTargets, Reaped)>,
+        reported: &mut Vec<(ExitTargets, Termination)>,
         retry_spawns: &mut Vec<RetrySpawn>,
         gpus_changed: &mut bool,
     ) {
@@ -2071,7 +2071,7 @@ impl Supervisor {
                 Ok(()) => {
                     match serde_json::from_slice::<proto::config::EngineArgs>(&queued.spawn.launch)
                     {
-                        Ok(launch) => match Placement::of(&launch, self.gpus.devices()) {
+                        Ok(launch) => match LaunchGpus::of(&launch, self.gpus.devices()) {
                             Ok(placement) => self.dispatch_spawn_epoch(
                                 process_id,
                                 queued.key.clone(),
@@ -2683,13 +2683,13 @@ pub(crate) struct Child {
 }
 
 /// Where a launch places the deployment on its node: its physical GPUs and each rank's scope.
-struct Placement {
+struct LaunchGpus {
     epoch: u64,
     gpus: Vec<u32>,
     ranks: Vec<(hlse_core::updater::WorkerId, u32)>,
 }
 
-impl Placement {
+impl LaunchGpus {
     /// Where `launch` places its engine on the node's GPUs, whose ordinals the launch states by
     /// the daemon's `devices`.
     fn of(

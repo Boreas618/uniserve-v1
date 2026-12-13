@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::epoch::Epochs;
 use crate::observation::record::Recorder;
-use crate::supervision::{EngineHello, ProcessCommands, Reaped, Start, ToService};
+use crate::supervision::{EngineHello, ProcessCommands, Start, Termination, ToService};
 
 /// Converts a core updater process scope into the wire process scope.
 pub(crate) fn scope_from_core(scope: &core::WorkerId) -> process::Scope {
@@ -55,7 +55,7 @@ pub(crate) struct ProcessLink {
     /// build its hello states and the version of the engine interface it agreed on.
     pub(crate) greetings: Receiver<EngineHello>,
     /// The evidence of the end of every supervised process that exited.
-    pub(crate) exits: Receiver<Reaped>,
+    pub(crate) exits: Receiver<Termination>,
     /// Every engine the service started for another asker than the updater.
     pub(crate) started: Receiver<Start>,
     /// Commands to a connected peer and the reports it sends.
@@ -81,7 +81,7 @@ pub(crate) enum Event {
     /// An engine exited: its node, launch generation and exit status as its supervisor reaped
     /// it, and the reason it stated of its end (empty when it stated none). Only the
     /// supervisor's evidence makes one.
-    Exit(Reaped),
+    Exit(Termination),
 }
 
 /// Why a spawn started no engine as far as the leader knows.
@@ -591,7 +591,7 @@ impl Processes {
 
     /// One supervised process exited, as its supervisor's evidence `reaped` states. One the
     /// daemon did not stop failed, as its status and its exit reason state.
-    fn exited(&mut self, reaped: Reaped) {
+    fn exited(&mut self, reaped: Termination) {
         let exit = reaped.exit();
         let retire_reason = reaped.retire_reason();
         let generation = exit.generation;

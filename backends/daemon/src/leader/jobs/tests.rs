@@ -156,7 +156,7 @@ async fn a_job_survives_an_epoch_change_and_completes_with_its_video() {
     let bounds = limits(4, 1 << 30);
     let id = start(&jobs, &hold, bounds).await;
     // Between the epochs no engine serves: the migrated request waits in the hold.
-    hold.set_target(GateTarget::Holding);
+    hold.set_target(GateTarget::Waiting);
 
     let running = until(&jobs, &id, |record| record.completed_steps == 2).await;
     assert_eq!(running.status, JobStatus::InProgress as i32, "{running:?}");

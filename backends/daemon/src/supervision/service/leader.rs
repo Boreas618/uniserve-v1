@@ -527,7 +527,7 @@ impl LeaderService {
                         let reported = Requester::of_wire(connection);
                         let targets = ExitTargets::for_stop(launched.unwrap_or(reported), reported);
                         // The member's report of a process it reaped.
-                        exits.push((targets, Reaped::relayed(exit)));
+                        exits.push((targets, Termination::relayed(exit)));
                     }
                     Ok(Some(FromMember {
                         kind: Some(from_member::Kind::HandoverReply(reply)),

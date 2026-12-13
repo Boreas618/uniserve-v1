@@ -297,10 +297,10 @@ impl FractionBoosts {
 
 /// RAII guard for an in-progress replica restart transition.
 ///
-/// Enters `GateTarget::Holding` on construction. Unless explicitly completed
+/// Enters `GateTarget::Waiting` on construction. Unless explicitly completed
 /// ([`Self::complete`]), handed off to failover or deferred rollback ([`Self::disarm`]), or closed
 /// with a specific failure reason ([`Self::close`]), dropping the guard closes `hold` so no
-/// failed, cancelled, or panicked restart can strand callers in `GateTarget::Holding`.
+/// failed, cancelled, or panicked restart can strand callers in `GateTarget::Waiting`.
 struct RestartHoldGuard<'a> {
     hold: &'a AdmissionGate,
     armed: bool,
@@ -308,7 +308,7 @@ struct RestartHoldGuard<'a> {
 
 impl<'a> RestartHoldGuard<'a> {
     fn hold(hold: &'a AdmissionGate) -> Self {
-        hold.set_target(GateTarget::Holding);
+        hold.set_target(GateTarget::Waiting);
         Self { hold, armed: true }
     }
 
@@ -662,7 +662,7 @@ impl Replica {
             // Evict the dead client from `hold` synchronously so no concurrent health check,
             // admission, or `hlse serve` observes a dead launch handle before recovery acquires
             // `self.replacing`.
-            self.hold.set_target(GateTarget::Holding);
+            self.hold.set_target(GateTarget::Waiting);
             if self.stopping.load(Ordering::SeqCst) {
                 self.hold
                     .close_permanently("the daemon is shutting down".to_owned());
@@ -678,7 +678,7 @@ impl Replica {
                     return;
                 }
                 if replica.following.load(Ordering::SeqCst)
-                    || replica.hold.state() != GateState::Holding
+                    || replica.hold.state() != GateState::Waiting
                 {
                     return;
                 }
@@ -898,7 +898,7 @@ impl Replica {
     }
 
     /// Exposes `AdmissionGate::ready(None)` for tests verifying that failed restarts wake blocked
-    /// submission waiters promptly instead of stranding them in `GateTarget::Holding`.
+    /// submission waiters promptly instead of stranding them in `GateTarget::Waiting`.
     #[cfg(test)]
     pub(crate) async fn hold_ready_for_test(&self) -> Result<(), SubmitError> {
         self.hold.ready(None).await.map(|_| ())
@@ -1210,7 +1210,7 @@ impl Replica {
     /// Returns the launched client paired with its armed [`RestartHoldGuard`] (so the caller must
     /// either complete the hold transition, hand off to failover/rollback, or close the hold), or
     /// the launch error paired with the armed guard so failure paths can never strand
-    /// `GateTarget::Holding`.
+    /// `GateTarget::Waiting`.
     async fn launch_replacement(
         self: &Arc<Self>,
         relaunches: Option<&[(String, u64)]>,
@@ -1300,7 +1300,7 @@ impl Replica {
     /// are told of once it serves ([`Standbys::relaunched`]); `None` starts it at fresh numbers.
     ///
     /// On failure, closes `self.hold` with `GateTarget::Closed(reason)` so waiting callers wake
-    /// immediately with `SubmitError::Unavailable` rather than stranding in `GateTarget::Holding`.
+    /// immediately with `SubmitError::Unavailable` rather than stranding in `GateTarget::Waiting`.
     pub(crate) async fn recover(
         self: &Arc<Self>,
         relaunches: Option<Vec<(String, u64)>>,
@@ -1930,7 +1930,7 @@ impl Replica {
         }
 
         let standby = service::lock(&self.standby).0.take();
-        self.hold.set_target(GateTarget::Holding);
+        self.hold.set_target(GateTarget::Waiting);
         drop(starting);
         let promoted = match standby {
             Some(standby) => self.promote(standby, &promotions).await,
@@ -2214,12 +2214,12 @@ impl Replica {
     /// decided ([`EngineHandoff::relaunch`]), or the previous engine a rollback could not start
     /// again while no target serves the replica. Requests wait in the hold while the start runs;
     /// if the start fails, [`Self::recover`] closes the hold with the failure reason so waiting
-    /// requests fail promptly instead of hanging indefinitely in `GateTarget::Holding`.
+    /// requests fail promptly instead of hanging indefinitely in `GateTarget::Waiting`.
     pub(crate) fn relaunch_lost(self: &Arc<Self>) {
         if self.stopping.load(Ordering::SeqCst) {
             return;
         }
-        self.hold.set_target(GateTarget::Holding);
+        self.hold.set_target(GateTarget::Waiting);
         if self.stopping.load(Ordering::SeqCst) {
             self.hold
                 .close_permanently("the daemon is shutting down".to_owned());
@@ -2256,7 +2256,7 @@ impl Replica {
             return false;
         }
         self.relaunch.store(true, Ordering::SeqCst);
-        self.hold.set_target(GateTarget::Holding);
+        self.hold.set_target(GateTarget::Waiting);
         tracing::warn!(
             %reason,
             "the engine was lost after the rollback was decided; the previous image starts it"
@@ -2284,7 +2284,7 @@ impl Replica {
                 EngineState::Stopped => (ServingState::Stopped, None),
                 EngineState::Failed(reason) => (ServingState::Failed, Some(reason)),
             },
-            GateState::Holding => (ServingState::Holding, None),
+            GateState::Waiting => (ServingState::Holding, None),
             GateState::Closed(reason) => (ServingState::Closed, Some(reason)),
         };
         let epoch = self.hold.client().map_or_else(
@@ -2473,7 +2473,7 @@ impl Replica {
             // Keep the hold in `Holding` while the failover revision relocates this replica so
             // streaming requests wait cleanly (or route to healthy sibling replicas) instead of
             // failing immediately. `Node::handle_failover` closes the hold if placement fails.
-            self.hold.set_target(GateTarget::Holding);
+            self.hold.set_target(GateTarget::Waiting);
             drop(replacing);
             let request = super::failover::FailoverRequest {
                 replica_ordinal: self.ordinal,

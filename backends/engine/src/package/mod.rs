@@ -39,7 +39,7 @@ use hlse::kernel::methods as kernel_methods;
 use hlse::mesh::{DeviceMesh, Split};
 use hlse::model::{Outputs, methods as model_methods};
 use hlse::request::Request;
-use ops::family::{ExpertOrder, ExpertShape, TextSplit, TokenHistory};
+use ops::family::{ExpertOrder, ExpertShape, Parallelism, TokenHistory};
 use ops::{ExpertExchange, ForwardBatch};
 use proto::checkpoint::RootFile;
 use registry::{
@@ -558,7 +558,7 @@ fn registers(module: &Module, architecture: &str) -> weights::Result<bool> {
 pub(crate) fn blocks(
     (builtins, module): (&Module, Option<&Module>),
     checkpoint: &weights::Checkpoint,
-) -> weights::Result<Vec<hlse::model::Block>> {
+) -> weights::Result<Vec<hlse::model::Submodel>> {
     let architecture = architecture(checkpoint.root())?;
     if !serves_architecture(builtins, module, &architecture)? {
         return Err(refused(format!(
@@ -926,9 +926,9 @@ pub(crate) fn open_with_format(
 /// The rank's place in the mesh a model package is opened at (`Model::open`), from the rank's
 /// split: its tensor, pipeline and sequence splits, and its window of the routed experts,
 /// which is the tensor group's own when that group holds whole experts
-/// (`TextSplit::tensor_experts`) and the expert group's otherwise; `union` states that the
+/// (`Parallelism::tensor_experts`) and the expert group's otherwise; `union` states that the
 /// rank is a member of an expert union, whose routed layers exchange their routes.
-pub(crate) fn mesh(text_split: &TextSplit, union: bool) -> DeviceMesh {
+pub(crate) fn mesh(text_split: &Parallelism, union: bool) -> DeviceMesh {
     DeviceMesh {
         tensor: text_split.tensor,
         pipeline: text_split.pipeline,

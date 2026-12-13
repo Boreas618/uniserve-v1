@@ -1339,7 +1339,7 @@ pub(crate) struct Engines {
     commands: Sent,
     taken: Taken,
     reports: std::sync::mpsc::Sender<(u64, proto::process::Report)>,
-    exits: std::sync::mpsc::Sender<crate::supervision::Reaped>,
+    exits: std::sync::mpsc::Sender<crate::supervision::Termination>,
     greetings: std::sync::mpsc::Sender<crate::supervision::EngineHello>,
     controlled: std::sync::mpsc::Sender<crate::supervision::Start>,
     refusals: Arc<std::sync::Mutex<testkit::process::Refusals>>,
@@ -1571,9 +1571,8 @@ impl Engines {
     }
 
     pub(crate) fn fail(&self, host: &str, generation: u64, status: &str, reason: &str) {
-        let _ = self
-            .exits
-            .send(crate::supervision::Reaped::stated(proto::process::Exit {
+        let _ = self.exits.send(crate::supervision::Termination::stated(
+            proto::process::Exit {
                 host: host.to_owned(),
                 group: crate::engine::control::ENGINE_GROUP.to_owned(),
                 rank: 0,
@@ -1581,7 +1580,8 @@ impl Engines {
                 status: status.to_owned(),
                 reason: reason.to_owned(),
                 retire_reason: proto::process::RetireReason::ProcessExited as i32,
-            }));
+            },
+        ));
     }
 
     pub(crate) fn requests(&self) -> Vec<proto::process::request::Kind> {

@@ -178,11 +178,11 @@ impl Model for MinimaxH3 {
     /// encoders its projections read (Ulysses and all-gather sequence splits, a tensor split and
     /// a layer split of the network), and the two decoders, whose ranks each hold them whole and
     /// decode units of their own.
-    fn blocks(checkpoint: &Checkpoint) -> Result<Vec<Block>> {
+    fn blocks(checkpoint: &Checkpoint) -> Result<Vec<Submodel>> {
         let names = |functions: &[&str]| functions.iter().map(|name| (*name).to_owned()).collect();
         let components = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
 
-        let mut blocks = vec![Block {
+        let mut blocks = vec![Submodel {
             name: TEXT_ENCODER.to_owned(),
             components: components(&[TEXT_ENCODER]),
             functions: names(&["encode"]),
@@ -190,7 +190,7 @@ impl Model for MinimaxH3 {
         }];
         // A release holds two networks, each a denoiser block a deployment may place.
         for network in config::networks(checkpoint)? {
-            blocks.push(Block {
+            blocks.push(Submodel {
                 name: network.to_owned(),
                 components: components(&[network, VAE, AUDIO_VAE]),
                 functions: names(&DENOISER_FUNCTIONS),
@@ -205,13 +205,13 @@ impl Model for MinimaxH3 {
         blocks.extend([
             // A clip's tiles decode independently: the block splits them along its all-gather
             // axis, or deals whole clips to its first rank (`distribution = "temporal_units"`).
-            Block {
+            Submodel {
                 name: VIDEO_DECODER.to_owned(),
                 components: components(&[VAE]),
                 functions: names(&VIDEO_DECODER_FUNCTIONS),
                 partition: Partition::Mesh(vec![Axis::Gather]),
             },
-            Block {
+            Submodel {
                 name: AUDIO_DECODER.to_owned(),
                 components: components(&[AUDIO_VAE]),
                 functions: names(&["decode_audio"]),

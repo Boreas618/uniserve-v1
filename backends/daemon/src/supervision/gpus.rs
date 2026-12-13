@@ -289,24 +289,28 @@ impl Gpus {
     ///
     /// # Errors
     ///
-    /// [`Refusal::NeedsRecovery`] or [`Refusal::HealthCheck`] if NVML reports hardware recovery
-    /// needed (or cannot be queried) for any GPU in `gpus`; [`Refusal::Held`] for the first GPU
-    /// another deployment holds in this file; [`Refusal::Io`] on registration file I/O failure.
-    pub(crate) fn claim(&mut self, gpus: &[u32]) -> Result<(), Refusal> {
+    /// [`ClaimError::NeedsRecovery`] or [`ClaimError::HealthCheck`] if NVML reports hardware recovery
+    /// needed (or cannot be queried) for any GPU in `gpus`; [`ClaimError::Held`] for the first GPU
+    /// another deployment holds in this file; [`ClaimError::Io`] on registration file I/O failure.
+    pub(crate) fn claim(&mut self, gpus: &[u32]) -> Result<(), ClaimError> {
         self.claim_with(gpus, storage_server::transfer::gpu_recovery_action)
     }
 
     /// Claims `gpus`, by physical node ordinal, using `recovery_action` to read each GPU's live
     /// hardware recovery state before any lock is taken.
-    pub(crate) fn claim_with<F>(&mut self, gpus: &[u32], recovery_action: F) -> Result<(), Refusal>
+    pub(crate) fn claim_with<F>(
+        &mut self,
+        gpus: &[u32],
+        recovery_action: F,
+    ) -> Result<(), ClaimError>
     where
         F: Fn(u32) -> Result<storage_server::transfer::GpuRecoveryAction, String>,
     {
         for &gpu in gpus {
             let action =
-                recovery_action(gpu).map_err(|reason| Refusal::HealthCheck { gpu, reason })?;
+                recovery_action(gpu).map_err(|reason| ClaimError::HealthCheck { gpu, reason })?;
             if action.requires_recovery() {
-                return Err(Refusal::NeedsRecovery(NeedsRecovery { gpu, action }));
+                return Err(ClaimError::NeedsRecovery(NeedsRecovery { gpu, action }));
             }
         }
         let mut newly_claimed = Vec::new();
@@ -318,12 +322,12 @@ impl Gpus {
                 Ok(locked) => locked,
                 Err(error) => {
                     self.rollback_claims(&newly_claimed);
-                    return Err(Refusal::Io(error));
+                    return Err(ClaimError::Io(error));
                 }
             };
             if !locked {
                 self.rollback_claims(&newly_claimed);
-                return Err(Refusal::Held(ForeignGpu {
+                return Err(ClaimError::Held(ForeignGpu {
                     gpu,
                     holder: self.named(gpu)?,
                 }));
@@ -333,7 +337,7 @@ impl Gpus {
             if let Err(error) = self.file.write_all_at(&slot, offset(gpu)) {
                 let _ = unlock(&self.file, gpu);
                 self.rollback_claims(&newly_claimed);
-                return Err(Refusal::Io(error));
+                return Err(ClaimError::Io(error));
             }
             self.held.insert(gpu);
             newly_claimed.push(gpu);
@@ -527,7 +531,7 @@ impl Drop for Gpus {
 
 /// Why a claim was refused.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum Refusal {
+pub(crate) enum ClaimError {
     #[error(transparent)]
     Held(#[from] ForeignGpu),
     #[error(transparent)]
@@ -782,7 +786,7 @@ mod tests {
 
         first.claim(&[0, 1]).unwrap();
         first.claim(&[1, 0]).unwrap();
-        let Err(Refusal::Held(held)) = second.claim(&[2, 1]) else {
+        let Err(ClaimError::Held(held)) = second.claim(&[2, 1]) else {
             panic!("a held GPU was claimed again");
         };
         assert_eq!(held.gpu, 1);
@@ -826,7 +830,7 @@ mod tests {
         .unwrap();
         assert_eq!(line.trim(), "held");
 
-        let Err(Refusal::Held(held)) = claims.claim(&[0]) else {
+        let Err(ClaimError::Held(held)) = claims.claim(&[0]) else {
             panic!("a GPU another process holds was claimed");
         };
         assert_eq!(held.holder, "deployment other");
@@ -943,7 +947,7 @@ mod tests {
 
         // The previous epoch's processes ended; its storage is retained until the commit.
         assert!(first.release(&BTreeSet::from([2, 3])).is_empty());
-        assert!(matches!(second.claim(&[0]), Err(Refusal::Held(_))));
+        assert!(matches!(second.claim(&[0]), Err(ClaimError::Held(_))));
 
         // The commit's claim of the target retires the previous epoch.
         first.claimed(StorageClaim {
@@ -956,7 +960,7 @@ mod tests {
         assert_eq!(first.release(&BTreeSet::from([2, 3])), vec![0, 1]);
         assert_eq!(first.held(), &BTreeSet::from([2, 3]));
         second.claim(&[0, 1]).unwrap();
-        assert!(matches!(second.claim(&[2]), Err(Refusal::Held(_))));
+        assert!(matches!(second.claim(&[2]), Err(ClaimError::Held(_))));
     }
 
     /// A previous epoch kept as its weights while its successor is on trial keeps its GPUs once
@@ -973,7 +977,7 @@ mod tests {
         serve(&mut first, 2, 2, &[2, 3]);
         // The previous epoch's processes exited as the trial began, its weights retained.
         assert!(first.release(&BTreeSet::from([2, 3])).is_empty());
-        assert!(matches!(second.claim(&[1]), Err(Refusal::Held(_))));
+        assert!(matches!(second.claim(&[1]), Err(ClaimError::Held(_))));
 
         // The rollback stops the target and retires its storage with a claim of the previous
         // epoch, then starts the previous epoch again on its GPUs.
@@ -1010,7 +1014,7 @@ mod tests {
 
         first.claim(&[0]).unwrap();
         second.claim(&[1]).unwrap();
-        let Err(Refusal::Held(held)) = first.claim(&[1]) else {
+        let Err(ClaimError::Held(held)) = first.claim(&[1]) else {
             panic!("a GPU another deployment took was claimed again");
         };
         assert_eq!(held.gpu, 1);
@@ -1125,8 +1129,8 @@ mod tests {
         assert_eq!(first.release(&BTreeSet::from([3])), vec![2]);
         assert_eq!(first.held(), &BTreeSet::from([0, 1, 3]));
         second.claim(&[2]).unwrap();
-        assert!(matches!(second.claim(&[0]), Err(Refusal::Held(_))));
-        assert!(matches!(second.claim(&[1]), Err(Refusal::Held(_))));
+        assert!(matches!(second.claim(&[0]), Err(ClaimError::Held(_))));
+        assert!(matches!(second.claim(&[1]), Err(ClaimError::Held(_))));
 
         // Once epoch 2's device bytes finish draining, a second reconciliation releases GPU 1.
         let after_shootdown = StorageRetention {
@@ -1205,7 +1209,7 @@ mod tests {
                 .claim_with(&[0], |_| Ok(action))
                 .expect_err("unhealthy GPU must be refused");
             match err {
-                Refusal::NeedsRecovery(needs) => {
+                ClaimError::NeedsRecovery(needs) => {
                     assert_eq!(needs.gpu, 0);
                     assert_eq!(needs.action, action);
                     assert!(needs.to_string().contains("GPU 0"));
@@ -1226,7 +1230,7 @@ mod tests {
             .expect_err("unhealthy sibling GPU must refuse entire claim");
         assert!(matches!(
             err,
-            Refusal::NeedsRecovery(NeedsRecovery {
+            ClaimError::NeedsRecovery(NeedsRecovery {
                 gpu: 2,
                 action: GpuRecoveryAction::GpuReset
             })
@@ -1241,7 +1245,7 @@ mod tests {
         let err = claims
             .claim_with(&[1], |_| Err("driver ioctl failed".to_owned()))
             .expect_err("NVML query error must refuse claim");
-        assert!(matches!(err, Refusal::HealthCheck { gpu: 1, .. }));
+        assert!(matches!(err, ClaimError::HealthCheck { gpu: 1, .. }));
 
         // Once the operator resets GPU 0 and NVML reports None again, claiming succeeds
         // immediately (no persisted quarantine state).

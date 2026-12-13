@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hlse::handler::{Echo, Failure, Output};
-use hlse::processor::{Messages, Piece, Prompt};
+use hlse::processor::{Messages, Prompt, PromptItem};
 use hlse::request::{Generate, Prompt as RequestPrompt, TokenBound, Truncation};
 use proto::request::{
     CachePolicy, FinishReason, GenerationLimits, GenerationRequest, ImageEncoder,
@@ -859,7 +859,7 @@ impl ChatEngine {
     /// `modules` renders: its tokens, the image blocks spliced at each image input's placeholder,
     /// and whether the completion begins inside the message's reasoning.
     ///
-    /// Each piece of the prompt is tokenized on its own ([`Piece`]): markup with the tokenizer's
+    /// Each piece of the prompt is tokenized on its own ([`PromptItem`]): markup with the tokenizer's
     /// special tokens matched, ordinary text without them, and a special token by its
     /// identifier. An image's block stands at its placeholder in the markup; it takes the rows
     /// the processor sized it to and advances the positions of the text after it by the
@@ -910,12 +910,12 @@ impl ChatEngine {
         let mut inputs = inputs.into_iter().peekable();
         for piece in pieces {
             let text = match piece {
-                Piece::Markup(text) => text,
-                Piece::Text(text) => {
+                PromptItem::Markup(text) => text,
+                PromptItem::Text(text) => {
                     prompt_token_ids.extend(tokenize(&|| tokenizer.encode_text(&text))?);
                     continue;
                 }
-                Piece::Special(text) => {
+                PromptItem::Special(text) => {
                     let id = tokenizer.special(&text).ok_or_else(|| {
                         invalid_request(
                             None,

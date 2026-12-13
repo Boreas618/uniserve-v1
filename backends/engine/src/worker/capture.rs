@@ -608,7 +608,7 @@ impl Capturer {
         };
         // Notify multi-rank coordination BEFORE queueing `CaptureCold` on the capture thread so
         // any peer's unsolicited `ColdAdmitted` frame always precedes its `ColdReady` reply on the
-        // FIFO peer link and deduplicates cleanly inside `ColdCoordinator::in_flight`.
+        // FIFO peer link and deduplicates cleanly inside `LazyCaptureCoordinator::in_flight`.
         if let Some(notify) = notify {
             notify(generation, key.clone());
         }

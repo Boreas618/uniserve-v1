@@ -10,7 +10,7 @@ use std::path::Path;
 
 use base64::Engine as _;
 use hlse::handler::{Failure, Output, Stop, Usage};
-use hlse::processor::{Messages, Piece, Prompt};
+use hlse::processor::{Messages, Prompt, PromptItem};
 use hlse::request::{Generate, Prompt as RequestPrompt, TokenBound};
 use proto::request::{
     Event, FinishReason, GenerationLimits, ImageEncoder, PositionLogprobs, RequestId, StopReason,

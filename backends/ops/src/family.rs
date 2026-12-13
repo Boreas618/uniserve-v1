@@ -1,5 +1,5 @@
 //! What a deployment states to a model it builds: how the model is split across ranks
-//! ([`TextSplit`], [`SequenceSplit`]), which checkpoint expert each routed layer's slot holds
+//! ([`Parallelism`], [`SequenceSplit`]), which checkpoint expert each routed layer's slot holds
 //! ([`ExpertOrder`]) and the shape of its routed experts ([`ExpertShape`]), and the token history
 //! its layers read beside the embeddings ([`TokenHistory`]).
 
@@ -14,7 +14,7 @@ pub type ExpertOrder = BTreeMap<String, Vec<u32>>;
 
 /// How a deployment splits a model, and this rank's place in the split.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TextSplit {
+pub struct Parallelism {
     pub tensor: Split,
     pub pipeline: Split,
     pub sequence: SequenceSplit,
@@ -25,7 +25,7 @@ pub struct TextSplit {
     pub draft_tokens: u32,
 }
 
-impl TextSplit {
+impl Parallelism {
     /// One rank holding the whole model.
     pub const WHOLE: Self = Self {
         tensor: Split::WHOLE,

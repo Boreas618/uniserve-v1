@@ -8,7 +8,7 @@
 //! what is done with them:
 //!
 //! - `warm_up` is handed the prepared shapes and calls `capture` for each shape it will replay;
-//!   the base captures exactly those ([`Policy::captures`]), and profiles the others for eager
+//!   the base captures exactly those ([`WasmRunner::captures`]), and profiles the others for eager
 //!   execution.
 //! - `run` is handed each step's call (the step's function, its tokens and its requests) and
 //!   calls `replay` with one of its graphs or `execute`, once for each function the step
@@ -296,21 +296,21 @@ impl Decisions {
 
 /// A rank's runner: `hlse-builtins` (`graph-runner`) and the deployment's module, as one
 /// wasm registry whose key `runner` the rank's causal steps execute by.
-pub(crate) struct Policy {
+pub(crate) struct WasmRunner {
     registry: Registry,
     state: Arc<Mutex<State>>,
 }
 
-impl std::fmt::Debug for Policy {
+impl std::fmt::Debug for WasmRunner {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
-            .debug_struct("Policy")
+            .debug_struct("WasmRunner")
             .field("state", &*lock(&self.state))
             .finish_non_exhaustive()
     }
 }
 
-impl Policy {
+impl WasmRunner {
     /// Queries the deployment's registered `Runner::buckets` for the shapes to prepare for
     /// `functions` within `(rows_bound, tokens_bound)`, expanding the returned shapes into engine
     /// [`Buckets`].
@@ -556,8 +556,8 @@ mod tests {
         ]
     }
 
-    fn open_policy<'a>(buckets: impl IntoIterator<Item = &'a Bucket>) -> Policy {
-        Policy::new(
+    fn open_policy<'a>(buckets: impl IntoIterator<Item = &'a Bucket>) -> WasmRunner {
+        WasmRunner::new(
             (builtins(), None),
             buckets,
             &Arc::new(crate::stats::Store::new()),

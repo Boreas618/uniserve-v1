@@ -744,17 +744,17 @@ fn nixl_segment(kind: MemoryKind) -> nixl::Segment {
     }
 }
 
-/// Expands a batch of NIXL 2D READ spans into coalesced [`nixl::CopyDesc`] descriptors, folding
+/// Expands a batch of NIXL 2D READ spans into coalesced [`nixl::StridedCopy`] descriptors, folding
 /// contiguous 2D rows and merging adjacent contiguous spans sharing the same registered keys.
 fn build_nixl_batch_descs(
     items: &[Span<&NixlEndpoint, nixl::Region>],
-) -> Result<Vec<nixl::CopyDesc>, Error> {
+) -> Result<Vec<nixl::StridedCopy>, Error> {
     let Some(first) = items.first() else {
         return Err(Error::NixlArgument(
             "a batched NIXL transfer has at least one item".to_owned(),
         ));
     };
-    let mut copies: Vec<nixl::CopyDesc> = Vec::with_capacity(items.len());
+    let mut copies: Vec<nixl::StridedCopy> = Vec::with_capacity(items.len());
 
     for item in items {
         if item.source.peer != first.source.peer {
@@ -805,7 +805,7 @@ fn build_nixl_batch_descs(
                 len,
                 ..item.source.region
             };
-            let desc = nixl::CopyDesc {
+            let desc = nixl::StridedCopy {
                 source: remote_row,
                 destination: local_row,
             };
@@ -815,7 +815,7 @@ fn build_nixl_batch_descs(
     Ok(copies)
 }
 
-fn push_coalesced_nixl_desc(copies: &mut Vec<nixl::CopyDesc>, desc: nixl::CopyDesc) {
+fn push_coalesced_nixl_desc(copies: &mut Vec<nixl::StridedCopy>, desc: nixl::StridedCopy) {
     if let Some(last) = copies.last_mut()
         && let Ok(last_src_len) = u64::try_from(last.source.len)
         && let Ok(last_dst_len) = u64::try_from(last.destination.len)
@@ -837,17 +837,17 @@ fn push_coalesced_nixl_desc(copies: &mut Vec<nixl::CopyDesc>, desc: nixl::CopyDe
     copies.push(desc);
 }
 
-/// Expands a batch of Mooncake Transfer Engine 2D READ spans into coalesced [`mooncake::CopyDesc`]
+/// Expands a batch of Mooncake Transfer Engine 2D READ spans into coalesced [`mooncake::StridedCopy`]
 /// descriptors, folding contiguous 2D rows and merging adjacent contiguous spans.
 fn build_mooncake_batch_descs(
     items: &[Span<&MooncakeEndpoint, u64>],
-) -> Result<Vec<mooncake::CopyDesc>, Error> {
+) -> Result<Vec<mooncake::StridedCopy>, Error> {
     let Some(first) = items.first() else {
         return Err(Error::TransferEngineArgument(
             "a batched Transfer Engine transfer has at least one item".to_owned(),
         ));
     };
-    let mut copies: Vec<mooncake::CopyDesc> = Vec::with_capacity(items.len());
+    let mut copies: Vec<mooncake::StridedCopy> = Vec::with_capacity(items.len());
 
     for item in items {
         if item.source.segment != first.source.segment {
@@ -883,7 +883,7 @@ fn build_mooncake_batch_descs(
                 .ok_or_else(|| {
                     Error::TransferEngineArgument("a chunk's remote row overflows".to_owned())
                 })?;
-            let desc = mooncake::CopyDesc {
+            let desc = mooncake::StridedCopy {
                 local: local_step,
                 remote: remote_step,
                 len: row_bytes,
@@ -1068,12 +1068,12 @@ mod tests {
         assert_eq!(
             descs,
             vec![
-                mooncake::CopyDesc {
+                mooncake::StridedCopy {
                     local: 0x30_0000,
                     remote: 0x40_0000,
                     len: 8192,
                 },
-                mooncake::CopyDesc {
+                mooncake::StridedCopy {
                     local: 0x30_0000 + 16_384,
                     remote: 0x40_0000 + 16_384,
                     len: 4096,

@@ -259,10 +259,10 @@ pub use crate::boundary::{ChatOptions, ContentFormat, Messages, ReasoningParser}
 pub struct Prompt {
     /// The prompt in order, as pieces the base tokenizes each on its own and joins: no token
     /// spans two pieces. A processor that renders a template states its text as one
-    /// [`Piece::Markup`]; one whose protocol frames ordinary text with special tokens states each
+    /// [`PromptItem::Markup`]; one whose protocol frames ordinary text with special tokens states each
     /// text and each token as a piece of its own, so a text a client wrote never becomes a
     /// special token.
-    pub pieces: Vec<Piece>,
+    pub pieces: Vec<PromptItem>,
     /// The content inputs, in the order their placeholders stand in [`Self::pieces`].
     pub inputs: Vec<Input>,
     /// Whether the completion begins inside the message's reasoning: the prompt ends opening
@@ -272,7 +272,7 @@ pub struct Prompt {
 
 /// One piece of a [`Prompt`], which the base tokenizes with the checkpoint's tokenizer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Piece {
+pub enum PromptItem {
     /// Text as a chat template renders it: the text of each special token of the tokenizer in it
     /// is that token, and each input's placeholder in it stands where the input stands.
     Markup(String),
@@ -301,7 +301,7 @@ pub struct Input {
     pub mime: String,
     /// The container as the client sent it (a PNG, JPEG or WebP image).
     pub bytes: Vec<u8>,
-    /// The text of a [`Piece::Markup`] of the prompt that stands where the input's rows stand:
+    /// The text of a [`PromptItem::Markup`] of the prompt that stands where the input's rows stand:
     /// the next occurrence of it after the previous input's.
     pub placeholder: String,
     /// The context rows the input takes in the prompt, one cache position each: what the
@@ -612,9 +612,9 @@ mod tests {
             }
             Ok(Prompt {
                 pieces: vec![
-                    Piece::Markup("<image>What is it?".to_owned()),
-                    Piece::Text("<image>".to_owned()),
-                    Piece::Special("<end>".to_owned()),
+                    PromptItem::Markup("<image>What is it?".to_owned()),
+                    PromptItem::Text("<image>".to_owned()),
+                    PromptItem::Special("<end>".to_owned()),
                 ],
                 inputs: vec![Input {
                     function: "encode".to_owned(),
@@ -664,9 +664,9 @@ mod tests {
         assert_eq!(
             prompt.pieces,
             [
-                Piece::Markup("<image>What is it?".to_owned()),
-                Piece::Text("<image>".to_owned()),
-                Piece::Special("<end>".to_owned()),
+                PromptItem::Markup("<image>What is it?".to_owned()),
+                PromptItem::Text("<image>".to_owned()),
+                PromptItem::Special("<end>".to_owned()),
             ]
         );
         let [input] = &prompt.inputs[..] else {

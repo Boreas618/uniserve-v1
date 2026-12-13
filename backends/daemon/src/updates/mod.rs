@@ -158,7 +158,7 @@ fn report_of(report: &process::Report) -> Value {
             json!({"k": "drain_failed", "epoch": 0})
         }
         // A wrong value an engine computed is the model's incorrect fault, every other one its
-        // fault (`Convergence.tla` `Fault`).
+        // fault (`ApplyKind.tla` `Fault`).
         _ => match Failure::of_report(report) {
             Some(failure) if update::kind_to_core(failure.kind) == core::FailureKind::Incorrect => {
                 json!({"k": "incorrect"})

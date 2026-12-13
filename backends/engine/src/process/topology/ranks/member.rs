@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail};
 use hlse::mesh::Split;
-use hlse::model::Block;
+use hlse::model::Submodel;
 use ops::family::{Projection, SequenceSplit};
 use platform::DeviceId;
 use proto::config::{BlockConfig, HeadProjection, SequenceParallel, WorkerGroupConfig};
@@ -270,7 +270,7 @@ impl ModelRunner {
     ///
     /// A module that does not build, no model registered for the checkpoint's architecture, or a
     /// declaration that fails.
-    pub(super) fn declared_blocks(&self) -> Result<Vec<Block>> {
+    pub(super) fn declared_blocks(&self) -> Result<Vec<Submodel>> {
         let config = self.engine_config();
         let built = crate::package::module(&config.builtins)?;
         let module = config
@@ -295,7 +295,7 @@ impl ModelRunner {
     /// A deployment the declaration refuses, or a rank no group places.
     pub(super) fn block_members(
         &self,
-        declared: Vec<Block>,
+        declared: Vec<Submodel>,
         members: Vec<(u32, usize, usize, DeviceId)>,
     ) -> Result<Vec<Self>> {
         let groups = &self.engine_config().parallel.worker_groups;

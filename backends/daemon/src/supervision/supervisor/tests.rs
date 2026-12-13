@@ -247,7 +247,7 @@ fn a_gpu_is_released_once_its_processes_were_reaped_and_its_epoch_retired() {
     supervisor.storage_claimed(storage::Claimant::Head, &storage_claim(2, &[0], &[1]));
     assert!(matches!(
         other.claim(&[0]),
-        Err(crate::supervision::gpus::Refusal::Held(_))
+        Err(crate::supervision::gpus::ClaimError::Held(_))
     ));
     supervisor.stop(
         storage::Claimant::Head,
@@ -275,7 +275,7 @@ fn a_gpu_is_released_once_its_processes_were_reaped_and_its_epoch_retired() {
     );
     assert!(matches!(
         other.claim(&[1]),
-        Err(crate::supervision::gpus::Refusal::Held(_))
+        Err(crate::supervision::gpus::ClaimError::Held(_))
     ));
     supervisor.storage_claimed(storage::Claimant::Head, &storage_claim(3, &[], &[2]));
     other.claim(&[1]).unwrap();
@@ -1263,11 +1263,11 @@ fn shared_process_sticky_fault_fans_out_exits_and_releases_all_gpus() {
         });
     assert!(matches!(
         other.claim(&[0]),
-        Err(crate::supervision::gpus::Refusal::Held(_))
+        Err(crate::supervision::gpus::ClaimError::Held(_))
     ));
     assert!(matches!(
         other.claim(&[1]),
-        Err(crate::supervision::gpus::Refusal::Held(_))
+        Err(crate::supervision::gpus::ClaimError::Held(_))
     ));
 
     // Epoch 1 reports a sticky CUDA fault; GPUs stay held until the OS process actually dies.
@@ -1287,7 +1287,7 @@ fn shared_process_sticky_fault_fans_out_exits_and_releases_all_gpus() {
     );
     assert!(matches!(
         other.claim(&[0]),
-        Err(crate::supervision::gpus::Refusal::Held(_))
+        Err(crate::supervision::gpus::ClaimError::Held(_))
     ));
 
     let _ = ::service::signal_process(pid, libc::SIGKILL);

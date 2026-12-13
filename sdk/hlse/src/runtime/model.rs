@@ -65,12 +65,12 @@ pub trait Model: Sized + 'static {
     /// not admit, and lends each rank its place in every block that holds it
     /// ([`Checkpoint::mesh`]).
     ///
-    /// The default is the one block [`Block::MODEL`]: every function over the whole checkpoint,
+    /// The default is the one block [`Submodel::MODEL`]: every function over the whole checkpoint,
     /// split along the tensor, pipeline, sequence and expert axes, the rank's place in it being
     /// the `mesh` [`Model::open`] takes.
-    fn blocks(checkpoint: &Checkpoint) -> Result<Vec<Block>> {
+    fn blocks(checkpoint: &Checkpoint) -> Result<Vec<Submodel>> {
         let _ = checkpoint;
-        Ok(vec![Block::model()])
+        Ok(vec![Submodel::model()])
     }
 
     /// The weight-adapter container format this model fuses when a deployment specifies
@@ -80,7 +80,7 @@ pub trait Model: Sized + 'static {
     }
 
     /// Opens the model on one rank, from the checkpoint and the rank's place in the mesh: its
-    /// place in the [`Block::MODEL`] block, or [`DeviceMesh::WHOLE`] for a model whose blocks
+    /// place in the [`Submodel::MODEL`] block, or [`DeviceMesh::WHOLE`] for a model whose blocks
     /// are others, which reads its place in each of them from [`Checkpoint::mesh`].
     fn open(checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<Self>;
 
@@ -259,7 +259,7 @@ pub enum Decoding {
 /// ranks may divide it. A function belongs to one block, and a request's call of it runs on the
 /// ranks of that block.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Block {
+pub struct Submodel {
     /// The block's name in the deployment's layout (`[worker_groups.blocks.<name>]`).
     pub name: String,
     /// The checkpoint components (a pipeline's directories, such as `text_encoder`) the block's
@@ -272,7 +272,7 @@ pub struct Block {
     pub partition: Partition,
 }
 
-impl Block {
+impl Submodel {
     /// The name of the block of a model that is one part: the whole model.
     pub const MODEL: &'static str = "model";
 

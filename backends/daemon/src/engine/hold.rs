@@ -24,7 +24,7 @@ use crate::engine::client::{EngineClient, EngineState, EventStream, StateSeeds, 
 #[derive(Clone)]
 pub enum GateTarget {
     /// No engine is ready: submissions wait.
-    Holding,
+    Waiting,
     /// This engine serves submissions while it is ready.
     Engine(Arc<EngineClient>),
     /// No engine will serve; submissions fail with the reason.
@@ -71,7 +71,7 @@ pub enum GateState {
     /// It goes to an engine in this state.
     Engine(EngineState),
     /// It waits for an engine.
-    Holding,
+    Waiting,
     /// It fails: no engine will serve.
     Closed(String),
 }
@@ -86,7 +86,7 @@ impl AdmissionGate {
     /// A hold no engine serves yet: submissions wait.
     pub fn new() -> Self {
         Self {
-            serving: watch::Sender::new(GateTarget::Holding),
+            serving: watch::Sender::new(GateTarget::Waiting),
             shutdown: std::sync::Mutex::new(None),
             paused: watch::Sender::new(false),
             kept: std::sync::Mutex::new(None),
@@ -137,7 +137,7 @@ impl AdmissionGate {
     pub fn state(&self) -> GateState {
         match &*self.serving.borrow() {
             GateTarget::Engine(client) => GateState::Engine(client.state()),
-            GateTarget::Holding => GateState::Holding,
+            GateTarget::Waiting => GateState::Waiting,
             GateTarget::Closed(reason) => GateState::Closed(reason.clone()),
         }
     }
@@ -155,7 +155,7 @@ impl AdmissionGate {
     }
 
     /// Permanently closes this hold for daemon shutdown; subsequent [`Self::set_target`] calls
-    /// cannot revert it back to [`GateTarget::Holding`] or [`GateTarget::Engine`].
+    /// cannot revert it back to [`GateTarget::Waiting`] or [`GateTarget::Engine`].
     pub fn close_permanently(&self, reason: String) {
         let mut shutdown = ::service::lock(&self.shutdown);
         *shutdown = Some(reason.clone());
@@ -167,7 +167,7 @@ impl AdmissionGate {
     pub fn client(&self) -> Option<Arc<EngineClient>> {
         match &*self.serving.borrow() {
             GateTarget::Engine(client) => Some(Arc::clone(client)),
-            GateTarget::Holding | GateTarget::Closed(_) => None,
+            GateTarget::Waiting | GateTarget::Closed(_) => None,
         }
     }
 
@@ -226,7 +226,7 @@ impl AdmissionGate {
             // receiver is taken before the state is read, so no change between the two is lost.
             let mut states = match &current {
                 GateTarget::Engine(client) => Some(client.states()),
-                GateTarget::Holding | GateTarget::Closed(_) => None,
+                GateTarget::Waiting | GateTarget::Closed(_) => None,
             };
             let engine_state = states
                 .as_mut()
@@ -240,7 +240,7 @@ impl AdmissionGate {
                 GateTarget::Closed(reason) => return Err(SubmitError::Unavailable(reason)),
                 // An engine that is not ready serves nothing until it serves, or until whoever
                 // watches it replaces it or closes the hold.
-                GateTarget::Engine(_) | GateTarget::Holding => {}
+                GateTarget::Engine(_) | GateTarget::Waiting => {}
             }
             let engine_changed = async {
                 match states.as_mut() {
@@ -401,7 +401,7 @@ mod tests {
         hold.set_target(GateTarget::Engine(client()));
         assert!(hold.is_serving());
 
-        hold.set_target(GateTarget::Holding);
+        hold.set_target(GateTarget::Waiting);
         let submission = hold.submit(request(), None);
         tokio::pin!(submission);
         assert!(

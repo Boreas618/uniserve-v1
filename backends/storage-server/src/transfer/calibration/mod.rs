@@ -1757,7 +1757,7 @@ mod tests {
     /// has no measurement to keep: it copies by a bounded measurement and writes no record.
     #[test]
     fn a_first_start_that_records_nothing_copies_by_a_bounded_measurement() {
-        let refusal = quiet::Refusal {
+        let refusal = quiet::InsufficientStorageError {
             gpu: "GPU-07070707-0707-0707-0707-070707070707".into(),
             needed: 9 << 30,
             free: 1 << 30,

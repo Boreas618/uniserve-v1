@@ -493,7 +493,7 @@ pub(crate) fn snapshot_to_report(
 }
 
 // =============================================================================
-// Convergence-model JSON projection (delegated directly to `hlse_core::updater::model`).
+// ApplyKind-model JSON projection (delegated directly to `hlse_core::updater::model`).
 // =============================================================================
 
 struct JsonVal(Value);

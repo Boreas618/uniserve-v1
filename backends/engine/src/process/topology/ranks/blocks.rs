@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context as _, Result, bail};
 use hlse::mesh::{Axis, DeviceMesh, Projection, Split};
-use hlse::model::{Block, Partition};
+use hlse::model::{Partition, Submodel};
 use proto::config::{
     BlockConfig, BlockWeights, DEFAULT_BLOCK, HeadProjection, SequenceParallel, WorkerGroupConfig,
 };
@@ -31,7 +31,7 @@ const AXES: [Axis; 4] = [Axis::Sequence, Axis::Tensor, Axis::Gather, Axis::Pipel
 /// Whether `declared` is the declaration of a model that is one block, the whole model: a text
 /// model, whose ranks the worker group's `model` block places along one axis
 /// (`ModelRunner::placed`).
-pub(crate) fn whole(declared: &[Block]) -> bool {
+pub(crate) fn whole(declared: &[Submodel]) -> bool {
     matches!(declared, [only] if only.name == DEFAULT_BLOCK)
 }
 
@@ -45,7 +45,7 @@ pub(crate) fn whole(declared: &[Block]) -> bool {
 /// A group that states the whole model over more than one rank, or a block the model does not
 /// declare.
 pub(crate) fn stated(
-    declared: &[Block],
+    declared: &[Submodel],
     group: &WorkerGroupConfig,
 ) -> Result<BTreeMap<String, BlockConfig>> {
     if !group.role.serves_requests() {
@@ -103,7 +103,7 @@ pub(crate) fn stated(
 /// # Errors
 ///
 /// The first block or serving worker group that breaks one of these rules, named with its group.
-pub(crate) fn check(declared: &[Block], groups: &[WorkerGroupConfig]) -> Result<()> {
+pub(crate) fn check(declared: &[Submodel], groups: &[WorkerGroupConfig]) -> Result<()> {
     let mut serving_groups = 0usize;
     for group in groups {
         let group_blocks = stated(declared, group)?;
@@ -157,7 +157,7 @@ pub(crate) fn check(declared: &[Block], groups: &[WorkerGroupConfig]) -> Result<
 /// # Errors
 ///
 /// A group [`stated`] refuses.
-pub(crate) fn unread(declared: &[Block], groups: &[WorkerGroupConfig]) -> Result<Vec<String>> {
+pub(crate) fn unread(declared: &[Submodel], groups: &[WorkerGroupConfig]) -> Result<Vec<String>> {
     let mut run = Vec::new();
     for group in groups {
         run.extend(stated(declared, group)?.into_keys());
@@ -186,7 +186,7 @@ pub(crate) fn unread(declared: &[Block], groups: &[WorkerGroupConfig]) -> Result
 ///
 /// A group [`stated`] refuses, or a block whose degrees do not number its ranks.
 pub(crate) fn place(
-    declared: &[Block],
+    declared: &[Submodel],
     group: &WorkerGroupConfig,
     member: usize,
 ) -> Result<BTreeMap<String, DeviceMesh>> {
@@ -215,7 +215,7 @@ pub(crate) fn place(
 ///
 /// A group [`stated`] refuses.
 pub(crate) fn offloaded(
-    declared: Option<&[Block]>,
+    declared: Option<&[Submodel]>,
     group: &WorkerGroupConfig,
     placed: &BTreeMap<String, DeviceMesh>,
 ) -> Result<Option<Scope>> {
@@ -278,7 +278,7 @@ pub(crate) struct BlockCollective {
 ///
 /// A group [`stated`] refuses, or a block whose degrees do not number its ranks.
 pub(crate) fn collectives(
-    declared: &[Block],
+    declared: &[Submodel],
     groups: &[WorkerGroupConfig],
     (own, member): (usize, usize),
 ) -> Result<Vec<BlockCollective>> {
@@ -403,7 +403,7 @@ fn mesh_at(config: &BlockConfig, place: usize) -> Result<DeviceMesh> {
 }
 
 /// Checks that `block` admits the statement `config` of degrees `degrees`.
-fn admits(block: &Block, degrees: [usize; 4], config: &BlockConfig) -> Result<()> {
+fn admits(block: &Submodel, degrees: [usize; 4], config: &BlockConfig) -> Result<()> {
     match &block.partition {
         Partition::Mesh(axes) => {
             // A model-parallel block may instead run its calls whole on its first rank, dealt as
@@ -448,7 +448,7 @@ fn admits(block: &Block, degrees: [usize; 4], config: &BlockConfig) -> Result<()
 }
 
 /// The names of `declared`, for a refusal.
-fn names(declared: &[Block]) -> String {
+fn names(declared: &[Submodel]) -> String {
     declared
         .iter()
         .map(|block| format!("`{}`", block.name))
@@ -469,7 +469,7 @@ pub(crate) use crate::Partitioning;
 /// of units, or one the rank is not placed in, contributes nothing: its calls run whole on one
 /// rank.
 pub(crate) fn partitionings(
-    declared: &[Block],
+    declared: &[Submodel],
     placed: &BTreeMap<String, DeviceMesh>,
     formed: &[(String, Axis, std::sync::Arc<ops::Group>)],
 ) -> BTreeMap<String, Partitioning> {
@@ -515,8 +515,8 @@ mod tests {
     /// A model of four blocks as MiniMax-H3 declares them: a text encoder split along its
     /// tensors, a denoiser along every sequence, tensor and layer axis, and two decoders of
     /// units.
-    fn declared() -> Vec<Block> {
-        let block = |name: &str, partition| Block {
+    fn declared() -> Vec<Submodel> {
+        let block = |name: &str, partition| Submodel {
             name: name.to_owned(),
             components: Vec::new(),
             functions: vec![format!("{name}_call")],
@@ -959,7 +959,7 @@ mod tests {
 
     #[test]
     fn a_text_model_is_one_whole_block() {
-        assert!(whole(&[Block::model()]));
+        assert!(whole(&[Submodel::model()]));
         assert!(!whole(&declared()));
     }
 
@@ -968,19 +968,19 @@ mod tests {
     /// partition; a function of a block of units or of a block the rank is not placed in is not.
     #[test]
     fn a_function_is_partitioned_along_the_axes_of_its_block() {
-        let denoiser = Block {
+        let denoiser = Submodel {
             name: "transformer".to_owned(),
             components: Vec::new(),
             functions: vec!["denoise".to_owned(), "condition".to_owned()],
             partition: Partition::Mesh(vec![Axis::Sequence, Axis::Tensor]),
         };
-        let encoder = Block {
+        let encoder = Submodel {
             name: "text_encoder".to_owned(),
             components: Vec::new(),
             functions: vec!["encode".to_owned()],
             partition: Partition::Mesh(vec![Axis::Tensor]),
         };
-        let decoder = Block {
+        let decoder = Submodel {
             name: "video_decoder".to_owned(),
             components: Vec::new(),
             functions: vec!["decode_video".to_owned()],
