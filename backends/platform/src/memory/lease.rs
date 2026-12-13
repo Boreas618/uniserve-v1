@@ -62,8 +62,8 @@ mod sealed {
 pub(crate) use sealed::HeldLease;
 
 /// Sealed compile-time access mode for a [`Lease`].
-pub trait Access: sealed::Access {}
-impl<A: sealed::Access> Access for A {}
+pub trait Access: sealed::Access + Send + Sync + 'static {}
+impl<A: sealed::Access + Send + Sync + 'static> Access for A {}
 
 /// Sealed compile-time typestate for an asynchronous stream [`Event`].
 pub trait EventState: sealed::EventState {}

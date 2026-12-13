@@ -55,18 +55,22 @@ pub(crate) struct ReclaimWatch {
 /// completion-waiter stages of `head-local-copy`.
 const MAX_INFLIGHT_LOCAL_COPIES: usize = 32;
 
-/// One submitted in-process `LocalCopy` waiting for its asynchronous [`CopyTicket`] to complete
-/// while keeping every source/destination buffer mapping and active lease pinned via `_plan`.
+/// One submitted in-process `LocalCopy` burst (one or more immediately ready `Event::LocalCopy`
+/// requests coalesced onto the same `CopyEngine` submission) waiting for its asynchronous
+/// [`CopyTicket`] to complete while keeping every source/destination buffer mapping and active
+/// lease pinned via `_plans`.
 ///
 /// Field drop order + [`Drop`] are load-bearing: `Drop` awaits any unconsumed `ticket` BEFORE
-/// `_plan` drops its `BufferLeaseGuard`s and `Arc<Storage>` keepalives, making it structurally
+/// `_plans` drops its `BufferLeaseGuard`s and `Arc<Storage>` keepalives, making it structurally
 /// impossible to release a segment copy lease while an asynchronous GPU DMA is still in flight.
 struct InFlightLocalCopy {
-    number: u64,
+    numbers: Vec<u64>,
     ticket: Option<platform::runtime::CopyTicket>,
-    _plan: crate::storage::pool::local_copy::ResolvedCopyPlan,
+    _plans: Vec<crate::storage::pool::local_copy::ResolvedCopyPlan>,
     ops: usize,
     bytes: u64,
+    resolve_ms: f64,
+    submit_ms: f64,
     started: Instant,
 }
 
@@ -76,7 +80,8 @@ impl Drop for InFlightLocalCopy {
             && let Err(error) = ticket.wait()
         {
             tracing::warn!(
-                number = self.number,
+                number = self.numbers.first().copied().unwrap_or(0),
+                burst = self.numbers.len(),
                 %error,
                 ops = self.ops,
                 bytes = self.bytes,
@@ -89,6 +94,15 @@ impl Drop for InFlightLocalCopy {
 enum LocalCopySubmission {
     InFlight(InFlightLocalCopy),
     Immediate { ok: bool, fallback: bool },
+}
+
+/// Outcome of resolving and submitting a burst of immediately ready `Event::LocalCopy` requests.
+struct BurstSubmission {
+    /// Requests that failed local resolution (or had no runtime) and should immediately notify
+    /// `(number, ok, fallback)`.
+    immediate: Vec<(u64, bool, bool)>,
+    /// Combined asynchronous GPU submission covering every resolved request in the burst.
+    in_flight: Option<InFlightLocalCopy>,
 }
 
 /// Submission adapter allowing [`submit_local_copy_via`] to submit both `ReadOnly` and
@@ -136,7 +150,7 @@ impl PlanSubmitter for platform::runtime::CopyEngine {
 }
 
 /// Resolves `spans` against `registry` and asynchronously submits them to `runtime.copy_engine()`
-/// at `CopyPriority::Critical`, returning an [`InFlightLocalCopy`] whose `_plan` pins every source
+/// at `CopyPriority::Critical`, returning an [`InFlightLocalCopy`] whose `_plans` pin every source
 /// and destination mapping until completion.
 fn submit_local_copy_with(
     number: u64,
@@ -158,6 +172,132 @@ fn submit_local_copy_with(
         |plan| (&plan.ops, &plan.write_alias_ops),
         |ticket| ticket,
     )
+}
+
+/// Resolves a burst of already-queued `Event::LocalCopy` requests and submits every locally
+/// resolved request in one combined `CopyEngine::submit_critical` pass so concurrent switch-window
+/// imports share GPU batches, cross-request coalescing, and completion events rather than paying
+/// per-request event creation and driver submission overhead.
+///
+/// Requests whose spans do not resolve locally are returned in `immediate` with `fallback = true`
+/// without disrupting resolvable siblings in the same burst.
+fn submit_local_copy_burst_with(
+    batch: &[(u64, Vec<storage::protocol::Span>)],
+    runtime: Option<&dyn platform::runtime::DeviceRuntime>,
+    registry: &crate::storage::pool::local_copy::DeviceBufferRegistry,
+) -> BurstSubmission {
+    let Some(runtime) = runtime else {
+        return BurstSubmission {
+            immediate: batch.iter().map(|(n, _)| (*n, false, true)).collect(),
+            in_flight: None,
+        };
+    };
+    if batch.len() == 1 {
+        let (number, spans) = &batch[0];
+        return match submit_local_copy_with(*number, Some(runtime), registry, spans) {
+            LocalCopySubmission::InFlight(entry) => BurstSubmission {
+                immediate: Vec::new(),
+                in_flight: Some(entry),
+            },
+            LocalCopySubmission::Immediate { ok, fallback } => BurstSubmission {
+                immediate: vec![(*number, ok, fallback)],
+                in_flight: None,
+            },
+        };
+    }
+
+    let t_resolve = Instant::now();
+    let mut immediate = Vec::new();
+    let mut numbers = Vec::with_capacity(batch.len());
+    let mut plans = Vec::with_capacity(batch.len());
+    let mut ops_total = 0usize;
+    let mut alias_total = 0usize;
+    let mut bytes_total = 0u64;
+
+    for (number, spans) in batch {
+        if let Some(plan) = registry.resolve_spans(spans) {
+            ops_total += plan.ops.len();
+            alias_total += plan.write_alias_ops.len();
+            bytes_total = bytes_total.saturating_add(plan.total_bytes);
+            numbers.push(*number);
+            plans.push(plan);
+        } else {
+            immediate.push((*number, false, true));
+        }
+    }
+    let resolve_ms = t_resolve.elapsed().as_secs_f64() * 1e3;
+
+    if plans.is_empty() {
+        return BurstSubmission {
+            immediate,
+            in_flight: None,
+        };
+    }
+
+    let mut combined_ops = Vec::with_capacity(ops_total);
+    let mut combined_alias_ops = Vec::with_capacity(alias_total);
+    for plan in &mut plans {
+        combined_ops.append(&mut plan.ops);
+        combined_alias_ops.append(&mut plan.write_alias_ops);
+    }
+
+    let submitter = runtime.copy_engine();
+    let started = Instant::now();
+    let mut ticket = submitter.completed();
+    let submitted: platform::Result<()> = (|| {
+        if !combined_ops.is_empty() {
+            ticket.join(submitter.submit(&combined_ops)?);
+        }
+        if !combined_alias_ops.is_empty() {
+            ticket.join(submitter.submit(&combined_alias_ops)?);
+        }
+        Ok(())
+    })();
+    let submit_ms = started.elapsed().as_secs_f64() * 1e3;
+    drop(combined_ops);
+    drop(combined_alias_ops);
+
+    match submitted {
+        Ok(()) => BurstSubmission {
+            immediate,
+            in_flight: Some(InFlightLocalCopy {
+                numbers,
+                ticket: Some(ticket),
+                _plans: plans,
+                ops: ops_total + alias_total,
+                bytes: bytes_total,
+                resolve_ms,
+                submit_ms,
+                started,
+            }),
+        },
+        Err(error) => {
+            if let Err(drain_error) = ticket.wait() {
+                tracing::warn!(
+                    number = numbers.first().copied().unwrap_or(0),
+                    burst = numbers.len(),
+                    %drain_error,
+                    ops = ops_total + alias_total,
+                    bytes = bytes_total,
+                    "in-process LocalCopy burst failed while draining partial batch on error"
+                );
+            }
+            drop(plans);
+            tracing::warn!(
+                number = numbers.first().copied().unwrap_or(0),
+                burst = numbers.len(),
+                %error,
+                ops = ops_total + alias_total,
+                bytes = bytes_total,
+                "in-process LocalCopy burst submission failed on CopyEngine"
+            );
+            immediate.extend(numbers.into_iter().map(|n| (n, false, false)));
+            BurstSubmission {
+                immediate,
+                in_flight: None,
+            }
+        }
+    }
 }
 
 fn submit_local_copy_via<S, B1, B2>(
@@ -186,12 +326,14 @@ where
     B1: platform::Access,
     B2: platform::Access,
 {
+    let t_resolve = Instant::now();
     let Some(mut plan) = registry.resolve_spans(spans) else {
         return LocalCopySubmission::Immediate {
             ok: false,
             fallback: true,
         };
     };
+    let resolve_ms = t_resolve.elapsed().as_secs_f64() * 1e3;
     let ops = plan.op_count();
     let bytes = plan.total_bytes;
     let started = Instant::now();
@@ -208,17 +350,20 @@ where
             Ok(())
         })()
     };
+    let submit_ms = started.elapsed().as_secs_f64() * 1e3;
     match submitted {
         Ok(()) => {
             // Transfer trace-lease lifetime solely to `ticket` so `CopyTicket::wait()` returns
-            // every `Lease` before `_plan` drops its `BufferLeaseGuard`s to unblock VMM unmap.
+            // every `Lease` before `_plans` drops its `BufferLeaseGuard`s to unblock VMM unmap.
             plan.release_submitted_ops();
             LocalCopySubmission::InFlight(InFlightLocalCopy {
-                number,
+                numbers: vec![number],
                 ticket: Some(into_copy_ticket(ticket)),
-                _plan: plan,
+                _plans: vec![plan],
                 ops,
                 bytes,
+                resolve_ms,
+                submit_ms,
                 started,
             })
         }
@@ -254,15 +399,20 @@ where
 /// Waits for `entry.ticket` to finish on the device copy stream, drops its buffer leases and
 /// keepalives, and emits the completion log.
 fn finish_local_copy(mut entry: InFlightLocalCopy) -> (bool, bool) {
-    let number = entry.number;
+    let number = entry.numbers.first().copied().unwrap_or(0);
+    let burst = entry.numbers.len();
     let ops = entry.ops;
     let bytes = entry.bytes;
+    let resolve_ms = entry.resolve_ms;
+    let submit_ms = entry.submit_ms;
     let started = entry.started;
+    let t_wait = Instant::now();
     let result = entry
         .ticket
         .take()
         .map_or(Ok(()), platform::runtime::CopyTicket::wait);
-    // Drop `entry` (releasing `_plan`'s `BufferLeaseGuard`s and `Arc<Storage>` keepalives) ONLY
+    let wait_ms = t_wait.elapsed().as_secs_f64() * 1e3;
+    // Drop `entry` (releasing `_plans`'s `BufferLeaseGuard`s and `Arc<Storage>` keepalives) ONLY
     // AFTER `ticket.wait()` has completed on the device stream.
     drop(entry);
     let elapsed_ms = started.elapsed().as_secs_f64() * 1e3;
@@ -270,8 +420,12 @@ fn finish_local_copy(mut entry: InFlightLocalCopy) -> (bool, bool) {
         Ok(()) => {
             tracing::info!(
                 number,
+                burst,
                 ops,
                 bytes,
+                resolve_ms,
+                submit_ms,
+                wait_ms,
                 elapsed_ms,
                 "completed in-process LocalCopy via CopyEngine"
             );
@@ -280,9 +434,13 @@ fn finish_local_copy(mut entry: InFlightLocalCopy) -> (bool, bool) {
         Err(error) => {
             tracing::warn!(
                 number,
+                burst,
                 %error,
                 ops,
                 bytes,
+                resolve_ms,
+                submit_ms,
+                wait_ms,
                 elapsed_ms,
                 "in-process LocalCopy failed on CopyEngine"
             );
@@ -310,10 +468,11 @@ pub(crate) fn execute_local_copy_with(
     }
 }
 
-/// Runs the two-stage asynchronous `LocalCopy` pipeline: the calling thread continuously submits
-/// arriving `Event::LocalCopy` requests onto `CopyEngine` without waiting on prior GPU events,
-/// while a scoped completion thread blocks on each `CopyTicket` in FIFO stream order, releases its
-/// buffer keepalives, and reports completion via `on_done`.
+/// Runs the two-stage asynchronous `LocalCopy` pipeline: the calling thread drains all immediately
+/// ready `Event::LocalCopy` requests from `rx` into one coalesced burst and submits them onto
+/// `CopyEngine` without waiting on prior GPU events, while a scoped completion thread blocks on
+/// each `CopyTicket` in FIFO stream order, releases its buffer keepalives, and reports completion
+/// for every request in the burst via `on_done`.
 pub(super) fn run_local_copy_pipeline<R, F>(
     rx: crossbeam_channel::Receiver<(u64, Vec<storage::protocol::Span>)>,
     mut runtime: R,
@@ -333,30 +492,40 @@ pub(super) fn run_local_copy_pipeline<R, F>(
             .name("head-local-copy-wait".into())
             .spawn_scoped(scope, move || {
                 let _ctx = wait_ctx.enter();
-                for entry in wait_rx {
-                    let number = entry.number;
+                for mut entry in wait_rx {
+                    let numbers = std::mem::take(&mut entry.numbers);
                     let (ok, fallback) = finish_local_copy(entry);
-                    on_done_ref(number, ok, fallback);
+                    for number in numbers {
+                        on_done_ref(number, ok, fallback);
+                    }
                 }
             });
 
         match waiter {
             Ok(_) => {
-                for (number, spans) in rx {
-                    let rt = runtime();
-                    match submit_local_copy_with(number, rt.as_deref(), registry, &spans) {
-                        LocalCopySubmission::InFlight(entry) => {
-                            if let Err(send_err) = wait_tx.send(entry) {
-                                let entry = send_err.into_inner();
-                                let number = entry.number;
-                                let (ok, fallback) = finish_local_copy(entry);
-                                on_done_ref(number, ok, fallback);
-                                break;
-                            }
+                while let Ok(first) = rx.recv() {
+                    let mut burst = vec![first];
+                    while burst.len() < MAX_INFLIGHT_LOCAL_COPIES {
+                        match rx.try_recv() {
+                            Ok(next) => burst.push(next),
+                            Err(_) => break,
                         }
-                        LocalCopySubmission::Immediate { ok, fallback } => {
+                    }
+                    let rt = runtime();
+                    let submitted = submit_local_copy_burst_with(&burst, rt.as_deref(), registry);
+                    for (number, ok, fallback) in submitted.immediate {
+                        on_done_ref(number, ok, fallback);
+                    }
+                    if let Some(entry) = submitted.in_flight
+                        && let Err(send_err) = wait_tx.send(entry)
+                    {
+                        let mut entry = send_err.into_inner();
+                        let numbers = std::mem::take(&mut entry.numbers);
+                        let (ok, fallback) = finish_local_copy(entry);
+                        for number in numbers {
                             on_done_ref(number, ok, fallback);
                         }
+                        break;
                     }
                 }
                 drop(wait_tx);
@@ -909,5 +1078,115 @@ mod tests {
         r_src
             .unregister_and_drain(None)
             .expect("source buffer drains cleanly after partial submission failure");
+    }
+
+    #[test]
+    fn burst_pipeline_coalesces_ready_requests_and_isolates_unresolvable_fallback() {
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let rt = Arc::new(
+                MockRuntime::open(
+                    background,
+                    DeviceKind::Cpu,
+                    &RuntimeConfig {
+                        devices: vec![DeviceId(0), DeviceId(1)],
+                        slab_bytes: None,
+                        preallocate_bytes: Vec::new(),
+                    },
+                )
+                .expect("open MockRuntime"),
+            );
+
+            let registry = Arc::new(DeviceBufferRegistry::new());
+            let gpu0 = [0xA1u8; 16];
+            let gpu1 = [0xA2u8; 16];
+            let k_src = Key([0xE1u8; 32]);
+            let k_dst = Key([0xE2u8; 32]);
+            let k_missing = Key([0xE3u8; 32]);
+
+            let src_owner: Arc<dyn std::any::Any + Send + Sync> = Arc::new(11u64);
+            let dst_owner: Arc<dyn std::any::Any + Send + Sync> = Arc::new(12u64);
+            let _r_src = registry.register(
+                k_src,
+                LiveDeviceBuffer::new_weak(
+                    DeviceId(0),
+                    gpu0,
+                    0x1000_0000,
+                    None,
+                    4096,
+                    Arc::downgrade(&src_owner),
+                ),
+            );
+            let _r_dst = registry.register(
+                k_dst,
+                LiveDeviceBuffer::new_weak(
+                    DeviceId(1),
+                    gpu1,
+                    0x2000_0000,
+                    Some(0x3000_0000),
+                    4096,
+                    Arc::downgrade(&dst_owner),
+                ),
+            );
+
+            let span_ok = |off: u64| Span {
+                source: Region::Tensor {
+                    key: k_src,
+                    at: Some(Location::Device { gpu: gpu0 }),
+                },
+                source_offset: off,
+                destination: Region::Tensor {
+                    key: k_dst,
+                    at: Some(Location::Device { gpu: gpu1 }),
+                },
+                destination_offset: off,
+                bytes: 256,
+                rows: 0,
+                source_pitch: 0,
+                destination_pitch: 0,
+            };
+            let span_missing = Span {
+                source: Region::Tensor {
+                    key: k_missing,
+                    at: Some(Location::Device { gpu: gpu0 }),
+                },
+                source_offset: 0,
+                destination: Region::Tensor {
+                    key: k_dst,
+                    at: Some(Location::Device { gpu: gpu1 }),
+                },
+                destination_offset: 0,
+                bytes: 256,
+                rows: 0,
+                source_pitch: 0,
+                destination_pitch: 0,
+            };
+
+            let (tx, rx) = crossbeam_channel::unbounded();
+            // Pre-fill 3 queued requests before starting the pipeline so all 3 coalesce into one
+            // burst: #10 and #12 resolve cleanly (adjacent spans), while #11 falls back.
+            tx.send((10, vec![span_ok(0)])).unwrap();
+            tx.send((11, vec![span_missing])).unwrap();
+            tx.send((12, vec![span_ok(256)])).unwrap();
+            drop(tx);
+
+            let completions = Arc::new(Mutex::new(Vec::new()));
+            let completions_out = Arc::clone(&completions);
+            let rt_clone: Arc<dyn DeviceRuntime> = rt;
+            run_local_copy_pipeline(
+                rx,
+                move || Some(Arc::clone(&rt_clone)),
+                &registry,
+                move |number, ok, fallback| {
+                    completions_out.lock().unwrap().push((number, ok, fallback));
+                },
+            );
+
+            let mut results = completions.lock().unwrap().clone();
+            results.sort_by_key(|(n, _, _)| *n);
+            assert_eq!(
+                results,
+                vec![(10, true, false), (11, false, true), (12, true, false)]
+            );
+        });
     }
 }
