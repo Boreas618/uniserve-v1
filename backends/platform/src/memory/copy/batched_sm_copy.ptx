@@ -150,3 +150,185 @@ BYTE_LOOP:
 DONE:
     ret;
 }
+
+// Stream-ordered batched 2D/3D pitched device-to-device SM copy kernel (intra-GPU
+// and peer-accessible NVLink P2P).
+//
+// Each descriptor in `param_descs` is 72 bytes (8-byte aligned):
+//   offset  0: u64 dst              (destination device address)
+//   offset  8: u64 src              (source device address)
+//   offset 16: u64 width            (bytes per row)
+//   offset 24: u64 height           (rows per layer)
+//   offset 32: u64 depth            (layers)
+//   offset 40: u64 src_pitch        (bytes between rows in src)
+//   offset 48: u64 dst_pitch        (bytes between rows in dst)
+//   offset 56: u64 src_layer_stride (bytes between layers in src)
+//   offset 64: u64 dst_layer_stride (bytes between layers in dst)
+//
+// Grid: [param_count * param_blocks_per_desc, 1, 1], Block: [256, 1, 1].
+// Fast path: 16-byte vectorized streaming ld.global.cs.v4.u32 / st.global.cs.v4.u32
+// whenever dst, src, width, and all active pitches/layer strides are 16-byte aligned;
+// falls back to an exact byte-wise loop otherwise.
+.visible .entry batched_sm_copy_pitched(
+    .param .u64 param_descs,
+    .param .u32 param_count,
+    .param .u32 param_blocks_per_desc
+)
+{
+    .shared .align 8 .b64 s_pdesc[9];
+    .reg .pred %p<8>;
+    .reg .b32  %r<16>;
+    .reg .b64  %rd<28>;
+
+    mov.u32        %r0, %ctaid.x;
+    ld.param.u32   %r1, [param_blocks_per_desc];
+    setp.eq.u32    %p0, %r1, 0;
+    @%p0 bra       P_DONE;
+
+    div.u32        %r2, %r0, %r1;       // desc_idx (CTA-uniform)
+    rem.u32        %r3, %r0, %r1;       // sub_block (CTA-uniform)
+    ld.param.u32   %r4, [param_count];
+    setp.ge.u32    %p0, %r2, %r4;
+    @%p0 bra       P_DONE;
+
+    mov.u32        %r6, %tid.x;
+    setp.ne.u32    %p1, %r6, 0;
+    @%p1 bra       P_SYNC_DESC;
+
+    ld.param.u64   %rd0, [param_descs];
+    mul.wide.u32   %rd1, %r2, 72;
+    add.u64        %rd2, %rd0, %rd1;
+
+    ld.global.u64  %rd3,  [%rd2];       // dst
+    ld.global.u64  %rd4,  [%rd2+8];     // src
+    ld.global.u64  %rd5,  [%rd2+16];    // width
+    ld.global.u64  %rd6,  [%rd2+24];    // height
+    ld.global.u64  %rd7,  [%rd2+32];    // depth
+    ld.global.u64  %rd8,  [%rd2+40];    // src_pitch
+    ld.global.u64  %rd9,  [%rd2+48];    // dst_pitch
+    ld.global.u64  %rd10, [%rd2+56];    // src_layer_stride
+    ld.global.u64  %rd11, [%rd2+64];    // dst_layer_stride
+    st.shared.u64  [s_pdesc],    %rd3;
+    st.shared.u64  [s_pdesc+8],  %rd4;
+    st.shared.u64  [s_pdesc+16], %rd5;
+    st.shared.u64  [s_pdesc+24], %rd6;
+    st.shared.u64  [s_pdesc+32], %rd7;
+    st.shared.u64  [s_pdesc+40], %rd8;
+    st.shared.u64  [s_pdesc+48], %rd9;
+    st.shared.u64  [s_pdesc+56], %rd10;
+    st.shared.u64  [s_pdesc+64], %rd11;
+
+P_SYNC_DESC:
+    bar.sync       0;
+    ld.shared.u64  %rd3,  [s_pdesc];    // dst
+    ld.shared.u64  %rd4,  [s_pdesc+8];  // src
+    ld.shared.u64  %rd5,  [s_pdesc+16]; // width
+    ld.shared.u64  %rd6,  [s_pdesc+24]; // height
+    ld.shared.u64  %rd7,  [s_pdesc+32]; // depth
+    ld.shared.u64  %rd8,  [s_pdesc+40]; // src_pitch
+    ld.shared.u64  %rd9,  [s_pdesc+48]; // dst_pitch
+    ld.shared.u64  %rd10, [s_pdesc+56]; // src_layer_stride
+    ld.shared.u64  %rd11, [s_pdesc+64]; // dst_layer_stride
+
+    setp.eq.u64    %p1, %rd5, 0;
+    @%p1 bra       P_DONE;
+    setp.eq.u64    %p1, %rd6, 0;
+    @%p1 bra       P_DONE;
+    setp.eq.u64    %p1, %rd7, 0;
+    @%p1 bra       P_DONE;
+
+    mov.u32        %r5, %ntid.x;
+    mad.lo.u32     %r7, %r3, %r5, %r6;  // idx = sub_block * blockDim.x + tid.x
+    mul.lo.u32     %r8, %r1, %r5;       // stride = blocks_per_desc * blockDim.x
+    cvt.u64.u32    %rd12, %r7;          // idx (u64)
+    cvt.u64.u32    %rd13, %r8;          // stride (u64)
+
+    // Check 16-byte alignment across pointers, row width, and pitches/layer strides.
+    or.b64         %rd14, %rd3, %rd4;
+    or.b64         %rd14, %rd14, %rd5;
+    or.b64         %rd14, %rd14, %rd8;
+    or.b64         %rd14, %rd14, %rd9;
+    or.b64         %rd14, %rd14, %rd10;
+    or.b64         %rd14, %rd14, %rd11;
+    and.b64        %rd15, %rd14, 15;
+    setp.ne.u64    %p2, %rd15, 0;
+    @%p2 bra       P_BYTE_FALLBACK;
+
+    shr.u64        %rd16, %rd5, 4;      // row_vecs = width / 16
+    mul.lo.u64     %rd17, %rd6, %rd7;   // total_rows = height * depth
+    mul.lo.u64     %rd18, %rd16, %rd17; // total_vecs = row_vecs * total_rows
+    mov.u64        %rd19, %rd12;        // i = idx
+    setp.eq.u64    %p4, %rd7, 1;        // depth == 1 fast path (skip layer div)
+
+P_VEC_LOOP:
+    setp.ge.u64    %p3, %rd19, %rd18;
+    @%p3 bra       P_DONE;
+    div.u64        %rd20, %rd19, %rd16; // linear_row = i / row_vecs
+    mul.lo.u64     %rd21, %rd20, %rd16;
+    sub.u64        %rd21, %rd19, %rd21; // col_vec = i - linear_row * row_vecs
+    shl.b64        %rd22, %rd21, 4;     // byte_col = col_vec * 16
+    @%p4 bra       P_VEC_D1;
+
+    div.u64        %rd23, %rd20, %rd6;  // layer = linear_row / height
+    mul.lo.u64     %rd24, %rd23, %rd6;
+    sub.u64        %rd24, %rd20, %rd24; // row = linear_row - layer * height
+    mad.lo.u64     %rd25, %rd23, %rd10, %rd4;  // src + layer * src_layer_stride
+    mad.lo.u64     %rd25, %rd24, %rd8,  %rd25; // + row * src_pitch
+    add.u64        %rd25, %rd25, %rd22;        // + byte_col
+    mad.lo.u64     %rd26, %rd23, %rd11, %rd3;  // dst + layer * dst_layer_stride
+    mad.lo.u64     %rd26, %rd24, %rd9,  %rd26; // + row * dst_pitch
+    add.u64        %rd26, %rd26, %rd22;        // + byte_col
+    bra            P_VEC_COPY;
+
+P_VEC_D1:
+    mad.lo.u64     %rd25, %rd20, %rd8, %rd4;   // src + row * src_pitch
+    add.u64        %rd25, %rd25, %rd22;        // + byte_col
+    mad.lo.u64     %rd26, %rd20, %rd9, %rd3;   // dst + row * dst_pitch
+    add.u64        %rd26, %rd26, %rd22;        // + byte_col
+
+P_VEC_COPY:
+    ld.global.cs.v4.u32 {%r9, %r10, %r11, %r12}, [%rd25];
+    st.global.cs.v4.u32 [%rd26], {%r9, %r10, %r11, %r12};
+    add.u64        %rd19, %rd19, %rd13;
+    bra            P_VEC_LOOP;
+
+P_BYTE_FALLBACK:
+    mul.lo.u64     %rd17, %rd6, %rd7;   // total_rows = height * depth
+    mul.lo.u64     %rd18, %rd5, %rd17;  // total_bytes = width * total_rows
+    mov.u64        %rd19, %rd12;        // i = idx
+    setp.eq.u64    %p4, %rd7, 1;
+
+P_BYTE_LOOP:
+    setp.ge.u64    %p5, %rd19, %rd18;
+    @%p5 bra       P_DONE;
+    div.u64        %rd20, %rd19, %rd5;  // linear_row = i / width
+    mul.lo.u64     %rd21, %rd20, %rd5;
+    sub.u64        %rd22, %rd19, %rd21; // byte_col = i - linear_row * width
+    @%p4 bra       P_BYTE_D1;
+
+    div.u64        %rd23, %rd20, %rd6;  // layer
+    mul.lo.u64     %rd24, %rd23, %rd6;
+    sub.u64        %rd24, %rd20, %rd24; // row
+    mad.lo.u64     %rd25, %rd23, %rd10, %rd4;
+    mad.lo.u64     %rd25, %rd24, %rd8,  %rd25;
+    add.u64        %rd25, %rd25, %rd22;
+    mad.lo.u64     %rd26, %rd23, %rd11, %rd3;
+    mad.lo.u64     %rd26, %rd24, %rd9,  %rd26;
+    add.u64        %rd26, %rd26, %rd22;
+    bra            P_BYTE_COPY;
+
+P_BYTE_D1:
+    mad.lo.u64     %rd25, %rd20, %rd8, %rd4;
+    add.u64        %rd25, %rd25, %rd22;
+    mad.lo.u64     %rd26, %rd20, %rd9, %rd3;
+    add.u64        %rd26, %rd26, %rd22;
+
+P_BYTE_COPY:
+    ld.global.u8   %r9, [%rd25];
+    st.global.u8   [%rd26], %r9;
+    add.u64        %rd19, %rd19, %rd13;
+    bra            P_BYTE_LOOP;
+
+P_DONE:
+    ret;
+}

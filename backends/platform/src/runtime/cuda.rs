@@ -14,7 +14,7 @@ use super::{
 };
 use crate::Background;
 use crate::driver::driver;
-use crate::memory::copy::{CopyBatch, PitchedBatch};
+use crate::memory::copy::{CopyBatch, PitchedBatch, SmCopier, SmCopyBatch};
 use crate::memory::lease::{Access, Event, HeldLease};
 use crate::sys::cuda as sys;
 use crate::{
@@ -118,15 +118,38 @@ pub(super) struct CudaCopyBackend {
     contexts: Arc<Mutex<BTreeMap<DeviceId, PrimaryContext>>>,
     streams: Mutex<BTreeMap<DeviceId, DeviceCopyStreams>>,
     peer_caps: Mutex<BTreeMap<(DeviceId, DeviceId), bool>>,
+    sm_copiers: Mutex<BTreeMap<DeviceId, Arc<Mutex<SmCopier>>>>,
 }
 
 impl CudaCopyBackend {
-    pub(super) fn new(contexts: Arc<Mutex<BTreeMap<DeviceId, PrimaryContext>>>) -> Self {
+    pub(super) fn new(
+        contexts: Arc<Mutex<BTreeMap<DeviceId, PrimaryContext>>>,
+        sm_copiers: BTreeMap<DeviceId, Arc<Mutex<SmCopier>>>,
+    ) -> Self {
         Self {
             contexts,
             streams: Mutex::new(BTreeMap::new()),
             peer_caps: Mutex::new(BTreeMap::new()),
+            sm_copiers: Mutex::new(sm_copiers),
         }
+    }
+
+    /// Ensures a per-device [`SmCopier`] exists for `device` when a background capability is
+    /// available (used by `CudaRuntime::open_deferred` on its first background submission so
+    /// subsequent critical switchover bursts launch SM copy kernels with zero VRAM allocation).
+    fn ensure_sm_copier(&self, background: &Background, device: DeviceId) {
+        if lock(&self.sm_copiers).contains_key(&device) {
+            return;
+        }
+        if let Ok(copier) = SmCopier::new(background, device) {
+            lock(&self.sm_copiers)
+                .entry(device)
+                .or_insert_with(|| Arc::new(Mutex::new(copier)));
+        }
+    }
+
+    fn sm_copier_for(&self, device: DeviceId) -> Option<Arc<Mutex<SmCopier>>> {
+        lock(&self.sm_copiers).get(&device).cloned()
     }
 
     fn can_access_peer_cached(&self, dst_device: DeviceId, src_device: DeviceId) -> Result<bool> {
@@ -184,6 +207,7 @@ impl CudaCopyBackend {
 
     pub(super) fn clear(&self) {
         lock(&self.streams).clear();
+        lock(&self.sm_copiers).clear();
     }
 
     /// Submits one destination device's chunk of [`Pitched`] copies on `stream`, returning every
@@ -194,11 +218,11 @@ impl CudaCopyBackend {
     fn submit_device_ops<A: Access>(
         &self,
         drv: &crate::driver::Driver,
-        target: (DeviceId, &Stream, &PrimaryContext),
+        target: (DeviceId, &Stream, &PrimaryContext, Option<&Mutex<SmCopier>>),
         device_ops: Vec<(DeviceId, Pitched<A>)>,
         options: (u32, bool, Option<&Background>),
     ) -> (Vec<HeldLease>, Result<Point>) {
-        let (dst_device, stream, dst_ctx) = target;
+        let (dst_device, stream, dst_ctx, sm_copier) = target;
         let (batch_flags, trace_issue, background) = options;
         let mut held = Vec::with_capacity(device_ops.len() * 2);
         let res = (|| {
@@ -209,6 +233,8 @@ impl CudaCopyBackend {
             let mut peer_batchable: BTreeMap<DeviceId, bool> = BTreeMap::new();
             let mut src_contexts: BTreeMap<DeviceId, PrimaryContext> = BTreeMap::new();
 
+            let use_sm = background.is_none() && sm_copier.is_some();
+            let mut sm_linear = SmCopyBatch::new();
             let mut batched_linear = CopyBatch::new();
             let mut batched_strided: PitchedBatch<A> = PitchedBatch::new();
             let mut peer_linear: Vec<(DeviceId, Pitched<A>)> = Vec::new();
@@ -242,7 +268,11 @@ impl CudaCopyBackend {
                         } else {
                             op.source.slice(0, bytes)?
                         };
-                        batched_linear.push(dst_lease, src_lease)?;
+                        if use_sm {
+                            sm_linear.push(dst_lease, src_lease)?;
+                        } else {
+                            batched_linear.push(dst_lease, src_lease)?;
+                        }
                     } else {
                         batched_strided.push(op)?;
                     }
@@ -260,18 +290,34 @@ impl CudaCopyBackend {
                 }
             }
 
-            // Same-device and peer-accessible cross-device 1D copies via `CopyBatch`
-            // (`cuMemcpyBatchAsync_v2`, coalesced and chunked by `COPY_BATCH_CAPACITY`).
-            if !batched_linear.is_empty() {
-                let mut rec = batched_linear.submit_with(stream, batch_flags, background)?;
-                held.extend(rec.take_leases());
-            }
+            if use_sm {
+                if let Some(copier_mutex) = sm_copier
+                    && (!sm_linear.is_empty() || !batched_strided.is_empty())
+                {
+                    let mut copier = lock(copier_mutex);
+                    if !sm_linear.is_empty() {
+                        let mut rec = copier.submit(&sm_linear, stream)?;
+                        held.extend(rec.take_leases());
+                    }
+                    if !batched_strided.is_empty() {
+                        let mut rec = copier.submit_pitched(batched_strided.copies(), stream)?;
+                        held.extend(rec.take_leases());
+                    }
+                }
+            } else {
+                // Same-device and peer-accessible cross-device 1D copies via `CopyBatch`
+                // (`cuMemcpyBatchAsync_v2`, coalesced and chunked by `COPY_BATCH_CAPACITY`).
+                if !batched_linear.is_empty() {
+                    let mut rec = batched_linear.submit_with(stream, batch_flags, background)?;
+                    held.extend(rec.take_leases());
+                }
 
-            // Same-device and peer-accessible cross-device 2D/3D strided copies via `PitchedBatch`
-            // (`cuMemcpy3DBatchAsync_v2`, chunked by `COPY_BATCH_CAPACITY`).
-            if !batched_strided.is_empty() {
-                let mut rec = batched_strided.submit_with(stream, batch_flags, background)?;
-                held.extend(rec.take_leases());
+                // Same-device and peer-accessible cross-device 2D/3D strided copies via
+                // `PitchedBatch` (`cuMemcpy3DBatchAsync_v2`, chunked by `COPY_BATCH_CAPACITY`).
+                if !batched_strided.is_empty() {
+                    let mut rec = batched_strided.submit_with(stream, batch_flags, background)?;
+                    held.extend(rec.take_leases());
+                }
             }
 
             if !peer_linear.is_empty() || !peer_strided.is_empty() {
@@ -406,14 +452,22 @@ impl CudaCopyBackend {
         };
         let trace_issue = crate::trace::wants("issue");
 
-        // Pre-resolve every destination stream and context and register all streams with `drain`
-        // before spawning or submitting any DMA.
+        // Pre-resolve every destination stream, context, and optional per-device `SmCopier` and
+        // register all streams with `drain` before spawning or submitting any DMA.
         let mut prepared = Vec::with_capacity(by_dst.len());
         for (dst_device, device_ops) in by_dst {
             let stream = self.stream_for(dst_device, priority)?;
             let dst_ctx = self.context_for(dst_device)?;
+            if let Some(bg) = background {
+                self.ensure_sm_copier(bg, dst_device);
+            }
+            let sm_copier = if background.is_none() {
+                self.sm_copier_for(dst_device)
+            } else {
+                None
+            };
             drain.track(&stream);
-            prepared.push((dst_device, stream, dst_ctx, device_ops));
+            prepared.push((dst_device, stream, dst_ctx, sm_copier, device_ops));
         }
 
         let outcomes: Vec<(Vec<HeldLease>, Result<Point>)> =
@@ -424,11 +478,11 @@ impl CudaCopyBackend {
                 };
                 std::thread::scope(|scope| {
                     let handles: Vec<_> = iter
-                        .map(|(dst_device, stream, dst_ctx, device_ops)| {
+                        .map(|(dst_device, stream, dst_ctx, sm_copier, device_ops)| {
                             scope.spawn(move || {
                                 self.submit_device_ops(
                                     drv,
-                                    (dst_device, &stream, &dst_ctx),
+                                    (dst_device, &stream, &dst_ctx, sm_copier.as_deref()),
                                     device_ops,
                                     (batch_flags, trace_issue, None),
                                 )
@@ -437,8 +491,8 @@ impl CudaCopyBackend {
                         .collect();
                     let first_outcome = self.submit_device_ops(
                         drv,
-                        (first.0, &first.1, &first.2),
-                        first.3,
+                        (first.0, &first.1, &first.2, first.3.as_deref()),
+                        first.4,
                         (batch_flags, trace_issue, None),
                     );
                     let mut all = Vec::with_capacity(1 + handles.len());
@@ -459,10 +513,10 @@ impl CudaCopyBackend {
             } else {
                 prepared
                     .into_iter()
-                    .map(|(dst_device, stream, dst_ctx, device_ops)| {
+                    .map(|(dst_device, stream, dst_ctx, sm_copier, device_ops)| {
                         self.submit_device_ops(
                             drv,
-                            (dst_device, &stream, &dst_ctx),
+                            (dst_device, &stream, &dst_ctx, sm_copier.as_deref()),
                             device_ops,
                             (batch_flags, trace_issue, background),
                         )
@@ -655,7 +709,13 @@ impl CudaRuntime {
             slabs.preallocate(background, device, target_bytes)?;
         }
 
-        let copies = CopyEngine::cuda(Arc::clone(&contexts));
+        let mut sm_copiers = BTreeMap::new();
+        for &device in &devices {
+            let copier = SmCopier::new(background, device)?;
+            sm_copiers.insert(device, Arc::new(Mutex::new(copier)));
+        }
+
+        let copies = CopyEngine::cuda(Arc::clone(&contexts), sm_copiers);
 
         Ok(Self {
             devices,
@@ -679,7 +739,7 @@ impl CudaRuntime {
         let devices = normalize_cuda_devices(&config.devices)?;
         let contexts = Arc::new(Mutex::new(BTreeMap::new()));
         let slabs = SlabPool::cuda(config.slab_bytes);
-        let copies = CopyEngine::cuda(Arc::clone(&contexts));
+        let copies = CopyEngine::cuda(Arc::clone(&contexts), BTreeMap::new());
         Ok(Self {
             devices,
             contexts,

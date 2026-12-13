@@ -495,8 +495,13 @@ pub struct CopyEngine {
 }
 
 impl CopyEngine {
-    pub(crate) fn cuda(contexts: Arc<Mutex<BTreeMap<DeviceId, PrimaryContext>>>) -> Self {
-        Self::new(CopyBackend::Cuda(cuda::CudaCopyBackend::new(contexts)))
+    pub(crate) fn cuda(
+        contexts: Arc<Mutex<BTreeMap<DeviceId, PrimaryContext>>>,
+        sm_copiers: BTreeMap<DeviceId, Arc<Mutex<crate::memory::copy::SmCopier>>>,
+    ) -> Self {
+        Self::new(CopyBackend::Cuda(cuda::CudaCopyBackend::new(
+            contexts, sm_copiers,
+        )))
     }
 
     pub(crate) fn simulated(record_ops: bool) -> Self {
