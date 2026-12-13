@@ -121,7 +121,8 @@ impl BufferPool {
                 forall|g2: int, d2: int|
                     0 <= g2 < gi && 0 <= d2 < (#[trigger] self.workload.groups.vals_spec()[g2]).deferred@.len()
                     ==> match (#[trigger] self.workload.groups.vals_spec()[g2].deferred@[d2]).1 {
-                        Deferred::Commit { queue: of, owner: other, class: kind, at: position, .. } =>
+                        Deferred::Commit { queue: of, owner: other, class: kind, at: position, .. }
+                        | Deferred::Seal { queue: of, owner: other, class: kind, at: position, .. } =>
                             !(of.0 == queue.0 && other.0 == owner.0 && kind == class && position == at),
                         _ => true,
                     },
@@ -146,13 +147,21 @@ impl BufferPool {
                     0 <= di <= deferred@.len(),
                     forall|d2: int|
                         0 <= d2 < di ==> match (#[trigger] deferred@[d2]).1 {
-                            Deferred::Commit { queue: of, owner: other, class: kind, at: position, .. } =>
+                            Deferred::Commit { queue: of, owner: other, class: kind, at: position, .. }
+                            | Deferred::Seal { queue: of, owner: other, class: kind, at: position, .. } =>
                                 !(of.0 == queue.0 && other.0 == owner.0 && kind == class && position == at),
                             _ => true,
                         },
                 decreases deferred@.len() - di,
             {
                 if let Deferred::Commit {
+                    queue: of,
+                    owner: other,
+                    class: kind,
+                    at: position,
+                    ..
+                }
+                | Deferred::Seal {
                     queue: of,
                     owner: other,
                     class: kind,
@@ -196,7 +205,8 @@ impl BufferPool {
                     f_deferred_pair_commit_refs(bid)(#[trigger] def[d2]) == 0
                 by {
                     match def[d2].1 {
-                        Deferred::Commit { queue: of, owner: other, class: kind, at: position, block: db, .. } => {
+                        Deferred::Commit { queue: of, owner: other, class: kind, at: position, block: db, .. }
+                        | Deferred::Seal { queue: of, owner: other, class: kind, at: position, block: db, .. } => {
                             if db == bid {
                                 assert(deferred_item_wf(
                                     self.workload.owners.vals_spec(),
@@ -449,6 +459,23 @@ impl BufferPool {
                                 tokens,
                                 rest: after,
                             },
+                            Deferred::Seal {
+                                queue,
+                                request,
+                                owner,
+                                class,
+                                at,
+                                block,
+                                ..
+                            } => Deferred::Seal {
+                                queue,
+                                request,
+                                owner,
+                                class,
+                                at,
+                                block,
+                                rest: after,
+                            },
                             Deferred::Lend {
                                 queue,
                                 request,
@@ -616,6 +643,9 @@ impl BufferPool {
                                 match orig_work {
                                     Deferred::Commit { .. } => {
                                         assert(ins_work is Commit);
+                                    }
+                                    Deferred::Seal { .. } => {
+                                        assert(ins_work is Seal);
                                     }
                                     _ => {}
                                 }
@@ -1749,6 +1779,7 @@ impl BufferPool {
                     }
                     let rest: Stamps = match &work {
                         Deferred::Commit { rest, .. }
+                        | Deferred::Seal { rest, .. }
                         | Deferred::Lend { rest, .. }
                         | Deferred::Finish { rest, .. }
                         | Deferred::Replicate { rest, .. } => crate::collections::copy_vec(rest),
@@ -1836,7 +1867,8 @@ impl BufferPool {
                                 dk,
                             ));
                             match dk {
-                                Deferred::Commit { block: bk, .. } => {
+                                Deferred::Commit { block: bk, .. }
+                                | Deferred::Seal { block: bk, .. } => {
                                     lemma_seq_sum_at(due.view(), k, f_due_pair_commit_refs(bk));
                                     assert(held_at(self._ghost_commit@, bk) >= 1);
                                 }
@@ -1976,6 +2008,19 @@ impl BufferPool {
                 }
                 None
             }
+            Deferred::Seal {
+                queue,
+                request,
+                block,
+                ..
+            } => {
+                let completion = self.seal_block(block);
+                self.complete(queue, request, completion);
+                proof {
+                    super::lemma_reclaim_frame_preserves(*old(self), *self);
+                }
+                None
+            }
             Deferred::Finish {
                 queue,
                 request,
@@ -2037,6 +2082,67 @@ impl BufferPool {
                 self.cross(clean)
             }
         }
+    }
+
+    /// A seal takes effect: the private block's bytes are final (`Block::committed = true`) without
+    /// publishing a shared prefix-cache entry, so handover (`Owners`, `Follow`, `Take`) can copy or
+    /// adopt it while the prefix cache stays untouched.
+    /// Consumes the seal's 1 reference to `block` from `ghost_held` and 1 token from `ghost_commit`.
+    #[verifier::spinoff_prover]
+    fn seal_block(&mut self, block: BlockId) -> Completion
+        requires
+            old(self).inv(),
+            held_at(old(self)._ghost_held@, block) >= 1,
+            held_at(old(self)._ghost_commit@, block) >= 1,
+            (block as int) < old(self).store.blocks@.len(),
+            old(self).store.blocks@[block as int].is_some(),
+            old(self).store.blocks@[block as int].unwrap().valid.nonempty_spec(),
+            old(self).store.blocks@[block as int].unwrap().has_storage_spec(),
+        ensures
+            final(self).inv(),
+            held_eq(final(self)._ghost_held@, held_dec(old(self)._ghost_held@, block, 1)),
+            held_eq(final(self)._ghost_commit@, held_dec(old(self)._ghost_commit@, block, 1)),
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            keeps_pending_commits(*old(self), *final(self)),
+            keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
+            super::reclaim_frame(*old(self), *final(self)),
+    {
+        self.disown_block(block);
+        proof {
+            let ghost pre_gc = self._ghost_commit@;
+            assert(block_roles_ok_fields(
+                self.store.cache.vals_spec(),
+                self.workload.owners.vals_spec(),
+                self.workload.groups.vals_spec(),
+                self.store.holds.vals_spec(),
+                self.workload.copies.vals_spec(),
+                self.handoffs.imported_sources.vals_spec(),
+                self._ghost_held@,
+                self._ghost_priv@,
+                pre_gc,
+                block,
+            ));
+            self._ghost_commit = Ghost(held_dec(pre_gc, block, 1));
+            lemma_roles_ok_drop_ghost_commit(
+                self.store.cache.vals_spec(),
+                self.workload.owners.vals_spec(),
+                self.workload.groups.vals_spec(),
+                self.store.holds.vals_spec(),
+                self.workload.copies.vals_spec(),
+                self.handoffs.imported_sources.vals_spec(),
+                self._ghost_held@,
+                self._ghost_priv@,
+                pre_gc,
+                block,
+            );
+        }
+        self.set_block_committed(block);
+        self.reclaim(block);
+        Completion::Done
     }
 
     /// A commit takes effect: the private block becomes shared under its key.
@@ -2191,6 +2297,7 @@ impl BufferPool {
         }
         self.share_commit_swap((client, owner), (class, at), block, cidx, maker, match_oidx);
         self.set_block_cached(block, Some(key));
+        self.set_block_committed(block);
         // Non-trial commits in dual-arena mode (`[rw, ro]`) publish asynchronously into the
         // immutable partner arena via `Move`, leaving trial blocks isolated in `arena_rw`.
         if maker.is_none() {

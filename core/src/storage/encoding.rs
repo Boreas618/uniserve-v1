@@ -516,6 +516,13 @@ pub open spec fn spec_encode_request(id: RequestId, req: Request) -> Seq<u8> {
         Request::Lease { arena } => seq![25u8] + spec_u32_to_le_bytes(arena),
         Request::Owners => seq![26u8],
         Request::Admission { open } => seq![33u8, if open { 1u8 } else { 0u8 }],
+        Request::Seal { owner, class, at, after } => {
+            seq![34u8]
+                + spec_u64_to_le_bytes(owner.0)
+                + seq![class]
+                + spec_u32_to_le_bytes(at)
+                + spec_encode_stamps(after@)
+        }
         Request::Take { owner, session, lent, class, at, count } => {
             seq![28u8]
                 + spec_u64_to_le_bytes(owner.0)
@@ -636,6 +643,7 @@ pub open spec fn spec_request_wire_valid(req: Request) -> bool {
         Request::Pin { keys, .. } => keys@.len() <= u32::MAX,
         Request::Release { after, .. } => spec_valid_stamps(after@),
         Request::Commit { after, .. } => spec_valid_stamps(after@),
+        Request::Seal { after, .. } => spec_valid_stamps(after@),
         Request::Clone { .. } => true,
         Request::Lend { after, .. } => spec_valid_stamps(after@),
         Request::Evict { keys } => keys@.len() <= u32::MAX,

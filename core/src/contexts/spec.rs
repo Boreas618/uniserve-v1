@@ -2325,6 +2325,18 @@ pub open(crate) spec fn commit_skipped_cell(pre: Contexts, p: Request, c: int, k
     &&& !pre.publishing
 }
 
+/// Block `k` of context `c` is newly filled by the kept positions while shared cache publication
+/// is suppressed (`p.no_write || !pre.publishing`): it stays `Cell::Own` and is sealed privately
+/// (`Output::Committed::sealed`) when the request continues (`!done`).
+pub open(crate) spec fn commit_sealed(pre: Contexts, p: Request, c: int, k: int) -> bool {
+    &&& pre.decls@[c].kind == Kind::Append
+    &&& p.tab@[c]@[k] == Cell::Own
+    &&& (k + 1) * (pre.block_size as int) > p.n as int
+    &&& (k + 1) * (pre.block_size as int) <= commit_kept(p)
+    &&& !commit_passed(pre, p, c, k)
+    &&& (p.no_write || !pre.publishing)
+}
+
 /// The digest a filled block is published under: its key over the record the step leaves.
 pub open(crate) spec fn commit_pub_bytes(pre: Contexts, p: Request, c: int, k: int) -> Seq<u8> {
     let decl = pre.decls@[c];

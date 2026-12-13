@@ -560,10 +560,16 @@ pub(super) struct HandoffState {
     pub(super) transports: Vec<runtime::TransportCode>,
     /// Scheduler's session identifier with the buffer pool.
     pub(super) session: u32,
+    /// Whether the agreed buffer-pool runtime version supports `Request::Seal`.
+    pub(super) can_seal: bool,
 }
 
 impl HandoffState {
-    pub(super) fn new(transports: Vec<runtime::TransportCode>, session: u32) -> Self {
+    pub(super) fn new(
+        transports: Vec<runtime::TransportCode>,
+        session: u32,
+        can_seal: bool,
+    ) -> Self {
         Self {
             migrations: HashMap::new(),
             lending: HashMap::new(),
@@ -588,6 +594,7 @@ impl HandoffState {
             prefix_seed_seq: 0,
             transports,
             session,
+            can_seal,
         }
     }
 

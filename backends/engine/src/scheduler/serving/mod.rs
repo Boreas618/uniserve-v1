@@ -185,6 +185,7 @@ impl Scheduler {
                 Output::Grow(grow) => grows.push(grow),
                 Output::Launch(launch) => self.launch(launch),
                 Output::Publish(publish) => self.publish(publish),
+                Output::Seal(seal) => self.seal_blocks(seal),
                 Output::Map(map) => self.map(&map),
                 Output::Release(release) => self.release(&release),
                 Output::Reclaim(reclaim) => {
@@ -1984,6 +1985,22 @@ impl Scheduler {
             }
             (runtime::Request::Commit { .. }, completion) => {
                 self.committed(&request, &completion);
+            }
+            (
+                runtime::Request::Seal {
+                    owner, class, at, ..
+                },
+                completion,
+            ) => {
+                if !matches!(completion, Completion::Done) {
+                    tracing::debug!(
+                        owner = owner.0,
+                        class = *class,
+                        at = *at,
+                        completion = ?completion,
+                        "pool did not seal private block"
+                    );
+                }
             }
             (runtime::Request::List, completion) => {
                 if self.listed(completion) {

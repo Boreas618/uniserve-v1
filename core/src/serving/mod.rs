@@ -648,6 +648,17 @@ pub struct Publish {
     tokens: Option<usize>,
 }
 
+/// Private blocks a committed step newly filled while shared cache publication is suppressed
+/// (`no_write` or `!publishing`): the pool finalizes their bytes (`Request::Seal`) so pre-copy
+/// `Follow` and in-place `Take` can read them without publishing into the shared prefix cache.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Seal {
+    request: RequestId,
+    slot: usize,
+    group: GroupId,
+    blocks: Vec<(usize, usize)>,
+}
+
 /// Shared blocks a request's table maps: `(context, index, digest)`, and the overwritten contexts
 /// whose live value is copied from the snapshot at the request's committed prefix. An admission
 /// that continues from tails also names, per context, the private block it fills with a copy of
@@ -835,6 +846,7 @@ pub enum Output {
     Grow(Grow),
     Launch(Launch),
     Publish(Publish),
+    Seal(Seal),
     Map(Map),
     Release(Release),
     Migrate(Migrate),
@@ -939,6 +951,25 @@ impl Launch {
     /// no report (one changes nothing). Every step in flight on the group is lost.
     pub fn lost(self) -> Input {
         Input::Lost(Lost { launch: self.launch })
+    }
+}
+
+impl Seal {
+    pub fn request(&self) -> RequestId {
+        self.request
+    }
+
+    pub fn slot(&self) -> usize {
+        self.slot
+    }
+
+    pub fn group(&self) -> GroupId {
+        self.group
+    }
+
+    /// `(context, index)` of each private block to seal.
+    pub fn blocks(&self) -> &Vec<(usize, usize)> {
+        &self.blocks
     }
 }
 

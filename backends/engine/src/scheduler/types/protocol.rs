@@ -555,6 +555,7 @@ pub(in crate::scheduler) fn owner_of(request: &runtime::Request) -> Option<Owner
         | runtime::Request::Take { owner, .. }
         | runtime::Request::Release { owner, .. }
         | runtime::Request::Commit { owner, .. }
+        | runtime::Request::Seal { owner, .. }
         | runtime::Request::Clone { owner, .. }
         | runtime::Request::Lend { owner, .. }
         | runtime::Request::Import { owner, .. }
@@ -579,6 +580,7 @@ pub(in crate::scheduler) fn stamps_of(
         runtime::Request::Detach { after, .. }
         | runtime::Request::Release { after, .. }
         | runtime::Request::Commit { after, .. }
+        | runtime::Request::Seal { after, .. }
         | runtime::Request::Lend { after, .. }
         | runtime::Request::Finish { after, .. }
         | runtime::Request::Replicate { after, .. } => Some(after),

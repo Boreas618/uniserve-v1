@@ -1630,7 +1630,8 @@ pub(crate) proof fn lemma_share_swap_wf(
             let d = groups[gi].deferred@[di].1;
             assert(deferred_item_wf(pre_owners, pre_owners_map, blocks, d));
             match d {
-                Deferred::Commit { queue: dq, owner: oid, class: c2, at: at2, block: b2, .. } => {
+                Deferred::Commit { queue: dq, owner: oid, class: c2, at: at2, block: b2, .. }
+                | Deferred::Seal { queue: dq, owner: oid, class: c2, at: at2, block: b2, .. } => {
                     if seq_sum(new_owners, f_owner_priv_refs(b2)) > 0 {
                         assert(b2 != block);
                         if let Some((oidx, _)) = new_owner_ghost {
@@ -1953,7 +1954,7 @@ pub(crate) proof fn lemma_reclaim_last_preserves_roles_inv(
             let d = groups[gi].deferred@[di].1;
             assert(deferred_item_wf(owners_vals, owners_map, old_blocks, d));
             match d {
-                Deferred::Commit { block, .. } => {
+                Deferred::Commit { block, .. } | Deferred::Seal { block, .. } => {
                     if block == id {
                         lemma_seq_sum_at(groups[gi].deferred@, di, f_deferred_pair_refs(id));
                         lemma_seq_sum_at(groups, gi, f_group_refs(id));

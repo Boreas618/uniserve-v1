@@ -1520,6 +1520,18 @@ pub(crate) enum Deferred {
         to: GroupId,
         rest: Stamps,
     },
+    /// Private block finalization (`Request::Seal`): waits for the stamps of the batches that
+    /// write `block`, then marks `Block::committed = true` while keeping `block` private and out
+    /// of the shared prefix cache.
+    Seal {
+        queue: QueueId,
+        request: RequestId,
+        owner: OwnerId,
+        class: u8,
+        at: u32,
+        block: BlockId,
+        rest: Stamps,
+    },
 }
 
 /// One worker group of one engine epoch.

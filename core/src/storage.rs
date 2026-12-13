@@ -351,7 +351,7 @@ impl Versions {
     }
 }
 
-/// The versions of the buffer-pool runtime interface this build speaks: 21 through 24.
+/// The versions of the buffer-pool runtime interface this build speaks: 21 through 25.
 /// 21 replaces `Request::Import::push` with `follow: bool` and adds `Completion::Followed` for
 /// streaming block-by-block follow transfers. 22 adds the swap of a lent owner's blocks to host
 /// memory (`Request::SwapOut`, record 29). 23 adds a host store that names the reservation it
@@ -362,20 +362,26 @@ impl Versions {
 /// 24 adds a session's admission (`Request::Admission`, record 33, [`ADMISSION`]): an engine
 /// closes it when it drains, before it lends any owner; a session of an earlier version never
 /// closes it, so it bounds the growth of a newer session sharing its regions until it closes.
+/// 25 adds private block finalization (`Request::Seal`, record 34, [`SEAL`]): marks a private
+/// block committed without publishing it into the shared prefix cache, so cross-layout
+/// continuations (`no_write = true`) expose their full blocks to `Owners`, `Follow`, and `Take`.
 pub exec const VERSIONS: Versions
     ensures
         VERSIONS.wf(),
         VERSIONS.spec_oldest() == 21,
-        VERSIONS.spec_newest() == 24,
+        VERSIONS.spec_newest() == 25,
 {
     Versions {
         oldest: 21,
-        newest: 24,
+        newest: 25,
     }
 }
 
 /// The version of the buffer-pool runtime interface that adds `Request::Admission`.
 pub const ADMISSION: u32 = 24;
+
+/// The version of the buffer-pool runtime interface that adds `Request::Seal`.
+pub const SEAL: u32 = 25;
 
 /// Error decoding a queue-pair wire record.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1141,6 +1147,15 @@ pub enum Request {
     /// (`Completion::Resized`, `Output::RegionCapLifted`).
     Admission {
         open: bool,
+    },
+    /// Finalizes the private block at `(class, at)` of `owner` once every stamp in `after` is
+    /// reached (`Completion::Done`), marking `Block::committed = true` without inserting into the
+    /// shared prefix cache or triggering immutable-cache publication.
+    Seal {
+        owner: OwnerId,
+        class: u8,
+        at: u32,
+        after: Stamps,
     },
 }
 

@@ -1251,7 +1251,7 @@ impl BufferPool {
                             let d = self.workload.groups.vals_spec()[gi].deferred@[di].1;
                             assert(deferred_item_wf(self.workload.owners.vals_spec(), self.workload.owners.map_view(), pre_blocks, d));
                             match d {
-                                Deferred::Commit { block, .. } => {
+                                Deferred::Commit { block, .. } | Deferred::Seal { block, .. } => {
                                     if block == id {
                                         lemma_seq_sum_at(
                                             self.workload.groups.vals_spec()[gi].deferred@,

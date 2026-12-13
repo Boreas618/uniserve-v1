@@ -358,6 +358,16 @@ pub fn stated_request(request: &Request, session: &str, of: &dyn Fn(ClientId) ->
             keys(&[*key]),
             after(stamps)
         ),
+        Request::Seal {
+            owner,
+            class,
+            at,
+            after: stamps,
+        } => format!(
+            "seal o={} class={class} ps={at} after={}",
+            owned(owner),
+            after(stamps)
+        ),
         Request::Clone {
             owner,
             class,
@@ -785,7 +795,7 @@ impl BufferPool {
         }
         for (_, group) in self.workload.groups.iter() {
             for (_, work) in &group.deferred {
-                if let Deferred::Commit { block, .. } = work {
+                if let Deferred::Commit { block, .. } | Deferred::Seal { block, .. } = work {
                     note(*block);
                 }
             }
@@ -941,6 +951,18 @@ impl BufferPool {
                         owner_name(*client, *owner),
                         unit(*block),
                         key.hex(),
+                        pending(*client, at, rest)
+                    )),
+                    Deferred::Seal {
+                        owner,
+                        at: position,
+                        block,
+                        rest,
+                        ..
+                    } => lines.push(format!(
+                        "seal o={} p={position} u={} after={}",
+                        owner_name(*client, *owner),
+                        unit(*block),
                         pending(*client, at, rest)
                     )),
                     Deferred::Finish {

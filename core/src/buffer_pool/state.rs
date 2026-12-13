@@ -587,7 +587,7 @@ impl BufferPool {
                     0 <= di <= deferred@.len(),
                 decreases deferred@.len() - di,
             {
-                if let Deferred::Commit { block, .. } = &deferred[di].1 {
+                if let Deferred::Commit { block, .. } | Deferred::Seal { block, .. } = &deferred[di].1 {
                     let bid = *block;
                     if bid < owned.len() {
                         owned[bid] = sat_add_u32(owned[bid], 1);
@@ -1172,7 +1172,7 @@ impl BufferPool {
                             lemma_counts_match_ext(counts@, post_f, next_f);
                         }
                     }
-                    Deferred::Commit { block, .. } => {
+                    Deferred::Commit { block, .. } | Deferred::Seal { block, .. } => {
                         let bid = *block;
                         let ghost pre_counts = counts@;
                         count_inc(counts, bid)?;
@@ -2692,7 +2692,7 @@ impl BufferPool {
                 let ghost pre_f = |b: BlockId| g_pref(b) + seq_sum(deferred@.subrange(0, di as int), super::f_deferred_pair_commit_refs(b));
                 let ghost next_f = |b: BlockId| g_pref(b) + seq_sum(deferred@.subrange(0, (di + 1) as int), super::f_deferred_pair_commit_refs(b));
                 match &deferred[di].1 {
-                    Deferred::Commit { block, .. } => {
+                    Deferred::Commit { block, .. } | Deferred::Seal { block, .. } => {
                         let bid = *block;
                         count_inc(&mut dc, bid)?;
                         proof {
@@ -3836,7 +3836,9 @@ impl BufferPool {
                         ),
                 decreases deferred@.len() - di,
             {
-                if let Deferred::Commit { queue, owner, class, at, block, .. } = &deferred[di].1 {
+                if let Deferred::Commit { queue, owner, class, at, block, .. }
+                | Deferred::Seal { queue, owner, class, at, block, .. } = &deferred[di].1
+                {
                     let bid = *block;
                     if bid >= self.store.blocks.len() {
                         return Err("deferred commit block out of range".to_owned());
@@ -4867,7 +4869,7 @@ impl BufferPool {
                             bi = bi + 1;
                         }
                     }
-                    Deferred::Commit { block, .. } => {
+                    Deferred::Commit { block, .. } | Deferred::Seal { block, .. } => {
                         scan_record(&mut states, *block, BlockState::Private);
                     }
                     Deferred::Replicate { block, .. } => {
@@ -5107,7 +5109,7 @@ impl BufferPool {
                 let (stamp, ref work) = found.deferred[di];
                 let w = match work {
                     Deferred::Release { .. } => Waiting::Release,
-                    Deferred::Commit { .. } => Waiting::Commit,
+                    Deferred::Commit { .. } | Deferred::Seal { .. } => Waiting::Commit,
                     Deferred::Lend { .. } => Waiting::Lend,
                     Deferred::Finish { .. } => Waiting::Finish,
                     Deferred::Replicate { .. } => Waiting::Replicate,

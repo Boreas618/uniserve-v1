@@ -138,7 +138,8 @@ impl BufferPool {
                 0 <= gi < self.workload.groups.vals_spec().len()
                     && 0 <= di < (#[trigger] self.workload.groups.vals_spec()[gi]).deferred@.len()
                 ==> match (#[trigger] self.workload.groups.vals_spec()[gi].deferred@[di]).1 {
-                    Deferred::Commit { block, .. } => res.dom_spec().contains(block),
+                    Deferred::Commit { block, .. }
+                    | Deferred::Seal { block, .. } => res.dom_spec().contains(block),
                     _ => true,
                 },
     {
@@ -156,7 +157,8 @@ impl BufferPool {
                     0 <= g2 < gi
                         && 0 <= d2 < (#[trigger] self.workload.groups.vals_spec()[g2]).deferred@.len()
                     ==> match (#[trigger] self.workload.groups.vals_spec()[g2].deferred@[d2]).1 {
-                        Deferred::Commit { block, .. } => set.dom_spec().contains(block),
+                        Deferred::Commit { block, .. }
+                        | Deferred::Seal { block, .. } => set.dom_spec().contains(block),
                         _ => true,
                     },
             decreases self.workload.groups.keys_spec().len() - gi,
@@ -174,17 +176,19 @@ impl BufferPool {
                         0 <= g2 < gi
                             && 0 <= d2 < (#[trigger] self.workload.groups.vals_spec()[g2]).deferred@.len()
                         ==> match (#[trigger] self.workload.groups.vals_spec()[g2].deferred@[d2]).1 {
-                            Deferred::Commit { block, .. } => set.dom_spec().contains(block),
+                            Deferred::Commit { block, .. }
+                            | Deferred::Seal { block, .. } => set.dom_spec().contains(block),
                             _ => true,
                         },
                     forall|d2: int|
                         0 <= d2 < di ==> match (#[trigger] deferred@[d2]).1 {
-                            Deferred::Commit { block, .. } => set.dom_spec().contains(block),
+                            Deferred::Commit { block, .. }
+                            | Deferred::Seal { block, .. } => set.dom_spec().contains(block),
                             _ => true,
                         },
                 decreases deferred@.len() - di,
             {
-                if let Deferred::Commit { block, .. } = &deferred[di].1 {
+                if let Deferred::Commit { block, .. } | Deferred::Seal { block, .. } = &deferred[di].1 {
                     let _ = set.insert(*block, ());
                 }
                 di = di + 1;
@@ -224,7 +228,8 @@ impl BufferPool {
                     0 <= gi < old(self).workload.groups.vals_spec().len()
                         && 0 <= di < (#[trigger] old(self).workload.groups.vals_spec()[gi]).deferred@.len()
                     ==> match (#[trigger] old(self).workload.groups.vals_spec()[gi].deferred@[di]).1 {
-                        Deferred::Commit { block, .. } => block != bid,
+                        Deferred::Commit { block, .. }
+                        | Deferred::Seal { block, .. } => block != bid,
                         _ => true,
                     },
                 Held::Shared(bid) => (
@@ -450,7 +455,8 @@ impl BufferPool {
                     let d = self.workload.groups.vals_spec()[gi].deferred@[di].1;
                     assert(deferred_item_wf(pre_owners, pre_owners_map, self.store.blocks@, d));
                     match d {
-                        Deferred::Commit { queue, owner: co, class: cc, at: ca, block: cb, .. } => {
+                        Deferred::Commit { queue, owner: co, class: cc, at: ca, block: cb, .. }
+                        | Deferred::Seal { queue, owner: co, class: cc, at: ca, block: cb, .. } => {
                             if seq_sum(self.workload.owners.vals_spec(), f_owner_priv_refs(cb)) > 0 {
                                 assert(seq_sum(pre_owners, f_owner_priv_refs(cb)) > 0);
                                 let dk = (queue.0, co);
@@ -969,7 +975,8 @@ impl BufferPool {
                     0 <= gi < self.workload.groups.vals_spec().len()
                         && 0 <= di < (#[trigger] self.workload.groups.vals_spec()[gi]).deferred@.len()
                     ==> match (#[trigger] self.workload.groups.vals_spec()[gi].deferred@[di]).1 {
-                        Deferred::Commit { block, .. } => deferred_commits.dom_spec().contains(block),
+                        Deferred::Commit { block, .. }
+                        | Deferred::Seal { block, .. } => deferred_commits.dom_spec().contains(block),
                         _ => true,
                     },
                 oidx < self.workload.owners.keys_spec().len(),
@@ -992,7 +999,8 @@ impl BufferPool {
                             0 <= gi < self.workload.groups.vals_spec().len()
                                 && 0 <= di < (#[trigger] self.workload.groups.vals_spec()[gi]).deferred@.len()
                             ==> match (#[trigger] self.workload.groups.vals_spec()[gi].deferred@[di]).1 {
-                                Deferred::Commit { block, .. } => block != bid,
+                                Deferred::Commit { block, .. }
+                                | Deferred::Seal { block, .. } => block != bid,
                                 _ => true,
                             },
                         Held::Shared(bid) => (
@@ -1115,7 +1123,8 @@ impl BufferPool {
                             0 <= gi < self.workload.groups.vals_spec().len()
                                 && 0 <= di < (#[trigger] self.workload.groups.vals_spec()[gi]).deferred@.len()
                             ==> match (#[trigger] self.workload.groups.vals_spec()[gi].deferred@[di]).1 {
-                                Deferred::Commit { block, .. } => block != bid,
+                                Deferred::Commit { block, .. }
+                                | Deferred::Seal { block, .. } => block != bid,
                                 _ => true,
                             },
                         Held::Shared(bid) => (

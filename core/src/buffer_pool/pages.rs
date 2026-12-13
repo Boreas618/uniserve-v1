@@ -4042,7 +4042,8 @@ impl BufferPool {
                     let d = self.workload.groups.vals_spec()[gi].deferred@[di].1;
                     assert(super::deferred_item_wf(pre_owners, pre_owners_map, self.store.blocks@, d));
                     match d {
-                        super::Deferred::Commit { queue: dq, owner: oid, class: c2, at: at2, block: b2, .. } => {
+                        super::Deferred::Commit { queue: dq, owner: oid, class: c2, at: at2, block: b2, .. }
+                        | super::Deferred::Seal { queue: dq, owner: oid, class: c2, at: at2, block: b2, .. } => {
                             if seq_sum(self.workload.owners.vals_spec(), f_owner_priv_refs(b2)) > 0 {
                                 assert(block_roles_ok_fields(
                                     self.store.cache.vals_spec(),

@@ -6933,3 +6933,188 @@ fn a_move_that_ends_while_a_cross_host_borrow_follow_reads_its_block_frees_after
         "the old place must be freed once borrow revocation completes: {freed:?}"
     );
 }
+
+/// `Request::Seal` finalizes a private block (`Block::committed = true`) after its write stamps
+/// settle without inserting it into the shared prefix cache:
+/// - `Request::List` remains empty;
+/// - a live `Follow` wakes when the seal settles and streams the sealed block;
+/// - `Request::Take` adopts the sealed private block in place after `Lend`;
+/// - same-representation `Import` and `SwapOut` preserve `committed = true` on the copied private
+///   block so a subsequent handover can take it in place too.
+#[test]
+fn request_seal_finalizes_private_block_for_follow_take_and_preserves_across_import_and_swap() {
+    let mut fixture = Fixture::with_host_units(8);
+    fixture.attach(1, PREFILL);
+    fixture.attach(2, PREFILL);
+    fixture.allocate(1, 0, 2);
+
+    // Start streaming follow before any block is sealed: nothing starts yet.
+    let follow_id = fixture.submit(
+        QUEUE,
+        Request::Import {
+            owner: OwnerId(2),
+            tables: vec![(KV, 0, 2)],
+            lender: lender(SERVING, 1),
+            follow: true,
+            transport: crate::storage::TransportCode(0),
+            trace: 0,
+        },
+    );
+    assert!(drain_started(&mut fixture.pool).is_empty());
+
+    // Seal position 0 with a deferred write stamp: waits until PREFILL reaches stamp 2.
+    let s0 = fixture.submit(
+        QUEUE,
+        Request::Seal {
+            owner: OwnerId(1),
+            class: KV,
+            at: 0,
+            after: vec![(PREFILL, 2)],
+        },
+    );
+    assert_eq!(fixture.response(s0), None);
+    assert!(drain_started(&mut fixture.pool).is_empty());
+
+    fixture.advance(PREFILL, 2);
+    fixture.checked();
+    assert_eq!(fixture.response(s0), Some(Completion::Done));
+    // Shared prefix cache stays completely empty.
+    assert_eq!(
+        fixture.ask(Request::List),
+        Some(Completion::Listing { keys: Vec::new() })
+    );
+
+    // The live follow automatically woke when the deferred seal settled and started copying pos 0.
+    assert_eq!(drain_started(&mut fixture.pool), [(QUEUE, follow_id)]);
+    let work = fixture
+        .pool
+        .import_work((QUEUE, follow_id))
+        .expect("sealed block wakes follow");
+    assert_eq!(work.pages.len(), 1);
+    assert_eq!((work.pages[0].0, work.pages[0].1), (KV, 0));
+    fixture.pool.ended((QUEUE, follow_id), true);
+    fixture.checked();
+    match fixture.response(follow_id) {
+        Some(Completion::Followed { blocks, done, .. }) => {
+            assert_eq!(blocks, vec![(KV, 0)]);
+            assert!(!done);
+        }
+        other => panic!("expected Followed for sealed pos 0, got {other:?}"),
+    }
+
+    // Seal position 1 immediately, then lend owner 1 so owner 3 can adopt both sealed private
+    // blocks in place via `Take` (0 -> 2, NOT taken=0!).
+    assert_eq!(
+        fixture.ask(Request::Seal {
+            owner: OwnerId(1),
+            class: KV,
+            at: 1,
+            after: Vec::new(),
+        }),
+        Some(Completion::Done)
+    );
+    // Lending finishes the follow with pos 1.
+    assert_eq!(
+        fixture.ask(Request::Lend {
+            owner: OwnerId(1),
+            lease: u64::MAX,
+            after: Vec::new(),
+        }),
+        Some(Completion::Done)
+    );
+    assert_eq!(drain_started(&mut fixture.pool), [(QUEUE, follow_id)]);
+    fixture.pool.ended((QUEUE, follow_id), true);
+    fixture.checked();
+    match fixture.response(follow_id) {
+        Some(Completion::Followed { blocks, done, .. }) => {
+            assert_eq!(blocks, vec![(KV, 1)]);
+            assert!(done);
+        }
+        other => panic!("expected final Followed for sealed pos 1, got {other:?}"),
+    }
+
+    // Swapping owner 1's sealed private blocks to host and importing them into owner 3 (on DECODE)
+    // must preserve `committed = true`. Give back owner 1 to free its PREFILL slot.
+    let swap = fixture.submit(
+        QUEUE,
+        Request::SwapOut {
+            owner: OwnerId(1),
+            reservations: Vec::new(),
+        },
+    );
+    assert!(matches!(
+        fixture.response(swap),
+        Some(Completion::Copy { .. })
+    ));
+    assert_eq!(fixture.finish(swap, true), Some(Completion::Done));
+    fixture.attach(3, DECODE);
+    let imp = fixture.submit(
+        QUEUE,
+        Request::Import {
+            owner: OwnerId(3),
+            tables: vec![(KV, 0, 2)],
+            lender: lender(SERVING, 1),
+            follow: false,
+            transport: crate::storage::TransportCode(0),
+            trace: 0,
+        },
+    );
+    assert_eq!(drain_started(&mut fixture.pool), [(QUEUE, imp)]);
+    fixture.pool.ended((QUEUE, imp), true);
+    fixture.checked();
+    assert!(matches!(
+        fixture.response(imp),
+        Some(Completion::Imported { .. })
+    ));
+    assert!(fixture.pool.give_back(SERVING, OwnerId(1)));
+    fixture.drain_completions();
+
+    // Owner 2 (on PREFILL, whose blocks came from `Follow` -> `mount_imported_private_copy`) must
+    // ALSO have `committed = true` preserved so lending owner 2 allows owner 4 (on PREFILL, same
+    // memory) to `Take` both blocks in place!
+    assert_eq!(
+        fixture.ask(Request::Lend {
+            owner: OwnerId(2),
+            lease: u64::MAX,
+            after: Vec::new(),
+        }),
+        Some(Completion::Done)
+    );
+    fixture.attach(4, PREFILL);
+    match fixture.ask(Request::Take {
+        owner: OwnerId(4),
+        session: SERVING,
+        lent: OwnerId(2),
+        class: KV,
+        at: 0,
+        count: 2,
+    }) {
+        Some(Completion::Taken { blocks }) => assert_eq!(blocks.len(), 2),
+        other => panic!("expected Take to adopt both sealed-then-followed blocks, got {other:?}"),
+    }
+
+    // Owner 3 (on DECODE, whose blocks came from SwapOut -> Import) must ALSO have `committed = true`
+    // preserved so lending owner 3 allows owner 5 (on DECODE) to `Take` both blocks in place!
+    assert_eq!(
+        fixture.ask(Request::Lend {
+            owner: OwnerId(3),
+            lease: u64::MAX,
+            after: Vec::new(),
+        }),
+        Some(Completion::Done)
+    );
+    fixture.attach(5, DECODE);
+    match fixture.ask(Request::Take {
+        owner: OwnerId(5),
+        session: SERVING,
+        lent: OwnerId(3),
+        class: KV,
+        at: 0,
+        count: 2,
+    }) {
+        Some(Completion::Taken { blocks }) => assert_eq!(blocks.len(), 2),
+        other => {
+            panic!("expected Take to adopt both swapped-then-imported sealed blocks, got {other:?}")
+        }
+    }
+}
