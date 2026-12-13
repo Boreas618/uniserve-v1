@@ -1796,10 +1796,11 @@ impl BufferPool {
 
     /// Finds an already-cached device copy (`existing != block`) in `self.store.cache[cidx]`
     /// suitable for zero-copy page-table repointing of paged `block` on `queue`: visible to
-    /// `queue.0`, residing in `region` or its shared immutable partner `kv_ro`, not on host or in
-    /// a closed/foreign dual-mutable region, matching `block`'s representation and covering its
-    /// validity, with matching page count and byte sizes, not isolated from `queue`, and with no
-    /// in-flight move on any destination page.
+    /// `queue.0`, physically residing in `region` or its shared immutable partner `kv_ro`, within
+    /// `queue.0`'s mapped extent in every segmented arena, not on host or in a closed/foreign
+    /// dual-mutable region, matching `block`'s representation and covering its validity, with
+    /// matching page count and byte sizes, not isolated from `queue`, and with no in-flight move
+    /// on any destination page.
     pub(crate) fn entry_repoint_target(
         &self,
         queue: QueueId,
@@ -1875,8 +1876,9 @@ impl BufferPool {
                 && !self.block_in_closed_region(ob)
                 && !self.block_in_foreign_dual_mutable(client, ob)
                 && !self.moved_elsewhere(queue, ob)
+                && self.block_within_client_mapped(client, ob)
             {
-                let in_target_arena = self.store.region(ob) == region
+                let in_target_arena = self.block_all_pages_in_arena(ob, region)
                     || match immutable_dst {
                         Some(dst) => self.block_all_pages_in_arena(ob, dst),
                         None => false,

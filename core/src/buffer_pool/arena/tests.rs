@@ -2036,7 +2036,8 @@ fn repoint_flight_retires_source_without_moving_destination_and_roundtrips_snaps
     assert!(arenas.has_flight_from(src_ok));
     assert!(!arenas.can_repoint(10, &vec![Location::Page(src_ok)]));
 
-    // Start a second repoint for block 11 to verify `Finished(ok = false)` also retires source.
+    // Start a second repoint for block 11 to verify `Finished(ok = false)` keeps the source live
+    // (never emitting `Deallocate`/`Freed` while a worker's `PageTable` still names it).
     arenas.take(Input::Repoint {
         block: 11,
         pages: vec![(src_fail, external_ro_dst)],
@@ -2082,9 +2083,14 @@ fn repoint_flight_retires_source_without_moving_destination_and_roundtrips_snaps
             .iter()
             .any(|o| matches!(o, Output::Repointed(_) | Output::Deallocate(_)))
     );
-    assert!(matches!(hold_at(&arenas, p2), Some(Hold::Retired { .. })));
+    assert!(
+        fin2.iter()
+            .any(|o| matches!(o, Output::Fixed(f) if !f.fixed() && f.pages() == [p2])),
+        "failed repoint must unfix source page when leaving it live: {fin2:?}"
+    );
+    assert_eq!(hold_at(&arenas, p2), Some(Hold::Live(11)));
 
-    // Advance frees both retired source pages.
+    // Advance frees ONLY the successfully repointed source page, NEVER the failed one.
     arenas.take(Input::Advance {
         client: OWNER.0,
         group: GROUP,
@@ -2097,8 +2103,12 @@ fn repoint_flight_retires_source_without_moving_destination_and_roundtrips_snaps
             freed.extend_from_slice(d.pages());
         }
     }
-    assert!(freed.contains(&src_ok) && freed.contains(&src_fail));
+    assert!(freed.contains(&src_ok));
+    assert!(
+        !freed.contains(&src_fail),
+        "failed repoint must never emit Deallocate/Freed while source stays live: {freed:?}"
+    );
     assert_eq!(hold_at(&arenas, src_ok), None);
-    assert_eq!(hold_at(&arenas, src_fail), None);
+    assert_eq!(hold_at(&arenas, src_fail), Some(Hold::Live(11)));
     assert_eq!(arenas.refusals(), 0);
 }

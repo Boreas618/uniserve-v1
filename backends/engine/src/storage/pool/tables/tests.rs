@@ -1878,3 +1878,52 @@ fn repoint_redirects_writable_entry_to_read_only_page_without_copy_or_budget() {
             .is_err()
     );
 }
+
+#[test]
+fn repoint_targeting_unmapped_arena_marks_impossible_and_keeps_source_named() {
+    let mut tables = PageTable::new(GROUP, &[(ARENA, 4096)], &[1]);
+    attach(&mut tables, 1, 2);
+    let source = arena_page(ARENA, 0, 4096);
+    place(&mut tables, (1, 2), vec![(KV, 0, vec![source])]).expect("place");
+    assert!(written(&mut tables)[0].writable);
+
+    // Target page lies in an unmapped foreign arena (e.g. a failed GPU's arena).
+    let foreign_target = arena_page(99, 0, 4096);
+    tables
+        .map(
+            u32::MAX,
+            RequestId(0),
+            None,
+            &Completion::Repoint {
+                id: 55,
+                page: source,
+                to: foreign_target,
+                after: vec![],
+            },
+        )
+        .expect("repoint queues");
+
+    let moves = tables.start_moves(1, u64::MAX);
+    assert_eq!(moves.len(), 1);
+    assert!(!moves[0].copies);
+    assert!(!moves[0].possible);
+    assert!(moves[0].read_only);
+
+    // `moved(mv, false)` leaves `(2, KV, 0)` naming `source`, matching the `Arenas` invariant
+    // that `Request::Moved { ok: false }` never retires or frees `source`.
+    tables.moved(&moves[0], false);
+    assert_eq!(tables.pages(2, KV, 0), [source]);
+    assert!(
+        tables
+            .map(
+                u32::MAX,
+                RequestId(0),
+                None,
+                &Completion::Freed {
+                    pages: vec![source],
+                },
+            )
+            .is_err(),
+        "source page remains named after failed repoint"
+    );
+}

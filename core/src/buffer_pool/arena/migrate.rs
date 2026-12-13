@@ -15,10 +15,11 @@ use crate::collections::DenseMap;
 
 verus! {
 
-/// Whether the move's end retires its source: it ended well, its block was released, or it was a
-/// zero-copy repoint (whose source block was already swapped away and retired on commit).
+/// Whether the move's end retires its source: it ended well or its block was released.
+/// A failed move or zero-copy repoint (`ok == false` while un-released) leaves the source live
+/// so `Completion::Freed` is never emitted while a worker's `PageTable` still names the page.
 pub open spec fn retires(f: Finished, fl: Flight) -> bool {
-    f.spec_ok() || fl.released.is_some() || fl.repoint
+    f.spec_ok() || fl.released.is_some()
 }
 
 pub open spec fn is_page(l: Location) -> bool {
@@ -1968,7 +1969,7 @@ impl Arenas {
             },
             unheld_monotone(*old(self), *final(self)),
     {
-        if fin.ok || fl.released.is_some() || fl.repoint {
+        if fin.ok || fl.released.is_some() {
             let mut readers = copy_stamps(&fin.after);
             if let Some(rs) = &fl.released {
                 append_stamps(&mut readers, rs);
@@ -2276,7 +2277,7 @@ impl Arenas {
                     }
                 }
             }
-        } else if !fin.ok && fl.released.is_none() && !fl.external && !fl.repoint {
+        } else if !fin.ok && fl.released.is_none() && !fl.external {
             if !self.is_fixed(fl.block)
                 && !self.is_page_pinned(fl.from)
                 && self.holds_at(fl.from, Hold::Live(fl.block))
@@ -2332,7 +2333,7 @@ impl Arenas {
         };
         let fl = self.take_flight(j);
         let ghost v0 = self.view();
-        let retire = fin.ok || fl.released.is_some() || fl.repoint;
+        let retire = fin.ok || fl.released.is_some();
         // The source and the destination, located before anything changes.
         let (sa, da) = self.end_places(&fl);
         let ghost sk = if !fl.external { extents::place(v0.arenas[sa as int].held, fl.from.offset) } else { 0 };
