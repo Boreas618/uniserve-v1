@@ -856,6 +856,11 @@ impl Runtime {
                 dtype,
                 (&lent[2], &lent[4], token_pages.as_ref(), &lent[5]),
             )?;
+        } else if self.compare.is_recording() {
+            // A profile run measures the read-backs the comparison of the call asking for the
+            // field makes of its page columns, which only this call states.
+            self.compare
+                .record_overwritten_field((&lent[2], &lent[4], token_pages.as_ref()));
         }
 
         let [offsets, lengths, pages, checkpoints, kept, arena] = lent;

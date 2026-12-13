@@ -99,6 +99,7 @@ use super::transport::{
     ActiveTransfer, MemoryKind, MooncakeEndpoint, NixlEndpoint, RegionHandle, RegisteredRange,
     RemoteTarget, Transport as RdmaTransport,
 };
+use platform::Background;
 
 /// An exposure lease paired with each remote registration and its resolved transport target.
 type ExposedRanges = (Lease, Vec<(Registration, RemoteTarget)>);
@@ -778,21 +779,25 @@ impl Network {
     /// storage with the allocation. Each registration is made once, at first use.
     pub(super) fn register_local(
         &self,
+        background: &Background,
         transport: Transport,
         mapped: &Mapping,
         hold: Option<&Hold>,
     ) -> Result<RegionHandle, String> {
         match hold {
-            Some(hold) => hold
-                .session()?
-                .device_region(transport, mapped, |address, len| {
+            Some(hold) => hold.session(background)?.device_region(
+                background,
+                transport,
+                mapped,
+                |address, len| {
                     // SAFETY: `Session::device_region` keeps the device mapping until after the
                     // returned RDMA registration drops (`Live`'s field order and `Session::forget`);
                     // the Transfer Server holds no Rust reference to the device bytes.
                     unsafe {
                         self.register_memory(transport, MemoryKind::Device, address, len, true)
                     }
-                }),
+                },
+            ),
             None => mapped.host_region(transport, |address, len, writable| {
                 // SAFETY: `Mapping::host_region` keeps `host` valid (and writable when `writable`)
                 // until after the returned RDMA registration drops (`remote` is declared before
@@ -1403,6 +1408,7 @@ impl Host {
 /// each range's place, in order, and the [`Exposure`] that holds them until the server ends it.
 /// On a failure nothing of it stays placed.
 pub(super) fn register(
+    background: &Background,
     network: &Network,
     ranges: Vec<Exposing>,
     transport: Transport,
@@ -1447,17 +1453,18 @@ pub(super) fn register(
         };
         let staging = Arc::clone(&ranges[indices[0]].staging);
         let sizes: Vec<u64> = indices.iter().map(|&idx| ranges[idx].bytes).collect();
-        let group_places = match staging.place_many(&sizes, |transport, mapping, hold| {
-            network.register_local(transport, mapping, hold)
-        }) {
-            Ok(places) => places,
-            Err(error) => {
-                // Return any places already allocated from earlier stagings in one batch.
-                let already: Vec<Place> = placed_slots.into_iter().flatten().collect();
-                staging::release_places(already);
-                return Err(error);
-            }
-        };
+        let group_places =
+            match staging.place_many(background, &sizes, |transport, mapping, hold| {
+                network.register_local(background, transport, mapping, hold)
+            }) {
+                Ok(places) => places,
+                Err(error) => {
+                    // Return any places already allocated from earlier stagings in one batch.
+                    let already: Vec<Place> = placed_slots.into_iter().flatten().collect();
+                    staging::release_places(already);
+                    return Err(error);
+                }
+            };
         for (idx, place) in indices.into_iter().zip(group_places) {
             placed_slots[idx] = Some(place);
         }
@@ -1492,7 +1499,7 @@ pub(super) fn register(
             offset: *offset,
         })
         .collect();
-    staging::place(&staging_ranges, &exposure.places)?;
+    staging::place(background, &staging_ranges, &exposure.places)?;
     let metadata = network.export_metadata(transport)?;
     Ok((metadata, registered, exposure))
 }

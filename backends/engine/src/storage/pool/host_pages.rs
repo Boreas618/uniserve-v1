@@ -25,7 +25,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, Weak};
 
 use platform::runtime::DeviceRuntime;
-use platform::{DeviceAllocation, DeviceAttribute, DeviceId};
+use platform::{Background, DeviceAllocation, DeviceAttribute, DeviceId};
 
 use crate::error::{Error, Result};
 use crate::storage::allocation::Storage;
@@ -53,14 +53,18 @@ pub(crate) fn os_page_size() -> u64 {
 ///    present (derived from VMM granularity, GPU capacity, and POSIX `FD_SETSIZE`);
 /// 2. Otherwise the CUDA driver's [`DeviceAllocation::granularity`] on `device`;
 /// 3. Otherwise the host OS page size [`os_page_size`].
-fn host_registration_segment_target(device: DeviceId, runtime: Option<&dyn DeviceRuntime>) -> u64 {
+fn host_registration_segment_target(
+    background: &Background,
+    device: DeviceId,
+    runtime: Option<&dyn DeviceRuntime>,
+) -> u64 {
     if let Some(runtime) = runtime
-        && let Ok(slab_bytes) = runtime.slab_pool().slab_bytes(device)
+        && let Ok(slab_bytes) = runtime.slab_pool().slab_bytes(background, device)
         && slab_bytes > 0
     {
         return slab_bytes as u64;
     }
-    if let Ok(granularity) = DeviceAllocation::granularity(device)
+    if let Ok(granularity) = DeviceAllocation::granularity(background, device)
         && granularity > 0
     {
         return granularity as u64;
@@ -92,12 +96,11 @@ impl HostPart {
     /// bytes of a unit exceed the region's unit size), the part holds no unit, or its storage
     /// cannot be mapped.
     pub(crate) fn map(
+        background: &Background,
         client: &StorageClient,
         device: DeviceId,
-        region: &str,
-        part: u32,
-        bytes: u64,
-        active_units: Option<u32>,
+        (region, part): (&str, u32),
+        (bytes, active_units): (u64, Option<u32>),
         numa_node: Option<u32>,
     ) -> Result<Self> {
         let (units, descriptor) = client.host_part(region, part, bytes, numa_node)?;
@@ -108,9 +111,13 @@ impl HostPart {
         }
 
         let initial_active = active_units.unwrap_or(units).min(units);
-        let segment_target =
-            host_registration_segment_target(device, client.runtime().map(|r| r.as_ref()));
+        let segment_target = host_registration_segment_target(
+            background,
+            device,
+            client.runtime().map(|r| r.as_ref()),
+        );
         let storage = Storage::map_host_units(
+            background,
             descriptor,
             (units, initial_active, bytes),
             segment_target,
@@ -136,8 +143,13 @@ impl HostPart {
 
     /// Incrementally registers any host segments covering `0..active_units` not yet registered
     /// with CUDA (O(1) no-op when already covered).
-    pub(crate) fn ensure_registered_units(&self, active_units: u32) -> Result<()> {
-        self.storage.ensure_host_units(active_units.min(self.units))
+    pub(crate) fn ensure_registered_units(
+        &self,
+        background: &Background,
+        active_units: u32,
+    ) -> Result<()> {
+        self.storage
+            .ensure_host_units(background, active_units.min(self.units))
     }
 
     /// The base host address of this part's mapping, used to qualify host-tier pages in traces.
@@ -146,11 +158,14 @@ impl HostPart {
     }
 
     /// The host address of the `bytes` from byte `offset` of the part, which a device copy reads
-    /// or writes.
+    /// or writes. It resolves against the registrations made already and registers nothing: the
+    /// segments of every unit a scheduler can be handed were registered before the server made
+    /// the unit active ([`HostParts::register_ahead`], [`Self::map`]).
     ///
     /// # Errors
     ///
-    /// When the range lies outside the part or straddles two segment registrations.
+    /// When the range lies outside the part or straddles two segment registrations; a range in
+    /// a segment that was not registered is an [`Error::Invariant`].
     pub(crate) fn range(&self, offset: u64, bytes: u64) -> Result<platform::Lease> {
         let length = u64::from(self.units) * self.bytes;
         if offset.checked_add(bytes).is_none_or(|end| end > length) {
@@ -161,6 +176,18 @@ impl HostPart {
             )));
         }
         self.storage.host_lease(offset, bytes)
+    }
+}
+
+/// A mapped host part whose units' segments are registered with the device on demand.
+trait RegisteredUnits {
+    /// Registers the segments covering units `0..units` that are not registered yet.
+    fn register_units(&self, background: &Background, units: u32) -> Result<()>;
+}
+
+impl RegisteredUnits for HostPart {
+    fn register_units(&self, background: &Background, units: u32) -> Result<()> {
+        self.ensure_registered_units(background, units)
     }
 }
 
@@ -226,6 +253,32 @@ impl<T> HostPartCache<T> {
         }
     }
 
+    /// Registers units `0..units` of every live part of `(deployment, region)`, the parts of
+    /// the region this process maps now, and returns how many there are.
+    fn register_region(
+        &self,
+        background: &Background,
+        (deployment, region): (Option<&str>, &str),
+        units: u32,
+    ) -> Result<usize>
+    where
+        T: RegisteredUnits,
+    {
+        let slots: Vec<WeakSlot<T>> = service::lock(&self.parts)
+            .iter()
+            .filter(|((dep, name, _), _)| dep.as_deref() == deployment && name == region)
+            .map(|(_, slot)| Arc::clone(slot))
+            .collect();
+        let parts: Vec<Arc<T>> = slots
+            .iter()
+            .filter_map(|slot| service::lock(slot).upgrade())
+            .collect();
+        for part in &parts {
+            part.register_units(background, units)?;
+        }
+        Ok(parts.len())
+    }
+
     /// Removes every dead unshared slot belonging to `(deployment, region)` across all parts.
     fn prune_region(&self, deployment: Option<&str>, region: &str) {
         let mut parts = service::lock(&self.parts);
@@ -263,11 +316,11 @@ impl HostParts {
     /// A part the process mapped with other bytes of a unit, or [`HostPart::map`]'s errors.
     pub(crate) fn map(
         &self,
+        background: &Background,
         client: &StorageClient,
         device: DeviceId,
         (region, part): (&str, u32),
-        bytes: u64,
-        active_units: Option<u32>,
+        (bytes, active_units): (u64, Option<u32>),
         numa_node: Option<u32>,
     ) -> Result<Arc<HostPart>> {
         let key = (
@@ -285,11 +338,45 @@ impl HostParts {
                         held.bytes
                     )));
                 }
-                held.ensure_registered_units(active_units.unwrap_or(held.units))?;
+                held.ensure_registered_units(background, active_units.unwrap_or(held.units))?;
                 Ok(())
             },
-            || HostPart::map(client, device, region, part, bytes, active_units, numa_node),
+            || {
+                HostPart::map(
+                    background,
+                    client,
+                    device,
+                    (region, part),
+                    (bytes, active_units),
+                    numa_node,
+                )
+            },
         )
+    }
+
+    /// Registers the segments covering units `0..units` of every part of host region `region` of
+    /// `deployment` this process maps, and returns how many parts it holds.
+    ///
+    /// The process calls this before it asks the Storage Server to make `units` units of the
+    /// region active ([`crate::storage::client::StorageClient::attach_host_with_limit`]): the
+    /// server's buffer pool hands an active unit to a scheduler at once, and a copy that then
+    /// addresses the unit beside online steps resolves its host range against the registrations
+    /// made already, never registering one itself ([`HostPart::range`]). A part the region does
+    /// not map in this process yet is mapped and registered once the region is attached
+    /// ([`Self::map`]), before its classes reach the scheduler.
+    ///
+    /// # Errors
+    ///
+    /// The driver's refusal of a registration; the parts registered before it keep theirs.
+    pub(crate) fn register_ahead(
+        &self,
+        background: &Background,
+        deployment: Option<&str>,
+        region: &str,
+        units: u32,
+    ) -> Result<usize> {
+        self.cache
+            .register_region(background, (deployment, region), units)
     }
 
     /// Prunes the cached slot for `(deployment, region, part)` once no rank or sibling epoch still
@@ -322,6 +409,77 @@ mod tests {
         fn drop(&mut self) {
             self.drops.fetch_add(1, Ordering::AcqRel);
         }
+    }
+
+    impl RegisteredUnits for FakePart {
+        fn register_units(&self, _background: &Background, units: u32) -> Result<()> {
+            self.registered_units.fetch_max(units, Ordering::AcqRel);
+            Ok(())
+        }
+    }
+
+    /// A process grows a host region by registering every part of it that it maps before the
+    /// server makes the new units active: once the region grows, every unit a scheduler can be
+    /// handed lies in a registered segment of each of those parts, and the parts of other
+    /// regions and deployments keep their registrations.
+    #[test]
+    fn a_region_grows_only_over_units_every_mapped_part_registered() {
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let cache = HostPartCache::<FakePart>::default();
+            let drops = Arc::new(AtomicUsize::new(0));
+            let map = |deployment: &str, region: &str, part: u32, registered: u32| {
+                cache
+                    .get_or_map(
+                        (Some(deployment.to_owned()), region.to_owned(), part),
+                        |_| panic!("each part is mapped once"),
+                        || {
+                            Ok(FakePart {
+                                bytes: 4096,
+                                registered_units: AtomicU32::new(registered),
+                                drops: Arc::clone(&drops),
+                            })
+                        },
+                    )
+                    .unwrap()
+            };
+            let grown = [
+                map("dep", "host kv 0", 0, 608),
+                map("dep", "host kv 0", 1, 608),
+            ];
+            let other_region = map("dep", "host kv 1", 0, 608);
+            let other_deployment = map("other", "host kv 0", 0, 608);
+
+            // The server's region holds 608 active units; the process asks it for 1392 only
+            // after registering them, and the server then makes them active.
+            let registered = cache
+                .register_region(background, (Some("dep"), "host kv 0"), 1392)
+                .unwrap();
+            assert_eq!(registered, 2);
+            let active = 1392;
+
+            for unit in 0..active {
+                for part in &grown {
+                    assert!(
+                        unit < part.registered_units.load(Ordering::Acquire),
+                        "unit {unit} is active in a segment the part has not registered"
+                    );
+                }
+            }
+            assert_eq!(other_region.registered_units.load(Ordering::Acquire), 608);
+            assert_eq!(
+                other_deployment.registered_units.load(Ordering::Acquire),
+                608
+            );
+
+            // A region this process maps no part of grows without registering anything here:
+            // its parts are mapped, and registered, once the region is attached.
+            assert_eq!(
+                cache
+                    .register_region(background, (Some("dep"), "host kv 2"), 64)
+                    .unwrap(),
+                0
+            );
+        });
     }
 
     #[test]
@@ -608,52 +766,68 @@ mod tests {
     /// `runtime` is `None`.
     #[test]
     fn host_registration_segment_target_uses_explicit_runtime_and_ignores_tls() {
-        use platform::runtime::{DeviceKind, MockRuntime, RuntimeConfig};
+        platform::background::run(platform::Admission::Immediate, |background| {
+            use platform::runtime::{DeviceKind, MockRuntime, RuntimeConfig};
 
-        use crate::process::control::host::EpochContext;
+            use crate::process::control::host::EpochContext;
 
-        let make_runtime = |slab_bytes: usize| -> Arc<dyn DeviceRuntime> {
-            Arc::new(
-                MockRuntime::open_with_capacity(
-                    DeviceKind::Cpu,
-                    &RuntimeConfig {
-                        devices: vec![DeviceId(0)],
-                        slab_bytes: Some(slab_bytes),
-                        preallocate_bytes: Vec::new(),
-                    },
-                    1 << 30,
-                    2 << 20,
+            let make_runtime = |slab_bytes: usize| -> Arc<dyn DeviceRuntime> {
+                Arc::new(
+                    MockRuntime::open_with_capacity(
+                        background,
+                        DeviceKind::Cpu,
+                        &RuntimeConfig {
+                            devices: vec![DeviceId(0)],
+                            slab_bytes: Some(slab_bytes),
+                            preallocate_bytes: Vec::new(),
+                        },
+                        1 << 30,
+                        2 << 20,
+                    )
+                    .expect("open mock runtime"),
                 )
-                .expect("open mock runtime"),
+            };
+
+            let explicit_rt = make_runtime(16 << 20);
+            let tls_rt = make_runtime(64 << 20);
+            let mut tls_ctx = EpochContext::default();
+            tls_ctx.runtime = Some(tls_rt);
+
+            {
+                let _guard = tls_ctx.enter();
+                assert_eq!(
+                    host_registration_segment_target(
+                        background,
+                        DeviceId(0),
+                        Some(explicit_rt.as_ref())
+                    ),
+                    16 << 20,
+                    "explicit runtime must take precedence over any TLS runtime"
+                );
+                assert_ne!(
+                    host_registration_segment_target(background, DeviceId(0), None),
+                    64 << 20,
+                    "None runtime must not fall back to thread-local EpochContext runtime"
+                );
+            }
+
+            // Fresh thread with no TLS still resolves the explicit runtime's slab size.
+            let explicit_bg = Arc::clone(&explicit_rt);
+            let target = platform::background::spawn(
+                std::thread::Builder::new(),
+                platform::Admission::Immediate,
+                move |background| {
+                    host_registration_segment_target(
+                        background,
+                        DeviceId(0),
+                        Some(explicit_bg.as_ref()),
+                    )
+                },
             )
-        };
-
-        let explicit_rt = make_runtime(16 << 20);
-        let tls_rt = make_runtime(64 << 20);
-        let mut tls_ctx = EpochContext::default();
-        tls_ctx.runtime = Some(tls_rt);
-
-        {
-            let _guard = tls_ctx.enter();
-            assert_eq!(
-                host_registration_segment_target(DeviceId(0), Some(explicit_rt.as_ref())),
-                16 << 20,
-                "explicit runtime must take precedence over any TLS runtime"
-            );
-            assert_ne!(
-                host_registration_segment_target(DeviceId(0), None),
-                64 << 20,
-                "None runtime must not fall back to thread-local EpochContext runtime"
-            );
-        }
-
-        // Fresh thread with no TLS still resolves the explicit runtime's slab size.
-        let explicit_bg = Arc::clone(&explicit_rt);
-        let target = std::thread::spawn(move || {
-            host_registration_segment_target(DeviceId(0), Some(explicit_bg.as_ref()))
-        })
-        .join()
-        .expect("fresh thread succeeds");
-        assert_eq!(target, 16 << 20);
+            .expect("the operating system starts a thread")
+            .join()
+            .expect("fresh thread succeeds");
+            assert_eq!(target, 16 << 20);
+        });
     }
 }

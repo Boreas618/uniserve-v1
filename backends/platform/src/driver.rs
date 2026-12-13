@@ -17,6 +17,7 @@ use std::sync::{Arc, OnceLock};
 
 use libloading::Library;
 
+use crate::Background;
 use crate::sys::cuda as sys;
 use crate::{Error, Result};
 
@@ -721,7 +722,12 @@ fn next_reservation_hint(current: u64, span: u64, alignment: u64) -> (u64, u64) 
 /// # Errors
 ///
 /// Fails when the driver cannot reserve the range anywhere.
-pub(crate) fn reserve_addresses(driver: &Driver, bytes: usize, alignment: usize) -> Result<u64> {
+pub(crate) fn reserve_addresses(
+    background: &Background,
+    driver: &Driver,
+    bytes: usize,
+    alignment: usize,
+) -> Result<u64> {
     let alignment = alignment.max(1) as u64;
     let span = bytes as u64;
     let mut hint = 0;
@@ -731,7 +737,7 @@ pub(crate) fn reserve_addresses(driver: &Driver, bytes: usize, alignment: usize)
         Some(updated)
     });
     let mut address = 0;
-    let _gate = crate::driver_gate::enter_driver_op("cuMemAddressReserve");
+    let _gate = crate::driver_gate::enter_driver_op(background, "cuMemAddressReserve");
     driver.check(
         // SAFETY: the driver writes the base of a new range to the local
         // `address`.

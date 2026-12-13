@@ -84,9 +84,9 @@ use ::storage::protocol::{
 };
 use anyhow::Context as _;
 use platform::{
-    CudaEvent, DeviceAllocation, DeviceRange, Event, EventFlags, HostRegistration, Lease, Nvml,
-    PeerMapping, Pitched, PitchedBatch, PrimaryContext, Recording, ShareableHandle, SmCopier,
-    Stream,
+    Background, CudaEvent, DeviceAllocation, DeviceRange, Event, EventFlags, HostRegistration,
+    Lease, Nvml, PeerMapping, Pitched, PitchedBatch, PrimaryContext, Recording, ShareableHandle,
+    SmCopier, Stream,
 };
 
 use super::quiet::{self, Measured, Room, Stop, Verdict};
@@ -155,13 +155,15 @@ pub struct Arguments {
 }
 
 /// Runs the step: calibrates the host as `arguments` state and writes the record to its output.
+/// `background` is the capability of the step's thread, which creates, maps and registers the
+/// storage the copies are timed over.
 ///
 /// # Errors
 ///
 /// Fails when a path cannot be timed or the record cannot be written.
-pub fn run(arguments: &Arguments) -> anyhow::Result<()> {
+pub fn run(background: &Background, arguments: &Arguments) -> anyhow::Result<()> {
     if arguments.remote_only {
-        let remote = probe(arguments).map_err(|stop| match stop {
+        let remote = probe(background, arguments).map_err(|stop| match stop {
             Stop::Refused(refusal) => anyhow::anyhow!("{refusal}"),
             Stop::Overran { .. } => unreachable!("only a recording bounds its copies"),
             Stop::Failed(error) => error.into(),
@@ -204,7 +206,7 @@ pub fn run(arguments: &Arguments) -> anyhow::Result<()> {
                 .saturating_mul(1 << 20)
                 .saturating_mul(u64::from(arguments.samples) + 1);
             let decided = quiet::record(nvml, &timed, per_path, &arguments.output, |room| {
-                calibrate(arguments, Some(room), true)
+                calibrate(background, arguments, Some(room), true)
             })?;
             write_verdict(verdict, &decided)?;
             match decided {
@@ -216,12 +218,13 @@ pub fn run(arguments: &Arguments) -> anyhow::Result<()> {
             }
         }
         _ => {
-            let measured =
-                calibrate(arguments, room.as_ref(), false).map_err(|stop| match stop {
+            let measured = calibrate(background, arguments, room.as_ref(), false).map_err(
+                |stop| match stop {
                     Stop::Refused(refusal) => anyhow::anyhow!("{refusal}"),
                     Stop::Overran { .. } => unreachable!("only a recording bounds its copies"),
                     Stop::Failed(error) => error.into(),
-                })?;
+                },
+            )?;
             measured
                 .calibration
                 .write(&arguments.output)
@@ -319,6 +322,7 @@ fn write_verdict(path: &std::path::Path, verdict: &Verdict) -> anyhow::Result<()
 /// [`Stop::Failed`] when the driver shows no GPU (without `--host-only`), a path cannot be timed,
 /// or the record does not hold together.
 pub fn calibrate(
+    background: &Background,
     arguments: &Arguments,
     room: Option<&Room<'_>>,
     bounded: bool,
@@ -396,23 +400,29 @@ pub fn calibrate(
     // First each link with the method's sample, which sizes the chunks the Transfer Server cuts
     // its copies over the link into; then every path again with copies of those chunks, so a
     // link's rate is the rate its chunks copy at, which the Transfer Server paces the link to.
-    fits(Scratch::needs(&gpus, &timing, false, false)?)?;
+    fits(Scratch::needs(background, &gpus, &timing, false, false)?)?;
     timing.started = Some(Instant::now());
     let probe = {
-        let scratch = timing.preparing(|| Scratch::of(&gpus, &timing))?;
+        let scratch = timing.preparing(|| Scratch::of(background, &gpus, &timing))?;
         timing.links(&gpus, &scratch)?
     };
     let timing = timing.chunked(&probe, chunk);
-    fits(Scratch::needs(&gpus, &timing, true, arguments.fabric)?)?;
+    fits(Scratch::needs(
+        background,
+        &gpus,
+        &timing,
+        true,
+        arguments.fabric,
+    )?)?;
     let links;
     let ends;
     let mut pooled = Vec::with_capacity(pools.len());
     let rows;
     let mut remote = Vec::new();
     {
-        let scratch = timing.preparing(|| Scratch::of(&gpus, &timing))?;
+        let scratch = timing.preparing(|| Scratch::of(background, &gpus, &timing))?;
         links = timing.links(&gpus, &scratch)?;
-        ends = timing.ends(&gpus, &scratch)?;
+        ends = timing.ends(background, &gpus, &scratch)?;
         for pool in pools {
             let bytes_per_second = timing.pool(&gpus, &scratch, &pool)?;
             pooled.push(PoolBandwidth {
@@ -420,14 +430,14 @@ pub fn calibrate(
                 bytes_per_second,
             });
         }
-        rows = timing.rows(&gpus, &scratch, &links, &widths, chunk)?;
+        rows = timing.rows(background, &gpus, &scratch, &links, &widths, chunk)?;
         let device = |gpu: &Gpu| LinkEnd::Device { gpu: gpu.uuid };
         if arguments.fabric {
             for (gpu, own) in gpus.iter().zip(&scratch) {
                 remote.push(RemoteCost {
                     path: RemotePath::Fabric,
                     destination: device(gpu),
-                    cost: timing.fabric(&gpus, gpu, own)?,
+                    cost: timing.fabric(background, &gpus, gpu, own)?,
                 });
             }
         }
@@ -446,10 +456,10 @@ pub fn calibrate(
         "the measurement's copies, beside preparing their storage and connections"
     );
     // The measurement's storage is released before the contexts are measured.
-    platform::reclaim::flush()?;
+    platform::reclaim::flush(background)?;
     let contexts = context_bytes(&gpus)?;
     drop(held);
-    platform::reclaim::flush()?;
+    platform::reclaim::flush(background)?;
 
     let calibration = Calibration {
         format: super::FORMAT,
@@ -477,7 +487,7 @@ pub fn calibrate(
 ///
 /// [`Stop::Refused`] naming the GPU the storage does not fit on, or [`Stop::Failed`] when a path
 /// cannot be timed.
-fn probe(arguments: &Arguments) -> Result<Vec<RemoteCost>, Stop> {
+fn probe(background: &Background, arguments: &Arguments) -> Result<Vec<RemoteCost>, Stop> {
     let method = Method {
         chunk_us: arguments.chunk_us,
         sample_bytes: arguments.sample_mib << 20,
@@ -498,17 +508,23 @@ fn probe(arguments: &Arguments) -> Result<Vec<RemoteCost>, Stop> {
     // Without the links' first timing every copy is of the method's sample.
     let timing = Timing::of(method)?;
     if let Some(room) = &room {
-        room.fits(&Scratch::needs(&gpus, &timing, false, arguments.fabric)?)?;
+        room.fits(&Scratch::needs(
+            background,
+            &gpus,
+            &timing,
+            false,
+            arguments.fabric,
+        )?)?;
     }
     let mut remote = Vec::new();
     {
-        let scratch = Scratch::of(&gpus, &timing)?;
+        let scratch = Scratch::of(background, &gpus, &timing)?;
         if arguments.fabric {
             for (gpu, own) in gpus.iter().zip(&scratch) {
                 remote.push(RemoteCost {
                     path: RemotePath::Fabric,
                     destination: LinkEnd::Device { gpu: gpu.uuid },
-                    cost: timing.fabric(&gpus, gpu, own)?,
+                    cost: timing.fabric(background, &gpus, gpu, own)?,
                 });
             }
         }
@@ -519,9 +535,9 @@ fn probe(arguments: &Arguments) -> Result<Vec<RemoteCost>, Stop> {
             remote.extend(timing.remote_reads::<mooncake::Engine>(&gpus, &scratch)?);
         }
     }
-    platform::reclaim::flush()?;
+    platform::reclaim::flush(background)?;
     drop(held);
-    platform::reclaim::flush()?;
+    platform::reclaim::flush(background)?;
     Ok(remote)
 }
 
@@ -553,11 +569,10 @@ struct Scratch {
     host_destination: Arc<Registered>,
 }
 
-/// A host buffer registered with a GPU's context. Fields drop in order: the registration is
-/// undone before the buffer is unmapped.
+/// A host buffer registered with a GPU's context; the registration keeps the buffer mapped until
+/// it was undone.
 struct Registered {
     registration: HostRegistration,
-    _map: HostMap,
 }
 
 impl Registered {
@@ -573,11 +588,11 @@ impl Registered {
 impl Scratch {
     /// Each of `gpus`' scratch, large enough for every copy `timing` makes of the GPU's storage
     /// and of host storage on its NUMA node.
-    fn of(gpus: &Gpus, timing: &Timing) -> Result<Vec<Self>, Error> {
+    fn of(background: &Background, gpus: &Gpus, timing: &Timing) -> Result<Vec<Self>, Error> {
         gpus.iter()
             .map(|gpu| {
                 let (bytes, host_source, host_destination) = Self::sizes(gpu, timing);
-                Self::new(gpu, bytes, host_source, host_destination)
+                Self::new(background, gpu, bytes, host_source, host_destination)
             })
             .collect()
     }
@@ -610,6 +625,7 @@ impl Scratch {
     /// `ends` a storage of its own for each GPU that copies into it ([`Timing::ends`]), and with
     /// `fabric` the allocation each GPU exports for the fabric copies ([`Timing::fabric`]).
     fn needs(
+        background: &Background,
         gpus: &Gpus,
         timing: &Timing,
         ends: bool,
@@ -617,7 +633,7 @@ impl Scratch {
     ) -> Result<Vec<(platform::DeviceUuid, u64)>, Error> {
         gpus.iter()
             .map(|gpu| {
-                let granularity = DeviceAllocation::granularity(gpu.device)?.max(1);
+                let granularity = DeviceAllocation::granularity(background, gpu.device)?.max(1);
                 let rounded = |bytes: usize| bytes.next_multiple_of(granularity) as u64;
                 let (bytes, _, _) = Self::sizes(gpu, timing);
                 let mut needed = 2 * rounded(bytes);
@@ -641,6 +657,7 @@ impl Scratch {
     /// `gpu`'s scratch: two device allocations of `bytes` and disjoint registered host buffers
     /// of `host_source_bytes` (read by H2D) and `host_destination_bytes` (written by D2H).
     fn new(
+        background: &Background,
         gpu: &Gpu,
         bytes: usize,
         host_source_bytes: usize,
@@ -648,24 +665,25 @@ impl Scratch {
     ) -> Result<Self, Error> {
         let stream = Stream::with_least_priority(gpu.device)?;
         let source = Arc::new(DeviceAllocation::exportable(
+            background,
             gpu.device,
             bytes,
             &gpu.readers,
         )?);
         let destination = Arc::new(DeviceAllocation::exportable(
+            background,
             gpu.device,
             bytes,
             &gpu.readers,
         )?);
         let register_host = |host_bytes: usize| -> Result<Arc<Registered>, Error> {
             let map = HostMap::new(&host_buffer(gpu.numa_node, host_bytes)?, host_bytes, true)?;
-            // SAFETY: `map` maps the range until after the registration drops.
+            let pointer = map.address() as *mut u8;
+            // SAFETY: `map` maps the range, and the registration keeps it until its deferred
+            // unregistration ran.
             let registration =
-                unsafe { HostRegistration::new(gpu.device, map.address() as *mut u8, host_bytes) }?;
-            Ok(Arc::new(Registered {
-                registration,
-                _map: map,
-            }))
+                unsafe { HostRegistration::new(background, gpu.device, map, pointer, host_bytes) }?;
+            Ok(Arc::new(Registered { registration }))
         };
         let host_source = register_host(host_source_bytes)?;
         let host_destination = register_host(host_destination_bytes)?;
@@ -905,7 +923,12 @@ impl Timing {
     /// storage's egress into and ingress from every GPU of `gpus`, and each GPU's egress into
     /// every other GPU that reaches it and ingress from every GPU it reaches; and each end's
     /// duplex, both sets of copies at once; none without GPUs.
-    fn ends(&self, gpus: &Gpus, scratch: &[Scratch]) -> Result<Vec<EndBandwidth>, Stop> {
+    fn ends(
+        &self,
+        background: &Background,
+        gpus: &Gpus,
+        scratch: &[Scratch],
+    ) -> Result<Vec<EndBandwidth>, Stop> {
         let mut ends = Vec::new();
         if gpus.is_empty() {
             return Ok(ends);
@@ -987,6 +1010,7 @@ impl Timing {
                 lanes.push((
                     Stream::with_least_priority(gpu.device)?,
                     Arc::new(DeviceAllocation::exportable(
+                        background,
                         gpu.device,
                         bytes,
                         &gpu.readers,
@@ -1129,6 +1153,7 @@ impl Timing {
     /// into a GPU (none on a host whose GPUs reach no peer). None without GPUs or widths.
     fn rows(
         &self,
+        background: &Background,
         gpus: &Gpus,
         scratch: &[Scratch],
         links: &[LinkCost],
@@ -1188,7 +1213,7 @@ impl Timing {
         }
 
         let mut same_device_sm = Some(
-            self.preparing(|| SmCopier::new(first.device))
+            self.preparing(|| SmCopier::new(background, first.device))
                 .map_err(Stop::from)?,
         );
         for (source, destination, stream, to, from) in timed {
@@ -1356,7 +1381,13 @@ impl Timing {
     /// The cost of copies into `gpu`'s scratch (`own`) from an allocation of another GPU of
     /// `gpus` imported on `gpu` by its fabric handle: the slowest over every other GPU, or over
     /// `gpu` itself on a host of one GPU.
-    fn fabric(&self, gpus: &Gpus, gpu: &Gpu, own: &Scratch) -> Result<Cost, Stop> {
+    fn fabric(
+        &self,
+        background: &Background,
+        gpus: &Gpus,
+        gpu: &Gpu,
+        own: &Scratch,
+    ) -> Result<Cost, Stop> {
         let mut exporters: Vec<&Gpu> = gpus
             .iter()
             .filter(|other| other.device != gpu.device)
@@ -1369,8 +1400,9 @@ impl Timing {
             // The exporter's allocation and its import here are prepared, not copied: the import
             // maps the exporter's bytes while `exported` lives.
             let (_exported, import) = self.preparing(|| -> Result<_, Stop> {
-                let exported = DeviceAllocation::retainable(exporter.device, self.sample, &[])?;
-                let Some(ShareableHandle::Fabric(handle)) = exported.export()? else {
+                let exported =
+                    DeviceAllocation::retainable(background, exporter.device, self.sample, &[])?;
+                let Some(ShareableHandle::Fabric(handle)) = exported.export(background)? else {
                     return Err(Error::Calibration(format!(
                         "step finds that {} exports no fabric handle: calibrate without --fabric",
                         platform::DeviceUuid(exporter.uuid)
@@ -1378,6 +1410,7 @@ impl Timing {
                     .into());
                 };
                 let import = PeerMapping::import(
+                    background,
                     gpu.device,
                     &ShareableHandle::Fabric(handle),
                     exported.len(),

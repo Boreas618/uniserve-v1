@@ -56,9 +56,9 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use anyhow::Context as _;
-use platform::DeviceId;
 use platform::private::StorageAccounting;
 use platform::runtime::DeviceRuntime;
+use platform::{Background, DeviceId};
 use proto::request::StandbyStorage;
 use serde::{Deserialize, Serialize};
 use service::lock;
@@ -458,6 +458,7 @@ impl StorageClient {
     /// slots. Returns `Ok(None)` if another rank of the same epoch already registered `device`.
     pub(crate) fn register_private_device(
         self: &Arc<Self>,
+        background: &Background,
         device: DeviceId,
         tag: StorageTag,
     ) -> Result<Option<AccountingGuard>> {
@@ -489,7 +490,7 @@ impl StorageClient {
             raising: Mutex::new(()),
             scope: platform::private::current_scope(),
         });
-        Ok(hub.register_slot(self.inner.epoch, backend)?)
+        Ok(hub.register_slot(background, self.inner.epoch, backend)?)
     }
 
     /// Records the process's CUDA primary-context baseline on `device` once on first startup so

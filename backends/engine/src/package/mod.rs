@@ -54,6 +54,7 @@ use crate::storage::pool::Blocks;
 use crate::storage::pool::View;
 use host::{Files, Meta, Overwritten, Replaced, Runtime};
 pub(crate) use host::{element, package_element};
+use platform::Background;
 use shapes::{NO_REQUESTS, NO_WORKSPACE, ProbedShapes, lend_checkpoint, refused};
 
 /// The function of a model that computes an image's rows of its context keyed by content.
@@ -686,10 +687,11 @@ pub(crate) fn serves(
     serves_architecture(builtins, module, architecture)
 }
 
-/// Where a model loads from and onto: its checkpoint, the mesh of its ranks, each block's mesh
+/// Where a model loads from and onto: its checkpoint with the format its weights are read in
+/// (`load.format`: `auto`, `safetensors`, `dummy`, ...), the mesh of its ranks, each block's mesh
 /// with the weights no block reads, and the order of its experts.
 pub(crate) type Placement<'a> = (
-    &'a Arc<weights::Checkpoint>,
+    (&'a Arc<weights::Checkpoint>, &'a str),
     DeviceMesh,
     (&'a BTreeMap<String, DeviceMesh>, &'a [String]),
     &'a ExpertOrder,
@@ -709,7 +711,7 @@ pub(crate) fn acceptance(
 
 /// The model the deployment's `module` or the built-in packages' module `builtins` registers
 /// for `architecture`, opened over `checkpoint` at the rank's place `mesh` and read through
-/// `loader` in `load_format`; `bracketed` names the module functions the generation's probes
+/// `loader` in `load_format` (both of the placement); `bracketed` names the module functions the generation's probes
 /// attach to, `drafts` states how many speculative draft tokens the deployment proposes per
 /// step (`0` without speculation) and `acceptance` how its verifications accept them (the rule,
 /// how the drafter drafts and the synthetic rule's rates), which the model reads when it opens,
@@ -722,12 +724,12 @@ pub(crate) fn acceptance(
 /// No model registered for the architecture, a module whose `main` or the model's `open` fails,
 /// or a forward that lays out no context of every layer's keys and values.
 pub(crate) fn load_with_format(
+    background: &Background,
     (builtins, module): (&Module, Option<&Module>),
     architecture: &str,
-    (checkpoint, mesh, (blocks, unread), order): Placement<'_>,
+    ((checkpoint, load_format), mesh, (blocks, unread), order): Placement<'_>,
     loader: &CheckpointLoader<'_>,
     bracketed: &[String],
-    load_format: &str,
     (drafts, acceptance): (u32, &hlse::progress::Acceptance),
 ) -> weights::Result<Arc<crate::package::PackageModel>> {
     let placed_in_blocks = !blocks.is_empty();
@@ -742,8 +744,7 @@ pub(crate) fn load_with_format(
     } = shapes::cached_probe(
         (builtins, module),
         architecture,
-        (checkpoint, mesh, (blocks, unread), order),
-        load_format,
+        ((checkpoint, load_format), mesh, (blocks, unread), order),
         (drafts, acceptance),
     )?;
     let Opened {
@@ -756,12 +757,12 @@ pub(crate) fn load_with_format(
         files,
         open_keys,
     } = open_with_format(
+        background,
         (builtins, module),
         architecture,
-        (checkpoint, mesh, (blocks, unread), order),
+        ((checkpoint, load_format), mesh, (blocks, unread), order),
         loader,
         bracketed,
-        load_format,
         (drafts, acceptance),
     )?;
     #[derive(Debug)]
@@ -865,12 +866,12 @@ pub(crate) struct Opened {
 /// No model registered for the architecture, or a module whose `main` or the model's `open`
 /// fails.
 pub(crate) fn open_with_format(
+    background: &Background,
     (builtins, module): (&Module, Option<&Module>),
     architecture: &str,
-    (checkpoint, mesh, (blocks, unread), order): Placement<'_>,
+    ((checkpoint, load_format), mesh, (blocks, unread), order): Placement<'_>,
     loader: &CheckpointLoader<'_>,
     bracketed: &[String],
-    load_format: &str,
     (drafts, acceptance): (u32, &hlse::progress::Acceptance),
 ) -> weights::Result<Opened> {
     if !serves_architecture(builtins, module, architecture)? {
@@ -947,7 +948,7 @@ pub(crate) fn open_with_format(
                 &(checkpoint, mesh),
             );
             let finalized = match &model {
-                Ok(_) => lock(&tensor_host).finalize_open(),
+                Ok(_) => lock(&tensor_host).finalize_open(background),
                 Err(_) => Ok(()),
             };
             drop(entered);
@@ -2255,128 +2256,132 @@ mod tests {
     /// serving worker invoking its own `PackageModel` and `Kernels` stores.
     #[test]
     fn clone_instance_isolates_wasm_model_and_kernel_stores_from_driver_gate_abba() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::{Arc, Barrier, mpsc};
+        platform::background::run(platform::Admission::Immediate, |background| {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::{Arc, Barrier, mpsc};
 
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("config.json"),
-            r#"{"architectures":["TestkitPlannedMedia"]}"#,
-        )
-        .unwrap();
-        let deployment_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/crates/testkit/tests/deployment");
-        let deployment = super::module(&proto::config::Package {
-            directory: deployment_dir.to_string_lossy().into_owned(),
-            digest: String::new(),
-            kernels: proto::config::Kernels::new(),
-        })
-        .expect("build testkit-deployment wasm module");
-        let builtins = registry::tree_builtins().expect("build builtins");
-        let checkpoint = Arc::new(super::config_checkpoint(dir.path(), None).unwrap());
-        let store = weights::MetaWeights::new();
-        let loader = super::loader(&checkpoint, &store).unwrap();
-        let blocks =
-            std::collections::BTreeMap::from([("block".to_owned(), hlse::mesh::DeviceMesh::WHOLE)]);
-
-        let scope = ops::SourceScope::new();
-        let _scope = scope.enter();
-        let serving = super::load_with_format(
-            (builtins, Some(&deployment)),
-            "TestkitPlannedMedia",
-            (
-                &checkpoint,
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("config.json"),
+                r#"{"architectures":["TestkitPlannedMedia"]}"#,
+            )
+            .unwrap();
+            let deployment_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/crates/testkit/tests/deployment");
+            let deployment = super::module(&proto::config::Package {
+                directory: deployment_dir.to_string_lossy().into_owned(),
+                digest: String::new(),
+                kernels: proto::config::Kernels::new(),
+            })
+            .expect("build testkit-deployment wasm module");
+            let builtins = registry::tree_builtins().expect("build builtins");
+            let checkpoint = Arc::new(super::config_checkpoint(dir.path(), None).unwrap());
+            let store = weights::MetaWeights::new();
+            let loader = super::loader(&checkpoint, &store).unwrap();
+            let blocks = std::collections::BTreeMap::from([(
+                "block".to_owned(),
                 hlse::mesh::DeviceMesh::WHOLE,
-                (&blocks, &[]),
-                &ops::family::ExpertOrder::new(),
-            ),
-            &loader,
-            &[],
-            "safetensors",
-            (0, &hlse::progress::Acceptance::default()),
-        )
-        .expect("load TestkitPlannedMedia");
-        let capture = serving.clone_instance().expect("clone isolated instance");
-        let media_packages = serving.clone_packages().expect("clone isolated packages");
+            )]);
 
-        // Disjoint `Loaded` model stores, disjoint `Kernels` dispatch stores, and disjoint
-        // `Runtime` hosts eliminate every shared Wasm lock and `Runtime::axes` race.
-        assert!(!Arc::ptr_eq(&serving.instance, &capture.instance));
-        assert!(!Arc::ptr_eq(&serving.kernels, &capture.kernels));
-        assert!(!Arc::ptr_eq(
-            serving.kernels.loaded(),
-            capture.kernels.loaded()
-        ));
-        assert!(!Arc::ptr_eq(&serving.packages(), &media_packages));
+            let scope = ops::SourceScope::new();
+            let _scope = scope.enter();
+            let serving = super::load_with_format(
+                background,
+                (builtins, Some(&deployment)),
+                "TestkitPlannedMedia",
+                (
+                    (&checkpoint, "safetensors"),
+                    hlse::mesh::DeviceMesh::WHOLE,
+                    (&blocks, &[]),
+                    &ops::family::ExpertOrder::new(),
+                ),
+                &loader,
+                &[],
+                (0, &hlse::progress::Acceptance::default()),
+            )
+            .expect("load TestkitPlannedMedia");
+            let capture = serving.clone_instance().expect("clone isolated instance");
+            let media_packages = serving.clone_packages().expect("clone isolated packages");
 
-        // Verify `Runtime::axes` isolation between serving and capture instances.
-        {
-            let cap_loaded = service::lock(&capture.instance.0);
-            service::lock(&cap_loaded.host).partition(Some(vec![hlse::mesh::Axis::Experts]));
-        }
-        {
-            let srv_loaded = service::lock(&serving.instance.0);
-            service::lock(&srv_loaded.host).partition(Some(vec![hlse::mesh::Axis::Tensor]));
-            assert_eq!(
-                service::lock(&srv_loaded.host).position(hlse::mesh::Axis::Tensor),
-                Ok(Some(0))
-            );
-            assert!(
-                service::lock(&srv_loaded.host)
-                    .position(hlse::mesh::Axis::Experts)
-                    .is_err()
-            );
-        }
-        {
-            let cap_loaded = service::lock(&capture.instance.0);
-            assert_eq!(
-                service::lock(&cap_loaded.host).position(hlse::mesh::Axis::Experts),
-                Ok(Some(0))
-            );
-        }
+            // Disjoint `Loaded` model stores, disjoint `Kernels` dispatch stores, and disjoint
+            // `Runtime` hosts eliminate every shared Wasm lock and `Runtime::axes` race.
+            assert!(!Arc::ptr_eq(&serving.instance, &capture.instance));
+            assert!(!Arc::ptr_eq(&serving.kernels, &capture.kernels));
+            assert!(!Arc::ptr_eq(
+                serving.kernels.loaded(),
+                capture.kernels.loaded()
+            ));
+            assert!(!Arc::ptr_eq(&serving.packages(), &media_packages));
 
-        // Deterministic AB-BA concurrency check (zero sleep/yield/timeout):
-        // Thread B (serving worker) holds Side A (`GroupHold::enter(GroupMode::Eager)`).
-        // Thread A (capture thread) holds BOTH `capture.instance.0` AND `capture.kernels.loaded().0`,
-        // signals Thread B, then blocks inside `driver_gate::run_plan_gated(true, ..)` waiting for
-        // Side A to drain. While holding Side A, Thread B locks BOTH `serving.instance.0` and
-        // `serving.kernels.loaded().0` — impossible without deadlock if either store were aliased.
-        let b_in_eager = Arc::new(Barrier::new(2));
-        let (a_locked_tx, a_locked_rx) = mpsc::sync_channel::<()>(1);
-        let ran_plan = Arc::new(AtomicBool::new(false));
+            // Verify `Runtime::axes` isolation between serving and capture instances.
+            {
+                let cap_loaded = service::lock(&capture.instance.0);
+                service::lock(&cap_loaded.host).partition(Some(vec![hlse::mesh::Axis::Experts]));
+            }
+            {
+                let srv_loaded = service::lock(&serving.instance.0);
+                service::lock(&srv_loaded.host).partition(Some(vec![hlse::mesh::Axis::Tensor]));
+                assert_eq!(
+                    service::lock(&srv_loaded.host).position(hlse::mesh::Axis::Tensor),
+                    Ok(Some(0))
+                );
+                assert!(
+                    service::lock(&srv_loaded.host)
+                        .position(hlse::mesh::Axis::Experts)
+                        .is_err()
+                );
+            }
+            {
+                let cap_loaded = service::lock(&capture.instance.0);
+                assert_eq!(
+                    service::lock(&cap_loaded.host).position(hlse::mesh::Axis::Experts),
+                    Ok(Some(0))
+                );
+            }
 
-        let capture_bg = Arc::clone(&capture);
-        let b_in_eager_bg = Arc::clone(&b_in_eager);
-        let ran_plan_bg = Arc::clone(&ran_plan);
-        let capture_thread = std::thread::spawn(move || {
-            b_in_eager_bg.wait();
-            let _cap_model = service::lock(&capture_bg.instance.0);
-            let _cap_kernels = service::lock(&capture_bg.kernels.loaded().0);
-            a_locked_tx.send(()).unwrap();
-            platform::driver_gate::run_plan_gated(true, || {
-                ran_plan_bg.store(true, Ordering::Release);
+            // Deterministic AB-BA concurrency check (zero sleep/yield/timeout):
+            // Thread B (serving worker) holds Side A (`GroupHold::enter(GroupMode::Eager)`).
+            // Thread A (capture thread) holds BOTH `capture.instance.0` AND `capture.kernels.loaded().0`,
+            // signals Thread B, then blocks inside `driver_gate::run_plan_gated(true, ..)` waiting for
+            // Side A to drain. While holding Side A, Thread B locks BOTH `serving.instance.0` and
+            // `serving.kernels.loaded().0` — impossible without deadlock if either store were aliased.
+            let b_in_eager = Arc::new(Barrier::new(2));
+            let (a_locked_tx, a_locked_rx) = mpsc::sync_channel::<()>(1);
+            let ran_plan = Arc::new(AtomicBool::new(false));
+
+            let capture_bg = Arc::clone(&capture);
+            let b_in_eager_bg = Arc::clone(&b_in_eager);
+            let ran_plan_bg = Arc::clone(&ran_plan);
+            let capture_thread = std::thread::spawn(move || {
+                b_in_eager_bg.wait();
+                let _cap_model = service::lock(&capture_bg.instance.0);
+                let _cap_kernels = service::lock(&capture_bg.kernels.loaded().0);
+                a_locked_tx.send(()).unwrap();
+                platform::driver_gate::run_plan_gated(true, || {
+                    ran_plan_bg.store(true, Ordering::Release);
+                });
             });
-        });
 
-        let eager_scope =
-            platform::driver_gate::GroupHold::enter(platform::driver_gate::GroupMode::Eager);
-        b_in_eager.wait();
-        a_locked_rx.recv().unwrap();
+            let eager_scope =
+                platform::driver_gate::GroupHold::enter(platform::driver_gate::GroupMode::Eager);
+            b_in_eager.wait();
+            a_locked_rx.recv().unwrap();
 
-        // Thread A holds capture's Wasm locks and is blocked behind `eager_scope`; Thread B must
-        // acquire serving's Wasm model and kernel dispatch locks with zero contention or deadlock.
-        {
-            let srv_model = service::lock(&serving.instance.0);
-            let _srv_host = service::lock(&srv_model.host);
-            let srv_kernels = service::lock(&serving.kernels.loaded().0);
-            let _srv_khost = service::lock(&srv_kernels.host);
-        }
+            // Thread A holds capture's Wasm locks and is blocked behind `eager_scope`; Thread B must
+            // acquire serving's Wasm model and kernel dispatch locks with zero contention or deadlock.
+            {
+                let srv_model = service::lock(&serving.instance.0);
+                let _srv_host = service::lock(&srv_model.host);
+                let srv_kernels = service::lock(&serving.kernels.loaded().0);
+                let _srv_khost = service::lock(&srv_kernels.host);
+            }
 
-        drop(eager_scope);
-        capture_thread
-            .join()
-            .expect("capture thread finishes cleanly");
-        assert!(ran_plan.load(Ordering::Acquire));
+            drop(eager_scope);
+            capture_thread
+                .join()
+                .expect("capture thread finishes cleanly");
+            assert!(ran_plan.load(Ordering::Acquire));
+        })
     }
 
     /// `dispatch::Kernels::clone_instance` creates an independent `Loaded` store/mutex and

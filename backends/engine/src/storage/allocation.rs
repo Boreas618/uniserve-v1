@@ -19,8 +19,8 @@ use platform::private::{self, PrivateAllocation, PrivateReservation};
 use platform::reclaim::Completion;
 use platform::runtime::{DeviceRuntime, EpochId, SlabLease};
 use platform::{
-    DeviceAllocation, DeviceId, DeviceRange, DualMapping, DualView, HostRegistration, Lease,
-    PeerMapping, Protection, Quiet, ReadWrite, SegmentKind,
+    Background, DeviceAllocation, DeviceId, DeviceRange, DualMapping, DualView, HostRegistration,
+    Lease, PeerMapping, Protection, Quiet, ReadWrite, SegmentKind,
 };
 use storage::Key;
 use tensor::{DType, Shape, Tensor};
@@ -198,25 +198,29 @@ enum Kind {
     },
 }
 
-/// Registers `[pointer, pointer + len)` with CUDA (`HostRegistration::register` already pre-faults
-/// the range once outside `driver_gate` before calling `cuMemHostRegister_v2`).
+/// Registers `[pointer, pointer + len)` of `memory` with CUDA (`HostRegistration::register`
+/// already pre-faults the range once outside `driver_gate` before calling
+/// `cuMemHostRegister_v2`). The registration holds `memory`, so the range stays mapped until its
+/// deferred unregistration ran on the release thread, whenever its other owners drop it.
 ///
 /// # Safety
-/// `[pointer, pointer + len)` must lie within a live mapping that outlives the returned
-/// [`HostRegistration`] and must not overlap any active registration on `device`.
+/// `[pointer, pointer + len)` must lie within `memory` and must not overlap any active
+/// registration on `device`.
 unsafe fn register_host_slice(
+    background: &Background,
     device: DeviceId,
     read_only: bool,
+    memory: Arc<SharedMap>,
     pointer: *mut u8,
     len: usize,
 ) -> Result<HostRegistration> {
-    // SAFETY: caller guarantees `[pointer, pointer + len)` is live, disjoint, and outlives the
-    // registration.
+    // SAFETY: caller guarantees `[pointer, pointer + len)` lies inside `memory`, which the
+    // registration keeps mapped, and overlaps no other registration.
     let registration = unsafe {
         if read_only {
-            HostRegistration::read_only(device, pointer, len)
+            HostRegistration::read_only(background, device, memory, pointer, len)
         } else {
-            HostRegistration::new(device, pointer, len)
+            HostRegistration::new(background, device, memory, pointer, len)
         }
     }?;
     Ok(registration)
@@ -236,16 +240,19 @@ unsafe fn register_host_slice(
 ///
 /// A release's own failure, or that the release thread is gone: the storage is still allocated,
 /// and the caller does not state it as given back.
-pub(crate) fn await_returned(released: impl IntoIterator<Item = Completion>) -> Result<()> {
+pub(crate) fn await_returned(
+    background: &Background,
+    released: impl IntoIterator<Item = Completion>,
+) -> Result<()> {
     let mut outcome = Ok(());
     for completion in released {
         // Every completion is awaited even after a failure, so no release of this give-back is
         // still running when the caller handles the error.
-        outcome = outcome.and(completion.wait());
+        outcome = outcome.and(completion.wait(background));
     }
     outcome?;
 
-    private::flush_releases();
+    private::flush_releases(background);
     Ok(())
 }
 
@@ -386,6 +393,11 @@ impl<R> HostSegmentTable<R> {
         (start, end)
     }
 
+    /// The registration of segment `idx`, when it was registered.
+    fn registered(&self, idx: usize) -> Option<&R> {
+        self.slots.get(idx).and_then(|slot| slot.reg.get())
+    }
+
     fn ensure_segment<F>(&self, idx: usize, register: F) -> Result<&R>
     where
         F: FnOnce(usize, usize) -> Result<R>,
@@ -473,12 +485,13 @@ enum HostRegistrations {
 }
 
 /// A shared mapping of a host memfd, registered with CUDA so device copies read and write it
-/// directly. Field drop order is load-bearing: `registrations` unregisters before `_memory` unmaps.
+/// directly. Every registration holds the mapping too, so the memfd stays mapped until the last
+/// deferred unregistration ran.
 struct HostMapping {
     registrations: HostRegistrations,
     address: u64,
     bytes: usize,
-    _memory: SharedMap,
+    _memory: Arc<SharedMap>,
 }
 
 /// A shared mapping of a memfd into this process, unmapped when dropped.
@@ -495,7 +508,11 @@ impl Drop for SharedMap {
 }
 
 impl HostMapping {
-    fn mmap_shared(descriptor: &OwnedFd, total_bytes: usize, writable: bool) -> Result<SharedMap> {
+    fn mmap_shared(
+        descriptor: &OwnedFd,
+        total_bytes: usize,
+        writable: bool,
+    ) -> Result<Arc<SharedMap>> {
         use std::os::fd::AsRawFd;
 
         if total_bytes == 0 {
@@ -528,15 +545,16 @@ impl HostMapping {
             ));
         }
 
-        Ok(SharedMap {
+        Ok(Arc::new(SharedMap {
             address: address as usize,
             bytes: total_bytes,
-        })
+        }))
     }
 
     /// Maps `total_bytes` of `descriptor` from its start, writable or read-only, and pins the full
     /// range in `device`'s context (`cuMemHostRegister_v2`).
     fn map(
+        background: &Background,
         descriptor: &OwnedFd,
         total_bytes: usize,
         device: DeviceId,
@@ -548,9 +566,18 @@ impl HostMapping {
         // A read-only mapping registers for reads alone where the device supports it; elsewhere a
         // plain registration is used while the mmap itself remains `PROT_READ`.
         let read_only = !writable && HostRegistration::read_only_supported(device)?;
-        // SAFETY: `[pointer, pointer + total_bytes)` lies strictly inside `memory`, which outlives
-        // `registration` by struct field drop order.
-        let registration = unsafe { register_host_slice(device, read_only, pointer, total_bytes) }?;
+        // SAFETY: `[pointer, pointer + total_bytes)` is the whole of `memory`, which the
+        // registration keeps mapped.
+        let registration = unsafe {
+            register_host_slice(
+                background,
+                device,
+                read_only,
+                Arc::clone(&memory),
+                pointer,
+                total_bytes,
+            )
+        }?;
         let base_address = registration.address();
 
         Ok(Self {
@@ -566,6 +593,7 @@ impl HostMapping {
     /// `0..active_units`, releasing `driver_gate` between segments so live GPU work is never
     /// blocked across a multi-gigabyte monolithic `cuMemHostRegister_v2`.
     fn map_units(
+        background: &Background,
         descriptor: &OwnedFd,
         (limit_units, active_units, part_bytes): (u32, u32, u64),
         target_segment_bytes: u64,
@@ -593,14 +621,14 @@ impl HostMapping {
             bytes: total_bytes,
             _memory: memory,
         };
-        mapping.ensure_registered_units(active_units)?;
+        mapping.ensure_registered_units(background, active_units)?;
         Ok(mapping)
     }
 
     /// Ensures every fixed-stride segment covering `0..active_units` is registered with CUDA.
     /// Already-registered segments are skipped in O(1); newly active segments register one by one,
     /// releasing `driver_gate` between segments.
-    fn ensure_registered_units(&self, active_units: u32) -> Result<()> {
+    fn ensure_registered_units(&self, background: &Background, active_units: u32) -> Result<()> {
         let HostRegistrations::Segmented {
             device,
             read_only,
@@ -612,31 +640,44 @@ impl HostMapping {
         let base = self._memory.address as *mut u8;
         table.ensure_units(active_units, |offset, len| {
             // SAFETY: `[base + offset, base + offset + len)` lies strictly within `self._memory`,
-            // which outlives `self.registrations` by struct field drop order, and fixed-stride
-            // slots never overlap.
-            unsafe { register_host_slice(*device, *read_only, base.add(offset), len) }
+            // which the registration keeps mapped, and fixed-stride slots never overlap.
+            unsafe {
+                register_host_slice(
+                    background,
+                    *device,
+                    *read_only,
+                    Arc::clone(&self._memory),
+                    base.add(offset),
+                    len,
+                )
+            }
         })
     }
 
     /// Resolves `[offset, offset + bytes)` within a single live CUDA host registration.
+    ///
+    /// The range resolves against registrations made already and registers nothing: a copy
+    /// that addresses host pages runs beside online steps, where no driver call may run, and
+    /// the owner registers the segments of the units before the Storage Server makes them active
+    /// ([`Storage::ensure_host_units`]).
+    ///
+    /// # Errors
+    ///
+    /// When the range crosses a segment boundary; a range in a segment that was not registered
+    /// is an [`Error::Invariant`], since every unit a scheduler holds was registered first.
     fn slice_range(&self, offset: usize, bytes: usize) -> Result<DeviceRange> {
         match &self.registrations {
             HostRegistrations::Whole(registration) => {
                 Ok(DeviceRange::from(registration).slice(offset, bytes)?)
             }
-            HostRegistrations::Segmented {
-                device,
-                read_only,
-                table,
-            } => {
+            HostRegistrations::Segmented { table, .. } => {
                 let (idx, rel_offset) = table.segment_index_for(offset, bytes)?;
-                let base = self._memory.address as *mut u8;
-                let reg = table.ensure_segment(idx, |seg_offset, seg_len| {
-                    // SAFETY: `[base + seg_offset, base + seg_offset + seg_len)` lies strictly
-                    // inside `self._memory` and does not overlap any other segment slot.
-                    unsafe {
-                        register_host_slice(*device, *read_only, base.add(seg_offset), seg_len)
-                    }
+                let reg = table.registered(idx).ok_or_else(|| {
+                    Error::Invariant(format!(
+                        "host bytes [{offset}..{}) lie in segment {idx}, which was not registered \
+                         before its units became active",
+                        offset + bytes
+                    ))
                 })?;
                 Ok(DeviceRange::from(reg).slice(rel_offset, bytes)?)
             }
@@ -665,8 +706,12 @@ impl Storage {
     /// Ledger-backed process-private device storage on `device`, carved from `platform::private`
     /// (`Item::Private` for serving ranks, `Item::Shadow` for the shadow sandbox). Contents are
     /// uninitialized.
-    pub(crate) fn linear(device: DeviceId, bytes: usize) -> Result<Arc<Self>> {
-        let allocation = private::allocate(device, bytes)?;
+    pub(crate) fn linear(
+        background: &Background,
+        device: DeviceId,
+        bytes: usize,
+    ) -> Result<Arc<Self>> {
+        let allocation = private::allocate(background, device, bytes)?;
 
         Ok(Arc::new(Self {
             kind: Kind::Private(allocation),
@@ -677,11 +722,12 @@ impl Storage {
     /// for `device` and every device in `access`. The length is rounded up to the allocation
     /// granularity. Contents are uninitialized.
     pub(crate) fn exportable(
+        background: &Background,
         device: DeviceId,
         bytes: usize,
         access: &[DeviceId],
     ) -> Result<Arc<Self>> {
-        let allocation = DeviceAllocation::exportable(device, bytes, access)?;
+        let allocation = DeviceAllocation::exportable(background, device, bytes, access)?;
 
         Ok(Arc::new(Self {
             kind: Kind::Device(allocation),
@@ -711,13 +757,15 @@ impl Storage {
     /// `segments` (`DualReadOnly`, `Guard`, `ReadWrite`), none mapped yet, addressed by `device`
     /// and every device in `access` once mapped.
     pub(crate) fn segmented(
+        background: &Background,
         device: DeviceId,
         segments: &[(usize, SegmentKind)],
         access: &[DeviceId],
         runtime: Option<Arc<dyn DeviceRuntime>>,
         cancel: Option<Arc<CancelSignal>>,
     ) -> Result<Arc<Self>> {
-        let mapping = DualMapping::<SegmentPayload>::reserve_carrying(device, segments, access)?;
+        let mapping =
+            DualMapping::<SegmentPayload>::reserve_carrying(background, device, segments, access)?;
         let range = DeviceRange::from(&mapping);
         let view = mapping.view();
 
@@ -934,9 +982,9 @@ impl Storage {
     /// Creates the storage of segment `index`, this process's own, and returns its descriptor.
     /// Contents are uninitialized. Retained segments are created by the Storage Server instead
     /// and mapped through [`Storage::import_segments`].
-    pub(crate) fn create_segment(&self, index: usize) -> Result<OwnedFd> {
+    pub(crate) fn create_segment(&self, background: &Background, index: usize) -> Result<OwnedFd> {
         match &self.kind {
-            Kind::Segmented { mapping, .. } => Ok(lock(mapping).create_segment(index)?),
+            Kind::Segmented { mapping, .. } => Ok(lock(mapping).create_segment(background, index)?),
             _ => Err(Error::Invariant("the storage is not segmented".into())),
         }
     }
@@ -944,7 +992,12 @@ impl Storage {
     /// Shared local-segment creation helper that books `Item::Private` bytes OUTSIDE `mapping`
     /// mutex (because quota accounting may re-enter `StorageClient`) and drops the reservation
     /// outside the mutex if mapping fails.
-    fn create_segment_local_bytes(&self, index: usize, requested: Option<usize>) -> Result<()> {
+    fn create_segment_local_bytes(
+        &self,
+        background: &Background,
+        index: usize,
+        requested: Option<usize>,
+    ) -> Result<()> {
         let Kind::Segmented {
             device,
             view,
@@ -972,19 +1025,21 @@ impl Storage {
         }
         let reservation = private::reserve(*device, bytes as u64, private::NvmlPresence::Counted)
             .map_err(map_private_reserve_error)?;
-        Self::create_segment_reserved(mapping, index, requested, reservation)
+        Self::create_segment_reserved(background, mapping, index, requested, reservation)
     }
 
     /// Creates the storage of segment `index` of `mapping` over `reservation`, the bytes its
     /// caller booked: nothing is stated to the Storage Server here. A refused creation drops
     /// the reservation outside the mapping mutex, which gives its bytes back.
     fn create_segment_reserved(
+        background: &Background,
         mapping: &Mutex<DualMapping<SegmentPayload>>,
         index: usize,
         requested: Option<usize>,
         reservation: PrivateReservation,
     ) -> Result<()> {
-        let created = lock(mapping).create_segment_local_reserved(index, requested, reservation);
+        let created =
+            lock(mapping).create_segment_local_reserved(background, index, requested, reservation);
         match created {
             Ok(()) => Ok(()),
             Err((error, reservation)) => {
@@ -997,8 +1052,8 @@ impl Storage {
     /// Creates process-local (non-exported) physical storage for segment `index` inside a
     /// segmented mapping (e.g., ephemeral `MutableArena` or step-page segments that are never
     /// retained at StorageServer).
-    pub(crate) fn create_segment_local(&self, index: usize) -> Result<()> {
-        self.create_segment_local_bytes(index, None)
+    pub(crate) fn create_segment_local(&self, background: &Background, index: usize) -> Result<()> {
+        self.create_segment_local_bytes(background, index, None)
     }
 
     /// Maps process-local physical slabs from the resident host's [`platform::runtime::SlabPool`]
@@ -1010,6 +1065,7 @@ impl Storage {
     /// `(SlabLease, PrivateReservation)` directly to the physical segment's [`SegmentPayload`].
     pub(crate) fn create_segment_local_pooled(
         &self,
+        background: &Background,
         index: usize,
         epoch: u64,
         bytes: usize,
@@ -1034,11 +1090,11 @@ impl Storage {
             let reservation =
                 private::reserve(*device, bytes as u64, private::NvmlPresence::Excluded)
                     .map_err(map_private_reserve_error)?;
-            let lease = match pool.slab_bytes(*device) {
+            let lease = match pool.slab_bytes(background, *device) {
                 Ok(slab_bytes) if slab_bytes > 0 && bytes.is_multiple_of(slab_bytes) => {
-                    pool.acquire_slabs(EpochId(epoch), *device, bytes / slab_bytes)?
+                    pool.acquire_slabs(background, EpochId(epoch), *device, bytes / slab_bytes)?
                 }
-                _ => pool.acquire_sized(EpochId(epoch), *device, bytes, 1)?,
+                _ => pool.acquire_sized(background, EpochId(epoch), *device, bytes, 1)?,
             };
             let allocs: Option<Vec<Arc<platform::PhysicalAllocation>>> = lease
                 .slabs()
@@ -1050,11 +1106,9 @@ impl Storage {
                     slab: Some((lease, reservation)),
                     buffer: None,
                 };
-                return match lock(mapping).map_allocation_segments_with(vec![(
-                    index,
-                    allocs,
-                    Some(payload),
-                )]) {
+                return match lock(mapping)
+                    .map_allocation_segments_with(background, vec![(index, allocs, Some(payload))])
+                {
                     Ok(()) => Ok(()),
                     Err((error, returned_payloads)) => {
                         drop(returned_payloads);
@@ -1063,7 +1117,7 @@ impl Storage {
                 };
             }
         }
-        self.create_segment_local(index)
+        self.create_segment_local(background, index)
     }
 
     /// Creates storage of this process alone at the start of segment `index`, whose reserved
@@ -1081,6 +1135,7 @@ impl Storage {
     /// driver's refusal of the storage. The reservation is given back.
     pub(crate) fn create_within(
         &self,
+        background: &Background,
         index: usize,
         reservation: PrivateReservation,
     ) -> Result<()> {
@@ -1116,18 +1171,24 @@ impl Storage {
                 "segment {index} cannot map {bytes} bytes within {reserved} reserved bytes"
             )));
         }
-        Self::create_segment_reserved(mapping, index, Some(bytes), reservation)
+        Self::create_segment_reserved(background, mapping, index, Some(bytes), reservation)
     }
 
     /// Maps each segment of `imports`, an `(index, descriptor)` of storage another process created
     /// and the Storage Server retains, under one entry of the device's context
     /// (`DualMapping::import_segments`).
-    pub(crate) fn import_segments(&self, imports: &[(usize, &OwnedFd)]) -> Result<()> {
+    pub(crate) fn import_segments(
+        &self,
+        background: &Background,
+        imports: &[(usize, &OwnedFd)],
+    ) -> Result<()> {
         if imports.is_empty() {
             return Ok(());
         }
         match &self.kind {
-            Kind::Segmented { mapping, .. } => Ok(lock(mapping).import_segments(imports)?),
+            Kind::Segmented { mapping, .. } => {
+                Ok(lock(mapping).import_segments(background, imports)?)
+            }
             _ => Err(Error::Invariant("the storage is not segmented".into())),
         }
     }
@@ -1142,11 +1203,15 @@ impl Storage {
     /// The handles are released on the release thread. The returned [`Completion`] ends once the
     /// driver has them back: a caller that goes on to state the give-back to the Storage Server
     /// passes it to [`await_returned`] first.
-    pub(crate) fn release_segments(&self, indices: &[usize]) -> Result<Completion> {
+    pub(crate) fn release_segments(
+        &self,
+        background: &Background,
+        indices: &[usize],
+    ) -> Result<Completion> {
         self.prepare_unmap_segments(indices, true)?;
         let (mut released, payloads) = match &self.kind {
             Kind::Segmented { mapping, .. } => {
-                lock(mapping).take_release_segments_with_payloads(indices)?
+                lock(mapping).take_release_segments_with_payloads(background, indices)?
             }
             _ => return Err(Error::Invariant("the storage is not segmented".into())),
         };
@@ -1160,6 +1225,7 @@ impl Storage {
     /// `MoveRange`, or `ParkRange`) directly outside `Mutex<KvStorage>`.
     pub(crate) fn apply_dual_pool_output(
         self: &Arc<Self>,
+        background: &Background,
         output: &hlse_core::dual_pool::DualPoolOutput,
     ) -> Result<()> {
         use hlse_core::dual_pool::DualPoolOutput;
@@ -1168,19 +1234,19 @@ impl Storage {
                 dst_start,
                 parked_indices,
                 ..
-            } => self.map_parked_indices(*dst_start, parked_indices),
+            } => self.map_parked_indices(background, *dst_start, parked_indices),
             DualPoolOutput::MoveRange {
                 src_start,
                 dst_start,
                 count,
                 ..
-            } => self.move_segments_range(*src_start, *dst_start, *count),
+            } => self.move_segments_range(background, *src_start, *dst_start, *count),
             DualPoolOutput::ParkRange {
                 src_start,
                 count,
                 push_front,
                 ..
-            } => self.park_range(*src_start, *count, *push_front, true),
+            } => self.park_range(background, *src_start, *count, *push_front, true),
             other => Err(Error::Invariant(format!(
                 "DualPoolOutput {other:?} is not a VMM remap operation"
             ))),
@@ -1196,6 +1262,7 @@ impl Storage {
     /// on failure) at their exact slot virtual addresses outside the mapping mutex.
     pub(crate) fn move_segments_range(
         self: &Arc<Self>,
+        background: &Background,
         src_start: usize,
         dst_start: usize,
         count: usize,
@@ -1208,7 +1275,8 @@ impl Storage {
         let (commit, pending) = match &self.kind {
             Kind::Segmented { mapping, .. } => {
                 let mut guard = lock(mapping);
-                let commit = guard.move_segments_range_commit(src_start, dst_start, count);
+                let commit =
+                    guard.move_segments_range_commit(background, src_start, dst_start, count);
                 let reregister_indices: Vec<usize> = if commit.result.is_ok() {
                     (dst_start..dst_start.saturating_add(count)).collect()
                 } else {
@@ -1241,6 +1309,7 @@ impl Storage {
     /// [`Self::map_parked_indices`] can re-register it at its next mapped VA slot.
     pub(crate) fn park_range(
         self: &Arc<Self>,
+        background: &Background,
         start: usize,
         count: usize,
         front: bool,
@@ -1254,7 +1323,7 @@ impl Storage {
         let (commit, pending) = match &self.kind {
             Kind::Segmented { mapping, .. } => {
                 let mut guard = lock(mapping);
-                let commit = guard.park_range_commit(start, count, front, reverse);
+                let commit = guard.park_range_commit(background, start, count, front, reverse);
                 let pending = if commit.result.is_ok() {
                     Vec::new()
                 } else {
@@ -1283,6 +1352,7 @@ impl Storage {
     /// retained handle in `DeviceBufferRegistry` at its new destination slot virtual address.
     pub(crate) fn map_parked_indices(
         self: &Arc<Self>,
+        background: &Background,
         start: usize,
         parked_indices: &[usize],
     ) -> Result<()> {
@@ -1292,7 +1362,7 @@ impl Storage {
         let pending = match &self.kind {
             Kind::Segmented { mapping, .. } => {
                 let mut guard = lock(mapping);
-                guard.map_parked_indices(start, parked_indices)?;
+                guard.map_parked_indices(background, start, parked_indices)?;
                 let dst_indices: Vec<usize> =
                     (start..start.saturating_add(parked_indices.len())).collect();
                 pending_reregister_for(&guard, &dst_indices)
@@ -1392,13 +1462,16 @@ impl Storage {
     /// location is a memfd, which [`Storage::map_host`] maps and registers; the record's
     /// location decides between the two.
     pub(crate) fn map_device(
+        background: &Background,
         descriptor: &OwnedFd,
         bytes: usize,
         device: DeviceId,
         access: &[DeviceId],
         protection: Protection,
     ) -> Result<Arc<Self>> {
-        let mapping = PeerMapping::import_retained(device, descriptor, bytes, access, protection)?;
+        let mapping = PeerMapping::import_retained(
+            background, device, descriptor, bytes, access, protection,
+        )?;
 
         Ok(Arc::new(Self {
             kind: Kind::Mapped(Mutex::new(mapping)),
@@ -1416,7 +1489,7 @@ impl Storage {
     ///
     /// [`Error::State`] when another handle or lease of the storage is held, or it is not a
     /// mapping of a retained device allocation; the driver's refusal.
-    pub(crate) fn release_mapping(self: Arc<Self>) -> Result<()> {
+    pub(crate) fn release_mapping(self: Arc<Self>, background: &Background) -> Result<()> {
         let storage = Arc::try_unwrap(self).map_err(|_| {
             Error::State("a mapping released at once is held by another handle or lease")
         })?;
@@ -1424,7 +1497,7 @@ impl Storage {
             Kind::Mapped(mapping) => Ok(mapping
                 .into_inner()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .release()?),
+                .release(background)?),
             _ => Err(Error::State(
                 "only a mapping of a retained device allocation is released at once",
             )),
@@ -1435,12 +1508,13 @@ impl Storage {
     /// writable or read-only, registered in `device`'s context: whole-buffer host storage such as
     /// offloaded weights or exclusive retained host buffers.
     pub(crate) fn map_host(
+        background: &Background,
         descriptor: OwnedFd,
         bytes: usize,
         device: DeviceId,
         writable: bool,
     ) -> Result<Arc<Self>> {
-        let mapping = HostMapping::map(&descriptor, bytes, device, writable)?;
+        let mapping = HostMapping::map(background, &descriptor, bytes, device, writable)?;
         Ok(Arc::new(Self {
             kind: Kind::HostMapped(mapping),
         }))
@@ -1451,6 +1525,7 @@ impl Storage {
     /// sized from `target_segment_bytes` (e.g. `SlabPool::slab_bytes`), leaving unused tail capacity
     /// unfaulted and unregistered until needed.
     pub(crate) fn map_host_units(
+        background: &Background,
         descriptor: OwnedFd,
         (limit_units, active_units, part_bytes): (u32, u32, u64),
         target_segment_bytes: u64,
@@ -1458,6 +1533,7 @@ impl Storage {
         writable: bool,
     ) -> Result<Arc<Self>> {
         let mapping = HostMapping::map_units(
+            background,
             &descriptor,
             (limit_units, active_units, part_bytes),
             target_segment_bytes,
@@ -1471,13 +1547,17 @@ impl Storage {
 
     /// Incrementally registers any host segments covering `0..active_units` that have not been
     /// registered yet (O(1) no-op for segments already registered).
-    pub(crate) fn ensure_host_units(&self, active_units: u32) -> Result<()> {
+    pub(crate) fn ensure_host_units(
+        &self,
+        background: &Background,
+        active_units: u32,
+    ) -> Result<()> {
         let Kind::HostMapped(mapping) = &self.kind else {
             return Err(Error::State(
                 "ensure_host_units requires host-mapped storage",
             ));
         };
-        mapping.ensure_registered_units(active_units)
+        mapping.ensure_registered_units(background, active_units)
     }
 
     /// Returns a page-locked [`Lease`] over `[offset, offset + bytes)` of a host-mapped storage,
@@ -1511,7 +1591,12 @@ impl Storage {
     /// [`Error::State`] unless both storages are mappings of retained device allocations, and
     /// two different ones; the permission map's refusal, before anything changed; the driver's
     /// refusal.
-    pub(crate) fn rebind(&self, source: &Self, quiet: &Quiet) -> Result<()> {
+    pub(crate) fn rebind(
+        &self,
+        background: &Background,
+        source: &Self,
+        quiet: &Quiet,
+    ) -> Result<()> {
         let (Kind::Mapped(target), Kind::Mapped(replacement)) = (&self.kind, &source.kind) else {
             return Err(Error::State(
                 "only a retained device mapping takes another retained allocation",
@@ -1530,11 +1615,11 @@ impl Storage {
         if target_addr < replacement_addr {
             let mut dst = lock(target);
             let src = lock(replacement);
-            dst.remap_from(&src, Protection::ReadOnly, quiet)?;
+            dst.remap_from(background, &src, Protection::ReadOnly, quiet)?;
         } else {
             let src = lock(replacement);
             let mut dst = lock(target);
-            dst.remap_from(&src, Protection::ReadOnly, quiet)?;
+            dst.remap_from(background, &src, Protection::ReadOnly, quiet)?;
         }
         Ok(())
     }

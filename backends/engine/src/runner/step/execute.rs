@@ -135,13 +135,19 @@ impl ModelRunner {
         };
 
         self.active.slots.begin()?;
-        self.active
-            .slots
-            .start(&batch.columns, &batch.new_slots, base.is_decode())?;
-        self.update_slot_rotations(&batch.new_slots, &batch.columns.rows.calls, base.stride());
-        if !masks.is_empty() {
-            self.active.slots.ban(&masks)?;
-        }
+        let staged = (|| -> Result<()> {
+            self.active
+                .slots
+                .start(&batch.columns, &batch.new_slots, base.is_decode())?;
+            self.update_slot_rotations(&batch.new_slots, &batch.columns.rows.calls, base.stride());
+            if !masks.is_empty() {
+                self.active.slots.ban(&masks)?;
+            }
+            Ok(())
+        })();
+        let finished = self.active.slots.finish();
+        staged?;
+        finished?;
         if let Some(hook) = self.page_work.as_mut() {
             hook(PageWork::BeforeReplay(laid, tables))?;
         }
@@ -233,7 +239,9 @@ impl ModelRunner {
         });
 
         span::begin(Stage::CopyOut, id);
-        let pending = Readback::issue(readback, &outputs, stream)?;
+        let pending = Readback::issue(readback, &outputs, stream, || {
+            self.active.graphs.outputs_bytes()
+        })?;
 
         Ok(Flight {
             bucket,
@@ -784,6 +792,25 @@ impl Forward for ModelRunner {
 }
 
 impl Runner for ModelRunner {
+    /// What the runner's graphs carve for a step ([`Graphs::host_staging`]), the step's slot
+    /// state turn ([`stage::Slots::staging_bytes`]) and its readback turn, the largest outputs a
+    /// step reads back ([`Graphs::outputs_bytes`]).
+    fn host_staging(&self) -> u64 {
+        let graphs = &self.active.graphs;
+        let slots = u64::try_from(self.active.slots.staging_bytes()).unwrap_or(u64::MAX);
+        graphs.host_staging(0) + slots + graphs.outputs_bytes()
+    }
+
+    /// The encodes of the batch's image blocks ([`stage::ContentState::staging`]). A settle's
+    /// eager run ([`ModelRunner::settle_slot`]) is the one eager staging of a step that
+    /// [`Runner::host_staging`] states.
+    fn staging(&self, batch: &ScheduleOutput) -> u64 {
+        match &self.active.content {
+            Some(content) => content.staging(&self.active.model, &self.active.graphs, batch),
+            None => 0,
+        }
+    }
+
     fn serves(&self, shape: &BatchShape) -> bool {
         lock(&self.active.policy).serves(shape)
     }
@@ -919,6 +946,7 @@ impl Runner for ModelRunner {
     /// As [`ModelRunner::shape`].
     fn measure(
         &self,
+        background: &platform::Background,
         options: &GraphOptions,
         model: Option<&crate::runner::model::Model>,
         kernels: &Arc<ops::Generation>,
@@ -932,7 +960,7 @@ impl Runner for ModelRunner {
         // `self.active.model` so `Worker::measure`'s `profile_run` never contends on serving
         // Wasm locks or mutates `Runtime::axes` concurrently with live batches.
         let isolated = model.clone_instance()?;
-        let shape = self.shape(options, &isolated, false, None, |inputs| {
+        let shape = self.shape(options, &isolated, (background, false), None, |inputs| {
             self.active.graphs.measuring(Arc::clone(kernels), inputs)
         })?;
         let (storage, private) = self.shape_bytes(&shape)?;
@@ -948,6 +976,7 @@ impl Runner for ModelRunner {
 
     fn size(
         &self,
+        background: &platform::Background,
         options: &GraphOptions,
         model: Option<&crate::runner::model::Model>,
         kernels: &Arc<ops::Generation>,
@@ -960,7 +989,7 @@ impl Runner for ModelRunner {
         // As `measure`, on an instance of its own, over graphs whose profile run asks each
         // native call's plan entry for its workspace and its device state.
         let isolated = model.clone_instance()?;
-        let shape = self.shape(options, &isolated, false, None, |inputs| {
+        let shape = self.shape(options, &isolated, (background, false), None, |inputs| {
             self.active
                 .graphs
                 .measuring_workspaces(Arc::clone(kernels), inputs)
@@ -1003,7 +1032,10 @@ impl Runner for ModelRunner {
         Ok(Box::new(self.instance(shape)))
     }
 
-    fn reshaped_capture_pair(&self) -> Result<(crate::runner::Pair, Vec<Bucket>)> {
+    fn reshaped_capture_pair(
+        &self,
+        background: &platform::Background,
+    ) -> Result<(crate::runner::Pair, Vec<Bucket>)> {
         let Some((_, prepared)) = self.shapes.prepared() else {
             return Err(Error::State("the runner prepares no shape"));
         };
@@ -1011,8 +1043,9 @@ impl Runner for ModelRunner {
         let capture_runner =
             self.instance(prepared.for_capture(Arc::clone(&model), prepared.graphs.beside()?));
         let all_buckets = Forward::buckets(&capture_runner);
-        let planning_runner =
-            self.instance(prepared.for_capture(model, prepared.graphs.planning(&all_buckets)?));
+        let planning_runner = self.instance(
+            prepared.for_capture(model, prepared.graphs.planning(background, &all_buckets)?),
+        );
         Ok((
             (Box::new(capture_runner), Box::new(planning_runner)),
             all_buckets,
@@ -1025,6 +1058,7 @@ impl Runner for ModelRunner {
     /// those that policy captures, or a vision runner's own fixed encoder buckets.
     fn instances(
         &self,
+        background: &platform::Background,
         model: &crate::runner::model::Model,
     ) -> Result<Option<crate::runner::Pair>> {
         let Some(model) = model.text() else {
@@ -1036,13 +1070,16 @@ impl Runner for ModelRunner {
         // The planning region is the runner's standing one, made at the worker's start for the
         // buckets it captures; a model whose buckets outgrow it computes in a shape of its own.
         let captured = Forward::buckets(self);
-        let planning: Box<dyn Forward> =
-            self.remodeled(&isolated, self.active.graphs.planning(&captured)?)?;
+        let planning: Box<dyn Forward> = self.remodeled(
+            &isolated,
+            self.active.graphs.planning(background, &captured)?,
+        )?;
         Ok(Some((capture, planning)))
     }
 
     fn prepare_resource(
         &mut self,
+        background: &platform::Background,
         number: u64,
         spec: crate::runner::PrepareSpec<'_>,
     ) -> Result<bool> {
@@ -1083,10 +1120,14 @@ impl Runner for ModelRunner {
                 // The shape's private allocations draw the segments they map from the storage
                 // booked for them before the worker was held, so none raises the quota here.
                 let drawn = private.map(platform::private::draw_from).transpose()?;
-                let shape = self.shape(options, &model, true, pages, |inputs| {
-                    self.active
-                        .graphs
-                        .over(kernels, region, inputs, (values, planning, state))
+                let shape = self.shape(options, &model, (background, true), pages, |inputs| {
+                    self.active.graphs.over(
+                        background,
+                        kernels,
+                        region,
+                        inputs,
+                        (values, planning, state),
+                    )
                 })?;
                 drop(drawn);
                 self.shapes.prepare(number, shape)?;
@@ -1380,10 +1421,11 @@ impl Runner for ModelRunner {
         cached.get()
     }
 
-    fn copy(&mut self, copies: &[BlockCopy]) -> Event<platform::Pending, Result<()>> {
+    fn copy(&mut self, copies: &[BlockCopy]) -> crate::runner::CopyWork {
         let mut copied = Event::empty();
+        let mut deferred = Vec::new();
         let issued = match self.page_work.as_mut() {
-            Some(hook) => hook(PageWork::Copies(copies, &mut copied)),
+            Some(hook) => hook(PageWork::Copies(copies, &mut copied, &mut deferred)),
             None => match copies.iter().find(|copy| !copy.pages.is_empty()) {
                 Some(copy) => Err(Error::Unsupported(format!(
                     "the copies of request {} reach a runner that was given nothing that \
@@ -1396,7 +1438,7 @@ impl Runner for ModelRunner {
         // Whatever was issued before a refusal stays in the pending work the batch's end covers.
         let mut pending = Event::pending(issued, Vec::new(), Vec::new());
         pending.join(copied);
-        pending
+        crate::runner::CopyWork { pending, deferred }
     }
 
     fn settle_slot(&mut self, slot: Option<u32>) -> Result<Event<platform::Pending>> {
@@ -1625,11 +1667,17 @@ impl ModelRunner {
                 context: Vec::new(),
             })
             .collect();
-        self.active.slots.start(columns, &new, false)
+        let started = self.active.slots.start(columns, &new, false);
+        let finished = self.active.slots.finish();
+        started?;
+        finished
     }
 
     /// Writes multiple `(slot, futures)` updates asynchronously on the runner's stream and waits
-    /// once at the end, avoiding one `cuEventSynchronize` round-trip per forced slot.
+    /// once at the end, avoiding one `cuEventSynchronize` round-trip per forced slot. A probe step
+    /// writes them, so each copy stages through the page-locked memory the rank reserved for the
+    /// runner's steps ([`ModelRunner::host_staging`]) and allocates none: a row is the future's
+    /// `width` tokens at most, which the step's own staging bound covers.
     ///
     /// # Errors
     ///
@@ -1656,7 +1704,7 @@ impl ModelRunner {
             let to =
                 future_row(future, row, width)?.slice(0, std::mem::size_of_val(futures) as u64)?;
             let bytes: &[u8] = bytemuck::cast_slice(futures);
-            last = Some(platform::copy_from_host(&to, bytes, stream)?);
+            last = Some(platform::copy_from_host_reserved(&to, bytes, stream)?);
         }
         if let Some(issued) = last {
             issued.wait()?;
@@ -1788,7 +1836,7 @@ impl ModelRunner {
         &self,
         model: &Arc<crate::package::PackageModel>,
         buckets: &[Bucket],
-        device: bool,
+        (background, device): (&platform::Background, bool),
         alt_cache: Option<&crate::storage::pool::KvStorage>,
         graphs: impl FnOnce(u64) -> Result<Graphs>,
     ) -> Result<Box<Self>> {
@@ -1805,7 +1853,7 @@ impl ModelRunner {
                 self.active.config.candidates,
             ),
             model,
-            device,
+            (background, device),
             None,
             alt_cache,
             graphs,
@@ -1833,19 +1881,29 @@ impl ModelRunner {
     /// What the candidate's runner policy or a forward refuses.
     pub(crate) fn profile_shadow_model(
         &self,
+        background: &platform::Background,
         model: &Arc<crate::package::PackageModel>,
         kernels: &Arc<ops::Generation>,
         buckets: &[Bucket],
         width: u32,
     ) -> Result<ShadowProfile> {
-        let mut profiled = self.shadow_shape(model, buckets, false, None, |inputs_bytes| {
-            self.active
-                .graphs
-                .measuring(Arc::clone(kernels), inputs_bytes)
-        })?;
+        let mut profiled = self.shadow_shape(
+            model,
+            buckets,
+            (background, false),
+            None,
+            |inputs_bytes| {
+                self.active
+                    .graphs
+                    .measuring(Arc::clone(kernels), inputs_bytes)
+            },
+        )?;
         let distributed = model.keeps_distributions();
         profiled.active.slots = match profiled.active.slots.holds_less(width, distributed) {
-            true => profiled.active.slots.with_future(width, distributed)?,
+            true => profiled
+                .active
+                .slots
+                .with_future(background, width, distributed)?,
             false => profiled.active.slots.keeping(distributed),
         };
         let inputs_bytes = profiled.active.graphs.inputs_bytes();
@@ -1857,7 +1915,6 @@ impl ModelRunner {
             .map_or(0, |state| state.pages());
         let shape_bytes = storage.max(shape_pages.saturating_add(private));
         let graphs = Forward::graphs(profiled.as_ref());
-        graphs.set_defer_profile_symmetric(true);
         let profiled_result = buckets.iter().try_for_each(|bucket| {
             graphs
                 .profile_with(bucket, Forward::packages(profiled.as_ref()), || {
@@ -1865,10 +1922,9 @@ impl ModelRunner {
                 })
                 .map(|_| ())
         });
-        graphs.set_defer_profile_symmetric(false);
         let deferred = graphs.take_deferred_profile_symmetric();
         profiled_result?;
-        ops::collective::commit_symmetric(deferred)?;
+        ops::collective::commit_symmetric(background, deferred)?;
         Ok(ShadowProfile {
             profiles: graphs.profiles(),
             keys: graphs.keys(),
@@ -1886,23 +1942,32 @@ impl ModelRunner {
     /// calls keep (`Profiles::state`), without allocating GPU memory or launching kernels.
     pub(crate) fn size_shadow_workspaces(
         &self,
+        background: &platform::Background,
         model: &Arc<crate::package::PackageModel>,
         kernels: &Arc<ops::Generation>,
         buckets: &[Bucket],
         width: u32,
     ) -> Result<(std::collections::HashMap<Bucket, u64>, u64)> {
-        let mut profiled = self.shadow_shape(model, buckets, false, None, |inputs_bytes| {
-            self.active
-                .graphs
-                .measuring_workspaces(Arc::clone(kernels), inputs_bytes)
-        })?;
+        let mut profiled = self.shadow_shape(
+            model,
+            buckets,
+            (background, false),
+            None,
+            |inputs_bytes| {
+                self.active
+                    .graphs
+                    .measuring_workspaces(Arc::clone(kernels), inputs_bytes)
+            },
+        )?;
         let distributed = model.keeps_distributions();
         profiled.active.slots = match profiled.active.slots.holds_less(width, distributed) {
-            true => profiled.active.slots.with_future(width, distributed)?,
+            true => profiled
+                .active
+                .slots
+                .with_future(background, width, distributed)?,
             false => profiled.active.slots.keeping(distributed),
         };
         let graphs = Forward::graphs(profiled.as_ref());
-        graphs.set_defer_profile_symmetric(true);
         let result = buckets.iter().try_for_each(|bucket| {
             graphs
                 .profile_with(bucket, Forward::packages(profiled.as_ref()), || {
@@ -1910,7 +1975,6 @@ impl ModelRunner {
                 })
                 .map(|_| ())
         });
-        graphs.set_defer_profile_symmetric(false);
         let _ = graphs.take_deferred_profile_symmetric();
         result?;
         let profiles = graphs.profiles();
@@ -1930,31 +1994,38 @@ impl ModelRunner {
     /// What making the graphs, the runner policy or the ban masks fails with.
     pub(crate) fn remodel_shadow(
         &self,
-        model: &Arc<crate::package::PackageModel>,
-        kernels: Arc<ops::Generation>,
+        background: &platform::Background,
+        (model, kernels): (&Arc<crate::package::PackageModel>, Arc<ops::Generation>),
         (buckets, alt_cache): (&[Bucket], Option<&crate::storage::pool::KvStorage>),
         (region, values): (Option<platform::Lease>, u64),
         profiles: &Profiles,
         width: u32,
     ) -> Result<Box<Self>> {
-        let mut runner = self.shadow_shape(model, buckets, true, alt_cache, |inputs_bytes| {
-            let graphs = self.active.graphs.over(
-                kernels,
-                region,
-                inputs_bytes,
-                (values, 0, profiles.state()),
-            )?;
-            graphs.adopt_profiles(profiles);
-            Ok(graphs)
-        })?;
+        let mut runner = self.shadow_shape(
+            model,
+            buckets,
+            (background, true),
+            alt_cache,
+            |inputs_bytes| {
+                let graphs = self.active.graphs.over(
+                    background,
+                    kernels,
+                    region,
+                    inputs_bytes,
+                    (values, 0, profiles.state()),
+                )?;
+                graphs.adopt_profiles(profiles);
+                Ok(graphs)
+            },
+        )?;
         // A remodeled instance reads the slot state and writes none of it from the host; the
         // candidate starts its own probe slots, so it holds the means to. When the candidate
         // speculates over more drafts than the serving slots hold, widen its future/parents tables.
         let rows = (runner.active.layout.logits() as u32).max(self.active.slots.rows());
-        let slots = self.active.slots.with_rows(rows)?;
+        let slots = self.active.slots.with_rows(background, rows)?;
         let distributed = model.keeps_distributions();
         runner.active.slots = match slots.holds_less(width, distributed) {
-            true => slots.with_future(width, distributed)?,
+            true => slots.with_future(background, width, distributed)?,
             false => slots.keeping(distributed),
         };
         runner.stream = self.stream.clone();

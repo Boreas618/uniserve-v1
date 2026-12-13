@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use platform::{Protection, Stream};
+use platform::{Background, Protection, Stream};
 use service::lock;
 use storage::protocol::Sharing;
 use storage::{Key, Location, Mode};
@@ -26,9 +26,13 @@ impl WeightStore {
     /// # Errors
     ///
     /// When this rank maps no weight under `key` and the Storage Server holds none.
-    pub(crate) fn replacement_bytes(&self, key: &WeightKey) -> Result<u64> {
+    pub(crate) fn replacement_bytes(
+        &self,
+        background: &Background,
+        key: &WeightKey,
+    ) -> Result<u64> {
         let mapping = self
-            .resolve_mapping(self.key(key))?
+            .resolve_mapping(background, self.key(key))?
             .ok_or_else(|| Error::Invariant(format!("the rank maps no weight {key}")))?;
 
         Ok(if self.packs(mapping.length) {
@@ -44,6 +48,7 @@ impl WeightStore {
     /// map places the weight as a first load does.
     pub(crate) fn publish_replacing(
         &self,
+        background: &Background,
         key: &WeightKey,
         shape: &Shape,
         bytes: &[u8],
@@ -52,7 +57,7 @@ impl WeightStore {
         // The bytes a reload publishes are the ones it read from the checkpoint, as a first
         // load's are.
         lock(&self.state).metrics.checkpoint_bytes += bytes.len() as u64;
-        self.publish_bytes(key, shape, bytes, Some(replaced))
+        self.publish_bytes(background, key, shape, bytes, Some(replaced))
     }
 
     /// Publishes under `key` the stack that is the weight under `replaced` with its slots in
@@ -70,13 +75,14 @@ impl WeightStore {
     /// as [`RetainedWeights::publish`].
     pub(crate) fn publish_rearranged(
         &self,
+        background: &Background,
         key: &WeightKey,
         shape: &Shape,
         replaced: &WeightKey,
         slots: &[usize],
     ) -> Result<Option<Tensor>> {
         let length = byte_length(key, shape)?;
-        let Some(source) = self.resolve_mapping(self.key(replaced))? else {
+        let Some(source) = self.resolve_mapping(background, self.key(replaced))? else {
             return Ok(None);
         };
 
@@ -96,6 +102,7 @@ impl WeightStore {
         let base = source.lease()?;
 
         let tensor = self.publish_with(
+            background,
             key,
             shape,
             length as usize,
@@ -159,12 +166,16 @@ impl WeightStore {
     /// the rank has not mapped it yet; `None` when the Storage Server holds nothing under the
     /// key. A miss is not remembered: another rank of the deployment may publish the weight while
     /// this one serves.
-    pub(super) fn resolve_mapping(&self, key: Key) -> Result<Option<Mapping>> {
+    pub(super) fn resolve_mapping(
+        &self,
+        background: &Background,
+        key: Key,
+    ) -> Result<Option<Mapping>> {
         if let Some(mapping) = lock(&self.state).mapped.get(&key).cloned() {
             return Ok(Some(mapping));
         }
 
-        let Some(fetched) = self.fetch(key)? else {
+        let Some(fetched) = self.fetch(background, key)? else {
             return Ok(None);
         };
         let fetched = self.with_live_buffer(key, fetched);
@@ -208,7 +219,7 @@ impl WeightStore {
 
     /// Maps `key` read-only on this device if the Storage Server holds it; returns `None` when no
     /// epoch has published it there.
-    pub(super) fn fetch(&self, key: Key) -> Result<Option<Mapping>> {
+    pub(super) fn fetch(&self, background: &Background, key: Key) -> Result<Option<Mapping>> {
         // A read-only store maps only what the server retained when it was made.
         if self
             .readonly
@@ -247,6 +258,7 @@ impl WeightStore {
             )));
         }
         let storage = Storage::map_device(
+            background,
             &descriptor,
             record.bytes as usize,
             self.device,
@@ -275,6 +287,7 @@ impl WeightStore {
     /// weight this rank maps.
     pub(super) fn publish_bytes(
         &self,
+        background: &Background,
         key: &WeightKey,
         shape: &Shape,
         bytes: &[u8],
@@ -292,12 +305,19 @@ impl WeightStore {
             )));
         }
 
-        self.publish_with(key, shape, bytes.len(), replaced, |target, stream| {
-            // `target` is the weight's writable device bytes of the mapping this publication
-            // created; the copy is waited for before the weight is mapped read-only.
-            platform::copy_from_host(target, bytes, stream)?.wait()?;
-            Ok(())
-        })
+        self.publish_with(
+            background,
+            key,
+            shape,
+            bytes.len(),
+            replaced,
+            |target, stream| {
+                // `target` is the weight's writable device bytes of the mapping this publication
+                // created; the copy is waited for before the weight is mapped read-only.
+                platform::copy_from_host(background, target, bytes, stream)?.wait()?;
+                Ok(())
+            },
+        )
     }
 
     /// Publishes a weight of `length` bytes under `key`, whose bytes `write` copies on the
@@ -310,6 +330,7 @@ impl WeightStore {
     /// weight's record is published, so no reader maps a weight that is partly written.
     fn publish_with(
         &self,
+        background: &Background,
         key: &WeightKey,
         shape: &Shape,
         length: usize,
@@ -345,7 +366,7 @@ impl WeightStore {
         };
 
         let mapping = if self.packs(length as u64) {
-            let slot = self.reserve_pack_slot(length, at)?;
+            let slot = self.reserve_pack_slot(background, length, at)?;
             write(
                 &slot
                     .written
@@ -354,9 +375,9 @@ impl WeightStore {
                 &self.stream,
             )?;
             self.stream.synchronize()?;
-            self.commit_packed_mapping(slot, storage_key, length)?
+            self.commit_packed_mapping(background, slot, storage_key, length)?
         } else {
-            self.publish_own(storage_key, length, write)?
+            self.publish_own(background, storage_key, length, write)?
         };
         self.tensor(&mapping, key, shape)
     }
@@ -365,6 +386,7 @@ impl WeightStore {
     /// server allocation if VMM mapping fails so no allocation leaks.
     pub(super) fn allocate_writable_storage(
         &self,
+        background: &Background,
         what: &str,
         length: usize,
     ) -> Result<WritableAllocation> {
@@ -377,6 +399,7 @@ impl WeightStore {
         let (storage, record, descriptor) = self.allocate(what, allocation as u64)?;
         let bytes = record.bytes as usize;
         let written = match Storage::map_device(
+            background,
             &descriptor,
             bytes,
             self.device,
@@ -401,6 +424,7 @@ impl WeightStore {
     /// `length` bytes in its own allocation outside `self.state`.
     fn publish_own(
         &self,
+        background: &Background,
         key: Key,
         length: usize,
         write: impl FnOnce(&platform::Lease, &Stream) -> Result<()>,
@@ -410,7 +434,7 @@ impl WeightStore {
         } else {
             "creating a retained weight's storage"
         };
-        let alloc = self.allocate_writable_storage(what, length)?;
+        let alloc = self.allocate_writable_storage(background, what, length)?;
         let write_result = (|| -> Result<()> {
             write(
                 &alloc.written.lease().slice(0, length as u64)?,
@@ -421,7 +445,7 @@ impl WeightStore {
         })();
         if let Err(error) = write_result {
             drop(alloc.written);
-            let _ = platform::reclaim::flush();
+            let _ = platform::reclaim::flush(background);
             let _ = self.free_storages(vec![alloc.storage]);
             return Err(error);
         }
@@ -429,6 +453,7 @@ impl WeightStore {
         if self.readonly.is_some() {
             drop(alloc.written);
             let ro = match Storage::map_device(
+                background,
                 &alloc.descriptor,
                 alloc.bytes,
                 self.device,
@@ -437,7 +462,7 @@ impl WeightStore {
             ) {
                 Ok(ro) => ro,
                 Err(error) => {
-                    let _ = platform::reclaim::flush();
+                    let _ = platform::reclaim::flush(background);
                     let _ = self.free_storages(vec![alloc.storage]);
                     return Err(error);
                 }
@@ -459,7 +484,7 @@ impl WeightStore {
             vec![tensor],
         ) {
             drop(alloc.written);
-            let _ = platform::reclaim::flush();
+            let _ = platform::reclaim::flush(background);
             let _ = self.free_storages(vec![alloc.storage]);
             return Err(error);
         }
@@ -468,7 +493,7 @@ impl WeightStore {
 
         // The weight is mapped as any reader maps it. When another rank published the key first,
         // the server kept that allocation, and this is the one both read.
-        let fetched = self.fetch(key)?.ok_or_else(|| {
+        let fetched = self.fetch(background, key)?.ok_or_else(|| {
             Error::Interface("a published weight was not found under its own key".into())
         })?;
         let mapping = self.with_live_buffer(key, fetched);
@@ -485,6 +510,7 @@ impl WeightStore {
     /// allocation, allocating a new granularity-sized storage outside `self.state` when none fits.
     pub(super) fn reserve_pack_slot(
         &self,
+        background: &Background,
         length: usize,
         at: Option<usize>,
     ) -> Result<ReservedPackSlot> {
@@ -517,7 +543,7 @@ impl WeightStore {
         } else {
             "creating an allocation of packed weights"
         };
-        let alloc = self.allocate_writable_storage(what, allocation)?;
+        let alloc = self.allocate_writable_storage(background, what, allocation)?;
         let descriptor = Arc::new(alloc.descriptor);
         let entries = if self.readonly.is_some() {
             PackEntries::Ephemeral(BTreeSet::new())
@@ -549,11 +575,13 @@ impl WeightStore {
     /// `self.state`, then records the weight in its pack and `state.mapped` under a brief lock.
     pub(super) fn commit_packed_mapping(
         &self,
+        background: &Background,
         slot: ReservedPackSlot,
         key: Key,
         length: usize,
     ) -> Result<Mapping> {
         let storage = Storage::map_device(
+            background,
             &slot.descriptor,
             self.granularity,
             self.device,
@@ -599,8 +627,13 @@ impl WeightStore {
     }
 
     /// The weight retained under `key` as a tensor, when the store or the server holds it.
-    pub(super) fn find(&self, key: &WeightKey, shape: &Shape) -> Result<Option<Tensor>> {
-        let Some(mapping) = self.resolve_mapping(self.key(key))? else {
+    pub(super) fn find(
+        &self,
+        background: &Background,
+        key: &WeightKey,
+        shape: &Shape,
+    ) -> Result<Option<Tensor>> {
+        let Some(mapping) = self.resolve_mapping(background, self.key(key))? else {
             return Ok(None);
         };
         let tensor = self.tensor(&mapping, key, shape)?;

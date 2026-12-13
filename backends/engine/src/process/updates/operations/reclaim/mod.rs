@@ -63,11 +63,13 @@ use crate::process::topology::binding::WeightBinding;
 use crate::process::updates::epoch::{self, ask, stopped};
 use crate::scheduler::{BoundMode, Bounded, Message, Reservations};
 use crate::storage::client::{ReclaimGpuInfo, StorageClient};
+use platform::Background;
 
 /// Runs a coalesced `Event::Reclaim` job dispatched for `gpu` on a detached reclaim worker,
 /// coalescing sibling GPUs that share the same TP/TEP KV region(s) into one unified reclaim pass
 /// while allowing disjoint GPU/region groups to reclaim in parallel.
 pub(crate) fn reclaim_queued_gpu(
+    background: &Background,
     schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
@@ -80,11 +82,11 @@ pub(crate) fn reclaim_queued_gpu(
         return Ok(());
     };
     reclaim_gpu_inner(
+        background,
         schedulers,
         head,
         binding,
-        switch_host,
-        config,
+        (switch_host, config),
         (gpu, bytes, start_lift_epoch),
         true,
     )
@@ -96,6 +98,7 @@ pub(crate) fn reclaim_queued_gpu(
 /// ([`close_switch_hosts`]) and enters the unified incremental growth state machine. Returns
 /// `Ok(false)` when stale, still reclaiming, or still sharing `gpu` with another epoch.
 pub(crate) fn lift_reclaim(
+    background: &Background,
     schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
@@ -126,7 +129,7 @@ pub(crate) fn lift_reclaim(
     // taken only once they are idle, for the resizes that read the dual arenas.
     let grown = {
         let _held = binding.restructuring();
-        epoch::grow_regions(schedulers, head, binding)
+        epoch::grow_regions(background, schedulers, head, binding)
     };
     if let Err(error) = grown {
         tracing::warn!(
@@ -456,32 +459,32 @@ pub(super) fn tail_plan(
 
 #[cfg(test)]
 pub(crate) fn reclaim_gpu(
+    background: &Background,
     schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
     switch_host: &Mutex<ReclaimState>,
     config: &EngineConfig,
-    gpu: [u8; 16],
-    bytes: u64,
+    (gpu, bytes): ([u8; 16], u64),
 ) -> Result<()> {
     let start_lift_epoch = lock(switch_host).enter_direct_reclaim(gpu);
     reclaim_gpu_inner(
+        background,
         schedulers,
         head,
         binding,
-        switch_host,
-        config,
+        (switch_host, config),
         (gpu, bytes, start_lift_epoch),
         false,
     )
 }
 
 fn reclaim_gpu_inner(
+    background: &Background,
     schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
-    switch_host: &Mutex<ReclaimState>,
-    config: &EngineConfig,
+    (switch_host, config): (&Mutex<ReclaimState>, &EngineConfig),
     (gpu, mut bytes, start_lift_epoch): ([u8; 16], u64, u64),
     coalesce_shared_regions: bool,
 ) -> Result<()> {
@@ -524,9 +527,8 @@ fn reclaim_gpu_inner(
     };
 
     let outcome = reclaim_claimed_regions(
-        schedulers,
-        head,
-        binding,
+        background,
+        (schedulers, head, binding),
         (switch_host, config),
         (gpu, bytes, start_lift_epoch, active_group),
         false,
@@ -560,6 +562,7 @@ fn reclaim_gpu_inner(
 /// A host that cannot keep the blocks of the smallest releasable tail, with the additional host
 /// bytes it needs, or a failed release.
 pub(crate) fn reclaim_own(
+    background: &Background,
     schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
@@ -575,9 +578,8 @@ pub(crate) fn reclaim_own(
         };
         bounded.extend(regions.iter().map(|&(_, number, _, _, _)| number));
         let outcome = reclaim_claimed_regions(
-            schedulers,
-            head,
-            binding,
+            background,
+            (schedulers, head, binding),
             (switch_host, config),
             (gpu, bytes, start_lift_epoch, None),
             true,
@@ -738,9 +740,8 @@ type ReclaimOutcome = (Reclaimed, BTreeSet<[u8; 16]>);
 /// candidates for an already-claimed region group, returning `Some((reclaimed,
 /// credited_peers))` to report or `None` when cancelled.
 fn reclaim_claimed_regions(
-    schedulers: &[Sender<Message>],
-    head: &StorageClient,
-    binding: &WeightBinding,
+    background: &Background,
+    (schedulers, head, binding): (&[Sender<Message>], &StorageClient, &WeightBinding),
     (switch_host, config): (&Mutex<ReclaimState>, &EngineConfig),
     (gpu, bytes, start_lift_epoch, active_group): ([u8; 16], u64, u64, Option<u64>),
     own: bool,
@@ -762,7 +763,7 @@ fn reclaim_claimed_regions(
     // already satisfy the Storage Server's reclaim demand).
     let mut tally = ReleaseTally::default();
     let pre_slab_gens = lock(switch_host).snapshot_gens(&[gpu]);
-    let pre_slab_freed = binding.release_free_slabs_for_gpu(gpu, bytes);
+    let pre_slab_freed = binding.release_free_slabs_for_gpu(background, gpu, bytes);
     if pre_slab_freed > 0 {
         let cleared = lock(switch_host).credit_freed(&pre_slab_gens, pre_slab_freed);
         for peer_gpu in cleared {
@@ -1016,32 +1017,33 @@ fn reclaim_claimed_regions(
             .get(candidate.scheduler)
             .ok_or_else(|| stopped(candidate.scheduler))?;
 
-        let dual_info = match return_peer_borrowed_segments(&release_ctx, &mut candidate)? {
-            PeerReturn::Ready(info) => info,
-            PeerReturn::Held => {
-                if had_retained {
-                    retained_unpinned_remaining = retained_unpinned_remaining.saturating_sub(1);
+        let dual_info =
+            match return_peer_borrowed_segments(background, &release_ctx, &mut candidate)? {
+                PeerReturn::Ready(info) => info,
+                PeerReturn::Held => {
+                    if had_retained {
+                        retained_unpinned_remaining = retained_unpinned_remaining.saturating_sub(1);
+                    }
+                    pinned.push(candidate);
+                    continue;
                 }
-                pinned.push(candidate);
-                continue;
-            }
-            PeerReturn::HeldWritable => {
-                if had_retained {
-                    retained_unpinned_remaining = retained_unpinned_remaining.saturating_sub(1);
+                PeerReturn::HeldWritable => {
+                    if had_retained {
+                        retained_unpinned_remaining = retained_unpinned_remaining.saturating_sub(1);
+                    }
+                    held_by_running = true;
+                    continue;
                 }
-                held_by_running = true;
-                continue;
-            }
-            PeerReturn::Cancelled => return Ok(None),
-        };
+                PeerReturn::Cancelled => return Ok(None),
+            };
         let dual_peer = dual_info.map(|info| info.peer_region);
         if let Some(info) = dual_info {
             let parked_released = release_parked_owned_tail(
+                background,
                 &release_ctx,
                 inbox,
                 &mut candidate,
                 info,
-                region_shared,
                 remaining,
                 &mut tally,
             )?;
@@ -1120,11 +1122,11 @@ fn reclaim_claimed_regions(
                             let release_from = pos.max(bounded as usize);
                             if release_from < candidate.table.len() {
                                 let released = release_region_tail(
+                                    background,
                                     &release_ctx,
                                     inbox,
                                     &mut candidate,
-                                    (release_from, bounded),
-                                    dual_peer,
+                                    (release_from, bounded, dual_peer),
                                     "empty_tail",
                                     &mut tally,
                                 )?;
@@ -1135,11 +1137,11 @@ fn reclaim_claimed_regions(
                         None => {
                             let bounded = u32::try_from(pos).unwrap_or(u32::MAX);
                             let released = release_region_tail(
+                                background,
                                 &release_ctx,
                                 inbox,
                                 &mut candidate,
-                                (pos, bounded),
-                                dual_peer,
+                                (pos, bounded, dual_peer),
                                 "empty_tail",
                                 &mut tally,
                             )?;
@@ -1243,6 +1245,7 @@ fn reclaim_claimed_regions(
                             blocks,
                             reservations,
                         }) = offload_tail_unheld(
+                            background,
                             &release_ctx,
                             inbox,
                             &candidate,
@@ -1278,11 +1281,11 @@ fn reclaim_claimed_regions(
                                 let release_from = pos.max(bounded as usize);
                                 if release_from < candidate.table.len() {
                                     let released = release_region_tail(
+                                        background,
                                         &release_ctx,
                                         inbox,
                                         &mut candidate,
-                                        (release_from, bounded),
-                                        dual_peer,
+                                        (release_from, bounded, dual_peer),
                                         "unpinned_tail",
                                         &mut tally,
                                     )?;
@@ -1292,11 +1295,11 @@ fn reclaim_claimed_regions(
                             None => {
                                 let bounded = u32::try_from(pos).unwrap_or(u32::MAX);
                                 let released = release_region_tail(
+                                    background,
                                     &release_ctx,
                                     inbox,
                                     &mut candidate,
-                                    (pos, bounded),
-                                    dual_peer,
+                                    (pos, bounded, dual_peer),
                                     "unpinned_tail",
                                     &mut tally,
                                 )?;
@@ -1311,11 +1314,11 @@ fn reclaim_claimed_regions(
                                     reach,
                                 )? {
                                     let released = release_region_tail(
+                                        background,
                                         &release_ctx,
                                         inbox,
                                         &mut candidate,
-                                        (partial, bounded),
-                                        dual_peer,
+                                        (partial, bounded, dual_peer),
                                         "unpinned_tail_partial",
                                         &mut tally,
                                     )?;
@@ -1381,6 +1384,7 @@ fn reclaim_claimed_regions(
             blocks,
             reservations,
         }) = offload_tail_unheld(
+            background,
             &release_ctx,
             inbox,
             &candidate,
@@ -1426,11 +1430,11 @@ fn reclaim_claimed_regions(
                     partial_release_from(inbox, &candidate, kept, units, reach)?
                 {
                     let released = release_region_tail(
+                        background,
                         &release_ctx,
                         inbox,
                         &mut candidate,
-                        (pos, bounded),
-                        dual_peer,
+                        (pos, bounded, dual_peer),
                         "harvest_partial",
                         &mut tally,
                     )?;
@@ -1466,11 +1470,11 @@ fn reclaim_claimed_regions(
         };
         if let Some((pos, bounded)) = release_plan {
             let released = release_region_tail(
+                background,
                 &release_ctx,
                 inbox,
                 &mut candidate,
-                (pos, bounded),
-                dual_peer,
+                (pos, bounded, dual_peer),
                 "harvest",
                 &mut tally,
             )?;
@@ -1556,22 +1560,23 @@ fn reclaim_claimed_regions(
             let inbox = schedulers
                 .get(candidate.scheduler)
                 .ok_or_else(|| stopped(candidate.scheduler))?;
-            let dual_info = match return_peer_borrowed_segments(&release_ctx, &mut candidate)? {
-                PeerReturn::Ready(info) => info,
-                PeerReturn::Held | PeerReturn::HeldWritable => {
-                    held_by_running = true;
-                    continue;
-                }
-                PeerReturn::Cancelled => return Ok(None),
-            };
+            let dual_info =
+                match return_peer_borrowed_segments(background, &release_ctx, &mut candidate)? {
+                    PeerReturn::Ready(info) => info,
+                    PeerReturn::Held | PeerReturn::HeldWritable => {
+                        held_by_running = true;
+                        continue;
+                    }
+                    PeerReturn::Cancelled => return Ok(None),
+                };
             let dual_peer = dual_info.map(|info| info.peer_region);
             if let Some(info) = dual_info {
                 let parked_released = release_parked_owned_tail(
+                    background,
                     &release_ctx,
                     inbox,
                     &mut candidate,
                     info,
-                    region_shared,
                     remaining,
                     &mut tally,
                 )?;
@@ -1612,6 +1617,7 @@ fn reclaim_claimed_regions(
                 blocks,
                 reservations,
             }) = offload_tail_unheld(
+                background,
                 &release_ctx,
                 inbox,
                 &candidate,
@@ -1708,11 +1714,11 @@ fn reclaim_claimed_regions(
                         let release_from = first.max(bounded as usize);
                         if release_from < candidate.table.len() {
                             let released = release_region_tail(
+                                background,
                                 &release_ctx,
                                 inbox,
                                 &mut candidate,
-                                (release_from, bounded),
-                                dual_peer,
+                                (release_from, bounded, dual_peer),
                                 "wait",
                                 &mut tally,
                             )?;
@@ -1732,11 +1738,11 @@ fn reclaim_claimed_regions(
                             partial_release_from(inbox, &candidate, kept, units, reach)?
                         {
                             let released = release_region_tail(
+                                background,
                                 &release_ctx,
                                 inbox,
                                 &mut candidate,
-                                (pos, bounded),
-                                dual_peer,
+                                (pos, bounded, dual_peer),
                                 "wait_partial",
                                 &mut tally,
                             )?;
@@ -1758,7 +1764,12 @@ fn reclaim_claimed_regions(
                         // The bound preempted nothing and stored nothing: its stores need more
                         // units than the tail's reservations hold. Reserve exactly what they need
                         // and bound again, or leave the tail with the host bytes it lacks.
-                        match host::renew_switch_host(&release_ctx, &mut reservations, &needs)? {
+                        match host::renew_switch_host(
+                            background,
+                            &release_ctx,
+                            &mut reservations,
+                            &needs,
+                        )? {
                             Ok(()) => {
                                 let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
                                 inbox

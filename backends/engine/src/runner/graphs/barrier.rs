@@ -632,20 +632,22 @@ mod tests {
         let driver_overlap = Arc::clone(&overlap);
         let driver_done = Arc::clone(&done);
         let driver_thread = std::thread::spawn(move || {
-            let mut ops = 0_usize;
-            while !driver_done.load(Ordering::Acquire) {
-                let _guard = platform::driver_gate::enter_driver_op("barrier_test");
-                driver_in_op.fetch_add(1, Ordering::AcqRel);
-                if ops == 0 {
-                    let _ = driver_started_tx.try_send(());
+            platform::background::run(platform::Admission::Immediate, move |background| {
+                let mut ops = 0_usize;
+                while !driver_done.load(Ordering::Acquire) {
+                    let _guard = platform::driver_gate::enter_driver_op(background, "barrier_test");
+                    driver_in_op.fetch_add(1, Ordering::AcqRel);
+                    if ops == 0 {
+                        let _ = driver_started_tx.try_send(());
+                    }
+                    if driver_in_launch.load(Ordering::Acquire) > 0 {
+                        driver_overlap.store(true, Ordering::Release);
+                    }
+                    driver_in_op.fetch_sub(1, Ordering::AcqRel);
+                    ops += 1;
                 }
-                if driver_in_launch.load(Ordering::Acquire) > 0 {
-                    driver_overlap.store(true, Ordering::Release);
-                }
-                driver_in_op.fetch_sub(1, Ordering::AcqRel);
-                ops += 1;
-            }
-            ops
+                ops
+            })
         });
         driver_started_rx.recv().unwrap();
 
@@ -658,18 +660,22 @@ mod tests {
                 let in_driver_op = Arc::clone(&in_driver_op);
                 let overlap = Arc::clone(&overlap);
                 std::thread::spawn(move || {
-                    for step in 0..40_u64 {
-                        if rank == 0 && step % 5 == 0 {
-                            let _copy_touch =
-                                platform::driver_gate::enter_driver_op("barrier_test");
+                    platform::background::run(platform::Admission::Immediate, move |background| {
+                        for step in 0..40_u64 {
+                            if rank == 0 && step % 5 == 0 {
+                                let _copy_touch = platform::driver_gate::enter_driver_op(
+                                    background,
+                                    "barrier_test",
+                                );
+                            }
+                            let _permit = barrier.enter(step).expect("rendezvous succeeded");
+                            in_launch.fetch_add(1, Ordering::AcqRel);
+                            if in_driver_op.load(Ordering::Acquire) > 0 {
+                                overlap.store(true, Ordering::Release);
+                            }
+                            in_launch.fetch_sub(1, Ordering::AcqRel);
                         }
-                        let _permit = barrier.enter(step).expect("rendezvous succeeded");
-                        in_launch.fetch_add(1, Ordering::AcqRel);
-                        if in_driver_op.load(Ordering::Acquire) > 0 {
-                            overlap.store(true, Ordering::Release);
-                        }
-                        in_launch.fetch_sub(1, Ordering::AcqRel);
-                    }
+                    })
                 })
             })
             .collect();
@@ -700,17 +706,19 @@ mod tests {
         let c_ov = Arc::clone(&overlap);
         let c_done = Arc::clone(&done);
         let capture_thread = std::thread::spawn(move || {
-            let mut ops = 0usize;
-            while !c_done.load(Ordering::Acquire) || ops < 10 {
-                let _cap = platform::driver_gate::enter_capture();
-                c_cap.fetch_add(1, Ordering::AcqRel);
-                if c_eager.load(Ordering::Acquire) > 0 {
-                    c_ov.store(true, Ordering::Release);
+            platform::background::run(platform::Admission::Immediate, move |background| {
+                let mut ops = 0usize;
+                while !c_done.load(Ordering::Acquire) || ops < 10 {
+                    let _cap = platform::driver_gate::enter_capture(background);
+                    c_cap.fetch_add(1, Ordering::AcqRel);
+                    if c_eager.load(Ordering::Acquire) > 0 {
+                        c_ov.store(true, Ordering::Release);
+                    }
+                    c_cap.fetch_sub(1, Ordering::AcqRel);
+                    ops += 1;
                 }
-                c_cap.fetch_sub(1, Ordering::AcqRel);
-                ops += 1;
-            }
-            ops
+                ops
+            })
         });
 
         let l_eager = Arc::clone(&in_eager);
@@ -718,19 +726,22 @@ mod tests {
         let l_ov = Arc::clone(&overlap);
         let l_done = Arc::clone(&done);
         let load_thread = std::thread::spawn(move || {
-            let mut ops = 0usize;
-            while !l_done.load(Ordering::Acquire) || ops < 10 {
-                // Models `cuLibraryLoadData`: `enter_driver_op` (Side B of GATE) while concurrent
-                // captures and multi-rank eager collectives run.
-                let _op = platform::driver_gate::enter_driver_op("cuLibraryLoadData");
-                l_load.fetch_add(1, Ordering::AcqRel);
-                if l_eager.load(Ordering::Acquire) > 0 {
-                    l_ov.store(true, Ordering::Release);
+            platform::background::run(platform::Admission::Immediate, move |background| {
+                let mut ops = 0usize;
+                while !l_done.load(Ordering::Acquire) || ops < 10 {
+                    // Models `cuLibraryLoadData`: `enter_driver_op` (Side B of GATE) while concurrent
+                    // captures and multi-rank eager collectives run.
+                    let _op =
+                        platform::driver_gate::enter_driver_op(background, "cuLibraryLoadData");
+                    l_load.fetch_add(1, Ordering::AcqRel);
+                    if l_eager.load(Ordering::Acquire) > 0 {
+                        l_ov.store(true, Ordering::Release);
+                    }
+                    l_load.fetch_sub(1, Ordering::AcqRel);
+                    ops += 1;
                 }
-                l_load.fetch_sub(1, Ordering::AcqRel);
-                ops += 1;
-            }
-            ops
+                ops
+            })
         });
 
         // 4 TP ranks rendezvous lock-free on `enter_eager(step)` (rank 0 periodically performs a
@@ -744,30 +755,35 @@ mod tests {
                 let in_driver_load = Arc::clone(&in_driver_load);
                 let overlap = Arc::clone(&overlap);
                 std::thread::spawn(move || {
-                    for step in 0..40_u64 {
-                        if rank == 0 && step % 5 == 0 {
-                            let _prep = platform::driver_gate::enter_driver_op("pre_eager_prep");
+                    platform::background::run(platform::Admission::Immediate, move |background| {
+                        for step in 0..40_u64 {
+                            if rank == 0 && step % 5 == 0 {
+                                let _prep = platform::driver_gate::enter_driver_op(
+                                    background,
+                                    "pre_eager_prep",
+                                );
+                            }
+                            let _permit = barrier.enter_eager(step).expect("eager rendezvous ok");
+                            assert!(platform::driver_gate::in_group(
+                                platform::driver_gate::GroupMode::Eager
+                            ));
+                            in_eager.fetch_add(1, Ordering::AcqRel);
+                            let saw_conflict = platform::driver_gate::run_plan_gated(false, || {
+                                in_capture.load(Ordering::Acquire)
+                                    + in_driver_load.load(Ordering::Acquire)
+                            });
+                            if saw_conflict > 0
+                                || in_capture.load(Ordering::Acquire) > 0
+                                || in_driver_load.load(Ordering::Acquire) > 0
+                            {
+                                overlap.store(true, Ordering::Release);
+                            }
+                            in_eager.fetch_sub(1, Ordering::AcqRel);
                         }
-                        let _permit = barrier.enter_eager(step).expect("eager rendezvous ok");
-                        assert!(platform::driver_gate::in_group(
+                        assert!(!platform::driver_gate::in_group(
                             platform::driver_gate::GroupMode::Eager
                         ));
-                        in_eager.fetch_add(1, Ordering::AcqRel);
-                        let saw_conflict = platform::driver_gate::run_plan_gated(false, || {
-                            in_capture.load(Ordering::Acquire)
-                                + in_driver_load.load(Ordering::Acquire)
-                        });
-                        if saw_conflict > 0
-                            || in_capture.load(Ordering::Acquire) > 0
-                            || in_driver_load.load(Ordering::Acquire) > 0
-                        {
-                            overlap.store(true, Ordering::Release);
-                        }
-                        in_eager.fetch_sub(1, Ordering::AcqRel);
-                    }
-                    assert!(!platform::driver_gate::in_group(
-                        platform::driver_gate::GroupMode::Eager
-                    ));
+                    })
                 })
             })
             .collect();
@@ -828,17 +844,19 @@ mod tests {
         let c_ov = Arc::clone(&overlap);
         let c_done = Arc::clone(&done);
         let capture_thread = std::thread::spawn(move || {
-            let mut ops = 0usize;
-            while !c_done.load(Ordering::Acquire) || ops < 10 {
-                let _cap = platform::driver_gate::enter_capture();
-                c_cap.fetch_add(1, Ordering::AcqRel);
-                if c_eager.load(Ordering::Acquire) > 0 {
-                    c_ov.store(true, Ordering::Release);
+            platform::background::run(platform::Admission::Immediate, move |background| {
+                let mut ops = 0usize;
+                while !c_done.load(Ordering::Acquire) || ops < 10 {
+                    let _cap = platform::driver_gate::enter_capture(background);
+                    c_cap.fetch_add(1, Ordering::AcqRel);
+                    if c_eager.load(Ordering::Acquire) > 0 {
+                        c_ov.store(true, Ordering::Release);
+                    }
+                    c_cap.fetch_sub(1, Ordering::AcqRel);
+                    ops += 1;
                 }
-                c_cap.fetch_sub(1, Ordering::AcqRel);
-                ops += 1;
-            }
-            ops
+                ops
+            })
         });
 
         let d_eager = Arc::clone(&in_eager);
@@ -847,17 +865,22 @@ mod tests {
         let d_ov = Arc::clone(&overlap);
         let d_done = Arc::clone(&done);
         let driver_thread = std::thread::spawn(move || {
-            let mut ops = 0usize;
-            while !d_done.load(Ordering::Acquire) || ops < 10 {
-                let _op = platform::driver_gate::enter_driver_op("cuGraphInstantiateWithFlags");
-                d_op.fetch_add(1, Ordering::AcqRel);
-                if d_eager.load(Ordering::Acquire) > 0 || d_graph.load(Ordering::Acquire) > 0 {
-                    d_ov.store(true, Ordering::Release);
+            platform::background::run(platform::Admission::Immediate, move |background| {
+                let mut ops = 0usize;
+                while !d_done.load(Ordering::Acquire) || ops < 10 {
+                    let _op = platform::driver_gate::enter_driver_op(
+                        background,
+                        "cuGraphInstantiateWithFlags",
+                    );
+                    d_op.fetch_add(1, Ordering::AcqRel);
+                    if d_eager.load(Ordering::Acquire) > 0 || d_graph.load(Ordering::Acquire) > 0 {
+                        d_ov.store(true, Ordering::Release);
+                    }
+                    d_op.fetch_sub(1, Ordering::AcqRel);
+                    ops += 1;
                 }
-                d_op.fetch_sub(1, Ordering::AcqRel);
-                ops += 1;
-            }
-            ops
+                ops
+            })
         });
 
         let workers: Vec<_> = (0..4)
@@ -1051,10 +1074,15 @@ mod tests {
             let (driver_ready_tx, driver_ready_rx) = mpsc::sync_channel(1);
             let (driver_entered_tx, driver_entered_rx) = mpsc::sync_channel(1);
             let driver = std::thread::spawn(move || {
-                driver_ready_tx.send(()).unwrap();
-                let _op = platform::driver_gate::enter_driver_op("cross_thread_group_release");
-                let saw_released = released_obs.load(Ordering::Acquire);
-                driver_entered_tx.send(saw_released).unwrap();
+                platform::background::run(platform::Admission::Immediate, move |background| {
+                    driver_ready_tx.send(()).unwrap();
+                    let _op = platform::driver_gate::enter_driver_op(
+                        background,
+                        "cross_thread_group_release",
+                    );
+                    let saw_released = released_obs.load(Ordering::Acquire);
+                    driver_entered_tx.send(saw_released).unwrap();
+                })
             });
             driver_ready_rx.recv().unwrap();
 

@@ -29,6 +29,7 @@ use crate::storage::pool::host_pages::HostParts;
 use crate::storage::pool::{CacheRegions, KvStorage, PageTable, Placement};
 use crate::worker::{Watermark, Worker};
 use hlse_core::dual_pool::Subregion;
+use platform::Background;
 
 /// Opens every rank of `ranks` over the session `layout` opened and `opened` responded, whose
 /// response states each region's segment table (`Opened::segments`), each rank on a thread of its
@@ -64,16 +65,18 @@ use hlse_core::dual_pool::Subregion;
 /// different segments, or the first rank's failure.
 #[cfg(test)]
 pub(crate) fn open_ranks(
+    background: &Background,
     ranks: &mut [LoadedRank],
     layout: &Open,
     opened: &Opened,
 ) -> Result<Vec<(String, Segments)>> {
     let store = Arc::new(crate::stats::Store::new());
-    open_ranks_with(ranks, layout, opened, None, &store)
+    open_ranks_with(background, ranks, layout, opened, None, &store)
 }
 
 /// [`open_ranks`] with explicit epoch-owned range `markers` and metric `store`.
 pub(crate) fn open_ranks_with(
+    background: &Background,
     ranks: &mut [LoadedRank],
     layout: &Open,
     opened: &Opened,
@@ -120,14 +123,17 @@ pub(crate) fn open_ranks_with(
         })
         .collect();
     let opened = match run_rank_opens(
+        background,
         ranks.iter_mut().zip(specs),
         &union_groups,
         |rank| rank.model_runner.rank(),
-        |rank, spec, open_abort| open_rank(rank, spec, markers, store, open_abort),
+        |background, rank, spec, open_abort| {
+            open_rank(background, rank, spec, markers, store, open_abort)
+        },
     ) {
         Ok(opened) => opened,
         Err(error) => {
-            cleanup_failed_open(ranks);
+            cleanup_failed_open(background, ranks);
             return Err(error);
         }
     };
@@ -187,10 +193,11 @@ impl Drop for OpenAbortGuard<'_> {
 /// blocked in `HostGroup` collectives unwind immediately, joins every spawned thread, and reports
 /// the root-cause failure(s) before secondary abort consequences.
 fn run_rank_opens<R, S, T>(
+    background: &Background,
     items: impl ExactSizeIterator<Item = (R, S)>,
     union_groups: &[Arc<crate::parallel::HostGroup>],
     rank_id: impl Fn(&R) -> u32,
-    work: impl Fn(R, S, &AtomicBool) -> Result<T> + Sync,
+    work: impl Fn(&Background, R, S, &AtomicBool) -> Result<T> + Sync,
 ) -> Result<Vec<T>>
 where
     R: Send,
@@ -207,21 +214,25 @@ where
             let ctx = open_ctx.clone();
             let open_abort = &open_abort;
             let work = &work;
-            let handle = std::thread::Builder::new()
-                .name(format!("rank-open-{index}"))
-                .spawn_scoped(scope, move || {
+            // Each rank opens on a thread of its own with a capability of its own, admitted as
+            // the opening thread's is: an open maps, registers and captures.
+            let handle = background.spawn_scoped(
+                std::thread::Builder::new().name(format!("rank-open-{index}")),
+                scope,
+                move |background| {
                     let mut guard = OpenAbortGuard {
                         abort: open_abort,
                         groups: union_groups,
                         armed: true,
                     };
                     let _ctx = ctx.enter();
-                    let result = work(item, spec, open_abort);
+                    let result = work(background, item, spec, open_abort);
                     if result.is_ok() {
                         guard.armed = false;
                     }
                     result
-                });
+                },
+            );
             if handle.is_err() {
                 open_abort.store(true, Ordering::Release);
                 for group in union_groups {
@@ -263,15 +274,16 @@ where
 
 /// Releases partially opened runners, pools, streams, and expert-exchange transports in parallel
 /// across all ranks when [`open_ranks_with`] aborts on a partial failure.
-fn cleanup_failed_open(ranks: &mut [LoadedRank]) {
+fn cleanup_failed_open(background: &Background, ranks: &mut [LoadedRank]) {
     std::thread::scope(|scope| {
         let handles: Vec<_> = ranks
             .iter_mut()
             .enumerate()
             .map(|(index, rank)| {
-                std::thread::Builder::new()
-                    .name(format!("rank-open-cleanup-{index}"))
-                    .spawn_scoped(scope, move || {
+                background.spawn_scoped(
+                    std::thread::Builder::new().name(format!("rank-open-cleanup-{index}")),
+                    scope,
+                    move |background| {
                         let Loaded::Text(text) = &mut rank.loaded;
                         let member = text.runner.as_mut().and_then(Runner::leave_union);
                         drop(text.runner.take());
@@ -281,16 +293,17 @@ fn cleanup_failed_open(ranks: &mut [LoadedRank]) {
                         drop(rank.pool.take());
                         rank.streams.clear();
                         if let Some(member) = member {
-                            let _ = member.release();
+                            let _ = member.release(background);
                         }
-                    })
+                    },
+                )
             })
             .collect();
         for handle in handles.into_iter().flatten() {
             let _ = handle.join();
         }
     });
-    let _ = platform::reclaim::flush();
+    let _ = platform::reclaim::flush(background);
 }
 
 /// Minimum whole-segment KV units needed at `open_rank` when a fresh region (`table.is_empty()`)
@@ -436,6 +449,7 @@ fn initial_single_held(
 /// Opens one rank over `region`, its KV region(s) of `units` units, the padding unit included, as
 /// the session numbers it, and the region's segment table `table` (steps 16-22, [`open_ranks`]).
 fn open_rank(
+    background: &Background,
     rank: &mut LoadedRank,
     region: Option<RankRegionSpec<'_>>,
     markers: Option<&Arc<crate::profiling::markers::Markers>>,
@@ -490,6 +504,11 @@ fn open_rank(
     };
     // The request slots of the rank's group, whose buffers a media rank's region holds.
     let slots = model_runner.slots();
+    // The batches the rank's worker group keeps in flight, each of which may still be reading
+    // its replay's input slot when the next replays: the runner's input buffer starts with a
+    // slot for each, so a replay takes one without carving it from the rank's page-locked
+    // reservation (`Graphs::new_with_markers`).
+    let in_flight = model_runner.queue_depth()?;
     let member = match &rank.union {
         Some((group, targets, place, multiprocessors)) => model_runner.union_member(
             (device, *multiprocessors),
@@ -658,6 +677,7 @@ fn open_rank(
             return Ok(created);
         }
         let mut runner = model_runner.runner(
+            background,
             Arc::clone(&rank.model),
             config.clone(),
             Graphs::meta(Arc::clone(kernels), inputs),
@@ -669,7 +689,7 @@ fn open_rank(
         )?;
         runner.set_store(Arc::clone(store));
         if rank.has_content {
-            runner.set_content()?;
+            runner.set_content(background)?;
         }
         runner.set_partitionings(model_runner.partitionings(&rank.block_axes));
         crate::runner::Forward::graphs(&runner).adopt_profiles(&rank.profiles);
@@ -701,6 +721,7 @@ fn open_rank(
     let kv_peers = model_runner.kv_peers(device)?;
     check_open_alive()?;
     let pool = GraphPool::open(
+        background,
         Arc::clone(&client),
         (device, &peers),
         fraction,
@@ -720,10 +741,9 @@ fn open_rank(
     // up front, freeing tens of GiB per GPU for open and pre-cutover KV growth.
     let initial_steps = initial_step_chunks(standing_by, rank.replaces, coexisting);
     let cache = KvStorage::open_with_rw(
+        background,
         cache_config,
-        initial_rw_segments,
-        defer_shared_prefix,
-        initial_steps,
+        (initial_rw_segments, defer_shared_prefix, initial_steps),
         (device, &kv_peers, epoch),
         &*client,
         &stream,
@@ -758,12 +778,12 @@ fn open_rank(
         let calls = region.narrow(start + held, region.bytes() - held)?;
         // A media call keeps no call state: its runner's region holds none.
         let graphs = Graphs::new_with_markers(
+            background,
             stream.clone(),
             Arc::clone(kernels),
             calls,
             (0, 0),
-            rank.peaks.inputs,
-            2,
+            (rank.peaks.inputs, in_flight),
             markers.cloned(),
         )?;
         let mut runner = media_runner(
@@ -799,12 +819,12 @@ fn open_rank(
     // The region's start holds the device state the runner's native calls keep, as large as
     // the rank's load planning walks stated (`Profiles::state`); `peaks.graph` counted it.
     let graphs = Graphs::new_with_markers(
+        background,
         stream.clone(),
         Arc::clone(kernels),
         pool.region(RunnerId(0))?,
         (rank.profiles.state(), inputs),
-        rank.peaks.inputs,
-        2,
+        (rank.peaks.inputs, in_flight),
         markers.cloned(),
     )?;
     // The planning region the rank's load planning pass grew is the runner's from here on, and
@@ -814,6 +834,7 @@ fn open_rank(
     }
     check_open_alive()?;
     let runner = model_runner.runner(
+        background,
         Arc::clone(&rank.model),
         config.clone(),
         graphs,
@@ -833,7 +854,7 @@ fn open_rank(
     let runner = rank.runner.insert(runner);
     runner.set_store(Arc::clone(store));
     if rank.has_content {
-        runner.set_content()?;
+        runner.set_content(background)?;
     }
     // A model of blocks computes each function over the groups of the block that computes it.
     runner.set_partitionings(model_runner.partitionings(&rank.block_axes));
@@ -882,7 +903,7 @@ fn media_runner(
     Ok(MediaRunner::new(
         Arc::clone(&rank.model),
         (functions, captures),
-        (graphs, buffers, rank.peaks.inputs),
+        (graphs, buffers, (rank.peaks.inputs, rank.peaks.buffers)),
         stream,
         Arc::clone(cache),
         model_runner.partitionings(&rank.block_axes),
@@ -913,6 +934,7 @@ pub(crate) enum Placing<'a> {
 /// one page-locked mapping per `(region, part)`. Under [`Placing::Here`] each rank places where
 /// its units lie at its Storage Server.
 pub(crate) fn bind(
+    background: &Background,
     ranks: &mut [LoadedRank],
     layout: &Open,
     opened: &Opened,
@@ -970,7 +992,7 @@ pub(crate) fn bind(
             .into_iter()
             .map(|task| {
                 let host_ctx = host_ctx.clone();
-                scope.spawn(move || -> Result<Vec<Place>> {
+                background.spawn_in(scope, move |background| -> Result<Vec<Place>> {
                     let _ctx = host_ctx.enter();
                     let Some((client, cache, device, host, part, names)) = task else {
                         return Ok(Vec::new());
@@ -991,7 +1013,7 @@ pub(crate) fn bind(
                     let stream = Stream::with_transfer_priority(device)
                         .with_context(|| format!("creating device {}'s copy stream", device.0))?;
                     service::lock(&cache)
-                        .map_host_parts((mapped, &client), (&name_refs, part), stream)
+                        .map_host_parts(background, (mapped, &client), (&name_refs, part), stream)
                         .context("mapping the rank's parts of the host KV regions")?;
                     let mut placed: Vec<Place> = Vec::new();
                     for (name, _, _) in names.into_iter().flatten() {
@@ -1252,6 +1274,7 @@ fn session_group(rank: &LoadedRank, layout: &Open) -> Result<GroupId> {
 /// start.
 #[cfg(test)]
 pub(crate) fn spawn(
+    background: &Background,
     ranks: &mut [LoadedRank],
     (layout, opened): (&Open, &Opened),
     registers: &dyn Fn(GroupId) -> Result<Vec<(QueuePair, usize)>>,
@@ -1262,6 +1285,7 @@ pub(crate) fn spawn(
         workers,
         coupled_groups,
     } = spawn_workers(
+        background,
         ranks,
         (layout, opened),
         registers,
@@ -1292,6 +1316,7 @@ pub(crate) struct SpawnedWorkers {
 /// `warm_up` and `placed_all`, because peers only enter `Upstream::serve` after their own
 /// `warm_up` and `Placed` reply while `warm_up` itself may perform cross-host collectives.
 pub(crate) fn spawn_workers(
+    background: &Background,
     ranks: &mut [LoadedRank],
     (layout, opened): (&Open, &Opened),
     registers: &dyn Fn(GroupId) -> Result<Vec<(QueuePair, usize)>>,
@@ -1418,6 +1443,7 @@ pub(crate) fn spawn_workers(
             .find(|group| group.group() == *id)
             .context("every placed group has a watermark")?;
         let worker = Worker::spawn_with(
+            background,
             device,
             runners,
             Arc::clone(&rank.kernels),
@@ -1769,95 +1795,102 @@ mod tests {
 
     #[test]
     fn run_rank_opens_aborts_blocked_union_siblings_on_error_and_panic_and_surfaces_root_cause() {
-        use std::sync::Barrier;
-        use std::time::{Duration, Instant};
+        // `run_rank_opens` opens each rank on a thread of its own that holds a capability of its
+        // own, admitted as the caller's is.
+        platform::background::run(platform::Admission::Immediate, |background| {
+            use std::sync::Barrier;
+            use std::time::{Duration, Instant};
 
-        // Case 1: Ranks 0 and 1 enter `HostGroup::all_gather_bytes` (matching `alltoall` 72-byte
-        // handle exchange) while rank 2 fails with a quota error. Both blocked siblings must
-        // unblock within milliseconds and the returned error must report rank 2's root cause.
-        let groups: Vec<Arc<crate::parallel::HostGroup>> = crate::parallel::HostGroup::local(4)
-            .unwrap()
-            .into_iter()
-            .map(Arc::new)
-            .collect();
-        let entered = Arc::new(Barrier::new(4));
-        let began = Instant::now();
-        let err = run_rank_opens(
-            (0u32..4).map(|r| (r, Arc::clone(&groups[r as usize]))),
-            &groups,
-            |&r| r,
-            |rank, group, abort| {
-                if rank < 2 {
+            // Case 1: Ranks 0 and 1 enter `HostGroup::all_gather_bytes` (matching `alltoall`
+            // 72-byte handle exchange) while rank 2 fails with a quota error. Both blocked siblings
+            // must unblock within milliseconds and the returned error must report rank 2's root
+            // cause.
+            let groups: Vec<Arc<crate::parallel::HostGroup>> = crate::parallel::HostGroup::local(4)
+                .unwrap()
+                .into_iter()
+                .map(Arc::new)
+                .collect();
+            let entered = Arc::new(Barrier::new(4));
+            let began = Instant::now();
+            let err = run_rank_opens(
+                background,
+                (0u32..4).map(|r| (r, Arc::clone(&groups[r as usize]))),
+                &groups,
+                |&r| r,
+                |_, rank, group, abort| {
+                    if rank < 2 {
+                        entered.wait();
+                        group
+                            .all_gather_bytes(&[rank as u8; 72])
+                            .map_err(anyhow::Error::from)?;
+                        Ok(rank)
+                    } else if rank == 2 {
+                        entered.wait();
+                        bail!("quota deficit 2188902400 bytes")
+                    } else {
+                        entered.wait();
+                        if abort.load(Ordering::Acquire) {
+                            bail!("{SIBLING_ABORT_MSG}");
+                        }
+                        group
+                            .all_gather_bytes(&[rank as u8; 72])
+                            .map_err(anyhow::Error::from)?;
+                        Ok(rank)
+                    }
+                },
+            )
+            .expect_err("partial rank failure must fail open");
+            assert!(
+                began.elapsed() < Duration::from_secs(1),
+                "abort took {:?}",
+                began.elapsed()
+            );
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("rank 2: quota deficit 2188902400 bytes"),
+                "root cause must not be masked by secondary sibling abort: {msg}"
+            );
+            assert!(
+                !msg.contains("host group aborted"),
+                "secondary sibling abort must not clutter root cause: {msg}"
+            );
+
+            // Case 2: A panic on one rank must also trigger `OpenAbortGuard` and wake blocked
+            // siblings immediately instead of hanging `std::thread::scope`.
+            let groups: Vec<Arc<crate::parallel::HostGroup>> = crate::parallel::HostGroup::local(3)
+                .unwrap()
+                .into_iter()
+                .map(Arc::new)
+                .collect();
+            let entered = Arc::new(Barrier::new(3));
+            let began = Instant::now();
+            let panic_err = run_rank_opens(
+                background,
+                (0u32..3).map(|r| (r, Arc::clone(&groups[r as usize]))),
+                &groups,
+                |&r| r,
+                |_, rank, group, _| {
                     entered.wait();
-                    group
-                        .all_gather_bytes(&[rank as u8; 72])
-                        .map_err(anyhow::Error::from)?;
-                    Ok(rank)
-                } else if rank == 2 {
-                    entered.wait();
-                    bail!("quota deficit 2188902400 bytes")
-                } else {
-                    entered.wait();
-                    if abort.load(Ordering::Acquire) {
-                        bail!("{SIBLING_ABORT_MSG}");
+                    if rank == 2 {
+                        panic!("simulated rank open panic");
                     }
                     group
                         .all_gather_bytes(&[rank as u8; 72])
                         .map_err(anyhow::Error::from)?;
                     Ok(rank)
-                }
-            },
-        )
-        .expect_err("partial rank failure must fail open");
-        assert!(
-            began.elapsed() < Duration::from_secs(1),
-            "abort took {:?}",
-            began.elapsed()
-        );
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("rank 2: quota deficit 2188902400 bytes"),
-            "root cause must not be masked by secondary sibling abort: {msg}"
-        );
-        assert!(
-            !msg.contains("host group aborted"),
-            "secondary sibling abort must not clutter root cause: {msg}"
-        );
-
-        // Case 2: A panic on one rank must also trigger `OpenAbortGuard` and wake blocked
-        // siblings immediately instead of hanging `std::thread::scope`.
-        let groups: Vec<Arc<crate::parallel::HostGroup>> = crate::parallel::HostGroup::local(3)
-            .unwrap()
-            .into_iter()
-            .map(Arc::new)
-            .collect();
-        let entered = Arc::new(Barrier::new(3));
-        let began = Instant::now();
-        let panic_err = run_rank_opens(
-            (0u32..3).map(|r| (r, Arc::clone(&groups[r as usize]))),
-            &groups,
-            |&r| r,
-            |rank, group, _| {
-                entered.wait();
-                if rank == 2 {
-                    panic!("simulated rank open panic");
-                }
-                group
-                    .all_gather_bytes(&[rank as u8; 72])
-                    .map_err(anyhow::Error::from)?;
-                Ok(rank)
-            },
-        )
-        .expect_err("rank panic must fail open");
-        assert!(
-            began.elapsed() < Duration::from_secs(1),
-            "panic abort took {:?}",
-            began.elapsed()
-        );
-        assert!(
-            format!("{panic_err:#}").contains("panicked"),
-            "{panic_err:#}"
-        );
+                },
+            )
+            .expect_err("rank panic must fail open");
+            assert!(
+                began.elapsed() < Duration::from_secs(1),
+                "panic abort took {:?}",
+                began.elapsed()
+            );
+            assert!(
+                format!("{panic_err:#}").contains("panicked"),
+                "{panic_err:#}"
+            );
+        });
     }
 
     #[test]
@@ -2061,14 +2094,17 @@ mod tests {
             watermarks,
             workers,
             coupled_groups,
-        } = spawn_workers(
-            &mut [],
-            (&open, &opened),
-            &|_| Ok(Vec::new()),
-            &remotes,
-            None,
-            Arc::new(AtomicBool::new(false)),
-        )
+        } = platform::background::run(platform::Admission::Immediate, |background| {
+            spawn_workers(
+                background,
+                &mut [],
+                (&open, &opened),
+                &|_| Ok(Vec::new()),
+                &remotes,
+                None,
+                Arc::new(AtomicBool::new(false)),
+            )
+        })
         .expect("spawn_workers must not block on unserved remote peers");
         assert!(coupled_groups.is_empty());
         assert!(workers.is_empty());

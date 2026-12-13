@@ -148,30 +148,32 @@ mod tests {
     #[ignore = "[hw:gpu1] requires a CUDA device"]
     fn a_batch_of_host_copies_counts_its_device_time_once() -> platform::Result<()> {
         const BYTES: usize = 256 << 20;
-        let device = DeviceId(0);
-        let stream = Stream::with_least_priority(device)?;
-        let storage = std::sync::Arc::new(DeviceAllocation::linear(device, BYTES)?);
-        let host = std::sync::Arc::new(PinnedBuffer::new(device, BYTES)?);
-        let _ = take_us();
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let device = DeviceId(0);
+            let stream = Stream::with_least_priority(device)?;
+            let storage = std::sync::Arc::new(DeviceAllocation::linear(background, device, BYTES)?);
+            let host = std::sync::Arc::new(PinnedBuffer::new(background, device, BYTES)?);
+            let _ = take_us();
 
-        let timing = EventFlags {
-            timing: true,
-            ..EventFlags::default()
-        };
-        let (start, end) = (CudaEvent::new(timing), CudaEvent::new(timing));
-        start.record(&stream)?;
-        let half = (BYTES / 2) as u64;
-        let (host, storage) = (host.lease(), storage.lease());
-        let mut batch = platform::CopyBatch::new();
-        batch.push(host.slice(0, half)?, storage.slice(0, half)?)?;
-        batch.push(host.slice(half, half)?, storage.slice(half, half)?)?;
-        let copied = batch.submit(&stream)?;
-        end.record(&stream)?;
-        record(start, end);
-        copied.wait()?;
+            let timing = EventFlags {
+                timing: true,
+                ..EventFlags::default()
+            };
+            let (start, end) = (CudaEvent::new(timing), CudaEvent::new(timing));
+            start.record(&stream)?;
+            let half = (BYTES / 2) as u64;
+            let (host, storage) = (host.lease(), storage.lease());
+            let mut batch = platform::CopyBatch::new();
+            batch.push(host.slice(0, half)?, storage.slice(0, half)?)?;
+            batch.push(host.slice(half, half)?, storage.slice(half, half)?)?;
+            let copied = batch.submit(&stream)?;
+            end.record(&stream)?;
+            record(start, end);
+            copied.wait()?;
 
-        assert!(take_us() > 0, "the batch's copies were not counted");
-        assert_eq!(take_us(), 0, "a batch's copies are counted once");
-        Ok(())
+            assert!(take_us() > 0, "the batch's copies were not counted");
+            assert_eq!(take_us(), 0, "a batch's copies are counted once");
+            Ok(())
+        })
     }
 }

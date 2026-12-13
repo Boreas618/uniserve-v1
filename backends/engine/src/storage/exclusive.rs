@@ -17,7 +17,7 @@
 
 use std::sync::Arc;
 
-use platform::{DeviceId, SegmentKind};
+use platform::{Background, DeviceId, SegmentKind};
 use serde::{Deserialize, Serialize};
 use storage::Key;
 
@@ -140,7 +140,11 @@ pub trait ExclusiveStorage {
     /// exists holds the finite values last written to it, which the owner keeps: another epoch
     /// that names the region may serve from them, and a restarted engine reads the pages they
     /// hold.
-    fn exclusive(&self, configs: &[ExclusiveConfig<'_>]) -> Result<Vec<(Arc<Storage>, bool)>>;
+    fn exclusive(
+        &self,
+        background: &Background,
+        configs: &[ExclusiveConfig<'_>],
+    ) -> Result<Vec<(Arc<Storage>, bool)>>;
 
     /// Whether this owner allocates process-local storage rather than Storage Server-retained
     /// storage shared across epochs.
@@ -158,7 +162,11 @@ pub trait ExclusiveStorage {
     ///
     /// A part left unmapped ([`Storage::segment_mapped`]) is one whose `create` is unset and
     /// whose storage does not exist.
-    fn segmented(&self, config: &SegmentedConfig<'_>) -> Result<(Arc<Storage>, Vec<bool>)>;
+    fn segmented(
+        &self,
+        background: &Background,
+        config: &SegmentedConfig<'_>,
+    ) -> Result<(Arc<Storage>, Vec<bool>)>;
 
     /// Requests one coalesced exact reclaim on `device` before mapping shared segments if
     /// `bytes` of local segment storage exceeds the device's current free quota. Implementations
@@ -172,11 +180,12 @@ pub trait ExclusiveStorage {
     /// parallel across planes.
     fn segmented_many(
         &self,
+        background: &Background,
         configs: &[SegmentedConfig<'_>],
     ) -> Result<Vec<(Arc<Storage>, Vec<bool>)>> {
         configs
             .iter()
-            .map(|config| self.segmented(config))
+            .map(|config| self.segmented(background, config))
             .collect()
     }
 
@@ -197,6 +206,7 @@ pub trait ExclusiveStorage {
     /// The caller has retired every device access to them.
     fn release_segments(
         &self,
+        background: &Background,
         config: &SegmentedConfig<'_>,
         storage: &Storage,
         segments: &[usize],
@@ -211,12 +221,13 @@ pub trait ExclusiveStorage {
     /// ([`crate::storage::allocation::await_returned`]) before it calls this.
     fn release_segments_with_keys(
         &self,
+        background: &Background,
         config: &SegmentedConfig<'_>,
         storage: &Storage,
         segments: &[usize],
         _key_parts: &[usize],
     ) -> Result<()> {
-        self.release_segments(config, storage, segments)
+        self.release_segments(background, config, storage, segments)
     }
 
     /// Gives back the storage of the parts `segments` across all `(config, storage)` planes
@@ -224,11 +235,12 @@ pub trait ExclusiveStorage {
     /// keys in one retention update instead of one per plane.
     fn release_many(
         &self,
+        background: &Background,
         releases: &[(&SegmentedConfig<'_>, &Storage)],
         segments: &[usize],
     ) -> Result<()> {
         for &(config, storage) in releases {
-            self.release_segments(config, storage, segments)?;
+            self.release_segments(background, config, storage, segments)?;
         }
         Ok(())
     }
@@ -237,6 +249,7 @@ pub trait ExclusiveStorage {
     /// addresses; their contents are uninitialized.
     fn restore_segments(
         &self,
+        background: &Background,
         config: &SegmentedConfig<'_>,
         storage: &Storage,
         segments: &[usize],
@@ -247,11 +260,12 @@ pub trait ExclusiveStorage {
     /// so a mid-grow crash cannot leave one plane published without the other.
     fn restore_many(
         &self,
+        background: &Background,
         restores: &[(&SegmentedConfig<'_>, &Storage)],
         segments: &[usize],
     ) -> Result<()> {
         for &(config, storage) in restores {
-            self.restore_segments(config, storage, segments)?;
+            self.restore_segments(background, config, storage, segments)?;
         }
         Ok(())
     }
@@ -261,6 +275,7 @@ pub trait ExclusiveStorage {
     /// contiguous leading prefix of `segments` that existed and was mapped.
     fn import_existing_segments(
         &self,
+        _background: &Background,
         _config: &SegmentedConfig<'_>,
         _storage: &Storage,
         _segments: &[usize],
@@ -282,11 +297,16 @@ impl LocalStorage {
         Self { cancel }
     }
 
-    fn create_part(storage: &Storage, index: usize, part: &SegmentPart) -> Result<()> {
+    fn create_part(
+        background: &Background,
+        storage: &Storage,
+        index: usize,
+        part: &SegmentPart,
+    ) -> Result<()> {
         if part.local {
-            storage.create_segment_local(index)
+            storage.create_segment_local(background, index)
         } else {
-            storage.create_segment(index)?;
+            storage.create_segment(background, index)?;
             Ok(())
         }
     }
@@ -297,11 +317,16 @@ impl ExclusiveStorage for LocalStorage {
         true
     }
 
-    fn exclusive(&self, configs: &[ExclusiveConfig<'_>]) -> Result<Vec<(Arc<Storage>, bool)>> {
+    fn exclusive(
+        &self,
+        background: &Background,
+        configs: &[ExclusiveConfig<'_>],
+    ) -> Result<Vec<(Arc<Storage>, bool)>> {
         configs
             .iter()
             .map(|config| {
-                let storage = Storage::exportable(config.device, config.bytes, config.access)?;
+                let storage =
+                    Storage::exportable(background, config.device, config.bytes, config.access)?;
                 Ok((storage, true))
             })
             .collect()
@@ -311,8 +336,13 @@ impl ExclusiveStorage for LocalStorage {
         Ok(None)
     }
 
-    fn segmented(&self, config: &SegmentedConfig<'_>) -> Result<(Arc<Storage>, Vec<bool>)> {
+    fn segmented(
+        &self,
+        background: &Background,
+        config: &SegmentedConfig<'_>,
+    ) -> Result<(Arc<Storage>, Vec<bool>)> {
         let storage = Storage::segmented(
+            background,
             config.device,
             &config.segments(),
             config.access,
@@ -324,7 +354,7 @@ impl ExclusiveStorage for LocalStorage {
             if !part.create || part.kind == SegmentKind::Guard {
                 continue;
             }
-            Self::create_part(&storage, index, part)?;
+            Self::create_part(background, &storage, index, part)?;
             created[index] = true;
         }
 
@@ -347,17 +377,19 @@ impl ExclusiveStorage for LocalStorage {
 
     fn release_segments(
         &self,
+        background: &Background,
         _config: &SegmentedConfig<'_>,
         storage: &Storage,
         segments: &[usize],
     ) -> Result<()> {
         // No Storage Server hears of a process-local give-back, so nothing waits for the
         // handles' return to the driver.
-        storage.release_segments(segments).map(drop)
+        storage.release_segments(background, segments).map(drop)
     }
 
     fn restore_segments(
         &self,
+        background: &Background,
         config: &SegmentedConfig<'_>,
         storage: &Storage,
         segments: &[usize],
@@ -370,7 +402,7 @@ impl ExclusiveStorage for LocalStorage {
             if part.kind == SegmentKind::Guard {
                 continue;
             }
-            Self::create_part(storage, index, part)?;
+            Self::create_part(background, storage, index, part)?;
         }
         Ok(())
     }
