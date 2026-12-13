@@ -199,6 +199,7 @@ fn node_with_hold(
                 PageTable::new(GROUP, &[(DEVICE, 64), (HOST, 64)], &[0; 2]),
                 Arc::clone(&watermark),
                 rank,
+                crate::worker::WorkerTelemetry::default(),
             );
             Arc::new(worker.unwrap())
         })
@@ -903,6 +904,7 @@ fn spawn_probe_worker_with_global_rank(
             PageTable::new(GROUP, &[(DEVICE, 64), (HOST, 64)], &[0; 2]),
             watermark,
             rank,
+            crate::worker::WorkerTelemetry::default(),
         )
         .expect("probe worker")
         .with_global_rank(global_rank),
@@ -1741,6 +1743,7 @@ fn spawn_probe_worker_in_group(
             PageTable::new(group, &[(DEVICE, 64), (HOST, 64)], &[0; 2]),
             watermark,
             rank,
+            crate::worker::WorkerTelemetry::default(),
         )
         .expect("probe worker"),
     )
@@ -2695,6 +2698,7 @@ fn spawn_dep4_union_route(
                 PageTable::new(group_id, &[(DEVICE, 64), (HOST, 64)], &[1]),
                 Arc::clone(&wm),
                 0,
+                crate::worker::WorkerTelemetry::default(),
             )
             .expect("spawn DEP4 worker"),
         );

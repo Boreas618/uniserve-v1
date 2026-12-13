@@ -39,10 +39,6 @@ use crate::package::processor::{Modules, Processors};
 
 pub(super) use self::format::ChatFormatSession;
 
-/// Fallback context length used only when neither `EngineConfig::model.max_model_len` nor
-/// `config.json` specifies one (e.g. synthetic test checkpoints).
-const FALLBACK_MAX_MODEL_LEN: u32 = 4096;
-
 /// Monotonic counter used for request seeds and OpenAI tool-call identifiers (`call_...`).
 static COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -55,7 +51,9 @@ pub(in crate::process) struct ChatEngine {
     /// Raw bytes of `generation_config.json` (empty when absent), exposed to protocol `Handler`s
     /// through `Checkpoint::generation_config`.
     generation_config: Vec<u8>,
-    max_model_len: u32,
+    /// Configured or checkpoint-declared context length; `None` when neither `EngineConfig` nor
+    /// `config.json` provides one (synthetic fixtures without text lowering).
+    max_model_len: Option<u32>,
     /// The largest token identifier a prompt may state: the larger of the tokenizer's largest
     /// and the model's last embedding row (`vocab_size - 1`); `None` when the checkpoint states
     /// neither.
@@ -134,9 +132,19 @@ impl ChatEngine {
         &self.generation_config
     }
     /// The checkpoint's model processors, which lower video requests too
-    /// (`process::video::lower`), and the longest prompt the deployment admits.
-    pub(super) fn media(&self) -> (&Processors, u32) {
+    /// (`process::video::lower`), and the longest prompt the deployment admits, if configured.
+    pub(super) fn media(&self) -> (&Processors, Option<u32>) {
         (&self.processors, self.max_model_len)
+    }
+
+    fn require_max_model_len(&self) -> Result<u32, Failure> {
+        self.max_model_len.ok_or_else(|| {
+            invalid_request(
+                None,
+                "model context length (`max_model_len`) is not configured and could not be read \
+                 from checkpoint config.json",
+            )
+        })
     }
 
     /// Validates that any processor registered in `(builtins, package)` for this checkpoint opens
@@ -258,12 +266,9 @@ impl ChatEngine {
         };
 
         let max_model_len = if configured_max_model_len > 0 {
-            configured_max_model_len
+            Some(configured_max_model_len)
         } else {
-            config_text
-                .as_deref()
-                .and_then(read_context_length)
-                .unwrap_or(FALLBACK_MAX_MODEL_LEN)
+            config_text.as_deref().and_then(read_context_length)
         };
 
         // vLLM bounds a prompt's token identifiers by the larger of the tokenizer's largest and
@@ -301,34 +306,13 @@ impl ChatEngine {
     /// prompt tokens and cache policy, so the samples after the first find the prompt in the
     /// prefix cache as any request of its prefix does. Each choice's request carries `trace`, the
     /// trace id the daemon gave the request, which names the spans of its rendering and
-    /// tokenization (none for 0).
+    /// tokenization (none for 0), plus any validated opaque handler `extras`.
     ///
     /// # Errors
     ///
     /// The refusal of a request whose prompt does not fit the model, whose bound or sampling
     /// the workers cannot compute, or whose resources the deployment does not have, its `param`
     /// naming the field of [`Generate`] it concerns.
-    #[cfg(test)]
-    pub(super) fn lower(
-        &self,
-        modules: &Modules,
-        generate: &Generate,
-        request_id: RequestId,
-        trace: u64,
-        limits: Option<&GenerationLimits>,
-        fallback_max_logprobs: u32,
-    ) -> Result<Vec<LoweredChatRequest>, Failure> {
-        self.lower_with_extras(
-            modules,
-            generate,
-            &[],
-            (request_id, trace),
-            (limits, fallback_max_logprobs),
-        )
-    }
-
-    /// Like [`Self::lower`], also validating and forwarding opaque handler `extras` onto every
-    /// lowered choice's [`GenerationRequest::extras`].
     pub(super) fn lower_with_extras(
         &self,
         modules: &Modules,
@@ -348,6 +332,7 @@ impl ChatEngine {
         if params.n == 0 {
             return Err(invalid_request(Some("n"), "n must be at least 1"));
         }
+        let max_model_len = self.require_max_model_len()?;
         let max_logprobs = limits.map_or(fallback_max_logprobs, |l| l.max_logprobs);
         let sampling = self.lower_sampling(params, max_logprobs)?;
         let cache = cache_policy(generate, &sampling);
@@ -355,8 +340,14 @@ impl ChatEngine {
         let mut choices =
             Vec::with_capacity(generate.prompts.len().saturating_mul(params.n as usize));
         for prompt in &generate.prompts {
-            let tokens =
-                self.prompt_tokens(modules, prompt, generate, cache.isolation_key, trace)?;
+            let tokens = self.prompt_tokens(
+                modules,
+                prompt,
+                generate,
+                max_model_len,
+                cache.isolation_key,
+                trace,
+            )?;
 
             // An image takes the rows its encoder fills, which count toward the context.
             let image_tokens: u32 = tokens
@@ -369,12 +360,9 @@ impl ChatEngine {
             let prompt_len = u32::try_from(tokens.token_ids.len())
                 .unwrap_or(u32::MAX)
                 .saturating_add(image_tokens);
-            let max_und_tokens = resolve_max_tokens(
-                params.max_tokens,
-                self.max_model_len,
-                prompt_len,
-                tokens.param,
-            )? as usize;
+            let max_und_tokens =
+                resolve_max_tokens(params.max_tokens, max_model_len, prompt_len, tokens.param)?
+                    as usize;
 
             for sample in 0..params.n {
                 // A stated seed seeds sample `j` with `seed + j`, as vLLM seeds the samples of
@@ -422,6 +410,7 @@ impl ChatEngine {
         modules: &Modules,
         prompt: &RequestPrompt,
         generate: &Generate,
+        max_model_len: u32,
         isolation_key: Option<u64>,
         trace: u64,
     ) -> Result<PromptTokens, Failure> {
@@ -460,7 +449,7 @@ impl ChatEngine {
             params.truncate_prompt_tokens,
             params.truncation_side,
             self.truncation_side,
-            self.max_model_len,
+            max_model_len,
         )?;
         if token_ids.is_empty() {
             return Err(invalid_request(

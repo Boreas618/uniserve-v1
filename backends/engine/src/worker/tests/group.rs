@@ -1215,6 +1215,7 @@ fn carry_a_held_move(batch: ScheduleOutput) -> (Submission, bool, Vec<u8>) {
         tables,
         Arc::clone(&watermark),
         0,
+        crate::worker::WorkerTelemetry::default(),
     )
     .unwrap();
 

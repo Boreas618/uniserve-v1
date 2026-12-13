@@ -343,7 +343,7 @@ fn device_accounting_pairs_window_owner_across_slot_registration() {
         .claim(Claimant::Head, 2, vec![scope.clone()], Vec::new())
         .unwrap();
 
-    let connect_slot = |epoch: u64, claim: Claim, active: bool| -> Arc<ServingAccounting> {
+    let connect_slot = |epoch: u64, claim: Claim| -> Arc<ServingAccounting> {
         let role = Role::Worker {
             scope: scope.clone(),
             generation: epoch,
@@ -373,15 +373,14 @@ fn device_accounting_pairs_window_owner_across_slot_registration() {
             gpu,
             total,
             client: dedicated,
-            active: AtomicBool::new(active),
             ledger: Mutex::new(DeltaLedger::default()),
             raising: Mutex::new(()),
             scope: None,
         })
     };
 
-    let slot1 = connect_slot(1, claim1, true);
-    let slot2 = connect_slot(2, claim2, false);
+    let slot1 = connect_slot(1, claim1);
+    let slot2 = connect_slot(2, claim2);
     let hub = DeviceAccounting {
         device,
         slots: Mutex::new(vec![(1, 1, Arc::clone(&slot1))]),
@@ -395,12 +394,6 @@ fn device_accounting_pairs_window_owner_across_slot_registration() {
     // Epoch 1 opens the exclusive GPU window on the real Storage Server.
     hub.begin_window(device).unwrap();
     // A newer co-resident slot registers and supersedes epoch 1 before `end_window` runs.
-    slot1
-        .active
-        .store(false, std::sync::atomic::Ordering::Release);
-    slot2
-        .active
-        .store(true, std::sync::atomic::Ordering::Release);
     hub.slots.lock().unwrap().push((2, 2, Arc::clone(&slot2)));
     // `end_window` must close epoch 1's window (not epoch 2's) and zero superseded epoch 1.
     hub.end_window(device, StorageTag::Process, 4 << 30)
@@ -524,7 +517,6 @@ fn slot_retirement_clears_window_connection_and_keeps_process_off_survivor_main(
             gpu,
             total,
             client: dedicated,
-            active: AtomicBool::new(true),
             ledger: Mutex::new(DeltaLedger::default()),
             raising: Mutex::new(()),
             scope: None,
@@ -686,7 +678,6 @@ fn coresident_slot_handoff_never_double_or_triple_counts_process_or_private() {
             gpu,
             total,
             client: dedicated,
-            active: AtomicBool::new(false),
             ledger: Mutex::new(DeltaLedger::default()),
             raising: Mutex::new(()),
             scope: None,
@@ -928,7 +919,6 @@ fn three_epoch_predecessor_tracking_subtracts_marginal_footprint_on_out_of_order
                 gpu,
                 total,
                 client: dedicated,
-                active: AtomicBool::new(false),
                 ledger: Mutex::new(DeltaLedger::default()),
                 raising: Mutex::new(()),
                 scope: None,
@@ -1109,7 +1099,6 @@ fn last_slot_exit_and_reregistration_never_double_counts_resident_private_alloca
             gpu,
             total,
             client: dedicated,
-            active: AtomicBool::new(false),
             ledger: Mutex::new(DeltaLedger::default()),
             raising: Mutex::new(()),
             scope: None,
@@ -1257,7 +1246,6 @@ fn coresident_epochs_book_their_own_private_storage_and_an_older_raise_is_answer
                 gpu,
                 total,
                 client: dedicated,
-                active: AtomicBool::new(false),
                 ledger: Mutex::new(DeltaLedger::default()),
                 raising: Mutex::new(()),
                 scope: Some(private.clone()),
@@ -1432,7 +1420,6 @@ fn the_process_driver_memory_stays_booked_when_the_newest_coresident_epoch_retir
                 gpu,
                 total,
                 client: dedicated,
-                active: AtomicBool::new(false),
                 ledger: Mutex::new(DeltaLedger::default()),
                 raising: Mutex::new(()),
                 scope: Some(private.clone()),

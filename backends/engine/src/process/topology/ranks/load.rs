@@ -1904,7 +1904,7 @@ fn load_rank(
                     )
                     .context("entering measurement window for sanitizer rank kernel load")?;
                     let modules = compiler
-                        .finish_load(prepared)
+                        .finish_load(&prepared)
                         .context("loading the sanitizer rank's kernels")?;
                     let _ = window
                         .settle()
@@ -1912,7 +1912,7 @@ fn load_rank(
                     modules
                 }
                 (Some(compiler), Some(prepared)) => compiler
-                    .finish_load(prepared)
+                    .finish_load(&prepared)
                     .context("reusing the sanitizer rank's cached kernels")?,
                 _ => Vec::new(),
             };
@@ -2198,7 +2198,7 @@ fn load_rank(
         (Some(compiler), Some(prepared)) if prepared.needs_load() => {
             let mut load_error: Option<anyhow::Error> = None;
             let (modules, _modules_bytes) = platform::private::measure_process(device, || {
-                match compiler.finish_load_ref(&prepared) {
+                match compiler.finish_load(&prepared) {
                     Ok(modules) => Ok(modules),
                     Err(error) => {
                         load_error = Some(error);
@@ -2216,7 +2216,7 @@ fn load_rank(
             modules
         }
         (Some(compiler), Some(prepared)) => compiler
-            .finish_load(prepared)
+            .finish_load(&prepared)
             .context("reusing the rank's cached kernels")?,
         _ => Vec::new(),
     };

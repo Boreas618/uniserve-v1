@@ -498,8 +498,10 @@ impl WeightStore {
                 return Ok(ReservedPackSlot {
                     storage: pack.storage,
                     offset,
+                    length,
                     written: Arc::clone(&pack.written),
                     descriptor: Arc::clone(&pack.descriptor),
+                    rollback: Some((Arc::clone(&self.state), Arc::clone(&self.client))),
                 });
             }
         }
@@ -525,8 +527,10 @@ impl WeightStore {
         let slot = ReservedPackSlot {
             storage: alloc.storage,
             offset,
+            length,
             written: Arc::clone(&alloc.written),
             descriptor: Arc::clone(&descriptor),
+            rollback: Some((Arc::clone(&self.state), Arc::clone(&self.client))),
         };
         let first_range = offset..offset + length;
         let mut state = lock(&self.state);
@@ -547,7 +551,7 @@ impl WeightStore {
     /// `self.state`, then records the weight in its pack and `state.mapped` under a brief lock.
     pub(super) fn commit_packed_mapping(
         &self,
-        slot: ReservedPackSlot,
+        mut slot: ReservedPackSlot,
         key: Key,
         length: usize,
     ) -> Result<Mapping> {
@@ -590,6 +594,7 @@ impl WeightStore {
                     keys.insert(key);
                 }
             }
+            slot.rollback = None;
             state.mapped.insert(key, mapping.clone())
         };
         drop(superseded);

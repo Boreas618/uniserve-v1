@@ -180,8 +180,7 @@ impl EpochLoop {
         self.telemetry.metrics.kernel_launches = kernel_launches;
         self.telemetry.metrics.memory = engine.execution.binding.memory();
         self.telemetry.metrics.weights = engine.execution.binding.weights();
-        self.telemetry.metrics.schedule_refusals =
-            service::lock(&self.services.router).take_refusals();
+        self.telemetry.metrics.schedule_refusals = self.services.router.take_refusals();
         self.telemetry.metrics.conformance = platform::trace::conformance()
             .into_iter()
             .map(|checked| wire::Conformance {
@@ -237,17 +236,9 @@ impl EpochLoop {
         {
             self.report_start_progress(now);
         }
-        if now >= self.telemetry.next_metrics {
+        if now >= self.telemetry.next_metrics_at() {
             self.metrics();
-            let period = self
-                .telemetry
-                .tuned
-                .as_ref()
-                .map_or(self.launch.engine_config.worker.report_period, |tuning| {
-                    tuning.report_period
-                })
-                .unwrap_or(crate::scheduler::STATS_PERIOD);
-            self.telemetry.next_metrics = now + period;
+            self.telemetry.record_metrics_sent(now);
         }
         if self.engine.is_none() {
             return;
@@ -893,6 +884,7 @@ impl EpochLoop {
                         // A relaunch of this process's ranks divides the shares it serves with.
                         if result.is_ok() {
                             proc.launch.engine_config = *config;
+                            proc.sync_engine_config();
                         }
                         proc.operated(front, id, result.map(|()| None));
                     },

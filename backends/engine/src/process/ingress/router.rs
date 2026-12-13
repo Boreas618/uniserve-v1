@@ -484,7 +484,7 @@ impl Router {
     /// Drops the loaded schedule registry so the next request reloads the active deployment module
     /// (called on generation `Switch` / `Rollback`). Keeps approximate prefix records intact; the
     /// waits start over, each schedule being at fault only for the waits it caused.
-    pub(in crate::process) fn clear(&mut self) {
+    pub(in crate::process) fn clear(&self) {
         let replaced = {
             let mut pool = lock(&self.core.pool);
             pool.epoch = pool.epoch.wrapping_add(1);
@@ -498,21 +498,15 @@ impl Router {
 
     /// The routing answers the interface refused since the last call: the process states them
     /// in its metrics as the scheduler states the refusals of its steps.
-    pub(in crate::process) fn take_refusals(&mut self) -> u64 {
+    pub(in crate::process) fn take_refusals(&self) -> u64 {
         self.core.refusals.swap(0, Ordering::AcqRel)
-    }
-
-    /// Returns a fresh per-instance [`Host`] for preparing the next generation's [`Served`]
-    /// registry beside serving ([`Served::prepare`]).
-    pub(in crate::process) fn preparation(&self) -> Host {
-        Host::default()
     }
 
     /// Routes with `served` from the next request on, prepared beside serving
     /// ([`Served::prepare`]), and returns one replaced registry for the caller to drop outside
     /// locks (reaping any additional idle instances asynchronously).
     #[must_use]
-    pub(in crate::process) fn install(&mut self, served: Served) -> Option<Served> {
+    pub(in crate::process) fn install(&self, served: Served) -> Option<Served> {
         let mut replaced = {
             let mut pool = lock(&self.core.pool);
             pool.epoch = pool.epoch.wrapping_add(1);

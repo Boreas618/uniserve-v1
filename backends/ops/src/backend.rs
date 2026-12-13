@@ -1733,33 +1733,6 @@ impl BackendStorage for CudaStorage {
             NAME,
         )?))
     }
-
-    fn avg_pool2d(
-        &self,
-        _layout: &Layout,
-        _kernel_size: (usize, usize),
-        _stride: (usize, usize),
-    ) -> tensor::Result<Box<dyn BackendStorage>> {
-        Err(unsupported("avg_pool2d", "no operator pools a window").into())
-    }
-
-    fn max_pool2d(
-        &self,
-        _layout: &Layout,
-        _kernel_size: (usize, usize),
-        _stride: (usize, usize),
-    ) -> tensor::Result<Box<dyn BackendStorage>> {
-        Err(unsupported("max_pool2d", "no operator pools a window").into())
-    }
-
-    fn upsample_nearest2d(
-        &self,
-        _layout: &Layout,
-        _height: usize,
-        _width: usize,
-    ) -> tensor::Result<Box<dyn BackendStorage>> {
-        Err(unsupported("upsample_nearest2d", "no operator resamples a tensor").into())
-    }
 }
 
 #[cfg(test)]

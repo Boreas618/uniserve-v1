@@ -1,5 +1,4 @@
-//! Device capacity planning: quota division at rank startup, runtime room checks, joint
-//! multi-state feasibility, and disaggregated prefill/decode (PD) transfer reservations.
+//! Device capacity planning: quota division at rank startup and runtime room checks.
 //!
 //! A deployment may use `mem_fraction_static` of a GPU: its quota, which the host's Storage
 //! Server keeps and which every epoch that maps the GPU's storage shares. [`CapacityPlanner`]
@@ -42,7 +41,6 @@ pub(crate) struct Room {
     /// Bytes by which `quota.usage()` currently exceeds `quota.limit` (zero when within limit).
     /// Preserved so [`Self::holds`] requires `given_back` to cover both this overhang and the
     /// requested `bytes` rather than losing the deficit to saturation.
-    #[serde(default)]
     pub quota_deficit: u64,
     /// Bytes the device has free.
     pub free: u64,
@@ -479,9 +477,10 @@ impl CapacityPlanner {
             .map_err(|_| Error::Invalid("the cache exceeds the unit index range".into()))
     }
 
-    /// The calls of one request a rank holds unresolved at once: `depth` submitted batches of up
-    /// to `calls` calls each, and never fewer than a producer and its consumer when one batch can
-    /// hold both. What a rank reports as `crate::batch::Capacity::call_window`.
+    /// The calls of one request a rank holds unresolved at once: bounded by the pipeline depth
+    /// `depth` (with a floor of `2` so a single-depth pipeline with `calls >= 2` can still hold a
+    /// producer and consumer together), and never more than `depth * calls`. What a rank reports
+    /// as `crate::batch::Capacity::call_window`.
     ///
     /// # Errors
     ///

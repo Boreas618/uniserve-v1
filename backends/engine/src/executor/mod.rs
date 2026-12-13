@@ -250,7 +250,7 @@ impl Executor for WorkerExecutor {
     fn submit(&self, batch: ScheduleOutput) {
         let group = batch.group;
         let batch = Arc::new(batch);
-        let submission = self.hand(group, |route| route.submit_shared(Arc::clone(&batch)));
+        let submission = self.hand(group, |route| route.submit(Arc::clone(&batch)));
         self.send(group, Wait::Batch(batch, submission));
     }
 

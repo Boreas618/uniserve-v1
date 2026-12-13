@@ -21,7 +21,7 @@ use storage::runtime::{self, Completion, GroupId, Medium, OwnerId, Page, Request
 use tensor::{DType, Tensor};
 
 use super::watchdog::Watchdog;
-use super::{Change, Closing, Key, Replacement, Watermark, Worker};
+use super::{Change, Closing, Key, Replacement, Watermark, Worker, WorkerTelemetry};
 use crate::executor::Route;
 use crate::executor::peers::{Liveness, Remote, accept, register};
 use crate::executor::upstream::Upstream;
@@ -723,6 +723,7 @@ fn spawn(
         tables,
         Arc::clone(watermark),
         rank,
+        WorkerTelemetry::default(),
     )
     .unwrap()
 }
@@ -1686,7 +1687,8 @@ fn retarget_map_accepts_consistent_module_swap_and_rejects_partial_or_fingerprin
     let old_key = builder::Key::parse(&"1".repeat(64)).unwrap();
     let new_key = builder::Key::parse(&"2".repeat(64)).unwrap();
     let other_key = builder::Key::parse(&"3".repeat(64)).unwrap();
-    let entry = |key: &builder::Key| format!("builtin/rms id {key}");
+    let entry =
+        |key: &builder::Key| ops::LaunchKey::registered("builtin/rms", "id", vec![key.clone()]);
 
     let kept = super::Launches {
         table: vec![
@@ -2017,6 +2019,7 @@ fn model_prepare_reconciles_cold_bucket_captured_between_profile_and_prepare() {
             PageTable::new(GROUP, &[(DEVICE, UNIT)], &[0; 4]),
             Watermark::new(GROUP, 1, Vec::new()),
             0,
+            WorkerTelemetry::default(),
         )
         .unwrap()
     };
@@ -2227,6 +2230,7 @@ fn commit_drops_replaced_model_off_worker_without_stalling_batches() {
         PageTable::new(GROUP, &[(DEVICE, UNIT)], &[0; 4]),
         Watermark::new(GROUP, 1, Vec::new()),
         0,
+        WorkerTelemetry::default(),
     )
     .unwrap();
     output_of(
@@ -2324,6 +2328,7 @@ fn unchanged_model_switch_preserves_unused_serving_graphs() {
         PageTable::new(GROUP, &[(DEVICE, UNIT)], &[0; 4]),
         Watermark::new(GROUP, 1, Vec::new()),
         0,
+        WorkerTelemetry::default(),
     )
     .unwrap();
 
@@ -2718,7 +2723,7 @@ fn cold_capture_cancelled_by_prepare_and_shutdown_drops_stashed_graphs_cleanly()
             0,
             &[DEVICE, HOST],
         );
-        worker.set_staged_cold_install(true);
+        worker.enable_staged_cold_install();
         let cold = Bucket::decode(8, true);
         let cold_ready = worker.wait_cold_ready(1, (0, cold.clone()));
 
@@ -3860,6 +3865,7 @@ fn change_model_with_empty_order_gates_switch_and_ready_on_preplan_tiers() {
         PageTable::new(GROUP, &[(DEVICE, UNIT)], &[0; 4]),
         Watermark::new(GROUP, 1, Vec::new()),
         0,
+        WorkerTelemetry::default(),
     )
     .unwrap();
 

@@ -25,31 +25,23 @@ pub(crate) const UNIT_SCALE: u32 = 1.0_f32.to_bits();
 
 /// Per-page metadata index layout for one appended KV class.
 ///
-/// Production arenas always use a compact unified index space (`immut_pages == 0`,
-/// `mutable_index_base == 0`, `virtual_indices == mut_pages`); [`Self::new`] validates that all
-/// indices fit in signed 32-bit page table entries (`0..=i32::MAX`) and signed 64-bit slot and
-/// byte offsets.
+/// Validates that all compact virtual indices (`0..virtual_indices`) fit in signed 32-bit page
+/// table entries (`0..=i32::MAX`) and signed 64-bit slot and byte offsets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PerPageLayout {
-    /// Immutable prefix count (always `0` in compact arena VA layout).
-    pub immut_pages: usize,
-    /// First mutable page index (always `0` in compact arena VA layout).
-    pub mutable_index_base: usize,
     /// Total virtual page indices exposed on `written` and `scales` tensors.
     pub virtual_indices: usize,
 }
 
 impl PerPageLayout {
-    /// Validates the compact per-page index layout for `(immut_pages, mut_pages)`.
+    /// Validates the compact per-page index layout for `mut_pages` pages.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Invalid`] if `granularity == 0`, if `immut_pages > 0` (splitting 1-byte
-    /// `written` at 2 MiB VMM granularity is incompatible with compact `Arena::mut_va_start`), or
-    /// if the virtual index space exceeds signed 32-bit page table indices (`i32::MAX`), signed
-    /// 64-bit cache slots (`i64::MAX`), or signed `i64` byte offsets.
+    /// Returns [`Error::Invalid`] if `granularity == 0`, or if the virtual index space exceeds
+    /// signed 32-bit page table indices (`i32::MAX`), signed 64-bit cache slots (`i64::MAX`), or
+    /// signed `i64` byte offsets.
     pub(crate) fn new(
-        immut_pages: usize,
         mut_pages: usize,
         align: u64,
         positions: u32,
@@ -59,13 +51,6 @@ impl PerPageLayout {
             return Err(Error::Invalid(
                 "per-page VMM granularity must be non-zero".into(),
             ));
-        }
-        if immut_pages > 0 {
-            return Err(Error::Invalid(format!(
-                "split immutable per-page metadata (immut_pages={immut_pages}) is unsupported in \
-                 compact arena VA layout: 2 MiB VMM granularity on 1-byte written flags requires \
-                 mutable_index_base >= {granularity}"
-            )));
         }
 
         let virtual_indices = mut_pages;
@@ -96,21 +81,12 @@ impl PerPageLayout {
             )));
         }
 
-        Ok(Self {
-            immut_pages: 0,
-            mutable_index_base: 0,
-            virtual_indices,
-        })
+        Ok(Self { virtual_indices })
     }
 
     /// Total index length exposed on the per-page tensors.
     pub const fn indices(self) -> usize {
         self.virtual_indices
-    }
-
-    /// First mutable page index (always `0` in compact arena VA layout).
-    pub const fn mutable_base(self) -> usize {
-        self.mutable_index_base
     }
 }
 
@@ -168,25 +144,19 @@ impl PerPage {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Invalid`] if `immut_pages > 0` or the index bounds overflow.
+    /// Returns [`Error::Invalid`] if the index bounds overflow.
     pub(crate) fn new(
         class: u8,
         appended: &Appended,
         positions: u32,
-        (immut_pages, mut_pages): (usize, usize),
+        mut_pages: usize,
         device: Option<(DeviceId, &Stream)>,
     ) -> Result<Self> {
         let granularity = match &device {
             Some((dev, _)) => DualMapping::granularity(*dev)?,
             None => MAX_ALIGN as usize,
         };
-        let layout = PerPageLayout::new(
-            immut_pages,
-            mut_pages,
-            appended.align,
-            positions,
-            granularity,
-        )?;
+        let layout = PerPageLayout::new(mut_pages, appended.align, positions, granularity)?;
         let scaled_parts: Vec<bool> = appended.parts.iter().map(|part| part.scaled()).collect();
 
         let backing = match device {
@@ -249,7 +219,7 @@ impl PerPage {
         init: &mut Event<Recording>,
     ) -> Result<Self> {
         let granularity = DualMapping::granularity(taken.device)?;
-        let layout = PerPageLayout::new(0, indices, appended.align, positions, granularity)?;
+        let layout = PerPageLayout::new(indices, appended.align, positions, granularity)?;
         let scaled_parts: Vec<bool> = appended.parts.iter().map(|part| part.scaled()).collect();
         let scale_bytes = indices
             .checked_mul(4)
@@ -628,15 +598,12 @@ mod tests {
     }
 
     #[test]
-    fn layout_validates_compact_indices_and_rejects_split_immutable_prefix() {
+    fn layout_validates_compact_indices() {
         let g = 2 << 20;
 
-        // Compact layout (`immut_pages == 0`): `mutable_index_base == 0`, no VA inflation.
         assert_eq!(
-            PerPageLayout::new(0, 8192, 65536, 64, g).unwrap(),
+            PerPageLayout::new(8192, 65536, 64, g).unwrap(),
             PerPageLayout {
-                immut_pages: 0,
-                mutable_index_base: 0,
                 virtual_indices: 8192,
             }
         );
@@ -644,25 +611,21 @@ mod tests {
         // High-capacity 4 KiB-aligned dual arenas whose flattened `I64` cache slots exceed both
         // `i32::MAX` and `u32::MAX` while page indices remain well within `i32::MAX`.
         for count in [40_813_056, 49_349_120, 67_109_376] {
-            let layout = PerPageLayout::new(0, count, 4096, 64, g).unwrap();
+            let layout = PerPageLayout::new(count, 4096, 64, g).unwrap();
             assert_eq!(layout.indices(), count);
-            assert_eq!(layout.mutable_base(), 0);
         }
 
-        // Non-zero `immut_pages`, zero granularity, indices > `i32::MAX`, or byte spans >
-        // `i64::MAX` are refused explicitly.
-        assert!(PerPageLayout::new(1024, 512, 65536, 64, g).is_err());
-        assert!(PerPageLayout::new(0, 1, 65536, 64, 0).is_err());
-        assert!(PerPageLayout::new(0, (i32::MAX as usize) + 1, 4096, 64, g).is_err());
-        assert!(PerPageLayout::new(0, 1 << 30, 1 << 34, 64, g).is_err());
+        // Zero granularity, indices > `i32::MAX`, or byte spans > `i64::MAX` are refused.
+        assert!(PerPageLayout::new(1, 65536, 64, 0).is_err());
+        assert!(PerPageLayout::new((i32::MAX as usize) + 1, 4096, 64, g).is_err());
+        assert!(PerPageLayout::new(1 << 30, 1 << 34, 64, g).is_err());
     }
 
     #[test]
-    fn meta_per_page_rejects_split_prefix_and_routes_matching_moves() {
+    fn meta_per_page_routes_matching_moves() {
         let (layout, appended) = scaled_appended();
-        assert!(PerPage::new(0, &appended, layout.positions, (1, 16), None).is_err());
 
-        let meta = PerPage::new(0, &appended, layout.positions, (0, 64), None).unwrap();
+        let meta = PerPage::new(0, &appended, layout.positions, 64, None).unwrap();
         assert_eq!(meta.indices(), 64);
         assert_eq!(meta.mapped_bytes(), 0);
         let (written, scales) = meta.tensors().unwrap();
@@ -696,14 +659,8 @@ mod tests {
         let (layout, appended) = scaled_appended();
         let device = DeviceId(0);
         let stream = Stream::with_least_priority(device).unwrap();
-        let state = PerPage::new(
-            0,
-            &appended,
-            layout.positions,
-            (0, 64),
-            Some((device, &stream)),
-        )
-        .unwrap();
+        let state =
+            PerPage::new(0, &appended, layout.positions, 64, Some((device, &stream))).unwrap();
         let (written, scales) = state.tensors().unwrap();
         let k_scales = scales[0].as_ref().unwrap();
         let w_op = ops::operand(&written).unwrap();

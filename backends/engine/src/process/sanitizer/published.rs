@@ -5,7 +5,8 @@
 //! outputs on the exact real [`ReplayBatch`] selected from `ReplayBuffer`, and its
 //! self-calibration baseline (`eps_nat_max`, `eps_nat_mean`) with the sample it was measured on:
 //! that batch and the further real batches of the session, each bisected. The successor epoch's
-//! sanitizer replays that exact real `ReplayBatch` (with `0x7FC0_0000` `PoisonPool` and `D = 4`
+//! sanitizer replays that exact real `ReplayBatch` (with `0x7FC0_0000` `PoisonPool` and
+//! [`super::replay::FOLLOWUP_DECODE_STEPS`]
 //! teacher-forced follow-up decode) and evaluates the exact same
 //! [`super::numeric_gate::evaluate_gate`].
 //!
@@ -302,6 +303,48 @@ pub(crate) fn is_tier1_isomorphic(
 
 /// Canonical description of a deployment's parallel reduction layout, including tensor/pipeline
 /// group sharding and routed-expert parallelism (`moe.expert_parallel` and expert-union width).
+fn format_role(role: WorkerGroupRole) -> &'static str {
+    match role {
+        WorkerGroupRole::Model => "model",
+        WorkerGroupRole::Experts => "experts",
+    }
+}
+
+fn format_sequence_parallel(sp: &proto::config::SequenceParallel) -> String {
+    use proto::config::{HeadProjection, SequenceParallel};
+    match sp {
+        SequenceParallel::Local => "local".to_owned(),
+        SequenceParallel::Ulysses {
+            ulysses_degree,
+            projection,
+            projection_rows,
+        } => {
+            let proj = match projection {
+                HeadProjection::Gather => "gather",
+                HeadProjection::Exchange => "exchange",
+            };
+            match projection_rows {
+                Some(rows) => format!("ulysses({ulysses_degree},{proj},rows={rows})"),
+                None => format!("ulysses({ulysses_degree},{proj})"),
+            }
+        }
+        SequenceParallel::Allgather { allgather_degree } => {
+            format!("allgather({allgather_degree})")
+        }
+        SequenceParallel::Hybrid {
+            ulysses_degree,
+            allgather_degree,
+        } => format!("hybrid({ulysses_degree},{allgather_degree})"),
+    }
+}
+
+fn format_distribution(dist: Option<proto::config::BlockDistribution>) -> &'static str {
+    match dist {
+        None => "group",
+        Some(proto::config::BlockDistribution::TemporalUnits) => "temporal_units",
+    }
+}
+
 pub(crate) fn layout(config: &EngineConfig) -> String {
     let groups: BTreeSet<String> = config
         .parallel
@@ -313,15 +356,15 @@ pub(crate) fn layout(config: &EngineConfig) -> String {
                 .iter()
                 .map(|(name, block)| {
                     format!(
-                        "{name} tp{} pp{} {:?} {:?}",
+                        "{name} tp{} pp{} {} {}",
                         block.tensor_parallel_size,
                         block.pipeline_parallel_size,
-                        block.sequence_parallel,
-                        block.distribution
+                        format_sequence_parallel(&block.sequence_parallel),
+                        format_distribution(block.distribution)
                     )
                 })
                 .collect();
-            format!("{:?} [{}]", group.role, blocks.join(", "))
+            format!("{} [{}]", format_role(group.role), blocks.join(", "))
         })
         .collect();
 

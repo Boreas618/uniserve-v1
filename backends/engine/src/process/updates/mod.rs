@@ -490,6 +490,7 @@ impl EpochLoop {
         );
         self.launch.engine_config.builtins = builtins;
         self.launch.engine_config.package = package;
+        self.sync_engine_config();
         if let Some(probing) = self
             .engine
             .as_ref()
@@ -1028,7 +1029,7 @@ impl EpochLoop {
         }
         // The shadow sandbox's baseline is the generation that serves.
         if let Some(sanitizer) = &self.sanitizer.handle {
-            sanitizer.commit(generation, self.generations.options.clone());
+            sanitizer.commit(generation);
         }
         self.grow_after_update();
         self.state_ledger(format!("the commit of generation {generation}"));
@@ -1392,7 +1393,7 @@ mod program_occupancy_tests {
         let egress: Arc<dyn registry::Egress> =
             Arc::clone(&main.links.egress_relay) as Arc<dyn registry::Egress>;
         let instances = reports::Instances::prepare(
-            (&[], &main.services.router, 1),
+            (&[], 1),
             (&target.0, target.1.as_ref()),
             (&module, None),
             (&main.telemetry.store, &egress, None),

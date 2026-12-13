@@ -1131,13 +1131,13 @@ impl DeviceMarkers {
     fn sample(&self, done: &CudaEvent) -> Result<Clock> {
         let mut arguments = Arguments::new("range_marker");
         arguments.pointer("out", &self.views.clock_out);
-        let before = realtime();
+        let before = registry::clock::now();
         self.kernels
             .clock
             .launch(LaunchGrid::linear(1)?, &mut arguments, &self.control)?;
         done.record(&self.control)?;
         done.synchronize()?;
-        let after = realtime();
+        let after = registry::clock::now();
         let gpu = Self::word(&self.clock_out, 0).load(Ordering::Acquire);
 
         let span = after.saturating_sub(before);
@@ -1149,11 +1149,10 @@ impl DeviceMarkers {
     }
 }
 
-/// The host's `CLOCK_REALTIME`, nanoseconds.
+/// The unified process clock (nanoseconds since UNIX epoch, monotonically advanced from a single
+/// wall-clock origin via [`registry::clock::now`]).
 pub(crate) fn realtime() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_nanos() as u64)
+    registry::clock::now()
 }
 
 /// The epoch tag of a stamp's packed word.

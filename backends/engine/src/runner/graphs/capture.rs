@@ -62,7 +62,7 @@ pub(crate) fn capture<T>(
 ///
 /// The recording is instantiated at its first replay ([`Executable::refresh`]), not when it is
 /// captured: a driver executable takes about three times its template's host memory (about
-/// 6.2 KiB a kernel node against 1.9 KiB on GB200 with driver 580.82.07), and a runner captures
+/// kernel nodes occupy significant driver memory per node), and a runner captures
 /// every bucket of its ladder while a workload replays few of them, so a bucket that never runs
 /// holds its template alone. The template stays, since a renewal instantiates it again.
 ///
@@ -232,7 +232,7 @@ pub(crate) fn kernels_of(
         if !generation.contains(&record.key) {
             return Err(ops::Error::MissingKernel {
                 operator: record.operator.clone(),
-                key: record.key.clone(),
+                key: record.key.to_string(),
                 generation: generation.number(),
             }
             .into());
