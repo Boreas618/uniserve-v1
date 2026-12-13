@@ -24,6 +24,7 @@ pub use cuda::CudaRuntime;
 pub use slab::{EpochId, PhysicalSlab, SlabDeviceStats, SlabLease, SlabPool, align_slab_bytes};
 
 use crate::Background;
+use crate::memory::copy::COPY_BATCH_CAPACITY;
 use crate::memory::lease::{Access, Event, Pending};
 use crate::{DeviceId, Error, Pitched, PrimaryContext, Result, lock};
 
@@ -221,6 +222,195 @@ pub(crate) fn coalesce_pitched<A: Access>(
     Ok(merged)
 }
 
+/// Splits tall cross-device strided [`Pitched`] ops into row/layer strips of at most
+/// [`COPY_BATCH_CAPACITY`] rows so no single background `cuMemcpy3DPeerAsync` driver call holds
+/// the CUDA context lock or fills the copy-engine pushbuffer across thousands of rows.
+pub(super) fn split_background_peer_slices<A: Access>(
+    ops: Vec<(DeviceId, DeviceId, Pitched<A>)>,
+) -> Result<Vec<(DeviceId, DeviceId, Pitched<A>)>> {
+    let mut sliced = Vec::with_capacity(ops.len());
+    for (src_dev, dst_dev, op) in ops {
+        let rows_total = op.height.saturating_mul(op.depth);
+        if src_dev == dst_dev || op.is_linear() || rows_total <= COPY_BATCH_CAPACITY {
+            sliced.push((src_dev, dst_dev, op));
+            continue;
+        }
+        if op.depth == 1 {
+            let mut row = 0usize;
+            while row < op.height {
+                let rows = (op.height - row).min(COPY_BATCH_CAPACITY);
+                let src_off = (row as u64)
+                    .checked_mul(op.source_pitch as u64)
+                    .ok_or_else(|| Error::invalid("peer slice source offset overflow"))?;
+                let dst_off = (row as u64)
+                    .checked_mul(op.destination_pitch as u64)
+                    .ok_or_else(|| Error::invalid("peer slice destination offset overflow"))?;
+                let src_extent = ((rows - 1) as u64)
+                    .checked_mul(op.source_pitch as u64)
+                    .and_then(|v| v.checked_add(op.width as u64))
+                    .ok_or_else(|| Error::invalid("peer slice source extent overflow"))?;
+                let dst_extent = ((rows - 1) as u64)
+                    .checked_mul(op.destination_pitch as u64)
+                    .and_then(|v| v.checked_add(op.width as u64))
+                    .ok_or_else(|| Error::invalid("peer slice destination extent overflow"))?;
+                let strip = Pitched {
+                    destination: op.destination.slice(dst_off, dst_extent)?,
+                    destination_pitch: op.destination_pitch,
+                    destination_layer: rows,
+                    source: op.source.slice(src_off, src_extent)?,
+                    source_pitch: op.source_pitch,
+                    source_layer: rows,
+                    width: op.width,
+                    height: rows,
+                    depth: 1,
+                }
+                .normalized();
+                sliced.push((src_dev, dst_dev, strip));
+                row += rows;
+            }
+            continue;
+        }
+
+        // 3D strided cross-device copy: partition along depth layers (and rows when a single layer
+        // exceeds `COPY_BATCH_CAPACITY`).
+        let src_layer_bytes = (op.source_layer as u64)
+            .checked_mul(op.source_pitch as u64)
+            .ok_or_else(|| Error::invalid("peer 3D slice source layer stride overflow"))?;
+        let dst_layer_bytes = (op.destination_layer as u64)
+            .checked_mul(op.destination_pitch as u64)
+            .ok_or_else(|| Error::invalid("peer 3D slice destination layer stride overflow"))?;
+        let layers_per_chunk = (COPY_BATCH_CAPACITY / op.height.max(1)).max(1);
+        let mut layer = 0usize;
+        while layer < op.depth {
+            let layers = (op.depth - layer).min(layers_per_chunk);
+            if layers == 1 && op.height > COPY_BATCH_CAPACITY {
+                let src_layer_base = (layer as u64)
+                    .checked_mul(src_layer_bytes)
+                    .ok_or_else(|| Error::invalid("peer 3D slice source offset overflow"))?;
+                let dst_layer_base = (layer as u64)
+                    .checked_mul(dst_layer_bytes)
+                    .ok_or_else(|| Error::invalid("peer 3D slice destination offset overflow"))?;
+                let mut row = 0usize;
+                while row < op.height {
+                    let rows = (op.height - row).min(COPY_BATCH_CAPACITY);
+                    let src_off = src_layer_base
+                        .checked_add((row as u64).saturating_mul(op.source_pitch as u64))
+                        .ok_or_else(|| Error::invalid("peer 3D row slice source overflow"))?;
+                    let dst_off = dst_layer_base
+                        .checked_add((row as u64).saturating_mul(op.destination_pitch as u64))
+                        .ok_or_else(|| Error::invalid("peer 3D row slice destination overflow"))?;
+                    let src_extent = ((rows - 1) as u64)
+                        .checked_mul(op.source_pitch as u64)
+                        .and_then(|v| v.checked_add(op.width as u64))
+                        .ok_or_else(|| Error::invalid("peer 3D row slice source extent overflow"))?;
+                    let dst_extent = ((rows - 1) as u64)
+                        .checked_mul(op.destination_pitch as u64)
+                        .and_then(|v| v.checked_add(op.width as u64))
+                        .ok_or_else(|| {
+                            Error::invalid("peer 3D row slice destination extent overflow")
+                        })?;
+                    let strip = Pitched {
+                        destination: op.destination.slice(dst_off, dst_extent)?,
+                        destination_pitch: op.destination_pitch,
+                        destination_layer: rows,
+                        source: op.source.slice(src_off, src_extent)?,
+                        source_pitch: op.source_pitch,
+                        source_layer: rows,
+                        width: op.width,
+                        height: rows,
+                        depth: 1,
+                    }
+                    .normalized();
+                    sliced.push((src_dev, dst_dev, strip));
+                    row += rows;
+                }
+            } else {
+                let src_off = (layer as u64)
+                    .checked_mul(src_layer_bytes)
+                    .ok_or_else(|| Error::invalid("peer 3D chunk source offset overflow"))?;
+                let dst_off = (layer as u64)
+                    .checked_mul(dst_layer_bytes)
+                    .ok_or_else(|| Error::invalid("peer 3D chunk destination offset overflow"))?;
+                let src_extent = ((layers - 1) as u64)
+                    .checked_mul(src_layer_bytes)
+                    .and_then(|v| v.checked_add(((op.height - 1) as u64) * (op.source_pitch as u64)))
+                    .and_then(|v| v.checked_add(op.width as u64))
+                    .ok_or_else(|| Error::invalid("peer 3D chunk source extent overflow"))?;
+                let dst_extent = ((layers - 1) as u64)
+                    .checked_mul(dst_layer_bytes)
+                    .and_then(|v| {
+                        v.checked_add(((op.height - 1) as u64) * (op.destination_pitch as u64))
+                    })
+                    .and_then(|v| v.checked_add(op.width as u64))
+                    .ok_or_else(|| Error::invalid("peer 3D chunk destination extent overflow"))?;
+                let strip = Pitched {
+                    destination: op.destination.slice(dst_off, dst_extent)?,
+                    destination_pitch: op.destination_pitch,
+                    destination_layer: op.destination_layer,
+                    source: op.source.slice(src_off, src_extent)?,
+                    source_pitch: op.source_pitch,
+                    source_layer: op.source_layer,
+                    width: op.width,
+                    height: op.height,
+                    depth: layers,
+                }
+                .normalized();
+                sliced.push((src_dev, dst_dev, strip));
+            }
+            layer += layers;
+        }
+    }
+    Ok(sliced)
+}
+
+/// Partitions sliced background [`Pitched`] ops into bounded waves across destination devices so
+/// each destination device issues at most [`COPY_BATCH_CAPACITY`] work units (same-device ops or
+/// peer rows) per wave, draining copy-engine pushbuffers between waves outside `driver_gate`.
+pub(super) fn partition_background_waves<A: Access>(
+    ops: Vec<(DeviceId, DeviceId, Pitched<A>)>,
+) -> Vec<Vec<(DeviceId, DeviceId, Pitched<A>)>> {
+    use std::collections::VecDeque;
+
+    let mut queues: BTreeMap<DeviceId, VecDeque<(DeviceId, Pitched<A>)>> = BTreeMap::new();
+    for (src_dev, dst_dev, op) in ops {
+        queues.entry(dst_dev).or_default().push_back((src_dev, op));
+    }
+
+    let mut waves = Vec::new();
+    while !queues.is_empty() {
+        let mut wave = Vec::new();
+        let dsts: Vec<DeviceId> = queues.keys().copied().collect();
+        for dst_dev in dsts {
+            let Some(queue) = queues.get_mut(&dst_dev) else {
+                continue;
+            };
+            let mut weight = 0usize;
+            while let Some((src_dev, op)) = queue.front() {
+                let op_weight = if *src_dev != dst_dev && !op.is_linear() {
+                    op.height.saturating_mul(op.depth).max(1)
+                } else {
+                    1
+                };
+                if weight > 0 && weight.saturating_add(op_weight) > COPY_BATCH_CAPACITY {
+                    break;
+                }
+                let Some((src_dev, op)) = queue.pop_front() else {
+                    break;
+                };
+                weight = weight.saturating_add(op_weight);
+                wave.push((src_dev, dst_dev, op));
+            }
+            if queue.is_empty() {
+                queues.remove(&dst_dev);
+            }
+        }
+        if !wave.is_empty() {
+            waves.push(wave);
+        }
+    }
+    waves
+}
+
 /// Cumulative counters recorded by a [`CopyEngine`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CopyStats {
@@ -323,11 +513,31 @@ impl CopyEngine {
         }
     }
 
-    /// Submits same-device and cross-device P2P [`Pitched`] copies concurrently across each
-    /// destination device's persistent `priority` copy stream, returning one [`CopyTicket`] that
-    /// holds all operand leases until every destination stream finishes.
-    pub fn submit<A: Access>(
+    /// Submits background same-device and cross-device P2P [`Pitched`] copies on each destination
+    /// device's persistent low-priority copy stream, gating driver submission calls through
+    /// [`crate::driver_gate::enter_driver_op`] in bounded [`COPY_BATCH_CAPACITY`] row/op waves so
+    /// background weight derivation never stalls concurrent online serving steps.
+    pub fn submit_background<A: Access>(
         &self,
+        background: &Background,
+        ops: &[(DeviceId, DeviceId, Pitched<A>)],
+    ) -> Result<CopyTicket> {
+        self.submit_inner(Some(background), ops, CopyPriority::Background)
+    }
+
+    /// Submits latency-critical same-device and cross-device P2P [`Pitched`] copies directly on
+    /// each destination device's persistent critical-priority copy stream without background
+    /// wave throttling.
+    pub fn submit_critical<A: Access>(
+        &self,
+        ops: &[(DeviceId, DeviceId, Pitched<A>)],
+    ) -> Result<CopyTicket> {
+        self.submit_inner(None, ops, CopyPriority::Critical)
+    }
+
+    fn submit_inner<A: Access>(
+        &self,
+        background: Option<&Background>,
         ops: &[(DeviceId, DeviceId, Pitched<A>)],
         priority: CopyPriority,
     ) -> Result<CopyTicket> {
@@ -335,10 +545,14 @@ impl CopyEngine {
         if coalesced.is_empty() {
             return Ok(CopyTicket::completed());
         }
+        let prepared = match priority {
+            CopyPriority::Background => split_background_peer_slices(coalesced)?,
+            CopyPriority::Critical => coalesced,
+        };
         let mut total_ops = 0u64;
         let mut total_strided = 0u64;
         let mut total_bytes = 0u64;
-        for (_, _, op) in &coalesced {
+        for (_, _, op) in &prepared {
             total_ops += 1;
             if !op.is_linear() {
                 total_strided += 1;
@@ -346,29 +560,44 @@ impl CopyEngine {
             total_bytes = total_bytes.saturating_add(op.total_bytes() as u64);
         }
 
-        let ticket = match &self.backend {
-            CopyBackend::Cuda(cuda) => cuda.submit_batch(coalesced, priority)?,
+        let (ticket, bg_chunks) = match &self.backend {
+            CopyBackend::Cuda(cuda) => match (priority, background) {
+                (CopyPriority::Background, Some(background)) => {
+                    cuda.submit_background(background, prepared)?
+                }
+                _ => (cuda.submit_critical(prepared)?, 0),
+            },
             CopyBackend::Simulated {
                 record_ops,
                 recorded_ops,
             } => {
+                let waves = match priority {
+                    CopyPriority::Background => partition_background_waves(prepared),
+                    CopyPriority::Critical => vec![prepared],
+                };
+                let bg_chunks = match priority {
+                    CopyPriority::Background => waves.len() as u64,
+                    CopyPriority::Critical => 0,
+                };
                 if *record_ops {
                     let mut log = lock(recorded_ops);
-                    for (src_dev, dst_dev, op) in coalesced {
-                        log.push((
-                            priority,
-                            src_dev,
-                            op.src_address(),
-                            dst_dev,
-                            op.dst_address(),
-                            op.width,
-                            op.height,
-                            op.source_pitch,
-                            op.destination_pitch,
-                        ));
+                    for wave in waves {
+                        for (src_dev, dst_dev, op) in wave {
+                            log.push((
+                                priority,
+                                src_dev,
+                                op.src_address(),
+                                dst_dev,
+                                op.dst_address(),
+                                op.width,
+                                op.height,
+                                op.source_pitch,
+                                op.destination_pitch,
+                            ));
+                        }
                     }
                 }
-                CopyTicket::completed()
+                (CopyTicket::completed(), bg_chunks)
             }
         };
 
@@ -377,8 +606,9 @@ impl CopyEngine {
             self.ops_submitted.fetch_add(total_ops, Ordering::Relaxed);
             self.strided_ops_submitted
                 .fetch_add(total_strided, Ordering::Relaxed);
-            if priority == CopyPriority::Background {
-                self.background_chunks.fetch_add(1, Ordering::Relaxed);
+            if bg_chunks > 0 {
+                self.background_chunks
+                    .fetch_add(bg_chunks, Ordering::Relaxed);
             }
             self.bytes_submitted
                 .fetch_add(total_bytes, Ordering::Relaxed);
@@ -868,7 +1098,7 @@ mod tests {
                     .expect("peer linear pitched"),
                 ),
             ];
-            let mut op_ticket = match engine.submit(&ops, CopyPriority::Background) {
+            let mut op_ticket = match engine.submit_background(background, &ops) {
                 Ok(t) => t,
                 Err(_) => return,
             };
@@ -1015,13 +1245,64 @@ mod tests {
             )];
             let ticket = rt
                 .copy_engine()
-                .submit(&bg_ops, CopyPriority::Background)
+                .submit_background(background, &bg_ops)
                 .expect("background submit");
             ticket.wait().expect("wait");
             let stats = rt.copy_engine().stats();
             assert_eq!(stats.strided_ops_submitted, 1);
             assert_eq!(stats.background_chunks, 1);
             assert_eq!(stats.bytes_submitted, 4096);
+
+            // Tall cross-device 2D strided ops slice into `COPY_BATCH_CAPACITY`-row strips and
+            // partition into multiple background waves with exact byte/address preservation.
+            let tall_rows = COPY_BATCH_CAPACITY * 2 + 88;
+            let tall_span = (tall_rows - 1) * 2048 + 1024;
+            let tall_ops = [(
+                DeviceId(1),
+                DeviceId(0),
+                Pitched {
+                    destination: synthetic_lease(&dst_owner, 0x100_0000, tall_span),
+                    destination_pitch: 2048,
+                    destination_layer: tall_rows,
+                    source: synthetic_lease(&src_owner, 0x200_0000, tall_span),
+                    source_pitch: 2048,
+                    source_layer: tall_rows,
+                    width: 1024,
+                    height: tall_rows,
+                    depth: 1,
+                },
+            )];
+            let tall_ticket = rt
+                .copy_engine()
+                .submit_background(background, &tall_ops)
+                .expect("tall background submit");
+            tall_ticket.wait().expect("wait tall");
+            let stats = rt.copy_engine().stats();
+            assert_eq!(stats.strided_ops_submitted, 4);
+            assert_eq!(stats.background_chunks, 4);
+            let recorded = rt.recorded_copies();
+            assert_eq!(recorded.len(), 4);
+            assert_eq!(recorded[1].2, 0x200_0000);
+            assert_eq!(recorded[1].4, 0x100_0000);
+            assert_eq!(recorded[1].6, COPY_BATCH_CAPACITY);
+            assert_eq!(
+                recorded[2].2,
+                0x200_0000 + (COPY_BATCH_CAPACITY * 2048) as u64
+            );
+            assert_eq!(
+                recorded[2].4,
+                0x100_0000 + (COPY_BATCH_CAPACITY * 2048) as u64
+            );
+            assert_eq!(recorded[2].6, COPY_BATCH_CAPACITY);
+            assert_eq!(
+                recorded[3].2,
+                0x200_0000 + (COPY_BATCH_CAPACITY * 2 * 2048) as u64
+            );
+            assert_eq!(
+                recorded[3].4,
+                0x100_0000 + (COPY_BATCH_CAPACITY * 2 * 2048) as u64
+            );
+            assert_eq!(recorded[3].6, 88);
         })
     }
 
@@ -1048,7 +1329,7 @@ mod tests {
             )];
             let ticket = host_stub
                 .copy_engine()
-                .submit(&op, CopyPriority::Critical)
+                .submit_critical(&op)
                 .expect("submit");
             assert!(ticket.wait().is_ok());
             assert_eq!(host_stub.copy_engine().stats().ops_submitted, 1);

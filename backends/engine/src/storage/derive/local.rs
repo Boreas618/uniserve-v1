@@ -348,7 +348,7 @@ pub(super) fn try_derive_local_copy(
         let op_count = ops.len();
         let ticket = runtime
             .copy_engine()
-            .submit(&ops, platform::runtime::CopyPriority::Background)?;
+            .submit_background(background, &ops)?;
         // Drop local `Pitched` lease clones before waiting so `CopyTicket::wait()` releases the
         // sole remaining `Arc<Storage>` references prior to synchronous `release_mapping()`.
         drop(ops);

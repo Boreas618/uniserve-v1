@@ -176,6 +176,7 @@ impl CudaCopyBackend {
         &self,
         ops: Vec<(DeviceId, DeviceId, Pitched<A>)>,
         priority: CopyPriority,
+        background: Option<&Background>,
         drain: &mut DrainOnError,
     ) -> Result<Vec<Point>> {
         let mut by_dst: BTreeMap<DeviceId, Vec<(DeviceId, Pitched<A>)>> = BTreeMap::new();
@@ -245,6 +246,8 @@ impl CudaCopyBackend {
                     flags: batch_flags,
                     ..Default::default()
                 };
+                let _gate = background
+                    .map(|bg| crate::driver_gate::enter_driver_op(bg, "cuMemcpyBatchAsync_v2"));
                 drv.check(
                     // SAFETY: every operand lies inside its validated `Lease` held by `held_leases`
                     // until the returned `CopyTicket` completes; `_scope` holds `dst_device`'s
@@ -276,6 +279,8 @@ impl CudaCopyBackend {
                         flags: batch_flags,
                     })
                     .collect();
+                let _gate = background
+                    .map(|bg| crate::driver_gate::enter_driver_op(bg, "cuMemcpy3DBatchAsync_v2"));
                 drv.check(
                     // SAFETY: every strided operand lies inside its validated `Lease` held by
                     // `held_leases` until completion; `_scope` holds `dst_device`'s context.
@@ -296,6 +301,8 @@ impl CudaCopyBackend {
             for (src_device, op) in peer_linear {
                 let bytes = op.total_bytes();
                 let src_ctx = self.context_for(src_device)?;
+                let _gate = background
+                    .map(|bg| crate::driver_gate::enter_driver_op(bg, "cuMemcpyPeerAsync"));
                 drv.check(
                     // SAFETY: both peer operands lie inside validated `Lease`s held by
                     // `held_leases` until `CopyTicket` completes; both contexts are retained.
@@ -349,6 +356,8 @@ impl CudaCopyBackend {
                     Depth: op.depth,
                     ..Default::default()
                 };
+                let _gate = background
+                    .map(|bg| crate::driver_gate::enter_driver_op(bg, "cuMemcpy3DPeerAsync"));
                 drv.check(
                     // SAFETY: both strided peer operands lie inside validated `Lease`s held by
                     // `held_leases` until completion; both contexts are retained.
@@ -363,19 +372,58 @@ impl CudaCopyBackend {
         Ok(points)
     }
 
-    /// Submits already-coalesced `ops` directly onto the destination device copy streams and
-    /// returns a [`CopyTicket`] holding all operand leases behind every touched destination
-    /// stream's completion point.
-    pub(super) fn submit_batch<A: Access>(
+    /// Submits already-coalesced, row-sliced background `ops` in bounded [`COPY_BATCH_CAPACITY`]
+    /// waves, gating driver submission calls through [`crate::driver_gate::enter_driver_op`] and
+    /// draining each intermediate wave outside `driver_gate` so copy-engine pushbuffers never
+    /// stall online serving steps.
+    pub(super) fn submit_background<A: Access>(
+        &self,
+        background: &Background,
+        ops: Vec<(DeviceId, DeviceId, Pitched<A>)>,
+    ) -> Result<(CopyTicket, u64)> {
+        if ops.is_empty() {
+            return Ok((CopyTicket::completed(), 0));
+        }
+        let waves = super::partition_background_waves(ops);
+        let wave_count = waves.len();
+        for (idx, wave) in waves.into_iter().enumerate() {
+            let mut drain = DrainOnError::new(wave.len() * 2);
+            let points = self.submit_chunk(
+                wave,
+                CopyPriority::Background,
+                Some(background),
+                &mut drain,
+            )?;
+            let is_last = idx + 1 == wave_count;
+            if is_last {
+                let held_leases = drain.disarm();
+                return Ok((
+                    CopyTicket::from_event(Event::pending_erased((), held_leases, points)),
+                    wave_count as u64,
+                ));
+            }
+            // Wait outside `driver_gate` while `drain` still pins every operand lease so the GPU
+            // copy-engine pushbuffer drains cleanly before submitting the next wave.
+            for point in points {
+                point.wait()?;
+            }
+            let _ = drain.disarm();
+        }
+        Ok((CopyTicket::completed(), wave_count as u64))
+    }
+
+    /// Submits already-coalesced critical `ops` directly onto the destination device critical copy
+    /// streams and returns a [`CopyTicket`] holding all operand leases behind every touched
+    /// destination stream's completion point.
+    pub(super) fn submit_critical<A: Access>(
         &self,
         ops: Vec<(DeviceId, DeviceId, Pitched<A>)>,
-        priority: CopyPriority,
     ) -> Result<CopyTicket> {
         if ops.is_empty() {
             return Ok(CopyTicket::completed());
         }
         let mut drain = DrainOnError::new(ops.len() * 2);
-        let points = self.submit_chunk(ops, priority, &mut drain)?;
+        let points = self.submit_chunk(ops, CopyPriority::Critical, None, &mut drain)?;
         let held_leases = drain.disarm();
         Ok(CopyTicket::from_event(Event::pending_erased(
             (),
