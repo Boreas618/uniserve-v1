@@ -403,6 +403,11 @@ impl StorageClient {
         self.inner.transport.abort();
     }
 
+    /// Whether this client's transport was aborted for epoch cancellation/shutdown.
+    pub(crate) fn is_aborted(&self) -> bool {
+        self.inner.transport.is_aborted()
+    }
+
     /// Returns the host-owned [`DeviceBufferRegistry`] shared by all co-resident epochs bound to
     /// this client's `hlse engine` host (or a client-local registry outside a host).
     pub(crate) fn device_buffers(&self) -> &Arc<DeviceBufferRegistry> {
