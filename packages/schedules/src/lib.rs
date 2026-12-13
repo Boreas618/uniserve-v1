@@ -37,7 +37,7 @@ mod roles;
 pub mod shortest_first;
 pub mod speculation;
 
-pub use arrival::Arrival;
+pub use arrival::Fcfs;
 pub use cache_aware::CacheAware;
 pub use chunked_prefill::ChunkedPrefill;
 pub use class::{Compose, Placement, SchedClass};

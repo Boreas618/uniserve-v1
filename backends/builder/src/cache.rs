@@ -37,7 +37,7 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use crate::key::{Key, Toolchains};
-use crate::seal::{self, SealKey, Trust};
+use crate::seal::{self, MacKey, Trust};
 use crate::{Error, Result};
 
 /// The record that makes a module directory a committed module.
@@ -54,7 +54,7 @@ const TEMPORARY: &str = ".staged-";
 const LOCKS: &str = ".locks";
 
 /// The directory of the writable root that holds the key its modules are sealed under
-/// ([`seal::SealKey::in_directory`]). A root shipped to other hosts as a read-only root is
+/// ([`seal::MacKey::in_directory`]). A root shipped to other hosts as a read-only root is
 /// verified by its content and is shipped without it.
 const KEYS: &str = ".keys";
 
@@ -90,7 +90,7 @@ pub struct Cache {
     /// The root compile jobs publish into.
     writable: PathBuf,
     /// The key the writable root's modules are sealed under, which the root holds ([`KEYS`]).
-    key: SealKey,
+    key: MacKey,
 }
 
 impl Cache {
@@ -106,7 +106,7 @@ impl Cache {
         for directory in [&writable, &writable.join(LOCKS), &writable.join(LOGS)] {
             std::fs::create_dir_all(directory).map_err(|error| Error::io(directory, error))?;
         }
-        let key = SealKey::in_directory(&writable.join(KEYS))?;
+        let key = MacKey::in_directory(&writable.join(KEYS))?;
         sweep_stale_staged(&writable);
         Ok(Self {
             read_only,

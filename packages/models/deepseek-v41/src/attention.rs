@@ -29,17 +29,16 @@ use crate::kernels::indexer::{
     SliceSwizzledScales, SliceSwizzledScalesArgs, start_reindex_select,
 };
 use crate::kernels::{
-    AttendInvQuant, AttendInvQuantArgs, AttendRopeInvQuant, AttendRopeInvQuantDedup,
-    AttendRopeInvQuantDedupArgs, AttnOverlapCompressArgs,
-    AttnOverlapSelectCandidateBlocksBlkmaxArgs, AttnOverlapSelectTopkCandidatesArgs,
-    AttnOverlapSelectTopkFullBlkmaxArgs, AttnOverlapWeightsProj, AttnOverlapWeightsProjArgs,
-    Compress, CompressArgs, DedupSelectionG4, DedupSelectionG4Args, IndexScoreCandidates,
-    IndexScoreCandidatesArgs, IndexScoreFull, IndexScoreFullArgs, IndexScoreFullBlkmax,
-    IndexScoreFullBlkmaxArgs, Place, REINDEX_MAX_ROWS, RopeHeads, RopeHeadsArgs, RopeHeadsIndex,
-    RopeHeadsIndexArgs, Rotation, SelectCandidateBlocks, SelectCandidateBlocksArgs,
-    SelectCandidateBlocksBlkmax, SelectCandidateBlocksBlkmaxArgs, SelectTopkAndBlocks,
-    SelectTopkAndBlocksArgs, SelectTopkCandidates, SelectTopkCandidatesArgs, SelectTopkFull,
-    SelectTopkFullArgs, SelectTopkFullBlkmax, SelectTopkFullBlkmaxArgs, SourceRows,
+    AttendRopeInvQuant, AttendRopeInvQuantDedup, AttendRopeInvQuantDedupArgs, AttentionQuant,
+    AttentionQuantArgs, AttnOverlapCompressArgs, AttnOverlapSelectCandidateBlocksBlkmaxArgs,
+    AttnOverlapSelectTopkCandidatesArgs, AttnOverlapSelectTopkFullBlkmaxArgs,
+    AttnOverlapWeightsProj, AttnOverlapWeightsProjArgs, Compress, CompressArgs, DedupSelectionG4,
+    DedupSelectionG4Args, IndexScoreCandidates, IndexScoreCandidatesArgs, IndexScoreFull,
+    IndexScoreFullArgs, IndexScoreFullBlkmax, IndexScoreFullBlkmaxArgs, Place, REINDEX_MAX_ROWS,
+    RopeHeads, RopeHeadsArgs, RopeHeadsIndex, RopeHeadsIndexArgs, Rotation, SelectCandidateBlocks,
+    SelectCandidateBlocksArgs, SelectCandidateBlocksBlkmax, SelectCandidateBlocksBlkmaxArgs,
+    SelectTopkAndBlocks, SelectTopkAndBlocksArgs, SelectTopkCandidates, SelectTopkCandidatesArgs,
+    SelectTopkFull, SelectTopkFullArgs, SelectTopkFullBlkmax, SelectTopkFullBlkmaxArgs, SourceRows,
     SplitQKvNormCommit, SplitQKvNormCommitArgs, is_sm10x, start_compress,
     start_select_candidate_blocks_blkmax, start_select_topk_candidates,
     start_select_topk_full_blkmax, start_weights_proj,
@@ -695,7 +694,7 @@ impl Attention {
                 Some(s) => &planes[s.src_plane],
                 None => win_plane,
             };
-            let attend_args = AttendInvQuantArgs {
+            let attend_args = AttentionQuantArgs {
                 query: &query,
                 list,
                 win_plane,
@@ -731,7 +730,7 @@ impl Attention {
             } else if fuse_rope_q {
                 call::<AttendRopeInvQuant>(attend_args)?;
             } else {
-                call::<AttendInvQuant>(attend_args)?;
+                call::<AttentionQuant>(attend_args)?;
             }
         }
         drop(query);

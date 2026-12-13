@@ -359,8 +359,8 @@ impl Kernel<Attend> for AttendKernel {
     }
 }
 
-/// The arguments of [`AttendInvQuant`].
-pub struct AttendInvQuantArgs<'a> {
+/// The arguments of [`AttentionQuant`].
+pub struct AttentionQuantArgs<'a> {
     pub query: &'a Tensor,
     pub list: &'a Tensor,
     pub win_plane: &'a Tensor,
@@ -378,13 +378,13 @@ pub struct AttendInvQuantArgs<'a> {
 
 /// Fused attention + inverse partial-RoPE + per-32 MXFP8 quantization, writing `(codes, scales)`
 /// directly for `wo_a` without materializing the `[tokens, heads, 512]` BF16 intermediate.
-pub struct AttendInvQuant;
+pub struct AttentionQuant;
 
-impl Op for AttendInvQuant {
+impl Op for AttentionQuant {
     const NAME: &'static str = "attend_inv_quant";
-    type Args<'a> = AttendInvQuantArgs<'a>;
+    type Args<'a> = AttentionQuantArgs<'a>;
 
-    fn arguments<'a>(a: &'a mut AttendInvQuantArgs<'_>) -> Vec<Arg<'a>> {
+    fn arguments<'a>(a: &'a mut AttentionQuantArgs<'_>) -> Vec<Arg<'a>> {
         let mut arguments = vec![
             Arg::Read(a.query),
             Arg::Read(a.list),
@@ -417,7 +417,7 @@ impl Op for AttendInvQuant {
         arguments
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<AttendInvQuantArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<AttentionQuantArgs<'a>> {
         let [
             query,
             list,
@@ -459,7 +459,7 @@ impl Op for AttendInvQuant {
                 capacity,
             ])?),
         };
-        Ok(AttendInvQuantArgs {
+        Ok(AttentionQuantArgs {
             query: query.read()?,
             list: list.read()?,
             win_plane: win_plane.read()?,
@@ -483,14 +483,14 @@ pub struct AttendRopeInvQuant;
 
 impl Op for AttendRopeInvQuant {
     const NAME: &'static str = "attend_rope_inv_quant";
-    type Args<'a> = AttendInvQuantArgs<'a>;
+    type Args<'a> = AttentionQuantArgs<'a>;
 
-    fn arguments<'a>(a: &'a mut AttendInvQuantArgs<'_>) -> Vec<Arg<'a>> {
-        AttendInvQuant::arguments(a)
+    fn arguments<'a>(a: &'a mut AttentionQuantArgs<'_>) -> Vec<Arg<'a>> {
+        AttentionQuant::arguments(a)
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<AttendInvQuantArgs<'a>> {
-        AttendInvQuant::from_arguments(arguments)
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<AttentionQuantArgs<'a>> {
+        AttentionQuant::from_arguments(arguments)
     }
 }
 
@@ -554,7 +554,7 @@ impl Op for DedupSelectionG4 {
 
 /// The arguments of [`AttendRopeInvQuantDedup`].
 pub struct AttendRopeInvQuantDedupArgs<'a> {
-    pub attend: AttendInvQuantArgs<'a>,
+    pub attend: AttentionQuantArgs<'a>,
     pub dedup_meta: &'a Tensor,
     pub dedup_upack: &'a Tensor,
 }
@@ -568,7 +568,7 @@ impl Op for AttendRopeInvQuantDedup {
     type Args<'a> = AttendRopeInvQuantDedupArgs<'a>;
 
     fn arguments<'a>(a: &'a mut AttendRopeInvQuantDedupArgs<'_>) -> Vec<Arg<'a>> {
-        let mut arguments = AttendInvQuant::arguments(&mut a.attend);
+        let mut arguments = AttentionQuant::arguments(&mut a.attend);
         arguments.extend([Arg::Read(a.dedup_meta), Arg::Read(a.dedup_upack)]);
         arguments
     }
@@ -588,14 +588,14 @@ impl Op for AttendRopeInvQuantDedup {
             )));
         }
         Ok(AttendRopeInvQuantDedupArgs {
-            attend: AttendInvQuant::from_arguments(arguments)?,
+            attend: AttentionQuant::from_arguments(arguments)?,
             dedup_meta: dedup_meta.read()?,
             dedup_upack: dedup_upack.read()?,
         })
     }
 }
 
-struct AttendInvQuantKernel;
+struct AttentionQuantKernel;
 struct AttendRopeInvQuantKernel;
 struct DedupSelectionG4Kernel;
 struct AttendRopeInvQuantDedupKernel;
@@ -643,7 +643,7 @@ impl Kernel<DedupSelectionG4> for DedupSelectionG4Kernel {
 }
 
 fn launch_attend_inv_quant(
-    a: AttendInvQuantArgs<'_>,
+    a: AttentionQuantArgs<'_>,
     rope_q: bool,
     dedup: Option<(&Tensor, &Tensor)>,
 ) -> Result<()> {
@@ -940,14 +940,14 @@ fn launch_attend_inv_quant(
     })
 }
 
-impl Kernel<AttendInvQuant> for AttendInvQuantKernel {
-    fn launch(&self, a: AttendInvQuantArgs<'_>) -> Result<()> {
+impl Kernel<AttentionQuant> for AttentionQuantKernel {
+    fn launch(&self, a: AttentionQuantArgs<'_>) -> Result<()> {
         launch_attend_inv_quant(a, false, None)
     }
 }
 
 impl Kernel<AttendRopeInvQuant> for AttendRopeInvQuantKernel {
-    fn launch(&self, a: AttendInvQuantArgs<'_>) -> Result<()> {
+    fn launch(&self, a: AttentionQuantArgs<'_>) -> Result<()> {
         launch_attend_inv_quant(a, true, None)
     }
 }
@@ -960,7 +960,7 @@ impl Kernel<AttendRopeInvQuantDedup> for AttendRopeInvQuantDedupKernel {
 
 pub(super) fn register() {
     register::kernel::<Attend>("", AttendKernel);
-    register::kernel::<AttendInvQuant>("", AttendInvQuantKernel);
+    register::kernel::<AttentionQuant>("", AttentionQuantKernel);
     register::kernel::<AttendRopeInvQuant>("", AttendRopeInvQuantKernel);
     register::kernel::<DedupSelectionG4>("", DedupSelectionG4Kernel);
     register::kernel::<AttendRopeInvQuantDedup>("", AttendRopeInvQuantDedupKernel);

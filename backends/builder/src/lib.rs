@@ -41,7 +41,7 @@ pub use environment::{Cuda, Cudnn, Entry, Environment, HostCompiler, Kernels, PR
 pub use jobs::{Jobs, Request, validate_workspace_path};
 pub use key::{Build, Key, Toolchains, digest};
 pub use source::{File, Kind};
-pub use target::{Facts, Target};
+pub use target::{Target, TargetConfig};
 
 /// The Cargo package manifest filename (`Cargo.toml`), shared by package discovery and sysroot
 /// verification.

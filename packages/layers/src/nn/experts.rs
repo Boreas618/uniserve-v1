@@ -26,7 +26,7 @@ use crate::quantization::{Quantization, Scheme};
 
 /// The experts of a routed block one rank holds.
 #[derive(Clone, Debug)]
-pub struct Held {
+pub struct LocalExperts {
     /// The experts the rank's slots hold, in slot order: what its stacks are loaded from.
     pub experts: Vec<usize>,
     /// The first slot the rank holds: its slots are `first .. first + experts.len()`.
@@ -38,7 +38,7 @@ pub struct Held {
 
 /// The runs of a checkpoint's expert axis a stack of `held`'s experts reads, in slot order: one
 /// run of one expert per slot, which the deployment's expert order may permute.
-pub fn expert_runs(held: &Held) -> Vec<Range<usize>> {
+pub fn expert_runs(held: &LocalExperts) -> Vec<Range<usize>> {
     held.experts
         .iter()
         .map(|expert| *expert..*expert + 1)
@@ -258,7 +258,7 @@ impl Stacks {
 /// The projections of an expert's first product, in the order its stack holds them.
 const UP_GATE: [&str; 2] = ["up_proj", "gate_proj"];
 
-impl Held {
+impl LocalExperts {
     /// Direct expert indexing requires all experts on this rank in expert-id order.
     pub fn identity(&self, vocabulary: usize) -> bool {
         self.first == 0 && self.experts.iter().copied().eq(0..vocabulary)
@@ -474,7 +474,7 @@ pub struct StackedNames {
     pub down: (&'static str, &'static str),
 }
 
-impl Held {
+impl LocalExperts {
     /// The held experts' MXFP4 stacks from a checkpoint that stores each projection of a block's
     /// experts as one stacked tensor at `block` (`names`), the first product's rows for
     /// `activation`: of each expert in slot order its rows of `columns` of the width, and the
@@ -576,7 +576,7 @@ impl Held {
 
 /// The modules of a block's experts and the share of each a rank's stacks read.
 struct Stack<'s, 'c> {
-    held: &'s Held,
+    held: &'s LocalExperts,
     experts: &'s Weights<'c>,
     columns: &'s Range<usize>,
     hidden: usize,

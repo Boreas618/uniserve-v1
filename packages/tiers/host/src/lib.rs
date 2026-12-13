@@ -166,12 +166,12 @@ impl Store {
 
 /// The blocks the host cache holds, by key, bounded to `max_bytes` with O(1) LRU eviction.
 /// A module's instance runs one call at a time, so the store is borrowed by one call at a time.
-pub struct HostCache {
+pub struct HostTier {
     max_bytes: usize,
     store: RefCell<Store>,
 }
 
-impl HostCache {
+impl HostTier {
     /// Creates a host cache bounded to at most `max_bytes` of stored block payload.
     pub const fn with_capacity(max_bytes: usize) -> Self {
         Self {
@@ -191,7 +191,7 @@ impl HostCache {
     }
 }
 
-impl Tier for HostCache {
+impl Tier for HostTier {
     fn holds(&self, key: &Key) -> bool {
         self.store.borrow().index.contains_key(key)
     }
@@ -217,7 +217,7 @@ impl Tier for HostCache {
 
 /// Registers the host cache tier at `"host"` with the explicit byte capacity `max_bytes`.
 pub fn register(max_bytes: usize) {
-    register::tier("host", HostCache::with_capacity(max_bytes));
+    register::tier("host", HostTier::with_capacity(max_bytes));
 }
 
 #[cfg(test)]

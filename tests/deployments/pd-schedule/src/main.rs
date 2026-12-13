@@ -14,7 +14,7 @@ use hlse::time::{Duration, secs};
 
 fn main() {
     schedules::pd_schedule::register(
-        schedules::pd_schedule::Targets {
+        schedules::pd_schedule::Slo {
             ttft: Duration::from_millis(1),
             tpot: secs(3600),
             keep: 1.0,
