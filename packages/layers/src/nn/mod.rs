@@ -22,7 +22,7 @@ mod rotary;
 pub mod ulysses;
 
 pub use attention::{
-    Attention, AttentionConfig, Heads, Placement, Rotation, attention_context, kv_split,
+    Attention, AttentionConfig, AttentionMetadata, Heads, Rotation, attention_context, kv_split,
 };
 pub use columns::{Columns, int};
 pub use diffusion::{

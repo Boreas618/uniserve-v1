@@ -4,7 +4,7 @@
 //!
 //! Thin OS wrappers (`Mutex` + `Condvar` + `thread_local!`) delegating all gate, priority,
 //! wake-up, and lock-order decisions to the Verus-verified
-//! [`hlse_core::graph_lease::gate::BipartiteGate`] and
+//! [`hlse_core::graph_lease::gate::GroupMutex`] and
 //! [`hlse_core::graph_lease::gate::ThreadLockState`] state machines.
 //!
 //! Lock ordering across the crate is strictly acyclic and verified in `core/src/graph_lease/gate.rs`:
@@ -18,27 +18,27 @@ use std::panic::Location;
 use std::sync::{Condvar, Mutex};
 use std::time::Instant;
 
-use hlse_core::graph_lease::{
-    BipartiteGate, GateInput, GateOutput, ThreadLockInput, ThreadLockOutput, ThreadLockState,
-};
 pub use hlse_core::graph_lease::{GateError, GroupMode, LockRank};
+use hlse_core::graph_lease::{
+    GateInput, GateOutput, GroupMutex, ThreadLockInput, ThreadLockOutput, ThreadLockState,
+};
 use hlse_core::machine::Machine;
 
 #[inline]
-fn gate_ok(gate: &mut BipartiteGate, input: GateInput) -> bool {
+fn gate_ok(gate: &mut GroupMutex, input: GateInput) -> bool {
     gate.take(input);
     match gate.next() {
         Some(GateOutput::Ok(ok)) => ok,
-        other => unreachable!("unexpected BipartiteGate output {other:?} for {input:?}"),
+        other => unreachable!("unexpected GroupMutex output {other:?} for {input:?}"),
     }
 }
 
 #[inline]
-fn gate_notify(gate: &mut BipartiteGate, input: GateInput) -> bool {
+fn gate_notify(gate: &mut GroupMutex, input: GateInput) -> bool {
     gate.take(input);
     match gate.next() {
         Some(GateOutput::Notify(notify)) => notify,
-        other => unreachable!("unexpected BipartiteGate output {other:?} for {input:?}"),
+        other => unreachable!("unexpected GroupMutex output {other:?} for {input:?}"),
     }
 }
 
@@ -88,7 +88,7 @@ struct HolderInfo {
 }
 
 struct GateState {
-    gate: BipartiteGate,
+    gate: GroupMutex,
     holders_a: Vec<(u64, HolderInfo)>,
     holders_b: Vec<(u64, HolderInfo)>,
     /// Last holder whose release drained its side to zero while opposite callers were waiting,
@@ -101,7 +101,7 @@ struct GateState {
 impl GateState {
     const fn new() -> Self {
         Self {
-            gate: BipartiteGate::new(),
+            gate: GroupMutex::new(),
             holders_a: Vec::new(),
             holders_b: Vec::new(),
             last_release_a: None,
@@ -139,7 +139,7 @@ impl GateState {
     }
 }
 
-/// Process-wide OS condition-variable wrapper over the verified [`BipartiteGate`] state machine.
+/// Process-wide OS condition-variable wrapper over the verified [`GroupMutex`] state machine.
 struct Gate {
     op_a: &'static str,
     op_b: &'static str,
@@ -190,7 +190,7 @@ impl Gate {
         if matches!(side, Side::B) && prefer_a {
             state = self.wait_side_a_idle(state);
         }
-        let can_enter = |g: &BipartiteGate| match side {
+        let can_enter = |g: &GroupMutex| match side {
             Side::A => g.can_enter_a(),
             Side::B => g.can_enter_b(),
         };

@@ -11,7 +11,7 @@
 //!   cancellation, idempotent background vs. on-demand handoff, readiness tracking, and priority
 //!   `Renew` preemption (`NoStaleInstallAfterCancel`, `NoUnmapWhileCaptureHoldsLease`,
 //!   `RenewPreemptsColdCapture`).
-//! - [`gate::BipartiteGate`] & [`gate::ThreadLockState`]: verified bipartite mutual exclusion
+//! - [`gate::GroupMutex`] & [`gate::ThreadLockState`]: verified bipartite mutual exclusion
 //!   with strict-priority Side-B deferral, five-rank total lock ordering (`LaunchBarrier <
 //!   DeviceWindow < CapturePlan < GraphDriver < DriverGate`), `GroupMode` collective participation,
 //!   and proof-only composed deadlock freedom (`GateSystem`).
@@ -32,7 +32,7 @@ pub use capture::{
     OnDemandDecision, RunnerId, StashOutcome, WorkerKey,
 };
 pub use gate::{
-    BipartiteGate, GateError, GateInput, GateOutput, GroupMode, LockRank, ThreadLockInput,
+    GateError, GateInput, GateOutput, GroupMode, GroupMutex, LockRank, ThreadLockInput,
     ThreadLockOutput, ThreadLockState,
 };
 pub use lifecycle::{
@@ -171,7 +171,7 @@ mod tests {
 
     #[test]
     fn bipartite_gate_enforces_mutual_exclusion_and_strict_priority_deferral() {
-        let mut gate = BipartiteGate::new();
+        let mut gate = GroupMutex::new();
         assert!(gate.can_enter_a());
         assert!(gate.can_enter_b());
         assert!(!gate.should_defer_b());
@@ -216,7 +216,7 @@ mod tests {
         // background captures) are active and Side B (`plan` / `GroupMode::Eager`) begins waiting,
         // `prefer_a` flips to `false` immediately so no Side A holder exiting its current bucket
         // can barge into a second bucket ahead of Side B.
-        let mut cp = BipartiteGate::new();
+        let mut cp = GroupMutex::new();
         for _ in 0..4 {
             assert!(cp.can_enter_a());
             assert!(cp.finish_enter_a(false));

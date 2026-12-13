@@ -22,15 +22,15 @@ use crate::{Extents, Op, Operand, Span};
 /// declaration of the operator reads back as no tensor (`hlse::kernel::Arg::bound`,
 /// `hlse::kernel::Arg::bound_mut`).
 #[derive(Clone, Debug, Default)]
-pub struct Lent(pub Option<Operand>);
+pub struct OptionalOperand(pub Option<Operand>);
 
-impl Written for Lent {
+impl Written for OptionalOperand {
     fn written<'a>(&'a mut self, out: &mut Vec<&'a mut Operand>) {
         self.0.written(out);
     }
 }
 
-impl Listed for Lent {
+impl Listed for OptionalOperand {
     fn list<'a>(&'a self, written: bool, into: &mut Vec<Argument<'a>>) {
         into.push(match (&self.0, written) {
             (Some(operand), true) => Argument::Write(operand),
@@ -74,7 +74,8 @@ impl Op for PrepareInputs {
 
 /// Host arguments of `commit`, sharing the single authoritative field list and wire order of
 /// [`hlse::progress::CommitFields`].
-pub type CommitArgs = hlse::progress::CommitFields<Operand, Lent, Operand, Lent, u64>;
+pub type CommitArgs =
+    hlse::progress::CommitFields<Operand, OptionalOperand, Operand, OptionalOperand, u64>;
 
 impl crate::Args for CommitArgs {
     fn written(&mut self) -> Vec<&mut Operand> {
@@ -161,7 +162,7 @@ impl Extents for CompactEntriesArgs {
 
     /// The entries of each view the kernel may write: for every step token `t` whose target
     /// `into[t]` names a token of the step, the entry of the slot `slots[v][into[t]]` names, when
-    /// it names one inside the view (`hlse::progress::CompactEntries`). A token whose row moves
+    /// it names one inside the view (`hlse::progress::CompactCache`). A token whose row moves
     /// nothing is counted all the same: its entry is compared unchanged on both sides.
     fn spans(
         &self,
@@ -238,9 +239,9 @@ impl Extents for CompactEntriesArgs {
 
 /// Move the cache entries of the paths `commit` compacted in every appended context, each row's
 /// moves in order.
-pub struct CompactEntries;
+pub struct CompactCache;
 
-impl Op for CompactEntries {
+impl Op for CompactCache {
     const NAME: &'static str = hlse::abi::OP_COMPACT_ENTRIES;
 
     type Args<'a> = CompactEntriesArgs;
@@ -291,8 +292,8 @@ mod tests {
         // (`hlse::kernel::Arg::bound`) and a write as the tensor it writes
         // (`hlse::kernel::Arg::bound_mut`).
         let (unlent, lent) = (
-            Lent(None),
-            Lent(Some(Operand::meta(0x1000, DType::U32, &[4]))),
+            OptionalOperand(None),
+            OptionalOperand(Some(Operand::meta(0x1000, DType::U32, &[4]))),
         );
         let mut listed = Vec::new();
         unlent.list(false, &mut listed);
@@ -440,10 +441,10 @@ mod tests {
             rows: op(1),
             sampled: op(2),
             tokens: op(3),
-            commit: Lent(None),
-            proposal: Lent(Some(op(4))),
-            proposal_parents: Lent(None),
-            proposal_distributions: Lent(None),
+            commit: OptionalOperand(None),
+            proposal: OptionalOperand(Some(op(4))),
+            proposal_parents: OptionalOperand(None),
+            proposal_distributions: OptionalOperand(None),
             positions: op(5),
             drawn: op(6),
             parents: op(7),
@@ -451,11 +452,11 @@ mod tests {
             lengths: op(9),
             future: op(10),
             future_parents: op(11),
-            distributions: Lent(None),
+            distributions: OptionalOperand(None),
             logical: op(12),
             sampling: op(13),
             penalties: op(14),
-            history: Lent(Some(op(15))),
+            history: OptionalOperand(Some(op(15))),
             committed: op(16),
             rotation: op(17),
             cache_from: op(18),

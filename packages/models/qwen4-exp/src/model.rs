@@ -10,7 +10,7 @@ use layers::ops::MATRICES;
 use layers::prelude::*;
 use layers::step::{VERIFY, greedy, next_step};
 
-use crate::attention::Placement;
+use crate::attention::AttentionMetadata;
 use crate::config::{Config, LayerType, TextConfig};
 use crate::fused::{FUSED_SPAN, FUSED_STEP_TOKENS};
 use crate::layer::{DecoderLayer, LayerContexts};
@@ -163,7 +163,7 @@ impl Qwen4Exp {
                     &columns,
                     context.as_ref(),
                     contexts,
-                    (fused, Placement::step(&unbound)),
+                    (fused, AttentionMetadata::step(&unbound)),
                 )
                 .map_err(|error| {
                     Error::new(format!(

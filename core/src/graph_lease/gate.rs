@@ -1,7 +1,7 @@
 //! Verified bipartite mutual-exclusion gates, total lock-order tracker, and proof-only composed
 //! deadlock-freedom model for HLSE's CUDA driver and stream-capture locks.
 //!
-//! Runtime execution uses two independent [`BipartiteGate`] instances (`CAPTURE_PLAN_GATE` and
+//! Runtime execution uses two independent [`GroupMutex`] instances (`CAPTURE_PLAN_GATE` and
 //! `GATE`) wrapped by thin OS shells (`Mutex` + `Condvar`) plus one thread-local
 //! [`ThreadLockState`] (`backends/platform/src/driver_gate.rs`). Composed multi-lock state
 //! ([`GateSystem`]) exists strictly in ghost/proof code so runtime threads never share a combined
@@ -122,7 +122,7 @@ pub enum GateError {
     Overflow,
 }
 
-/// Inputs to [`BipartiteGate`] as a [`Machine`].
+/// Inputs to [`GroupMutex`] as a [`Machine`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GateInput {
     /// Register a strict-priority deferred side-B caller.
@@ -143,7 +143,7 @@ pub enum GateInput {
     ExitB,
 }
 
-/// Outputs emitted by [`BipartiteGate`] as a [`Machine`].
+/// Outputs emitted by [`GroupMutex`] as a [`Machine`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GateOutput {
     /// Whether the state transition was accepted (`true`) or refused (`false`).
@@ -162,7 +162,7 @@ pub enum GateOutput {
 /// setting `waiters_b`, allowing Side A strict priority while guaranteeing wake-up when Side A
 /// drains.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BipartiteGate {
+pub struct GroupMutex {
     /// Active holders on side A (Capture on Tier 1; CollectiveSubmit / GraphLaunch on Tier 2).
     pub(crate) active_a: usize,
     /// Active holders on side B (Plan / GroupHold::Eager on Tier 1; DriverOp on Tier 2).
@@ -179,7 +179,7 @@ pub struct BipartiteGate {
     pub(crate) pending_output: Option<GateOutput>,
 }
 
-impl BipartiteGate {
+impl GroupMutex {
     /// Inductive invariant: side A and side B never overlap.
     pub open(in crate::graph_lease) spec fn inv(&self) -> bool {
         !(self.active_a > 0 && self.active_b > 0)
@@ -726,17 +726,17 @@ impl BipartiteGate {
     }
 }
 
-impl Machine for BipartiteGate {
+impl Machine for GroupMutex {
     type Input = GateInput;
     type Output = GateOutput;
 
     closed spec fn inv(&self) -> bool {
-        BipartiteGate::inv(self)
+        GroupMutex::inv(self)
     }
 
     closed spec fn spec_step(pre: Self, post: Self, input: Self::Input) -> bool {
-        &&& BipartiteGate::inv(&pre)
-        &&& BipartiteGate::inv(&post)
+        &&& GroupMutex::inv(&pre)
+        &&& GroupMutex::inv(&post)
         &&& post.pending_output.is_some()
         &&& Self::spec_step_out(pre, post, input, post.pending_output.unwrap())
     }
@@ -2113,9 +2113,9 @@ pub open spec fn wait_target_rank(w: WaitTarget) -> LockRank {
 /// merges the runtime mutexes.
 pub ghost struct GateSystem {
     /// Tier 1 bipartite gate (`CAPTURE_PLAN_GATE`).
-    pub tier1: BipartiteGate,
+    pub tier1: GroupMutex,
     /// Tier 2 bipartite gate (`GATE`).
-    pub tier2: BipartiteGate,
+    pub tier2: GroupMutex,
     /// Exclusive holder of each `private::lock_device_window(device)`.
     pub device_window_holder: Map<int, nat>,
     /// Exclusive holder of `GRAPH_DRIVER_LOCK`, if held.
@@ -2164,8 +2164,8 @@ impl GateSystem {
     /// Initial idle system with zero locks held and zero waiting threads.
     pub open spec fn init() -> Self {
         Self {
-            tier1: BipartiteGate::spec_new(),
-            tier2: BipartiteGate::spec_new(),
+            tier1: GroupMutex::spec_new(),
+            tier2: GroupMutex::spec_new(),
             device_window_holder: Map::empty(),
             graph_driver_holder: None,
             threads: Map::empty(),
@@ -2608,13 +2608,13 @@ proof fn lemma_frame_thread_basics(pre: GateSystem, post: GateSystem, t: nat)
 }
 
 /// Entering a blocking wait on `target` after verifying `can_wait_for(wait_target_rank(target))`
-/// (and updating the corresponding `BipartiteGate` waiter/defer counter) preserves `inv()`.
+/// (and updating the corresponding `GroupMutex` waiter/defer counter) preserves `inv()`.
 pub(crate) proof fn lemma_step_begin_wait(
     pre: GateSystem,
     t: nat,
     target: WaitTarget,
-    tier1_post: BipartiteGate,
-    tier2_post: BipartiteGate,
+    tier1_post: GroupMutex,
+    tier2_post: GroupMutex,
 )
     requires
         pre.inv(),
@@ -2657,8 +2657,8 @@ pub(crate) proof fn lemma_step_begin_wait(
 pub(crate) proof fn lemma_step_end_wait(
     pre: GateSystem,
     t: nat,
-    tier1_post: BipartiteGate,
-    tier2_post: BipartiteGate,
+    tier1_post: GroupMutex,
+    tier2_post: GroupMutex,
 )
     requires
         pre.inv(),
@@ -2779,13 +2779,13 @@ pub(crate) proof fn lemma_step_release_device_window(
 }
 
 /// Entering Tier 1 Side A (`Capture`) via [`ThreadLockState::try_enter_capture`] +
-/// [`BipartiteGate::finish_enter_a`] (when `outer`) preserves `inv()`.
+/// [`GroupMutex::finish_enter_a`] (when `outer`) preserves `inv()`.
 pub(crate) proof fn lemma_step_enter_capture(
     pre: GateSystem,
     t: nat,
     outer: bool,
     ts_post: ThreadLockState,
-    tier1_post: BipartiteGate,
+    tier1_post: GroupMutex,
 )
     requires
         pre.inv(),
@@ -2834,13 +2834,13 @@ pub(crate) proof fn lemma_step_enter_capture(
 }
 
 /// Exiting Tier 1 Side A (`Capture`) via [`ThreadLockState::exit_capture`] +
-/// [`BipartiteGate::exit_a`] (when `release`) preserves `inv()`.
+/// [`GroupMutex::exit_a`] (when `release`) preserves `inv()`.
 pub(crate) proof fn lemma_step_exit_capture(
     pre: GateSystem,
     t: nat,
     release: bool,
     ts_post: ThreadLockState,
-    tier1_post: BipartiteGate,
+    tier1_post: GroupMutex,
 )
     requires
         pre.inv(),
@@ -2890,13 +2890,13 @@ pub(crate) proof fn lemma_step_exit_capture(
 }
 
 /// Entering Tier 1 Side B (`Plan`) via [`ThreadLockState::try_enter_plan`] +
-/// [`BipartiteGate::finish_enter_b`] (when `outer`) preserves `inv()`.
+/// [`GroupMutex::finish_enter_b`] (when `outer`) preserves `inv()`.
 pub(crate) proof fn lemma_step_enter_plan(
     pre: GateSystem,
     t: nat,
     outer: bool,
     ts_post: ThreadLockState,
-    tier1_post: BipartiteGate,
+    tier1_post: GroupMutex,
 )
     requires
         pre.inv(),
@@ -2944,14 +2944,14 @@ pub(crate) proof fn lemma_step_enter_plan(
     lemma_frame_waiting(pre, post, t);
 }
 
-/// Exiting Tier 1 Side B (`Plan`) via [`ThreadLockState::exit_plan`] + [`BipartiteGate::exit_b`]
+/// Exiting Tier 1 Side B (`Plan`) via [`ThreadLockState::exit_plan`] + [`GroupMutex::exit_b`]
 /// (when `release`) preserves `inv()`.
 pub(crate) proof fn lemma_step_exit_plan(
     pre: GateSystem,
     t: nat,
     release: bool,
     ts_post: ThreadLockState,
-    tier1_post: BipartiteGate,
+    tier1_post: GroupMutex,
 )
     requires
         pre.inv(),
@@ -3079,13 +3079,13 @@ pub(crate) proof fn lemma_step_release_graph_driver(
 }
 
 /// Entering Tier 2 Side B (`DriverOp`) via [`ThreadLockState::try_enter_driver_op`] +
-/// [`BipartiteGate::finish_enter_b`] (when `outer`) preserves `inv()`.
+/// [`GroupMutex::finish_enter_b`] (when `outer`) preserves `inv()`.
 pub(crate) proof fn lemma_step_enter_driver_op(
     pre: GateSystem,
     t: nat,
     outer: bool,
     ts_post: ThreadLockState,
-    tier2_post: BipartiteGate,
+    tier2_post: GroupMutex,
 )
     requires
         pre.inv(),
@@ -3135,13 +3135,13 @@ pub(crate) proof fn lemma_step_enter_driver_op(
 }
 
 /// Exiting Tier 2 Side B (`DriverOp`) via [`ThreadLockState::exit_driver_op`] +
-/// [`BipartiteGate::exit_b`] (when `release`) preserves `inv()`.
+/// [`GroupMutex::exit_b`] (when `release`) preserves `inv()`.
 pub(crate) proof fn lemma_step_exit_driver_op(
     pre: GateSystem,
     t: nat,
     release: bool,
     ts_post: ThreadLockState,
-    tier2_post: BipartiteGate,
+    tier2_post: GroupMutex,
 )
     requires
         pre.inv(),
@@ -3191,12 +3191,12 @@ pub(crate) proof fn lemma_step_exit_driver_op(
 }
 
 /// Entering solo Tier 2 Side A (`GraphExec::launch`) via [`ThreadLockState::try_enter_graph_launch`]
-/// + [`BipartiteGate::finish_enter_a`] preserves `inv()`.
+/// + [`GroupMutex::finish_enter_a`] preserves `inv()`.
 pub(crate) proof fn lemma_step_enter_graph_launch(
     pre: GateSystem,
     t: nat,
     ts_post: ThreadLockState,
-    tier2_post: BipartiteGate,
+    tier2_post: GroupMutex,
 )
     requires
         pre.inv(),
@@ -3238,12 +3238,12 @@ pub(crate) proof fn lemma_step_enter_graph_launch(
 }
 
 /// Exiting solo Tier 2 Side A (`GraphExec::launch`) via [`ThreadLockState::exit_graph_launch`] +
-/// [`BipartiteGate::exit_a`] preserves `inv()`.
+/// [`GroupMutex::exit_a`] preserves `inv()`.
 pub(crate) proof fn lemma_step_exit_graph_launch(
     pre: GateSystem,
     t: nat,
     ts_post: ThreadLockState,
-    tier2_post: BipartiteGate,
+    tier2_post: GroupMutex,
 )
     requires
         pre.inv(),
@@ -3287,7 +3287,7 @@ pub(crate) proof fn lemma_step_acquire_group_graph(
     pre: GateSystem,
     t: nat,
     group_id: nat,
-    tier2_post: BipartiteGate,
+    tier2_post: GroupMutex,
 )
     requires
         pre.inv(),
@@ -3334,7 +3334,7 @@ pub(crate) proof fn lemma_step_acquire_group_graph(
 pub(crate) proof fn lemma_step_acquire_group_eager_tier1(
     pre: GateSystem,
     t: nat,
-    tier1_post: BipartiteGate,
+    tier1_post: GroupMutex,
 )
     requires
         pre.inv(),
@@ -3376,7 +3376,7 @@ pub(crate) proof fn lemma_step_acquire_group_eager_tier2(
     pre: GateSystem,
     t: nat,
     group_id: nat,
-    tier2_post: BipartiteGate,
+    tier2_post: GroupMutex,
 )
     requires
         pre.inv(),
@@ -3757,7 +3757,7 @@ pub(crate) proof fn lemma_step_leave_group_eager(
 pub(crate) proof fn lemma_step_release_group_graph(
     pre: GateSystem,
     group_id: nat,
-    tier2_post: BipartiteGate,
+    tier2_post: GroupMutex,
 )
     requires
         pre.inv(),
@@ -3801,8 +3801,8 @@ pub(crate) proof fn lemma_step_release_group_graph(
 pub(crate) proof fn lemma_step_release_group_eager(
     pre: GateSystem,
     group_id: nat,
-    tier1_post: BipartiteGate,
-    tier2_post: BipartiteGate,
+    tier1_post: GroupMutex,
+    tier2_post: GroupMutex,
 )
     requires
         pre.inv(),
@@ -3847,7 +3847,7 @@ pub(crate) proof fn lemma_step_release_group_eager(
 
 } // verus!
 
-impl Default for BipartiteGate {
+impl Default for GroupMutex {
     fn default() -> Self {
         Self::new()
     }

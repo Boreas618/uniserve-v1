@@ -25,8 +25,10 @@ pub(super) struct Stated<'a> {
 }
 
 /// `tensor`, lent to an operator that takes it when it is bound, or as no tensor.
-pub(super) fn lent(tensor: Option<&Tensor>) -> Result<ops::progress::Lent> {
-    Ok(ops::progress::Lent(tensor.map(ops::operand).transpose()?))
+pub(super) fn lent(tensor: Option<&Tensor>) -> Result<ops::progress::OptionalOperand> {
+    Ok(ops::progress::OptionalOperand(
+        tensor.map(ops::operand).transpose()?,
+    ))
 }
 
 /// The successor of each token of a strided step in its row's tree, `[rows · stride]` U32: the
@@ -248,7 +250,7 @@ fn compact_strided_entries(
         }
     }
     if !views.is_empty() {
-        ops::call::<ops::progress::CompactEntries>(ops::progress::CompactEntriesArgs {
+        ops::call::<ops::progress::CompactCache>(ops::progress::CompactEntriesArgs {
             views,
             slots,
             rows: ops::operand(progress)?,
