@@ -215,7 +215,12 @@ use crate::runtime::{Open, Opened};
 /// regions no session names return as they retire for new host storage, which its room counts; a
 /// server states them only on a connection of version 64, so a peer of an older version reads the
 /// report as it always did.
-pub const VERSIONS: service::Versions = service::Versions::new(59, UNNAMED_HOST_REGIONS);
+/// In version 65 ([`FOLLOW_BATCH_RANKS`]) a lender's [`Event::FollowBatch`] carries refreshed
+/// [`LentRank`] layouts whenever the lender's placed unit runs changed since
+/// [`Response::Following`] or the previous batch (for example when a dual arena grows or remaps
+/// segments mid-prefill), omitted when empty; a server sends `ranks` only on a connection of
+/// version 65 or later, so a peer of an older version reads the batch as before.
+pub const VERSIONS: service::Versions = service::Versions::new(59, FOLLOW_BATCH_RANKS);
 
 /// The protocol version from which a head's segment query resolves the cached blocks in the pages
 /// of a device arena's tail ([`TailPages`], [`Response::Cached`]).
@@ -230,6 +235,10 @@ pub const HOST_RESERVATIONS: u32 = 63;
 /// regions no session names return as they retire
 /// ([`HostStorage::unnamed`](crate::HostStorage::unnamed)).
 pub const UNNAMED_HOST_REGIONS: u32 = 64;
+
+/// The protocol version from which [`Event::FollowBatch`] carries refreshed lender [`LentRank`]
+/// layouts whenever the lender's placed unit runs changed while the follow stream is open.
+pub const FOLLOW_BATCH_RANKS: u32 = 65;
 
 /// How long a server of another host may take to respond to a request it responds from what it holds
 /// (a hello, a borrow or return of a lend, a task's submission, a connector's
@@ -1518,6 +1527,11 @@ pub enum Event {
         session: u32,
         owner: u64,
         pages: Vec<(u8, u32, Vec<NamedPage>)>,
+        /// Refreshed lender rank layouts sent whenever the lender's placed unit runs changed
+        /// since [`Response::Following`] or the previous batch ([`FOLLOW_BATCH_RANKS`]); omitted
+        /// when unchanged or on connections before version 65.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ranks: Vec<LentRank>,
     },
     /// To a borrowing peer Storage Server (version 58): the followed running owner finished
     /// (`Lend`) or detached; no further [`Event::FollowBatch`] will follow for it.

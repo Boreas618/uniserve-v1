@@ -35,6 +35,9 @@ pub(crate) struct Deployment {
     kv_units: u32,
     /// Optional immutable partner arena units (`[kv-g, kv-g-ro]`) for dual-arena `"always"` tests.
     dual_ro_units: Option<u32>,
+    /// Whether each group's dual-arena writable half is the epoch's own region, named with the
+    /// epoch ([`Deployment::private_writable`]), while its read-only half is shared by name.
+    private_writable: bool,
     /// The units each group's KV region may grow to, when more than [`Deployment::kv_units`]: the
     /// region's limit, which the first session to name it opens it with.
     kv_limit: u32,
@@ -126,6 +129,7 @@ impl Deployment {
             drafts: 0,
             kv_units: 256,
             dual_ro_units: None,
+            private_writable: false,
             kv_limit: 0,
             lease: Some(Duration::from_secs(30)),
             storage: None,
@@ -314,6 +318,26 @@ impl Deployment {
         self
     }
 
+    /// Names each group's dual-arena writable half after the epoch that opens it
+    /// ([`Deployment::writable_name`]), so that the half is private to that epoch's session while
+    /// the read-only half (`kv-g-ro`) stays shared by name, as the epochs of a same-layout update
+    /// map them: the epoch that runs beside or succeeds another opens a writable half of its own.
+    pub(crate) fn private_writable(mut self) -> Self {
+        self.private_writable = true;
+        self
+    }
+
+    /// The name of group `index`'s KV region in a session of epoch `epoch`: the group's KV arena,
+    /// or with [`Deployment::private_writable`] its dual-arena writable half of that epoch.
+    pub(crate) fn writable_name(&self, index: usize, epoch: u64) -> String {
+        let name = self.region_name("kv", index);
+        if self.private_writable {
+            format!("{name}-e{epoch}")
+        } else {
+            name
+        }
+    }
+
     /// The numerics the scheduler starts keying its blocks by (default: `testkit::numerics()`).
     pub(crate) fn numerics(mut self, numerics: engine::batch::Numerics) -> Self {
         self.numerics = Some(numerics);
@@ -465,6 +489,17 @@ impl Deployment {
 
         let mut layout = self.layout();
         layout.epoch = epoch;
+        // An epoch's own writable halves, named after it; the read-only halves keep their names.
+        for index in 0..self.groups.len() {
+            let shared = self.region_name("kv", index);
+            let own = self.writable_name(index, epoch);
+            for region in &mut layout.regions {
+                if region.name == shared {
+                    region.name.clone_from(&own);
+                    region.space.clone_from(&own);
+                }
+            }
+        }
         let ids: Vec<GroupId> = (0..self.groups.len()).map(group_id).collect();
 
         let (inbox, messages) = unbounded();
@@ -567,7 +602,7 @@ impl Deployment {
             steps: 0,
             epoch,
             arenas: (0..self.groups.len())
-                .map(|index| (self.region_name("kv", index), self.kv_units))
+                .map(|index| (self.writable_name(index, epoch), self.kv_units))
                 .collect(),
             ring_bytes: self.ring_bytes,
             parked: None,

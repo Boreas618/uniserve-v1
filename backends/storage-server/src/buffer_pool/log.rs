@@ -45,14 +45,17 @@ use super::outstanding::Outstanding;
 use super::trace::{Input, TICK, frame, frames};
 use super::{BufferPool, Input as PoolInput, Output as PoolOutput, QueueId, Revoke};
 use hlse_core::Machine;
+use hlse_core::pool_gate::{PoolGate, PoolGateInput, PoolGateOutput};
 
 /// What the buffer pool's thread holds for a pool between its inputs, as a replay holds it:
-/// the revocations the pool asked and no input answered yet, the tokens of what it asked its
-/// queue pairs' allocators ([`Outstanding`]), and the completions under request number 0 that
-/// stated them, in order, until the replay takes them.
+/// the revocations the pool asked and no input answered yet, the verified question/displacement
+/// gate ([`PoolGate`]), the data-plane tokens of what it asked its queue pairs' allocators
+/// ([`Outstanding`]), and the completions under request number 0 that stated them, in order,
+/// until the replay takes them.
 #[derive(Default)]
 pub(crate) struct Held {
     pub(crate) revoking: Vec<Revoke>,
+    pub(crate) gate: PoolGate,
     pub(crate) outstanding: Outstanding,
     pub(crate) asked: VecDeque<(QueueId, Completion)>,
 }
@@ -62,19 +65,24 @@ impl Held {
     /// completion that states one kept in order.
     fn take_asked(&mut self, pool: &mut BufferPool) {
         while let Some(output) = pool.next_asked() {
-            if let Ok(stated) = self.outstanding.take(output) {
+            if let Ok(stated) = self.outstanding.take(&mut self.gate, output) {
                 self.asked.push_back(stated);
             }
         }
     }
 }
 
-/// The pool takes `input` as the buffer pool's thread gives it, and the tokens of what the pool
-/// asked its allocators follow it: a `Request::Lease { arena }` that passed the lease of the ledger
-/// holding `arena` to its queue pair displaces the questions the other queue pairs held for that
-/// arena ([`Outstanding::clear_other_lessee_questions`]), since the ledger withdrew them
-/// (`Arenas::lease`). The thread and the replay take every request through this function.
-pub(crate) fn take(pool: &mut BufferPool, outstanding: &mut Outstanding, input: PoolInput) {
+/// The pool takes `input` as the buffer pool's thread gives it, and the verified [`PoolGate`]
+/// plus data-plane allocator tokens follow it: a `Request::Lease { arena }` that passed the lease
+/// of the ledger holding `arena` to its queue pair displaces the other queue pairs' open questions
+/// for that arena via [`PoolGateInput::DisplaceQuestions`] and drops their displaced tokens from
+/// `outstanding`. The thread and the replay take every request through this function.
+pub(crate) fn take(
+    pool: &mut BufferPool,
+    gate: &mut PoolGate,
+    outstanding: &mut Outstanding,
+    input: PoolInput,
+) {
     let lease = match &input {
         PoolInput::Request {
             queue,
@@ -89,7 +97,20 @@ pub(crate) fn take(pool: &mut BufferPool, outstanding: &mut Outstanding, input: 
     if let Some((queue, arena)) = lease
         && pool.lessee_of(arena) == Some(queue)
     {
-        outstanding.clear_other_lessee_questions(queue, arena);
+        gate.take(PoolGateInput::DisplaceQuestions {
+            new_lessee: queue,
+            arena,
+        });
+        while let Some(output) = gate.next() {
+            match output {
+                PoolGateOutput::DropQuestionToken { queue, question } => {
+                    outstanding.drop_question(queue, question);
+                }
+                other => {
+                    unreachable!("DisplaceQuestions only emits DropQuestionToken, got {other:?}")
+                }
+            }
+        }
     }
 }
 
@@ -203,8 +224,10 @@ fn act(
             let (restored, outstanding) =
                 super::serde_image::from_slice(image).map_err(|error| error.to_string())?;
             *pool = restored;
-            *held = Held::default();
-            held.outstanding.resume(outstanding);
+            held.gate.take(PoolGateInput::ResetQuestions);
+            held.outstanding = Outstanding::default();
+            held.revoking.clear();
+            held.outstanding.resume(&mut held.gate, outstanding);
         }
         Input::Open(client, open, _) => {
             let admitted = match step(
@@ -228,18 +251,19 @@ fn act(
                 },
             );
             held.take_asked(pool);
-            for ended in held.outstanding.close(*client) {
+            for ended in held.outstanding.close(&mut held.gate, *client) {
                 Machine::take(pool, ended);
             }
         }
         Input::Request(queue, budget, record) => match Request::decode(record) {
             Ok((_, request)) if Outstanding::replies(&request) => {
-                if let Some(reply) = held.outstanding.reply(*queue, request) {
+                if let Some(reply) = held.outstanding.reply(&mut held.gate, *queue, request) {
                     Machine::take(pool, reply);
                 }
             }
             Ok((id, request)) => take(
                 pool,
+                &mut held.gate,
                 &mut held.outstanding,
                 PoolInput::Request {
                     queue: *queue,
@@ -579,7 +603,7 @@ pub(crate) fn restore_format(
         },
     );
     let mut held = Held::default();
-    held.outstanding.resume(outstanding);
+    held.outstanding.resume(&mut held.gate, outstanding);
     Ok((pool, held))
 }
 

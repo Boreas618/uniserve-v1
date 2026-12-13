@@ -472,6 +472,11 @@ pub(crate) struct Sessions {
     /// Set while a live switchover is converging so active remote follows and quarantine probes
     /// drain gracefully without spawning new helpers.
     draining_remote_follows: bool,
+    /// Last `(memory, places_version)` sent to each active lender-side peer follow
+    /// `(peer, deployment, session, owner)` so [`Event::FollowBatch`] refreshes `ranks` only when
+    /// `places_version` advances (ephemeral process-local cache; empty after switchover forces one
+    /// refresh on the next batch).
+    follow_rank_versions: BTreeMap<(ClientId, String, u32, u64), (String, u64)>,
 }
 
 impl Drop for Sessions {
@@ -636,6 +641,8 @@ impl Sessions {
         self.persistent
             .peer_follow_borrows
             .retain(|(client, ..)| *client != peer);
+        self.follow_rank_versions
+            .retain(|(client, ..), _| *client != peer);
         match self.thread.call(move |pools| pools.peer_gone(peer)) {
             Ok(asked) => asked,
             Err(error) => {
@@ -771,6 +778,7 @@ impl Sessions {
             secrets: Secrets::default(),
             peer_calibrations: BTreeMap::new(),
             draining_remote_follows: false,
+            follow_rank_versions: BTreeMap::new(),
         })
     }
 
@@ -1013,6 +1021,7 @@ impl Sessions {
             secrets,
             peer_calibrations: _,
             draining_remote_follows: _,
+            follow_rank_versions: _,
         } = self;
         let quarantined: BTreeSet<(String, PoolTask)> =
             persistent.quarantined.keys().cloned().collect();
@@ -2398,28 +2407,36 @@ impl Sessions {
                 session,
                 owner,
                 blocks,
-            } => Some(Dispatch::PeerEvent {
-                peer,
-                event: Event::FollowBatch {
-                    deployment,
-                    session,
-                    owner: owner.0,
-                    pages: blocks,
-                },
-            }),
+            } => {
+                let ranks = self.follow_batch_ranks(peer, &deployment, session, owner.0, &blocks);
+                Some(Dispatch::PeerEvent {
+                    peer,
+                    event: Event::FollowBatch {
+                        deployment,
+                        session,
+                        owner: owner.0,
+                        pages: blocks,
+                        ranks,
+                    },
+                })
+            }
             Notice::FollowEnded {
                 deployment,
                 peer,
                 session,
                 owner,
-            } => Some(Dispatch::PeerEvent {
-                peer,
-                event: Event::FollowEnded {
-                    deployment,
-                    session,
-                    owner: owner.0,
-                },
-            }),
+            } => {
+                self.follow_rank_versions
+                    .remove(&(peer, deployment.clone(), session, owner.0));
+                Some(Dispatch::PeerEvent {
+                    peer,
+                    event: Event::FollowEnded {
+                        deployment,
+                        session,
+                        owner: owner.0,
+                    },
+                })
+            }
             Notice::FollowRemoteStarted {
                 deployment,
                 task,
@@ -2433,9 +2450,10 @@ impl Sessions {
             Notice::FollowRemoteBatch {
                 deployment,
                 task,
+                ranks,
                 pages,
             } => {
-                self.follow_remote_batch(deployment, task, pages);
+                self.follow_remote_batch(deployment, task, ranks, pages);
                 None
             }
             Notice::FollowRemoteEnded { deployment, task } => {

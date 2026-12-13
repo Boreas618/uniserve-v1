@@ -445,7 +445,7 @@ fn ask_bound_unblocks_and_sends_lift_bound_when_cancelled_mid_wait() {
             .expect("expected Message::Bound");
         assert!(matches!(
             first,
-            Message::Bound(1, 200, None, BoundMode::Reclaim { yields: None, .. }, _)
+            Message::Bound(1, 200, None, BoundMode::Reclaim { yields: false, .. }, _)
         ));
         // Target epoch fails and rolls back while `ask_bound` is blocked waiting on the reply.
         assert!(lock(&switch_host_cancel).clear_all_pending());
