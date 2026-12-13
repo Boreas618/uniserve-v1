@@ -69,7 +69,7 @@ pub(crate) use accounting::{AccountingGuard, ReclaimGpuInfo, RoomMaker};
 use accounting::{DeltaLedger, DeviceAccounting, SanitizerAccounting, ServingAccounting};
 #[cfg(test)]
 pub(in crate::storage) use rpc::available_device_room_from_quotas;
-use transport::{FullDuplex, unexpected_response};
+use transport::{FullDuplex, PendingResponse, unexpected_response};
 
 use crate::error::{Error, Result};
 use crate::process::control::host::CancelSignal;
@@ -77,6 +77,30 @@ use crate::storage::allocation::Storage;
 use crate::storage::capacity::{CapacityPlanner, CoResidentPredecessor, ProcessFootprint};
 use crate::storage::exclusive::{CachePlaneRun, SegmentPart};
 use crate::storage::pool::local_copy::DeviceBufferRegistry;
+
+/// In-flight `Request::LocalCopyDone` RPC submitted asynchronously over the multiplexed head
+/// transport; calling [`Self::wait`] collects the Storage Server's acknowledgment.
+pub(crate) struct PendingLocalCopyDone {
+    pending: PendingResponse,
+}
+
+impl PendingLocalCopyDone {
+    /// Awaits the Storage Server's `Response::LocalCopyNoted` acknowledgment.
+    pub(crate) fn wait(self) -> Result<()> {
+        match self
+            .pending
+            .wait()
+            .map_err(|error| storage_error("reporting local copy completion", error))?
+            .0
+        {
+            Response::LocalCopyNoted => Ok(()),
+            other => Err(storage_error(
+                "reporting local copy completion",
+                unexpected_response("local_copy_done", &other),
+            )),
+        }
+    }
+}
 
 /// Explicit host-level execution context passed into [`StorageClient`] and its owned storage
 /// objects at construction time so the storage layer never reads thread-local process-control
@@ -570,26 +594,24 @@ impl StorageClient {
         DeviceAccounting::for_device(device).co_resident_predecessor(self.inner.epoch)
     }
 
-    /// Reports completion (or Transfer Server fallback) of a same-PID [`Event::LocalCopy`] task
-    /// delegated to this engine head (`Request::LocalCopyDone`).
-    pub(crate) fn local_copy_done(&self, number: u64, ok: bool, fallback: bool) -> Result<()> {
-        match self
+    /// Submits a `Request::LocalCopyDone` RPC onto the full-duplex writer without waiting for the
+    /// Storage Server's acknowledgment so burst completions pipeline without round-trip stalls.
+    pub(crate) fn submit_local_copy_done(
+        &self,
+        number: u64,
+        ok: bool,
+        fallback: bool,
+    ) -> Result<PendingLocalCopyDone> {
+        let pending = self
             .inner
             .transport
-            .request(&Request::LocalCopyDone {
+            .submit(&Request::LocalCopyDone {
                 number,
                 ok,
                 fallback,
             })
-            .map_err(|error| storage_error("reporting local copy completion", error))?
-            .0
-        {
-            Response::LocalCopyNoted => Ok(()),
-            other => Err(storage_error(
-                "reporting local copy completion",
-                unexpected_response("local_copy_done", &other),
-            )),
-        }
+            .map_err(|error| storage_error("reporting local copy completion", error))?;
+        Ok(PendingLocalCopyDone { pending })
     }
 
     /// Advertises whether this local engine head currently runs an active [`Event::LocalCopy`]

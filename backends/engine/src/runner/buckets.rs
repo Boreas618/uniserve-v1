@@ -574,9 +574,10 @@ pub(crate) fn hot_startup_buckets(buckets: &[Bucket], profile: WarmupProfile) ->
 
     // On a live replacement (`active_rows > 0`) with multi-token KV blocks (`block_tokens > 1`),
     // each migrated request carries up to `block_tokens - 1` uncheckpointed tail tokens past its
-    // last full block boundary. Pre-capturing the compact continuation-tail prefill buckets at the
-    // active row tier (`tokens <= active_rows * (block_tokens - 1)`) eliminates first-step eager
-    // fallback and concurrent background graph capture during the switchover pause window.
+    // last full block boundary. Pre-capturing the compact continuation-tail prefill buckets across
+    // every row tier up to the active row cap (`rows <= row_cap`, `tokens <= rows * (block_tokens - 1)`)
+    // covers both full-batch and partial-wave landing steps without first-step eager fallback or
+    // concurrent background graph capture during the switchover pause window.
     if active_rows > 0 && block_tokens > 1 {
         let tail_budget = active_rows.saturating_mul(block_tokens - 1);
         let mut tail_groups: std::collections::BTreeMap<
@@ -617,21 +618,21 @@ pub(crate) fn hot_startup_buckets(buckets: &[Bucket], profile: WarmupProfile) ->
             else {
                 continue;
             };
-            let mut matched_any = false;
-            for &bucket in group
-                .iter()
-                .filter(|b| b.rows == row_cap && b.tokens <= tail_budget)
-            {
-                selected.insert(bucket.clone());
-                matched_any = true;
+            let mut by_rows: std::collections::BTreeMap<u32, Vec<&Bucket>> =
+                std::collections::BTreeMap::new();
+            for &bucket in group.iter().filter(|b| b.rows <= row_cap) {
+                by_rows.entry(bucket.rows).or_default().push(bucket);
             }
-            if !matched_any
-                && let Some(&smallest) = group
-                    .iter()
-                    .filter(|b| b.rows == row_cap)
-                    .min_by_key(|b| b.tokens)
-            {
-                selected.insert(smallest.clone());
+            for (rows, tier) in by_rows {
+                let row_tail_budget = rows.saturating_mul(block_tokens - 1).min(tail_budget);
+                let mut matched_any = false;
+                for &bucket in tier.iter().filter(|b| b.tokens <= row_tail_budget) {
+                    selected.insert(bucket.clone());
+                    matched_any = true;
+                }
+                if !matched_any && let Some(&smallest) = tier.iter().min_by_key(|b| b.tokens) {
+                    selected.insert(smallest.clone());
+                }
             }
         }
     }
@@ -1406,8 +1407,9 @@ mod tests {
         assert!(!greedy_replace.iter().any(Bucket::is_prefill));
 
         // Co-resident greedy replacement at concurrency 16 with `block_tokens = 16` warms the same
-        // decode tiers plus compact continuation-tail prefill buckets (`rows == 16`,
-        // `tokens <= 16 * 15 = 240`, `PREFILL_WRITE` and `PREFILL_GREEDY` only).
+        // decode tiers plus compact continuation-tail prefill buckets across all row tiers up to 16
+        // (`rows <= 16`, `tokens <= rows * 15`, `PREFILL_WRITE` and `PREFILL_GREEDY` only),
+        // covering partial-wave landing steps without cold captures.
         let tail_replace = hot_startup_buckets(
             &all,
             WarmupProfile::Replace {
@@ -1419,11 +1421,16 @@ mod tests {
         for rows in [1, 8, 16] {
             assert!(tail_replace.contains(&Bucket::decode(rows, true)));
         }
+        assert!(tail_replace.contains(&Bucket::prefill(1, 32, StepMode::PREFILL_GREEDY)));
+        assert!(tail_replace.contains(&Bucket::prefill(8, 32, StepMode::PREFILL_GREEDY)));
+        assert!(tail_replace.contains(&Bucket::prefill(8, 64, StepMode::PREFILL_GREEDY)));
+        assert!(!tail_replace.contains(&Bucket::prefill(8, 128, StepMode::PREFILL_GREEDY)));
         for tokens in [32, 64, 128] {
             assert!(tail_replace.contains(&Bucket::prefill(16, tokens, StepMode::PREFILL_WRITE)));
             assert!(tail_replace.contains(&Bucket::prefill(16, tokens, StepMode::PREFILL_GREEDY)));
         }
         assert!(!tail_replace.contains(&Bucket::prefill(16, 256, StepMode::PREFILL_GREEDY)));
+        assert!(!tail_replace.contains(&Bucket::prefill(32, 32, StepMode::PREFILL_GREEDY)));
         assert!(!tail_replace.contains(&Bucket::prefill(16, 64, StepMode::PREFILL_OUTPUT)));
         assert!(!tail_replace.contains(&Bucket::prefill(16, 64, StepMode::PREFILL_SCORED)));
 

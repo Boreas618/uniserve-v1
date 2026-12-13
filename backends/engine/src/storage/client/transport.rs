@@ -210,6 +210,33 @@ pub(super) struct FullDuplex {
     reader: Option<JoinHandle<()>>,
 }
 
+/// In-flight RPC submitted over [`FullDuplex`] whose reply arrives asynchronously from the reader
+/// thread without blocking the caller between pipelined submissions.
+pub(super) struct PendingResponse {
+    shared: Arc<TransportShared>,
+    reply_rx: mpsc::Receiver<storage::Result<(Response, Vec<OwnedFd>)>>,
+}
+
+impl PendingResponse {
+    pub(super) fn wait(self) -> storage::Result<(Response, Vec<OwnedFd>)> {
+        let response = match self.reply_rx.recv() {
+            Ok(result) => result?,
+            Err(mpsc::RecvError) => return Err(self.shared.terminal_error()),
+        };
+        match response {
+            (Response::Error { kind, message }, _) => Err(storage::Error::Server { kind, message }),
+            (
+                Response::Refused {
+                    shortfall,
+                    retirement,
+                },
+                _,
+            ) => Err(storage::Error::refused(shortfall, retirement)),
+            other => Ok(other),
+        }
+    }
+}
+
 impl FullDuplex {
     pub(super) fn from_client(client: Client, buffer_events: bool) -> storage::Result<Self> {
         let (connection, _version, next_id, buffered_events) = client.into_connection()?;
@@ -250,7 +277,7 @@ impl FullDuplex {
         })
     }
 
-    pub(super) fn request(&self, request: &Request) -> storage::Result<(Response, Vec<OwnedFd>)> {
+    pub(super) fn submit(&self, request: &Request) -> storage::Result<PendingResponse> {
         let (reply_tx, reply_rx) = mpsc::channel();
         let id = {
             let mut state = lock(&self.shared.pending);
@@ -277,21 +304,14 @@ impl FullDuplex {
             return Err(self.shared.terminal_error());
         }
 
-        let response = match reply_rx.recv() {
-            Ok(result) => result?,
-            Err(mpsc::RecvError) => return Err(self.shared.terminal_error()),
-        };
-        match response {
-            (Response::Error { kind, message }, _) => Err(storage::Error::Server { kind, message }),
-            (
-                Response::Refused {
-                    shortfall,
-                    retirement,
-                },
-                _,
-            ) => Err(storage::Error::refused(shortfall, retirement)),
-            other => Ok(other),
-        }
+        Ok(PendingResponse {
+            shared: Arc::clone(&self.shared),
+            reply_rx,
+        })
+    }
+
+    pub(super) fn request(&self, request: &Request) -> storage::Result<(Response, Vec<OwnedFd>)> {
+        self.submit(request)?.wait()
     }
 
     pub(super) fn wait_task(&self, task: u64) -> storage::Result<(u64, TaskStatus)> {

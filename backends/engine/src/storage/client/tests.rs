@@ -1701,7 +1701,10 @@ fn full_duplex_concurrent_rpcs_and_unsolicited_events_do_not_block_each_other() 
     }
 
     // Complete RPC #2 on the same `StorageClient` while RPC #1 is still unanswered.
-    head.local_copy_done(42, true, false).unwrap();
+    head.submit_local_copy_done(42, true, false)
+        .unwrap()
+        .wait()
+        .unwrap();
 
     // Now RPC #1 completes cleanly.
     let listing = rpc1_thread.join().unwrap().unwrap();
