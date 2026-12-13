@@ -915,6 +915,9 @@ pub(crate) struct CalibratedPlan {
     /// Union of all buckets across `full` and every half of `bisections`, so `step::ModelRunner`
     /// profiles every bucket needed by both full and half-batch execution.
     pub(crate) all_buckets: Vec<Bucket>,
+    /// Number of distinct real requests represented by [`Self::batch`] (excluding placements and
+    /// causal-prefix derivations from the same request).
+    real_rows: usize,
 }
 
 impl CalibratedPlan {
@@ -987,23 +990,33 @@ impl CalibratedPlan {
             }
         }
 
+        let real_rows = batch
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|&(index, row)| !batch.rows[..index].contains(row))
+            .count();
+
         Ok(Self {
             batch,
             full,
             bisections,
             all_buckets,
+            real_rows,
         })
     }
 
     /// The real rows (requests) this plan replays: the distinct rows of [`Self::batch`], so a row
-    /// placed several times to reach the design width ([`Self::build`]) counts once, while two
-    /// real requests count twice even when their tokens agree.
+    /// placed several times to reach the design width ([`Self::build`]) or expanded into causal
+    /// prefixes for calibration counts once, while two real requests count twice even when their
+    /// tokens agree.
     pub(crate) fn real_rows(&self) -> usize {
-        let rows = &self.batch.rows;
-        rows.iter()
-            .enumerate()
-            .filter(|&(index, row)| !rows[..index].contains(row))
-            .count()
+        self.real_rows
+    }
+
+    fn with_real_rows(mut self, real_rows: usize) -> Self {
+        self.real_rows = real_rows;
+        self
     }
 
     /// Reassembles the scored logits rows produced by the halves of `bisection` (one of
@@ -1431,6 +1444,113 @@ fn narrowed_forms(
         })
 }
 
+/// Derives an additional real-token calibration batch from shorter causal prefixes of `batch`'s
+/// own served requests when `batch` holds fewer than `TARGET_CALIBRATION_ROWS.min(max_rows)`
+/// distinct replay contents (for example, a low-load server that has served only 1–3 distinct
+/// requests).
+///
+/// Every token in every emitted row comes strictly from `batch`'s own real served requests (zero
+/// synthetic tokens): the original distinct real rows are kept verbatim, and the remaining slots
+/// up to `width` receive evenly spaced shorter causal prefixes (`[0..k]` plus up to
+/// [`FOLLOWUP_DECODE_STEPS`] real subsequent tokens from the same request). Returns `None` when
+/// `batch` already covers `width` distinct contents, when `width < 2`, or when no non-multimodal
+/// row is long enough to yield at least one distinct shorter causal prefix.
+fn causal_prefix_calibration_batch(batch: &ReplayBatch, max_rows: usize) -> Option<ReplayBatch> {
+    let width = TARGET_CALIBRATION_ROWS.min(max_rows.max(1));
+    if width < 2 || batch.rows.is_empty() {
+        return None;
+    }
+
+    let mut ordered = batch.rows.clone();
+    into_canonical_order(&mut ordered);
+    let mut seen: HashSet<[u8; 32]> = HashSet::with_capacity(width);
+    let mut distinct: Vec<ReplayRow> = Vec::with_capacity(width);
+    for row in ordered {
+        let mut hasher = Sha256::new();
+        hash_row(&mut hasher, &row);
+        if seen.insert(hasher.finalize().into()) {
+            distinct.push(row);
+            if distinct.len() >= width {
+                return None;
+            }
+        }
+    }
+
+    let needed = width - distinct.len();
+    let sliceable: Vec<usize> = distinct
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, row)| (!row.has_multimodal && captured_len(row) >= 2).then_some(idx))
+        .collect();
+    if sliceable.is_empty() {
+        return None;
+    }
+
+    // Distribute needed prefix slots evenly across sliceable real rows so each source contributes
+    // evenly spaced causal prefix lengths strictly inside `(0, captured_len(src))`.
+    let mut per_source_total = vec![0usize; sliceable.len()];
+    for slot in 0..needed {
+        per_source_total[slot % sliceable.len()] += 1;
+    }
+    let mut per_source_rank = vec![0usize; sliceable.len()];
+    let original_count = distinct.len();
+
+    for slot in 0..needed {
+        let src_pos = slot % sliceable.len();
+        per_source_rank[src_pos] += 1;
+        let rank = per_source_rank[src_pos];
+        let total_for_src = per_source_total[src_pos];
+        let src = &distinct[sliceable[src_pos]];
+        let cap = captured_len(src);
+        let prefix_cap = (cap * (total_for_src + 1 - rank)) / (total_for_src + 1);
+        if prefix_cap == 0 || prefix_cap >= cap {
+            continue;
+        }
+
+        let all_tokens: Vec<u32> = src
+            .prefix_tokens
+            .iter()
+            .chain(&src.step_tokens)
+            .chain(&src.followup_tokens)
+            .copied()
+            .collect();
+        let followup_end = prefix_cap
+            .saturating_add(FOLLOWUP_DECODE_STEPS)
+            .min(all_tokens.len());
+        let (prefix_tokens, step_tokens, kind) = match src.kind {
+            ReplayKind::Decode if prefix_cap >= 2 => (
+                all_tokens[..prefix_cap - 1].to_vec(),
+                all_tokens[prefix_cap - 1..prefix_cap].to_vec(),
+                ReplayKind::Decode,
+            ),
+            ReplayKind::Decode | ReplayKind::Prefill => (
+                Vec::new(),
+                all_tokens[..prefix_cap].to_vec(),
+                ReplayKind::Prefill,
+            ),
+        };
+        let derived = ReplayRow {
+            request_id: src.request_id,
+            prefix_tokens,
+            step_tokens,
+            followup_tokens: all_tokens[prefix_cap..followup_end].to_vec(),
+            seed: src.seed,
+            kind,
+            has_multimodal: false,
+        };
+        let mut hasher = Sha256::new();
+        hash_row(&mut hasher, &derived);
+        if seen.insert(hasher.finalize().into()) {
+            distinct.push(derived);
+        }
+    }
+
+    (distinct.len() > original_count).then_some(ReplayBatch {
+        seq: batch.seq,
+        rows: distinct,
+    })
+}
+
 /// Computes the union of buckets and maximum slot count across every form ([`narrowed_forms`]) of
 /// every batch that [`select_fitting_batch`] or [`calibration_batches`] can emit, so `load_ranks`
 /// profiles every bucket `CalibratedPlan::build` may subsequently run.
@@ -1457,10 +1577,14 @@ pub(crate) fn candidate_buckets(
     for batch in batches {
         let valid_rows = replayable_rows(batch, shape);
         for rows in narrowed_forms(&valid_rows, max_decode_rows, page) {
-            record_plan(&ReplayBatch {
+            let form = ReplayBatch {
                 seq: batch.seq,
                 rows,
-            })?;
+            };
+            record_plan(&form)?;
+            if let Some(causal) = causal_prefix_calibration_batch(&form, max_decode_rows) {
+                record_plan(&causal)?;
+            }
         }
     }
     if buckets.is_empty() {
@@ -1528,6 +1652,30 @@ pub(crate) fn calibration_batches(
 
         if let Some(plan) = widest {
             tokens += plan.batch.total_tokens();
+            plans.push(plan);
+        }
+    }
+
+    // When every real batch in the session holds fewer distinct replay contents than the design
+    // calibration width (for example, a low-load server that served only 1–3 distinct requests,
+    // where cycling one request into `[R, R, R, R]` makes all four B/2 halves identical), append
+    // one real-token causal-prefix calibration batch built strictly from `pinned`'s own served
+    // tokens so B/2 self-calibration exercises distinct token positions, row lengths, companions,
+    // and split-K kernels while still keeping `pinned` untouched as the comparison batch.
+    let target_width = TARGET_CALIBRATION_ROWS.min(max_decode_rows);
+    let has_diverse_batch = std::iter::once(pinned)
+        .chain(&plans)
+        .any(|plan| distinct_content_rows(&plan.batch) >= target_width);
+    if !has_diverse_batch
+        && let Some(causal) = causal_prefix_calibration_batch(&pinned.batch, max_decode_rows)
+        && let Ok(plan) = CalibratedPlan::build(&causal, shape, page)
+    {
+        let plan = plan.with_real_rows(pinned.real_rows());
+        let left = max_replay_tokens.saturating_sub(tokens);
+        if plan.batch.total_tokens() <= left
+            && slots_cover(&pinned.full, &plan.full)
+            && activations_cover(&plan)
+        {
             plans.push(plan);
         }
     }
