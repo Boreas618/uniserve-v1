@@ -161,7 +161,7 @@ fn act(
             let (restored, outstanding) =
                 super::serde_image::from_slice(image).map_err(|error| error.to_string())?;
             *pool = restored;
-            held.outstanding = Outstanding::default();
+            *held = Held::default();
             held.outstanding.resume(outstanding);
         }
         Input::Open(client, open, _) => {
@@ -398,7 +398,7 @@ pub(crate) fn restore_format(
 /// # Errors
 ///
 /// Fails on an image that does not read as a pool's.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn restore(image: &[u8], limits: (u64, u64)) -> Result<(BufferPool, Held), String> {
     restore_format(image, super::FORMATS.newest(), limits)
 }

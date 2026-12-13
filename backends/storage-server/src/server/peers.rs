@@ -29,11 +29,11 @@ use std::os::fd::{AsFd as _, BorrowedFd};
 
 use ::storage::protocol::{
     ErrorKind, Event, Hello, Key, Location, PeerSecret, Proof, Refusal, Response, RetainedWeights,
-    Retainer, Role, TensorListing, WeightsManifest,
+    Retainer, Role, WeightsManifest,
 };
 use hlse_core::device_storage::TensorAccess;
 
-use super::ledger::{Meta, sharing_of};
+use super::ledger::Meta;
 use super::{Handling, Server, invalid, resource};
 use crate::ClientId;
 pub(crate) use crate::Secrets;
@@ -227,9 +227,9 @@ impl Server {
     /// this host and the UTF-8 texts of its weights manifests, read from their host storage
     /// descriptors.
     ///
-    /// Cached per `(deployment, store.ledger_version)` so concurrent `Describe` / peer weight
-    /// queries against an unchanged ledger avoid repeating the full-ledger scan, `Meta::decode`,
-    /// sort, and manifest `pread`s on the main event loop.
+    /// Cached per `(deployment, store.ledger_version)` so concurrent peer weight queries against
+    /// an unchanged ledger avoid repeating the full-ledger scan, `Meta::decode`, sort, and
+    /// manifest `pread`s on the main event loop.
     pub(super) fn retained_weights(
         &mut self,
         deployment: &str,
@@ -328,20 +328,16 @@ impl Server {
                     manifests.insert(*key, text);
                 }
             }
-            tensors.push(TensorListing {
-                key: *key,
-                name: meta.name,
+            tensors.push(self.build_tensor_listing(
+                *key,
+                tensor,
+                meta,
                 scopes,
                 retainers,
                 location,
-                storage_bytes: storage.size,
-                dtype: meta.dtype,
-                shape: meta.shape,
-                access: sharing_of(tensor.access),
-                writer: None,
-                publisher: tensor.publisher.1,
-                private: self.private_epoch(tensor.publisher.0, tensor.publisher.1),
-            });
+                storage.size,
+                false,
+            ));
         }
         tensors.sort_by(|left, right| {
             left.name

@@ -98,7 +98,7 @@ pub(crate) mod mooncake;
 mod network;
 pub(crate) mod nixl;
 mod ports;
-mod staging;
+pub(crate) mod staging;
 mod storage;
 mod threads;
 mod transport;
@@ -1441,8 +1441,7 @@ impl TransferServer {
             Event::StorageReleased { storage } => {
                 // Its fabric handle imports no more once the creating handle is released; an
                 // import another host made holds its own reference, which the server's
-                // exposure of the storage answers for. A server of a version before 43 waits
-                // for no report of it.
+                // exposure of the storage answers for.
                 self.created.remove(&storage);
             }
             Event::StoragesReleased { storages } => self.release(storages),

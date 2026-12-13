@@ -35,10 +35,9 @@
 //! the path, and the Transfer Server never measures a path itself nor assumes a cost for one.
 //!
 //! The record states the version of its format ([`FORMAT`]). The Storage Server reads the record
-//! its settings name (`storage_config.transfer_calibration`) when it starts: a record of another
-//! format, or of none (records written before the format was versioned), was measured by an
-//! earlier calibration step and lacks what this one measures, so the server measures the host
-//! again with the paths the stale record timed and replaces it ([`Calibration::current`]). A
+//! its settings name (`storage_config.transfer_calibration`) when it starts: a record whose format
+//! does not match [`FORMAT`] is rejected as stale and remeasured with the required paths
+//! ([`Calibration::current`]). A
 //! server whose settings name no record uses the host's own, in its user's state directory, one
 //! per set of visible GPUs, which every deployment of the user on the host that sees those GPUs
 //! shares ([`Calibration::host_record`]): absent or stale, the server records the host into it
@@ -72,12 +71,8 @@ use ::storage::protocol::{
 };
 use serde::{Deserialize, Serialize};
 
-/// The version of the record's format, which grows whenever the calibration step measures
-/// something earlier steps did not. Version 2 states each end's egress, ingress and duplex
-/// ([`Calibration::ends`]); version 3 times each link within the host with copies of the chunks
-/// the Transfer Server cuts (`Method::chunk_us`); version 4 states the platform, the pools of
-/// links that share one rate and the rates of pitched copies by row width
-/// ([`Calibration::pools`], [`Calibration::rows`]); records before version 2 state no version.
+/// Current version of the calibration record format. Records whose `format` does not equal
+/// [`FORMAT`] are rejected and remeasured.
 pub const FORMAT: u32 = 4;
 
 /// What the calibration step measured of one host's copy paths.
@@ -100,19 +95,11 @@ pub struct Calibration {
     pub remote: Vec<RemoteCost>,
     /// The platform `storage::hardware::platform` derives from the host's GPU inventory; `None`
     /// for a host calibrated without GPUs.
-    ///
-    /// This and the next two default to none: the calibration a previous image's Transfer Server
-    /// copied by crosses the daemon's exec in the server's state (`crate::server::exec`), and one
-    /// of an earlier format states none of them. A record is usable only if its entire contents
-    /// decode and pass [`Calibration::check`], even if the format number still matches.
-    #[serde(default)]
     pub platform: Option<Platform>,
     /// The rate of each host-link pool (`storage::hardware::host_link_pools`), every link of the
     /// pool copying at once.
-    #[serde(default)]
     pub pools: Vec<PoolBandwidth>,
     /// The rate of pitched copies on one link of each class, at `storage::hardware::row_widths`.
-    #[serde(default)]
     pub rows: Vec<RowBandwidth>,
 }
 
@@ -685,22 +672,55 @@ impl Calibration {
         flags
     }
 
-    /// Builds the `storage-server calibrate` argument list for `--remote-only` probing.
-    fn probe_args(output: &Path, chunk: Duration, flags: &[&str]) -> Vec<std::ffi::OsString> {
-        let mut entry: Vec<std::ffi::OsString> = vec![
-            "calibrate".into(),
-            "--remote-only".into(),
+    /// Unified command-line builder for invoking `storage-server calibrate` across all four
+    /// calibration modes (`--remote-only`, `--when-quiet`, stale remeasure, and bounded fallback).
+    fn build_calibrate_args(
+        output: &Path,
+        chunk: Duration,
+        remote_only: bool,
+        verdict: Option<&Path>,
+        sampling: Option<(u64, u32)>,
+        flags: &[&str],
+    ) -> Vec<std::ffi::OsString> {
+        let mut entry: Vec<std::ffi::OsString> = vec!["calibrate".into()];
+        if remote_only {
+            entry.push("--remote-only".into());
+        }
+        entry.extend([
             "--output".into(),
             output.as_os_str().to_owned(),
             "--chunk-us".into(),
             chunk.as_micros().max(1).to_string().into(),
-            "--sample-mib".into(),
-            BOUNDED_SAMPLE_MIB.to_string().into(),
-            "--samples".into(),
-            BOUNDED_SAMPLES.to_string().into(),
-        ];
+        ]);
+        if let Some(verdict) = verdict {
+            entry.extend([
+                "--when-quiet".into(),
+                "--verdict".into(),
+                verdict.as_os_str().to_owned(),
+            ]);
+        }
+        if let Some((sample_mib, samples)) = sampling {
+            entry.extend([
+                "--sample-mib".into(),
+                sample_mib.max(1).to_string().into(),
+                "--samples".into(),
+                samples.max(1).to_string().into(),
+            ]);
+        }
         entry.extend(flags.iter().map(|flag| (*flag).into()));
         entry
+    }
+
+    /// Builds the `storage-server calibrate` argument list for `--remote-only` probing.
+    fn probe_args(output: &Path, chunk: Duration, flags: &[&str]) -> Vec<std::ffi::OsString> {
+        Self::build_calibrate_args(
+            output,
+            chunk,
+            true,
+            None,
+            Some((BOUNDED_SAMPLE_MIB, BOUNDED_SAMPLES)),
+            flags,
+        )
     }
 
     /// Builds the `storage-server calibrate` argument list for `--when-quiet` host recording.
@@ -711,26 +731,8 @@ impl Calibration {
         stale: Option<&Stale>,
         flags: &[&str],
     ) -> Vec<std::ffi::OsString> {
-        let mut entry: Vec<std::ffi::OsString> = vec![
-            "calibrate".into(),
-            "--output".into(),
-            path.as_os_str().to_owned(),
-            "--chunk-us".into(),
-            chunk.as_micros().max(1).to_string().into(),
-            "--when-quiet".into(),
-            "--verdict".into(),
-            verdict.as_os_str().to_owned(),
-        ];
-        if let Some(stale) = stale {
-            entry.extend([
-                "--sample-mib".into(),
-                (stale.method.sample_bytes >> 20).max(1).to_string().into(),
-                "--samples".into(),
-                stale.method.samples.max(1).to_string().into(),
-            ]);
-        }
-        entry.extend(flags.iter().map(|flag| (*flag).into()));
-        entry
+        let sampling = stale.map(|s| ((s.method.sample_bytes >> 20).max(1), s.method.samples));
+        Self::build_calibrate_args(path, chunk, false, Some(verdict), sampling, flags)
     }
 
     /// Builds the `storage-server calibrate` argument list for remeasuring a named stale record.
@@ -740,36 +742,23 @@ impl Calibration {
         stale: &Stale,
         flags: &[&str],
     ) -> Vec<std::ffi::OsString> {
-        let mut entry: Vec<std::ffi::OsString> = vec![
-            "calibrate".into(),
-            "--output".into(),
-            path.as_os_str().to_owned(),
-            "--chunk-us".into(),
-            chunk.as_micros().max(1).to_string().into(),
-            "--sample-mib".into(),
-            (stale.method.sample_bytes >> 20).max(1).to_string().into(),
-            "--samples".into(),
-            stale.method.samples.max(1).to_string().into(),
-        ];
-        entry.extend(flags.iter().map(|flag| (*flag).into()));
-        entry
+        let sampling = Some((
+            (stale.method.sample_bytes >> 20).max(1),
+            stale.method.samples,
+        ));
+        Self::build_calibrate_args(path, chunk, false, None, sampling, flags)
     }
 
     /// Builds the `storage-server calibrate` argument list for bounded fallback calibration.
     fn bounded_args(output: &Path, chunk: Duration, flags: &[&str]) -> Vec<std::ffi::OsString> {
-        let mut entry: Vec<std::ffi::OsString> = vec![
-            "calibrate".into(),
-            "--output".into(),
-            output.as_os_str().to_owned(),
-            "--chunk-us".into(),
-            chunk.as_micros().max(1).to_string().into(),
-            "--sample-mib".into(),
-            BOUNDED_SAMPLE_MIB.to_string().into(),
-            "--samples".into(),
-            BOUNDED_SAMPLES.to_string().into(),
-        ];
-        entry.extend(flags.iter().map(|flag| (*flag).into()));
-        entry
+        Self::build_calibrate_args(
+            output,
+            chunk,
+            false,
+            None,
+            Some((BOUNDED_SAMPLE_MIB, BOUNDED_SAMPLES)),
+            flags,
+        )
     }
 
     /// The host measured by `program`'s calibration step with bounded copies
@@ -1452,23 +1441,16 @@ mod tests {
         }
     }
 
-    /// The calibration a previous image of the earlier format copied by, which crosses the
-    /// daemon's exec in the server's state, is read by this image: it states no platform, pool or
-    /// row rate, and holds together.
+    /// A calibration JSON missing current-format fields (`platform`, `pools`, `rows`) is rejected
+    /// explicitly rather than silently filled with empty defaults.
     #[test]
-    fn a_running_calibration_of_the_earlier_format_crosses_the_exec() {
-        let mut earlier = serde_json::to_value(calibration()).unwrap();
-        let fields = earlier.as_object_mut().unwrap();
-        for added in ["platform", "pools", "rows"] {
-            fields.remove(added);
+    fn a_calibration_missing_required_fields_is_rejected() {
+        let mut incomplete = serde_json::to_value(calibration()).unwrap();
+        let fields = incomplete.as_object_mut().unwrap();
+        for required in ["platform", "pools", "rows"] {
+            fields.remove(required);
         }
-        fields.insert("format".into(), 3.into());
-        let running: Calibration = serde_json::from_value(earlier).unwrap();
-        assert_eq!(
-            (running.platform, running.pools, running.rows),
-            (None, vec![], vec![])
-        );
-        assert_eq!(running.links, calibration().links);
+        assert!(serde_json::from_value::<Calibration>(incomplete).is_err());
     }
 
     /// A calibration that timed NIXL READs into an end states their rates for copy manifests

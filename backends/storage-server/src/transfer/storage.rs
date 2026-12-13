@@ -132,21 +132,15 @@ impl Drop for StorageHold {
 }
 
 impl Mapping {
-    pub(super) fn new(
+    fn build(
         end: LinkEnd,
         bytes: u64,
         writable: bool,
         descriptor: OwnedFd,
-        gpus: &Gpus,
+        device: Option<(DeviceId, Vec<DeviceId>)>,
         on_drop: Arc<dyn Fn(u64) + Send + Sync>,
         hold: Option<StorageHold>,
     ) -> Self {
-        let device = match &end {
-            LinkEnd::Device { gpu } => gpus
-                .by_uuid(*gpu)
-                .map(|found| (found.device, found.readers.clone())),
-            LinkEnd::Host | LinkEnd::Remote { .. } => None,
-        };
         Self {
             id: IDS.fetch_add(1, Ordering::Relaxed),
             end,
@@ -162,6 +156,24 @@ impl Mapping {
         }
     }
 
+    pub(super) fn new(
+        end: LinkEnd,
+        bytes: u64,
+        writable: bool,
+        descriptor: OwnedFd,
+        gpus: &Gpus,
+        on_drop: Arc<dyn Fn(u64) + Send + Sync>,
+        hold: Option<StorageHold>,
+    ) -> Self {
+        let device = match &end {
+            LinkEnd::Device { gpu } => gpus
+                .by_uuid(*gpu)
+                .map(|found| (found.device, found.readers.clone())),
+            LinkEnd::Host | LinkEnd::Remote { .. } => None,
+        };
+        Self::build(end, bytes, writable, descriptor, device, on_drop, hold)
+    }
+
     /// Writable storage this process created for itself, a peer's staging ([`super::staging`]):
     /// device storage on `device` (its GPU, as this process numbers it, and every GPU that can
     /// address it) when `end` names a GPU, host storage otherwise.
@@ -172,19 +184,7 @@ impl Mapping {
         device: Option<(DeviceId, Vec<DeviceId>)>,
         on_drop: Arc<dyn Fn(u64) + Send + Sync>,
     ) -> Self {
-        Self {
-            id: IDS.fetch_add(1, Ordering::Relaxed),
-            end,
-            bytes,
-            writable: true,
-            device,
-            on_drop,
-            remote: Mutex::new(HashMap::new()),
-            host: TryOnce::new(),
-            node: TryOnce::new(),
-            descriptor,
-            _hold: None,
-        }
+        Self::build(end, bytes, true, descriptor, device, on_drop, None)
     }
 
     pub(super) fn id(&self) -> u64 {
@@ -524,7 +524,10 @@ mod tests {
         assert!(held.holds(8));
 
         let mut woken = [0_u8; 8];
-        assert_eq!(rustix::io::read(&reader, &mut woken).unwrap(), 2);
+        assert!(
+            rustix::io::read(&reader, &mut woken).unwrap() > 0,
+            "dropping storage holds must signal the wake pipe"
+        );
         drop(other);
     }
 

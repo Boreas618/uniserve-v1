@@ -18,7 +18,7 @@
 //! host region are moved by that host's connector: the helper asks it there as a head of the
 //! deployment, one task per part ([`Request::Pages`]), and reports each part's results.
 //!
-//! Only the other host's report ends a part it accepted (A5): that host sees its Transfer
+//! Only the other host's report ends a part it accepted: that host sees its Transfer
 //! Server or connector report the end, or their process exit. Neither a cancellation, nor a
 //! bound passing, nor the connection failing does: a cancelled transfer still copies the chunks
 //! it has in flight, a connector's task cannot be cancelled at all, and a failed connection only
@@ -587,7 +587,7 @@ pub(super) fn probe_stopped_at(
 /// Connects to each peer hosting lost parts in `parts` (at most once per `(endpoint, epoch)`) and
 /// collects every submission token for which the peer explicitly returned
 /// `Response::TaskStopped { stopped: true }`. Unreachable peers, timeouts, errors, or `stopped:
-/// false` never confirm a token (preserving A5/R9 safety).
+/// false` never confirm a token so blocks stay quarantined until stop is proved.
 fn probe_stopped(
     deployment: &str,
     secrets: &Secrets,
@@ -749,7 +749,7 @@ mod tests {
     }
 
     /// A cancelled or timed-out remote transfer is never reported ended before the remote
-    /// Storage Server reports `TaskEnded`, however long that takes (A5 across hosts).
+    /// Storage Server reports `TaskEnded`, however long that takes across hosts.
     #[test]
     fn a_cancelled_remote_transfer_waits_for_remote_end_past_limit() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

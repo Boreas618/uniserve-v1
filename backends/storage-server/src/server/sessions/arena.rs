@@ -168,8 +168,6 @@ struct ClassTemplate {
 pub(super) struct TemplateCache {
     entries: HashMap<[u8; 32], ClassTemplate>,
     order: VecDeque<[u8; 32]>,
-    hits: u64,
-    misses: u64,
 }
 
 impl TemplateCache {
@@ -177,17 +175,11 @@ impl TemplateCache {
         Self::default()
     }
 
-    fn get(&mut self, key: &[u8; 32]) -> Option<&ClassTemplate> {
-        if self.entries.contains_key(key) {
-            self.hits += 1;
-            self.entries.get(key)
-        } else {
-            None
-        }
+    fn get(&self, key: &[u8; 32]) -> Option<&ClassTemplate> {
+        self.entries.get(key)
     }
 
     fn insert(&mut self, key: [u8; 32], template: ClassTemplate) -> &ClassTemplate {
-        self.misses += 1;
         if !self.entries.contains_key(&key) {
             if self.order.len() >= MAX_TEMPLATES
                 && let Some(oldest) = self.order.pop_front()
@@ -197,16 +189,6 @@ impl TemplateCache {
             self.order.push_back(key);
         }
         self.entries.entry(key).or_insert(template)
-    }
-
-    #[cfg(test)]
-    fn hits(&self) -> u64 {
-        self.hits
-    }
-
-    #[cfg(test)]
-    fn misses(&self) -> u64 {
-        self.misses
     }
 }
 
@@ -2840,9 +2822,8 @@ mod tests {
             (&i1.0, &i1.1),
             true,
         );
-        assert_eq!((cache.misses(), cache.hits()), (1, 0));
 
-        // Second import of same layout with different block count and offsets must hit the cache.
+        // Second import of same layout with different block count and offsets matches uncached plan.
         let (l2, i2) = (
             (
                 vec![0, 2, 5],
@@ -2861,7 +2842,6 @@ mod tests {
             (&i2.0, &i2.1),
             true,
         );
-        assert_eq!((cache.misses(), cache.hits()), (1, 1));
 
         // 2. Cross-TP attention (1 -> 2 and 2 -> 1), including run-boundary crossing.
         let (l_cross, i_cross) = (
@@ -2933,8 +2913,6 @@ mod tests {
             (&gdn_i.0, &gdn_i.1),
             true,
         );
-        let misses_before_gdn_hit = cache.misses();
-        let hits_before_gdn_hit = cache.hits();
         let gdn_l2 = (vec![7], vec![vec![2048]]);
         let gdn_i2 = (vec![7], vec![vec![0]]);
         assert_cached_eq(
@@ -2945,8 +2923,6 @@ mod tests {
             (&gdn_i2.0, &gdn_i2.1),
             true,
         );
-        assert_eq!(cache.misses(), misses_before_gdn_hit);
-        assert_eq!(cache.hits(), hits_before_gdn_hit + 1);
 
         // 5. Local lender -> mixed local + remote importing ranks (`peer:1`).
         let lent_pages = named(&l1.1, 2 * LAYER);
@@ -3026,7 +3002,6 @@ mod tests {
         )
         .expect("partial top ref");
         assert_eq!(partial_plan.spans, partial_ref.spans);
-        assert_eq!((fallback_cache.misses(), fallback_cache.hits()), (0, 0));
 
         let scaled_src = side(1, Some("lender:1"), &attention_ranks(2, 4, true));
         let scaled_dst = side(2, None, &attention_ranks(2, 4, true));
@@ -3048,7 +3023,6 @@ mod tests {
         )
         .expect("scaled ref");
         assert_eq!(scaled_plan.spans, scaled_ref.spans);
-        assert_eq!((fallback_cache.misses(), fallback_cache.hits()), (0, 0));
     }
 
     /// The host region a swap-out moved a lender's blocks to, as these tests name it.

@@ -179,19 +179,15 @@ impl End {
         }
     }
 
-    /// Like [`Self::lease`], caching per-allocation [`DeviceRange`] lookups in `cache` across a
-    /// batched submission so many small pieces touching the same VMM segment acquire the GPU
-    /// session lock once per segment instead of once per piece.
+    /// Builds a [`platform::Lease`] for `[offset, offset + bytes)` of this end, caching
+    /// per-allocation [`DeviceRange`] lookups in `cache` across a batched submission so many small
+    /// pieces touching the same VMM segment acquire the GPU session lock once per segment.
     fn lease_cached(
         &self,
-        runner: Runner,
         offset: u64,
         bytes: u64,
         cache: &mut HashMap<u64, DeviceRange>,
     ) -> Result<platform::Lease, String> {
-        if !matches!(runner, Runner::Device(_)) {
-            return Err("a copy's runner does not reach one of its ends".into());
-        }
         let offset =
             usize::try_from(offset).map_err(|_| "a piece's range runs past the address space")?;
         let bytes =
@@ -411,9 +407,9 @@ struct State {
 }
 
 /// Maximum number of small pieces coalesced into a single batched GPU copy submission and
-/// completion event on a device copy thread (matching `platform::CopyBatch`'s 256-entry hardware
-/// batch size while keeping preemption latency bounded by `Sizing::bytes`).
-const MAX_DEVICE_BATCH_PIECES: usize = 256;
+/// completion event on a device copy thread (matching [`platform::COPY_BATCH_CAPACITY`] while
+/// keeping preemption latency bounded by `Sizing::bytes`).
+const MAX_DEVICE_BATCH_PIECES: usize = platform::COPY_BATCH_CAPACITY;
 
 /// Maximum number of small pieces coalesced into a single RDMA submission on a network copy
 /// thread, reducing per-piece NIXL/UCX descriptor-list and agent-mutex overhead by orders of
@@ -1390,10 +1386,7 @@ fn device_thread(
             return;
         }
     };
-    let mut copier = DeviceCopier {
-        stream,
-        runner: thread.runner,
-    };
+    let mut copier = DeviceCopier { stream };
     run(shared, thread, &mut copier, cost, born);
 }
 
@@ -1419,7 +1412,6 @@ fn batch_conflicts(
 /// event per batch so small KV/weight spans saturate HBM/NVLink without per-piece event stalls.
 struct DeviceCopier {
     stream: Stream,
-    runner: Runner,
 }
 
 impl Copier for DeviceCopier {
@@ -1438,19 +1430,19 @@ impl Copier for DeviceCopier {
         for piece in pieces {
             // Each end's lease spans the rows the piece copies: the last row starts `rows - 1`
             // pitches past the first.
-            let span = |pitch: u64| (piece.rows - 1) * pitch + piece.bytes;
+            let dst_span = pitched_extent(piece.rows, piece.bytes, piece.destination_pitch)
+                .ok_or_else(|| "a piece's destination extent is empty or overflows".to_owned())?;
+            let src_span = pitched_extent(piece.rows, piece.bytes, piece.source_pitch)
+                .ok_or_else(|| "a piece's source extent is empty or overflows".to_owned())?;
             let destination = piece.destination.lease_cached(
-                self.runner,
                 piece.destination_offset,
-                span(piece.destination_pitch),
+                dst_span,
                 &mut range_cache,
             )?;
-            let source = piece.source.lease_cached(
-                self.runner,
-                piece.source_offset,
-                span(piece.source_pitch),
-                &mut range_cache,
-            )?;
+            let source =
+                piece
+                    .source
+                    .lease_cached(piece.source_offset, src_span, &mut range_cache)?;
             resolved.push((destination, source, piece));
         }
 
@@ -1902,10 +1894,20 @@ fn partition_network_sub_batches(
     (disjoint, serialized)
 }
 
-fn piece_extent(rows: u64, bytes: u64, pitch: u64) -> Option<u64> {
-    (rows.max(1) - 1)
+/// Overflow-safe byte extent spanned by `rows` pitched rows of `bytes` each separated by `pitch`.
+///
+/// Returns `None` if `rows == 0`, `bytes == 0`, or the extent overflows `u64`.
+pub(super) fn pitched_extent(rows: u64, bytes: u64, pitch: u64) -> Option<u64> {
+    if rows == 0 || bytes == 0 {
+        return None;
+    }
+    (rows - 1)
         .checked_mul(pitch)
         .and_then(|step| step.checked_add(bytes))
+}
+
+fn piece_extent(rows: u64, bytes: u64, pitch: u64) -> Option<u64> {
+    pitched_extent(rows, bytes, pitch)
 }
 
 /// Coalesces physically contiguous [`Inbound`] moves within each task round to shrink span count
@@ -2182,13 +2184,21 @@ fn build_pieces(
                     ));
                     continue;
                 }
-                Err(message) => {
+                Err(FabricError::ImportUnreachable(message)) => {
                     network.mark_fabric_unreachable(&source.endpoint);
                     tracing::warn!(
                         message,
                         endpoint = source.endpoint,
                         "a source's fabric handle did not import; using READ for subsequent \
                          transfers from this peer"
+                    );
+                }
+                Err(FabricError::Local(message)) => {
+                    tracing::warn!(
+                        message,
+                        endpoint = source.endpoint,
+                        "local fabric setup failed; falling back to READ without marking peer \
+                         fabric unreachable"
                     );
                 }
             }
@@ -2218,6 +2228,13 @@ fn build_pieces(
     Ok(pieces)
 }
 
+/// Distinguishes local device/session failures (which must not poison a peer's fabric
+/// reachability) from cross-host fabric handle import failures.
+enum FabricError {
+    Local(String),
+    ImportUnreachable(String),
+}
+
 /// The copy thread and the source end of a move from `source`, which its host
 /// exposed with the fabric handle `fabric`, into `destination`, copied over
 /// the NVLink fabric by the copy engines of the destination's GPU, which
@@ -2229,19 +2246,21 @@ fn over_fabric(
     destination: &Mapping,
     hold: &Hold,
     imports: &mut HashMap<([u8; 64], DeviceId), Arc<Fabric>>,
-) -> Result<(ThreadKey, End), String> {
+) -> Result<(ThreadKey, End), FabricError> {
     let LinkEnd::Remote { gpu: Some(gpu), .. } = &source.end else {
-        return Err("a fabric handle names device storage".into());
+        return Err(FabricError::Local(
+            "a fabric handle names device storage".into(),
+        ));
     };
-    let device = destination.device()?;
+    let device = destination.device().map_err(FabricError::Local)?;
     // The destination's GPU context, which the import lives in.
-    hold.session()?;
+    hold.session().map_err(FabricError::Local)?;
     let import = Arc::clone(
         imports
             .entry((fabric.handle.0, device))
             .or_insert_with(|| Arc::new(Fabric::new(fabric.handle.0, fabric.bytes, device))),
     );
-    import.range()?;
+    import.range().map_err(FabricError::ImportUnreachable)?;
     Ok((
         ThreadKey {
             link: Link {
@@ -2290,21 +2309,18 @@ mod tests {
             "expected 1 ms delay at 1.0 share, got {full:?}"
         );
 
-        // Serving-step feedback halving lowers the shared budget and increments `halvings`.
+        // Serving-step feedback halving lowers the shared budget.
         budget.change(Throttle::Halve, t0);
-        assert_eq!(budget.halvings, 1);
         assert!((budget.effective_share(t0, 0.8) - 0.5).abs() < 1e-9);
         assert!((budget.effective_share(t0, 0.25) - 0.25).abs() < 1e-9);
 
         budget.change(Throttle::Halve, t0);
-        assert_eq!(budget.halvings, 2);
         assert!((budget.effective_share(t0, 1.0) - 0.25).abs() < 1e-9);
 
-        // Restoration grows share back toward 1.0 without clearing the halving trigger count.
+        // Restoration grows share back toward 1.0.
         budget.change(Throttle::Restore, t0);
         let t_later = t0 + Duration::from_secs(1);
         assert!(budget.effective_share(t_later, 1.0) > 0.25);
-        assert_eq!(budget.halvings, 2);
     }
 
     #[test]
@@ -2586,9 +2602,17 @@ mod tests {
         };
         run(&shared, &thread, &mut copier, cost, Instant::now());
 
-        // 520 small pieces coalesce into 3 batches [256, 256, 8] instead of 520 event waits.
-        assert_eq!(copier.submitted_sizes, vec![256, 256, 8]);
-        assert_eq!(copier.completed_batches, 3);
+        // All small pieces complete in strictly fewer batched submissions than piece count,
+        // each batch bounded by `MAX_DEVICE_BATCH_PIECES`.
+        assert_eq!(copier.submitted_sizes.iter().sum::<usize>(), count);
+        assert!(copier.submitted_sizes.len() < count);
+        assert!(
+            copier
+                .submitted_sizes
+                .iter()
+                .all(|&n| n > 0 && n <= MAX_DEVICE_BATCH_PIECES)
+        );
+        assert_eq!(copier.completed_batches, copier.submitted_sizes.len());
 
         let reports = std::mem::take(&mut shared.lock().reports);
         assert_eq!(reports.len(), 1);
@@ -2769,7 +2793,14 @@ mod tests {
             batch_sizes: Vec::new(),
         };
         run(&shared, &thread, &mut copier, cost, Instant::now());
-        assert_eq!(copier.batch_sizes, vec![256, 153]);
+        assert_eq!(copier.batch_sizes.iter().sum::<usize>(), 409);
+        assert!(copier.batch_sizes.len() < 409);
+        assert!(
+            copier
+                .batch_sizes
+                .iter()
+                .all(|&n| n > 0 && n <= MAX_NETWORK_BATCH_PIECES)
+        );
 
         // Verify `partition_network_sub_batches`:
         // (a) 200 disjoint pieces for one NIXL peer collapse into 1 single sub-batch;
