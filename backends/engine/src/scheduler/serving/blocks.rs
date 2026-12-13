@@ -1108,7 +1108,7 @@ impl Scheduler {
                 if let Some(group_idx) = reclaim.group() {
                     self.blocks.evicts.record_group(key, group_idx);
                 }
-                self.tier.behind_stores.push(key);
+                self.tier.behind_stores.insert(key);
                 return true;
             }
             if let Some(group_idx) = reclaim.group() {
