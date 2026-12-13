@@ -69,6 +69,7 @@ pub(super) proof fn lemma_answered_publish_done(
         question_below(post.question, post.next_id),
         is_idle(post.question) ==> post.pending.len() == 0 && post.pending_publishes.len() == 0,
         forall|k: int| s1.outputs.len() <= k < post.outputs.len() ==> emitted_one(pre, post, Input::Answered(ans), #[trigger] post.outputs[k]),
+        spec_publish_backpressure(pre, post, Input::Answered(ans)),
     ensures
         spec_inv(post),
         spec_take(pre, post, Input::Answered(ans)),
@@ -937,8 +938,9 @@ impl Arenas {
         }
     }
 
-    /// Emits fixity, unstarted deallocations, unpublished demands, refusals, and the next queued
-    /// question after `answered_publish` has started every eligible move flight.
+    /// Emits fixity, unstarted deallocations, unpublished demands, refusals, drains any queued
+    /// `pending_publishes` whose demands all target arenas just refused by `ans`, and opens the
+    /// next eligible queued question after `answered_publish` has started every eligible move.
     #[verifier::spinoff_prover]
     pub(super) fn finish_answered_publish(
         &mut self,
@@ -946,6 +948,7 @@ impl Arenas {
         move_fixed: Vec<Page>,
         candidates_dealloc: Vec<Page>,
         unplaced: Vec<(BlockId, Demand)>,
+        refused_arenas: Vec<u32>,
         refused: u64,
     )
         requires
@@ -964,6 +967,9 @@ impl Arenas {
             forall|k: int|
                 0 <= k < ctx.1.len() && k < ctx.0.offsets@.len()
                     && breaks(ctx.2, #[trigger] ctx.1[k], ctx.0.offsets@[k]) ==> refused > 0,
+            forall|k: int|
+                0 <= k < ctx.1.len() && (k >= ctx.0.offsets@.len() || ctx.0.offsets@[k] is None)
+                    ==> refused_arenas@.contains((#[trigger] ctx.1[k]).1.arena),
         ensures
             final(self).arenas@ == old(self).arenas@,
             final(self).wf(),
@@ -993,6 +999,8 @@ impl Arenas {
         let had_unstarted = candidates_dealloc.len() > 0;
         self.emit_publish_outputs(move_fixed, dealloc_pages, unplaced, refused);
         let ghost s1 = self.view();
+        self.drain_refused_pending_publishes(&refused_arenas);
+        let ghost s2 = self.view();
         if had_unstarted && self.pending.len() > 0 {
             // A publish demand whose source moved during compaction could not start: drain the
             // refreshed publish right behind it before a retrying `Step` triggers another move.
@@ -1004,12 +1012,199 @@ impl Arenas {
             let post = self.view();
             let input = Input::Answered(ans);
             assert forall|k: int| s1.outputs.len() <= k < post.outputs.len() implies emitted_one(pre, post, input, #[trigger] post.outputs[k]) by {
-                if post.next_id != u64::MAX {
-                    assert(k == s1.outputs.len());
+                if k < s2.outputs.len() {
+                    assert(post.outputs[k] == s2.outputs[k]);
+                    assert(s2.outputs[k] is Unpublished);
+                } else if post.next_id != u64::MAX {
+                    assert(k == s2.outputs.len());
                     assert(post.outputs[k] == post.outputs.last());
                 }
             };
+            lemma_backpressure_after_drain(pre, s2, post, ans, demands, refused_arenas@);
             lemma_answered_publish_done(pre, c, s1, post, ans, demands, refused);
+        }
+    }
+
+    /// Drains every queued batch in `self.pending_publishes` whose demands all target arenas in
+    /// `refused_arenas`, emitting each drained batch in FIFO order as `Output::Unpublished` and
+    /// keeping `self.publish_demand_counts` synchronized with the surviving queue.
+    #[verifier::spinoff_prover]
+    pub(super) fn drain_refused_pending_publishes(&mut self, refused_arenas: &Vec<u32>)
+        requires
+            old(self).outputs.wf(),
+            old(self).pending.wf(),
+            old(self).pending_publishes.wf(),
+            old(self).names.wf(),
+            old(self).publish_demand_counts.wf(),
+            !is_publish_question(old(self).question),
+            spec_publish_index_wf(
+                old(self).question,
+                old(self).pending_publishes.view(),
+                old(self).publish_demand_counts.map_view(),
+            ),
+        ensures
+            final(self).arenas@ == old(self).arenas@,
+            final(self).outputs.wf(),
+            final(self).pending.wf(),
+            final(self).pending_publishes.wf(),
+            final(self).names == old(self).names,
+            final(self).page_pins == old(self).page_pins,
+            final(self).late == old(self).late,
+            final(self).late_retired == old(self).late_retired,
+            final(self).flights == old(self).flights,
+            final(self).all_flight_pages == old(self).all_flight_pages,
+            final(self).external_flight_pages == old(self).external_flight_pages,
+            final(self).publish_demand_counts.wf(),
+            spec_publish_index_wf(
+                final(self).question,
+                final(self).pending_publishes.view(),
+                final(self).publish_demand_counts.map_view(),
+            ),
+            final(self).view() == (ArenasView {
+                pending_publishes: final(self).view().pending_publishes,
+                outputs: final(self).view().outputs,
+                ..old(self).view()
+            }),
+            super::seq_extends(old(self).view().outputs, final(self).view().outputs),
+            forall|k: int|
+                old(self).view().outputs.len() <= k < final(self).view().outputs.len()
+                    ==> (#[trigger] final(self).view().outputs[k]) is Unpublished,
+            forall|p: int|
+                0 <= p < final(self).view().pending_publishes.len()
+                    ==> !spec_batch_all_in_arenas((#[trigger] final(self).view().pending_publishes[p])@, refused_arenas@),
+    {
+        if refused_arenas.len() == 0 {
+            proof {
+                assert forall|p: int|
+                    0 <= p < self.view().pending_publishes.len()
+                        implies !spec_batch_all_in_arenas((#[trigger] self.view().pending_publishes[p])@, refused_arenas@) by {
+                    let b = self.view().pending_publishes[p]@;
+                    if b.len() > 0 {
+                        assert(!refused_arenas@.contains(b[0].1.arena));
+                    }
+                };
+            }
+            return;
+        }
+        if self.pending_publishes.is_empty() {
+            return;
+        }
+        let ghost pre = self.view();
+        let mut kept: FifoQueue<Vec<(BlockId, Demand)>> = FifoQueue::new();
+        while !self.pending_publishes.is_empty()
+            invariant
+                self.arenas@ == old(self).arenas@,
+                self.outputs.wf(),
+                self.pending.wf(),
+                self.pending_publishes.wf(),
+                kept.wf(),
+                self.names == old(self).names,
+                self.page_pins == old(self).page_pins,
+                self.late == old(self).late,
+                self.late_retired == old(self).late_retired,
+                self.flights == old(self).flights,
+                self.all_flight_pages == old(self).all_flight_pages,
+                self.external_flight_pages == old(self).external_flight_pages,
+                self.view() == (ArenasView {
+                    pending_publishes: self.view().pending_publishes,
+                    outputs: self.view().outputs,
+                    ..pre
+                }),
+                super::seq_extends(pre.outputs, self.view().outputs),
+                forall|k: int|
+                    pre.outputs.len() <= k < self.view().outputs.len()
+                        ==> (#[trigger] self.view().outputs[k]) is Unpublished,
+                forall|p: int|
+                    0 <= p < kept.view().len()
+                        ==> !spec_batch_all_in_arenas((#[trigger] kept.view()[p])@, refused_arenas@),
+            decreases self.pending_publishes.view().len(),
+        {
+            let batch = match self.pending_publishes.pop_front() {
+                Some(b) => b,
+                None => break,
+            };
+            if batch_all_in_arenas(&batch, refused_arenas) {
+                let ghost before = self.view().outputs;
+                self.outputs.push_back(Output::Unpublished(Unpublished { demands: batch }));
+                proof {
+                    let after = self.view().outputs;
+                    assert(before =~= after.subrange(0, before.len() as int));
+                    assert(pre.outputs =~= after.subrange(0, pre.outputs.len() as int));
+                }
+            } else {
+                let ghost before_kept = kept.view();
+                kept.push_back(batch);
+                proof {
+                    assert forall|p: int| 0 <= p < kept.view().len()
+                        implies !spec_batch_all_in_arenas((#[trigger] kept.view()[p])@, refused_arenas@) by {
+                        if p < before_kept.len() {
+                            assert(kept.view()[p] == before_kept[p]);
+                        }
+                    };
+                }
+            }
+        }
+        self.pending_publishes = kept;
+        let mut counts: DenseMap<(u32, u64, u64), u64> = DenseMap::new();
+        proof {
+            reveal(spec_publish_index_wf);
+            assert(self.pending_publishes.view().subrange(0, 0) =~= Seq::<Vec<(BlockId, Demand)>>::empty());
+            assert forall|k: (u32, u64, u64)| {
+                let c = spec_question_page_count(self.question, k)
+                    + spec_batches_page_count(self.pending_publishes.view().subrange(0, 0), k);
+                &&& (c > 0 ==> #[trigger] counts.map_view().dom().contains(k))
+                &&& (counts.map_view().dom().contains(k) ==> counts.map_view()[k] > 0)
+                &&& (counts.map_view().dom().contains(k) && counts.map_view()[k] < u64::MAX ==> counts.map_view()[k] as nat == c)
+                &&& (!counts.map_view().dom().contains(k) ==> c == 0)
+            } by {
+                assert(spec_question_page_count(self.question, k) == 0);
+                assert(spec_batches_page_count(self.pending_publishes.view().subrange(0, 0), k) == 0);
+            };
+        }
+        let pp_len = self.pending_publishes.len();
+        let mut ppi: usize = 0;
+        while ppi < pp_len
+            invariant
+                0 <= ppi <= pp_len,
+                pp_len == self.pending_publishes.view().len(),
+                self.pending_publishes.wf(),
+                counts.wf(),
+                spec_publish_index_wf(
+                    self.question,
+                    self.pending_publishes.view().subrange(0, ppi as int),
+                    counts.map_view(),
+                ),
+            decreases pp_len - ppi,
+        {
+            if let Some(batch) = self.pending_publishes.get(ppi) {
+                let ghost prefix = self.pending_publishes.view().subrange(0, ppi as int);
+                index_demands_into(
+                    &mut counts,
+                    batch,
+                    Ghost(self.question),
+                    Ghost(prefix),
+                );
+                proof {
+                    reveal(spec_publish_index_wf);
+                    let next_prefix = self.pending_publishes.view().subrange(0, ppi as int + 1);
+                    assert(next_prefix =~= prefix.push(*batch));
+                    assert forall|k: (u32, u64, u64)| {
+                        let c = spec_question_page_count(self.question, k)
+                            + spec_batches_page_count(next_prefix, k);
+                        &&& (c > 0 ==> #[trigger] counts.map_view().dom().contains(k))
+                        &&& (counts.map_view().dom().contains(k) ==> counts.map_view()[k] > 0)
+                        &&& (counts.map_view().dom().contains(k) && counts.map_view()[k] < u64::MAX ==> counts.map_view()[k] as nat == c)
+                        &&& (!counts.map_view().dom().contains(k) ==> c == 0)
+                    } by {
+                        lemma_batches_page_count_push(prefix, *batch, k);
+                    };
+                }
+            }
+            ppi = ppi + 1;
+        }
+        self.publish_demand_counts = counts;
+        proof {
+            assert(self.pending_publishes.view().subrange(0, pp_len as int) =~= self.pending_publishes.view());
         }
     }
 
@@ -1079,6 +1274,7 @@ impl Arenas {
         let mut move_fixed: Vec<Page> = Vec::new();
         let mut candidates_dealloc: Vec<Page> = Vec::new();
         let mut unplaced: Vec<(BlockId, Demand)> = Vec::new();
+        let mut refused_arenas: Vec<u32> = Vec::new();
         let mut i: usize = 0;
         while i < demands.len()
             invariant
@@ -1093,6 +1289,8 @@ impl Arenas {
                 forall|j: int| 0 <= j < move_fixed@.len() ==> stated_fixity(self.view(), #[trigger] move_fixed@[j], true),
                 forall|k: int| 0 <= k < i && k < ans.offsets@.len()
                     && breaks(pre, #[trigger] demands@[k], ans.offsets@[k]) ==> refused > 0,
+                forall|k: int| 0 <= k < i && (k >= ans.offsets@.len() || ans.offsets@[k] is None)
+                    ==> refused_arenas@.contains((#[trigger] demands@[k]).1.arena),
             decreases demands@.len() - i,
         {
             let d = demands[i];
@@ -1100,6 +1298,7 @@ impl Arenas {
             match opt_o {
                 None => {
                     unplaced.push(d);
+                    push_unique_arena(&mut refused_arenas, d.1.arena);
                 },
                 Some(o) => {
                     let ghost c0 = self.view();
@@ -1176,6 +1375,7 @@ impl Arenas {
             move_fixed,
             candidates_dealloc,
             unplaced,
+            refused_arenas,
             refused,
         );
     }
@@ -1460,6 +1660,201 @@ proof fn lemma_demands_cleared_other(orig: Seq<(BlockId, Demand)>, cleared: Seq<
             assert(cleared.drop_last()[m] == cleared[m]);
         };
         lemma_demands_cleared_other(orig.drop_last(), cleared.drop_last(), page, other);
+    }
+}
+
+/// Shared backpressure proof: once `drain_refused_pending_publishes` has stripped every batch in
+/// `mid.pending_publishes` whose demands all target `refused_arenas` (a superset of all arenas
+/// refused by `(pre, Input::Answered(ans))`), any `finish_question*` transition into `post`
+/// preserves [`spec_publish_backpressure`].
+#[verifier::spinoff_prover]
+pub(super) proof fn lemma_backpressure_after_drain(
+    pre: ArenasView,
+    mid: ArenasView,
+    post: ArenasView,
+    ans: Answered,
+    demands: Seq<(BlockId, Demand)>,
+    refused_arenas: Seq<u32>,
+)
+    requires
+        match pre.question {
+            Question::Publish { id, demands: ds } | Question::Allocate { id, demands: ds, .. } => {
+                id == ans.spec_id() && ds@ == demands
+            },
+            _ => false,
+        },
+        forall|k: int|
+            0 <= k < demands.len() && (k >= ans.spec_offsets().len() || ans.spec_offsets()[k] is None)
+                ==> refused_arenas.contains((#[trigger] demands[k]).1.arena),
+        forall|p: int|
+            0 <= p < mid.pending_publishes.len()
+                ==> !spec_batch_all_in_arenas((#[trigger] mid.pending_publishes[p])@, refused_arenas),
+        match post.question {
+            Question::Publish { demands: qd, .. } => {
+                mid.pending_publishes.len() > 0 && qd@ == mid.pending_publishes[0]@
+            },
+            _ => true,
+        },
+        post.pending_publishes == mid.pending_publishes
+            || (mid.pending_publishes.len() > 0
+                && post.pending_publishes == mid.pending_publishes.subrange(1, mid.pending_publishes.len() as int))
+            || post.pending_publishes.len() == 0,
+    ensures
+        spec_publish_backpressure(pre, post, Input::Answered(ans)),
+{
+    let input = Input::Answered(ans);
+    assert forall|batch: Seq<(BlockId, Demand)>|
+        !spec_batch_all_in_arenas(batch, refused_arenas)
+            implies !spec_batch_all_refused(pre, input, batch) by {
+        if spec_batch_all_refused(pre, input, batch) {
+            assert forall|j: int| 0 <= j < batch.len()
+                implies refused_arenas.contains((#[trigger] batch[j]).1.arena) by {
+                assert(spec_arena_refused(pre, input, batch[j].1.arena));
+                let idx = choose|idx: int|
+                    0 <= idx < demands.len()
+                        && (#[trigger] demands[idx]).1.arena == batch[j].1.arena
+                        && (idx >= ans.spec_offsets().len() || ans.spec_offsets()[idx] is None);
+                assert(refused_arenas.contains(demands[idx].1.arena));
+            };
+            assert(spec_batch_all_in_arenas(batch, refused_arenas));
+        }
+    };
+    match post.question {
+        Question::Publish { demands: qd, .. } => {
+            assert(!spec_batch_all_in_arenas(mid.pending_publishes[0]@, refused_arenas));
+            assert(!spec_batch_all_refused(pre, input, qd@));
+        },
+        _ => {},
+    }
+    assert forall|p: int| 0 <= p < post.pending_publishes.len()
+        implies !spec_batch_all_refused(pre, input, (#[trigger] post.pending_publishes[p])@) by {
+        if post.pending_publishes == mid.pending_publishes {
+            assert(!spec_batch_all_in_arenas(mid.pending_publishes[p]@, refused_arenas));
+        } else if mid.pending_publishes.len() > 0
+            && post.pending_publishes == mid.pending_publishes.subrange(1, mid.pending_publishes.len() as int)
+        {
+            assert(post.pending_publishes[p] == mid.pending_publishes[p + 1]);
+            assert(!spec_batch_all_in_arenas(mid.pending_publishes[p + 1]@, refused_arenas));
+        }
+    };
+}
+
+/// Whether every demand in `batch` targets an arena listed in `arenas`.
+pub open spec fn spec_batch_all_in_arenas(
+    batch: Seq<(BlockId, Demand)>,
+    arenas: Seq<u32>,
+) -> bool {
+    batch.len() > 0
+        && forall|j: int| 0 <= j < batch.len() ==> arenas.contains((#[trigger] batch[j]).1.arena)
+}
+
+/// Returns whether `arena` appears in `list`.
+fn arena_in_list(arena: u32, list: &Vec<u32>) -> (yes: bool)
+    ensures
+        yes <==> list@.contains(arena),
+{
+    let mut i: usize = 0;
+    while i < list.len()
+        invariant
+            0 <= i <= list@.len(),
+            forall|k: int| 0 <= k < i ==> list@[k] != arena,
+        decreases list@.len() - i,
+    {
+        if list[i] == arena {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+/// Inserts `arena` into `list` if not already present, preserving all existing elements.
+pub(super) fn push_unique_arena(list: &mut Vec<u32>, arena: u32)
+    ensures
+        forall|a: u32| old(list)@.contains(a) ==> final(list)@.contains(a),
+        final(list)@.contains(arena),
+{
+    if !arena_in_list(arena, list) {
+        let ghost pre = list@;
+        list.push(arena);
+        proof {
+            assert(list@[pre.len() as int] == arena);
+            assert forall|a: u32| pre.contains(a) implies list@.contains(a) by {
+                let idx = choose|idx: int| 0 <= idx < pre.len() && pre[idx] == a;
+                assert(list@[idx] == a);
+            };
+        }
+    }
+}
+
+/// Returns whether `batch` is non-empty and every demand in `batch` targets an arena in `arenas`.
+fn batch_all_in_arenas(batch: &Vec<(BlockId, Demand)>, arenas: &Vec<u32>) -> (yes: bool)
+    ensures
+        yes <==> spec_batch_all_in_arenas(batch@, arenas@),
+{
+    if batch.len() == 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < batch.len()
+        invariant
+            0 <= i <= batch@.len(),
+            forall|j: int| 0 <= j < i ==> arenas@.contains((#[trigger] batch@[j]).1.arena),
+        decreases batch@.len() - i,
+    {
+        if !arena_in_list(batch[i].1.arena, arenas) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+/// Collects every arena for which `offsets` returned `None` (or omitted the entry) for a demand
+/// in `demands`.
+pub(super) fn collect_refused_arenas(
+    demands: &Vec<(BlockId, Demand)>,
+    offsets: &Vec<Option<u64>>,
+) -> (arenas: Vec<u32>)
+    ensures
+        forall|k: int|
+            0 <= k < demands@.len() && (k >= offsets@.len() || offsets@[k] is None)
+                ==> arenas@.contains((#[trigger] demands@[k]).1.arena),
+{
+    let mut arenas: Vec<u32> = Vec::new();
+    let mut i: usize = 0;
+    while i < demands.len()
+        invariant
+            0 <= i <= demands@.len(),
+            forall|k: int|
+                0 <= k < i && (k >= offsets@.len() || offsets@[k] is None)
+                    ==> arenas@.contains((#[trigger] demands@[k]).1.arena),
+        decreases demands@.len() - i,
+    {
+        if i >= offsets.len() || offsets[i].is_none() {
+            push_unique_arena(&mut arenas, demands[i].1.arena);
+        }
+        i = i + 1;
+    }
+    arenas
+}
+
+/// Appends every demand arena in `demands` to `arenas` (deduped), preserving all existing entries.
+pub(super) fn append_demand_arenas(arenas: &mut Vec<u32>, demands: &Vec<(BlockId, Demand)>)
+    ensures
+        forall|a: u32| old(arenas)@.contains(a) ==> final(arenas)@.contains(a),
+        forall|k: int| 0 <= k < demands@.len() ==> final(arenas)@.contains((#[trigger] demands@[k]).1.arena),
+{
+    let mut i: usize = 0;
+    while i < demands.len()
+        invariant
+            0 <= i <= demands@.len(),
+            forall|a: u32| old(arenas)@.contains(a) ==> arenas@.contains(a),
+            forall|k: int| 0 <= k < i ==> arenas@.contains((#[trigger] demands@[k]).1.arena),
+        decreases demands@.len() - i,
+    {
+        push_unique_arena(arenas, demands[i].1.arena);
+        i = i + 1;
     }
 }
 
