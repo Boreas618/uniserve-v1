@@ -854,7 +854,7 @@ impl Runner for MediaRunner {
         lock(&self.cache).holds(region)
     }
 
-    fn copy(&mut self, copies: &[crate::storage::pool::BlockCopy]) -> Event<Pending, Result<()>> {
+    fn copy(&mut self, copies: &[crate::storage::pool::BlockCopy]) -> crate::runner::CopyWork {
         let mut copied = Event::empty();
         let issued = (|| -> Result<()> {
             if let Some(copy) = copies.iter().find(|copy| copy.encodings.is_some()) {
@@ -875,6 +875,6 @@ impl Runner for MediaRunner {
         })();
         let mut pending = Event::pending(issued, Vec::new(), Vec::new());
         pending.join(copied);
-        pending
+        crate::runner::CopyWork::immediate(pending)
     }
 }

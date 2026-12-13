@@ -615,6 +615,32 @@ pub struct CopyBatch {
     host: Vec<(CopyDst, Lease)>,
 }
 
+/// Sorts and merges adjacent contiguous `(destination, source)` copy pairs sharing the same
+/// backing owners, memory attributes, and permission regions.
+///
+/// Safe because [`CopyBatch`] requires all destinations in a batch to be disjoint and never read
+/// by another entry in the same batch.
+fn coalesce_copy_pairs(pairs: &[(CopyDst, Lease)]) -> Vec<(CopyDst, Lease)> {
+    if pairs.len() <= 1 {
+        return pairs.to_vec();
+    }
+    let mut sorted = pairs.to_vec();
+    sorted.sort_unstable_by_key(|(to, from)| (to.address(), from.address()));
+    let mut merged: Vec<(CopyDst, Lease)> = Vec::with_capacity(sorted.len());
+    for (to, from) in sorted {
+        if let Some((prev_to, prev_from)) = merged.last_mut()
+            && let (Some(merged_to), Some(merged_from)) =
+                (prev_to.merge_contiguous(&to), prev_from.merge_contiguous(&from))
+        {
+            *prev_to = merged_to;
+            *prev_from = merged_from;
+            continue;
+        }
+        merged.push((to, from));
+    }
+    merged
+}
+
 impl CopyBatch {
     /// An empty batch.
     pub fn new() -> Self {
@@ -668,18 +694,21 @@ impl CopyBatch {
         require_batch_stream(stream, BATCH_CALL)?;
         let _scope = stream.enter()?;
 
-        for (to, from) in &self.host {
-            trace_copy_raw(stream, to.address(), to.trace_id(), from, true)?;
-            recording.hold_erased(to.clone().into_held());
-            recording.hold(from.clone());
+        let host = coalesce_copy_pairs(&self.host);
+        for (to, from) in host {
+            trace_copy_raw(stream, to.address(), to.trace_id(), &from, true)?;
+            let dst_addr = to.address();
+            let src_addr = from.address();
+            let bytes = to.bytes() as usize;
+            recording.hold_erased(to.into_held());
+            recording.hold(from);
             // SAFETY: both ends are leased, `recording` holds them from here on, and `_scope`
             // already made `stream`'s context current above.
-            unsafe {
-                memcpy_async_in_context(to.address(), from.address(), to.bytes() as usize, stream)
-            }?;
+            unsafe { memcpy_async_in_context(dst_addr, src_addr, bytes, stream) }?;
         }
 
-        for chunk in self.device.chunks(COPY_BATCH_CAPACITY) {
+        let device = coalesce_copy_pairs(&self.device);
+        for chunk in device.chunks(COPY_BATCH_CAPACITY) {
             let destinations: Vec<u64> = chunk.iter().map(|(to, _)| to.address()).collect();
             let sources: Vec<u64> = chunk.iter().map(|(_, from)| from.address()).collect();
             let sizes: Vec<usize> = chunk.iter().map(|(to, _)| to.bytes() as usize).collect();
@@ -813,5 +842,53 @@ mod tests {
         batch.push(pitched(224 + 16)).unwrap();
         assert!(batch.push(pitched(224 + 15)).is_err());
         assert_eq!(batch.len(), 1);
+    }
+
+    /// Contiguous host and device copy entries sharing backing owners coalesce into single runs,
+    /// while non-contiguous entries remain separate.
+    #[test]
+    fn a_batch_coalesces_contiguous_host_and_device_copies() {
+        let dst_owner = Arc::new(());
+        let src_owner = Arc::new(());
+        let mk = |owner: &Arc<()>, addr: u64, bytes: usize, memory: Memory| {
+            let range = DeviceRange::new(DevicePtr::from_address(addr), bytes);
+            // SAFETY: synthetic addresses for coalescing logic only; never dereferenced.
+            unsafe {
+                match memory {
+                    Memory::Device => Lease::new(Arc::clone(owner), range),
+                    Memory::PageLocked => Lease::page_locked(Arc::clone(owner), range),
+                }
+            }
+        };
+
+        let mut batch = CopyBatch::new();
+        // Out-of-order contiguous host run [0x1000..0x3000) <- [0x8000..0xA000) plus a gap entry.
+        batch
+            .push(
+                mk(&dst_owner, 0x2000, 0x1000, Memory::PageLocked),
+                mk(&src_owner, 0x9000, 0x1000, Memory::Device),
+            )
+            .unwrap();
+        batch
+            .push(
+                mk(&dst_owner, 0x1000, 0x1000, Memory::PageLocked),
+                mk(&src_owner, 0x8000, 0x1000, Memory::Device),
+            )
+            .unwrap();
+        batch
+            .push(
+                mk(&dst_owner, 0x5000, 0x1000, Memory::PageLocked),
+                mk(&src_owner, 0xC000, 0x1000, Memory::Device),
+            )
+            .unwrap();
+
+        let coalesced = coalesce_copy_pairs(&batch.host);
+        assert_eq!(coalesced.len(), 2);
+        assert_eq!(coalesced[0].0.address(), 0x1000);
+        assert_eq!(coalesced[0].0.bytes(), 0x2000);
+        assert_eq!(coalesced[0].1.address(), 0x8000);
+        assert_eq!(coalesced[0].1.bytes(), 0x2000);
+        assert_eq!(coalesced[1].0.address(), 0x5000);
+        assert_eq!(coalesced[1].0.bytes(), 0x1000);
     }
 }

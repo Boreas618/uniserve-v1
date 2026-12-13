@@ -144,11 +144,8 @@ impl Runner for Stub {
         Ok(platform::Event::pending(output, Vec::new(), Vec::new()).wait()?)
     }
 
-    fn copy(
-        &mut self,
-        _: &[BlockCopy],
-    ) -> platform::Event<platform::Pending, crate::worker::Result<()>> {
-        platform::Event::pending(Ok(()), Vec::new(), Vec::new())
+    fn copy(&mut self, _: &[BlockCopy]) -> crate::runner::CopyWork {
+        crate::runner::CopyWork::immediate(platform::Event::pending(Ok(()), Vec::new(), Vec::new()))
     }
 
     /// The test's runner holds the device and host regions every copy of these tests names.
@@ -873,11 +870,8 @@ impl Runner for PrepareProbeRunner {
         Ok(platform::Event::pending(output, Vec::new(), Vec::new()).wait()?)
     }
 
-    fn copy(
-        &mut self,
-        _: &[BlockCopy],
-    ) -> platform::Event<platform::Pending, crate::worker::Result<()>> {
-        platform::Event::pending(Ok(()), Vec::new(), Vec::new())
+    fn copy(&mut self, _: &[BlockCopy]) -> crate::runner::CopyWork {
+        crate::runner::CopyWork::immediate(platform::Event::pending(Ok(()), Vec::new(), Vec::new()))
     }
 
     fn maps(&mut self, region: u8) -> bool {
@@ -2671,11 +2665,8 @@ impl Runner for UnionProbeRunner {
         Ok(())
     }
 
-    fn copy(
-        &mut self,
-        _: &[BlockCopy],
-    ) -> platform::Event<platform::Pending, crate::worker::Result<()>> {
-        platform::Event::pending(Ok(()), Vec::new(), Vec::new())
+    fn copy(&mut self, _: &[BlockCopy]) -> crate::runner::CopyWork {
+        crate::runner::CopyWork::immediate(platform::Event::pending(Ok(()), Vec::new(), Vec::new()))
     }
 
     fn maps(&mut self, region: u8) -> bool {

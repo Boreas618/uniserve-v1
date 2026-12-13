@@ -446,6 +446,26 @@ impl UnionMember {
     }
 }
 
+/// Off-thread host-tier copy submission run on the rank's copy lander (`worker-{rank}-copies`)
+/// so bulk D2H/H2D page copies never execute CUDA submission loops on `hlse.worker.execute`.
+pub type DeferredCopy = Box<dyn FnOnce() -> Result<Event<Pending>> + Send>;
+
+/// Pending device work and optional off-thread host-tier submission tasks returned by [`Runner::copy`].
+pub struct CopyWork {
+    pub pending: Event<Pending, Result<()>>,
+    pub deferred: Vec<DeferredCopy>,
+}
+
+impl CopyWork {
+    /// Copy work that completes entirely from `pending` with no deferred host-tier submissions.
+    pub fn immediate(pending: Event<Pending, Result<()>>) -> Self {
+        Self {
+            pending,
+            deferred: Vec::new(),
+        }
+    }
+}
+
 /// One stage a rank holds, as the worker and [`Graphs`] drive it.
 pub trait Runner: Forward {
     /// The opaque function names this runner serves, as the scheduler names them in a batch.
@@ -871,13 +891,14 @@ pub trait Runner: Forward {
 
     /// Issues `copies`, whose runs all lie in regions the runner maps ([`Runner::maps`]), on the
     /// rank's copy stream, each from its first run to its second, beside the batch the worker
-    /// runs next, whose end does not wait for them. Returns the pending work of every copy issued,
-    /// whose value states whether all of `copies` were: when one could not be issued, the worker
-    /// reports every one of `copies` failed (`Finish { ok: false }`) once whatever was issued
-    /// ended.
+    /// runs next, whose end does not wait for them. Returns the pending work of every copy issued
+    /// immediately plus any deferred host-tier submission closures to execute off the online
+    /// worker thread on the copy lander (`worker-{rank}-copies`). When any immediate or deferred
+    /// copy fails, the worker reports every one of `copies` failed (`Finish { ok: false }`) once
+    /// whatever was issued ended.
     ///
     /// The default refuses every copy: a runner that maps no region is passed none.
-    fn copy(&mut self, copies: &[BlockCopy]) -> Event<Pending, Result<()>> {
+    fn copy(&mut self, copies: &[BlockCopy]) -> CopyWork {
         let issued = match copies.first() {
             Some(copy) => Err(crate::error::Error::Unsupported(format!(
                 "this runner holds no request memory to run the copies of request {}",
@@ -885,7 +906,7 @@ pub trait Runner: Forward {
             ))),
             None => Ok(()),
         };
-        Event::pending(issued, Vec::new(), Vec::new())
+        CopyWork::immediate(Event::pending(issued, Vec::new(), Vec::new()))
     }
 
     /// Makes the live blocks of `slot` (or every active slot when `slot` is `None`) hold the

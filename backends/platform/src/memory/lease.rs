@@ -152,6 +152,35 @@ impl CopyDst {
             _owner: self.owner,
         }
     }
+
+    /// Merges two adjacent contiguous destinations `[A, B)` and `[B, C)` sharing the same backing
+    /// owner, memory kind, and [`crate::regions`] `PermissionMap` region into `[A, C)`.
+    pub(crate) fn merge_contiguous(&self, next: &Self) -> Option<Self> {
+        if !Arc::ptr_eq(&self.owner, &next.owner) || self.memory != next.memory {
+            return None;
+        }
+        let self_region = crate::regions::lookup(self.address());
+        if self_region != crate::regions::lookup(next.address()) {
+            return None;
+        }
+        let end = self.address().checked_add(self.bytes())?;
+        if end != next.address() {
+            return None;
+        }
+        let combined = self.range.bytes().checked_add(next.range.bytes())?;
+        let merged_end = self.address().checked_add(combined as u64)?;
+        if let Some((start, bytes, _)) = self_region
+            && merged_end > start.saturating_add(bytes)
+        {
+            return None;
+        }
+        Some(Self {
+            traced: self.traced.clone(),
+            owner: Arc::clone(&self.owner),
+            range: DeviceRange::new(self.range.ptr(), combined),
+            memory: self.memory,
+        })
+    }
 }
 
 impl fmt::Debug for CopyDst {

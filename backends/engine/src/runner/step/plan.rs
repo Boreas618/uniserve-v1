@@ -1872,9 +1872,9 @@ pub(crate) mod wiring {
     ///   continues from it, and issued, ahead of the forward that reads the live pages.
     /// - [`PageWork::Holds`]: the flag is set when the region is the arena's
     ///   (`KvStorage::holds`).
-    pub(crate) fn page_work(cache: Arc<Mutex<KvStorage>>, stream: Option<Stream>) -> PageWorkHook {
+    pub(crate) fn page_work(cache_arc: Arc<Mutex<KvStorage>>, stream: Option<Stream>) -> PageWorkHook {
         Box::new(move |work: PageWork<'_>| {
-            let mut cache = lock(&cache);
+            let mut cache = lock(&cache_arc);
 
             match work {
                 PageWork::Tables(tables) => {
@@ -1883,7 +1883,7 @@ pub(crate) mod wiring {
                 PageWork::Moves(moves, completion) => {
                     *completion = cache.move_pages(moves, stream.as_ref())?;
                 }
-                PageWork::Copies(copies, copied) => {
+                PageWork::Copies(copies, copied, deferred) => {
                     // The arena copies a page's bytes as its own layout holds them: a copy of another
                     // encoding is refused, and the worker reports it failed.
                     if let Some(copy) = copies.iter().find(|copy| copy.encodings.is_some()) {
@@ -1897,8 +1897,52 @@ pub(crate) mod wiring {
                         .iter()
                         .flat_map(|copy| copy.pages.iter().copied())
                         .collect();
-                    for issued in cache.copy(&pages, stream.as_ref())? {
-                        copied.join(issued);
+                    if let Some(fallback_stream) = stream.as_ref() {
+                        let (device_pages, mut host_pages) = cache.split_copy_pages(&pages)?;
+                        if !device_pages.is_empty() {
+                            for issued in cache.copy(&device_pages, Some(fallback_stream))? {
+                                copied.join(issued);
+                            }
+                        }
+                        if !host_pages.is_empty() {
+                            let cache_ref = Arc::clone(&cache_arc);
+                            let fallback = fallback_stream.clone();
+                            deferred.push(Box::new(move || {
+                                // Sort by destination/source offsets so adjacent blocks land in
+                                // the same chunk and coalesce into contiguous DMA transfers.
+                                host_pages.sort_unstable_by_key(|(from, to)| {
+                                    (from.arena, to.arena, to.offset, from.offset)
+                                });
+                                let mut all = platform::Event::empty();
+                                for chunk in host_pages.chunks(platform::COPY_BATCH_CAPACITY) {
+                                    let prepared = {
+                                        let guard = lock(&cache_ref);
+                                        guard.prepare_host_copy_chunk(chunk, &fallback)
+                                    };
+                                    let Some(prepared) = (match prepared {
+                                        Ok(prepared) => prepared,
+                                        Err(error) => {
+                                            let _ = all.wait();
+                                            return Err(error);
+                                        }
+                                    }) else {
+                                        continue;
+                                    };
+                                    match prepared.submit() {
+                                        Ok(event) => all.join(event),
+                                        Err(error) => {
+                                            let _ = all.wait();
+                                            return Err(error);
+                                        }
+                                    }
+                                }
+                                Ok(all)
+                            }));
+                        }
+                    } else {
+                        for issued in cache.copy(&pages, None)? {
+                            copied.join(issued);
+                        }
                     }
                 }
                 PageWork::BeforeReplay(batch, tables) => {

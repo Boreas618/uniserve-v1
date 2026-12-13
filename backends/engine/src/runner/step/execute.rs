@@ -1421,10 +1421,11 @@ impl Runner for ModelRunner {
         cached.get()
     }
 
-    fn copy(&mut self, copies: &[BlockCopy]) -> Event<platform::Pending, Result<()>> {
+    fn copy(&mut self, copies: &[BlockCopy]) -> crate::runner::CopyWork {
         let mut copied = Event::empty();
+        let mut deferred = Vec::new();
         let issued = match self.page_work.as_mut() {
-            Some(hook) => hook(PageWork::Copies(copies, &mut copied)),
+            Some(hook) => hook(PageWork::Copies(copies, &mut copied, &mut deferred)),
             None => match copies.iter().find(|copy| !copy.pages.is_empty()) {
                 Some(copy) => Err(Error::Unsupported(format!(
                     "the copies of request {} reach a runner that was given nothing that \
@@ -1437,7 +1438,7 @@ impl Runner for ModelRunner {
         // Whatever was issued before a refusal stays in the pending work the batch's end covers.
         let mut pending = Event::pending(issued, Vec::new(), Vec::new());
         pending.join(copied);
-        pending
+        crate::runner::CopyWork { pending, deferred }
     }
 
     fn settle_slot(&mut self, slot: Option<u32>) -> Result<Event<platform::Pending>> {
