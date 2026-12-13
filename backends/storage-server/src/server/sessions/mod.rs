@@ -102,7 +102,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::os::fd::{AsFd as _, BorrowedFd};
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -537,7 +537,7 @@ pub(crate) struct Sessions {
     /// restored part's pool number).
     next_pool: u64,
     /// Where the units of the device regions lie, carried in the pre-copy ledger snapshot.
-    places: BTreeMap<Place, placement::Rank>,
+    places: BTreeMap<Place, Arc<placement::Rank>>,
     /// Incremented whenever `places` changes, so pre-copy detects stale snapshots.
     places_version: u64,
     /// Configured transfer deadline for remote helpers.
@@ -1151,7 +1151,7 @@ impl Sessions {
     pub(in crate::server) fn places_snapshot(&self) -> Places {
         self.places
             .iter()
-            .map(|(place, rank)| (place.clone(), rank.clone()))
+            .map(|(place, rank)| (place.clone(), (**rank).clone()))
             .collect()
     }
 
@@ -1311,7 +1311,10 @@ impl Sessions {
             .thread
             .call(move |thread| thread.take_over(pools, queues))??;
         let mut sessions = Self::with(restoring.thread, settings)?;
-        sessions.places = places;
+        sessions.places = places
+            .into_iter()
+            .map(|(place, rank)| (place, Arc::new(rank)))
+            .collect();
         sessions.persistent = state;
         sessions.secrets = Secrets::of(secrets);
         sessions.next_pool = sessions
@@ -2134,7 +2137,7 @@ impl Sessions {
             layout,
             host_part: None,
         };
-        self.places.insert(place, rank);
+        self.places.insert(place, Arc::new(rank));
         self.places_version += 1;
         Ok(Handling::Response(Response::Placed, Vec::new()))
     }
@@ -2182,7 +2185,7 @@ impl Sessions {
             layout,
             host_part: None,
         };
-        self.places.insert(place, rank);
+        self.places.insert(place, Arc::new(rank));
         self.places_version += 1;
         if let Some(session) = self.persistent.engines.get_mut(&engine) {
             session.remote_parts.insert((part, endpoint.to_owned()));
@@ -2573,7 +2576,7 @@ impl Sessions {
         &mut self,
         Pending(notice): Pending,
         connector_connected: bool,
-        calibration: &CopyCosts,
+        calibration: &Arc<CopyCosts>,
         port: Option<u16>,
     ) -> Option<Dispatch> {
         let here = |left: Option<std::net::IpAddr>| {
@@ -3223,7 +3226,7 @@ impl Sessions {
         epoch: Option<u64>,
         region: &str,
         memory: &str,
-    ) -> BTreeMap<u32, &placement::Rank> {
+    ) -> BTreeMap<u32, &Arc<placement::Rank>> {
         placement::ranks(&self.places, deployment, epoch, region, memory)
     }
 
@@ -3233,7 +3236,7 @@ impl Sessions {
         deployment: &str,
         epoch: Option<u64>,
         memory: &str,
-    ) -> Vec<(String, u32, &placement::Rank)> {
+    ) -> Vec<(String, u32, &Arc<placement::Rank>)> {
         placement::memory_ranks(&self.places, deployment, epoch, memory)
     }
 

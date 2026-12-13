@@ -118,7 +118,7 @@ impl RemoteFollowState {
 pub(super) type Tasks = BTreeMap<Option<String>, Vec<(Span, Here)>>;
 
 /// The lender's ranks of each region its lent blocks lie in, by part.
-type Sources = BTreeMap<String, BTreeMap<u32, Rank>>;
+type Sources = BTreeMap<String, arena::RankMap>;
 
 /// One block of an import.
 struct ImportPage {
@@ -131,13 +131,14 @@ struct ImportPage {
     destination: Vec<NamedPage>,
 }
 
-/// Owned input of the copies into one importing region, extracted on the main loop for
-/// copy-manifest planning on the import planner's thread ([`Planner`]): the lender's ranks of
-/// every region the pages' lent blocks lie in, and the importer's ranks of the region.
+/// Owned input of the copies into one importing region, extracted on the main loop via cheap
+/// `Arc<Rank>` clones for copy-manifest planning on the import planner's thread ([`Planner`]):
+/// the lender's ranks of every region the pages' lent blocks lie in, and the importer's ranks of
+/// the region.
 pub(super) struct PlanRegion {
     to_region: String,
     from: arena::Lender,
-    to_ranks: BTreeMap<u32, Rank>,
+    to_ranks: arena::RankMap,
     pages: Vec<ImportPage>,
 }
 
@@ -146,7 +147,7 @@ pub(super) struct PlanRegion {
 pub(super) struct PlanInput {
     regions: Vec<PlanRegion>,
     transport: TransportCode,
-    calibration: CopyCosts,
+    calibration: Arc<CopyCosts>,
 }
 
 /// Worker pool that computes the copy manifests of imports ([`compute_import_tasks`]) in parallel.
@@ -250,7 +251,7 @@ impl PendingImportPlan {
 struct WaitingCalibration {
     regions: Vec<PlanRegion>,
     transport: TransportCode,
-    local_calibration: CopyCosts,
+    local_calibration: Arc<CopyCosts>,
     remote_endpoints: BTreeSet<String>,
     remaining_endpoints: BTreeSet<String>,
     error: Option<String>,
@@ -385,7 +386,7 @@ impl Sessions {
         session: Session,
         task: PoolTask,
         work: ImportWork,
-        calibration: &CopyCosts,
+        calibration: &Arc<CopyCosts>,
     ) -> Option<Dispatch> {
         let number = self.persistent.next_task;
         self.persistent.next_task += 1;
@@ -401,31 +402,33 @@ impl Sessions {
         self.in_flight.running.insert(number, running);
 
         match &lender.endpoint {
-            None => match self.import_local(&session, number, &work, calibration) {
+            None => match self.import_local(&session, number, work, calibration) {
                 Ok(()) => None,
-                Err(LocalImportError::PreCopyOwnerGone(reason)) => {
-                    // During live pre-copy (`!work.lent`), the predecessor request can finish
-                    // naturally between `Owners` listing and `Import` execution; there will be no
-                    // continuation for it at the switch, so this is a benign race rather than a
-                    // handoff error.
-                    tracing::debug!(
-                        deployment = session.0,
-                        epoch = session.1,
-                        queue = ?task.0,
-                        request = ?task.1,
-                        lender_session = work.lender.session,
-                        lender_owner = work.lender.owner.0,
-                        %reason,
-                        "a pre-copy import skipped because the live predecessor owner already ended"
-                    );
-                    self.end_pool_task(number, false);
-                    None
-                }
-                Err(LocalImportError::Refused(reason)) => {
-                    refused(&session, task, &work, &reason);
-                    self.end_pool_task(number, false);
-                    None
-                }
+                Err(boxed) => match *boxed {
+                    (work, LocalImportError::PreCopyOwnerGone(reason)) => {
+                        // During live pre-copy (`!work.lent`), the predecessor request can finish
+                        // naturally between `Owners` listing and `Import` execution; there will be
+                        // no continuation for it at the switch, so this is a benign race rather
+                        // than a handoff error.
+                        tracing::debug!(
+                            deployment = session.0,
+                            epoch = session.1,
+                            queue = ?task.0,
+                            request = ?task.1,
+                            lender_session = work.lender.session,
+                            lender_owner = work.lender.owner.0,
+                            %reason,
+                            "a pre-copy import skipped because the live predecessor owner already ended"
+                        );
+                        self.end_pool_task(number, false);
+                        None
+                    }
+                    (work, LocalImportError::Refused(reason)) => {
+                        refused(&session, task, &work, &reason);
+                        self.end_pool_task(number, false);
+                        None
+                    }
+                },
             },
             Some(endpoint) => {
                 if !work.follow && work.pages.is_empty() {
@@ -490,7 +493,7 @@ impl Sessions {
         number: u64,
         endpoint: &str,
         work: &ImportWork,
-        calibration: &CopyCosts,
+        calibration: &Arc<CopyCosts>,
     ) -> Option<Dispatch> {
         if work.pages.is_empty() {
             self.end_pool_task(number, true);
@@ -578,9 +581,9 @@ impl Sessions {
         &mut self,
         session: &Session,
         number: u64,
-        work: &ImportWork,
-        calibration: &CopyCosts,
-    ) -> std::result::Result<(), LocalImportError> {
+        work: ImportWork,
+        calibration: &Arc<CopyCosts>,
+    ) -> std::result::Result<(), Box<(ImportWork, LocalImportError)>> {
         if work.pages.is_empty() {
             self.end_pool_task(number, true);
             return Ok(());
@@ -601,12 +604,19 @@ impl Sessions {
             work.lender.owner.0,
         ));
         let source = match transferred {
-            Some(lend) => transferred_sources(&lend.regions, &pages)?,
-            None => self.lender_sources(session, work, &pages)?,
+            Some(lend) => match transferred_sources(&lend.regions, &pages) {
+                Ok(source) => source,
+                Err(error) => return Err(Box::new((work, error))),
+            },
+            None => match self.lender_sources(session, &work, &pages) {
+                Ok(source) => source,
+                Err(error) => return Err(Box::new((work, error))),
+            },
         };
-        let regions = self
-            .prepare_plan_regions(session, work, &source, pages)
-            .map_err(LocalImportError::Refused)?;
+        let regions = match self.prepare_plan_regions(session, &work, &source, pages) {
+            Ok(regions) => regions,
+            Err(reason) => return Err(Box::new((work, LocalImportError::Refused(reason)))),
+        };
         let priority = if work.follow {
             Priority::Warming
         } else {
@@ -625,18 +635,23 @@ impl Sessions {
             let lender_head = self.session_head_client(&session.0, work.lender.session);
             dst_head.zip(lender_head)
         };
-        let task = self
+        let Some(task) = self
             .in_flight
             .running
             .get(&number)
             .map(|running| running.task)
-            .ok_or_else(|| LocalImportError::Refused("the import task is gone".to_owned()))?;
+        else {
+            return Err(Box::new((
+                work,
+                LocalImportError::Refused("the import task is gone".to_owned()),
+            )));
+        };
         self.schedule_import_plan(
             number,
             PendingImportPlan {
                 session: session.clone(),
                 task,
-                work: work.clone(),
+                work,
                 priority,
                 local_heads,
                 waiting: None,
@@ -683,14 +698,17 @@ impl Sessions {
             let ranks = self
                 .ranks(&session.0, Some(lender_epoch), &region, memory)
                 .into_iter()
-                .map(|(part, placed)| (part, placed.clone()))
+                .map(|(part, placed)| (part, Arc::clone(placed)))
                 .collect();
             source.insert(region, ranks);
         }
         for (region, classes) in hosted {
             let ranks = self
                 .host_lender_ranks(&session.0, (lender_epoch, memory), &region, &classes)
-                .map_err(LocalImportError::Refused)?;
+                .map_err(LocalImportError::Refused)?
+                .into_iter()
+                .map(|(part, rank)| (part, Arc::new(rank)))
+                .collect();
             source.insert(region, ranks);
         }
         Ok(source)
@@ -802,7 +820,7 @@ impl Sessions {
         (endpoint, here): (&str, Option<&str>),
         work: &ImportWork,
         lent: std::result::Result<Lent, String>,
-        calibration: &CopyCosts,
+        calibration: &Arc<CopyCosts>,
     ) -> Option<Dispatch> {
         let running = self.in_flight.running.get_mut(&number)?;
         if running.stopped {
@@ -927,10 +945,10 @@ impl Sessions {
             if from.is_empty() {
                 return Err(format!("the import into {to_region} reads no lent block"));
             }
-            let to_ranks: BTreeMap<u32, Rank> = self
+            let to_ranks: arena::RankMap = self
                 .ranks(&session.0, Some(session.1), &to_region, &work.memory)
                 .into_iter()
-                .map(|(part, rank)| (part, rank.clone()))
+                .map(|(part, rank)| (part, Arc::clone(rank)))
                 .collect();
             if to_ranks.is_empty() {
                 return Err(format!(
@@ -955,22 +973,35 @@ impl Sessions {
         number: u64,
         mut plan: PendingImportPlan,
         regions: Vec<PlanRegion>,
-        calibration: &CopyCosts,
+        calibration: &Arc<CopyCosts>,
     ) {
         let remote_endpoints: BTreeSet<String> = regions
             .iter()
             .flat_map(|region| region.to_ranks.values())
             .filter_map(|rank| rank.endpoint.clone())
             .collect();
-        let local_calibration = calibration.clone();
-        let mut merged = local_calibration.clone();
+        let transport = plan.work.transport;
+        if remote_endpoints.is_empty() {
+            plan.waiting = None;
+            self.in_flight.pending_plans.insert(number, plan);
+            let input = PlanInput {
+                regions,
+                transport,
+                calibration: Arc::clone(calibration),
+            };
+            self.thread.plan_import(number, input);
+            return;
+        }
+        let mut merged_owned: Option<CopyCosts> = None;
         for endpoint in &remote_endpoints {
             if let Some(peer) = self.peer_calibrations.get(endpoint) {
-                merged.merge_peer(peer);
+                merged_owned
+                    .get_or_insert_with(|| (**calibration).clone())
+                    .merge_peer(peer);
             }
         }
+        let merged = merged_owned.map_or_else(|| Arc::clone(calibration), Arc::new);
         let unmeasured = unmeasured_remote_endpoints(&regions, &merged);
-        let transport = plan.work.transport;
         if unmeasured.is_empty() {
             plan.waiting = None;
             self.in_flight.pending_plans.insert(number, plan);
@@ -987,7 +1018,7 @@ impl Sessions {
         plan.waiting = Some(WaitingCalibration {
             regions,
             transport,
-            local_calibration,
+            local_calibration: Arc::clone(calibration),
             remote_endpoints,
             remaining_endpoints: unmeasured.clone(),
             error: None,
@@ -1056,7 +1087,7 @@ impl Sessions {
             let Some(plan) = self.in_flight.pending_plans.get_mut(&number) else {
                 continue;
             };
-            let Some(mut waiting) = plan.waiting.take() else {
+            let Some(waiting) = plan.waiting.take() else {
                 continue;
             };
             if let Some(reason) = waiting.error {
@@ -1067,15 +1098,19 @@ impl Sessions {
                 self.end_pool_task(number, false);
                 continue;
             }
+            let mut merged_owned: Option<CopyCosts> = None;
             for ep in &waiting.remote_endpoints {
                 if let Some(peer) = self.peer_calibrations.get(ep) {
-                    waiting.local_calibration.merge_peer(peer);
+                    merged_owned
+                        .get_or_insert_with(|| (*waiting.local_calibration).clone())
+                        .merge_peer(peer);
                 }
             }
+            let calibration = merged_owned.map_or(waiting.local_calibration, Arc::new);
             let input = PlanInput {
                 regions: waiting.regions,
                 transport: waiting.transport,
-                calibration: waiting.local_calibration,
+                calibration,
             };
             self.thread.plan_import(number, input);
         }
@@ -1464,7 +1499,13 @@ fn transferred_sources(
                  its lender at its transfer"
             ))
         })?;
-        source.insert(region, ranks.clone());
+        source.insert(
+            region,
+            ranks
+                .iter()
+                .map(|(&part, rank)| (part, Arc::new(rank.clone())))
+                .collect(),
+        );
     }
     Ok(source)
 }
@@ -1472,13 +1513,17 @@ fn transferred_sources(
 /// The request positions a block of class `class` holds on `ranks`, as their layouts state it
 /// (`ArenaClass::positions`); 0 for an overwritten class, or one no rank describes, whose blocks
 /// pair by their position in the table alone (`hlse_core::storage::covering` takes 0 as one).
-pub(super) fn class_positions<'a>(ranks: impl IntoIterator<Item = &'a Rank>, class: u8) -> u32 {
+pub(super) fn class_positions<'a>(
+    ranks: impl IntoIterator<Item = &'a Arc<Rank>>,
+    class: u8,
+) -> u32 {
     ranks
         .into_iter()
-        .find_map(|rank| arena::described(rank, class))
-        .map_or(0, |described| {
-            u32::try_from(described.positions).unwrap_or(u32::MAX)
+        .find_map(|rank| {
+            arena::described(rank, class)
+                .map(|described| u32::try_from(described.positions).unwrap_or(u32::MAX))
         })
+        .unwrap_or(0)
 }
 
 /// The lent blocks block `at` of class `class` of the importer reads: every block of the
@@ -1552,12 +1597,12 @@ fn sources_of(
         };
         source.entry(region).or_default().insert(
             part,
-            Rank {
+            Arc::new(Rank {
                 endpoint: host,
                 runs,
                 layout,
                 host_part: None,
-            },
+            }),
         );
     }
     source
@@ -2271,10 +2316,10 @@ mod tests {
 
         let make_region = |endpoint: &str| {
             let mut from_ranks = BTreeMap::new();
-            from_ranks.insert(0, make_rank(1, local_gpu, None, 0, 2));
+            from_ranks.insert(0, Arc::new(make_rank(1, local_gpu, None, 0, 2)));
             let mut to_ranks = BTreeMap::new();
-            to_ranks.insert(0, make_rank(2, local_gpu, None, 0, 1));
-            to_ranks.insert(1, make_rank(3, remote_gpu, Some(endpoint), 1, 1));
+            to_ranks.insert(0, Arc::new(make_rank(2, local_gpu, None, 0, 1)));
+            to_ranks.insert(1, Arc::new(make_rank(3, remote_gpu, Some(endpoint), 1, 1)));
             PlanRegion {
                 to_region: "kv".into(),
                 from: [("kv".to_owned(), from_ranks)].into(),
@@ -2306,10 +2351,10 @@ mod tests {
             }],
             ..Bandwidths::default()
         };
-        let local_cal = &CopyCosts {
+        let local_cal = &Arc::new(CopyCosts {
             bandwidths: local_bandwidths,
             task_ns: None,
-        };
+        });
 
         let dummy_work = ImportWork {
             memory: "kv".into(),
@@ -2490,7 +2535,7 @@ mod tests {
         };
 
         let source = transferred_sources(&regions, &[page("switch")]).unwrap();
-        assert_eq!(source["switch"][&0], part);
+        assert_eq!(*source["switch"][&0], part);
 
         let refused = transferred_sources(&regions, &[page("arena 1")]).unwrap_err();
         assert!(
@@ -2622,16 +2667,16 @@ mod tests {
         let from: arena::Lender = [
             (
                 "host kv 0".to_owned(),
-                [(0, host_rank(1, 0, "kv/0/keys/0"))].into(),
+                [(0, Arc::new(host_rank(1, 0, "kv/0/keys/0")))].into(),
             ),
             (
                 "host kv 1".to_owned(),
-                [(0, host_rank(2, 1, "kv/1/keys/0"))].into(),
+                [(0, Arc::new(host_rank(2, 1, "kv/1/keys/0")))].into(),
             ),
         ]
         .into();
-        let to_ranks: BTreeMap<u32, Rank> = [(0, dest_rank)].into();
-        let calibration = CopyCosts {
+        let to_ranks: arena::RankMap = [(0, Arc::new(dest_rank))].into();
+        let calibration = Arc::new(CopyCosts {
             bandwidths: Bandwidths {
                 links: vec![LinkBandwidth {
                     link: Link {
@@ -2647,7 +2692,7 @@ mod tests {
                 ..Bandwidths::default()
             },
             task_ns: None,
-        };
+        });
 
         let ok_input = PlanInput {
             regions: vec![PlanRegion {
@@ -2670,7 +2715,7 @@ mod tests {
                 ],
             }],
             transport: TransportCode(0),
-            calibration: calibration.clone(),
+            calibration: Arc::clone(&calibration),
         };
         let mut templates = arena::TemplateCache::default();
         let (tasks, cost) = compute_import_tasks(&ok_input, &mut templates)

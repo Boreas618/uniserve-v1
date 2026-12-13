@@ -197,6 +197,10 @@ pub(super) struct HostCalibration {
     granularities: BTreeMap<[u8; 16], u64>,
     /// Whether the connected Transfer Server has reported its initial [`Request::Measured`].
     measured: bool,
+    /// Shared immutable snapshot of `costs` handed to `Planner` workers via `Arc::clone` instead
+    /// of deep-cloning calibration tables on every switchover `StartImport`.
+    #[serde(skip)]
+    cached: std::sync::OnceLock<Arc<super::sessions::CopyCosts>>,
 }
 
 impl HostCalibration {
@@ -238,6 +242,7 @@ impl HostCalibration {
         granularities: &[([u8; 16], u64)],
     ) -> bool {
         self.measured = true;
+        self.cached = std::sync::OnceLock::new();
         for measured in &bandwidths.links {
             match self
                 .costs
@@ -346,6 +351,16 @@ impl HostCalibration {
         self.costs.task_ns = None;
         self.timed = false;
         self.measured = false;
+        self.cached = std::sync::OnceLock::new();
+    }
+
+    fn set_task_ns(&mut self, cost: u64) {
+        self.costs.task_ns = Some(cost);
+        self.cached = std::sync::OnceLock::new();
+    }
+
+    fn shared_costs(&self) -> Arc<super::sessions::CopyCosts> {
+        Arc::clone(self.cached.get_or_init(|| Arc::new(self.costs.clone())))
     }
 }
 
@@ -548,10 +563,10 @@ impl Transfers {
         }
     }
 
-    /// What the connected Transfer Server measured and the task cost the server timed, which an
-    /// import's copy manifest plans by; a task of no timed cost counts nothing.
-    pub(super) fn calibration(&self) -> &super::sessions::CopyCosts {
-        &self.persistent.calibration.costs
+    /// Shared immutable view of what the connected Transfer Server measured and the task cost the
+    /// server timed, reused across concurrent import plans via `Arc::clone`.
+    pub(super) fn calibration_arc(&self) -> Arc<super::sessions::CopyCosts> {
+        self.persistent.calibration.shared_costs()
     }
 
     pub(super) fn new(process: Process) -> Self {
@@ -1803,7 +1818,7 @@ impl Server {
                 microseconds = cost / 1000,
                 "timed a transfer task's fixed cost"
             );
-            self.transfers.persistent.calibration.costs.task_ns = Some(cost);
+            self.transfers.persistent.calibration.set_task_ns(cost);
         } else {
             tracing::warn!(?status, "the task timing a task's cost did not complete");
         }

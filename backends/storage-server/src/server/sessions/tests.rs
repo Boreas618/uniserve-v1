@@ -281,7 +281,7 @@ fn reclaiming_withdraws_only_entries_whose_storage_this_host_sees() {
     }
 
     let await_pool_reply = |sessions: &mut Sessions, expected_req: u64| -> super::Response {
-        let calibration = super::CopyCosts::default();
+        let calibration = std::sync::Arc::new(super::CopyCosts::default());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while std::time::Instant::now() < deadline {
             for notice in sessions.take_notices() {

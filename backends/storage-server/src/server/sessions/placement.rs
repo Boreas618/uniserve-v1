@@ -11,6 +11,7 @@
 //! between replicas of other layouts are a copy manifest's (`super::arena`).
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use hlse::kv::Transport;
 use storage::protocol::{Key, PageShape, Region, Span, UnitLayout, UnitRun};
@@ -214,12 +215,12 @@ fn runs(
 /// Resolves placed ranks preferring `epoch` and falling back to the newest placed epoch when
 /// `epoch` has no placements for `(deployment, region, memory)`.
 fn resolve_ranks<'a>(
-    places: &'a BTreeMap<Place, Rank>,
+    places: &'a BTreeMap<Place, Arc<Rank>>,
     deployment: &str,
     epoch: u64,
     region: &str,
     memory: &str,
-) -> BTreeMap<u32, &'a Rank> {
+) -> BTreeMap<u32, &'a Arc<Rank>> {
     let own = ranks(places, deployment, Some(epoch), region, memory);
     if !own.is_empty() {
         own
@@ -229,30 +230,49 @@ fn resolve_ranks<'a>(
 }
 
 /// The ranks of a deployment's memory that placed a region's units, by rank index. When `epoch`
-/// is `Some(epoch)`, matches only placements of that epoch; when `None`, falls back to the newest
-/// epoch that placed `(deployment, region, memory)`.
+/// is `Some(epoch)`, matches only placements of that epoch via an O(log N + k) prefix range; when
+/// `None`, falls back to the newest epoch that placed `(deployment, region, memory)`.
 pub(super) fn ranks<'a>(
-    places: &'a BTreeMap<Place, Rank>,
+    places: &'a BTreeMap<Place, Arc<Rank>>,
     deployment: &str,
     epoch: Option<u64>,
     region: &str,
     memory: &str,
-) -> BTreeMap<u32, &'a Rank> {
+) -> BTreeMap<u32, &'a Arc<Rank>> {
     let target = epoch.or_else(|| {
+        let start = (
+            deployment.to_owned(),
+            None,
+            String::new(),
+            String::new(),
+            0u32,
+        );
         places
-            .keys()
-            .filter(|(of, _, name, at, _)| of == deployment && name == region && at == memory)
-            .filter_map(|(_, at_epoch, ..)| *at_epoch)
+            .range(start..)
+            .take_while(|((of, ..), _)| of == deployment)
+            .filter(|((_, _, name, at, _), _)| name == region && at == memory)
+            .filter_map(|((_, at_epoch, ..), _)| *at_epoch)
             .max()
     });
     let Some(target) = target else {
         return BTreeMap::new();
     };
+    let low = (
+        deployment.to_owned(),
+        Some(target),
+        region.to_owned(),
+        memory.to_owned(),
+        0u32,
+    );
+    let high = (
+        deployment.to_owned(),
+        Some(target),
+        region.to_owned(),
+        memory.to_owned(),
+        u32::MAX,
+    );
     places
-        .iter()
-        .filter(|((of, at_epoch, name, at, _), _)| {
-            of == deployment && *at_epoch == Some(target) && name == region && at == memory
-        })
+        .range(low..=high)
         .map(|((_, _, _, _, rank), placed)| (*rank, placed))
         .collect()
 }
@@ -261,26 +281,40 @@ pub(super) fn ranks<'a>(
 /// `(region, part, rank)`. Used by cross-host streaming follow so the receiver learns the
 /// lender's full region/rank layout even before the first block commits.
 pub(super) fn memory_ranks<'a>(
-    places: &'a BTreeMap<Place, Rank>,
+    places: &'a BTreeMap<Place, Arc<Rank>>,
     deployment: &str,
     epoch: Option<u64>,
     memory: &str,
-) -> Vec<(String, u32, &'a Rank)> {
+) -> Vec<(String, u32, &'a Arc<Rank>)> {
     let target = epoch.or_else(|| {
+        let start = (
+            deployment.to_owned(),
+            None,
+            String::new(),
+            String::new(),
+            0u32,
+        );
         places
-            .keys()
-            .filter(|(of, _, _, at, _)| of == deployment && at == memory)
-            .filter_map(|(_, at_epoch, ..)| *at_epoch)
+            .range(start..)
+            .take_while(|((of, ..), _)| of == deployment)
+            .filter(|((_, _, _, at, _), _)| at == memory)
+            .filter_map(|((_, at_epoch, ..), _)| *at_epoch)
             .max()
     });
     let Some(target) = target else {
         return Vec::new();
     };
+    let start = (
+        deployment.to_owned(),
+        Some(target),
+        String::new(),
+        String::new(),
+        0u32,
+    );
     places
-        .iter()
-        .filter(|((of, at_epoch, _, at, _), _)| {
-            of == deployment && *at_epoch == Some(target) && at == memory
-        })
+        .range(start..)
+        .take_while(|((of, at_epoch, ..), _)| of == deployment && *at_epoch == Some(target))
+        .filter(|((_, _, _, at, _), _)| at == memory)
         .map(|((_, _, region, _, rank), placed)| (region.clone(), *rank, placed))
         .collect()
 }
@@ -290,7 +324,7 @@ pub(super) fn memory_ranks<'a>(
 /// field's bytes of the units the page covers, as `(tensor key, location, first byte, end)`.
 pub(super) fn run_bytes(
     part_bytes: &BTreeMap<(String, String), u64>,
-    places: &BTreeMap<Place, Rank>,
+    places: &BTreeMap<Place, Arc<Rank>>,
     deployment: &str,
     memories: &[String],
     pages: &[NamedPage],
@@ -331,7 +365,7 @@ pub(super) fn run_bytes(
 /// [`run_bytes`] for pages that lie inside units (an arena region's): per local rank that maps
 /// each page's region in `memories`, the page's bytes in the rank's sole field of the region.
 fn page_bytes(
-    places: &BTreeMap<Place, Rank>,
+    places: &BTreeMap<Place, Arc<Rank>>,
     deployment: &str,
     memories: &[String],
     pages: &[NamedPage],
@@ -381,7 +415,7 @@ fn page_bytes(
 /// Builds transfer spans across local and remote Transfer Servers for a pool task's block copies.
 pub(super) fn transfer_blocks(
     part_bytes: &BTreeMap<(String, String), u64>,
-    places: &BTreeMap<Place, Rank>,
+    places: &BTreeMap<Place, Arc<Rank>>,
     deployment: &str,
     epoch: u64,
     copies: &[polling::Copy],

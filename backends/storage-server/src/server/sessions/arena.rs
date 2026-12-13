@@ -40,6 +40,7 @@
 //! request's missing logical region and both layouts ([`layouts`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use hlse::kv::Transport;
 use storage::Location;
@@ -61,12 +62,16 @@ use crate::buffer_pool::NamedPage;
 /// by `u32`, so no field holds more entries than positions.
 const ENTRIES: u64 = 1 << 32;
 
+/// Placed ranks of one region, keyed by part index and shared via `Arc` across concurrent import
+/// plans so 64-request layout switches never deep-clone rank run/layout tables on the main loop.
+pub(super) type RankMap = BTreeMap<u32, Arc<Rank>>;
+
 /// The lender's ranks by the region they place their units of. A lent block's pages name the
 /// region they lie in ([`NamedPage`]), and the plan reads each block from the ranks of that
 /// region: one importing block may read lent blocks of two regions, as a request's committed
 /// blocks lie in one region and its tail in another, when the importer's blocks each hold more
 /// positions than the lender's.
-pub(super) type Lender = BTreeMap<String, BTreeMap<u32, Rank>>;
+pub(super) type Lender = BTreeMap<String, RankMap>;
 
 /// The blocks an import copies of one class: the lender's and the importer's pages of each
 /// block, by the block's position in its own side's table, each block's pages in the order the
@@ -204,9 +209,9 @@ struct RankView<'a> {
 /// Builds the full link bandwidth table for a migration manifest, adding calibrated remote-source
 /// and remote-target links beyond local `bandwidths.links`.
 fn build_links(
-    source: &[&BTreeMap<u32, Rank>],
+    source: &[&RankMap],
     source_epoch: &Epoch,
-    destination: &BTreeMap<u32, Rank>,
+    destination: &RankMap,
     target_epoch: &Epoch,
     gpus: &[Gpu],
     bandwidths: &Bandwidths,
@@ -307,7 +312,7 @@ impl ImportSpan {
 #[cfg(test)]
 pub(super) fn plan(
     source: &Lender,
-    destination: &BTreeMap<u32, Rank>,
+    destination: &RankMap,
     blocks: &[Blocks<'_>],
     (span, transport): (ImportSpan, Transport),
     calibration: &CopyCosts,
@@ -321,7 +326,7 @@ pub(super) fn plan(
 /// several-region, overlapping-storage, or test-only partial-prefix imports.
 pub(super) fn plan_cached(
     source: &Lender,
-    destination: &BTreeMap<u32, Rank>,
+    destination: &RankMap,
     blocks: &[Blocks<'_>],
     (span, transport): (ImportSpan, Transport),
     calibration: &CopyCosts,
@@ -343,7 +348,7 @@ pub(super) fn plan_cached(
 }
 
 /// The lender's ranks when its lent blocks lie in one region.
-fn sole_region(source: &Lender) -> Option<&BTreeMap<u32, Rank>> {
+fn sole_region(source: &Lender) -> Option<&RankMap> {
     let mut regions = source.values();
     let first = regions.next()?;
     regions.next().is_none().then_some(first)
@@ -373,7 +378,7 @@ fn lent_ends(source: &Lender, blocks: &[Blocks<'_>]) -> BTreeMap<u8, u32> {
 
 fn plan_uncached(
     source: &Lender,
-    destination: &BTreeMap<u32, Rank>,
+    destination: &RankMap,
     blocks: &[Blocks<'_>],
     (span, transport): (ImportSpan, Transport),
     costs: &CopyCosts,
@@ -402,7 +407,7 @@ fn plan_uncached(
     let bandwidths = &costs.bandwidths;
     let task_ns = costs.task_ns.unwrap_or_default();
     // Each region's ranks read the lent blocks that lie in it.
-    let regions: Vec<&BTreeMap<u32, Rank>> = source.values().collect();
+    let regions: Vec<&RankMap> = source.values().collect();
     let mut source_epoch = Epoch { ranks: Vec::new() };
     for (region, ranks) in source {
         let lying: Vec<Blocks<'_>> = blocks
@@ -800,7 +805,7 @@ fn build_probe_epoch(
 
 /// Borrowed per-side rank map, views, and arena class descriptors used to build one template.
 struct SideClasses<'a> {
-    ranks: &'a BTreeMap<u32, Rank>,
+    ranks: &'a RankMap,
     views: &'a [RankView<'a>],
     descs: &'a [&'a ArenaClass],
 }
@@ -988,7 +993,7 @@ fn emit_template_copy(
     Ok(())
 }
 
-fn build_rank_views(ranks: &BTreeMap<u32, Rank>) -> Option<Vec<RankView<'_>>> {
+fn build_rank_views(ranks: &RankMap) -> Option<Vec<RankView<'_>>> {
     let mut views = Vec::with_capacity(ranks.len());
     for (&part, rank) in ranks {
         let field = rank.sole_field().ok()?;
@@ -1008,8 +1013,8 @@ fn build_rank_views(ranks: &BTreeMap<u32, Rank>) -> Option<Vec<RankView<'_>>> {
 }
 
 fn try_plan_cached(
-    source: &BTreeMap<u32, Rank>,
-    destination: &BTreeMap<u32, Rank>,
+    source: &RankMap,
+    destination: &RankMap,
     blocks: &[Blocks<'_>],
     (span, transport): (ImportSpan, Transport),
     calibration: &CopyCosts,
@@ -1291,14 +1296,10 @@ fn conversion<'a>(request: &'a Request, manifest: &'a Manifest) -> Option<String
 /// tensors with the entries a page holds, its entry bytes and whether E4M3 scales it. The
 /// lender's are those of its ranks of the first of the regions `source` its lent blocks lie in,
 /// which every region's ranks describe alike.
-fn layouts(
-    source: &[&BTreeMap<u32, Rank>],
-    destination: &BTreeMap<u32, Rank>,
-    blocks: &[Blocks<'_>],
-) -> String {
+fn layouts(source: &[&RankMap], destination: &RankMap, blocks: &[Blocks<'_>]) -> String {
     let none = BTreeMap::new();
     let source = source.first().copied().unwrap_or(&none);
-    let side = |ranks: &BTreeMap<u32, Rank>| {
+    let side = |ranks: &RankMap| {
         let classes: Vec<String> = blocks
             .iter()
             .map(|block| {
@@ -1376,7 +1377,7 @@ enum KvTransferRole {
 /// blocks, an appended class's holding the entries of the request's positions below `top` of
 /// the class.
 fn epoch(
-    ranks: &BTreeMap<u32, Rank>,
+    ranks: &RankMap,
     blocks: &[Blocks<'_>],
     side: KvTransferRole,
     top: impl Fn(u8) -> u32,
@@ -2135,18 +2136,18 @@ mod tests {
     }
 
     /// The lender's ranks `ranks`, every lent block of which lies in `region`.
-    fn lender(region: &str, ranks: &BTreeMap<u32, Rank>) -> Lender {
+    fn lender(region: &str, ranks: &RankMap) -> Lender {
         [(region.to_owned(), ranks.clone())].into()
     }
 
-    fn side(side: u8, endpoint: Option<&str>, classes: &[ArenaClass]) -> BTreeMap<u32, Rank> {
+    fn side(side: u8, endpoint: Option<&str>, classes: &[ArenaClass]) -> RankMap {
         classes
             .iter()
             .enumerate()
             .map(|(part, class)| {
                 (
                     part as u32,
-                    rank(side, part as u32, endpoint, vec![class.clone()]),
+                    Arc::new(rank(side, part as u32, endpoint, vec![class.clone()])),
                 )
             })
             .collect()
@@ -2622,15 +2623,20 @@ mod tests {
         };
         // Lender: 2 local ranks on this host (GPUs `(2, 0)` and `(2, 1)`).
         let lent_classes = attention_ranks(2, 4, false);
-        let source: BTreeMap<u32, Rank> = lent_classes
+        let source: RankMap = lent_classes
             .iter()
             .enumerate()
-            .map(|(part, class)| (part as u32, rank(2, part as u32, None, vec![class.clone()])))
+            .map(|(part, class)| {
+                (
+                    part as u32,
+                    Arc::new(rank(2, part as u32, None, vec![class.clone()])),
+                )
+            })
             .collect();
         // Importer: 4 ranks — parts 0..2 local on this host (GPUs `(2, 0..2)`), parts 2..4 remote
         // on `peer:1` (GPUs `(3, 2..4)`, absent from this host's `measured_links(2)` calibration).
         let imported_classes = attention_ranks(4, 4, false);
-        let destination: BTreeMap<u32, Rank> = imported_classes
+        let destination: RankMap = imported_classes
             .iter()
             .enumerate()
             .map(|(part, class)| {
@@ -2640,7 +2646,10 @@ mod tests {
                 } else {
                     (3, Some("peer:1"))
                 };
-                (p, rank(host_tag, p, endpoint, vec![class.clone()]))
+                (
+                    p,
+                    Arc::new(rank(host_tag, p, endpoint, vec![class.clone()])),
+                )
             })
             .collect();
 
@@ -2994,12 +3003,12 @@ mod tests {
                 .zip(imported_pages.iter().map(Vec::as_slice))
                 .collect(),
         };
-        let local_src: BTreeMap<u32, Rank> = attention_ranks(2, 4, false)
+        let local_src: RankMap = attention_ranks(2, 4, false)
             .into_iter()
             .enumerate()
-            .map(|(p, c)| (p as u32, rank(2, p as u32, None, vec![c])))
+            .map(|(p, c)| (p as u32, Arc::new(rank(2, p as u32, None, vec![c]))))
             .collect();
-        let mixed_dst: BTreeMap<u32, Rank> = attention_ranks(4, 4, false)
+        let mixed_dst: RankMap = attention_ranks(4, 4, false)
             .into_iter()
             .enumerate()
             .map(|(p, c)| {
@@ -3008,7 +3017,7 @@ mod tests {
                 } else {
                     (3, Some("peer:1"))
                 };
-                (p as u32, rank(host_tag, p as u32, ep, vec![c]))
+                (p as u32, Arc::new(rank(host_tag, p as u32, ep, vec![c])))
             })
             .collect();
         let mut measured = measured_links(2);
@@ -3094,14 +3103,14 @@ mod tests {
     const HOST_UNITS: u32 = 8;
 
     /// The lender's ranks laid out as `classes`, their blocks swapped out to [`SWITCH`].
-    fn host_side(classes: &[ArenaClass]) -> BTreeMap<u32, Rank> {
+    fn host_side(classes: &[ArenaClass]) -> RankMap {
         classes
             .iter()
             .enumerate()
             .map(|(part, class)| {
                 let part = part as u32;
                 let rank = host_rank(SWITCH, part, (HOST_UNITS, HOST_UNIT), vec![class.clone()]);
-                (part, rank)
+                (part, Arc::new(rank))
             })
             .collect()
     }
@@ -3701,9 +3710,9 @@ mod tests {
         );
         let dst_rank = rank(2, 0, None, vec![appended, overwritten]);
         let mut src_ranks = BTreeMap::new();
-        src_ranks.insert(0, src_rank);
+        src_ranks.insert(0, Arc::new(src_rank));
         let mut dst_ranks = BTreeMap::new();
-        dst_ranks.insert(0, dst_rank);
+        dst_ranks.insert(0, Arc::new(dst_rank));
 
         let (lent, imported) = (blocks(&[0, 1024]), blocks(&[2048, 3072]));
         let lent_pages = named(&lent.1, 2 * LAYER);
