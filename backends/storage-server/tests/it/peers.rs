@@ -107,6 +107,7 @@ fn an_unproven_connection_from_another_host_is_served_nothing() {
             }],
             transport: hlse::kv::Transport::Nixl,
             reader: None,
+            fabric_only: false,
         },
         protocol::Request::Close,
     ];
@@ -343,6 +344,7 @@ fn a_borrow_whose_connection_closes_mid_read_keeps_its_blocks_until_the_read_is_
         ranges,
         transport: hlse::kv::Transport::Nixl,
         reader: None,
+        fabric_only: false,
     };
     borrower.submit(&read, &[]).unwrap();
     borrower.close().unwrap();

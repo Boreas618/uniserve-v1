@@ -592,18 +592,20 @@ impl RegionHandle {
     }
 }
 
-/// Remote RDMA target endpoint.
+/// Remote RDMA target endpoint (or a fabric-only handle exposure with no RDMA staging).
 #[derive(Clone, Debug)]
 pub(super) enum RemoteTarget {
     Nixl(NixlEndpoint),
     Mooncake(MooncakeEndpoint),
+    /// The peer exported NVLink fabric handles directly without registering RDMA staging.
+    FabricOnly,
 }
 
 impl RemoteTarget {
     /// The transport that carries transfers against this remote target.
     pub(super) fn transport(&self) -> TransportKind {
         match self {
-            Self::Nixl(_) => TransportKind::Nixl,
+            Self::Nixl(_) | Self::FabricOnly => TransportKind::Nixl,
             Self::Mooncake(_) => TransportKind::Mooncake,
         }
     }
@@ -628,6 +630,9 @@ impl RemoteTarget {
         items: &[Span<&RemoteTarget, RegionHandle>],
     ) -> Result<ActiveTransfer, String> {
         match self {
+            Self::FabricOnly => Err(format!(
+                "a fabric-only exposure from {endpoint} carries no RDMA staging registration"
+            )),
             Self::Nixl(_) => {
                 let mut typed = Vec::with_capacity(items.len());
                 for item in items {

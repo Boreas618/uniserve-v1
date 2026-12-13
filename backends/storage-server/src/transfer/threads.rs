@@ -2330,10 +2330,65 @@ pub(super) struct Sources {
     pub(super) leases: Vec<Lease>,
 }
 
+/// Computes the `(endpoint, deployment, transport)` exposure groups whose moves can all be served
+/// purely over the NVLink fabric (`Request::Expose { fabric_only: true }`), avoiding unnecessary
+/// multi-GiB RDMA bounce-buffer allocation on the lending GPU.
+fn fabric_only_exposure_groups(
+    network: &Network,
+    calibration: &Calibration,
+    hardware: RemoteHardware,
+    moves: &[Inbound],
+) -> HashSet<(String, String, Transport)> {
+    let mut eligible: HashMap<(String, String, Transport), bool> = HashMap::new();
+    for inbound in moves {
+        let key = (
+            inbound.endpoint.clone(),
+            inbound.deployment.clone(),
+            inbound.transport,
+        );
+        let source_is_device_tensor = matches!(
+            inbound.region,
+            ::storage::protocol::Region::Tensor {
+                at: Some(::storage::protocol::Location::Device { .. }),
+                ..
+            }
+        );
+        let move_uses_fabric = source_is_device_tensor
+            && select_remote_path(
+                inbound.transport,
+                network.transports(),
+                hardware,
+                true,
+                inbound.hold.is_some(),
+                network.fabric_reachable(&inbound.endpoint),
+            ) == RemotePath::Fabric
+            && calibration
+                .remote(RemotePath::Fabric, &inbound.local.link_end())
+                .is_some();
+        eligible
+            .entry(key)
+            .and_modify(|all| *all &= move_uses_fabric)
+            .or_insert(move_uses_fabric);
+    }
+    eligible
+        .into_iter()
+        .filter_map(|(key, all)| all.then_some(key))
+        .collect()
+}
+
+/// Internal outcome of [`build_pieces`]: distinguishes a fatal preparation error from a
+/// fabric-only exposure that must be re-exposed with full RDMA staging after an unreachable or
+/// locally failing fabric import.
+enum BuildError {
+    Fatal((TaskFailure, String)),
+    NeedsRdmaFallback,
+}
+
 /// Exposes remote regions through `network`, checks each span against its exposed range,
 /// registers local allocations (or imports NVLink fabric handles when [`select_remote_path`]
-/// selects [`RemotePath::Fabric`]), and builds the spans for task `task`. Releases any exposures
-/// acquired if preparing any move fails.
+/// selects [`RemotePath::Fabric`]), and builds the spans for task `task`. When a fabric-only
+/// exposure cannot import on this host, releases it and transparently re-exposes once with RDMA
+/// staging. Releases any exposures acquired if preparing any move fails.
 pub(super) fn pieces(
     background: &Background,
     network: &Network,
@@ -2345,36 +2400,56 @@ pub(super) fn pieces(
 ) -> Result<Sources, (TaskFailure, String)> {
     let raw_moves = moves.len();
     let moves = coalesce_inbound(moves);
-    // The time other hosts took to expose their ranges, and this host to register its own
-    // allocations with the transport (the first registration of an allocation is the slow one):
-    // the stages of a task's copies from other hosts before any is posted.
-    let exposing = Instant::now();
-    let (sources, leases) = network.expose_sources(&moves, cancelled)?;
-    let expose_ms = exposing.elapsed().as_millis() as u64;
-    let registering = Instant::now();
-    match build_pieces(
-        background,
-        network,
-        calibration,
-        hardware,
-        moves,
-        &sources,
-        cancelled,
-    ) {
-        Ok(pieces) => {
-            tracing::info!(
-                task,
-                raw_moves,
-                pieces = pieces.len(),
-                expose_ms,
-                register_ms = registering.elapsed().as_millis() as u64,
-                "a transfer task's pieces from other hosts are ready"
-            );
-            Ok(Sources { pieces, leases })
-        }
-        Err(failed) => {
-            network.unexpose(leases);
-            Err(failed)
+    let mut allow_fabric_only = true;
+    loop {
+        let fabric_only_groups = if allow_fabric_only {
+            fabric_only_exposure_groups(network, calibration, hardware, &moves)
+        } else {
+            HashSet::new()
+        };
+        // The time other hosts took to expose their ranges, and this host to register its own
+        // allocations with the transport (the first registration of an allocation is the slow
+        // one): the stages of a task's copies from other hosts before any is posted.
+        let exposing = Instant::now();
+        let (sources, leases) = network.expose_sources(&moves, &fabric_only_groups, cancelled)?;
+        let expose_ms = exposing.elapsed().as_millis() as u64;
+        let registering = Instant::now();
+        match build_pieces(
+            background,
+            network,
+            calibration,
+            hardware,
+            &moves,
+            &sources,
+            cancelled,
+        ) {
+            Ok(pieces) => {
+                tracing::info!(
+                    task,
+                    raw_moves,
+                    pieces = pieces.len(),
+                    expose_ms,
+                    register_ms = registering.elapsed().as_millis() as u64,
+                    "a transfer task's pieces from other hosts are ready"
+                );
+                return Ok(Sources { pieces, leases });
+            }
+            Err(BuildError::NeedsRdmaFallback) if allow_fabric_only => {
+                network.unexpose(leases);
+                allow_fabric_only = false;
+            }
+            Err(BuildError::NeedsRdmaFallback) => {
+                network.unexpose(leases);
+                return Err((
+                    TaskFailure::Copy,
+                    "a peer returned a fabric-only exposure after RDMA staging was requested"
+                        .into(),
+                ));
+            }
+            Err(BuildError::Fatal(failed)) => {
+                network.unexpose(leases);
+                return Err(failed);
+            }
         }
     }
 }
@@ -2384,11 +2459,11 @@ fn build_pieces(
     network: &Network,
     calibration: &Calibration,
     hardware: RemoteHardware,
-    moves: Vec<Inbound>,
+    moves: &[Inbound],
     sources: &super::network::ExposedSources,
     cancelled: &AtomicBool,
-) -> Result<Vec<ScheduledSpan>, (TaskFailure, String)> {
-    let copy_err = |message: String| (TaskFailure::Copy, message);
+) -> Result<Vec<ScheduledSpan>, BuildError> {
+    let copy_err = |message: String| BuildError::Fatal((TaskFailure::Copy, message));
     let mut pieces = Vec::with_capacity(moves.len());
     // Each fabric handle is imported once per task and GPU.
     let mut imports: HashMap<([u8; 64], DeviceId), Arc<Fabric>> = HashMap::new();
@@ -2405,13 +2480,14 @@ fn build_pieces(
         // Another host checked each range against its region and registered it alone: the
         // span lies in one of them, from its first row's start to its last row's end, and its
         // offsets count from that range's first byte from here on.
-        let Some(source) = super::network::exposed_source(sources, &copy) else {
+        let Some(source) = super::network::exposed_source(sources, copy) else {
             return Err(copy_err(format!(
                 "a span of {} rows of {} bytes at offset {} and pitch {} lies in no range {} \
                  exposed",
                 copy.rows, copy.bytes, copy.remote_offset, copy.remote_pitch, copy.endpoint
             )));
         };
+        let is_fabric_only = matches!(source.reach, super::transport::RemoteTarget::FabricOnly);
         let remote_offset = copy.remote_offset - source.offset;
         let local = End::Given {
             mapped: Arc::clone(&copy.local),
@@ -2481,6 +2557,9 @@ fn build_pieces(
                         "a source's fabric handle did not import; using READ for subsequent \
                          transfers from this peer"
                     );
+                    if is_fabric_only {
+                        return Err(BuildError::NeedsRdmaFallback);
+                    }
                 }
                 Err(FabricError::Local(message)) => {
                     tracing::warn!(
@@ -2489,8 +2568,13 @@ fn build_pieces(
                         "local fabric setup failed; falling back to READ without marking peer \
                          fabric unreachable"
                     );
+                    if is_fabric_only {
+                        return Err(BuildError::NeedsRdmaFallback);
+                    }
                 }
             }
+        } else if is_fabric_only {
+            return Err(BuildError::NeedsRdmaFallback);
         }
         let fallback_path = remote_path(transport);
         let link = Link {
@@ -3418,13 +3502,16 @@ mod tests {
                 &network,
                 &calibration,
                 hardware,
-                moves,
+                &moves,
                 &sources,
                 &cancelled,
             );
             let err = match result {
                 Ok(_) => panic!("expected explicit calibration error for missing Fabric cost"),
-                Err(err) => err,
+                Err(BuildError::Fatal(err)) => err,
+                Err(BuildError::NeedsRdmaFallback) => {
+                    panic!("expected explicit calibration error, got NeedsRdmaFallback")
+                }
             };
             assert_eq!(err.0, TaskFailure::Copy);
             assert!(

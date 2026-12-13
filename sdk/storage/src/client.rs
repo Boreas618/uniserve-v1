@@ -930,11 +930,27 @@ impl Client {
         transport: hlse::kv::Transport,
         reader: Option<PeerReader>,
     ) -> Result<(u64, Vec<u8>, Vec<Registration>)> {
+        self.expose_with(deployment, ranges, transport, reader, false)
+    }
+
+    /// See [`Request::Expose`], stamping optional [`PeerReader`] lineage and `fabric_only` hint.
+    /// When `fabric_only` is `true` and every exposed range has a [`FabricExport`], the peer
+    /// server skips RDMA staging allocation and returns empty `metadata` with fabric-bearing
+    /// [`Registration`] entries.
+    pub fn expose_with(
+        &mut self,
+        deployment: String,
+        ranges: Vec<Extent>,
+        transport: hlse::kv::Transport,
+        reader: Option<PeerReader>,
+        fabric_only: bool,
+    ) -> Result<(u64, Vec<u8>, Vec<Registration>)> {
         let request = Request::Expose {
             deployment,
             ranges,
             transport,
             reader,
+            fabric_only,
         };
         match self.request(&request, &[])?.0 {
             Response::Exposed {

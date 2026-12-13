@@ -49,7 +49,8 @@ pub(in crate::server) struct Exposure {
 }
 
 /// An exposure registered and not ended: its reader, its deployment, the bytes of its ranges,
-/// whether it handed a fabric handle out, and its reader lineage (if supplied).
+/// whether it handed a fabric handle out, its reader lineage (if supplied), and whether it is a
+/// fabric-only exposure that registered no RDMA staging in the Transfer Server.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct Live {
     peer: ClientId,
@@ -57,6 +58,8 @@ struct Live {
     ranges: Vec<Bytes>,
     fabric: bool,
     reader: Option<PeerReader>,
+    #[serde(default)]
+    fabric_only: bool,
 }
 
 /// The revocation of a borrow whose connection closed: what the pool asked, the bytes of the
@@ -195,12 +198,14 @@ impl Exposures {
         persistent.clone()
     }
 
-    /// Returns `(exposure_id, allocations)` for every currently live exposure so `Transfers` can
-    /// re-derive `exposure_gpus` accurately on restore.
+    /// Returns `(exposure_id, allocations)` for every currently live staged exposure so `Transfers`
+    /// can re-derive `exposure_gpus` accurately on restore. Fabric-only exposures never register
+    /// staging or pin a GPU context in the Transfer Server and are excluded.
     pub(super) fn live_allocations(&self) -> Vec<(u64, Vec<Allocation>)> {
         self.persistent
             .live
             .iter()
+            .filter(|(_, live)| !live.fabric_only)
             .map(|(&number, live)| {
                 let allocations = live
                     .ranges
@@ -213,7 +218,8 @@ impl Exposures {
     }
 
     /// The bytes the exposures of the peer connection `peer` take of its staging: those the
-    /// Transfer Server places and those live.
+    /// Transfer Server places and those live (excluding fabric-only exposures, which allocate zero
+    /// staging bytes).
     pub(super) fn staged_bytes(&self, peer: ClientId) -> u64 {
         let length =
             |ranges: &[Bytes]| -> u64 { ranges.iter().map(|(_, start, end)| end - start).sum() };
@@ -227,7 +233,7 @@ impl Exposures {
             .persistent
             .live
             .values()
-            .filter(|live| live.peer == peer)
+            .filter(|live| live.peer == peer && !live.fabric_only)
             .map(|live| length(&live.ranges));
         placing.chain(live).sum()
     }
@@ -249,6 +255,33 @@ impl Exposures {
         self.persistent.staged.insert(exposure.client);
         self.in_flight.pending.insert(number, exposure);
         number
+    }
+
+    /// Records a fabric-only live exposure synchronously without touching the Transfer Server's
+    /// RDMA staging, returning the immediate [`Response::Exposed`] reply with empty `metadata`.
+    pub(super) fn expose_fabric_only(
+        &mut self,
+        exposure: Exposure,
+        regions: Vec<Registration>,
+    ) -> Response {
+        let number = self.persistent.next_registration;
+        self.persistent.next_registration += 1;
+        self.persistent.live.insert(
+            number,
+            Live {
+                peer: exposure.client,
+                deployment: exposure.deployment,
+                ranges: exposure.ranges,
+                fabric: true,
+                reader: exposure.reader,
+                fabric_only: true,
+            },
+        );
+        Response::Exposed {
+            exposure: number,
+            metadata: Vec::new(),
+            regions,
+        }
     }
 
     /// Records that a proven peer Transfer Server of `deployment` is now running at
@@ -343,6 +376,7 @@ impl Exposures {
                                 ranges: exposure.ranges.clone(),
                                 fabric: exposure.fabric.iter().any(Option::is_some),
                                 reader: exposure.reader,
+                                fabric_only: false,
                             },
                         );
                         (
@@ -391,9 +425,9 @@ impl Exposures {
             .live
             .get(&exposure)
             .is_some_and(|live| live.peer == peer)
-            && self.persistent.live.remove(&exposure).is_some()
+            && let Some(live) = self.persistent.live.remove(&exposure)
         {
-            deregister = true;
+            deregister = !live.fabric_only;
         }
         if self
             .in_flight
@@ -495,7 +529,9 @@ impl Exposures {
         let mut to_deregister = Vec::with_capacity(live.len());
         for number in live {
             if let Some(live) = self.persistent.live.remove(&number) {
-                to_deregister.push(number);
+                if !live.fabric_only {
+                    to_deregister.push(number);
+                }
                 exposures.insert(
                     number,
                     Awaited {
@@ -579,11 +615,16 @@ impl Exposures {
             .filter(|(_, live)| live.peer == id)
             .map(|(number, _)| *number)
             .collect();
-        for number in &ended {
-            self.persistent.live.remove(number);
+        let mut to_deregister = Vec::with_capacity(ended.len());
+        for number in ended {
+            if let Some(live) = self.persistent.live.remove(&number)
+                && !live.fabric_only
+            {
+                to_deregister.push(number);
+            }
         }
         let had_staging = self.persistent.staged.remove(&id);
-        (ended, had_staging)
+        (to_deregister, had_staging)
     }
 
     /// Transitions all exposures of a disconnected Transfer Server `pid` to dying and returns the
@@ -638,7 +679,8 @@ impl Exposures {
         changed
     }
 
-    /// Removes and returns live exposure numbers touching `allocation` so they are deregistered.
+    /// Removes live exposures touching `allocation` and returns the staged exposure numbers to
+    /// deregister in the Transfer Server.
     pub(super) fn allocation_released(&mut self, allocation: &Allocation) -> Vec<u64> {
         let exposed: Vec<u64> = self
             .persistent
@@ -647,10 +689,15 @@ impl Exposures {
             .filter(|(_, live)| live.ranges.iter().any(|(of, ..)| of == allocation))
             .map(|(&number, _)| number)
             .collect();
-        for number in &exposed {
-            self.persistent.live.remove(number);
+        let mut to_deregister = Vec::with_capacity(exposed.len());
+        for number in exposed {
+            if let Some(live) = self.persistent.live.remove(&number)
+                && !live.fabric_only
+            {
+                to_deregister.push(number);
+            }
         }
-        exposed
+        to_deregister
     }
 }
 
@@ -933,5 +980,128 @@ mod tests {
         ));
         assert_eq!(exposures.take_settled().len(), 1);
         assert!(exposures.prove_empty().is_some());
+    }
+
+    /// A fabric-only exposure occupies zero staging bytes, does not appear in `live_allocations()`
+    /// (which tracks Transfer Server GPU context pins), sends no `Event::Deregister` on `Unexpose`,
+    /// `revoke`, `client_gone`, or `allocation_released`, and still participates in borrow
+    /// revocations until explicit `Unexpose` or `PeerReader::generation` advance.
+    #[test]
+    fn fabric_only_exposure_skips_deregister_while_preserving_revocation_safety() {
+        let mut exposures = Exposures::new();
+        let reader = PeerReader {
+            server: [0xEF; 16],
+            generation: 4,
+        };
+        let fabric = FabricExport {
+            handle: FabricHandle([9; 64]),
+            bytes: 4096,
+            offset: 0,
+        };
+        let region = Registration {
+            end: ::storage::protocol::LinkEnd::Device { gpu: [1; 16] },
+            key: 0,
+            address: 0,
+            bytes: 4096,
+            fabric: Some(fabric),
+        };
+        let reply = exposures.expose_fabric_only(
+            Exposure {
+                client: 20,
+                request: 1,
+                deployment: "dep".into(),
+                ranges: dummy_range(),
+                fabric: vec![Some(fabric)],
+                reader: Some(reader),
+            },
+            vec![region.clone()],
+        );
+        let Response::Exposed {
+            exposure: num,
+            metadata,
+            regions,
+        } = reply
+        else {
+            panic!("expected Response::Exposed");
+        };
+        assert!(metadata.is_empty());
+        assert_eq!(regions, vec![region]);
+        assert_eq!(exposures.staged_bytes(20), 0);
+        assert!(exposures.live_allocations().is_empty());
+
+        // Revocation must NOT ask the Transfer Server to deregister a fabric-only exposure,
+        // yet MUST wait for explicit `Unexpose` before settling the borrow.
+        let to_deregister = exposures.revoke(
+            "dep".into(),
+            real_revoke(),
+            dummy_range(),
+            false,
+            BTreeSet::new(),
+        );
+        assert!(to_deregister.is_empty());
+        assert!(exposures.take_settled().is_empty());
+
+        assert!(!exposures.unexpose(20, "dep", num, Some(reader)));
+        assert_eq!(exposures.take_settled().len(), 1);
+        assert!(exposures.prove_empty().is_some());
+
+        // `client_gone` and `allocation_released` also emit no `Deregister` for fabric-only
+        // exposures, and `had_staging` stays false.
+        let _ = exposures.expose_fabric_only(
+            Exposure {
+                client: 21,
+                request: 2,
+                deployment: "dep".into(),
+                ranges: dummy_range(),
+                fabric: vec![Some(fabric)],
+                reader: None,
+            },
+            vec![reg()],
+        );
+        let (gone_dereg, had_staging) = exposures.client_gone(21);
+        assert!(gone_dereg.is_empty());
+        assert!(!had_staging);
+
+        let _ = exposures.expose_fabric_only(
+            Exposure {
+                client: 22,
+                request: 3,
+                deployment: "dep".into(),
+                ranges: dummy_range(),
+                fabric: vec![Some(fabric)],
+                reader: None,
+            },
+            vec![reg()],
+        );
+        assert!(
+            exposures
+                .allocation_released(&Allocation::Storage { storage: 1 })
+                .is_empty()
+        );
+        assert!(exposures.prove_empty().is_some());
+    }
+
+    /// Snapshots serialized before `Live::fabric_only` existed deserialize with
+    /// `fabric_only == false` so live switchover continues deregistering staged exposures.
+    #[test]
+    fn legacy_exposures_state_without_fabric_only_restores_as_staged() {
+        let legacy_json = serde_json::json!({
+            "next_registration": 2,
+            "live": {
+                "1": {
+                    "peer": 7,
+                    "deployment": "dep",
+                    "ranges": [[{"storage": {"storage": 1}}, 0, 4096]],
+                    "fabric": false,
+                    "reader": null
+                }
+            },
+            "staged": [7]
+        });
+        let state: ExposuresState = serde_json::from_value(legacy_json).unwrap();
+        let mut exposures = Exposures::restore(state);
+        assert_eq!(exposures.staged_bytes(7), 4096);
+        assert_eq!(exposures.live_allocations().len(), 1);
+        assert!(exposures.unexpose(7, "dep", 1, None));
     }
 }

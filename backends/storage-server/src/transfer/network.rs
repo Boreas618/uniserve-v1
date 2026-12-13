@@ -883,21 +883,24 @@ impl Network {
 
     /// Asks each peer host referenced by `moves` to expose its regions (deduplicated per
     /// endpoint, deployment, and transport), returning the resolved remote sources and the
-    /// exposure leases to release when the task ends. On error or unwind, every already-acquired
-    /// exposure is automatically deregistered via RAII guards.
+    /// exposure leases to release when the task ends. Groups listed in `fabric_only_groups` request
+    /// a zero-staging NVLink fabric exposure (`Request::Expose { fabric_only: true }`). On error
+    /// or unwind, every already-acquired exposure is automatically deregistered via RAII guards.
     pub(super) fn expose_sources(
         &self,
         moves: &[Inbound],
+        fabric_only_groups: &HashSet<(String, String, Transport)>,
         cancelled: &AtomicBool,
     ) -> Result<(ExposedSources, Vec<Lease>), (TaskFailure, String)> {
         let mut leases = LeaseBatchGuard::new(self);
-        let sources = self.expose_wanted(moves, cancelled, &mut leases)?;
+        let sources = self.expose_wanted(moves, fabric_only_groups, cancelled, &mut leases)?;
         Ok((sources, leases.into_leases()))
     }
 
     fn expose_wanted(
         &self,
         moves: &[Inbound],
+        fabric_only_groups: &HashSet<(String, String, Transport)>,
         cancelled: &AtomicBool,
         leases: &mut LeaseBatchGuard<'_>,
     ) -> Result<ExposedSources, (TaskFailure, String)> {
@@ -929,6 +932,8 @@ impl Network {
             if cancelled.load(Ordering::Acquire) {
                 return Err(copy("the task was cancelled while exposing regions".into()));
             }
+            let fabric_only =
+                fabric_only_groups.contains(&(endpoint.clone(), deployment.clone(), transport));
             let extents: Vec<Extent> = regions
                 .into_iter()
                 .flat_map(|(region, reached)| {
@@ -947,6 +952,7 @@ impl Network {
                 &deployment,
                 (extents.clone(), bytes),
                 transport,
+                fabric_only,
                 cancelled,
             )?;
             leases.push(lease);
@@ -1155,6 +1161,7 @@ impl Network {
         deployment: &str,
         (ranges, bytes): (Vec<Extent>, u64),
         transport: Transport,
+        fabric_only: bool,
         cancelled: &AtomicBool,
     ) -> Result<ExposedRanges, (TaskFailure, String)> {
         if cancelled.load(Ordering::Acquire) {
@@ -1164,7 +1171,8 @@ impl Network {
         }
         let secret = self.secret(deployment)?;
         let slot = self.host(endpoint);
-        if let Err(cancelled) = slot.reserve(bytes, self.peer_staging_bytes, cancelled) {
+        let reserve_bytes = if fabric_only { 0 } else { bytes };
+        if let Err(cancelled) = slot.reserve(reserve_bytes, self.peer_staging_bytes, cancelled) {
             drop(slot);
             self.prune_disconnected(endpoint);
             return Err(cancelled);
@@ -1172,8 +1180,8 @@ impl Network {
         // Own the staging reservation—and, as soon as the peer returns an exposure id, the remote
         // exposure—in an RAII guard declared before `host`. Any error or unwind after `host.expose`
         // drops `host` first (releasing the peer slot lock) and then automatically sends
-        // `Unexpose(exposure)` and unreserves `bytes`.
-        let mut guard = ExposureGuard::reserved(self, endpoint, deployment, slot, bytes);
+        // `Unexpose(exposure)` and unreserves `reserve_bytes`.
+        let mut guard = ExposureGuard::reserved(self, endpoint, deployment, slot, reserve_bytes);
         let (exposure, resolved) = {
             let slot_ref = guard
                 .slot_clone()
@@ -1183,6 +1191,7 @@ impl Network {
                 endpoint,
                 deployment,
                 ranges = ranges.len(),
+                fabric_only,
                 "asking another host to expose ranges"
             );
             let (exposure, metadata, ranges) = host
@@ -1192,6 +1201,7 @@ impl Network {
                     ranges,
                     transport,
                     self.reader,
+                    fabric_only,
                 )
                 .map_err(|error| {
                     let failure = match &error {
@@ -1209,7 +1219,25 @@ impl Network {
                 })?;
             guard.arm(exposure);
 
-            let resolved = if transport == Transport::Mooncake {
+            let resolved = if fabric_only
+                && metadata.is_empty()
+                && !ranges.is_empty()
+                && ranges.iter().all(|range| range.fabric.is_some())
+            {
+                // The peer served a zero-staging NVLink fabric-only exposure: release the peer
+                // connection slot immediately without touching the NIXL or Mooncake agent.
+                drop(host);
+                tracing::debug!(
+                    endpoint,
+                    exposure,
+                    regions = ranges.len(),
+                    "another host exposed fabric-only regions without RDMA staging"
+                );
+                ranges
+                    .into_iter()
+                    .map(|range| (range, RemoteTarget::FabricOnly))
+                    .collect()
+            } else if transport == Transport::Mooncake {
                 // The metadata is the engine's segment name, opened afresh so that its description
                 // states the regions just registered.
                 let name = String::from_utf8(metadata).map_err(|_| {
@@ -1404,6 +1432,7 @@ impl Host {
         ranges: Vec<Extent>,
         transport: Transport,
         reader: Option<PeerReader>,
+        fabric_only: bool,
     ) -> ::storage::Result<(u64, Vec<u8>, Vec<Registration>)> {
         // A server that ended or restarted since the last task closed the
         // connection: reading what it sent shows the end. A connection proves one deployment.
@@ -1420,15 +1449,27 @@ impl Host {
                 &mut self.connection.insert((deployment.to_owned(), client)).1
             }
         };
-        let responded = client.expose_as(deployment.to_owned(), ranges.clone(), transport, reader);
+        let responded = client.expose_with(
+            deployment.to_owned(),
+            ranges.clone(),
+            transport,
+            reader,
+            fabric_only,
+        );
         if let Err(::storage::Error::Io(_) | ::storage::Error::Protocol(_)) = &responded {
             self.connection = None;
-            // If an idle cached connection closed between `pump` and `expose_as`, reconnect once
+            // If an idle cached connection closed between `pump` and `expose_with`, reconnect once
             // and retry the expose request.
             if reused {
                 let client = Client::connect_peer(endpoint, deployment, secret)?;
                 let client = &mut self.connection.insert((deployment.to_owned(), client)).1;
-                let retried = client.expose_as(deployment.to_owned(), ranges, transport, reader);
+                let retried = client.expose_with(
+                    deployment.to_owned(),
+                    ranges,
+                    transport,
+                    reader,
+                    fabric_only,
+                );
                 if let Err(::storage::Error::Io(_) | ::storage::Error::Protocol(_)) = &retried {
                     self.connection = None;
                 }
@@ -1641,6 +1682,7 @@ mod tests {
             "test",
             (Vec::new(), 0),
             Transport::Nixl,
+            false,
             &cancelled,
         );
         assert!(result.is_err());
@@ -1670,6 +1712,7 @@ mod tests {
                 "test",
                 (Vec::new(), 0),
                 Transport::Nixl,
+                false,
                 &waiter_cancelled,
             )
         });
@@ -1754,6 +1797,7 @@ mod tests {
             "test",
             (Vec::new(), 0),
             Transport::Nixl,
+            false,
             &cancelled,
         );
         assert!(matches!(result, Err((TaskFailure::Unreachable, _))));
@@ -2111,6 +2155,7 @@ mod tests {
                 BYTES,
             ),
             Transport::Mooncake,
+            false,
             &cancelled,
         );
         assert!(result.is_err());
@@ -2172,10 +2217,73 @@ mod tests {
             round: 0,
         }];
         let cancelled = AtomicBool::new(false);
-        let err = network.expose_sources(&moves, &cancelled).err().unwrap();
+        let err = network
+            .expose_sources(&moves, &HashSet::new(), &cancelled)
+            .err()
+            .unwrap();
         assert!(err.1.contains("exposed 0 of 1 ranges"), "{}", err.1);
         assert_eq!(peer.join().unwrap(), vec![EXPOSURE]);
         let slot = network.existing_host(&endpoint).unwrap();
         assert_eq!(::service::lock(&slot.state).exposed, 0);
+    }
+
+    /// A fabric-only peer response (`metadata: []`, every region carrying `FabricExport`) resolves
+    /// to `RemoteTarget::FabricOnly` without loading NIXL metadata, reserves zero bytes against
+    /// `peer_staging_bytes`, and sends `Unexpose` cleanly when released.
+    #[test]
+    fn expose_fabric_only_resolves_without_rdma_metadata_or_staging_reservation() {
+        const EXPOSURE: u64 = 99;
+        const BYTES: u64 = 4096;
+        let gpu = [0x44; 16];
+        let export = FabricExport {
+            handle: ::storage::protocol::FabricHandle([0x55; 64]),
+            bytes: BYTES,
+            offset: 0,
+        };
+        let (endpoint, peer) = spawn_fake_peer(
+            EXPOSURE,
+            Vec::new(),
+            vec![Registration {
+                end: LinkEnd::Device { gpu },
+                address: 0,
+                bytes: BYTES,
+                key: 0,
+                fabric: Some(export),
+            }],
+        );
+
+        // Configure a tiny `peer_staging_bytes` cap smaller than `BYTES`: a fabric-only exposure
+        // reserves 0 staging bytes and still succeeds immediately.
+        let network = Network::new(Transports::Selected, "node".to_owned(), Some(1024), None);
+        network.admit("dep".into(), PeerSecret([4; 32]));
+        let cancelled = AtomicBool::new(false);
+        let (lease, ranges) = network
+            .expose(
+                &endpoint,
+                "dep",
+                (
+                    vec![Extent {
+                        region: Region::Tensor {
+                            key: ::storage::Key([0x77; 32]),
+                            at: Some(::storage::protocol::Location::Device { gpu }),
+                        },
+                        offset: 0,
+                        bytes: BYTES,
+                    }],
+                    BYTES,
+                ),
+                Transport::Nixl,
+                true,
+                &cancelled,
+            )
+            .unwrap();
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0].0.fabric, Some(export));
+        assert!(matches!(ranges[0].1, RemoteTarget::FabricOnly));
+        let slot = network.existing_host(&endpoint).unwrap();
+        assert_eq!(::service::lock(&slot.state).exposed, 0);
+
+        network.unexpose(vec![lease]);
+        assert_eq!(peer.join().unwrap(), vec![EXPOSURE]);
     }
 }

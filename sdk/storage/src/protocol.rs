@@ -697,6 +697,13 @@ pub enum Request {
         /// revoked fabric exposures settle if the peer reconnects or restarts its Transfer Server.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reader: Option<PeerReader>,
+        /// When `true`, the caller intends to read every exposed range directly over the NVLink
+        /// fabric (`FabricExport`) and needs no RDMA bounce-buffer staging if every range exports a
+        /// fabric handle. Servers whose ranges all carry a fabric handle skip Transfer Server
+        /// staging and respond with empty `metadata` and fabric-bearing `regions`; otherwise they
+        /// fall back transparently to standard staged registration.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        fabric_only: bool,
     },
     /// From another host's Transfer Server: the READ operations of the peer's exposure `exposure`
     /// ended, so this host's Transfer Server lets its places go. An exposure the server does not
@@ -2026,5 +2033,59 @@ mod tests {
                 assert_eq!(&key.0[..], &raw_bytes[i * 32..(i + 1) * 32]);
             }
         }
+    }
+
+    /// `Request::Expose::fabric_only` is omitted on the wire when `false` and defaults to `false`
+    /// when decoded from an older peer's frame without the field, preserving cross-build v66
+    /// wire compatibility.
+    #[test]
+    fn expose_fabric_only_wire_backward_compatibility() {
+        #[derive(Serialize)]
+        #[serde(rename_all = "snake_case")]
+        enum LegacyRequest {
+            Expose {
+                deployment: String,
+                ranges: Vec<Extent>,
+                transport: hlse::kv::Transport,
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                reader: Option<PeerReader>,
+            },
+        }
+
+        let ranges = vec![Extent {
+            region: Region::Tensor {
+                key: Key([0x11; 32]),
+                at: Some(Location::Device { gpu: [0x22; 16] }),
+            },
+            offset: 0,
+            bytes: 4096,
+        }];
+        let legacy = LegacyRequest::Expose {
+            deployment: "dep".into(),
+            ranges: ranges.clone(),
+            transport: hlse::kv::Transport::Nixl,
+            reader: None,
+        };
+        let legacy_wire = encode(&legacy).unwrap();
+
+        let modern_default = Request::Expose {
+            deployment: "dep".into(),
+            ranges: ranges.clone(),
+            transport: hlse::kv::Transport::Nixl,
+            reader: None,
+            fabric_only: false,
+        };
+        assert_eq!(encode(&modern_default).unwrap(), legacy_wire);
+        assert_eq!(decode::<Request>(&legacy_wire).unwrap(), modern_default);
+
+        let modern_fabric_only = Request::Expose {
+            deployment: "dep".into(),
+            ranges,
+            transport: hlse::kv::Transport::Nixl,
+            reader: None,
+            fabric_only: true,
+        };
+        let fabric_wire = encode(&modern_fabric_only).unwrap();
+        assert_eq!(decode::<Request>(&fabric_wire).unwrap(), modern_fabric_only);
     }
 }
