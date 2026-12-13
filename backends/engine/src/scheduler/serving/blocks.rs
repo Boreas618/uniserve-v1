@@ -1809,7 +1809,7 @@ impl Scheduler {
             || self.below_reach(index)?
             || needs.keys().any(|&arena| {
                 self.resizing(arena)
-                    || self.arenas.is_expanding(arena)
+                    || self.arenas.is_pair_expanding(arena)
                     || self
                         .dual_pair(arena)
                         .is_some_and(|(rw, ro)| self.resizing(rw) || self.resizing(ro))
@@ -2484,7 +2484,9 @@ impl Scheduler {
         for (rw, deficit) in deficits {
             self.expand_arena(rw, deficit);
         }
-        needs.keys().any(|&arena| self.arenas.is_expanding(arena))
+        needs
+            .keys()
+            .any(|&arena| self.arenas.is_pair_expanding(arena))
     }
 
     /// The pool answered the import of `owner` short of room for its pages, which it gave up
