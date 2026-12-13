@@ -90,16 +90,14 @@ mod segments;
 
 pub(crate) use self::experts::WeightsUpdated;
 pub(crate) use self::models::AddedWeights;
-pub(crate) use self::segments::DualPoolSnapshot;
 #[cfg(test)]
 pub(crate) use self::segments::compute_temporary_host_table_parts;
+pub(crate) use self::segments::{DualPoolSnapshot, PendingSegmentReleases};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{
-    Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
-};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 
 use self::ledger::QuotaLedger;
 #[cfg(test)]
@@ -454,109 +452,59 @@ pub(crate) struct WeightBinding {
     /// `migrate_dual_segments_versioned`) so out-of-order messages cannot overwrite newer
     /// scheduler mirror state.
     dual_mirror_seq: Mutex<u64>,
-    /// Serializes the structural operations on the epoch's dual arenas
-    /// ([`Self::restructuring`], [`Self::restructuring_groups`]).
-    restructure: RestructureLocks,
+    /// Per-group structural locks serializing dual-arena snapshots and mutations on each worker
+    /// group independently ([`Self::restructuring_groups`], [`Self::restructuring`]). Stored in
+    /// strictly ascending [`GroupId`] order and always acquired in that order so disjoint DP
+    /// groups execute concurrently without false sharing or deadlock.
+    restructure: Vec<(GroupId, Mutex<()>)>,
+    /// Fallback structural lock when an epoch carries no local or remote groups.
+    restructure_fallback: Mutex<()>,
 }
 
-/// Two-level structural lock table for an epoch's dual arenas:
-/// - Level 1 (`all`): whole-epoch operations acquire `write`; per-group operations acquire `read`.
-/// - Level 2 (`groups`): per-group `Mutex<()>` entries acquired in strict ascending `GroupId`
-///   order while holding `all.read()`.
-///
-/// Disjoint worker groups (for example independent DP/EP replicas on separate GPUs) therefore run
-/// structural arena operations in parallel without deadlock, while whole-epoch operations still
-/// obtain exclusive visibility over every group.
-struct RestructureLocks {
-    all: RwLock<()>,
-    groups: BTreeMap<GroupId, Mutex<()>>,
-}
-
-impl RestructureLocks {
-    fn new(ranks: &[BoundRank], mesh: &PeerMesh) -> Self {
-        let mut groups = BTreeMap::new();
-        for rank in ranks {
-            if let Some(worker) = rank.worker.upgrade() {
-                groups
-                    .entry(worker.group())
-                    .or_insert_with(|| Mutex::new(()));
-            }
-        }
-        for group in mesh.groups() {
-            groups.entry(group).or_insert_with(|| Mutex::new(()));
-        }
-        Self {
-            all: RwLock::new(()),
-            groups,
-        }
-    }
-
-    #[expect(
-        clippy::expect_used,
-        reason = "a poisoned structural RwLock is unreachable under panic = abort"
-    )]
-    fn acquire<'a>(&'a self, group_locks: &[&'a Mutex<()>]) -> RestructureGuard<'a> {
-        if group_locks.is_empty() {
-            RestructureGuard::All {
-                _write: self.all.write().expect("structural RwLock poisoned"),
-            }
-        } else {
-            let shared = self.all.read().expect("structural RwLock poisoned");
-            let guards = group_locks.iter().map(|mutex| lock(mutex)).collect();
-            RestructureGuard::Groups {
-                _guards: guards,
-                _shared: shared,
-            }
-        }
-    }
-}
-
-/// Held guard for [`Restructuring`]. Field declaration order in `Groups` ensures Level 2
-/// per-group mutex guards drop before the Level 1 `RwLockReadGuard`.
-enum RestructureGuard<'a> {
-    All {
-        _write: RwLockWriteGuard<'a, ()>,
-    },
-    Groups {
-        _guards: Vec<MutexGuard<'a, ()>>,
-        _shared: RwLockReadGuard<'a, ()>,
-    },
-}
-
-/// The held lock of the structural operations on an epoch's dual arenas
-/// ([`WeightBinding::restructuring`], [`WeightBinding::restructuring_groups`]).
+/// The held structural lock(s) on one or more worker groups' dual arenas
+/// ([`WeightBinding::restructuring_groups`], [`WeightBinding::restructuring`]).
 ///
 /// A structural operation reads the arena's state across every host ([`WeightBinding::dual_layout`]
 /// and the other agreed snapshots) and then changes it host by host. Two such operations on the
 /// same worker group that interleave would let one read the arena while the other has changed it
 /// on some hosts and not yet on the others, which the agreement check reports as hosts that
-/// disagree; so each takes its snapshot and makes the changes that depend on it while it holds
-/// this lock. Disjoint worker groups lock only their own group entries and proceed concurrently.
+/// disagree; so each takes its snapshot and makes the changes that depend on it while holding the
+/// group lock(s). Operations on disjoint worker groups (such as independent DP ranks) acquire
+/// disjoint group locks and run in parallel.
 ///
-/// A wait on a scheduler that lasts until running requests let their pages go (a `Bound`) must
-/// not hold it, or a drain's release and a rollback's promotion would wait behind it: such a wait
-/// runs in [`Self::unlocked`], and the operation takes its snapshot again afterwards.
+/// A wait on a scheduler that lasts until running requests let their pages go (a `Bound`), as
+/// well as out-of-lock `cuMemUnmap`, `cuMemRelease`, and Storage Server retention teardown
+/// ([`PendingSegmentReleases`]), must not hold the lock: waits run in [`Self::unlocked`] and
+/// deferred segment teardown finishes after dropping the guard.
 ///
-/// Lock order: only the process that holds the schedulers (the session's head) takes the lock,
-/// and before any rank's cache lock. A peer process runs the operations the head sends it on its
-/// own ranks without taking its own lock, so two hosts never wait on each other's lock; when the
-/// link to a peer closes, the head's request returns an error and the guard is released as the
-/// operation returns.
+/// Lock order: only the process that holds the schedulers (the session's head) takes these locks,
+/// always in strictly ascending [`GroupId`] order and before any rank's `vmm_gate` or cache lock.
+/// A peer process runs the operations the head sends it on its own ranks without taking its own
+/// structural lock, so two hosts never wait on each other's lock; when the link to a peer closes,
+/// the head's request returns an error and the guards are released as the operation returns.
 pub(crate) struct Restructuring<'a> {
-    locks: &'a RestructureLocks,
-    /// Empty for whole-epoch exclusion (`All`); sorted ascending per-group locks otherwise.
-    group_locks: Vec<&'a Mutex<()>>,
-    guard: Option<RestructureGuard<'a>>,
+    locks: Vec<&'a Mutex<()>>,
+    guards: Vec<MutexGuard<'a, ()>>,
 }
 
-impl Restructuring<'_> {
-    /// Runs `wait` without the lock and takes the lock again before returning `wait`'s value. The
-    /// caller's snapshots of the arena are stale afterwards: other structural operations may have
-    /// run during `wait`.
+impl<'a> Restructuring<'a> {
+    fn acquire(locks: Vec<&'a Mutex<()>>) -> Self {
+        let mut guards = Vec::with_capacity(locks.len());
+        for mutex in &locks {
+            guards.push(lock(mutex));
+        }
+        Self { locks, guards }
+    }
+
+    /// Runs `wait` without the lock(s) and takes them again in ascending [`GroupId`] order before
+    /// returning `wait`'s value. The caller's snapshots of the arena are stale afterwards: other
+    /// structural operations may have run during `wait`.
     pub(crate) fn unlocked<T>(&mut self, wait: impl FnOnce() -> T) -> T {
-        self.guard = None;
+        self.guards.clear();
         let value = wait();
-        self.guard = Some(self.locks.acquire(&self.group_locks));
+        for mutex in &self.locks {
+            self.guards.push(lock(mutex));
+        }
         value
     }
 }
@@ -766,7 +714,17 @@ impl WeightBinding {
         let ledger = QuotaLedger::new(&ranks);
         let bound_ranks: Vec<BoundRank> = ranks.into_iter().map(BoundRank::from_rank).collect();
         let mesh = PeerMesh::new(remotes);
-        let restructure = RestructureLocks::new(&bound_ranks, &mesh);
+        let mut group_ids: Vec<GroupId> = bound_ranks
+            .iter()
+            .filter_map(|rank| rank.worker.upgrade().map(|worker| worker.group()))
+            .chain(mesh.groups())
+            .collect();
+        group_ids.sort_unstable();
+        group_ids.dedup();
+        let restructure = group_ids
+            .into_iter()
+            .map(|group| (group, Mutex::new(())))
+            .collect();
         Self {
             ranks: bound_ranks,
             mesh,
@@ -778,43 +736,36 @@ impl WeightBinding {
                 .shared_host_parts(),
             dual_mirror_seq: Mutex::new(0),
             restructure,
+            restructure_fallback: Mutex::new(()),
         }
     }
 
-    /// Takes the whole-epoch structural lock over all dual arenas, blocking while any other
-    /// whole-epoch or per-group structural operation holds a lock ([`Restructuring`]).
-    pub(crate) fn restructuring(&self) -> Restructuring<'_> {
-        let group_locks = Vec::new();
-        let guard = self.restructure.acquire(&group_locks);
-        Restructuring {
-            locks: &self.restructure,
-            group_locks,
-            guard: Some(guard),
-        }
-    }
-
-    /// Takes the structural lock strictly for the worker groups in `groups`, allowing operations
-    /// on disjoint worker groups to run concurrently while serializing overlapping groups in
-    /// ascending `GroupId` order. Falls back to [`Self::restructuring`] when `groups` is empty or
-    /// names a group not bound in this epoch (for example rankless unit-test harnesses).
+    /// Takes the structural lock(s) for `groups` in strictly ascending [`GroupId`] order,
+    /// allowing concurrent structural operations on disjoint worker groups (such as independent
+    /// DP ranks) to run in parallel without false sharing.
     pub(crate) fn restructuring_groups(&self, groups: &[GroupId]) -> Restructuring<'_> {
-        let unique: BTreeSet<GroupId> = groups.iter().copied().collect();
-        if unique.is_empty() {
+        if self.restructure.is_empty() {
+            return Restructuring::acquire(vec![&self.restructure_fallback]);
+        }
+        let locks: Vec<&Mutex<()>> = self
+            .restructure
+            .iter()
+            .filter_map(|(group, mutex)| groups.contains(group).then_some(mutex))
+            .collect();
+        if locks.is_empty() {
             return self.restructuring();
         }
-        let mut group_locks = Vec::with_capacity(unique.len());
-        for group in unique {
-            let Some(mutex) = self.restructure.groups.get(&group) else {
-                return self.restructuring();
-            };
-            group_locks.push(mutex);
+        Restructuring::acquire(locks)
+    }
+
+    /// Takes the structural locks of every worker group in the epoch in ascending [`GroupId`]
+    /// order ([`Restructuring`]).
+    pub(crate) fn restructuring(&self) -> Restructuring<'_> {
+        if self.restructure.is_empty() {
+            return Restructuring::acquire(vec![&self.restructure_fallback]);
         }
-        let guard = self.restructure.acquire(&group_locks);
-        Restructuring {
-            locks: &self.restructure,
-            group_locks,
-            guard: Some(guard),
-        }
+        let locks = self.restructure.iter().map(|(_, mutex)| mutex).collect();
+        Restructuring::acquire(locks)
     }
 
     /// Sorted, deduplicated worker groups whose local or peer ranks may reside on `gpu`.

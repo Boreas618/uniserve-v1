@@ -2946,23 +2946,32 @@ impl Readiness {
     }
 
     /// A submission that completes once the worker installed the result of every bucket of
-    /// `keys` for generation `generation` (every bucket it examines when `keys` is `None`), and
-    /// fails once the generation will not be ready. A bucket the generation does not examine is
-    /// ready. A wait for a generation whose preparation has not begun waits for it to begin.
+    /// `keys` for generation `generation` (every bucket it examines when `keys` is `None`), fails
+    /// once the generation will not be ready, or cancels immediately if the worker has shut down.
+    /// A bucket the generation does not examine is ready. A wait for a generation whose
+    /// preparation has not begun waits for it to begin.
     pub(crate) fn wait(&self, generation: u64, keys: Option<Vec<Key>>) -> Submission {
         let (submission, state) = Submission::pending(SubmissionId(generation));
 
-        let settled = {
+        let (cancelled, settled) = {
             let mut inner = lock(&self.inner);
-            let key_ids = keys.map(|ks| ks.iter().map(|k| inner.intern_key(k)).collect());
-            inner
-                .waiters
-                .entry(generation)
-                .or_default()
-                .push((key_ids, state));
-            inner.settle_generation(generation)
+            if inner.coord.is_shut_down() {
+                (true, Vec::new())
+            } else {
+                let key_ids = keys.map(|ks| ks.iter().map(|k| inner.intern_key(k)).collect());
+                inner
+                    .waiters
+                    .entry(generation)
+                    .or_default()
+                    .push((key_ids, Arc::clone(&state)));
+                (false, inner.settle_generation(generation))
+            }
         };
-        finish(settled);
+        if cancelled {
+            state.finish(Status::Cancelled);
+        } else {
+            finish(settled);
+        }
         submission
     }
 }

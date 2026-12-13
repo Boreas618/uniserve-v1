@@ -1467,3 +1467,131 @@ fn multi_host_startup_warms_concurrently_before_route_stage_cold_install_handsha
         }
     });
 }
+
+/// Regression test for the rollback worker-join sticky fault (`planes.rs:216`):
+///
+/// Off-control-thread background jobs (`Lane::Serial` drain step-page release, promote/sleep/wake,
+/// generation prepare/switch/commit/rollback) and trial bucket switcher threads hold strong
+/// `Arc<Route>` and `Arc<Worker>` clones. `Engine::close_with` must close local worker queues and
+/// invoke `quiesce_background` (joining those threads so they unwind and drop their `Arc`s)
+/// strictly BEFORE `ExecutionPlane::join_workers` asserts unique `Arc<Worker>` ownership via
+/// `Arc::into_inner`.
+#[test]
+fn close_with_quiesces_background_route_and_worker_holders_before_joining_workers() {
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let (worker, route) = spawn_worker_route(background, None, None, None);
+
+        // Background holder 1: models an off-control-thread job holding `Arc<Route>` (for example,
+        // `epoch_ctrl::drain` idle step-page release on `Lane::Serial` or `generation::Switching`)
+        // that is still running when `SIGTERM` / rollback teardown enters `Engine::close_with`.
+        let (route_entered_tx, route_entered_rx) = crossbeam_channel::bounded::<()>(1);
+        let (route_release_tx, route_release_rx) = crossbeam_channel::bounded::<()>(1);
+        let bg_route = Arc::clone(&route);
+        let events_route = Arc::clone(&events);
+        let route_holder = std::thread::spawn(move || {
+            let _ = route_entered_tx.send(());
+            route_release_rx
+                .recv_timeout(LONG)
+                .expect("close_with must invoke quiesce_background before joining workers");
+            drop(bg_route);
+            service::lock(&events_route).push("route_holder_dropped");
+        });
+        route_entered_rx
+            .recv_timeout(LONG)
+            .expect("route holder started");
+
+        // Background holder 2: models a background job or trial switcher holding `Arc<Worker>`
+        // parked on a worker queue submission (`ready`) that only unwinds once Step 5a closes local
+        // worker queues.
+        let (worker_entered_tx, worker_entered_rx) = crossbeam_channel::bounded::<()>(1);
+        let bg_worker = Arc::clone(&worker);
+        let events_worker = Arc::clone(&events);
+        let worker_holder = std::thread::spawn(move || {
+            let pending = bg_worker.ready(FIRST_GENERATION + 1, None);
+            let _ = worker_entered_tx.send(());
+            let _ = pending.wait();
+            drop(bg_worker);
+            service::lock(&events_worker).push("worker_holder_dropped");
+        });
+        worker_entered_rx
+            .recv_timeout(LONG)
+            .expect("worker holder submitted pending readiness wait");
+
+        assert!(
+            Arc::strong_count(&worker) >= 3,
+            "expected execution plane, route, and background holders to hold strong worker refs"
+        );
+
+        let events_session = Arc::clone(&events);
+        let engine = build_engine(
+            vec![worker],
+            route,
+            PeerLinks::standalone(),
+            Box::new(move || {
+                service::lock(&events_session).push("session_closed");
+                Ok(())
+            }),
+        );
+
+        let events_quiesce = Arc::clone(&events);
+        let closed = engine.close_with(
+            background,
+            &mut (),
+            |(), _, _| {},
+            move |()| {
+                // Step 5a already closed worker queues and shut down readiness, so `worker_holder`
+                // unwinds without deadlocking, and releasing + joining `route_holder` drops every
+                // external `Arc<Route>` / `Arc<Worker>` before Step 5c runs `Arc::into_inner`.
+                worker_holder
+                    .join()
+                    .expect("worker holder unwinds after worker queue close");
+                let _ = route_release_tx.send(());
+                route_holder
+                    .join()
+                    .expect("route holder exits during quiesce_background");
+                service::lock(&events_quiesce).push("background_quiesced");
+            },
+        );
+        assert!(
+            closed.is_ok(),
+            "Engine::close_with must succeed without strong-ref worker join error: {closed:?}"
+        );
+
+        let trace = service::lock(&events).clone();
+        let quiesce_pos = trace
+            .iter()
+            .position(|e| *e == "background_quiesced")
+            .expect("background_quiesced recorded");
+        let session_pos = trace
+            .iter()
+            .position(|e| *e == "session_closed")
+            .expect("session_closed recorded");
+        assert!(
+            quiesce_pos < session_pos,
+            "background holders must quiesce before storage session teardown: {trace:?}"
+        );
+    });
+}
+
+#[test]
+fn readiness_wait_submitted_after_worker_queue_close_cancels_immediately() {
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let (worker, route) = spawn_worker_route(background, None, None, None);
+        let _ = worker.begin_close_queue();
+        worker.finish_close_queue();
+        let late_wait = worker.ready(FIRST_GENERATION + 1, None);
+        assert!(
+            matches!(
+                late_wait.wait(),
+                crate::worker::completion::Status::Cancelled
+            ),
+            "late Readiness::wait after worker shutdown must cancel immediately"
+        );
+        drop(route);
+        Arc::into_inner(worker)
+            .expect("unique worker ownership after route drop")
+            .close()
+            .expect("worker closes cleanly");
+    });
+}

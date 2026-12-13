@@ -760,6 +760,7 @@ impl Arenas {
         ensures
             final(self).wf(),
             final(self).spec_ledger() == old(self).spec_ledger(),
+            final(self).view().flights == old(self).view().flights,
             unheld_monotone(*old(self), *final(self)),
     {
         let mut outputs: Vec<Output> = Vec::new();
@@ -768,6 +769,7 @@ impl Arenas {
                 self.wf(),
                 self.spec_ledger() == old(self).spec_ledger(),
                 self.arenas@ == old(self).arenas@,
+                self.flights == old(self).flights,
             decreases self.outputs.view().len(),
         {
             let ghost pre = self.view();
@@ -1156,6 +1158,104 @@ impl Arenas {
         match self.flights.get(&id) {
             Some(flight) => Some(flight.block),
             None => None,
+        }
+    }
+
+    /// Two well-formed ledgers with identical `view().flights` report the exact same
+    /// [`Self::spec_flight_set`] for every move number `id`.
+    pub(crate) proof fn lemma_same_flights_same_flight_set(a: Arenas, b: Arenas, id: u64)
+        requires
+            a.wf(),
+            b.wf(),
+            a.view().flights == b.view().flights,
+        ensures
+            a.spec_flight_set(id) == b.spec_flight_set(id),
+    {
+        reveal(Arenas::spec_flight_set);
+        reveal(spec_flights_map_wf);
+        a.flights.lemma_wf_lens();
+        b.flights.lemma_wf_lens();
+        assert(spec_flights_map_wf(a.flights.keys_spec(), a.flights.vals_spec()));
+        assert(spec_flights_map_wf(b.flights.keys_spec(), b.flights.vals_spec()));
+        if a.flights.dom_spec().contains(id) {
+            let i = choose|i: int|
+                0 <= i < a.flights.keys_spec().len() && a.flights.keys_spec()[i] == id;
+            a.flights.lemma_map_view_at(i);
+            assert(a.flights.keys_spec()[i] == a.flights.vals_spec()[i].id);
+            assert(b.flights.vals_spec()[i] == a.flights.vals_spec()[i]);
+            assert(b.flights.keys_spec()[i] == b.flights.vals_spec()[i].id);
+            b.flights.lemma_map_view_at(i);
+            assert(b.flights.dom_spec().contains(id));
+        } else if b.flights.dom_spec().contains(id) {
+            let i = choose|i: int|
+                0 <= i < b.flights.keys_spec().len() && b.flights.keys_spec()[i] == id;
+            b.flights.lemma_map_view_at(i);
+            assert(b.flights.keys_spec()[i] == b.flights.vals_spec()[i].id);
+            assert(a.flights.vals_spec()[i] == b.flights.vals_spec()[i]);
+            assert(a.flights.keys_spec()[i] == a.flights.vals_spec()[i].id);
+            a.flights.lemma_map_view_at(i);
+            assert(a.flights.dom_spec().contains(id));
+        }
+    }
+
+    /// Every `Arenas::take` step other than `Input::Finished` preserves [`Self::spec_flight_set`]
+    /// for every flight already in flight before the step (`spec_flights`).
+    pub(crate) proof fn lemma_take_keeps_flight_set(
+        pre: Arenas,
+        post: Arenas,
+        input: Input,
+        id: u64,
+    )
+        requires
+            pre.wf(),
+            post.wf(),
+            spec_take(pre.view(), post.view(), input),
+            !matches!(input, Input::Finished(_)),
+            pre.spec_flight_set(id).is_some(),
+        ensures
+            post.spec_flight_set(id) == pre.spec_flight_set(id),
+    {
+        reveal(Arenas::spec_flight_set);
+        reveal(spec_flights_map_wf);
+        pre.flights.lemma_wf_lens();
+        post.flights.lemma_wf_lens();
+        assert(spec_flights_map_wf(pre.flights.keys_spec(), pre.flights.vals_spec()));
+        assert(spec_flights_map_wf(post.flights.keys_spec(), post.flights.vals_spec()));
+        let i = choose|i: int|
+            0 <= i < pre.flights.keys_spec().len() && pre.flights.keys_spec()[i] == id;
+        pre.flights.lemma_map_view_at(i);
+        let fl = pre.flights.vals_spec()[i];
+        assert(pre.flights.keys_spec()[i] == fl.id);
+        assert(fl.id == id);
+        match input {
+            Input::Migrated(_) | Input::Repoint { .. } => {
+                assert(post.view().flights.contains(fl));
+                let j = choose|j: int|
+                    0 <= j < post.flights.vals_spec().len() && post.flights.vals_spec()[j] == fl;
+                assert(post.flights.keys_spec()[j] == post.flights.vals_spec()[j].id);
+                post.flights.lemma_map_view_at(j);
+            }
+            Input::Answered(_) => {
+                if is_publish_question(pre.view().question) {
+                    assert(post.view().flights.contains(fl));
+                    let j = choose|j: int|
+                        0 <= j < post.flights.vals_spec().len() && post.flights.vals_spec()[j] == fl;
+                    assert(post.flights.keys_spec()[j] == post.flights.vals_spec()[j].id);
+                    post.flights.lemma_map_view_at(j);
+                } else {
+                    Self::lemma_same_flights_same_flight_set(pre, post, id);
+                }
+            }
+            Input::Release { .. } => {
+                let fl2 = post.flights.vals_spec()[i];
+                assert(fl2.id == fl.id && fl2.block == fl.block);
+                assert(post.flights.keys_spec()[i] == fl2.id);
+                post.flights.lemma_map_view_at(i);
+            }
+            Input::Finished(_) => {}
+            _ => {
+                Self::lemma_same_flights_same_flight_set(pre, post, id);
+            }
         }
     }
 

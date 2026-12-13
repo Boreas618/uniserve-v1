@@ -259,7 +259,15 @@ impl BufferPool {
         // owners' private-validity invariant carries over by `lemma_owners_priv_valid_wf_table`:
         // hidden, their quantifiers stay out of this proof's context.
         hide(super::topology::Topology::wf);
+        hide(super::pages::Paging::wf);
+        hide(super::outbox::Outbox::wf);
         hide(owners_priv_valid_wf);
+        hide(cache_entries_wf);
+        hide(copies_fill_disjoint);
+        hide(fill_copies_cache_wf);
+        hide(copies_valid_mem_wf);
+        hide(memories_indices_wf);
+        hide(regions_covered);
         let ghost pre_owners = self.workload.owners.vals_spec();
         let ghost pre_owners_map = self.workload.owners.map_view();
         let ghost pre_owner = pre_owners[oidx as int];

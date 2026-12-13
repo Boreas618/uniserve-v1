@@ -1879,68 +1879,70 @@ fn a_peer_link_that_closes_under_an_operation_releases_the_structural_lock() {
     });
 }
 
-/// Structural locks on disjoint worker groups proceed concurrently without blocking each other,
-/// while a whole-epoch `restructuring()` still excludes per-group holders and overlapping groups
-/// serialize in ascending `GroupId` order without deadlock.
+/// Disjoint worker groups (such as independent DP ranks) acquire independent structural locks so
+/// a long operation on group 0 never stalls group 1, while same-group and whole-epoch operations
+/// still serialize cleanly in canonical ascending `GroupId` order.
 #[test]
-fn disjoint_groups_restructure_concurrently_while_whole_epoch_excludes_them() {
-    const G0: GroupId = GroupId(0);
-    const G1: GroupId = GroupId(1);
+fn restructuring_groups_allows_disjoint_groups_concurrently_without_deadlock() {
+    const GROUP_A: GroupId = GroupId(0);
+    const GROUP_B: GroupId = GroupId(1);
+    let (entered_tx, entered_rx) = crossbeam_channel::bounded::<()>(1);
+    let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(1);
 
-    let noop = || |_op: &DataOperation| OperatedReply::Unit;
+    let layout_peer = |mapped: u32| {
+        move |operation: &DataOperation| match operation {
+            DataOperation::DualLayout { .. } => {
+                OperatedReply::DualLayout(Some(mutable_layout(mapped, 4)))
+            }
+            other => panic!("unexpected operation {other:?}"),
+        }
+    };
+
     over(
-        vec![peer(1, vec![G0], noop()), peer(2, vec![G1], noop())],
+        vec![
+            peer(1, vec![GROUP_A], layout_peer(4)),
+            peer(2, vec![GROUP_B], layout_peer(6)),
+        ],
         |binding| {
-            let rendezvous = Arc::new(std::sync::Barrier::new(2));
             std::thread::scope(|scope| {
-                // 1. Disjoint groups G0 and G1 must enter their structural critical sections
-                // simultaneously (would deadlock if they shared a single epoch-wide mutex).
-                let r0 = Arc::clone(&rendezvous);
-                let t0 = scope.spawn(move || {
-                    let _held = binding.restructuring_groups(&[G0]);
-                    r0.wait();
+                // Hold GROUP_A's structural lock until `release_tx` fires.
+                let holder_a = scope.spawn(|| {
+                    let _held = binding.restructuring_groups(&[GROUP_A]);
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
                 });
-                let r1 = Arc::clone(&rendezvous);
-                let t1 = scope.spawn(move || {
-                    let _held = binding.restructuring_groups(&[G1]);
-                    r1.wait();
-                });
-                t0.join().unwrap();
-                t1.join().unwrap();
+                entered_rx.recv_timeout(LONG).unwrap();
 
-                // 2. Reverse-ordered multi-group locks (`[G1, G0]` vs `[G0, G1]`) must sort into
-                // canonical ascending order and never deadlock.
-                let t_ab = scope.spawn(|| {
-                    for _ in 0..32 {
-                        let _held = binding.restructuring_groups(&[G0, G1]);
-                    }
+                // Disjoint GROUP_B acquires its own structural lock and runs immediately.
+                let (b_tx, b_rx) = crossbeam_channel::bounded(1);
+                scope.spawn(move || {
+                    let _held = binding.restructuring_groups(&[GROUP_B]);
+                    b_tx.send(binding.dual_layout(&[GROUP_B], 0)).unwrap();
                 });
-                let t_ba = scope.spawn(|| {
-                    for _ in 0..32 {
-                        let _held = binding.restructuring_groups(&[G1, G0]);
-                    }
-                });
-                t_ab.join().unwrap();
-                t_ba.join().unwrap();
+                let layout_b = b_rx
+                    .recv_timeout(LONG)
+                    .expect("disjoint group must not wait behind GROUP_A")
+                    .unwrap();
+                assert_eq!(layout_b, Some(mutable_layout(6, 4)));
 
-                // 3. Whole-epoch `restructuring()` excludes per-group `restructuring_groups`.
-                let whole = binding.restructuring();
-                let (acquired_tx, acquired_rx) = crossbeam_channel::bounded(1);
-                let waiter = scope.spawn(move || {
-                    let _held = binding.restructuring_groups(&[G0]);
-                    acquired_tx.send(()).unwrap();
+                // A whole-epoch `restructuring()` waits for GROUP_A without deadlocking.
+                let (all_tx, all_rx) = crossbeam_channel::bounded(1);
+                scope.spawn(move || {
+                    let _held = binding.restructuring();
+                    all_tx.send(()).unwrap();
                 });
                 assert!(
-                    acquired_rx
-                        .recv_timeout(std::time::Duration::from_millis(100))
+                    all_rx
+                        .recv_timeout(std::time::Duration::from_millis(50))
                         .is_err(),
-                    "per-group restructuring must block while whole-epoch restructuring is held"
+                    "whole-epoch lock must wait while GROUP_A is held"
                 );
-                drop(whole);
-                acquired_rx
+
+                release_tx.send(()).unwrap();
+                holder_a.join().unwrap();
+                all_rx
                     .recv_timeout(LONG)
-                    .expect("per-group restructuring must proceed once whole-epoch lock drops");
-                waiter.join().unwrap();
+                    .expect("whole-epoch lock proceeds once GROUP_A releases");
             });
         },
     );

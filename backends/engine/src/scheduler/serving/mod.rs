@@ -1289,7 +1289,7 @@ impl Scheduler {
         if self.blocks.evicts.pending_evicts.is_empty() {
             return;
         }
-        let keys = std::mem::take(&mut self.blocks.evicts.pending_evicts);
+        let keys = self.blocks.evicts.pending_evicts.take();
         let marked = &self.blocks.evicts.maintenance;
         let (maintenance, online): (Vec<storage::Key>, Vec<storage::Key>) =
             keys.into_iter().partition(|key| marked.contains(key));
@@ -1314,7 +1314,7 @@ impl Scheduler {
         if self.blocks.evicts.kept.is_empty() {
             return;
         }
-        let keys = std::mem::take(&mut self.blocks.evicts.kept);
+        let keys = self.blocks.evicts.kept.take();
         self.submit_evicts(keys);
     }
 
@@ -1329,7 +1329,7 @@ impl Scheduler {
         for key in keys {
             self.blocks.reserve.kept(key);
         }
-        self.pair.cancel_held_evicts(|key| keys.contains(key));
+        self.pair.cancel_held_evict_keys(keys);
     }
 
     /// Single-key variant of [`Self::clear_evict_retries`] for `Completion::Committed` and
@@ -1337,7 +1337,7 @@ impl Scheduler {
     pub(super) fn clear_evict_retry_key(&mut self, key: &storage::Key) {
         self.blocks.evicts.clear_retry_key(key);
         self.blocks.reserve.kept(key);
-        self.pair.cancel_held_evicts(|k| k == key);
+        self.pair.cancel_held_evict_key(key);
     }
 
     /// Whether every group that caches `key` currently holds it (`holder_count > 0`), so no group
@@ -1592,9 +1592,6 @@ impl Scheduler {
         for key in unheld_for_bounds {
             self.note_unheld_key_for_bounds(key);
         }
-        if unheld_shared && let Some(home) = home {
-            self.notify_group_ro_donor_freed(home);
-        }
         // A load under way into the owner, or waiting to start, ends with it: the machine
         // forgot the request.
         let mut dropped_loading = Vec::new();
@@ -1644,6 +1641,9 @@ impl Scheduler {
             // the lend ends. The request leaves its group here; the row stays counted with the
             // standing lend ([`HandoffState::standing`]).
             _ => self.unhold(home),
+        }
+        if unheld_shared && let Some(home) = home {
+            self.notify_group_ro_donor_freed(home);
         }
         if dropped_transfer {
             self.wake_short_imports();
@@ -2387,12 +2387,8 @@ impl Scheduler {
                     || !self.tier.store_copies.is_empty()
                     || !self.tier.load_copies.is_empty();
                 if has_active_hold {
-                    let mut kept_seen: HashSet<
-                        storage::Key,
-                        crate::scheduler::catalogue::FastBuildHasher,
-                    > = self.blocks.evicts.kept.iter().copied().collect();
                     for key in asked {
-                        if !evicted.contains(key) && kept_seen.insert(*key) {
+                        if !evicted.contains(key) {
                             self.blocks.evicts.kept.push(*key);
                         }
                     }
@@ -2561,16 +2557,16 @@ impl Scheduler {
                 self.handle_freed(&pages);
                 return;
             }
-            Completion::Move { page, to, .. } => self.allocator.moving(&page, &to).map(|()| {
-                self.note_compact_move(&page, &to);
+            Completion::Move { id, page, to, .. } => self.allocator.moving(&page, &to).map(|()| {
+                self.note_compact_move(id, &page, &to);
                 Vec::new()
             }),
             // Zero-copy duplicate repoint targets an already-resident shared page (no freshly
             // allocated destination range for the allocator to confirm); record intra-arena
             // repoints for active bounds just like `Completion::Move`, while the accompanying
             // `Completion::Fixed` fixes `page` until `Completion::Freed` returns it.
-            Completion::Repoint { page, to, .. } => {
-                self.note_compact_move(&page, &runtime::Location::Page(to));
+            Completion::Repoint { id, page, to, .. } => {
+                self.note_compact_move(id, &page, &runtime::Location::Page(to));
                 Ok(Vec::new())
             }
             // The pool states places fixed before the question that follows them on the same
@@ -2650,6 +2646,22 @@ impl Scheduler {
                     (arena == rw).then_some(ro).or((arena == ro).then_some(rw))
                 })
             });
+        // Notify verified `DualExpandPolicy` when live mutable pages are freed in `rw` so a
+        // pinned `rw` donor wakes deterministically. (`ro` frees only occur from evicting
+        // already-unheld cached blocks and cannot unpin a running holder; `ro` wakes in
+        // `release_cells`/`forget` when a running request actually unholds shared blocks, and in
+        // `note_copy_released_class` when a `Store`/`Clone` copy releases its read pin.)
+        let mut freed_arenas = Vec::new();
+        for page in pages {
+            if self
+                .dual_pair(page.arena)
+                .is_some_and(|(rw, _)| page.arena == rw)
+                && !freed_arenas.contains(&page.arena)
+            {
+                freed_arenas.push(page.arena);
+                self.expand_donor_freed(page.arena);
+            }
+        }
         // A shrinking drain gives back, and each bound shrinks its region toward it, what the
         // freed places leave unheld.
         if !pages.is_empty() && self.control.is_draining() {

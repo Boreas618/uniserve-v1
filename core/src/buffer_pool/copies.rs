@@ -2327,8 +2327,10 @@ impl BufferPool {
 
     /// Looks up the cache block occupying a physical page of a group.
     /// The result includes its class and whether the host already has
-    /// every part the group would copy. Private pages, pages still held
-    /// by a reader, and copies not visible to this session are omitted.
+    /// every part the group would copy. Private (uncached) pages and copies not visible to this
+    /// session are omitted; published cached blocks held by running readers are included so
+    /// switch-reclaim tail demand, holder identification, and yielding offload see every cached
+    /// block past the bound (`DemoteUnheld` filters held blocks by scheduler holder count).
     pub fn cached_page(
         &self,
         client: ClientId,
@@ -2347,11 +2349,11 @@ impl BufferPool {
             return None;
         }
         let key = match &self.store.blocks[bid] {
-            Some(block) if block.refs <= 1 => match block.cached {
+            Some(block) => match block.cached {
                 Some(key) => key,
                 None => return None,
             },
-            _ => return None,
+            None => return None,
         };
         let entry = match self.store.cache_get(&key) {
             Some(entry) => entry,

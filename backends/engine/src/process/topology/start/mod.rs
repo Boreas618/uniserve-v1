@@ -502,17 +502,18 @@ impl Engine {
     ///
     /// The first failure: a scheduler or a worker thread that panicked, a leaked worker strong
     /// reference, the session's end, or a context's reset. Every step runs whatever an earlier one
-    /// returned.
-    /// Executes Steps 0–7 of engine shutdown (clearing serving route, closing sanitizers,
-    /// schedulers, counters, peer links, local workers, and GPU markers) and returns
-    /// `(compute_result, EngineTeardown)` so the caller can quiesce any remaining background job
-    /// threads holding `Arc<WeightBinding>` before Steps 8–9 release storage and close the
-    /// session.
-    pub(crate) fn close_compute(
+    /// Executes the full ordered engine shutdown (Steps 0–9), invoking `quiesce_background` once
+    /// schedulers, peer upstream responders, local worker queues, and rank storage transports have
+    /// unwound and strictly BEFORE [`planes::ExecutionPlane::join_workers`] asserts unique
+    /// `Arc<Worker>` ownership and [`planes::StorageTeardown::finish`] releases `WeightBinding`,
+    /// flushes deferred CUDA unmaps, and closes the Storage Server session.
+    pub(crate) fn close_with<C>(
         self,
         background: &Background,
-        mut forward: impl FnMut(usize, Output),
-    ) -> (Result<()>, EngineTeardown) {
+        context: &mut C,
+        mut forward: impl FnMut(&mut C, usize, Output),
+        quiesce_background: impl FnOnce(&mut C),
+    ) -> Result<()> {
         let Self {
             schedulers,
             execution,
@@ -532,7 +533,7 @@ impl Engine {
         peers.close_sanitizer();
 
         // 2. Shut down schedulers, drain final outputs, and join scheduler threads.
-        result = result.and(schedulers.close(&mut forward));
+        result = result.and(schedulers.close(&mut |index, output| forward(context, index, output)));
 
         // 3. Stop CUPTI counters and drop engine stream handles before workers destroy streams.
         let (streams_released, markers) = observability.stop_counters();
@@ -543,18 +544,17 @@ impl Engine {
         //    concurrently instead of deadlocking leader workers behind unnotified peers.
         let peer_lost = peers.begin_close();
 
-        // 5. Phase 2: stop the peer upstream link thread first (halting new peer submissions and
-        //    sending `Closing` on peer-initiated shutdown), then begin closing local worker queues
-        //    (rejecting new jobs, cancelling pending/parked jobs, and atomically snapshotting
-        //    in-flight state while keeping idle worker threads parked in `Queue::next()` so none
-        //    can race into `Thread::retire()` -> `ncclCommDestroy` ahead of
-        //    `abort_communicators`). If any peer or upstream link was lost or unresponsive, or a
-        //    batch may be stranded across ranks (locally in flight alongside a cancelled sibling
-        //    batch, or on any multi-host engine with active in-flight or cancelled batch traffic),
-        //    abort this epoch's NCCL communicators BEFORE releasing worker threads into retirement;
-        //    then finish closing queues, join upstream responders (releasing every `Arc<Route>` and
-        //    `Operate` closure while keeping the held connection open until Step 9), and join every
-        //    worker thread with unique ownership.
+        // 5a. Phase 2: stop the peer upstream link thread first (halting new peer submissions and
+        //     sending `Closing` on peer-initiated shutdown), then begin closing local worker
+        //     queues (rejecting new jobs, cancelling pending/parked jobs, and atomically
+        //     snapshotting in-flight state while keeping idle worker threads parked in
+        //     `Queue::next()` so none can race into `Thread::retire()` -> `ncclCommDestroy` ahead
+        //     of `abort_communicators`). If any peer or upstream link was lost or unresponsive, or
+        //     a batch may be stranded across ranks, abort this epoch's NCCL communicators BEFORE
+        //     releasing worker threads into retirement; then finish closing queues, join upstream
+        //     responders, and abort rank storage transports so any background job or trial bucket
+        //     switcher waiting on worker submissions, scheduler replies, or Storage Server RPCs
+        //     unwinds immediately.
         let upstream_lost = peers.stop_upstream_link();
         let queues = execution.begin_close_queues();
         let peer_closed_early = peers.peer_closed_early();
@@ -568,6 +568,17 @@ impl Engine {
         }
         execution.finish_close_queues();
         peers.join_upstream_responders();
+        execution.abort_rank_storage();
+
+        // 5b. Join control-thread background job pools, detached jobs, and any trial bucket
+        //     switcher strictly BEFORE `join_workers()` asserts unique `Arc<Worker>` ownership so
+        //     every off-control-thread holder of `Arc<Route>`, `Arc<Worker>`, or
+        //     `Arc<WeightBinding>` (drain step-page release, promote/sleep/wake, generation
+        //     prepare/switch/commit/rollback, trial switching) has exited and dropped its handles.
+        quiesce_background(context);
+
+        // 5c. Drop the executor route and join every worker thread with guaranteed unique
+        //     ownership.
         let (workers_closed, storage_teardown) = execution.join_workers();
         result = result.and(workers_closed);
 
@@ -578,60 +589,27 @@ impl Engine {
         // 7. Release GPU marker buffers/images once workers dropped their graphs and stream guards.
         drop(markers);
 
-        (
-            result,
-            EngineTeardown {
-                storage: storage_teardown,
-                streams_released,
-                peer_hosts,
-                upstream,
-            },
-        )
-    }
-
-    pub fn close(self, background: &Background, forward: impl FnMut(usize, Output)) -> Result<()> {
-        let (compute, teardown) = self.close_compute(background, forward);
-        teardown.abort_rank_storage();
-        compute.and(teardown.finish(background))
-    }
-}
-
-/// Storage-session and peer-upstream finalizer returned by [`Engine::close_compute`], allowing
-/// [`crate::process::control::EpochLoop::end`] to quiesce and join all background job threads
-/// holding `Arc<WeightBinding>` strictly before [`StorageTeardown::finish`] releases bindings,
-/// flushes deferred CUDA unmaps, closes the Storage Server session, and announces `Stopped`.
-pub(crate) struct EngineTeardown {
-    storage: planes::StorageTeardown,
-    streams_released: bool,
-    peer_hosts: Option<StorageClient>,
-    upstream: Option<crate::executor::upstream::Upstream>,
-}
-
-impl EngineTeardown {
-    /// Aborts every bound rank's worker `StorageClient` transport so background jobs parked on
-    /// Storage Server allocation RPCs unwind immediately before joining.
-    pub(crate) fn abort_rank_storage(&self) {
-        self.storage.abort_rank_storage();
-    }
-
-    /// Executes Steps 8–9 of engine teardown: releases weight bindings, flushes or discards
-    /// deferred CUDA unmaps, closes the Storage Server session, resets standalone primary
-    /// contexts, and drops the peer upstream link last.
-    pub(crate) fn finish(self, background: &Background) -> Result<()> {
-        let Self {
-            storage,
-            streams_released,
-            peer_hosts,
-            upstream,
-        } = self;
         // 8. Release weight bindings, flush/discard deferred unmaps, close Storage Server session,
         //    and reset CUDA primary contexts on standalone engines.
-        let result = storage.finish(background, streams_released, peer_hosts);
+        result = result.and(storage_teardown.finish(background, streams_released, peer_hosts));
 
         // 9. Peer's last step: closing the upstream connection signals close completion to the
         //    scheduler node.
         drop(upstream);
         result
+    }
+
+    pub fn close(
+        self,
+        background: &Background,
+        mut forward: impl FnMut(usize, Output),
+    ) -> Result<()> {
+        self.close_with(
+            background,
+            &mut (),
+            |(), index, output| forward(index, output),
+            |()| {},
+        )
     }
 }
 
@@ -1181,6 +1159,9 @@ pub(crate) fn start(
                     ref reordered,
                 } = succession
                 {
+                    metrics.log_refusal_diagnostics(&format!(
+                        "overlapped epoch succession against {predecessor}"
+                    ));
                     bail!(
                         "{}",
                         crate::process::updates::format_succession_refusal(

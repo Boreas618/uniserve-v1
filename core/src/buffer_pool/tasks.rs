@@ -2431,6 +2431,7 @@ pub(crate) open spec fn pass_deadline_copies_changed(
     &&& post.workload.now == pre.workload.now
     &&& post.workload.active_maintenance == pre.workload.active_maintenance
     &&& post.workload.pending_maintenance == pre.workload.pending_maintenance
+    &&& post.read_sets == pre.read_sets
     &&& post.workload.copies.wf()
     &&& post.workload.copies.keys_spec() == pre.workload.copies.keys_spec()
     &&& post.workload.copies.vals_spec() =~= pre.workload.copies.vals_spec().update(cidx, new_list)
@@ -2789,6 +2790,27 @@ proof fn lemma_pass_deadline_inv(
 {
     lemma_pass_deadline_refs_and_roles(pre, post, task, cidx, orig_list, new_list);
     lemma_pass_deadline_copies_wf(pre, post, task, cidx, orig_list, new_list);
+    reveal(super::read_sets_inv_fields);
+    reveal(super::read_sets_sound);
+    reveal(super::held_ends_sound);
+    assert forall|set: BlockId|
+        seq_sum(post.workload.copies.vals_spec(), super::f_copy_list_read_set_count(post.store.blocks@, set))
+            == seq_sum(pre.workload.copies.vals_spec(), super::f_copy_list_read_set_count(pre.store.blocks@, set))
+    by {
+        assert forall|k: int| 0 <= k < orig_list.len() implies
+            super::f_copy_read_set_count(post.store.blocks@, set)(#[trigger] new_list@[k])
+                == super::f_copy_read_set_count(pre.store.blocks@, set)(orig_list[k])
+        by {
+            assert(new_list@[k].reads == orig_list[k].reads);
+        };
+        lemma_seq_sum_eq(new_list@, orig_list, super::f_copy_read_set_count(post.store.blocks@, set));
+        lemma_seq_sum_update(
+            pre.workload.copies.vals_spec(),
+            cidx,
+            new_list,
+            super::f_copy_list_read_set_count(post.store.blocks@, set),
+        );
+    };
 }
 
 /// `pass_deadline` leaves every borrow and live copy task's references and backing runs intact.

@@ -51,10 +51,11 @@
 //!   the reservation to 0.
 //!
 //! - A peer's staging on a GPU ([`super::staging`]) is device storage the Transfer Server
-//!   creates for that peer alone, so its bytes count in every quota of the GPU too, as
-//!   [`StorageTag::Staging`]: a chunk is reserved before it is created ([`Hold::reserve_staging`]),
-//!   and its reservation ends once the chunk's storage is released. The chunk's hold keeps the
-//!   GPU's session, and so its context's reservation, while the peer's staging lives.
+//!   creates for that peer's live exposures alone, so its bytes count in every quota of the GPU
+//!   as [`StorageTag::Staging`]: each chunk is reserved before it is created
+//!   ([`Hold::reserve_staging`]), drops immediately once its last place returns, and releases its
+//!   reservation once deferred CUDA unmap/release flushes. Each live chunk's hold keeps the GPU's
+//!   session open strictly while that chunk exists, and releases immediately once idle.
 //!
 //! The main thread, which holds the connection to the server, places the
 //! reservations ([`Reservations`]); a session starts on the thread that first uses
