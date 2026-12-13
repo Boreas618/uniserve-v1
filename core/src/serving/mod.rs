@@ -545,6 +545,53 @@ pub enum Input {
     WakeShortage { group: Option<GroupId> },
     /// Marks the pending import of `request` as submitted to the buffer pool.
     ImportSubmitted { request: RequestId },
+    /// Promotes placed deferred rows (`aside`) back into the open answer and launches them once
+    /// ready.
+    Rejoin,
+    /// Breaks a mutual shortage-wait stall when nothing is returning, no running request is
+    /// unparked and ready, and at least one parked holder shares its group with another live
+    /// request.
+    ResolveShortageStall { returning: bool },
+    /// Advances queued internal bulk catalogue/tier work (`Learned`, `Listed`, `Catalogued`,
+    /// `ForgetTier`, `Migrated`, `Loaded`) by at most `budget.max(1)` items in FIFO order.
+    StepPending { budget: usize },
+    /// Applies a bulk catalogue/tier input with at most `budget` inline context-layer updates;
+    /// any remainder is queued internally and advanced via [`Input::StepPending`].
+    Budgeted { work: BulkInput, budget: usize },
+}
+
+/// Bulk catalogue/tier inputs that support bounded inline stepping via [`Input::Budgeted`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum BulkInput {
+    Learned(Learned),
+    Listed(Listed),
+    Catalogued(Catalogue),
+    ForgetTier { digests: Vec<Key> },
+    Migrated(Migrated),
+    Loaded(Loaded),
+}
+
+impl Input {
+    /// Wraps a bulk catalogue/tier input (`Learned`, `Listed`, `Catalogued`, `ForgetTier`,
+    /// `Migrated`, `Loaded`) with an explicit inline work budget `budget`; non-bulk inputs
+    /// execute immediately and are returned unchanged.
+    pub fn budgeted(self, budget: usize) -> Input {
+        match self {
+            Input::Learned(learned) => Input::Budgeted { work: BulkInput::Learned(learned), budget },
+            Input::Listed(listed) => Input::Budgeted { work: BulkInput::Listed(listed), budget },
+            Input::Catalogued(catalogue) => {
+                Input::Budgeted { work: BulkInput::Catalogued(catalogue), budget }
+            },
+            Input::ForgetTier { digests } => {
+                Input::Budgeted { work: BulkInput::ForgetTier { digests }, budget }
+            },
+            Input::Migrated(migrated) => {
+                Input::Budgeted { work: BulkInput::Migrated(migrated), budget }
+            },
+            Input::Loaded(loaded) => Input::Budgeted { work: BulkInput::Loaded(loaded), budget },
+            other => other,
+        }
+    }
 }
 
 /// A request's admission: it holds its record from here on, waiting or running.

@@ -1388,15 +1388,17 @@ impl Scheduler {
                 self.requests.mark_record_dirty(id);
             }
         }
-        self.serving.rejoin();
+        self.take(Input::Rejoin);
         self.perform();
         if self.serving.deciding() {
             self.answer_opened();
             return false;
         }
         // Break a mutual shortage-wait stall before asking `Serving` for ready candidates.
-        if self.serving.resolve_shortage_stall(self.returning()) {
-            self.requests.mark_records_full_resync();
+        if self.serving.shortage_waiting() > 0 {
+            self.take(Input::ResolveShortageStall {
+                returning: self.returning(),
+            });
             self.perform();
         }
         let (active_requests, groups) = self.serving.candidates();
