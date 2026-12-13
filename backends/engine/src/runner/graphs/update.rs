@@ -2285,6 +2285,25 @@ impl Graphs {
     /// When no inputs are prepared for `bucket`, the bucket has no graph, these graphs hold no
     /// device, or the driver refuses the copies or the launch.
     pub fn replay(&self, bucket: &Bucket) -> Result<Vec<Tensor>> {
+        self.replay_inner(bucket, None)
+    }
+
+    /// Replays `bucket` using a [`super::barrier::LaunchPermit`] already obtained from
+    /// [`super::barrier::LaunchBarrier::enter_consensus`], without re-entering the launch
+    /// barrier.
+    pub(crate) fn replay_with_permit(
+        &self,
+        bucket: &Bucket,
+        launch_permit: Option<super::barrier::LaunchPermit>,
+    ) -> Result<Vec<Tensor>> {
+        self.replay_inner(bucket, Some(launch_permit))
+    }
+
+    fn replay_inner(
+        &self,
+        bucket: &Bucket,
+        pre_acquired_permit: Option<Option<super::barrier::LaunchPermit>>,
+    ) -> Result<Vec<Tensor>> {
         let cuda = self.cuda()?;
         let (slot, generation, copy_bytes) = self.take_prepared(bucket)?;
         let generation = generation.ok_or_else(|| {
@@ -2310,14 +2329,19 @@ impl Graphs {
         let held = self.launch_leases(cuda)?;
 
         let (step, align) = self.take_launch_meta();
-        let barrier = self
-            .launch_barrier
-            .borrow()
-            .as_ref()
-            .map(|(barrier, _)| Arc::clone(barrier));
-        let launch_permit = match (align, barrier) {
-            (Some(align), Some(barrier)) => Some(barrier.enter(align)?),
-            _ => None,
+        let launch_permit = match pre_acquired_permit {
+            Some(permit) => permit,
+            None => {
+                let barrier = self
+                    .launch_barrier
+                    .borrow()
+                    .as_ref()
+                    .map(|(barrier, _)| Arc::clone(barrier));
+                match (align, barrier) {
+                    (Some(align), Some(barrier)) => Some(barrier.enter(align)?),
+                    _ => None,
+                }
+            }
         };
 
         self.launch_prepared(

@@ -101,7 +101,7 @@ mod input_buffer;
 mod load;
 mod update;
 
-pub(crate) use self::barrier::LaunchBarrier;
+pub(crate) use self::barrier::{LaunchBarrier, LaunchPermit, StepExecution};
 pub(crate) use self::update::input_bound;
 pub(crate) use self::update::{BucketIds, PlanningRegion, RetargetPlan, Retargeted};
 use self::update::{
@@ -1458,6 +1458,14 @@ impl Graphs {
         self.state.borrow_mut().align_step = Some(step);
     }
 
+    /// Consumes the armed collective launch barrier step key without clearing the profiling step
+    /// marker (`state.step`). Used when a caller enters [`LaunchBarrier::enter_consensus`]
+    /// directly and then delegates to [`Graphs::replay_with_permit`] or
+    /// [`Graphs::run_eager_with_permit`].
+    pub(crate) fn take_align_step(&self) -> Option<u64> {
+        self.state.borrow_mut().align_step.take()
+    }
+
     /// Aborts any unconsumed launch-barrier step after a failure before `cuGraphLaunch`.
     ///
     /// For a union-keyed barrier this aborts only an already-agreed union round armed via
@@ -2033,6 +2041,23 @@ impl Graphs {
     where
         Error: From<E>,
     {
+        self.run_eager_with_permit(packages, staging_bytes, None, f)
+    }
+
+    /// Runs `f` eagerly under the launching context, reusing an already-acquired collective
+    /// [`LaunchPermit`] (holding [`platform::driver_gate::GroupMode::Eager`] acquired after
+    /// [`LaunchBarrier::enter_consensus`]) when `permit` is `Some`, or acquiring a solo
+    /// [`platform::driver_gate::GroupHold`] when `permit` is `None`.
+    pub(crate) fn run_eager_with_permit<T, E>(
+        &self,
+        packages: Arc<dyn ops::Packages>,
+        staging_bytes: usize,
+        permit: Option<&LaunchPermit>,
+        f: impl FnOnce() -> std::result::Result<T, E>,
+    ) -> Result<T>
+    where
+        Error: From<E>,
+    {
         let Ok(cuda) = self.cuda() else {
             return computing(None, packages, f).map_err(Error::from);
         };
@@ -2074,11 +2099,12 @@ impl Graphs {
         }?;
         cuda.launching.reset();
         let held = self.launch_leases(cuda)?;
-        // Protect eager launches inside `run_eager` against concurrent `cuLibraryLoadData` and
-        // stream capture without consuming `state.align_step` (which belongs to the main step
-        // launch).
-        let _eager_scope =
-            platform::driver_gate::GroupHold::enter(platform::driver_gate::GroupMode::Eager);
+        // Multi-rank collective callers pass a `LaunchPermit` whose shared `GroupHold(Eager)` was
+        // acquired strictly after all local peers passed `LaunchBarrier::enter_consensus`
+        // (preserving `LaunchBarrier (0) < GATE (4)`). Solo callers enter `GroupHold` locally.
+        let _eager_scope = permit.is_none().then(|| {
+            platform::driver_gate::GroupHold::enter(platform::driver_gate::GroupMode::Eager)
+        });
         let out = computing(Some(&cuda.launching), packages, f).map_err(Error::from);
         drop(_eager_scope);
         drop(held);

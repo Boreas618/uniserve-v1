@@ -30,7 +30,7 @@ use slots::{Held, RequestSlots, lent};
 use topology::RankTopology;
 
 use super::buckets::Bucket;
-use super::graphs::Graphs;
+use super::graphs::{Graphs, LaunchPermit, StepExecution};
 use super::{Forward, HostForward, Runner, performed};
 use crate::batch::{BatchId, BatchOutput, MediaRow, ScheduleOutput};
 use crate::error::{Error, Result};
@@ -134,6 +134,10 @@ pub(crate) struct MediaRunner {
     encoder: MediaEncoder,
     captures: MediaCaptures,
     flight: AsyncFlight,
+    /// Single-row calls executed synchronously during `start_call` when collective consensus
+    /// downgraded a captured multi-rank step from `GraphLaunch` to `Eager`, consumed by the
+    /// immediately following `execute` without repeating `turn` or re-entering `LaunchBarrier`.
+    eager_completed: HashMap<BatchId, crate::batch::CallOutput>,
 }
 
 impl MediaRunner {
@@ -178,17 +182,20 @@ impl MediaRunner {
             encoder: MediaEncoder::new(processors, modules),
             captures,
             flight: AsyncFlight::default(),
+            eager_completed: HashMap::new(),
         })
     }
 
-    /// Every function this rank replays as a captured model-parallel call (`Placement::Every`
-    /// including this rank's position, with a device stream and captured buckets).
-    pub(crate) fn captured_every_functions(&self) -> Vec<String> {
+    /// Every model-parallel `Placement::Every` function on this rank with a device stream,
+    /// whether captured (such as `denoise`) or eager-only (such as `encode`). Each multi-rank
+    /// function gets a dedicated [`super::graphs::LaunchBarrier`] so every local rank completes
+    /// pre-step `driver_gate` work (such as page-locked staging allocation) and unanimously agrees
+    /// on replay vs eager execution before acquiring `GroupHold` and entering collectives.
+    pub(crate) fn collective_every_functions(&self) -> Vec<String> {
         if self.stream.is_none() {
             return Vec::new();
         }
-        self.topology
-            .every_functions(|function| self.captures.captures(function))
+        self.topology.every_functions(|_| true)
     }
 
     /// Attaches a local collective launch barrier for `function`'s captured multi-rank replays
@@ -267,6 +274,7 @@ impl MediaRunner {
         batch_id: Option<u64>,
         function: &str,
         row: &MediaRow,
+        outer_permit: Option<&LaunchPermit>,
     ) -> Result<crate::batch::CallOutput> {
         let (media, computing) = self.turn(function, row)?;
         self.compute_round(function, row, &media)?;
@@ -277,7 +285,7 @@ impl MediaRunner {
             return Ok(passed());
         }
 
-        self.compute(batch_id, function, row, &media, &computing)?;
+        self.compute(batch_id, function, row, &media, &computing, outer_permit)?;
         self.ended(row, &computing)
     }
 
@@ -290,6 +298,7 @@ impl MediaRunner {
         row: &MediaRow,
         media: &Arc<Media>,
         computing: &[usize],
+        outer_permit: Option<&LaunchPermit>,
     ) -> Result<()> {
         self.topology
             .partition(&self.graphs, &self.model, function)?;
@@ -304,18 +313,28 @@ impl MediaRunner {
         ))?;
         let captured = self.captures.captures(function);
         let bucket = media_bucket(function, media);
-        let replayed = captured && self.replays(&bucket, (media, row.call))?;
-        let finished = if replayed {
-            let barrier = (computing.len() > 1)
-                .then(|| self.captures.launch_barrier(function))
-                .flatten();
-            if let (Some(step_id), Some(barrier)) = (batch_id, barrier) {
-                self.graphs.set_launch_barrier(barrier);
-                self.graphs.set_align_step(step_id);
-            } else {
-                self.graphs.clear_launch_barrier();
+        let can_replay =
+            outer_permit.is_none() && captured && self.replays(&bucket, (media, row.call))?;
+        let barrier = (outer_permit.is_none() && computing.len() > 1)
+            .then(|| self.captures.launch_barrier(function))
+            .flatten();
+        let requested = if can_replay {
+            StepExecution::GraphLaunch
+        } else {
+            StepExecution::Eager
+        };
+        let (step_permit, resolved) = match (batch_id, barrier) {
+            (Some(step_id), Some(barrier)) => {
+                let _ = self.graphs.take_align_step();
+                let (permit, mode) = barrier.enter_consensus(step_id, requested)?;
+                (Some(permit), mode)
             }
-            if let Err(error) = self.replay(&bucket, (&pages, held), media) {
+            _ => (None, requested),
+        };
+        let replayed = resolved == StepExecution::GraphLaunch;
+        let finished = if replayed {
+            if let Err(error) = self.replay_with_permit(&bucket, (&pages, held), media, step_permit)
+            {
                 if batch_id.is_some() {
                     self.graphs.abort_pending_launch(batch_id);
                 }
@@ -323,6 +342,9 @@ impl MediaRunner {
             }
             self.captures.take_finishing()
         } else {
+            if can_replay {
+                self.graphs.clear_prepared();
+            }
             let call = lent(
                 self.slots.contexts(),
                 &pages,
@@ -330,10 +352,15 @@ impl MediaRunner {
                 media,
                 (function, row.call),
             );
-            self.graphs
-                .run_eager(self.model.packages(), self.staging, || {
-                    self.model.call_media(&call)
-                })?
+            let permit_ref = step_permit.as_ref().or(outer_permit);
+            let finished = self.graphs.run_eager_with_permit(
+                self.model.packages(),
+                self.staging,
+                permit_ref,
+                || self.model.call_media(&call),
+            )?;
+            drop(step_permit);
+            finished
         };
         self.synchronize()?;
         self.encode_finished(row, computing, &finished)?;
@@ -358,7 +385,7 @@ impl MediaRunner {
                 ..row.clone()
             };
             let computing = [self.topology.position()];
-            self.compute(None, &named, &ahead, media, &computing)?;
+            self.compute(None, &named, &ahead, media, &computing, None)?;
             self.slots.mark_ahead(row.slot, call);
         }
         Ok(())
@@ -468,31 +495,77 @@ impl MediaRunner {
         barrier: Option<Arc<super::graphs::LaunchBarrier>>,
         resume: crate::error::Waker,
     ) -> Result<bool> {
+        if let Some(barrier) = &barrier {
+            self.graphs.set_launch_barrier(Arc::clone(barrier));
+            self.graphs.set_align_step(batch.0);
+        } else {
+            self.graphs.clear_launch_barrier();
+        }
         let bucket = media_bucket(function, media);
         self.topology
             .partition(&self.graphs, &self.model, function)?;
-        if !self.replays(&bucket, (media, row.call))? {
-            return Ok(false);
-        }
         self.flight.ensure_lander()?;
 
-        let (media, _) = self.turn(function, row)?;
+        let (media, computing) = self.turn(function, row)?;
         let pages = {
             let cache = lock(&self.cache);
             live_pages(&cache, self.slots.contexts(), row.slot)?
         };
         self.slots
             .ensure_held(&self.model, row, &media, self.stream.as_ref())?;
+        if self.slots.held(row.slot).is_none() {
+            return Err(Error::Invariant(
+                "the slot's buffers were just allocated".into(),
+            ));
+        }
+        let can_replay = self.replays(&bucket, (&media, row.call))?;
+
+        let requested = if can_replay {
+            StepExecution::GraphLaunch
+        } else {
+            StepExecution::Eager
+        };
+        let (permit, resolved) = match barrier {
+            Some(barrier) => {
+                let _ = self.graphs.take_align_step();
+                let (permit, mode) = barrier.enter_consensus(batch.0, requested)?;
+                (Some(permit), mode)
+            }
+            None => (None, requested),
+        };
+
+        if resolved == StepExecution::Eager {
+            if can_replay {
+                self.graphs.clear_prepared();
+            }
+            let call = self
+                .finish_consensus_eager(
+                    &bucket,
+                    (function, row),
+                    &pages,
+                    (&media, &computing),
+                    permit,
+                )
+                .or_else(|error| {
+                    tracing::warn!(
+                        request = row.request.0,
+                        function = %function,
+                        %error,
+                        "a media call failed on this rank"
+                    );
+                    Ok::<_, Error>(super::refused(format!(
+                        "the call of `{function}` of request {} failed: {error}",
+                        row.request.0
+                    )))
+                })?;
+            self.eager_completed.insert(batch, call);
+            return Ok(false);
+        }
+
         let held = self.slots.held(row.slot).ok_or(Error::Invariant(
             "the slot's buffers were just allocated".into(),
         ))?;
-        if let Some(barrier) = barrier {
-            self.graphs.set_launch_barrier(barrier);
-            self.graphs.set_align_step(batch.0);
-        } else {
-            self.graphs.clear_launch_barrier();
-        }
-        self.replay(&bucket, (&pages, held), &media)?;
+        self.replay_with_permit(&bucket, (&pages, held), &media, permit)?;
         let finished = self.captures.take_finishing();
 
         let stream = self
@@ -511,6 +584,42 @@ impl MediaRunner {
             return Err(error);
         }
         Ok(true)
+    }
+
+    /// Runs a captured multi-rank call synchronously under the consensus `Eager` [`LaunchPermit`]
+    /// when any peer rank voted eager (for example while its background executable instantiation
+    /// is still in flight), releasing `permit` before stream synchronization.
+    fn finish_consensus_eager(
+        &mut self,
+        bucket: &Bucket,
+        (function, row): (&str, &MediaRow),
+        pages: &[Option<Tensor>],
+        (media, computing): (&Arc<Media>, &[usize]),
+        permit: Option<LaunchPermit>,
+    ) -> Result<crate::batch::CallOutput> {
+        let held = self.slots.held(row.slot).ok_or(Error::Invariant(
+            "the slot's buffers were just allocated".into(),
+        ))?;
+        let call = lent(
+            self.slots.contexts(),
+            pages,
+            held,
+            media,
+            (function, row.call),
+        );
+        let finished = self.graphs.run_eager_with_permit(
+            self.model.packages(),
+            self.staging,
+            permit.as_ref(),
+            || self.model.call_media(&call),
+        )?;
+        drop(permit);
+        self.synchronize()?;
+        self.encode_finished(row, computing, &finished)?;
+        if self.captures.is_stale(bucket, self.graphs.generation()) {
+            self.captures.want(bucket);
+        }
+        self.ended(row, computing)
     }
 
     /// Captures every planned bucket not captured yet, and again every bucket a step wanted
@@ -599,11 +708,12 @@ impl MediaRunner {
         Ok(true)
     }
 
-    fn replay(
+    fn replay_with_permit(
         &self,
         bucket: &Bucket,
         (pages, held): (&[Option<Tensor>], &Held),
         media: &Media,
+        permit: Option<LaunchPermit>,
     ) -> Result<()> {
         let inward = self.captures.state_copies(
             self.slots.contexts(),
@@ -617,7 +727,7 @@ impl MediaRunner {
             .map(|(slot, state)| (state.clone(), slot.clone()))
             .collect();
         let copied_in = super::issue(&inward, self.stream.as_ref())?;
-        self.graphs.replay(bucket)?;
+        self.graphs.replay_with_permit(bucket, permit)?;
         let copied_out = super::issue(&outward, self.stream.as_ref())?;
         drop((copied_in, copied_out));
         Ok(())
@@ -804,6 +914,13 @@ impl Runner for MediaRunner {
                 ..BatchOutput::default()
             }));
         }
+        if let Some(call) = self.eager_completed.remove(&batch.id) {
+            let end = self.behind()?.wait()?;
+            return Ok(end.map(|()| BatchOutput {
+                calls: vec![call],
+                ..BatchOutput::default()
+            }));
+        }
         if !batch.shape.is_media() {
             return Err(Error::Invalid(format!(
                 "batch {} is a token step, which a media runner serves none of",
@@ -811,25 +928,51 @@ impl Runner for MediaRunner {
             )));
         }
         let function = batch.function.clone();
+        // Multi-row batches of a collective function rendezvous once across all local ranks
+        // before running every row eagerly under the shared `GroupHold(Eager)`.
+        let batch_barrier = (batch.media.len() > 1)
+            .then(|| self.captures.launch_barrier(&function))
+            .flatten();
+        let outer_permit = match batch_barrier {
+            Some(barrier) => {
+                self.graphs.set_launch_barrier(Arc::clone(&barrier));
+                self.graphs.set_align_step(batch.id.0);
+                let _ = self.graphs.take_align_step();
+                Some(barrier.enter_consensus(batch.id.0, StepExecution::Eager)?.0)
+            }
+            None => None,
+        };
         let batch_id = (batch.media.len() == 1).then_some(batch.id.0);
+        if let (Some(step_id), Some(barrier)) = (batch_id, self.captures.launch_barrier(&function))
+        {
+            self.graphs.set_launch_barrier(barrier);
+            self.graphs.set_align_step(step_id);
+        } else if outer_permit.is_none() {
+            self.graphs.clear_launch_barrier();
+        }
         let calls = batch
             .media
             .iter()
             .map(|row| {
-                self.call(batch_id, &function, row).or_else(|error| {
-                    tracing::warn!(
-                        request = row.request.0,
-                        function = %function,
-                        %error,
-                        "a media call failed on this rank"
-                    );
-                    Ok::<_, Error>(super::refused(format!(
-                        "the call of `{function}` of request {} failed: {error}",
-                        row.request.0
-                    )))
-                })
+                self.call(batch_id, &function, row, outer_permit.as_ref())
+                    .or_else(|error| {
+                        if batch_id.is_some() {
+                            self.graphs.abort_pending_launch(batch_id);
+                        }
+                        tracing::warn!(
+                            request = row.request.0,
+                            function = %function,
+                            %error,
+                            "a media call failed on this rank"
+                        );
+                        Ok::<_, Error>(super::refused(format!(
+                            "the call of `{function}` of request {} failed: {error}",
+                            row.request.0
+                        )))
+                    })
             })
             .collect::<Result<_>>()?;
+        drop(outer_permit);
         let end = self.behind()?.wait()?;
         Ok(end.map(|()| BatchOutput {
             calls,
