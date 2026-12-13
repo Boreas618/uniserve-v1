@@ -86,7 +86,8 @@ use super::network::{Inbound, Lease, Network, Source};
 use super::storage::{Fabric, Mapping};
 use super::storage_name;
 use super::transport::{
-    ActiveTransfer, RegionHandle, RemoteHardware, descriptor_count, remote_path, select_remote_path,
+    ActiveTransfer, RegionHandle, RemoteHardware, RemoteSourceKey, descriptor_count, remote_path,
+    select_remote_path,
 };
 
 /// What runs a copy thread's copies.
@@ -1369,12 +1370,7 @@ impl CopyThreads {
                     }
                     Runner::Host => run(&shared, &thread, &mut HostCopier, cost, born),
                     Runner::Network => {
-                        let mut copier = NetworkCopier {
-                            background,
-                            network: &network,
-                            bandwidth: cost.bytes_per_second as f64,
-                            due: Instant::now(),
-                        };
+                        let mut copier = NetworkCopier::new(background, &network, &contexts, cost);
                         run(&shared, &thread, &mut copier, cost, born);
                     }
                 }
@@ -1639,163 +1635,7 @@ impl Copier for DeviceCopier<'_> {
     const MAX_BATCH_PIECES: usize = MAX_DEVICE_BATCH_PIECES;
 
     fn submit_batch(&mut self, _task: u64, pieces: &[Span<End>]) -> Result<Event<Pending>, String> {
-        // Split any piece whose host end crosses a fixed-stride host registration boundary so
-        // every lease lies strictly inside one lazily registered host segment.
-        let mut expanded: Vec<Span<End>> = Vec::with_capacity(pieces.len());
-        for piece in pieces {
-            let src_seg = piece.source.host_segment_bytes(self.background)?;
-            let dst_seg = piece.destination.host_segment_bytes(self.background)?;
-            split_span_for_segments(piece, src_seg, dst_seg, &mut expanded)?;
-        }
-
-        // Resolve every end's lease up front (caching per-(allocation, segment) `DeviceRange`
-        // across the batch) so any mapping error fails cleanly before submitting CUDA work.
-        let mut range_cache: HashMap<(u64, u64), (DeviceRange, u64)> = HashMap::new();
-        let mut resolved: Vec<(platform::Lease, platform::Lease, &Span<End>)> =
-            Vec::with_capacity(expanded.len());
-        for piece in &expanded {
-            // Each end's lease spans the rows the piece copies: the last row starts `rows - 1`
-            // pitches past the first.
-            let dst_span = pitched_extent(piece.rows, piece.bytes, piece.destination_pitch)
-                .ok_or_else(|| "a piece's destination extent is empty or overflows".to_owned())?;
-            let src_span = pitched_extent(piece.rows, piece.bytes, piece.source_pitch)
-                .ok_or_else(|| "a piece's source extent is empty or overflows".to_owned())?;
-            let destination = piece.destination.lease_cached(
-                self.background,
-                piece.destination_offset,
-                dst_span,
-                &mut range_cache,
-            )?;
-            let source = piece.source.lease_cached(
-                self.background,
-                piece.source_offset,
-                src_span,
-                &mut range_cache,
-            )?;
-            resolved.push((destination, source, piece));
-        }
-
-        // Fast path for a single contiguous chunk (e.g. multi-GiB weight derivation wave): issue
-        // one direct `cuMemcpyAsync` without building batch vectors.
-        if resolved.len() == 1 && resolved[0].2.rows == 1 {
-            let (destination, source, _) = &resolved[0];
-            return match platform::copy(destination, source, &self.stream).and_then(Event::record) {
-                Ok(pending) => Ok(pending),
-                Err(error) => fatal("submitting a copy", &error),
-            };
-        }
-
-        let mut recording = Event::recording(&self.stream);
-        let mut copy_batch = CopyBatch::new();
-        let mut pitched_batch = PitchedBatch::new();
-        let mut dsts: Vec<(u64, u64)> = Vec::new();
-        let mut srcs: Vec<(u64, u64)> = Vec::new();
-
-        let flush = |stream: &Stream,
-                     recording: &mut Event<platform::Recording>,
-                     copy_batch: &mut CopyBatch,
-                     pitched_batch: &mut PitchedBatch,
-                     dsts: &mut Vec<(u64, u64)>,
-                     srcs: &mut Vec<(u64, u64)>|
-         -> platform::Result<()> {
-            if !copy_batch.is_empty() {
-                recording.join(copy_batch.submit(stream)?)?;
-                *copy_batch = CopyBatch::new();
-            }
-            if !pitched_batch.is_empty() {
-                recording.join(pitched_batch.submit(stream)?)?;
-                *pitched_batch = PitchedBatch::new();
-            }
-            dsts.clear();
-            srcs.clear();
-            Ok(())
-        };
-
-        let submit_result: platform::Result<()> = (|| {
-            for (destination, source, piece) in resolved {
-                let dst_interval = (
-                    destination.address(),
-                    destination.address().saturating_add(destination.bytes()),
-                );
-                let src_interval = (
-                    source.address(),
-                    source.address().saturating_add(source.bytes()),
-                );
-                if intervals_overlap(dst_interval, src_interval) {
-                    // Self-overlapping copy must run in strict stream order outside unordered
-                    // batches.
-                    flush(
-                        &self.stream,
-                        &mut recording,
-                        &mut copy_batch,
-                        &mut pitched_batch,
-                        &mut dsts,
-                        &mut srcs,
-                    )?;
-                    if piece.rows == 1 {
-                        recording.join(platform::copy(&destination, &source, &self.stream)?)?;
-                    } else {
-                        let mut single = PitchedBatch::new();
-                        single.push(Pitched {
-                            destination,
-                            destination_pitch: piece.destination_pitch as usize,
-                            destination_layer: 0,
-                            source,
-                            source_pitch: piece.source_pitch as usize,
-                            source_layer: 0,
-                            width: piece.bytes as usize,
-                            height: piece.rows as usize,
-                            depth: 1,
-                        })?;
-                        recording.join(single.submit(&self.stream)?)?;
-                    }
-                    continue;
-                }
-
-                if batch_conflicts(&dsts, &srcs, dst_interval, src_interval) {
-                    flush(
-                        &self.stream,
-                        &mut recording,
-                        &mut copy_batch,
-                        &mut pitched_batch,
-                        &mut dsts,
-                        &mut srcs,
-                    )?;
-                }
-                if piece.rows == 1 {
-                    copy_batch.push(destination, source)?;
-                } else {
-                    pitched_batch.push(Pitched {
-                        destination,
-                        destination_pitch: piece.destination_pitch as usize,
-                        destination_layer: 0,
-                        source,
-                        source_pitch: piece.source_pitch as usize,
-                        source_layer: 0,
-                        width: piece.bytes as usize,
-                        height: piece.rows as usize,
-                        depth: 1,
-                    })?;
-                }
-                dsts.push(dst_interval);
-                srcs.push(src_interval);
-            }
-            flush(
-                &self.stream,
-                &mut recording,
-                &mut copy_batch,
-                &mut pitched_batch,
-                &mut dsts,
-                &mut srcs,
-            )
-        })();
-
-        // The thread blocks on the single event recorded for the whole batch, holding no core
-        // meanwhile.
-        match submit_result.and_then(|()| recording.record()) {
-            Ok(pending) => Ok(pending),
-            Err(error) => fatal("submitting a copy", &error),
-        }
+        submit_device_copies(self.background, &self.stream, pieces)
     }
 
     fn complete_batch(
@@ -1808,6 +1648,172 @@ impl Copier for DeviceCopier<'_> {
             fatal("waiting for a copy", &error);
         }
         Copied::Whole
+    }
+}
+
+/// Submits a batch of device/host-device copies on `stream` behind one blocking completion event,
+/// splitting across fixed-stride CUDA host registration segments and preserving WAW/RAW/WAR order.
+fn submit_device_copies(
+    background: &Background,
+    stream: &Stream,
+    pieces: &[Span<End>],
+) -> Result<Event<Pending>, String> {
+    // Split any piece whose host end crosses a fixed-stride host registration boundary so
+    // every lease lies strictly inside one lazily registered host segment.
+    let mut expanded: Vec<Span<End>> = Vec::with_capacity(pieces.len());
+    for piece in pieces {
+        let src_seg = piece.source.host_segment_bytes(background)?;
+        let dst_seg = piece.destination.host_segment_bytes(background)?;
+        split_span_for_segments(piece, src_seg, dst_seg, &mut expanded)?;
+    }
+
+    // Resolve every end's lease up front (caching per-(allocation, segment) `DeviceRange`
+    // across the batch) so any mapping error fails cleanly before submitting CUDA work.
+    let mut range_cache: HashMap<(u64, u64), (DeviceRange, u64)> = HashMap::new();
+    let mut resolved: Vec<(platform::Lease, platform::Lease, &Span<End>)> =
+        Vec::with_capacity(expanded.len());
+    for piece in &expanded {
+        // Each end's lease spans the rows the piece copies: the last row starts `rows - 1`
+        // pitches past the first.
+        let dst_span = pitched_extent(piece.rows, piece.bytes, piece.destination_pitch)
+            .ok_or_else(|| "a piece's destination extent is empty or overflows".to_owned())?;
+        let src_span = pitched_extent(piece.rows, piece.bytes, piece.source_pitch)
+            .ok_or_else(|| "a piece's source extent is empty or overflows".to_owned())?;
+        let destination = piece.destination.lease_cached(
+            background,
+            piece.destination_offset,
+            dst_span,
+            &mut range_cache,
+        )?;
+        let source = piece.source.lease_cached(
+            background,
+            piece.source_offset,
+            src_span,
+            &mut range_cache,
+        )?;
+        resolved.push((destination, source, piece));
+    }
+
+    // Fast path for a single contiguous chunk (e.g. multi-GiB weight derivation wave): issue
+    // one direct `cuMemcpyAsync` without building batch vectors.
+    if resolved.len() == 1 && resolved[0].2.rows == 1 {
+        let (destination, source, _) = &resolved[0];
+        return match platform::copy(destination, source, stream).and_then(Event::record) {
+            Ok(pending) => Ok(pending),
+            Err(error) => fatal("submitting a copy", &error),
+        };
+    }
+
+    let mut recording = Event::recording(stream);
+    let mut copy_batch = CopyBatch::new();
+    let mut pitched_batch = PitchedBatch::new();
+    let mut dsts: Vec<(u64, u64)> = Vec::new();
+    let mut srcs: Vec<(u64, u64)> = Vec::new();
+
+    let flush = |stream: &Stream,
+                 recording: &mut Event<platform::Recording>,
+                 copy_batch: &mut CopyBatch,
+                 pitched_batch: &mut PitchedBatch,
+                 dsts: &mut Vec<(u64, u64)>,
+                 srcs: &mut Vec<(u64, u64)>|
+     -> platform::Result<()> {
+        if !copy_batch.is_empty() {
+            recording.join(copy_batch.submit(stream)?)?;
+            *copy_batch = CopyBatch::new();
+        }
+        if !pitched_batch.is_empty() {
+            recording.join(pitched_batch.submit(stream)?)?;
+            *pitched_batch = PitchedBatch::new();
+        }
+        dsts.clear();
+        srcs.clear();
+        Ok(())
+    };
+
+    let submit_result: platform::Result<()> = (|| {
+        for (destination, source, piece) in resolved {
+            let dst_interval = (
+                destination.address(),
+                destination.address().saturating_add(destination.bytes()),
+            );
+            let src_interval = (
+                source.address(),
+                source.address().saturating_add(source.bytes()),
+            );
+            if intervals_overlap(dst_interval, src_interval) {
+                // Self-overlapping copy must run in strict stream order outside unordered
+                // batches.
+                flush(
+                    stream,
+                    &mut recording,
+                    &mut copy_batch,
+                    &mut pitched_batch,
+                    &mut dsts,
+                    &mut srcs,
+                )?;
+                if piece.rows == 1 {
+                    recording.join(platform::copy(&destination, &source, stream)?)?;
+                } else {
+                    let mut single = PitchedBatch::new();
+                    single.push(Pitched {
+                        destination,
+                        destination_pitch: piece.destination_pitch as usize,
+                        destination_layer: 0,
+                        source,
+                        source_pitch: piece.source_pitch as usize,
+                        source_layer: 0,
+                        width: piece.bytes as usize,
+                        height: piece.rows as usize,
+                        depth: 1,
+                    })?;
+                    recording.join(single.submit(stream)?)?;
+                }
+                continue;
+            }
+
+            if batch_conflicts(&dsts, &srcs, dst_interval, src_interval) {
+                flush(
+                    stream,
+                    &mut recording,
+                    &mut copy_batch,
+                    &mut pitched_batch,
+                    &mut dsts,
+                    &mut srcs,
+                )?;
+            }
+            if piece.rows == 1 {
+                copy_batch.push(destination, source)?;
+            } else {
+                pitched_batch.push(Pitched {
+                    destination,
+                    destination_pitch: piece.destination_pitch as usize,
+                    destination_layer: 0,
+                    source,
+                    source_pitch: piece.source_pitch as usize,
+                    source_layer: 0,
+                    width: piece.bytes as usize,
+                    height: piece.rows as usize,
+                    depth: 1,
+                })?;
+            }
+            dsts.push(dst_interval);
+            srcs.push(src_interval);
+        }
+        flush(
+            stream,
+            &mut recording,
+            &mut copy_batch,
+            &mut pitched_batch,
+            &mut dsts,
+            &mut srcs,
+        )
+    })();
+
+    // The thread blocks on the single event recorded for the whole batch, holding no core
+    // meanwhile.
+    match submit_result.and_then(|()| recording.record()) {
+        Ok(pending) => Ok(pending),
+        Err(error) => fatal("submitting a copy", &error),
     }
 }
 
@@ -1852,6 +1858,37 @@ impl Copier for HostCopier {
 
 type NetworkSubBatch = (String, Vec<Span<Arc<Source>, RegionHandle>>);
 
+/// GPU unpack spans grouped by destination [`DeviceId`].
+type DeviceUnpackGroups = Vec<(DeviceId, Vec<Span<End>>)>;
+
+/// One coalesced contiguous 1D remote RDMA READ feeding a local host bounce buffer.
+struct BounceRead {
+    source: Arc<Source>,
+    source_offset: u64,
+    bounce_offset: u64,
+    bytes: u64,
+}
+
+/// Unpack coordinates for one original piece after its coalesced [`BounceRead`] lands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BounceUnpack {
+    piece_index: usize,
+    bounce_offset: u64,
+}
+
+/// Coalesced 1D RDMA read plan + local unpack map for a batch containing 2D strided spans.
+struct StridedBouncePlan {
+    reads: Vec<BounceRead>,
+    unpacks: Vec<BounceUnpack>,
+    total_bounce_bytes: u64,
+}
+
+/// Bounce state held by an in-flight [`NetworkFlight`] until its RDMA READs complete and unpack.
+struct BounceState {
+    mapping: Arc<Mapping>,
+    unpacks: Vec<BounceUnpack>,
+}
+
 /// In-flight RDMA transfer(s) submitted for one [`NetworkCopier`] batch.
 struct NetworkFlight {
     /// Transfers already posted on the RDMA transport (length 1 for the common homogeneous,
@@ -1865,6 +1902,9 @@ struct NetworkFlight {
     post_error: Option<String>,
     /// When the batch's bytes are due at the link's calibrated bandwidth.
     due: Instant,
+    /// Present when this flight coalesced strided spans into a host bounce buffer that
+    /// `complete_batch` unpacks locally once `active` completes.
+    bounce: Option<BounceState>,
 }
 
 /// This process's NIXL agent and Transfer Engine, with batched READs from another host's storage
@@ -1874,10 +1914,308 @@ struct NetworkCopier<'a> {
     /// GPU's session the first time a READ reaches it.
     background: &'a Background,
     network: &'a Network,
-    /// The rate of the link's READs, in bytes per second.
-    bandwidth: f64,
-    /// When the bytes of the READs posted so far are due at that rate.
+    contexts: &'a Arc<Contexts>,
+    /// Calibrated link bandwidth and per-copy fixed overhead.
+    cost: Cost,
+    /// When the bytes of the READs posted so far are due at `cost.bytes_per_second`.
     due: Instant,
+    /// Reusable page-locked host bounce buffers registered for RDMA + local unpack.
+    /// Declared before `streams` so every pooled `Mapping` drops (and forgets its CUDA host
+    /// registrations) while cached GPU `Hold`s are still alive.
+    bounce_pool: Vec<Arc<Mapping>>,
+    /// Single reusable host compaction buffer used when strided remote spans land contiguously
+    /// on a GPU, turning 2D strided reads into coalesced 1D H2D copies. Declared before `streams`.
+    compact_buffer: Option<Arc<Mapping>>,
+    /// Lazily created transient copy streams per destination GPU for host-bounce unpack; tuple
+    /// order drops `Stream` before `Hold`.
+    streams: HashMap<DeviceId, (Stream, Hold)>,
+}
+
+impl<'a> NetworkCopier<'a> {
+    fn new(
+        background: &'a Background,
+        network: &'a Network,
+        contexts: &'a Arc<Contexts>,
+        cost: Cost,
+    ) -> Self {
+        Self {
+            background,
+            network,
+            contexts,
+            cost,
+            due: Instant::now(),
+            bounce_pool: Vec::new(),
+            compact_buffer: None,
+            streams: HashMap::new(),
+        }
+    }
+
+    fn allocate_host_buffer(&self, name: &str, min_bytes: u64) -> Result<Arc<Mapping>, String> {
+        let size = min_bytes.max(1);
+        let (descriptor, actual_bytes) = crate::memory::shared_memory(name, size, None, false)
+            .map_err(|error| format!("creating host bounce buffer {name}: {error}"))?;
+        let contexts = Arc::clone(self.contexts);
+        let on_drop: Arc<dyn Fn(u64) + Send + Sync> = Arc::new(move |id| contexts.forget(id));
+        Ok(Arc::new(Mapping::created(
+            LinkEnd::Host,
+            actual_bytes,
+            descriptor,
+            None,
+            on_drop,
+        )))
+    }
+
+    fn acquire_bounce(&mut self, min_bytes: u64) -> Result<Arc<Mapping>, String> {
+        if let Some((index, _)) = self
+            .bounce_pool
+            .iter()
+            .enumerate()
+            .filter(|(_, buf)| buf.bytes() >= min_bytes)
+            .min_by_key(|(_, buf)| buf.bytes())
+        {
+            return Ok(self.bounce_pool.swap_remove(index));
+        }
+        // Drop one undersized idle buffer so growing chunk sizes do not accumulate stale slots.
+        if let Some((smallest, _)) = self
+            .bounce_pool
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, buf)| buf.bytes())
+        {
+            self.bounce_pool.swap_remove(smallest);
+        }
+        self.allocate_host_buffer("hlse-rdma-bounce", min_bytes)
+    }
+
+    fn acquire_compact(&mut self, min_bytes: u64) -> Result<Arc<Mapping>, String> {
+        if let Some(buf) = self.compact_buffer.take()
+            && buf.bytes() >= min_bytes
+        {
+            return Ok(buf);
+        }
+        self.allocate_host_buffer("hlse-rdma-compact", min_bytes)
+    }
+
+    fn device_stream(&mut self, device: DeviceId) -> Result<&Stream, String> {
+        if !self.streams.contains_key(&device) {
+            let hold = self.contexts.hold(device)?;
+            hold.session(self.background)?;
+            let stream = Stream::transient(device)
+                .map_err(|error| format!("creating a stream for transfers on {device}: {error}"))?;
+            // Tuple drop order: `Stream` (field 0) drops before `Hold` (field 1).
+            self.streams.insert(device, (stream, hold));
+        }
+        Ok(&self.streams[&device].0)
+    }
+
+    fn run_device_unpack(&mut self, gpu_groups: DeviceUnpackGroups) -> Result<(), String> {
+        let background = self.background;
+        let mut pending: Vec<Event<Pending>> = Vec::with_capacity(gpu_groups.len());
+        for (device, spans) in gpu_groups {
+            if spans.is_empty() {
+                continue;
+            }
+            let stream = self.device_stream(device)?;
+            pending.push(submit_device_copies(background, stream, &spans)?);
+        }
+        for event in pending {
+            if let Err(error) = event.wait() {
+                fatal("waiting for a bounce unpack copy", &error);
+            }
+        }
+        Ok(())
+    }
+
+    fn submit_bounce_batch(
+        &mut self,
+        task: u64,
+        pieces: &[Span<End>],
+        plan: StridedBouncePlan,
+    ) -> Result<NetworkFlight, String> {
+        let bounce = self.acquire_bounce(plan.total_bounce_bytes)?;
+        let mut reg_cache: HashMap<Transport, RegionHandle> = HashMap::new();
+        let mut resolved: Vec<ResolvedNetworkItem> = Vec::with_capacity(plan.reads.len());
+        let bounce_key = bounce.id();
+
+        for read in plan.reads {
+            let transport = read.source.reach.transport();
+            let local = match reg_cache.get(&transport) {
+                Some(&handle) => handle,
+                None => {
+                    let handle =
+                        self.network
+                            .register_local(self.background, transport, &bounce, None)?;
+                    reg_cache.insert(transport, handle);
+                    handle
+                }
+            };
+            let dst_interval = (
+                read.bounce_offset,
+                read.bounce_offset.saturating_add(read.bytes),
+            );
+            let span = Span {
+                source: read.source,
+                source_offset: read.source_offset,
+                destination: local,
+                destination_offset: read.bounce_offset,
+                bytes: read.bytes,
+                rows: 1,
+                source_pitch: 0,
+                destination_pitch: 0,
+            };
+            resolved.push((span, bounce_key, dst_interval));
+        }
+
+        let (disjoint, mut serialized) = partition_network_sub_batches(resolved);
+        debug_assert!(
+            serialized.is_empty(),
+            "coalesced bounce reads target strictly disjoint bounce intervals"
+        );
+        let mut active = Vec::with_capacity(disjoint.len());
+        let mut post_error = None;
+        for sub in disjoint {
+            match post_sub_batch(self.network, &sub) {
+                Ok(transfer) => active.push(transfer),
+                Err(error) => {
+                    if active.is_empty() {
+                        self.bounce_pool.push(bounce);
+                        return Err(error);
+                    }
+                    serialized.clear();
+                    post_error = Some(error);
+                    break;
+                }
+            }
+        }
+        let seconds = plan.total_bounce_bytes as f64 / self.cost.bytes_per_second.max(1) as f64;
+        self.due = self.due.max(Instant::now()) + Duration::from_secs_f64(seconds);
+        tracing::debug!(
+            task,
+            pieces = pieces.len(),
+            reads = active.len() + serialized.len(),
+            bounce_bytes = plan.total_bounce_bytes,
+            "posted a coalesced bounce transfer with another host"
+        );
+        Ok(NetworkFlight {
+            active,
+            serialized,
+            post_error,
+            due: self.due,
+            bounce: Some(BounceState {
+                mapping: bounce,
+                unpacks: plan.unpacks,
+            }),
+        })
+    }
+
+    fn unpack_bounce(&mut self, pieces: &[Span<End>], bounce: BounceState) -> Result<(), String> {
+        let mut all_gpu = true;
+        let mut all_host = true;
+        let mut all_dst_contiguous = true;
+        let mut any_src_strided = false;
+        let mut total_useful: u64 = 0;
+
+        for piece in pieces {
+            total_useful = total_useful.saturating_add(piece.copied());
+            match &piece.destination {
+                End::Given { hold: Some(_), .. } => all_host = false,
+                End::Given { hold: None, .. } => all_gpu = false,
+                _ => {
+                    self.bounce_pool.push(bounce.mapping);
+                    return Err(
+                        "a READ moves bytes from another host's storage into this host's".into(),
+                    );
+                }
+            }
+            if piece.rows > 1 && piece.destination_pitch != piece.bytes {
+                all_dst_contiguous = false;
+            }
+            if piece.rows > 1 && piece.source_pitch != piece.bytes {
+                any_src_strided = true;
+            }
+        }
+
+        // Fast path 1: Host destinations unpack directly via CPU row copies.
+        if all_host {
+            let result = unpack_strided_row_copy(&bounce.mapping, pieces, &bounce.unpacks);
+            self.bounce_pool.push(bounce.mapping);
+            return result;
+        }
+
+        // Fast path 2 (e.g. `dp8 -> tp8` head extraction): remote source was 2D strided while
+        // every local GPU destination is 1D contiguous. Compact rows on CPU into a contiguous
+        // host buffer so PCIe carries coalesced 1D H2D copies instead of strided 2D reads.
+        if all_gpu && all_dst_contiguous && any_src_strided && total_useful > 0 {
+            let compact = match self.acquire_compact(total_useful) {
+                Ok(buf) => buf,
+                Err(error) => {
+                    self.bounce_pool.push(bounce.mapping);
+                    return Err(error);
+                }
+            };
+            let gpu_groups =
+                compact_strided_into_host(&bounce.mapping, &compact, pieces, &bounce.unpacks);
+            // CPU finished reading `bounce.mapping`; return it to the pool immediately.
+            self.bounce_pool.push(bounce.mapping);
+            let result = match gpu_groups {
+                Ok(groups) => self.run_device_unpack(groups),
+                Err(error) => Err(error),
+            };
+            self.compact_buffer = Some(compact);
+            return result;
+        }
+
+        // General path (e.g. `dp4tep2 -> dp8` strided GPU scatter): issue batched GPU
+        // `PitchedBatch`/`CopyBatch` unpacks directly from the pinned host bounce buffer, and
+        // CPU row copies for any host destinations in the same batch.
+        let mut gpu_groups: Vec<(DeviceId, Vec<Span<End>>)> = Vec::new();
+        for unpack in &bounce.unpacks {
+            let piece = &pieces[unpack.piece_index];
+            if piece.bytes == 0 || piece.rows == 0 {
+                continue;
+            }
+            match &piece.destination {
+                End::Given { hold: None, .. } => {
+                    if let Err(error) = unpack_single_host_piece(&bounce.mapping, piece, *unpack) {
+                        self.bounce_pool.push(bounce.mapping);
+                        return Err(error);
+                    }
+                }
+                End::Given {
+                    hold: Some(hold), ..
+                } => {
+                    let device = hold.device();
+                    let span = Span {
+                        source: End::Given {
+                            mapped: Arc::clone(&bounce.mapping),
+                            hold: Some(hold.clone()),
+                        },
+                        source_offset: unpack.bounce_offset,
+                        destination: piece.destination.clone(),
+                        destination_offset: piece.destination_offset,
+                        bytes: piece.bytes,
+                        rows: piece.rows,
+                        source_pitch: piece.source_pitch,
+                        destination_pitch: piece.destination_pitch,
+                    };
+                    if let Some((_, list)) = gpu_groups.iter_mut().find(|(d, _)| *d == device) {
+                        list.push(span);
+                    } else {
+                        gpu_groups.push((device, vec![span]));
+                    }
+                }
+                _ => {
+                    self.bounce_pool.push(bounce.mapping);
+                    return Err(
+                        "a READ moves bytes from another host's storage into this host's".into(),
+                    );
+                }
+            }
+        }
+        let result = self.run_device_unpack(gpu_groups);
+        self.bounce_pool.push(bounce.mapping);
+        result
+    }
 }
 
 impl Copier for NetworkCopier<'_> {
@@ -1887,6 +2225,12 @@ impl Copier for NetworkCopier<'_> {
     const MAX_BATCH_PIECES: usize = MAX_NETWORK_BATCH_PIECES;
 
     fn submit_batch(&mut self, task: u64, pieces: &[Span<End>]) -> Result<Self::Flight, String> {
+        if pieces.iter().any(|piece| piece.folded_rows().0 > 1)
+            && let Some(plan) = plan_strided_bounce(pieces, self.cost)?
+        {
+            return self.submit_bounce_batch(task, pieces, plan);
+        }
+
         let (disjoint, mut serialized) =
             prepare_network_sub_batches(self.background, self.network, pieces)?;
         let mut active = Vec::with_capacity(disjoint.len());
@@ -1908,7 +2252,7 @@ impl Copier for NetworkCopier<'_> {
             }
         }
         let batch_bytes: u64 = pieces.iter().map(Span::copied).sum();
-        let seconds = batch_bytes as f64 / self.bandwidth;
+        let seconds = batch_bytes as f64 / self.cost.bytes_per_second.max(1) as f64;
         self.due = self.due.max(Instant::now()) + Duration::from_secs_f64(seconds);
         tracing::debug!(
             task,
@@ -1922,6 +2266,7 @@ impl Copier for NetworkCopier<'_> {
             serialized,
             post_error,
             due: self.due,
+            bounce: None,
         })
     }
 
@@ -1963,15 +2308,22 @@ impl Copier for NetworkCopier<'_> {
         if !unsettled.is_empty() {
             let message = first_error
                 .unwrap_or_else(|| "a transfer with another host was not seen to end".to_owned());
+            let held_bounce = flight.bounce.map(|b| b.mapping);
             return Copied::Lost {
                 message,
-                held: Box::new((pieces.to_vec(), unsettled)),
+                held: Box::new((pieces.to_vec(), unsettled, held_bounce)),
             };
         }
         if let Some(message) = first_error {
+            if let Some(bounce) = flight.bounce {
+                self.bounce_pool.push(bounce.mapping);
+            }
             return Copied::Failed(message);
         }
         if let Some(message) = flight.post_error {
+            if let Some(bounce) = flight.bounce {
+                self.bounce_pool.push(bounce.mapping);
+            }
             return Copied::Failed(message);
         }
 
@@ -1980,12 +2332,20 @@ impl Copier for NetworkCopier<'_> {
         while let Some(sub) = flight.serialized.pop_front() {
             let mut transfer = match post_sub_batch(self.network, &sub) {
                 Ok(transfer) => transfer,
-                Err(message) => return Copied::Failed(message),
+                Err(message) => {
+                    if let Some(bounce) = flight.bounce {
+                        self.bounce_pool.push(bounce.mapping);
+                    }
+                    return Copied::Failed(message);
+                }
             };
             if let Err(error) = transfer.wait(Instant::now(), NETWORK_WAIT_TIMEOUT) {
                 let message = format!("a transfer with another host failed: {error}");
                 if transfer.settle() {
                     tracing::debug!(task, message, "a transfer with another host ended");
+                    if let Some(bounce) = flight.bounce {
+                        self.bounce_pool.push(bounce.mapping);
+                    }
                     return Copied::Failed(message);
                 }
                 tracing::error!(
@@ -1994,11 +2354,18 @@ impl Copier for NetworkCopier<'_> {
                     "a transfer with another host was not seen to end; its regions stay held \
                      while this process runs"
                 );
+                let held_bounce = flight.bounce.map(|b| b.mapping);
                 return Copied::Lost {
                     message,
-                    held: Box::new((pieces.to_vec(), transfer)),
+                    held: Box::new((pieces.to_vec(), transfer, held_bounce)),
                 };
             }
+        }
+
+        if let Some(bounce) = flight.bounce
+            && let Err(message) = self.unpack_bounce(pieces, bounce)
+        {
+            return Copied::Failed(message);
         }
 
         tracing::debug!(
@@ -2008,6 +2375,337 @@ impl Copier for NetworkCopier<'_> {
         );
         Copied::Whole
     }
+}
+
+/// Coalesces a batch containing 2D strided RDMA READs into contiguous 1D remote reads per
+/// registered remote buffer ([`RemoteSourceKey`]).
+///
+/// Adjacent intervals sharing a remote registration merge whenever their gap is at most the
+/// participating spans' inter-row stride padding (`source_pitch - bytes`), keeping over-read
+/// bounded by the span's own stride factor while coalescing contiguous blocks and multi-layer KV
+/// spans into single multi-MiB RDMA READs. Returns `Ok(None)` when any piece cannot use the bounce
+/// path or would exceed the link's calibrated bandwidth-delay product per eliminated descriptor.
+fn plan_strided_bounce(
+    pieces: &[Span<End>],
+    cost: Cost,
+) -> Result<Option<StridedBouncePlan>, String> {
+    if pieces.is_empty() {
+        return Ok(None);
+    }
+
+    // Calibrated break-even bytes per eliminated RDMA descriptor (bandwidth * fixed overhead,
+    // floored by one OS page so synthetic low-overhead costs still cover small row strides).
+    let page = rustix::param::page_size() as u64;
+    let bdp_bytes = u64::try_from(
+        u128::from(cost.bytes_per_second) * u128::from(cost.overhead_ns) / 1_000_000_000,
+    )
+    .unwrap_or(u64::MAX);
+    let max_extra_per_desc = bdp_bytes.max(page);
+
+    struct PieceRange {
+        piece_index: usize,
+        source: Arc<Source>,
+        start: u64,
+        end: u64,
+        stride_pad: u64,
+    }
+
+    let mut group_indices: HashMap<RemoteSourceKey, usize> = HashMap::new();
+    let mut groups: Vec<Vec<PieceRange>> = Vec::new();
+    let mut unpacks: Vec<BounceUnpack> = Vec::with_capacity(pieces.len());
+    for idx in 0..pieces.len() {
+        unpacks.push(BounceUnpack {
+            piece_index: idx,
+            bounce_offset: 0,
+        });
+    }
+
+    for (piece_index, piece) in pieces.iter().enumerate() {
+        let (End::Remote(source), End::Given { .. }) = (&piece.source, &piece.destination) else {
+            return Err("a READ moves bytes from another host's storage into this host's".into());
+        };
+        if piece.bytes == 0 || piece.rows == 0 {
+            continue;
+        }
+        let Some(source_key) = source.reach.source_key() else {
+            return Ok(None);
+        };
+        let src_extent = piece_extent(piece.rows, piece.bytes, piece.source_pitch)
+            .ok_or_else(|| "a piece's source range overflows".to_owned())?;
+        let src_end = piece
+            .source_offset
+            .checked_add(src_extent)
+            .ok_or_else(|| "a piece's source range overflows".to_owned())?;
+        if src_end > source.len {
+            return Err(format!(
+                "a piece's source range [{}, {src_end}) exceeds remote exposure length {}",
+                piece.source_offset, source.len
+            ));
+        }
+
+        let (folded_rows, _) = piece.folded_rows();
+        if folded_rows > 1 && piece.source_pitch > piece.bytes {
+            let useful = piece.copied();
+            let extra = src_extent.saturating_sub(useful);
+            let budget = (folded_rows - 1).saturating_mul(max_extra_per_desc);
+            if extra > budget {
+                return Ok(None);
+            }
+        }
+
+        let stride_pad = if piece.rows > 1 {
+            piece.source_pitch.saturating_sub(piece.bytes)
+        } else {
+            0
+        };
+        let group_idx = match group_indices.get(&source_key) {
+            Some(&idx) => idx,
+            None => {
+                let idx = groups.len();
+                group_indices.insert(source_key, idx);
+                groups.push(Vec::new());
+                idx
+            }
+        };
+        groups[group_idx].push(PieceRange {
+            piece_index,
+            source: Arc::clone(source),
+            start: piece.source_offset,
+            end: src_end,
+            stride_pad,
+        });
+    }
+
+    let mut reads: Vec<BounceRead> = Vec::new();
+    let mut total_bounce_bytes: u64 = 0;
+
+    for mut group in groups {
+        group.sort_unstable_by_key(|entry| (entry.start, entry.end, entry.piece_index));
+        let mut iter = group.into_iter();
+        let Some(first) = iter.next() else {
+            continue;
+        };
+        let mut cur_source = first.source;
+        let mut cur_start = first.start;
+        let mut cur_end = first.end;
+        let mut cur_max_pad = first.stride_pad;
+        let mut members: Vec<(usize, u64)> = vec![(first.piece_index, first.start)];
+
+        let flush = |reads: &mut Vec<BounceRead>,
+                     unpacks: &mut [BounceUnpack],
+                     total_bounce_bytes: &mut u64,
+                     source: Arc<Source>,
+                     start: u64,
+                     end: u64,
+                     members: &mut Vec<(usize, u64)>|
+         -> Result<(), String> {
+            let len = end - start;
+            let bounce_offset = *total_bounce_bytes;
+            *total_bounce_bytes = total_bounce_bytes
+                .checked_add(len)
+                .ok_or_else(|| "a bounce buffer's size overflows".to_owned())?;
+            for (piece_index, piece_start) in members.drain(..) {
+                unpacks[piece_index] = BounceUnpack {
+                    piece_index,
+                    bounce_offset: bounce_offset + (piece_start - start),
+                };
+            }
+            reads.push(BounceRead {
+                source,
+                source_offset: start,
+                bounce_offset,
+                bytes: len,
+            });
+            Ok(())
+        };
+
+        for entry in iter {
+            let merge_limit = cur_end.saturating_add(cur_max_pad.max(entry.stride_pad));
+            if entry.start <= merge_limit {
+                cur_end = cur_end.max(entry.end);
+                cur_max_pad = cur_max_pad.max(entry.stride_pad);
+                members.push((entry.piece_index, entry.start));
+            } else {
+                flush(
+                    &mut reads,
+                    &mut unpacks,
+                    &mut total_bounce_bytes,
+                    cur_source,
+                    cur_start,
+                    cur_end,
+                    &mut members,
+                )?;
+                cur_source = entry.source;
+                cur_start = entry.start;
+                cur_end = entry.end;
+                cur_max_pad = entry.stride_pad;
+                members.push((entry.piece_index, entry.start));
+            }
+        }
+        flush(
+            &mut reads,
+            &mut unpacks,
+            &mut total_bounce_bytes,
+            cur_source,
+            cur_start,
+            cur_end,
+            &mut members,
+        )?;
+    }
+
+    if total_bounce_bytes == 0 {
+        return Ok(None);
+    }
+
+    Ok(Some(StridedBouncePlan {
+        reads,
+        unpacks,
+        total_bounce_bytes,
+    }))
+}
+
+fn unpack_single_host_piece(
+    bounce: &Mapping,
+    piece: &Span<End>,
+    unpack: BounceUnpack,
+) -> Result<(), String> {
+    if piece.bytes == 0 || piece.rows == 0 {
+        return Ok(());
+    }
+    let (rows, row_bytes) = piece.folded_rows();
+    let row_bytes_usize = usize::try_from(row_bytes)
+        .map_err(|_| "a host unpack row exceeds the address space".to_owned())?;
+    for row in 0..rows {
+        let src_off = row
+            .checked_mul(piece.source_pitch)
+            .and_then(|step| unpack.bounce_offset.checked_add(step))
+            .ok_or_else(|| "a bounce unpack source row overflows".to_owned())?;
+        let dst_off = row
+            .checked_mul(piece.destination_pitch)
+            .and_then(|step| piece.destination_offset.checked_add(step))
+            .ok_or_else(|| "a bounce unpack destination row overflows".to_owned())?;
+        let src = bounce.host_ptr(src_off, row_bytes, false)? as *const u8;
+        let dst = piece.destination.host_ptr(dst_off, row_bytes, true)?;
+        // SAFETY: `bounce` is a private memfd distinct from `piece.destination`; both pointers
+        // were bounds- and permission-checked for `row_bytes` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src, dst, row_bytes_usize);
+        }
+    }
+    Ok(())
+}
+
+fn unpack_strided_row_copy(
+    bounce: &Mapping,
+    pieces: &[Span<End>],
+    unpacks: &[BounceUnpack],
+) -> Result<(), String> {
+    for &unpack in unpacks {
+        unpack_single_host_piece(bounce, &pieces[unpack.piece_index], unpack)?;
+    }
+    Ok(())
+}
+
+/// Copies one piece's strided rows from `bounce` into contiguous bytes starting at
+/// `*compact_offset` inside `compact`, advancing `*compact_offset` and returning the copied byte
+/// count.
+fn compact_piece_rows(
+    bounce: &Mapping,
+    compact: &Mapping,
+    piece: &Span<End>,
+    unpack: BounceUnpack,
+    compact_offset: &mut u64,
+) -> Result<u64, String> {
+    let (rows, row_bytes) = piece.folded_rows();
+    let row_bytes_usize = usize::try_from(row_bytes)
+        .map_err(|_| "a compacted row exceeds the address space".to_owned())?;
+    let piece_start = *compact_offset;
+    for row in 0..rows {
+        let src_off = row
+            .checked_mul(piece.source_pitch)
+            .and_then(|step| unpack.bounce_offset.checked_add(step))
+            .ok_or_else(|| "a bounce compact source row overflows".to_owned())?;
+        let src = bounce.host_ptr(src_off, row_bytes, false)? as *const u8;
+        let dst = compact.host_ptr(*compact_offset, row_bytes, true)?;
+        // SAFETY: `bounce` and `compact` are distinct host memfd allocations and both ranges
+        // were bounds- and permission-checked for `row_bytes` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src, dst, row_bytes_usize);
+        }
+        *compact_offset = compact_offset
+            .checked_add(row_bytes)
+            .ok_or_else(|| "a compacted buffer offset overflows".to_owned())?;
+    }
+    Ok(*compact_offset - piece_start)
+}
+
+/// Compacts strided remote rows from `bounce` into contiguous slices of `compact` on CPU and
+/// builds coalesced 1D H2D GPU copy spans grouped by destination [`DeviceId`].
+fn compact_strided_into_host(
+    bounce: &Mapping,
+    compact: &Arc<Mapping>,
+    pieces: &[Span<End>],
+    unpacks: &[BounceUnpack],
+) -> Result<DeviceUnpackGroups, String> {
+    let mut compact_offset: u64 = 0;
+    let mut gpu_groups: DeviceUnpackGroups = Vec::new();
+
+    for &unpack in unpacks {
+        let piece = &pieces[unpack.piece_index];
+        if piece.bytes == 0 || piece.rows == 0 {
+            continue;
+        }
+        let End::Given {
+            mapped: dst_mapped,
+            hold: Some(hold),
+        } = &piece.destination
+        else {
+            return Err("compact_strided_into_host requires GPU destinations".into());
+        };
+        let piece_start = compact_offset;
+        let piece_bytes = compact_piece_rows(bounce, compact, piece, unpack, &mut compact_offset)?;
+        let device = hold.device();
+        let list = if let Some((_, existing)) = gpu_groups.iter_mut().find(|(d, _)| *d == device) {
+            existing
+        } else {
+            let index = gpu_groups.len();
+            gpu_groups.push((device, Vec::new()));
+            &mut gpu_groups[index].1
+        };
+
+        // Coalesce consecutive 1D spans targeting adjacent offsets in the same GPU allocation.
+        let merged = if let Some(prev) = list.last_mut()
+            && let End::Given {
+                mapped: prev_mapped,
+                ..
+            } = &prev.destination
+            && prev_mapped.id() == dst_mapped.id()
+            && prev.destination_offset.checked_add(prev.bytes) == Some(piece.destination_offset)
+            && prev.source_offset.checked_add(prev.bytes) == Some(piece_start)
+        {
+            prev.bytes = prev.bytes.saturating_add(piece_bytes);
+            true
+        } else {
+            false
+        };
+        if !merged {
+            list.push(Span {
+                source: End::Given {
+                    mapped: Arc::clone(compact),
+                    hold: Some(hold.clone()),
+                },
+                source_offset: piece_start,
+                destination: piece.destination.clone(),
+                destination_offset: piece.destination_offset,
+                bytes: piece_bytes,
+                rows: 1,
+                source_pitch: 0,
+                destination_pitch: 0,
+            });
+        }
+    }
+
+    Ok(gpu_groups)
 }
 
 fn post_sub_batch(network: &Network, sub: &NetworkSubBatch) -> Result<ActiveTransfer, String> {
@@ -3608,5 +4306,318 @@ mod tests {
             }
         }
         assert_eq!(dst_split, dst_direct);
+    }
+
+    fn test_memfd_mapping(bytes: u64) -> Arc<Mapping> {
+        let (fd, actual) = crate::memory::shared_memory("hlse-test-bounce", bytes, None, false)
+            .expect("create memfd");
+        Arc::new(Mapping::created(
+            LinkEnd::Host,
+            actual,
+            fd,
+            None,
+            Arc::new(|_| {}),
+        ))
+    }
+
+    fn test_remote_source(peer: &str, address: u64, key: u64, len: u64) -> Arc<Source> {
+        Arc::new(Source {
+            endpoint: format!("{peer}:41007"),
+            end: LinkEnd::Remote {
+                endpoint: format!("{peer}:41007"),
+                gpu: None,
+            },
+            reach: super::super::transport::RemoteTarget::Nixl(
+                super::super::transport::NixlEndpoint {
+                    peer: peer.to_owned(),
+                    region: super::super::nixl::Region {
+                        segment: super::super::nixl::Segment::Host,
+                        address,
+                        len: usize::try_from(len).expect("len fits usize"),
+                        key,
+                    },
+                },
+            ),
+            offset: 0,
+            len,
+            fabric: None,
+        })
+    }
+
+    #[test]
+    fn strided_bounce_coalesces_contiguous_and_strided_remote_spans() {
+        let cost = Cost {
+            bytes_per_second: 68_700_000_000,
+            overhead_ns: 30_000,
+        };
+        let dst_map = test_mapping(16 << 20);
+        let dst_end = End::Given {
+            mapped: dst_map,
+            hold: None,
+        };
+        let src_a = test_remote_source("peer-a", 0x1000_0000, 11, 16 << 20);
+        let src_b = test_remote_source("peer-a", 0x2000_0000, 12, 16 << 20);
+
+        // 1. E03 pattern: contiguous remote source (`source_pitch == 512`), strided local dst
+        // (`destination_pitch == 1024`). Four adjacent 32 KiB tensors collapse into 1 contiguous
+        // 128 KiB RDMA READ with zero over-read; a fifth tensor on a distinct remote buffer stays
+        // in its own read.
+        let mut e03_pieces = Vec::new();
+        for idx in [2u64, 0, 3, 1] {
+            e03_pieces.push(Span {
+                source: End::Remote(Arc::clone(&src_a)),
+                source_offset: idx * 32_768,
+                destination: dst_end.clone(),
+                destination_offset: idx * 65_536,
+                bytes: 512,
+                rows: 64,
+                source_pitch: 512,
+                destination_pitch: 1024,
+            });
+        }
+        e03_pieces.push(Span {
+            source: End::Remote(Arc::clone(&src_b)),
+            source_offset: 0,
+            destination: dst_end.clone(),
+            destination_offset: 4 * 65_536,
+            bytes: 512,
+            rows: 64,
+            source_pitch: 512,
+            destination_pitch: 1024,
+        });
+        let plan = plan_strided_bounce(&e03_pieces, cost)
+            .expect("E03 plan must succeed")
+            .expect("E03 batch must coalesce via bounce");
+        assert_eq!(plan.reads.len(), 2);
+        assert_eq!(plan.reads[0].source_offset, 0);
+        assert_eq!(plan.reads[0].bytes, 4 * 32_768);
+        assert_eq!(plan.reads[1].source_offset, 0);
+        assert_eq!(plan.reads[1].bytes, 32_768);
+        assert_eq!(plan.total_bounce_bytes, 5 * 32_768);
+        // Unpack offsets follow original piece order (`[2, 0, 3, 1]` then src_b).
+        assert_eq!(plan.unpacks[0].bounce_offset, 2 * 32_768);
+        assert_eq!(plan.unpacks[1].bounce_offset, 0);
+        assert_eq!(plan.unpacks[2].bounce_offset, 3 * 32_768);
+        assert_eq!(plan.unpacks[3].bounce_offset, 32_768);
+        assert_eq!(plan.unpacks[4].bounce_offset, 4 * 32_768);
+
+        // 2. E04 pattern: strided remote source (`source_pitch == 1024`, `bytes == 512`),
+        // contiguous local dst (`destination_pitch == 512`). Adjacent tensors separated only by
+        // the 512 B trailing row pad merge into 1 contiguous RDMA READ, while a distant block
+        // splits into a second read so unrelated gaps are never over-read.
+        let e04_pieces = vec![
+            Span {
+                source: End::Remote(Arc::clone(&src_a)),
+                source_offset: 0,
+                destination: dst_end.clone(),
+                destination_offset: 0,
+                bytes: 512,
+                rows: 64,
+                source_pitch: 1024,
+                destination_pitch: 512,
+            },
+            Span {
+                source: End::Remote(Arc::clone(&src_a)),
+                source_offset: 65_536,
+                destination: dst_end.clone(),
+                destination_offset: 32_768,
+                bytes: 512,
+                rows: 64,
+                source_pitch: 1024,
+                destination_pitch: 512,
+            },
+            Span {
+                source: End::Remote(Arc::clone(&src_a)),
+                source_offset: 4 << 20,
+                destination: dst_end.clone(),
+                destination_offset: 65_536,
+                bytes: 512,
+                rows: 64,
+                source_pitch: 1024,
+                destination_pitch: 512,
+            },
+        ];
+        let e04_plan = plan_strided_bounce(&e04_pieces, cost)
+            .expect("E04 plan must succeed")
+            .expect("E04 batch must coalesce via bounce");
+        assert_eq!(e04_plan.reads.len(), 2);
+        assert_eq!(e04_plan.reads[0].source_offset, 0);
+        assert_eq!(e04_plan.reads[0].bytes, 65_536 + 63 * 1024 + 512);
+        assert_eq!(e04_plan.reads[1].source_offset, 4 << 20);
+        assert_eq!(e04_plan.reads[1].bytes, 63 * 1024 + 512);
+        assert_eq!(e04_plan.unpacks[0].bounce_offset, 0);
+        assert_eq!(e04_plan.unpacks[1].bounce_offset, 65_536);
+        assert_eq!(e04_plan.unpacks[2].bounce_offset, e04_plan.reads[0].bytes);
+
+        // 3. Out-of-bounds remote range fails explicitly.
+        let oob = vec![Span {
+            source: End::Remote(Arc::clone(&src_a)),
+            source_offset: (16 << 20) - 512,
+            destination: dst_end.clone(),
+            destination_offset: 0,
+            bytes: 512,
+            rows: 4,
+            source_pitch: 1024,
+            destination_pitch: 512,
+        }];
+        assert!(plan_strided_bounce(&oob, cost).is_err());
+
+        // 4. Pathological pitch exceeding calibrated BDP per eliminated descriptor falls back to
+        // direct RDMA (`Ok(None)`) without allocating an oversized bounce buffer.
+        let huge_src = test_remote_source("peer-a", 0x3000_0000, 13, 1 << 30);
+        let huge_pitch = vec![Span {
+            source: End::Remote(huge_src),
+            source_offset: 0,
+            destination: dst_end.clone(),
+            destination_offset: 0,
+            bytes: 64,
+            rows: 16,
+            source_pitch: 16 << 20,
+            destination_pitch: 64,
+        }];
+        assert!(plan_strided_bounce(&huge_pitch, cost).unwrap().is_none());
+
+        // 5. FabricOnly source falls back (`Ok(None)`).
+        let fabric_src = Arc::new(Source {
+            endpoint: "peer-a:41007".to_owned(),
+            end: LinkEnd::Remote {
+                endpoint: "peer-a:41007".to_owned(),
+                gpu: Some([1; 16]),
+            },
+            reach: super::super::transport::RemoteTarget::FabricOnly,
+            offset: 0,
+            len: 65_536,
+            fabric: None,
+        });
+        let fabric_piece = vec![Span {
+            source: End::Remote(fabric_src),
+            source_offset: 0,
+            destination: dst_end,
+            destination_offset: 0,
+            bytes: 512,
+            rows: 64,
+            source_pitch: 512,
+            destination_pitch: 1024,
+        }];
+        assert!(plan_strided_bounce(&fabric_piece, cost).unwrap().is_none());
+    }
+
+    #[test]
+    fn strided_bounce_unpack_and_compact_are_bit_exact() {
+        let rows = 8u64;
+        let row_bytes = 64u64;
+        let bounce = test_memfd_mapping(16_384);
+        let dst = test_memfd_mapping(16_384);
+        let compact = test_memfd_mapping(16_384);
+
+        // Fill `bounce` with a deterministic non-repeating byte pattern.
+        let total = 4096usize;
+        // SAFETY: `bounce` is an exclusive test memfd mapping of 16384 bytes; `host_ptr` validated
+        // writable access for `[0, total)`.
+        let bounce_slice = unsafe {
+            std::slice::from_raw_parts_mut(bounce.host_ptr(0, total as u64, true).unwrap(), total)
+        };
+        for (i, byte) in bounce_slice.iter_mut().enumerate() {
+            *byte = ((i * 37 + 13) & 0xff) as u8;
+        }
+
+        let dummy_src = End::Remote(test_remote_source("peer-a", 0x1000, 1, 16_384));
+        let dst_end = End::Given {
+            mapped: Arc::clone(&dst),
+            hold: None,
+        };
+
+        // E03-style scatter: head 0 (contiguous at bounce[0..512)) into even 64B slots and head 1
+        // (contiguous at bounce[512..1024)) into odd 64B slots of `dst` (pitch 128).
+        let scatter_pieces = vec![
+            Span {
+                source: dummy_src.clone(),
+                source_offset: 0,
+                destination: dst_end.clone(),
+                destination_offset: 0,
+                bytes: row_bytes,
+                rows,
+                source_pitch: row_bytes,
+                destination_pitch: 2 * row_bytes,
+            },
+            Span {
+                source: dummy_src.clone(),
+                source_offset: rows * row_bytes,
+                destination: dst_end.clone(),
+                destination_offset: row_bytes,
+                bytes: row_bytes,
+                rows,
+                source_pitch: row_bytes,
+                destination_pitch: 2 * row_bytes,
+            },
+        ];
+        let scatter_unpacks = vec![
+            BounceUnpack {
+                piece_index: 0,
+                bounce_offset: 0,
+            },
+            BounceUnpack {
+                piece_index: 1,
+                bounce_offset: rows * row_bytes,
+            },
+        ];
+        unpack_strided_row_copy(&bounce, &scatter_pieces, &scatter_unpacks).unwrap();
+        // SAFETY: `dst` is an exclusive test memfd mapping; `host_ptr` validated readable bounds.
+        let dst_slice = unsafe {
+            std::slice::from_raw_parts(
+                dst.host_ptr(0, 2 * rows * row_bytes, false).unwrap(),
+                (2 * rows * row_bytes) as usize,
+            )
+        };
+        for r in 0..rows as usize {
+            let h0_src = r * row_bytes as usize;
+            let h1_src = (rows * row_bytes) as usize + r * row_bytes as usize;
+            let dst_base = r * (2 * row_bytes) as usize;
+            assert_eq!(
+                &dst_slice[dst_base..dst_base + row_bytes as usize],
+                &bounce_slice[h0_src..h0_src + row_bytes as usize]
+            );
+            assert_eq!(
+                &dst_slice[dst_base + row_bytes as usize..dst_base + 2 * row_bytes as usize],
+                &bounce_slice[h1_src..h1_src + row_bytes as usize]
+            );
+        }
+
+        // E04-style head extraction via `compact_piece_rows`: read head 1 (offset 64, pitch 128)
+        // from interleaved `dst` back into `compact` and verify it matches original head 1 bytes.
+        let extract_piece = Span {
+            source: dummy_src,
+            source_offset: row_bytes,
+            destination: dst_end,
+            destination_offset: 0,
+            bytes: row_bytes,
+            rows,
+            source_pitch: 2 * row_bytes,
+            destination_pitch: row_bytes,
+        };
+        let mut compact_off = 0u64;
+        let copied = compact_piece_rows(
+            &dst,
+            &compact,
+            &extract_piece,
+            BounceUnpack {
+                piece_index: 0,
+                bounce_offset: row_bytes,
+            },
+            &mut compact_off,
+        )
+        .unwrap();
+        assert_eq!(copied, rows * row_bytes);
+        assert_eq!(compact_off, rows * row_bytes);
+        // SAFETY: `compact` is an exclusive test memfd mapping; `host_ptr` validated readable
+        // bounds for `[0, copied)`.
+        let compact_slice = unsafe {
+            std::slice::from_raw_parts(compact.host_ptr(0, copied, false).unwrap(), copied as usize)
+        };
+        let h1_start = (rows * row_bytes) as usize;
+        assert_eq!(
+            compact_slice,
+            &bounce_slice[h1_start..h1_start + copied as usize]
+        );
     }
 }
