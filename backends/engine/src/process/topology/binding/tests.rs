@@ -84,6 +84,7 @@ fn table(held: u32) -> CacheTable {
     CacheTable {
         segments: (0..3).map(segment).collect(),
         held,
+        mapped: held,
     }
 }
 

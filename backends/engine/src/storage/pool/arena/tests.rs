@@ -492,6 +492,106 @@ fn dual_plan_restore_parts_skips_retained_parked_and_foreign_slots() {
         .map(|s| s.ordinal)
         .collect();
     assert_eq!(after_grows, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(
+        shell.mapped_immutable_count(),
+        2,
+        "only the 2 ro_slots handles are mapped; rw-borrowed [2, 3] and parked [4..8] must stay past mapped"
+    );
+
+    // Case 7 (rank-3 #380 regression): after `RoToRw` migrates segment `2` into `rw_slots` and
+    // rehomes it to `Mutable`, Round 1 parks `3` into `free_slots` and `MapFree(Mutable, 1)`
+    // routes `3` to `rw_slots`; Round 2 parks `4` into `free_slots` and `MapFree(Immutable, 1)`
+    // routes `4` to `ro_slots[2]`. `table_segments_for(Immutable)` MUST expose exact `ro_slots`
+    // VA order `[0, 1, 4]` within `[0..mapped]` (never `[0, 1, 3]` or `[0, 1, 2]`), so
+    // `grant_held` never poisons `BufferPool::segments` with parked or `rw_slots`-routed segments
+    // that later get detached from the Storage Server.
+    let mut shell = make_shell(10, 3, 1);
+    shell.pool.take(DualPoolInput::BeginRetire {
+        kind: RetireKind::Migrate(MigrateDir::RoToRw),
+        count: 1,
+    });
+    let _ = shell.pool.next();
+    shell.pool.take(DualPoolInput::ObserveLeaseDrain);
+    let _ = shell.pool.next();
+    shell.pool.take(DualPoolInput::ObservePublishDrain);
+    let _ = shell.pool.next();
+    shell.pool.take(DualPoolInput::CompleteRetire);
+    let _ = shell.pool.next();
+    shell.pool.take(DualPoolInput::Rehome {
+        target: Subregion::Mutable,
+    });
+    let _ = shell.pool.next();
+    assert_eq!(shell.mapped_immutable_count(), 2);
+
+    // Round 1: park `3` in `free_slots`, verify `mapped` stays 2, then map `3` into `rw_slots`.
+    let (parts1, park1) = shell.plan_restore_parts(Subregion::Immutable, 1);
+    assert_eq!(parts1, vec![3]);
+    assert_eq!(park1, Some(true));
+    let h3 = shell.alloc_handle(Subregion::Immutable, all_ro10[3], 3, None);
+    shell.pool.take(DualPoolInput::AllocateParked {
+        handle: h3,
+        front: true,
+    });
+    let _ = shell.pool.next();
+    assert_eq!(shell.mapped_immutable_count(), 2);
+    let parked_table = shell.table_segments_for(Subregion::Immutable, &all_ro10, 3);
+    assert_eq!(
+        parked_table[..shell.mapped_immutable_count() as usize]
+            .iter()
+            .map(|s| s.ordinal)
+            .collect::<Vec<_>>(),
+        vec![0, 1]
+    );
+
+    shell.pool.take(DualPoolInput::MapFree {
+        target: Subregion::Mutable,
+        count: 1,
+    });
+    let _ = shell.pool.next();
+    assert_eq!(
+        shell.mapped_immutable_count(),
+        2,
+        "segment 3 routed to rw_slots must not advance mapped_immutable_count"
+    );
+
+    // Round 2: park `4` in `free_slots` and pre-map `4` into `ro_slots[2]`.
+    let (parts2, park2) = shell.plan_restore_parts(Subregion::Immutable, 1);
+    assert_eq!(parts2, vec![4]);
+    assert_eq!(park2, Some(true));
+    let h4 = shell.alloc_handle(Subregion::Immutable, all_ro10[4], 4, None);
+    shell.pool.take(DualPoolInput::AllocateParked {
+        handle: h4,
+        front: true,
+    });
+    let _ = shell.pool.next();
+    assert_eq!(shell.mapped_immutable_count(), 2);
+
+    shell.pool.take(DualPoolInput::MapFree {
+        target: Subregion::Immutable,
+        count: 1,
+    });
+    let _ = shell.pool.next();
+
+    assert_eq!(shell.mapped_immutable_count(), 3);
+    let post_map_table = shell.table_segments_for(Subregion::Immutable, &all_ro10, 3);
+    assert_eq!(
+        post_map_table[..shell.mapped_immutable_count() as usize]
+            .iter()
+            .map(|s| s.ordinal)
+            .collect::<Vec<_>>(),
+        vec![0, 1, 4],
+        "mapped ro_slots prefix must be [0, 1, 4] in exact VA slot order, excluding rw-borrowed 3"
+    );
+    // `3` remains in `[mapped..owned]` until rehomed to `Mutable`.
+    assert_eq!(shell.pool.owned_count(Subregion::Immutable), 4);
+    assert_eq!(post_map_table[3].ordinal, 3);
+    assert_eq!(
+        post_map_table.len()
+            + shell
+                .table_segments_for(Subregion::Mutable, &all_ro10, 3)
+                .len(),
+        10
+    );
 }
 
 /// Chunked VMM step pages advance `Extent::step_end` and `Arena::classify_range` strictly with the

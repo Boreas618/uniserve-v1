@@ -838,6 +838,7 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
                                     OperatedReply::Tables(vec![Some(CacheTable {
                                         segments,
                                         held: count,
+                                        mapped: count,
                                     })])
                                 }
                                 DataOperation::ReleaseSegments { region, from, .. } => {
@@ -1306,7 +1307,11 @@ fn stage2_select_error_lifts_remaining_bound_siblings_and_unregisters_cancel_wai
                                         units: SEG_UNITS,
                                     })
                                     .collect();
-                                OperatedReply::Tables(vec![Some(CacheTable { segments, held: 2 })])
+                                OperatedReply::Tables(vec![Some(CacheTable {
+                                    segments,
+                                    held: 2,
+                                    mapped: 2,
+                                })])
                             }
                             DataOperation::DualLayout { .. } => OperatedReply::DualLayout(None),
                             DataOperation::ReclaimGpuInfo { .. } => OperatedReply::ReclaimGpuInfo(
@@ -1649,6 +1654,7 @@ fn reclaim_harvests_unshared_ro_tail_when_rw_at_floor_and_prefix_pinned() {
                                         units: SEG_UNITS,
                                     }],
                                     held: 1,
+                                    mapped: 1,
                                 })])
                             }
                             DataOperation::SegmentTables { .. } => {
@@ -1659,7 +1665,11 @@ fn reclaim_harvests_unshared_ro_tail_when_rw_at_floor_and_prefix_pinned() {
                                         units: SEG_UNITS,
                                     })
                                     .collect();
-                                OperatedReply::Tables(vec![Some(CacheTable { segments, held: 6 })])
+                                OperatedReply::Tables(vec![Some(CacheTable {
+                                    segments,
+                                    held: 6,
+                                    mapped: 6,
+                                })])
                             }
                             DataOperation::ReleaseSegments { region, from, .. } => {
                                 released_bg.lock().unwrap().push((*region, *from));
