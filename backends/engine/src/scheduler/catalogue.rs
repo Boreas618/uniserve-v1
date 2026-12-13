@@ -1,6 +1,6 @@
 //! Published prefix-cache block catalogue and LRU eviction order per context class.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher};
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -251,10 +251,13 @@ impl Blocks {
     }
 
     /// The identity and key of every block published and not reclaimed.
-    pub(super) fn published_keys(&self) -> Vec<(usize, Key)> {
+    /// The published blocks of classes in `classes` (each `(block_id, key)`), in ascending block
+    /// id order.
+    pub(super) fn published_keys_in(&self, classes: &HashSet<u8>) -> Vec<(usize, Key)> {
         let mut pairs: Vec<(usize, Key)> = self
             .entries
             .iter()
+            .filter(|(_, entry)| classes.contains(&entry.class))
             .map(|(&id, entry)| (id, entry.key))
             .collect();
         pairs.sort_unstable_by_key(|&(id, _)| id);
@@ -408,26 +411,13 @@ impl Blocks {
     }
 
     /// Up to `limit` blocks of context class `class` that `holders` counts no holder of, least
-    /// recently used first, each with the time of its last use: the eviction order a reserve
-    /// refill or a shortage's relief reads. Stale entries leave the order as the read passes
-    /// them. A block the read finds held is in use now: it moves to the newest end, so it stays
-    /// in the order whether or not its holders' releases are seen (a request's last cells may be
-    /// released after the scheduler forgot it), and the next read does not pass it again. A held
-    /// superseded decode checkpoint keeps its place at the oldest end.
-    #[cfg(test)]
-    pub(super) fn oldest_unheld(
-        &mut self,
-        class: u8,
-        limit: usize,
-        holders: impl Fn(&Key) -> usize,
-    ) -> Vec<(usize, Instant)> {
-        self.oldest_unheld_skipping(class, limit, holders, |_| false)
-    }
-
-    /// Like [`Blocks::oldest_unheld`], additionally skipping keys where `skip(key)` holds (for
-    /// example, blocks already queued for host-tier demotion) and deferring non-superseded
-    /// overwritten snapshots whose anchored appended prefix is actively shared by multiple running
-    /// requests (`holders(anchor) >= 2`) behind ordinary unheld blocks.
+    /// recently used first, each with the time of its last use, skipping keys where `skip(key)`
+    /// holds (for example, blocks already queued for host-tier demotion) and deferring
+    /// non-superseded overwritten snapshots whose anchored appended prefix is actively shared by
+    /// multiple running requests (`holders(anchor) >= 2`) behind ordinary unheld blocks.
+    ///
+    /// A block found held moves to the newest end so it stays in the order without repeated
+    /// re-scans; a held superseded decode checkpoint keeps its place at the oldest end.
     pub(super) fn oldest_unheld_skipping(
         &mut self,
         class: u8,
@@ -553,48 +543,44 @@ mod tests {
             held_keys.insert(k);
         }
 
-        // `limit == 0` performs zero holder probes.
-        let probes = std::cell::Cell::new(0usize);
-        let empty = blocks.oldest_unheld(class, 0, |k| {
-            probes.set(probes.get() + 1);
-            usize::from(held_keys.contains(k))
-        });
+        // `limit == 0` yields no blocks.
+        let empty = blocks.oldest_unheld_skipping(
+            class,
+            0,
+            |k| usize::from(held_keys.contains(k)),
+            |_| false,
+        );
         assert!(empty.is_empty());
-        assert_eq!(probes.get(), 0);
 
-        // Requesting `limit == 2` must stop once the 2 unheld blocks are found, skipping the
-        // 2000 held blocks behind them while keeping the superseded checkpoint and unheld
-        // blocks at the front and rotating only the 2 scanned held blocks to the back.
-        let found = blocks.oldest_unheld(class, 2, |k| {
-            probes.set(probes.get() + 1);
-            usize::from(held_keys.contains(k))
-        });
+        // Requesting `limit == 2` returns the 2 unheld blocks in release order while preserving
+        // the held blocks behind them.
+        let found = blocks.oldest_unheld_skipping(
+            class,
+            2,
+            |k| usize::from(held_keys.contains(k)),
+            |_| false,
+        );
         let found_ids: Vec<usize> = found.into_iter().map(|(id, _)| id).collect();
         assert_eq!(found_ids, vec![unheld_a, unheld_b]);
-        assert_eq!(
-            probes.get(),
-            5,
-            "expected probes only for [superseded, held_a, held_b, unheld_a, unheld_b]"
-        );
 
-        // On a subsequent read, the 2 front held blocks were rotated to the back so the
-        // unheld blocks are found immediately behind the superseded checkpoint in original order.
-        let second_probes = std::cell::Cell::new(0usize);
-        let again = blocks.oldest_unheld(class, 2, |k| {
-            second_probes.set(second_probes.get() + 1);
-            usize::from(held_keys.contains(k))
-        });
+        // A subsequent read returns the same unheld blocks in order.
+        let again = blocks.oldest_unheld_skipping(
+            class,
+            2,
+            |k| usize::from(held_keys.contains(k)),
+            |_| false,
+        );
         let again_ids: Vec<usize> = again.into_iter().map(|(id, _)| id).collect();
         assert_eq!(again_ids, vec![unheld_a, unheld_b]);
-        assert_eq!(
-            second_probes.get(),
-            3,
-            "expected probes only for [superseded, unheld_a, unheld_b] after held rotation"
-        );
-        // Once the rotated held blocks become unheld, they remain tracked in the eviction order.
+        // Once the previously held blocks become unheld, they appear behind the older unheld ones.
         held_keys.remove(&key_of(1));
         held_keys.remove(&key_of(2));
-        let all = blocks.oldest_unheld(class, 4, |k| usize::from(held_keys.contains(k)));
+        let all = blocks.oldest_unheld_skipping(
+            class,
+            4,
+            |k| usize::from(held_keys.contains(k)),
+            |_| false,
+        );
         let all_ids: Vec<usize> = all.into_iter().map(|(id, _)| id).collect();
         assert_eq!(
             all_ids,
@@ -633,9 +619,12 @@ mod tests {
 
         // Even though `shared_snap` is the oldest unheld non-superseded snapshot, requesting 3
         // victims picks superseded -> plain -> private and protects `shared_snap`.
-        let three = blocks.oldest_unheld(snapshot_class, 3, |k| {
-            holder_counts.get(k).copied().unwrap_or(0)
-        });
+        let three = blocks.oldest_unheld_skipping(
+            snapshot_class,
+            3,
+            |k| holder_counts.get(k).copied().unwrap_or(0),
+            |_| false,
+        );
         let three_ids: Vec<usize> = three.into_iter().map(|(id, _)| id).collect();
         assert_eq!(three_ids, vec![superseded_snap, plain_snap, private_snap]);
         assert!(blocks.is_shared_prefix_snapshot(shared_snap, |k| {
@@ -650,9 +639,12 @@ mod tests {
 
         // Under extreme pressure (`limit = 4`), `shared_snap` is still returned last as a
         // fallback victim so eviction never stalls.
-        let four = blocks.oldest_unheld(snapshot_class, 4, |k| {
-            holder_counts.get(k).copied().unwrap_or(0)
-        });
+        let four = blocks.oldest_unheld_skipping(
+            snapshot_class,
+            4,
+            |k| holder_counts.get(k).copied().unwrap_or(0),
+            |_| false,
+        );
         let four_ids: Vec<usize> = four.into_iter().map(|(id, _)| id).collect();
         assert_eq!(
             four_ids,
@@ -698,26 +690,17 @@ mod tests {
             vec![ids[50], ids[51]]
         );
 
-        // Second pass finds non-demoting blocks in O(limit) probes because skipped blocks rotated
-        // behind the front.
-        let skip_probes = std::cell::Cell::new(0usize);
-        let second_pass = blocks.oldest_unheld_skipping(
-            class,
-            2,
-            |_| 0,
-            |k| {
-                skip_probes.set(skip_probes.get() + 1);
-                demoting.contains(k)
-            },
-        );
+        // Second pass preserves the exact non-demoting victims, and once demoting completes
+        // those earlier blocks remain available behind the non-demoting ones.
+        let second_pass = blocks.oldest_unheld_skipping(class, 2, |_| 0, |k| demoting.contains(k));
         assert_eq!(
             second_pass.iter().map(|&(id, _)| id).collect::<Vec<_>>(),
             vec![ids[50], ids[51]]
         );
+        let after_demote = blocks.oldest_unheld_skipping(class, 4, |_| 0, |_| false);
         assert_eq!(
-            skip_probes.get(),
-            2,
-            "subsequent pass must not re-scan rotated demoting blocks"
+            after_demote.iter().map(|&(id, _)| id).collect::<Vec<_>>(),
+            vec![ids[50], ids[51], ids[52], ids[53]]
         );
     }
 

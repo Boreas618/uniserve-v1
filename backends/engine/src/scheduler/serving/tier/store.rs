@@ -591,20 +591,55 @@ impl Scheduler {
         }
     }
 
-    /// `Demote`: every published block the host tier does not hold yet (one the write policy
-    /// has not offered) is stored there, and the reply, the blocks stored, waits until those
-    /// stores ended. A deployment without a host tier demotes nothing.
-    pub(in crate::scheduler) fn demote(&mut self, reply: Sender<u32>) {
+    /// `Demote`: every published block of a context class placed on `region` that the host tier
+    /// does not hold yet (not yet offered by the write policy) is stored there when shrinking
+    /// `region` to `units` reduces its current mapped capacity, and the reply, the blocks stored,
+    /// waits until those stores end. A deployment without a host tier or a non-shrinking target
+    /// demotes nothing.
+    pub(in crate::scheduler) fn demote(&mut self, region: u8, units: u32, reply: Sender<u32>) {
         if !self.tier.stores_any() {
+            let _ = reply.send(0);
+            return;
+        }
+        let arena = u32::from(region);
+        let current_bytes = self.allocator.bytes(arena);
+        let target_bytes = u64::from(units).saturating_mul(self.part(arena));
+        if current_bytes > 0 && target_bytes >= current_bytes {
+            let _ = reply.send(0);
+            return;
+        }
+        let classes = self.classes_on_arena(arena);
+        if classes.is_empty() {
             let _ = reply.send(0);
             return;
         }
         if let Some((earlier, _, demoted)) = self.tier.demoting.take() {
             let _ = earlier.send(demoted);
         }
-        let issued = self.store_unoffered();
+        let issued = self.store_unoffered_in(&classes);
         self.tier.demoting = Some((reply, issued, 0));
         self.reply_to_demote();
+    }
+
+    /// Context classes whose device layout regions (or dual-arena immutable sibling) include
+    /// `arena`.
+    fn classes_on_arena(&self, arena: u32) -> HashSet<u8> {
+        let mut classes = HashSet::new();
+        for group in &self.groups {
+            for &class in &self.arenas.contexts {
+                let on_arena = group.regions(class).iter().any(|&r| {
+                    let mapped = self.arena(r);
+                    mapped == arena
+                        || self
+                            .dual_pair(mapped)
+                            .is_some_and(|(rw, ro)| rw == arena || ro == arena)
+                });
+                if on_arena {
+                    classes.insert(class);
+                }
+            }
+        }
+        classes
     }
 
     /// Remaining host-store wave capacity (in keys) for `bucket` derived strictly from
@@ -886,13 +921,13 @@ impl Scheduler {
         self.reply_to_demote();
     }
 
-    /// Stores to the host tier every published block the write policy has not offered it; the
-    /// keys of the stores this issued (a block of a class without a host tier issues none).
-    fn store_unoffered(&mut self) -> HashSet<Key> {
+    /// Stores to the host tier every published block in `classes` the write policy has not offered
+    /// it; the keys of the stores this issued (a block of a class without a host tier issues none).
+    fn store_unoffered_in(&mut self, classes: &HashSet<u8>) -> HashSet<Key> {
         let unoffered: Vec<(usize, Key)> = self
             .blocks
             .catalogue
-            .published_keys()
+            .published_keys_in(classes)
             .into_iter()
             .filter(|(_, key)| !self.tier.offered.contains(key))
             .collect();

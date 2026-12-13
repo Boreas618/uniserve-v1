@@ -14,6 +14,20 @@ use super::{
 };
 use crate::scheduler::Scheduler;
 
+/// Builds `(isolation_salt, prompt_prefix)` trie-hashing inputs for a slice of candidate prefixes.
+fn build_candidate_hash_items(candidates: &[CandidatePrefix]) -> Vec<(Vec<u8>, Vec<u32>)> {
+    candidates
+        .iter()
+        .map(|candidate| {
+            let salt = crate::scheduler::serving::isolation_salt(
+                candidate.isolation_key,
+                candidate.adapter,
+            );
+            (salt, candidate.prompt_prefix.clone())
+        })
+        .collect()
+}
+
 /// Resolved device pin and host-tier load operations for one candidate trie prefix.
 struct ResidentPrefixOps {
     blocks: usize,
@@ -57,42 +71,23 @@ impl Scheduler {
         let decls = self.serving.contexts().decls().to_vec();
         let block_size = self.arenas.block_size;
 
-        let hash_items: Vec<(Vec<u8>, Vec<u32>)> = candidates
-            .iter()
-            .map(|candidate| {
-                let salt = crate::scheduler::serving::isolation_salt(
-                    candidate.isolation_key,
-                    candidate.adapter,
-                );
-                (salt, candidate.prompt_prefix.clone())
-            })
-            .collect();
-        let (tx, rx) = mpsc::sync_channel(1);
+        let hash_items = build_candidate_hash_items(&candidates);
         let decls_bg = decls.clone();
-        let work = Box::new(move || {
-            let chains = hash_prefix_trie(&hash_items, block_size, computation, &decls_bg);
-            let _ = tx.send(chains);
+        let rx = self
+            .chains
+            .run_task(move || hash_prefix_trie(&hash_items, block_size, computation, &decls_bg));
+        self.handoff.prefix_pin = Some(PrefixPin {
+            reply,
+            phase: PrefixPinPhase::Hashing {
+                rx,
+                computation,
+                decls,
+                candidates,
+            },
         });
-
-        // Offload trie hashing onto the background `chains` pool so `Message::PinSharedPrefixes`
-        // never blocks the live predecessor scheduler thread; run inline (still incrementally
-        // through `hash_prefix_trie`) when no background threads are started (single-threaded
-        // tests).
-        if let Some(inline_work) = self.chains.spawn_task(work) {
-            inline_work();
-            let chains = rx.try_recv().unwrap_or_default();
-            self.submit_prefix_pins(reply, computation, decls, candidates, chains);
-        } else {
-            self.handoff.prefix_pin = Some(PrefixPin {
-                reply,
-                phase: PrefixPinPhase::Hashing {
-                    rx,
-                    computation,
-                    decls,
-                    candidates,
-                },
-            });
-        }
+        // Single uniform path: when `chains` runs inline (no background threads), `rx` is already
+        // populated and `poll_prefix_pin_hashing` submits pins immediately.
+        self.poll_prefix_pin_hashing();
     }
 
     /// Polls any in-flight background trie hash for an active `PrefixPin`, submitting the resolved
@@ -154,16 +149,7 @@ impl Scheduler {
                 // incrementally under the current identity so every resolved key matches the
                 // catalogue.
                 let decls = self.serving.contexts().decls().to_vec();
-                let hash_items: Vec<(Vec<u8>, Vec<u32>)> = candidates
-                    .iter()
-                    .map(|candidate| {
-                        let salt = crate::scheduler::serving::isolation_salt(
-                            candidate.isolation_key,
-                            candidate.adapter,
-                        );
-                        (salt, candidate.prompt_prefix.clone())
-                    })
-                    .collect();
+                let hash_items = build_candidate_hash_items(&candidates);
                 let chains = hash_prefix_trie(
                     &hash_items,
                     self.arenas.block_size,
@@ -715,6 +701,11 @@ impl Scheduler {
     /// appended blocks and overwritten boundary snapshot(s) are all present on `home`'s device
     /// catalogue (`Request::Pin`) or host tier (`Request::Load`), omitting any `(class, digest)`
     /// block already queued by a higher-priority candidate in `covered`.
+    ///
+    /// Runs in O(D) over `max_blocks`: one forward scan per appended context determines all
+    /// resident depths (contiguous prefix for full contexts, consecutive window runs for sliding
+    /// windows), a backward check picks the deepest depth with resident overwritten snapshots, and
+    /// a single final pass builds `pin_ops`, `load_ops`, and `tables`.
     fn resolve_resident_prefix_ops(
         &self,
         chained: &Chained,
@@ -722,158 +713,173 @@ impl Scheduler {
         (decls, computation, max_blocks): (&[ContextDecl], hlse_core::key::Key, usize),
         covered: &HashSet<(u8, hlse_core::key::Key)>,
     ) -> Option<ResidentPrefixOps> {
+        if max_blocks == 0 {
+            return None;
+        }
         let contexts = self.serving.contexts();
         let block_digests = chained.block_digests();
         let has_overwritten = !self.arenas.overwritten.is_empty();
+        let block_size = self.arenas.block_size;
 
-        // Walk down from `max_blocks` to find the deepest boundary where every overwritten context
-        // has a resident (device or host) snapshot. For attention-only models (`!has_overwritten`),
-        // `k = max_blocks` directly.
-        let mut depth = max_blocks;
-        while depth > 0 {
-            let mut snapshots_ok = true;
-            if has_overwritten {
-                for (ctx, &class) in self.arenas.contexts.iter().enumerate() {
-                    if !self.arenas.overwritten.contains(&class) {
-                        continue;
+        // Pass 1 (O(D)): bound `max_depth` by full appended contexts' longest contiguous resident
+        // prefix and precompute valid depths for any sliding-window appended contexts.
+        let mut max_depth = max_blocks;
+        let mut window_valid: Option<Vec<bool>> = None;
+        for (ctx, &class) in self.arenas.contexts.iter().enumerate() {
+            let decl = decls.get(ctx)?;
+            if self.arenas.overwritten.contains(&class) {
+                continue;
+            }
+            let digests = block_digests.get(ctx)?;
+            max_depth = max_depth.min(digests.len());
+            if max_depth == 0 {
+                return None;
+            }
+            let host_allowed =
+                self.tier.hosted.contains(&class) || self.tier.switch_hosted.contains(&class);
+            let is_resident = |digest: &hlse_core::key::Key| {
+                contexts.shared_entry(home, digest).is_some()
+                    || (host_allowed && contexts.has_tier_block(digest))
+            };
+            if decl.window == 0 || block_size == 0 {
+                let prefix_len = digests[..max_depth]
+                    .iter()
+                    .take_while(|digest| is_resident(digest))
+                    .count();
+                max_depth = prefix_len;
+                if max_depth == 0 {
+                    return None;
+                }
+            } else {
+                let window_blocks = decl.window.div_ceil(block_size);
+                let mask = window_valid.get_or_insert_with(|| vec![true; max_depth + 1]);
+                let mut consecutive = 0usize;
+                for (pos, digest) in digests.iter().enumerate().take(max_depth) {
+                    if is_resident(digest) {
+                        consecutive += 1;
+                    } else {
+                        consecutive = 0;
                     }
-                    let Some(snap) = chained.snapshot_digest(computation, ctx, depth) else {
-                        snapshots_ok = false;
-                        break;
-                    };
-                    let in_device = contexts.shared_entry(home, &snap).is_some();
-                    let in_host = contexts.has_tier_block(&snap)
-                        && (self.tier.hosted.contains(&class)
-                            || self.tier.switch_hosted.contains(&class));
-                    if !in_device && !in_host {
-                        snapshots_ok = false;
-                        break;
+                    let depth = pos + 1;
+                    let (_, end) = appended_block_range(decl, digests.len(), depth, block_size);
+                    let required = end.min(window_blocks);
+                    if required == 0 || consecutive < required {
+                        mask[depth] = false;
                     }
                 }
             }
-            if !snapshots_ok {
-                depth -= 1;
+        }
+
+        // Pass 2 (O(D)): pick the deepest depth `<= max_depth` where sliding-window masks and
+        // every overwritten context's boundary snapshot are resident.
+        let depth = (1..=max_depth).rev().find(|&candidate_depth| {
+            if let Some(mask) = window_valid.as_ref()
+                && !mask[candidate_depth]
+            {
+                return false;
+            }
+            if !has_overwritten {
+                return true;
+            }
+            self.arenas
+                .contexts
+                .iter()
+                .enumerate()
+                .filter(|(_, class)| self.arenas.overwritten.contains(class))
+                .all(|(ctx, &class)| {
+                    let Some(snap) = chained.snapshot_digest(computation, ctx, candidate_depth)
+                    else {
+                        return false;
+                    };
+                    let host_allowed = self.tier.hosted.contains(&class)
+                        || self.tier.switch_hosted.contains(&class);
+                    contexts.shared_entry(home, &snap).is_some()
+                        || (host_allowed && contexts.has_tier_block(&snap))
+                })
+        })?;
+
+        // Pass 3 (O(D)): emit uncovered pin/load operations and table runs for the chosen `depth`.
+        let mut pin_ops: Vec<(u8, u32, Vec<Key>)> = Vec::new();
+        let mut load_ops: Vec<(u8, u32, Key)> = Vec::new();
+        let mut tables: Vec<(u8, u32, u32)> = Vec::new();
+        let mut new_covered: Vec<(u8, hlse_core::key::Key)> = Vec::new();
+
+        for (ctx, &class) in self.arenas.contexts.iter().enumerate() {
+            let decl = decls.get(ctx)?;
+            if self.arenas.overwritten.contains(&class) {
+                let snap = chained.snapshot_digest(computation, ctx, depth)?;
+                let in_device = contexts.shared_entry(home, &snap).is_some();
+                if covered.contains(&(class, snap)) {
+                    continue;
+                }
+                let at = u32::try_from(depth).ok()?;
+                let key = Key(snap.0);
+                if in_device {
+                    pin_ops.push((class, at, vec![key]));
+                } else {
+                    load_ops.push((class, at, key));
+                }
+                tables.push((class, at, 1));
+                new_covered.push((class, snap));
                 continue;
             }
 
-            // Check that every appended context's required blocks at `depth` are resident on
-            // device or loadable from host tier, emitting only uncovered delta blocks/runs.
-            let mut pin_ops: Vec<(u8, u32, Vec<Key>)> = Vec::new();
-            let mut load_ops: Vec<(u8, u32, Key)> = Vec::new();
-            let mut tables: Vec<(u8, u32, u32)> = Vec::new();
-            let mut new_covered: Vec<(u8, hlse_core::key::Key)> = Vec::new();
-            let mut all_ok = true;
-
-            for (ctx, &class) in self.arenas.contexts.iter().enumerate() {
-                let Some(decl) = decls.get(ctx) else {
-                    all_ok = false;
-                    break;
-                };
-                if self.arenas.overwritten.contains(&class) {
-                    let Some(snap) = chained.snapshot_digest(computation, ctx, depth) else {
-                        all_ok = false;
-                        break;
-                    };
-                    let in_device = contexts.shared_entry(home, &snap).is_some();
-                    let in_host = !in_device
-                        && contexts.has_tier_block(&snap)
-                        && (self.tier.hosted.contains(&class)
-                            || self.tier.switch_hosted.contains(&class));
-                    if !in_device && !in_host {
-                        all_ok = false;
-                        break;
+            let digests = block_digests.get(ctx)?;
+            let (start, end) = appended_block_range(decl, digests.len(), depth, block_size);
+            if end <= start {
+                return None;
+            }
+            let mut cur_pin_start: Option<u32> = None;
+            let mut cur_pin_keys: Vec<Key> = Vec::new();
+            let mut cur_table: Option<(u32, u32)> = None;
+            for (pos, digest) in digests.iter().enumerate().take(end).skip(start) {
+                let at = u32::try_from(pos).ok()?;
+                let in_device = contexts.shared_entry(home, digest).is_some();
+                if covered.contains(&(class, *digest)) {
+                    if let Some(pin_start) = cur_pin_start.take() {
+                        pin_ops.push((class, pin_start, std::mem::take(&mut cur_pin_keys)));
                     }
-                    if covered.contains(&(class, snap)) {
-                        continue;
+                    if let Some((table_start, count)) = cur_table.take() {
+                        tables.push((class, table_start, count));
                     }
-                    let at = u32::try_from(depth).ok()?;
-                    let key = Key(snap.0);
-                    if in_device {
-                        pin_ops.push((class, at, vec![key]));
-                    } else {
-                        load_ops.push((class, at, key));
-                    }
-                    tables.push((class, at, 1));
-                    new_covered.push((class, snap));
                     continue;
                 }
-
-                let Some(digests) = block_digests.get(ctx) else {
-                    all_ok = false;
-                    break;
-                };
-                let (start, end) =
-                    appended_block_range(decl, digests.len(), depth, self.arenas.block_size);
-                if end <= start {
-                    all_ok = false;
-                    break;
+                match &mut cur_table {
+                    Some((_, count)) => *count = count.saturating_add(1),
+                    None => cur_table = Some((at, 1)),
                 }
-                let host_allowed =
-                    self.tier.hosted.contains(&class) || self.tier.switch_hosted.contains(&class);
-                let mut cur_pin_start: Option<u32> = None;
-                let mut cur_pin_keys: Vec<Key> = Vec::new();
-                let mut cur_table: Option<(u32, u32)> = None;
-                for (pos, digest) in digests.iter().enumerate().take(end).skip(start) {
-                    let at = u32::try_from(pos).ok()?;
-                    let in_device = contexts.shared_entry(home, digest).is_some();
-                    let in_host = !in_device && host_allowed && contexts.has_tier_block(digest);
-                    if !in_device && !in_host {
-                        all_ok = false;
-                        break;
+                if in_device {
+                    if cur_pin_start.is_none() {
+                        cur_pin_start = Some(at);
                     }
-                    if covered.contains(&(class, *digest)) {
-                        if let Some(pin_start) = cur_pin_start.take() {
-                            pin_ops.push((class, pin_start, std::mem::take(&mut cur_pin_keys)));
-                        }
-                        if let Some((table_start, count)) = cur_table.take() {
-                            tables.push((class, table_start, count));
-                        }
-                        continue;
+                    cur_pin_keys.push(Key(digest.0));
+                } else {
+                    if let Some(pin_start) = cur_pin_start.take() {
+                        pin_ops.push((class, pin_start, std::mem::take(&mut cur_pin_keys)));
                     }
-                    match &mut cur_table {
-                        Some((_, count)) => *count = count.saturating_add(1),
-                        None => cur_table = Some((at, 1)),
-                    }
-                    if in_device {
-                        if cur_pin_start.is_none() {
-                            cur_pin_start = Some(at);
-                        }
-                        cur_pin_keys.push(Key(digest.0));
-                    } else {
-                        if let Some(pin_start) = cur_pin_start.take() {
-                            pin_ops.push((class, pin_start, std::mem::take(&mut cur_pin_keys)));
-                        }
-                        load_ops.push((class, at, Key(digest.0)));
-                    }
-                    new_covered.push((class, *digest));
+                    load_ops.push((class, at, Key(digest.0)));
                 }
-                if !all_ok {
-                    break;
-                }
-                if let Some(pin_start) = cur_pin_start {
-                    pin_ops.push((class, pin_start, cur_pin_keys));
-                }
-                if let Some((table_start, count)) = cur_table {
-                    tables.push((class, table_start, count));
-                }
+                new_covered.push((class, *digest));
             }
-
-            if all_ok {
-                if tables.is_empty() {
-                    // Every block and boundary snapshot at the deepest resident depth is already
-                    // queued by a higher-priority trie branch; shallower depths are subsets of it.
-                    return None;
-                }
-                return Some(ResidentPrefixOps {
-                    blocks: depth,
-                    pin_ops,
-                    load_ops,
-                    tables,
-                    covered: new_covered,
-                });
+            if let Some(pin_start) = cur_pin_start {
+                pin_ops.push((class, pin_start, cur_pin_keys));
             }
-            depth -= 1;
+            if let Some((table_start, count)) = cur_table {
+                tables.push((class, table_start, count));
+            }
         }
-        None
+
+        if tables.is_empty() {
+            // Every block and boundary snapshot at the deepest resident depth is already
+            // queued by a higher-priority trie branch; shallower depths are subsets of it.
+            return None;
+        }
+        Some(ResidentPrefixOps {
+            blocks: depth,
+            pin_ops,
+            load_ops,
+            tables,
+            covered: new_covered,
+        })
     }
 }

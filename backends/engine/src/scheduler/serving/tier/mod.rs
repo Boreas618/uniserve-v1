@@ -37,7 +37,9 @@ pub(in crate::scheduler) enum Listing {
     Catalogue {
         forget: bool,
         asked: Instant,
-        seed: bool,
+        /// Generation id of the active `PrefixSeed` that issued this `List`, or `None` for
+        /// ordinary background/startup catalogue listings.
+        seed: Option<u64>,
     },
 }
 
@@ -341,7 +343,7 @@ impl Scheduler {
             .position(|entry| {
                 matches!(
                     entry,
-                    Listing::Shrunk | Listing::Catalogue { seed: false, .. }
+                    Listing::Shrunk | Listing::Catalogue { seed: None, .. }
                 ) == is_cold
             })
             .and_then(|index| self.tier.listing.remove(index));
@@ -357,8 +359,8 @@ impl Scheduler {
                 seed,
             }) => {
                 self.catalogued(completion, forget, asked);
-                if seed {
-                    self.on_prefix_seed_listed();
+                if let Some(seed_id) = seed {
+                    self.on_prefix_seed_listed(seed_id);
                 }
                 // The first catalogue answered, refused or not, admits the waiting requests.
                 return !std::mem::replace(&mut self.tier.catalogue_known, true);
@@ -989,18 +991,19 @@ impl Scheduler {
         self.tier.listing.push_back(Listing::Catalogue {
             forget,
             asked: self.clock.now(),
-            seed: false,
+            seed: None,
         });
     }
 
-    /// Asks the pool for its catalogue on behalf of an active `PrefixSeed`, tagging the queue
-    /// entry so unrelated `Request::List` completions cannot miscount seed completion.
-    pub(in crate::scheduler) fn list_catalogue_for_seed(&mut self) {
+    /// Asks the pool for its catalogue on behalf of active `PrefixSeed` generation `seed_id`,
+    /// tagging the queue entry so stale or unrelated `Request::List` completions cannot miscount
+    /// seed completion.
+    pub(in crate::scheduler) fn list_catalogue_for_seed(&mut self, seed_id: u64) {
         self.pair.submit(runtime::Request::List);
         self.tier.listing.push_back(Listing::Catalogue {
             forget: false,
             asked: self.clock.now(),
-            seed: true,
+            seed: Some(seed_id),
         });
     }
 
