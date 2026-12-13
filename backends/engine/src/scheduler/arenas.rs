@@ -60,6 +60,18 @@ pub(super) struct ArenaState {
     /// expansion of it is emitted: a refusal is recorded when its rule changes, so the record of a
     /// writable half short of pages names what keeps it from growing without one line per step.
     pub(super) expand_refused: HashMap<u32, ExpandRule>,
+    /// Monotonic counter incremented on every [`Scheduler::expand_donor_freed`] call per arena,
+    /// closing the cross-thread lost-wakeup race between `answer_held()` (`T0`) and the operations
+    /// thread's `Message::CancelExpand { donor_pinned: true }` (`T2`).
+    pub(super) donor_free_seq: HashMap<u32, u64>,
+    /// Last `(bound_bytes, donor_free_seq)` recorded at `T0` when a [`BoundMode::Compact`] bound
+    /// on a donor arena answered `Bounded::Held`, cleared once the donor unpins or shrinks.
+    pub(super) compact_held: HashMap<u32, (u64, u64)>,
+    /// Owners whose `Request::Release` or `Request::Detach` is currently in flight after dropping
+    /// at least one shared published block to zero holders, mapped to their home group index so
+    /// `handle_release_done` emits `DonorFreed` strictly for releases that actually unpinned
+    /// `kv_ro` blocks (never for unrelated local requests under a remote `StandingLend`).
+    pub(super) ro_releasing_owners: HashMap<storage::runtime::OwnerId, usize>,
     /// Each `SetTarget` the pool has not answered, in submission FIFO order.
     pub(super) resizing: Vec<PendingTarget>,
     /// Bounds the scheduler waits for its regions to reach (`Message::Bound`), one per arena.
@@ -262,12 +274,20 @@ impl ArenaState {
             growth: HashMap::new(),
             expand,
             expand_refused: HashMap::new(),
+            donor_free_seq: HashMap::new(),
+            compact_held: HashMap::new(),
+            ro_releasing_owners: HashMap::new(),
             resizing: Vec::new(),
             bounds: Vec::new(),
             fences: HashMap::new(),
             demands: HashMap::new(),
             refused: HashMap::new(),
         })
+    }
+
+    /// Monotonic donor-free sequence number for `arena` (`0` before any `expand_donor_freed`).
+    pub(super) fn donor_free_seq_of(&self, arena: u32) -> u64 {
+        self.donor_free_seq.get(&arena).copied().unwrap_or(0)
     }
 
     /// Validated wire token count of a full appended block (`block_size <= u16::MAX`).
@@ -466,13 +486,40 @@ impl Scheduler {
         if let Some((free, version)) = free_units {
             self.sync_free_pool(target, free, version)?;
         }
-        if donor_pinned {
+        let donor_arena = self.arenas.expand.active_flight(arena).and_then(|flight| {
+            self.dual_pair(arena).map(|(rw, ro)| match flight.donor {
+                hlse_core::dual_pool::Subregion::Mutable => rw,
+                hlse_core::dual_pool::Subregion::Immutable => ro,
+            })
+        });
+        let mut effective_donor_pinned = donor_pinned;
+        if donor_pinned
+            && let Some(donor) = donor_arena
+            && let Some(&(_held_bound, held_seq)) = self.arenas.compact_held.get(&donor)
+        {
+            // Clear a stale `donor_pinned: true` cancellation ONLY when a genuine donor-unpinning
+            // event (`expand_donor_freed(donor)`) fired after `T0` (`answer_held()`). Never clear
+            // based on local `allocator.census_past == 0`: a remote cross-host P/D `StandingLend`
+            // (`BufferPool::borrows`) can pin `kv_ro`'s tail with zero local running holders.
+            if self.arenas.donor_free_seq_of(donor) > held_seq {
+                effective_donor_pinned = false;
+                self.arenas.compact_held.remove(&donor);
+                tracing::debug!(
+                    arena,
+                    donor,
+                    held_seq,
+                    current_seq = self.arenas.donor_free_seq_of(donor),
+                    "cleared stale donor_pinned cancellation after post-Held donor progress"
+                );
+            }
+        }
+        if effective_donor_pinned {
             self.record_pinned_donor(arena);
         }
         let _ = self.arenas.expand_take_dual(ExpandInput::CancelInFlight {
             arena,
             flight_id: id,
-            donor_pinned,
+            donor_pinned: effective_donor_pinned,
         })?;
         if was_expanding && !self.arenas.is_expanding(arena) {
             self.wake_after_expand_settled(arena);
@@ -643,6 +690,8 @@ impl Scheduler {
     /// transitions `arena` from pinned to unpinned, wakes shortage-stalled imports, host loads,
     /// and partner-arena expansions waiting on the freed donor.
     pub(in crate::scheduler) fn expand_donor_freed(&mut self, arena: u32) {
+        let entry = self.arenas.donor_free_seq.entry(arena).or_insert(0);
+        *entry = entry.saturating_add(1);
         let was_pinned = self.arenas.expand.donor_pinned(arena);
         if let Err(error) = self
             .arenas
@@ -652,7 +701,25 @@ impl Scheduler {
             return;
         }
         if was_pinned && !self.arenas.expand.donor_pinned(arena) {
+            self.arenas.compact_held.remove(&arena);
             self.wake_after_expand_settled(arena);
+        }
+    }
+
+    /// Notifies every dual-arena immutable partner (`kv_ro`) of this scheduler that a donor pin
+    /// completed in the buffer pool (such as a `Release`/`Detach`, `LendReturned`, or dual-arena
+    /// `Commit`/`Publish` completion).
+    pub(in crate::scheduler) fn notify_all_ro_donor_freed(&mut self) {
+        let mut ro_arenas = Vec::new();
+        for arena in self.context_arenas() {
+            if let Some((_, ro)) = self.dual_pair(arena)
+                && !ro_arenas.contains(&ro)
+            {
+                ro_arenas.push(ro);
+            }
+        }
+        for ro in ro_arenas {
+            self.expand_donor_freed(ro);
         }
     }
 

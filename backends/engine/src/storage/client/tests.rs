@@ -2806,6 +2806,155 @@ fn restore_segments_rejects_foreign_epoch_and_own_epoch_coexists_with_predecesso
     drop(pred_worker);
 }
 
+/// Regression test for `#989`:
+/// 1. `StorageClient::restore_segments` rejects duplicate `(column, ordinal)` retained parts
+///    within one batch with `Error::Invariant` before touching CUDA or `StorageServer`.
+/// 2. `StorageClient::restore_segments` rejects a retained part whose exclusive key is already in
+///    `local.taken` with `Error::Invariant` before issuing `Allocate`/`Put` to `StorageServer`.
+#[test]
+fn restore_segments_rejects_duplicate_batch_ordinal_and_already_taken_key() {
+    use std::os::fd::OwnedFd;
+
+    use storage::Claimant;
+    use testkit::serving::{DEPLOYMENT, StorageServer};
+
+    use crate::storage::allocation::Storage;
+    use crate::storage::exclusive::{CacheSegment, ExclusiveStorage};
+
+    const OWN_EPOCH: u64 = 34;
+    const BYTES: u64 = 4096;
+    const PLANE: &str = "arena";
+    const GPU: [u8; 16] = [0x5A; 16];
+
+    let server = StorageServer::start();
+    let scope = Scope {
+        deployment: DEPLOYMENT.into(),
+        group: "model-0".into(),
+        rank: 0,
+    };
+    let mut head = Client::connect(
+        &server.socket,
+        Role::Head {
+            deployment: DEPLOYMENT.into(),
+            epoch: OWN_EPOCH,
+            generation: 1,
+            claim: None,
+        },
+    )
+    .unwrap();
+    let claim = head
+        .claim(Claimant::Head, OWN_EPOCH, vec![scope.clone()], Vec::new())
+        .unwrap();
+    let launch = StorageLaunch {
+        socket: server.socket.to_string_lossy().into_owned(),
+        deployment: DEPLOYMENT.into(),
+        claim: claim.0,
+        tcp: None,
+        peers: Vec::new(),
+        epoch: OWN_EPOCH,
+        standby: false,
+        standby_storage: StandbyStorage::default(),
+    };
+    let client =
+        StorageClient::connect_rank(&launch, "model-0", 0, 1, StorageContext::default()).unwrap();
+    // Seed cached GPU UUID and an already-taken exclusive key `(epoch=34, column=0, ordinal=496)`
+    // so the pure-CPU test exercises the exact `local.taken` guard without opening a CUDA device.
+    let taken_key = storage::key::exclusive(&scope, "arena#0/496", BYTES, &GPU, OWN_EPOCH);
+    {
+        let mut local = lock(&client.inner.local);
+        local.gpus.insert(0, GPU);
+        local.taken.insert(taken_key);
+        local.retained.insert(taken_key);
+    }
+
+    let client_bg = Arc::clone(&client);
+    platform::background::spawn(
+        std::thread::Builder::new(),
+        platform::Admission::Immediate,
+        move |background| {
+            let file = tempfile::tempfile().expect("backing tempfile");
+            file.set_len(BYTES).expect("size backing tempfile");
+            let fd: OwnedFd = file.into();
+            let cpu_storage =
+                Storage::map_host_units(background, fd, (1, 0, BYTES), BYTES, DeviceId(0), true)
+                    .expect("pure-CPU host unit storage");
+
+            // 1. Intra-batch duplicate `(column=0, ordinal=492)` is refused with `Error::Invariant`.
+            let dup_parts = [
+                SegmentPart {
+                    length: BYTES as usize,
+                    column: 0,
+                    segment: CacheSegment {
+                        epoch: OWN_EPOCH,
+                        ordinal: 492,
+                        units: 1,
+                    },
+                    create: true,
+                    kind: platform::SegmentKind::DualReadOnly,
+                    local: false,
+                },
+                SegmentPart {
+                    length: BYTES as usize,
+                    column: 0,
+                    segment: CacheSegment {
+                        epoch: OWN_EPOCH,
+                        ordinal: 492,
+                        units: 1,
+                    },
+                    create: true,
+                    kind: platform::SegmentKind::DualReadOnly,
+                    local: false,
+                },
+            ];
+            let dup_cfg = SegmentedConfig {
+                name: PLANE,
+                device: DeviceId(0),
+                parts: &dup_parts,
+                access: &[],
+                spares: &[],
+            };
+            let dup_err = client_bg
+                .restore_segments(background, &dup_cfg, &cpu_storage, &[0, 1])
+                .expect_err("intra-batch duplicate ordinal must be rejected");
+            assert!(
+                matches!(&dup_err, Error::Invariant(msg) if msg.contains("duplicate segment") && msg.contains("ordinal 492")),
+                "unexpected error: {dup_err:?}"
+            );
+
+            // 2. Already-taken key `(epoch=34, column=0, ordinal=496)` is refused before RPC.
+            let taken_parts = [SegmentPart {
+                length: BYTES as usize,
+                column: 0,
+                segment: CacheSegment {
+                    epoch: OWN_EPOCH,
+                    ordinal: 496,
+                    units: 1,
+                },
+                create: true,
+                kind: platform::SegmentKind::DualReadOnly,
+                local: false,
+            }];
+            let taken_cfg = SegmentedConfig {
+                name: PLANE,
+                device: DeviceId(0),
+                parts: &taken_parts,
+                access: &[],
+                spares: &[],
+            };
+            let taken_err = client_bg
+                .restore_segments(background, &taken_cfg, &cpu_storage, &[0])
+                .expect_err("already-taken key must be rejected before Allocate/Put");
+            assert!(
+                matches!(&taken_err, Error::Invariant(msg) if msg.contains("already-retained segment") && msg.contains("arena#0/496")),
+                "unexpected error: {taken_err:?}"
+            );
+        },
+    )
+    .expect("spawn background thread")
+    .join()
+    .expect("duplicate/taken restore guard test thread");
+}
+
 /// Renders `error` followed by every `source()` cause, since [`Error::Transport`] displays only
 /// what the worker was doing and keeps the Storage Server's message in its source.
 fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {

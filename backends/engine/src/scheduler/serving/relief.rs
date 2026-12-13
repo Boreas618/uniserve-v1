@@ -802,6 +802,7 @@ impl Scheduler {
                 && !growing
                 && !self.bounded(index)
                 && !self.returning_for_group(index)
+                && !self.dual_donor_releasing_for_group(index)
                 && !free_holds
             {
                 if decoding {
@@ -1241,6 +1242,7 @@ impl Scheduler {
                 && decoding
                 && !growing
                 && !self.returning_for_group(index)
+                && !self.dual_donor_releasing_for_group(index)
                 && !self.bounded(index)
             {
                 self.end_at_capacity(id);
@@ -1962,6 +1964,63 @@ impl Scheduler {
             || self.tier.eviction_demotes.has_group(index)
     }
 
+    /// Whether any unshared dual-arena immutable donor (`kv_ro`) on group `index` that sits above
+    /// its single-segment floor is currently running a `BoundMode::Compact` shrink or is
+    /// `DonorPinned` while a transient `Store`/`Clone` copy reading it drains (whose completion
+    /// emits deterministic `DonorFreed` and `WakeShortage` wakeups).
+    ///
+    /// Keeps `alone` shortage checks from prematurely refusing a request that fits in the dual
+    /// arena's reach while a transient `kv_ro` pin is actively draining, without masking genuinely
+    /// pinned or minimum-floor donors (`outgrow[uncached]`) or matching unrelated `Reclaim` /
+    /// `hold_shrink` bounds or routine background `offer()` stores on an unpinned donor.
+    pub(super) fn dual_donor_releasing_for_group(&self, index: usize) -> bool {
+        let Some(group) = self.groups.get(index) else {
+            return false;
+        };
+        let group_id = group.id();
+        let store_bytes = self
+            .tier
+            .store_bytes_in_flight
+            .get(&group_id)
+            .copied()
+            .unwrap_or(0)
+            > 0;
+        for &class in &self.arenas.contexts {
+            let Some(&region) = group.regions(class).first() else {
+                continue;
+            };
+            let arena = self.arena(region);
+            let Some((_, ro)) = self.dual_pair(arena) else {
+                continue;
+            };
+            if self.region_sessions(ro) > 1 || self.allocator.bytes(ro) <= self.part(ro) {
+                continue;
+            }
+            if self
+                .arenas
+                .bounds
+                .iter()
+                .any(|bound| bound.arena == ro && bound.is_compact())
+            {
+                return true;
+            }
+            if !self.arenas.expand.donor_pinned(ro) {
+                continue;
+            }
+            if store_bytes
+                || self
+                    .tier
+                    .store_copies
+                    .values()
+                    .any(|&(gid, c, _)| gid == group_id && c == class)
+                || self.blocks.cloning.values().any(|&(_, c, _, _)| c == class)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Whether room may still return to any worker group's arenas.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn returning(&self) -> bool {
@@ -2108,6 +2167,8 @@ impl Scheduler {
     /// flight whose completion will issue `Input::WakeShortage`:
     /// - pages returning from evictions or releases (`returning_for_group`),
     /// - an active `Message::Bound` constraining one of its context arenas (`bounded`),
+    /// - an unshared above-floor dual `kv_ro` donor draining a `Compact` bound or transient
+    ///   `Store`/`Clone` copy (`dual_donor_releasing_for_group`),
     /// - an active dual-arena expansion (`is_pair_expanding`),
     /// - an explicit `Message::Growing(_, Some(bytes))` growth ceiling not yet reached, or
     /// - an in-flight `Request::SetTarget` resize on one of its context arenas (`resizing`).
@@ -2116,7 +2177,10 @@ impl Scheduler {
     /// awaiting these transitions instead of waking on every scheduler tick and spinning
     /// `BufferPool` `Allocate`/`Migrate` requests.
     pub(super) fn group_room_pending(&self, index: usize) -> bool {
-        if self.returning_for_group(index) || self.bounded(index) {
+        if self.returning_for_group(index)
+            || self.bounded(index)
+            || self.dual_donor_releasing_for_group(index)
+        {
             return true;
         }
         let Some(group) = self.groups.get(index) else {

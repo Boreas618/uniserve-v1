@@ -286,6 +286,358 @@ fn a_drain_closes_the_session_s_admission_and_a_resume_opens_it_again() {
     );
 }
 
+/// Regression for the `Drain` `Request::Attach` spin storm: waiting P/D continuations carrying a
+/// standing lend must submit their zero-page returns (`Attach` + `Import { tables: [] }`) strictly
+/// ahead of `Request::Admission { open: false }`, and answering those returns after admission
+/// closes must cleanly submit `Request::Detach` with zero refused attaches.
+#[test]
+fn drain_returns_waiting_lends_before_closing_admission() {
+    let (mut sched, mut pool, outputs, stamped) = make_slot_region_scheduler(4);
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    // Pause admission so both P/D continuations remain in `requests.waiting` when `Drain` arrives.
+    let (pause_tx, _pause_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Pause(pause_tx));
+    sched.step();
+    let _ = drain_requests(&mut pool);
+
+    let root = sched.lend_root(0);
+    for (req_id, lender_owner) in [(101u64, 701u64), (102u64, 702u64)] {
+        let lend = proto::request::Lend {
+            endpoint: Some("10.0.0.8:9000".to_owned()),
+            session: 9,
+            owner: lender_owner,
+            tokens: 32,
+            root: Some(root),
+        };
+        sched.apply(Message::AddRequest(
+            slot_test_request(req_id, vec![1; 32], Some(lend)),
+            std::num::NonZeroU32::new(16).unwrap(),
+            Vec::new(),
+        ));
+    }
+    sched.step();
+    assert_eq!(sched.requests.waiting.len(), 2);
+
+    let (reply_tx, _reply_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Drain(
+        MigrationCause::Drain,
+        Some(Instant::now() + Duration::from_secs(10)),
+        true,
+        true,
+        reply_tx,
+    ));
+    sched.step();
+
+    let drained = drain_requests(&mut pool);
+    let closed = drained
+        .iter()
+        .position(|(_, request)| *request == Request::Admission { open: false })
+        .unwrap_or_else(|| panic!("the drain closes the admission: {drained:?}"));
+
+    let attaches_before: Vec<OwnerId> = drained[..closed]
+        .iter()
+        .filter_map(|(_, req)| match req {
+            Request::Attach { owner, .. } => Some(*owner),
+            _ => None,
+        })
+        .collect();
+    let imports_before: Vec<(OwnerId, u64)> = drained[..closed]
+        .iter()
+        .filter_map(|(_, req)| match req {
+            Request::Import {
+                owner,
+                tables,
+                lender,
+                follow: false,
+                ..
+            } if tables.is_empty() => Some((*owner, lender.owner.0)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        attaches_before.len(),
+        2,
+        "both waiting lends must attach before Admission(open: false): {drained:?}"
+    );
+    assert_eq!(
+        imports_before.len(),
+        2,
+        "both waiting lends must submit zero-page return Imports before Admission(open: false): {drained:?}"
+    );
+    assert!(
+        drained[closed + 1..]
+            .iter()
+            .all(|(_, req)| !matches!(req, Request::Attach { .. })),
+        "no Attach may follow Admission(open: false): {drained:?}"
+    );
+
+    // Answer the pre-close return attaches/imports and Admission(open: false): each completed
+    // return must submit Detach cleanly while admission remains closed.
+    for (id, req) in &drained {
+        match req {
+            Request::Attach { .. } => {
+                push_completion(&mut pool, *id, Completion::Attached { slot: 1 });
+            }
+            Request::Import { .. } => {
+                push_completion(&mut pool, *id, Completion::Imported { pages: Vec::new() });
+            }
+            Request::Admission { .. } => {
+                push_completion(&mut pool, *id, Completion::Done);
+            }
+            _ => {}
+        }
+    }
+    sched.step();
+    flush_stamped(&mut sched, &stamped);
+    let after = drain_requests(&mut pool);
+    let detached: Vec<OwnerId> = after
+        .iter()
+        .filter_map(|(_, req)| match req {
+            Request::Detach { owner, .. } => Some(*owner),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        detached, attaches_before,
+        "both transient return owners must detach after their zero-page imports land"
+    );
+    assert!(
+        after
+            .iter()
+            .all(|(_, req)| !matches!(req, Request::Attach { .. })),
+        "no Attach may be emitted while admission is closed: {after:?}"
+    );
+
+    let migratable_count = outputs
+        .try_iter()
+        .filter_map(|out| match out {
+            Output::Events(events) => Some(events),
+            _ => None,
+        })
+        .flatten()
+        .filter(|(_, ev)| {
+            matches!(
+                ev,
+                proto::request::Event::Migratable {
+                    cause: MigrationCause::Drain,
+                    lend: None,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(
+        migratable_count, 2,
+        "both waiting continuations must leave as Migratable(Drain, lend: None)"
+    );
+}
+
+/// Regression for the `Drain` `Request::Attach` spin storm: lends queued while session admission
+/// is closed (e.g. arriving during drain) and cross-replica `Message::Follow`s arriving during
+/// drain must NEVER submit `Request::Attach` while `is_admission_closed()` is true, and queued
+/// lends must flush strictly after `Request::Admission { open: true }` on `Message::Resume`.
+#[test]
+fn pending_returns_never_attach_while_admission_closed_and_flush_on_resume() {
+    let (mut sched, mut pool, _, _) = make_scheduler();
+    sched.policy.config.chunked_prefill_size = std::num::NonZeroUsize::new(16);
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    let (reply_tx, _reply_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Drain(
+        MigrationCause::Drain,
+        Some(Instant::now() + Duration::from_secs(10)),
+        false,
+        true,
+        reply_tx,
+    ));
+    sched.step();
+    for (id, req) in drain_requests(&mut pool) {
+        if matches!(req, Request::Admission { .. }) {
+            push_completion(&mut pool, id, Completion::Done);
+        }
+    }
+    assert!(sched.control.is_admission_closed());
+
+    let root = sched.lend_root(0);
+    for (req_id, lender_owner) in [(201u64, 801u64), (202u64, 802u64)] {
+        let lend = proto::request::Lend {
+            endpoint: Some("10.0.0.8:9000".to_owned()),
+            session: 9,
+            owner: lender_owner,
+            tokens: 32,
+            root: Some(root),
+        };
+        sched.apply(Message::AddRequest(
+            slot_test_request(req_id, vec![2; 32], Some(lend)),
+            std::num::NonZeroU32::new(16).unwrap(),
+            Vec::new(),
+        ));
+    }
+    sched.apply(Message::Follow(FollowRequest {
+        endpoint: Some("10.0.0.8:9000".to_owned()),
+        session: 9,
+        owner: OwnerId(803),
+        prompt_tokens: 64,
+        trace: 0,
+    }));
+    sched.step();
+    sched.flush_pending_returns();
+    sched.step();
+
+    let during_drain = drain_requests(&mut pool);
+    assert!(
+        during_drain
+            .iter()
+            .all(|(_, req)| !matches!(req, Request::Attach { .. })),
+        "zero Request::Attach may be submitted while admission is closed: {during_drain:?}"
+    );
+    assert_eq!(sched.handoff.pending_returns.len(), 2);
+
+    // Rollback/Resume reopens admission and flushes both queued lends strictly behind
+    // `Request::Admission { open: true }`.
+    sched.apply(Message::Resume);
+    sched.step();
+    let resumed = drain_requests(&mut pool);
+    let opened = resumed
+        .iter()
+        .position(|(_, req)| *req == Request::Admission { open: true })
+        .unwrap_or_else(|| panic!("Resume must reopen admission: {resumed:?}"));
+    assert!(
+        resumed[..opened]
+            .iter()
+            .all(|(_, req)| !matches!(req, Request::Attach { .. })),
+        "no Attach may precede Admission(open: true): {resumed:?}"
+    );
+    let returned_lenders: Vec<u64> = resumed[opened + 1..]
+        .iter()
+        .filter_map(|(_, req)| match req {
+            Request::Import {
+                tables,
+                lender,
+                follow: false,
+                ..
+            } if tables.is_empty() => Some(lender.owner.0),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        returned_lenders,
+        vec![801, 802],
+        "both queued lends must flush behind Admission(open: true) on Resume: {resumed:?}"
+    );
+    assert!(sched.handoff.pending_returns.is_empty());
+}
+
+/// Regression for the `attach_failed` ping-pong spin: when `Request::Attach` fails for a
+/// zero-page lend return (`ImportPhase::Returning { then: AfterReturn::Detach(_) }`) while
+/// another lend sits in `pending_returns`, `attach_failed` must unwind `held` without invoking
+/// `slot_row_freed()` / immediately re-submitting the next lend in a spin loop.
+#[test]
+fn failed_return_attach_with_multiple_lends_does_not_spin() {
+    let (mut sched, mut pool, _, _) = make_scheduler();
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    // Leave exactly one open slot so Lend 1 attaches while Lend 2 waits in `pending_returns`.
+    let open = sched.groups[0].open_slots();
+    sched.groups[0].held = open.saturating_sub(1);
+    let baseline_held = sched.groups[0].held;
+
+    let root = sched.lend_root(0);
+    for lender_owner in [901u64, 902u64] {
+        sched.return_unattached_lend(&proto::request::Lend {
+            endpoint: Some("10.0.0.8:9000".to_owned()),
+            session: 11,
+            owner: lender_owner,
+            tokens: 32,
+            root: Some(root),
+        });
+    }
+    sched.step();
+
+    let first_wave = drain_requests(&mut pool);
+    let (attach_id, failed_owner) = first_wave
+        .iter()
+        .find_map(|(id, req)| match req {
+            Request::Attach { owner, .. } => Some((*id, *owner)),
+            _ => None,
+        })
+        .expect("first lend submits Request::Attach");
+    let import_id = first_wave
+        .iter()
+        .find_map(|(id, req)| match req {
+            Request::Import { owner, .. } if *owner == failed_owner => Some(*id),
+            _ => None,
+        })
+        .expect("first lend submits paired zero-page Request::Import");
+    assert_eq!(sched.handoff.pending_returns.len(), 1);
+
+    // Pool refuses the Attach (and the paired Import because the owner never attached).
+    push_completion(
+        &mut pool,
+        attach_id,
+        Completion::Shortage {
+            owner: Some(failed_owner),
+            rollback_pages: Vec::new(),
+        },
+    );
+    push_completion(
+        &mut pool,
+        import_id,
+        Completion::Refused {
+            cause: storage::runtime::Cause::Owner,
+        },
+    );
+    sched.step();
+
+    let after_failure = drain_requests(&mut pool);
+    assert!(
+        after_failure
+            .iter()
+            .all(|(_, req)| !matches!(req, Request::Attach { .. })),
+        "failed return Attach must NOT immediately re-submit another Attach: {after_failure:?}"
+    );
+    assert_eq!(
+        sched.groups[0].held, baseline_held,
+        "optimistic held count must unwind cleanly on Attach failure"
+    );
+    let queued_owners: Vec<u64> = sched
+        .handoff
+        .pending_returns
+        .iter()
+        .map(|lend| lend.owner)
+        .collect();
+    assert_eq!(
+        queued_owners,
+        vec![901, 902],
+        "failed lend must stay at the front of pending_returns without spinning"
+    );
+
+    // A genuine slot free (an existing standing lend detaches) retries Lend 1 cleanly.
+    sched.handoff.standing.insert(
+        OwnerId(999),
+        super::handoff::StandingLend {
+            home: 0,
+            drain: false,
+        },
+    );
+    sched.detached(OwnerId(999), &[]);
+    sched.step();
+    let retried = drain_requests(&mut pool);
+    assert!(
+        retried.iter().any(|(_, req)| matches!(
+            req,
+            Request::Import {
+                tables,
+                lender,
+                follow: false,
+                ..
+            } if tables.is_empty() && lender.owner == OwnerId(901)
+        )),
+        "a genuine slot_row_freed must retry the queued lend: {retried:?}"
+    );
+}
+
 /// Regression for event-driven shrinking drain: when a shrinking drain's final `SetTarget(0)`
 /// returns `bytes > 0`:
 ///   1. The short shrink emits `Request::List` (`relist_shrunk`) without spinning `Request::Evict`

@@ -114,6 +114,9 @@ impl Scheduler {
     /// Starts a cross-replica streaming KV follow (`Message::Follow`) for a prefill request
     /// running on another replica.
     pub(in crate::scheduler) fn start_cross_replica_follow(&mut self, follow: FollowRequest) {
+        if self.control.is_admission_closed() || self.control.is_draining() {
+            return;
+        }
         let endpoint = self.normalized_endpoint(follow.endpoint.as_deref());
         let key = (endpoint.clone(), follow.session, follow.owner.0);
         if self.handoff.abandoned_follows.contains(&key) {
