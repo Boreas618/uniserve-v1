@@ -588,13 +588,25 @@ impl PageTable {
         if !ok {
             return;
         }
-        let read_only = moved.read_only || self.is_immutable_page(&moved.to);
+        // For zero-copy repoints (`moved.read_only`), resolve `moved.to` through `self.carried` so
+        // a repoint onto an existing block whose page has already migrated in an earlier move lands
+        // on its current physical page rather than a stale vacated offset. Copying moves
+        // (`!moved.read_only`) always copy bytes into their exact freshly allocated `moved.to`.
+        let to = if moved.read_only {
+            self.carried.resolve(moved.to)
+        } else {
+            moved.to
+        };
+        if moved.read_only && place(&to) == place(&moved.page) {
+            return;
+        }
+        let read_only = moved.read_only || self.is_immutable_page(&to);
 
-        self.carried.moved(moved.page, moved.to);
+        self.carried.moved(moved.page, to);
 
         let repoint = |page: &mut Page| {
             if *page == moved.page {
-                *page = moved.to;
+                *page = to;
             }
         };
         for (copy, _, _) in &mut self.queued {
@@ -608,7 +620,7 @@ impl PageTable {
                 let mut repointed = false;
                 for page in pages.iter_mut() {
                     if *page == moved.page {
-                        *page = moved.to;
+                        *page = to;
                         repointed = true;
                     }
                 }
@@ -626,7 +638,7 @@ impl PageTable {
             if let Some(entry) = self.entries.get_mut(key) {
                 let mut repointed = false;
                 for page in entry.pages.iter_mut().filter(|page| **page == moved.page) {
-                    *page = moved.to;
+                    *page = to;
                     repointed = true;
                 }
                 if repointed && read_only {
@@ -636,7 +648,7 @@ impl PageTable {
                 self.dirty.insert(*key);
             }
         }
-        let holders = self.named.entry(place(&moved.to)).or_default();
+        let holders = self.named.entry(place(&to)).or_default();
         holders.extend(positions);
         if holders.len() > 1 {
             // Any physical page referenced by more than one position is shared (`Held::Shared`)

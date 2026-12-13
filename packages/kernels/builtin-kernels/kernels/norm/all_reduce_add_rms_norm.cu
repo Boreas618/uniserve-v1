@@ -2207,35 +2207,63 @@ __global__ void __launch_bounds__(kWideThreads, 1) hlse_ar_add_rms_norm_lamport_
     float c[8];
     float ss = 0.0f;
     if (active) {
-        const __nv_bfloat162* s2 = reinterpret_cast<const __nv_bfloat162*>(&x_self_raw);
+        // Canonical `0..NRanks-1` FP32 reduction order: eliminates NVSwitch packet arrival-order
+        // non-determinism across runs and across ranks while preserving concurrent peer-lane MLP
+        // and keeping live peer registers <= 16 (0 spills at 1024 threads/CTA, NRanks <= 8).
         #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const float2 vf = __bfloat1622float2(s2[i]);
-            c[2 * i + 0] = vf.x;
-            c[2 * i + 1] = vf.y;
+        for (int i = 0; i < 8; ++i) {
+            c[i] = 0.0f;
         }
-        uint32_t pending = (1u << (NRanks - 1)) - 1u;
-        while (pending != 0u) {
+        constexpr int kWave = (NRanks <= 4) ? NRanks : 4;
+        #pragma unroll 1
+        for (int base = 0; base < NRanks; base += kWave) {
+            uint4 grp[kWave];
+            uint32_t pending = 0u;
             #pragma unroll
-            for (int i = 0; i < NRanks - 1; ++i) {
-                if ((pending & (1u << i)) != 0u) {
-                    const int pr = (rank32 + 1 + i) & (NRanks - 1);
-                    const uint4* p = uc_slot + static_cast<int64_t>(pr) * kLaneU4 + idx;
+            for (int j = 0; j < kWave; ++j) {
+                const int r = base + j;
+                if (r == rank32) {
+                    grp[j] = x_self_raw;
+                } else {
+                    const uint4* p = uc_slot + static_cast<int64_t>(r) * kLaneU4 + idx;
                     uint32_t a, b, c0, d;
                     asm volatile("ld.relaxed.sys.global.v4.b32 {%0,%1,%2,%3}, [%4];"
                                  : "=r"(a), "=r"(b), "=r"(c0), "=r"(d)
                                  : "l"(p));
-                    const uint4 v = make_uint4(a, b, c0, d);
-                    if (!has_neg_zero_u4(v)) {
-                        const __nv_bfloat162* p2 = reinterpret_cast<const __nv_bfloat162*>(&v);
-                        #pragma unroll
-                        for (int j = 0; j < 4; ++j) {
-                            const float2 pf = __bfloat1622float2(p2[j]);
-                            c[2 * j + 0] += pf.x;
-                            c[2 * j + 1] += pf.y;
-                        }
-                        pending &= ~(1u << i);
+                    grp[j] = make_uint4(a, b, c0, d);
+                    if (has_neg_zero_u4(grp[j])) {
+                        pending |= (1u << j);
                     }
+                }
+            }
+            while (pending != 0u) {
+                #pragma unroll
+                for (int j = 0; j < kWave; ++j) {
+                    if ((pending & (1u << j)) != 0u) {
+                        const int r = base + j;
+                        const uint4* p = uc_slot + static_cast<int64_t>(r) * kLaneU4 + idx;
+                        uint32_t a, b, c0, d;
+                        asm volatile("ld.relaxed.sys.global.v4.b32 {%0,%1,%2,%3}, [%4];"
+                                     : "=r"(a), "=r"(b), "=r"(c0), "=r"(d)
+                                     : "l"(p));
+                        grp[j] = make_uint4(a, b, c0, d);
+                    }
+                }
+                #pragma unroll
+                for (int j = 0; j < kWave; ++j) {
+                    if (((pending & (1u << j)) != 0u) && !has_neg_zero_u4(grp[j])) {
+                        pending &= ~(1u << j);
+                    }
+                }
+            }
+            #pragma unroll
+            for (int j = 0; j < kWave; ++j) {
+                const __nv_bfloat162* p2 = reinterpret_cast<const __nv_bfloat162*>(&grp[j]);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float2 pf = __bfloat1622float2(p2[i]);
+                    c[2 * i + 0] += pf.x;
+                    c[2 * i + 1] += pf.y;
                 }
             }
         }

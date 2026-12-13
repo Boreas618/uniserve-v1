@@ -5467,3 +5467,279 @@ fn single_request_calibration_adds_real_causal_prefix_batch_without_synthetic_to
     lengths.sort_unstable();
     assert_eq!(lengths, vec![8, 17, 25, 34]);
 }
+
+#[test]
+fn forced_cross_epoch_calibration_measures_target_noise_on_predecessor_trajectory() {
+    use super::worker::{
+        calibrate, calibrate_forced_pinned, merge_calibration_baselines, needs_forced_rerun,
+    };
+
+    /// Deterministic mock whose free-running argmax can flip on prefill and whose batch-size
+    /// (`B=4` vs `B=2`) logit perturbation depends on the exact token context conditioned on.
+    struct TrajectorySensitiveModel {
+        vocab: u32,
+        /// Token chosen on the prefill step of row 0 (differs between predecessor and target so
+        /// `T_target != T_prev` and `needs_forced_rerun` is true).
+        row0_prefill_choice: u32,
+        /// Context token that triggers elevated `B/2` batch-size sensitivity (models a razor-edge
+        /// MoE router tie on a specific continuation token present in `T_prev` but not `T_target`).
+        sensitive_context_token: u32,
+        /// Logit shift applied when `batch_width < 4` on `sensitive_context_token`.
+        half_batch_shift: f32,
+        /// Additional cross-layout logit shift on `sensitive_context_token` (between pred and
+        /// target at full batch width).
+        layout_shift: f32,
+        fed: BTreeMap<u32, Vec<u32>>,
+        next: BTreeMap<u32, Vec<u32>>,
+    }
+
+    impl TrajectorySensitiveModel {
+        fn logits_for(&self, fed: &[u32], batch_slots: usize) -> Vec<f32> {
+            let mut logits = vec![0.0_f32; self.vocab as usize];
+            let last = *fed.last().unwrap_or(&0);
+            let is_row0_prefill = fed.len() == 6 && fed[0] == 1;
+            if is_row0_prefill {
+                // Genuine greedy near-tie between tokens 9 and 11 (JS ~ 1e-5 across pred/target,
+                // yet argmax flips 9 -> 11 so `T_target != T_prev`).
+                let other = if self.row0_prefill_choice == 9 { 11 } else { 9 };
+                logits[self.row0_prefill_choice as usize] = 2.01;
+                logits[other as usize] = 2.00;
+                return logits;
+            }
+            let primary = (last + 3) % self.vocab;
+            let runner_up = (primary + 1) % self.vocab;
+            logits[primary as usize] = 2.0;
+            logits[runner_up as usize] = 1.8;
+            if fed.get(6) == Some(&self.sensitive_context_token) && fed.len() > 6 {
+                logits[runner_up as usize] += self.layout_shift;
+                if batch_slots < 4 {
+                    logits[runner_up as usize] += self.half_batch_shift;
+                }
+            }
+            logits
+        }
+    }
+
+    impl ReplaySide for TrajectorySensitiveModel {
+        fn start(&mut self, _: &ReplayPlan) -> Result<()> {
+            self.fed.clear();
+            self.next.clear();
+            Ok(())
+        }
+
+        fn step(&mut self, plan: &ReplayPlan, index: usize) -> Result<Option<StepOutputs>> {
+            let step = &plan.steps[index];
+            let bucket = &plan.buckets[step.bucket];
+            let decode = bucket.is_decode();
+            let drafts = plan
+                .buckets
+                .iter()
+                .map(|bucket| bucket.stride())
+                .max()
+                .unwrap_or(1)
+                - 1;
+            let rows = &step.columns.rows;
+            let batch_slots = rows.calls.len();
+            let mut outputs = StepOutputs {
+                scored: step.scored,
+                ..StepOutputs::default()
+            };
+            for call in &rows.calls {
+                let first = rows.query_offsets[call.rows.start as usize] as usize;
+                let end = rows.query_offsets[call.rows.end as usize] as usize;
+                let next = self.next.get(&call.slot).cloned().unwrap_or_default();
+                let mut fed = self.fed.remove(&call.slot).unwrap_or_default();
+                let mut chosen = Vec::new();
+                for token in first..end {
+                    let id = u32::try_from(step.columns.input_ids[token])
+                        .unwrap_or_else(|_| next[token - first]);
+                    fed.truncate(rows.positions[token] as usize);
+                    fed.push(id);
+                    if decode || token + 1 == end {
+                        let row_logits = self.logits_for(&fed, batch_slots);
+                        let best = row_logits
+                            .iter()
+                            .enumerate()
+                            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                            .map_or(0, |(idx, _)| idx as u32);
+                        chosen.push(best);
+                        if step.scored {
+                            outputs.logits.extend(row_logits);
+                        }
+                    }
+                }
+                self.fed.insert(call.slot, fed);
+                let bonus = *chosen.last().unwrap_or(&0);
+                let future: Vec<u32> = std::iter::once(bonus)
+                    .chain((1..=drafts).map(|d| (bonus + d) % self.vocab))
+                    .collect();
+                self.next.insert(call.slot, future.clone());
+                outputs.rows += chosen.len();
+                outputs.chosen.extend(chosen);
+                if drafts > 0 {
+                    outputs.futures.push(future);
+                    // Matches production `judged()` (`synthetic_acceptance_length = Some(drafts)`).
+                    outputs.lengths.push(rows.positions[end - 1] as u32 + 1);
+                }
+            }
+            Ok(Some(outputs))
+        }
+
+        fn force(&mut self, slot: u32, futures: &[u32]) -> Result<()> {
+            let next = self.next.entry(slot).or_default();
+            if next.len() < futures.len() {
+                next.resize(futures.len(), 0);
+            }
+            next[..futures.len()].copy_from_slice(futures);
+            Ok(())
+        }
+
+        fn verify_poison(&mut self) -> Result<Option<PoisonTampering>> {
+            Ok(None)
+        }
+    }
+
+    let vocab = 16_u32;
+    let pred_choice = 9_u32;
+    let target_choice = 11_u32;
+    let batch = ReplayBatch {
+        seq: 6,
+        rows: vec![
+            sample_row(1, &[], &[1, 2, 3, 4, 5, 6], &[], ReplayKind::Prefill),
+            sample_row(2, &[], &[2], &[], ReplayKind::Prefill),
+            sample_row(3, &[], &[3], &[], ReplayKind::Prefill),
+            sample_row(4, &[], &[4], &[], ReplayKind::Prefill),
+        ],
+    };
+
+    for drafts in [0_u32, 3] {
+        let mut shape = test_shape(8);
+        shape.drafts = drafts;
+        let plan = CalibratedPlan::build(&batch, &shape, 16).expect("calibrated plan");
+
+        let make_pred = || TrajectorySensitiveModel {
+            vocab,
+            row0_prefill_choice: pred_choice,
+            sensitive_context_token: pred_choice,
+            half_batch_shift: 0.05,
+            layout_shift: 0.0,
+            fed: BTreeMap::new(),
+            next: BTreeMap::new(),
+        };
+        let make_target = || TrajectorySensitiveModel {
+            vocab,
+            row0_prefill_choice: target_choice,
+            sensitive_context_token: pred_choice,
+            half_batch_shift: 0.35,
+            layout_shift: 0.45,
+            fed: BTreeMap::new(),
+            next: BTreeMap::new(),
+        };
+
+        // Predecessor runs free-running (`T_prev`) and calibrates its own small `B/2` baseline.
+        let pred_full = run_replay_steps(&mut make_pred(), &plan.full, None)
+            .expect("pred full")
+            .expect("pred outputs");
+        let pred_cal = calibrate(&plan, &[Some(pred_full.clone())], &[], |p, forced, _| {
+            Ok::<_, anyhow::Error>(vec![run_replay_steps(
+                &mut make_pred(),
+                p,
+                forced[0].as_ref(),
+            )?])
+        })
+        .expect("pred calibration")
+        .into_calibration();
+
+        // Target runs free-running (`T_target != T_prev` because row 0 flipped `9 -> 11`).
+        let target_free = run_replay_steps(&mut make_target(), &plan.full, None)
+            .expect("target free")
+            .expect("target free outputs");
+        assert!(
+            needs_forced_rerun(&plan.full, &pred_full, &target_free),
+            "drafts={drafts}: target must diverge from predecessor so forced rerun triggers"
+        );
+
+        // Build the exact teacher-forcing skeleton broadcast by `Session::succeed`.
+        let forced_skeleton = SuiteOutputs {
+            steps: pred_full
+                .steps
+                .iter()
+                .map(|step| StepOutputs {
+                    chosen: step.chosen.clone(),
+                    logits: Vec::new(),
+                    rows: step.rows,
+                    scored: step.scored,
+                    futures: step.futures.clone(),
+                    lengths: step.lengths.clone(),
+                    places: step.places.clone(),
+                    inputs: step.inputs.clone(),
+                })
+                .collect(),
+        };
+
+        // Target replays teacher-forced onto `T_prev` (`succeed_cross_epoch`).
+        let forced_full = run_replay_steps(&mut make_target(), &plan.full, Some(&forced_skeleton))
+            .expect("target forced")
+            .expect("target forced outputs");
+        let cross_tally =
+            GateTally::of_refs(&plan.full, &[Some(&pred_full)], &[Some(&forced_full)]);
+        assert_eq!(cross_tally.diverged_rows, 0, "drafts={drafts}");
+
+        // Calibrating target ONLY on its own free-running `T_target` misses the sensitive token
+        // `pred_choice` altogether (`eps_nat_max == 0.0`), causing a false refusal on `T_prev`.
+        let target_free_cal = calibrate(&plan, &[Some(target_free)], &[], |p, forced, _| {
+            Ok::<_, anyhow::Error>(vec![run_replay_steps(
+                &mut make_target(),
+                p,
+                forced[0].as_ref(),
+            )?])
+        })
+        .expect("target free calibration")
+        .into_calibration();
+        assert_eq!(
+            target_free_cal.eps_nat_max, 0.0,
+            "drafts={drafts}: target free trajectory never visits sensitive token {pred_choice}"
+        );
+        let unmatched_cal = merge_calibration_baselines([pred_cal, target_free_cal]);
+        let unmatched_metrics = cross_tally.clone().into_metrics(unmatched_cal, 2.0);
+        assert!(
+            matches!(evaluate_gate(&unmatched_metrics, 2.0), Verdict::Refused(_)),
+            "drafts={drafts}: unmatched calibration must reproduce the false refusal"
+        );
+
+        // Matched-sample calibration on `forced_full` under `forced_skeleton` (`T_prev`) runs
+        // every bisection half with zero diverged rows and captures target's true `B/2` variance
+        // on `T_prev`, admitting the exact same cross-epoch tally without relaxing `alpha = 2.0`.
+        let forced_tally = calibrate_forced_pinned(
+            &plan,
+            &[Some(forced_full)],
+            &forced_skeleton,
+            |p, forced, _| {
+                Ok::<_, anyhow::Error>(vec![run_replay_steps(
+                    &mut make_target(),
+                    p,
+                    forced[0].as_ref(),
+                )?])
+            },
+        )
+        .expect("forced calibration");
+        assert_eq!(
+            forced_tally.rows.diverged_rows, 0,
+            "drafts={drafts}: every forced calibration half row must match RowPlace bit-for-bit"
+        );
+        let forced_cal = forced_tally.into_calibration();
+        assert_eq!(forced_cal.rows, target_free_cal.rows, "drafts={drafts}");
+        assert!(
+            forced_cal.eps_nat_max > pred_cal.eps_nat_max,
+            "drafts={drafts}: forced calibration must measure target's true B/2 noise on T_prev"
+        );
+
+        let matched_cal = merge_calibration_baselines([pred_cal, target_free_cal, forced_cal]);
+        let matched_metrics = cross_tally.into_metrics(matched_cal, 2.0);
+        assert_eq!(
+            evaluate_gate(&matched_metrics, 2.0),
+            Verdict::Admitted,
+            "drafts={drafts}: matched-sample forced calibration must admit under alpha = 2.0"
+        );
+    }
+}

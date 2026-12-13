@@ -2570,12 +2570,62 @@ pub(in crate::process::sanitizer) fn calibrate<E: CalibrationError>(
     Ok(tally)
 }
 
+/// Replays every bisection of `pinned`, teacher-forced onto `teacher` (the predecessor epoch's
+/// trajectory), and compares each reassembled half-pair against `forced_full` (this epoch's
+/// full-batch outputs produced under `teacher`).
+///
+/// Used when a cross-epoch comparison had to re-run teacher-forced onto the predecessor's
+/// trajectory (`T_target != T_prev`): calibrating `target` on `forced_full` under `teacher`
+/// measures `target`'s true `B/2` natural variance on the exact scored trajectory `T_prev`,
+/// preserving matched-sample self-calibration even when free-running `golden_full` diverged at
+/// an earlier greedy near-tie.
+pub(in crate::process::sanitizer) fn calibrate_forced_pinned<E: CalibrationError>(
+    pinned: &CalibratedPlan,
+    forced_full: &[Option<SuiteOutputs>],
+    teacher: &SuiteOutputs,
+    mut run: impl FnMut(
+        &ReplayPlan,
+        &[Option<SuiteOutputs>],
+        &'static str,
+    ) -> std::result::Result<Vec<Option<SuiteOutputs>>, E>,
+) -> std::result::Result<CalibrationTally, E> {
+    let mut tally = CalibrationTally::default();
+    let teachers: Vec<Option<&SuiteOutputs>> = forced_full
+        .iter()
+        .map(|outputs| outputs.as_ref().map(|_| teacher))
+        .collect();
+    calibrate_batch_with_teacher(&mut tally, pinned, forced_full, &teachers, &mut run)?;
+    Ok(tally)
+}
+
 /// Replays every bisection of `plan` against `full`, its per-rank full-batch outputs, and adds
 /// the batch to `tally`.
 fn calibrate_batch<E: CalibrationError>(
     tally: &mut CalibrationTally,
     plan: &CalibratedPlan,
     full: &[Option<SuiteOutputs>],
+    run: &mut impl FnMut(
+        &ReplayPlan,
+        &[Option<SuiteOutputs>],
+        &'static str,
+    ) -> std::result::Result<Vec<Option<SuiteOutputs>>, E>,
+) -> std::result::Result<(), E> {
+    let teachers: Vec<Option<&SuiteOutputs>> = full.iter().map(Option::as_ref).collect();
+    calibrate_batch_with_teacher(tally, plan, full, &teachers, run)
+}
+
+/// Replays every bisection of `plan`, teacher-forcing each rank onto `teachers[rank]` and
+/// comparing the reassembled halves against `full[rank]`'s full-batch logits.
+///
+/// For free-running `golden_full` calibration, `teachers` and `full` are the same outputs; for
+/// forced cross-epoch calibration (`T_target != T_prev`), `teachers` carries the predecessor's
+/// token trajectory (`forced_skeleton`) while `full` carries this epoch's forced full-batch
+/// logits (`forced_results`), so every half feeds the exact tokens `full` was conditioned on.
+fn calibrate_batch_with_teacher<E: CalibrationError>(
+    tally: &mut CalibrationTally,
+    plan: &CalibratedPlan,
+    full: &[Option<SuiteOutputs>],
+    teachers: &[Option<&SuiteOutputs>],
     run: &mut impl FnMut(
         &ReplayPlan,
         &[Option<SuiteOutputs>],
@@ -2589,11 +2639,11 @@ fn calibrate_batch<E: CalibrationError>(
         let mut per_rank_halves: Vec<Vec<Option<SuiteOutputs>>> =
             vec![Vec::with_capacity(bisection.halves.len()); full.len()];
         for (index, half) in bisection.halves.iter().enumerate() {
-            let forced: Vec<Option<SuiteOutputs>> = full
+            let forced: Vec<Option<SuiteOutputs>> = teachers
                 .iter()
-                .map(|full| {
-                    full.as_ref()
-                        .map(|full| project_forced_for_half(&plan.full, half, full))
+                .map(|teacher| {
+                    teacher
+                        .map(|teacher| project_forced_for_half(&plan.full, half, teacher))
                         .transpose()
                 })
                 .collect::<Result<Vec<_>>>()
@@ -2618,6 +2668,7 @@ fn calibrate_batch<E: CalibrationError>(
         batch_tokens = plan.batch.total_tokens(),
         bisections = plan.bisections.len(),
         scored_rows = batch_rows.js.len(),
+        diverged_rows = batch_rows.diverged_rows,
         local_eps_nat_max = batch_rows.js.iter().copied().fold(0.0, f64::max),
         "sanitizer self-calibrated pinned Gen 0 GoldenRef on one real batch"
     );

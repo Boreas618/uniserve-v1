@@ -646,8 +646,9 @@ __device__ __forceinline__ void clear_lamport_peers(
 #endif
 }
 
-// Non-blocking round-robin Lamport peer polling: accumulates each remote rank into `acc[8]`
-// as soon as it arrives (never stalls behind a slower peer; 0 spills at 1024 threads, NRanks=8).
+// Concurrent Lamport peer polling with canonical `0..NRanks-1` FP32 reduction order:
+// eliminates NVSwitch packet arrival-order non-determinism across runs and ranks while
+// keeping live peer registers <= 16 (0 spills at 1024 threads, NRanks <= 8).
 template <int NRanks>
 __device__ __forceinline__ uint4 poll_and_reduce_lamport_u4(
     uint4 x_self,
@@ -655,30 +656,42 @@ __device__ __forceinline__ uint4 poll_and_reduce_lamport_u4(
     int32_t rank,
     int64_t kLaneU4,
     int64_t idx) {
-  float acc[8];
-  unpack_bf16x8(x_self, acc);
-  uint32_t pending = (1u << (NRanks - 1)) - 1u;
-  while (pending != 0u) {
+  float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  constexpr int kWave = (NRanks <= 4) ? NRanks : 4;
+#pragma unroll 1
+  for (int base = 0; base < NRanks; base += kWave) {
+    uint4 grp[kWave];
+    uint32_t pending = 0u;
 #pragma unroll
-    for (int i = 0; i < NRanks - 1; ++i) {
-      if ((pending & (1u << i)) != 0u) {
-        const int pr = (rank + 1 + i) & (NRanks - 1);
-        const uint4* p = uc_slot + static_cast<int64_t>(pr) * kLaneU4 + idx;
-        uint32_t a, b, c, d;
-        asm volatile("ld.relaxed.sys.global.v4.b32 {%0,%1,%2,%3}, [%4];"
-                     : "=r"(a), "=r"(b), "=r"(c), "=r"(d)
-                     : "l"(p));
-        const uint4 v = make_uint4(a, b, c, d);
-        if (!has_neg_zero_u4(v)) {
-          float pf[8];
-          unpack_bf16x8(v, pf);
-#pragma unroll
-          for (int j = 0; j < 8; ++j) {
-            acc[j] += pf[j];
-          }
-          pending &= ~(1u << i);
+    for (int j = 0; j < kWave; ++j) {
+      const int r = base + j;
+      if (r == rank) {
+        grp[j] = x_self;
+      } else {
+        grp[j] = ld_relaxed_sys_u4(uc_slot + static_cast<int64_t>(r) * kLaneU4 + idx);
+        if (has_neg_zero_u4(grp[j])) {
+          pending |= (1u << j);
         }
       }
+    }
+    while (pending != 0u) {
+#pragma unroll
+      for (int j = 0; j < kWave; ++j) {
+        if ((pending & (1u << j)) != 0u) {
+          const int r = base + j;
+          grp[j] = ld_relaxed_sys_u4(uc_slot + static_cast<int64_t>(r) * kLaneU4 + idx);
+        }
+      }
+#pragma unroll
+      for (int j = 0; j < kWave; ++j) {
+        if (((pending & (1u << j)) != 0u) && !has_neg_zero_u4(grp[j])) {
+          pending &= ~(1u << j);
+        }
+      }
+    }
+#pragma unroll
+    for (int j = 0; j < kWave; ++j) {
+      add_bf16x8_to_f32(grp[j], acc);
     }
   }
   return pack_bf16x8(acc);

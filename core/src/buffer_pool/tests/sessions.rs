@@ -9815,3 +9815,269 @@ fn dual_arena_duplicate_commit_never_repoints_past_client_mapped_extent() {
     }
     pool.check().unwrap();
 }
+
+/// Regression: when Owner 1 commits a block in `kv_rw` and its cross-ledger external publish
+/// (`kv_rw -> kv_ro`, owned by `ro_ledger`) is in flight, a duplicate commit of the same key by
+/// Owner 2 MUST NOT emit `Completion::Repoint` targeting Owner 1's moving `kv_rw` page (which is
+/// about to migrate to `kv_ro` and be freed/reallocated). Once the publish completes and the block
+/// resides in `kv_ro`, a subsequent duplicate commit repoints cleanly directly onto `kv_ro`.
+#[test]
+fn duplicate_commit_skips_repoint_while_target_has_in_flight_external_publish_to_ro() {
+    let (mut pool, _rw_num, ro_num) = dual_arena_pool(8, 4, 0, false);
+    let q = (SERVING, 0);
+    let mut seq = 10u64;
+    let mut rid = || {
+        seq += 1;
+        RequestId(seq)
+    };
+
+    for owner in [1u64, 2] {
+        let r = rid();
+        pool.take(
+            q,
+            r,
+            Request::Attach {
+                owner: OwnerId(owner),
+                group: GroupId(0),
+            },
+        );
+        let _ = pool.next_completion();
+    }
+
+    // Grow owners 1 and 2 in `kv_rw` (owner 2 gets 2 blocks: pos 0 for the duplicate during
+    // in-flight publish, pos 1 for the duplicate after publish lands in `kv_ro`).
+    for (idx, (owner, through)) in [(1u64, 1u32), (2u64, 2u32)].into_iter().enumerate() {
+        let r = rid();
+        pool.take(
+            q,
+            r,
+            Request::Grow {
+                group: GroupId(0),
+                stamp: idx as u64 + 1,
+                items: vec![(OwnerId(owner), vec![(0, through)])],
+            },
+        );
+        let alloc = next_allocate(&mut pool).expect("grow allocate");
+        let offsets = if through == 1 {
+            vec![Some(0)]
+        } else {
+            vec![Some(PAGE), Some(2 * PAGE)]
+        };
+        crate::machine::Machine::take(&mut pool, alloc.answer(offsets));
+        let _ = pool.next_completion();
+    }
+
+    // Owner 1 commits `key(42)` -> starts cross-ledger external publish `kv_rw@0 -> kv_ro@0`
+    // (leave the move in flight!).
+    let r = rid();
+    pool.take(
+        q,
+        r,
+        Request::Commit {
+            owner: OwnerId(1),
+            class: 0,
+            at: 0,
+            key: key(42),
+            tokens: 1,
+            after: vec![],
+        },
+    );
+    assert_eq!(pool.next_completion(), Some((q, r, Completion::Committed)));
+    let pub_alloc = next_allocate(&mut pool).expect("publish allocate in kv_ro");
+    crate::machine::Machine::take(&mut pool, pub_alloc.answer(vec![Some(0)]));
+    let pub_mv = match pool.next_asked() {
+        Some(Output::Move(mv)) => mv,
+        other => panic!("expected external publish Output::Move, got {other:?}"),
+    };
+    while let Some(out) = pool.next_asked() {
+        assert!(
+            !matches!(out, Output::Move(_)),
+            "unexpected extra move: {out:?}"
+        );
+    }
+
+    // Owner 2 commits duplicate `key(42)` while Owner 1's external publish move is in flight:
+    // MUST NOT emit `Completion::Repoint` targeting `kv_rw@0` (must fall back to private R4).
+    let r = rid();
+    pool.take(
+        q,
+        r,
+        Request::Commit {
+            owner: OwnerId(2),
+            class: 0,
+            at: 0,
+            key: key(42),
+            tokens: 1,
+            after: vec![],
+        },
+    );
+    assert_eq!(pool.next_completion(), Some((q, r, Completion::Duplicate)));
+    while let Some(out) = pool.next_asked() {
+        assert!(
+            !matches!(out, Output::Move(_) | Output::Freed { .. }),
+            "duplicate commit during in-flight external publish must not emit Repoint/Freed: {out:?}"
+        );
+    }
+
+    // Complete Owner 1's external publish (`kv_rw@0 -> kv_ro@0`), rehoming `key(42)` into `kv_ro`.
+    crate::machine::Machine::take(&mut pool, pub_mv.finished(true, vec![]));
+    while pool.next_asked().is_some() {}
+
+    // Owner 2 commits a second duplicate `key(42)` at position 1 now that it rests stably in
+    // `kv_ro@0`: MUST emit zero-copy `Completion::Repoint` directly targeting `kv_ro@0`.
+    let r = rid();
+    pool.take(
+        q,
+        r,
+        Request::Commit {
+            owner: OwnerId(2),
+            class: 0,
+            at: 1,
+            key: key(42),
+            tokens: 1,
+            after: vec![],
+        },
+    );
+    assert_eq!(pool.next_completion(), Some((q, r, Completion::Duplicate)));
+    let mut saw_repoint_to_ro = false;
+    while let Some(out) = pool.next_asked() {
+        if let Output::Move(mv) = out {
+            assert!(mv.is_repoint(), "expected Repoint move onto stable kv_ro");
+            assert_eq!(
+                mv.to(),
+                Location::Page(Page {
+                    arena: u32::from(ro_num),
+                    offset: 0,
+                    bytes: PAGE
+                })
+            );
+            saw_repoint_to_ro = true;
+            crate::machine::Machine::take(&mut pool, mv.finished(true, vec![]));
+        }
+    }
+    assert!(
+        saw_repoint_to_ro,
+        "expected zero-copy Repoint onto stable kv_ro@0"
+    );
+    pool.check().unwrap();
+}
+
+/// Regression: after `rehome_published_block` rehomes a committed dual-arena block from `kv_rw`
+/// into `kv_ro`, a `Request::Load` for that key (which also has a host copy) must observe the
+/// resident visible `kv_ro` copy in `load_sources` and return `Completion::Loaded` immediately
+/// with zero host-to-device copies rather than allocating a private duplicate in `kv_rw`.
+#[test]
+fn load_returns_loaded_without_copy_when_rehomed_block_is_resident_in_ro() {
+    let (mut pool, _rw_num, _ro_num) = dual_arena_pool(8, 4, 0, false);
+    let q = (SERVING, 0);
+    let mut seq = 10u64;
+    let mut rid = || {
+        seq += 1;
+        RequestId(seq)
+    };
+
+    for owner in [1u64, 2] {
+        let r = rid();
+        pool.take(
+            q,
+            r,
+            Request::Attach {
+                owner: OwnerId(owner),
+                group: GroupId(0),
+            },
+        );
+        let _ = pool.next_completion();
+    }
+
+    // Owner 1 grows, commits `key(77)`, and publishes + rehomes it into `kv_ro`.
+    let r = rid();
+    pool.take(
+        q,
+        r,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, 1)])],
+        },
+    );
+    let alloc = next_allocate(&mut pool).expect("grow allocate");
+    crate::machine::Machine::take(&mut pool, alloc.answer(vec![Some(0)]));
+    let _ = pool.next_completion();
+
+    let r = rid();
+    pool.take(
+        q,
+        r,
+        Request::Commit {
+            owner: OwnerId(1),
+            class: 0,
+            at: 0,
+            key: key(77),
+            tokens: 1,
+            after: vec![],
+        },
+    );
+    assert_eq!(pool.next_completion(), Some((q, r, Completion::Committed)));
+    let pub_alloc = next_allocate(&mut pool).expect("publish allocate");
+    crate::machine::Machine::take(&mut pool, pub_alloc.answer(vec![Some(0)]));
+    let Some(Output::Move(pub_mv)) = pool.next_asked() else {
+        panic!("expected publish move");
+    };
+    crate::machine::Machine::take(&mut pool, pub_mv.finished(true, vec![]));
+    while pool.next_asked().is_some() {}
+
+    // Store `key(77)` to the host tier so a host copy exists alongside the rehomed `kv_ro` copy.
+    let store_id = rid();
+    pool.take(
+        q,
+        store_id,
+        Request::Store {
+            group: GroupId(0),
+            keys: vec![key(77)],
+            tier: Medium::Host,
+            reservation: None,
+        },
+    );
+    assert!(
+        matches!(pool.next_completion(), Some((cq, cid, Completion::Copy { .. })) if cq == q && cid == store_id),
+        "host store must emit Copy"
+    );
+    let fin_id = rid();
+    pool.take(
+        q,
+        fin_id,
+        Request::Finish {
+            copy: store_id,
+            ok: true,
+            after: vec![],
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q, fin_id, Completion::Stored { keys: Vec::new() }))
+    );
+
+    // Owner 2 requests `Load` of `key(77)`: because the rehomed `kv_ro` copy is already visible
+    // and valid, `load_sources` must stop and return `Completion::Loaded` immediately with zero
+    // allocations or copies.
+    let load_id = rid();
+    pool.take(
+        q,
+        load_id,
+        Request::Load {
+            owner: OwnerId(2),
+            class: 0,
+            at: 0,
+            keys: vec![key(77)],
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q, load_id, Completion::Loaded))
+    );
+    assert!(
+        pool.next_asked().is_none(),
+        "rehomed kv_ro hit must not allocate kv_rw pages or launch a host copy"
+    );
+    pool.check().unwrap();
+}

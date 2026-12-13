@@ -22,8 +22,8 @@ use super::Failure;
 use super::candidate::{build_remodeled_candidates, needs_wider_pages, release_candidates};
 use super::memory::settle_sanitizer_outside;
 use super::replay::{
-    ReplayRun, calibrate, merge_calibration_baselines, needs_forced_rerun,
-    project_published_row_prefix, resolve_publish_baseline, run_replay_suites,
+    CalibrationTally, ReplayRun, calibrate, calibrate_forced_pinned, merge_calibration_baselines,
+    needs_forced_rerun, project_published_row_prefix, resolve_publish_baseline, run_replay_suites,
     run_replay_suites_with_forced, tally_against_predecessor,
 };
 use super::session::Session;
@@ -287,14 +287,41 @@ impl Session<'_> {
             rank.golden_outputs = full;
         }
         let tally = replayed?;
+        let calibration = self.finish_calibration(
+            tally,
+            peers,
+            "after_golden_calibration",
+            "GoldenRef B/2 self-calibration",
+        )?;
+        self.calibration = calibration;
+        self.calibrated = true;
+        let elapsed = began.elapsed();
+        tracing::info!(
+            eps_nat_max = calibration.eps_nat_max,
+            eps_nat_mean = calibration.eps_nat_mean,
+            batches = calibration.batches,
+            bisections = calibration.bisections,
+            rows = calibration.rows,
+            requests = calibration.requests,
+            session_batches = self.batches.len(),
+            elapsed_ms = elapsed.as_millis() as u64,
+            "sanitizer completed pinned Gen 0 GoldenRef B/2 self-calibration"
+        );
+        Ok(elapsed)
+    }
 
+    /// Settles device state outside the sanitizer, agrees the local calibration tally across
+    /// peers, and rejects any empty, incomplete, or non-finite baseline.
+    fn finish_calibration(
+        &self,
+        tally: CalibrationTally,
+        peers: &Peers,
+        settle_label: &'static str,
+        description: &'static str,
+    ) -> std::result::Result<CalibrationBaseline, Failure> {
         for rank in &self.ranks {
-            let _ = settle_sanitizer_outside(
-                rank.client.as_deref(),
-                rank.device,
-                "after_golden_calibration",
-            )
-            .map_err(|error| Failure::clean(format!("{error:#}")))?;
+            let _ = settle_sanitizer_outside(rank.client.as_deref(), rank.device, settle_label)
+                .map_err(|error| Failure::clean(format!("{error:#}")))?;
         }
 
         let calibration = peers.agree(tally, |parts| {
@@ -311,7 +338,7 @@ impl Session<'_> {
             || !calibration.eps_nat_mean.is_finite()
         {
             return Err(Failure::poisoned(format!(
-                "GoldenRef B/2 self-calibration produced invalid or incomplete baseline \
+                "{description} produced invalid or incomplete baseline \
                  (batches={}, bisections={}, rows={}, non_finite_rows={}, eps_nat_max={}, \
                  eps_nat_mean={})",
                 calibration.batches,
@@ -322,8 +349,57 @@ impl Session<'_> {
                 calibration.eps_nat_mean,
             )));
         }
-        self.calibration = calibration;
-        self.calibrated = true;
+        Ok(calibration)
+    }
+
+    /// Runs matched-sample `B/2` self-calibration on `forced_full` (this epoch's full-batch
+    /// outputs from `succeed_cross_epoch`, teacher-forced onto `teacher`, the predecessor's
+    /// trajectory).
+    ///
+    /// Called by [`Self::succeed`] whenever `rerun == true` (`T_target != T_prev`):
+    /// `self.calibration` calibrates `rank.golden_outputs` (`T_target`) for publishing this
+    /// epoch's own `GoldenRef`, whereas this method measures `target`'s true `B/2` natural
+    /// variance on the exact forced trajectory `T_prev` scored against `predecessor`.
+    fn calibrate_forced(
+        &mut self,
+        forced_full: &[Option<SuiteOutputs>],
+        teacher: &SuiteOutputs,
+        peers: &Peers,
+    ) -> std::result::Result<(Duration, CalibrationBaseline), Failure> {
+        let began = Instant::now();
+        let background = self.background;
+        let ranks = &mut self.ranks;
+        let tally =
+            calibrate_forced_pinned(&self.plan, forced_full, teacher, |plan, forced, phase| {
+                peers.check_cancelled()?;
+                let results = run_replay_suites_with_forced(
+                    background,
+                    ranks.as_mut_slice(),
+                    None,
+                    plan,
+                    forced,
+                    ReplayRun {
+                        phase,
+                        verify_poison: false,
+                    },
+                    peers,
+                )
+                .map_err(|error| {
+                    if peers.cancel_signal().is_cancelled() {
+                        Failure::cancelled(format!("{error:#}"))
+                    } else {
+                        Failure::poisoned(format!("{error:#}"))
+                    }
+                })?;
+                Ok(results.into_iter().map(|(outputs, _)| outputs).collect())
+            })?;
+
+        let calibration = self.finish_calibration(
+            tally,
+            peers,
+            "after_forced_calibration",
+            "forced cross-epoch B/2 self-calibration",
+        )?;
         let elapsed = began.elapsed();
         tracing::info!(
             eps_nat_max = calibration.eps_nat_max,
@@ -332,11 +408,10 @@ impl Session<'_> {
             bisections = calibration.bisections,
             rows = calibration.rows,
             requests = calibration.requests,
-            session_batches = self.batches.len(),
             elapsed_ms = elapsed.as_millis() as u64,
-            "sanitizer completed pinned Gen 0 GoldenRef B/2 self-calibration"
+            "sanitizer completed matched-sample forced-trajectory B/2 self-calibration"
         );
-        Ok(elapsed)
+        Ok((elapsed, calibration))
     }
 
     /// Compares this epoch against its predecessor epoch's published `GoldenRef` reference on the
@@ -710,8 +785,25 @@ impl Session<'_> {
         } else {
             let cal_elapsed = self.ensure_calibrated(peers)?;
             let target_cal = self.calibration;
-            let merged_cal = merge_calibration_baselines([pred_cal, target_cal]);
-            (cal_elapsed.as_millis() as u64, merged_cal)
+            // When free-running `golden_full` diverged from predecessor's trajectory (`rerun == true`),
+            // `merged_tally` scored `forced_results` (`M_target(B, T_prev)`), while `ensure_calibrated`
+            // calibrated `rank.golden_outputs` (`M_target(B, T_target)`) for publishing this epoch's
+            // own `GoldenRef`. Calibrate `target` on `forced_results` under `forced_skeleton`
+            // (`T_prev`) so cross-epoch judging always includes target's true matched-sample `B/2`
+            // variance on the exact scored trajectory `T_prev`.
+            let (forced_elapsed, forced_cal) = match forced_results {
+                Some(results) => {
+                    let forced_full: Vec<Option<SuiteOutputs>> =
+                        results.into_iter().map(|(suite, _)| suite).collect();
+                    self.calibrate_forced(&forced_full, &forced_skeleton, peers)?
+                }
+                None => (Duration::ZERO, CalibrationBaseline::default()),
+            };
+            let merged_cal = merge_calibration_baselines([pred_cal, target_cal, forced_cal]);
+            (
+                (cal_elapsed + forced_elapsed).as_millis() as u64,
+                merged_cal,
+            )
         };
         let metrics = merged_tally.into_metrics(effective_cal, tolerance);
         self.publish(peers)?;
