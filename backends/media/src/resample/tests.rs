@@ -128,10 +128,25 @@ fn rasters_beyond_the_resample_bound_are_refused() {
     }
 }
 
-/// Concurrent large resizes on a configured [`SupervisedClient`] share its bounded `rayon` pool
-/// and produce bit-identical rasters across thread budgets.
+#[cfg(feature = "ffmpeg")]
 #[test]
-fn concurrent_large_lanczos_resizes_are_deterministic_on_shared_pool() {
+fn sinc_resample_stops_when_call_deadline_expires() {
+    use std::time::{Duration, Instant};
+
+    use crate::Error;
+    use crate::limits::{CallDeadline, OUTPUT_BYTES};
+
+    let expired = CallDeadline::at(Instant::now() - Duration::from_millis(1));
+    let result =
+        super::sinc_resample_with_limits(&[0.0; 64], 1, 64, 44_100, 16_000, OUTPUT_BYTES, expired);
+    assert!(matches!(result, Err(Error::Codec(_))), "{result:?}");
+}
+
+/// Concurrent large resizes produce bit-identical rasters across thread budgets and enforce
+/// caller-configured `output_bytes` limits before allocating intermediate rasters.
+#[test]
+fn concurrent_lanczos_resizes_are_deterministic() {
+    use std::num::NonZeroUsize;
     use std::sync::Arc;
 
     use crate::Error;
@@ -146,14 +161,14 @@ fn concurrent_large_lanczos_resizes_are_deterministic_on_shared_pool() {
         .collect();
 
     let single = ChildLimits {
-        decoder_threads: 1,
+        decoder_threads: NonZeroUsize::MIN,
         ..ChildLimits::for_host()
     };
     let baseline =
         lanczos_resize_with_limits(&source, width, height, out_width, out_height, &single).unwrap();
 
     let multi = ChildLimits {
-        decoder_threads: 4,
+        decoder_threads: NonZeroUsize::new(4).unwrap(),
         ..ChildLimits::for_host()
     };
     let client = Arc::new(SupervisedClient::new().with_limits(multi));
@@ -178,7 +193,7 @@ fn concurrent_large_lanczos_resizes_are_deterministic_on_shared_pool() {
     // Caller-configured `output_bytes` ceiling is enforced before allocating intermediate rasters.
     let tight = ChildLimits {
         output_bytes: source.len(),
-        decoder_threads: 2,
+        decoder_threads: NonZeroUsize::new(2).unwrap(),
         ..ChildLimits::for_host()
     };
     let tight_client = SupervisedClient::new().with_limits(tight);

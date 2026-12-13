@@ -1,11 +1,14 @@
 //! H.264/AAC output encoding and MP4 muxing, conditional media reading, and
 //! the host resampler a model conditions images on.
 //!
-//! The design places this crate under the worker: media work is blocking
-//! host work, run on the main process's blocking thread pool beside module
-//! loading and transfer reads. The crate holds
-//! no worker types: the worker copies device results into host buffers,
-//! hands them here, and copies what the readers produce back to the device.
+//! This crate holds no worker types: callers hand encoded media or host buffers
+//! here and copy decoded results onto the device. Still-image probing, decoding,
+//! and LANCZOS resizing run in-process in every build (using pure-Rust decoders
+//! in the `image` crate). All FFmpeg-backed work (audio/video container probing
+//! and decoding, H.264/AAC encoding, and MP4 muxing) runs inside a supervised
+//! `hlse-media` child process over [`subprocess`] (`service::Connection` +
+//! `SCM_RIGHTS` sealed `memfd`) unless built with the `ffmpeg` feature (used by
+//! `hlse-media` itself and the FFmpeg test targets).
 //!
 //! A video request's output is assembled from independently encoded media
 //! units: each unit is a self-contained MP4 of one H.264 stream starting at a

@@ -7,7 +7,10 @@
 //! bounded by [`ChildLimits`].
 
 use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+#[cfg(feature = "ffmpeg")]
+use std::time::Instant;
 
 use crate::{Error, Result};
 
@@ -24,8 +27,52 @@ pub fn host_parallelism() -> usize {
     std::thread::available_parallelism().map_or(1, NonZeroUsize::get)
 }
 
-/// Returns the calling process's effective host memory budget in bytes, honoring a finite cgroup
-/// v2 `memory.max` ceiling when smaller than physical RAM (`sysconf(_SC_PHYS_PAGES)`).
+/// Parses the calling process's cgroup v2 unified hierarchy path from `/proc/self/cgroup` content
+/// (`0::<path>`) and walks from that cgroup up to `cgroup_root`, returning the tightest finite
+/// `memory.max` ceiling along the ancestor chain.
+fn cgroup_memory_limit_in(proc_cgroup: &str, cgroup_root: &Path) -> Option<u64> {
+    let relative = proc_cgroup.lines().find_map(|line| {
+        let mut parts = line.splitn(3, ':');
+        let hierarchy = parts.next()?;
+        let controllers = parts.next()?;
+        let path = parts.next()?;
+        (hierarchy == "0" && controllers.is_empty()).then_some(path.trim())
+    })?;
+
+    let trimmed = relative.trim_start_matches('/');
+    let mut current = if trimmed.is_empty() {
+        cgroup_root.to_path_buf()
+    } else {
+        let mut joined = cgroup_root.to_path_buf();
+        for component in Path::new(trimmed).components() {
+            if let std::path::Component::Normal(part) = component {
+                joined.push(part);
+            }
+        }
+        joined
+    };
+
+    let mut tightest: Option<u64> = None;
+    loop {
+        if let Ok(text) = std::fs::read_to_string(current.join("memory.max"))
+            && let Some(bytes) = text.trim().parse::<u64>().ok().filter(|&b| b > 0)
+        {
+            tightest = Some(tightest.map_or(bytes, |prev| prev.min(bytes)));
+        }
+        if current == cgroup_root {
+            break;
+        }
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        current = PathBuf::from(parent);
+    }
+    tightest
+}
+
+/// Returns the calling process's effective host memory budget in bytes, honoring the tightest
+/// finite cgroup v2 `memory.max` ceiling along the process's own `/proc/self/cgroup` ancestor
+/// chain when smaller than physical RAM (`sysconf(_SC_PHYS_PAGES)`).
 pub fn host_memory_bytes() -> u64 {
     // SAFETY: `sysconf` with `_SC_PHYS_PAGES` / `_SC_PAGE_SIZE` is thread-safe and has no pointer
     // arguments; negative return values are rejected via `u64::try_from`.
@@ -34,15 +81,57 @@ pub fn host_memory_bytes() -> u64 {
         let page_size = u64::try_from(libc::sysconf(libc::_SC_PAGE_SIZE)).ok();
         pages.zip(page_size).map(|(p, s)| p.saturating_mul(s))
     };
-    let cgroup = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
+    let cgroup = std::fs::read_to_string("/proc/self/cgroup")
         .ok()
-        .and_then(|text| text.trim().parse::<u64>().ok())
-        .filter(|&bytes| bytes > 0);
+        .and_then(|text| cgroup_memory_limit_in(&text, Path::new("/sys/fs/cgroup")));
     match (physical, cgroup) {
         (Some(phys), Some(limit)) => phys.min(limit),
         (Some(phys), None) => phys,
         (None, Some(limit)) => limit,
         (None, None) => OUTPUT_BYTES as u64,
+    }
+}
+
+/// Shared request-level wall-clock deadline propagated across all FFmpeg shim calls and pure-Rust
+/// resampling loops belonging to one media operation.
+#[cfg(feature = "ffmpeg")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CallDeadline(Instant);
+
+#[cfg(feature = "ffmpeg")]
+impl CallDeadline {
+    /// Creates a deadline `budget` from now.
+    pub(crate) fn after(budget: Duration) -> Self {
+        Self(Instant::now() + budget)
+    }
+
+    /// Creates a deadline at an explicit `Instant`.
+    #[cfg(test)]
+    pub(crate) fn at(instant: Instant) -> Self {
+        Self(instant)
+    }
+
+    /// Remaining milliseconds for a C shim call, failing immediately if the deadline has passed.
+    pub(crate) fn remaining_ms(self, context: &str) -> Result<i64> {
+        let remaining = self.0.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(Error::Codec(format!(
+                "{context} exceeded its call deadline"
+            )));
+        }
+        // Round up sub-millisecond remainders to 1 ms so a valid deadline is never passed as 0.
+        let ms = remaining.as_nanos().div_ceil(1_000_000).max(1);
+        Ok(i64::try_from(ms).unwrap_or(i64::MAX))
+    }
+
+    /// Fails with [`Error::Codec`] once the deadline has passed.
+    pub(crate) fn check(self, context: &str) -> Result<()> {
+        if Instant::now() >= self.0 {
+            return Err(Error::Codec(format!(
+                "{context} exceeded its call deadline"
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -94,10 +183,11 @@ pub struct ChildLimits {
     pub call_grace: Duration,
     /// Virtual address space ceiling (`RLIMIT_AS`) applied to each `hlse-media` child.
     pub address_space: u64,
-    /// Maximum concurrent stateless `hlse-media` children kept in a supervisor pool (at least 1).
-    pub max_processes: usize,
+    /// Maximum concurrent `hlse-media` children (both stateless and container sessions) kept in a
+    /// supervisor pool.
+    pub max_processes: NonZeroUsize,
     /// FFmpeg encoder/decoder thread concurrency per child (also sizes per-call `RLIMIT_CPU`).
-    pub decoder_threads: usize,
+    pub decoder_threads: NonZeroUsize,
 }
 
 impl Default for ChildLimits {
@@ -118,9 +208,10 @@ impl ChildLimits {
     /// - `address_space = (memory_bytes / max_processes).max(OUTPUT_BYTES)`
     pub fn for_host_resources(cpus: usize, memory_bytes: u64) -> Self {
         let cpus = cpus.max(1);
-        let decoder_threads = cpus.isqrt().max(1);
-        let max_processes = (cpus / decoder_threads).max(1);
-        let address_space = (memory_bytes / max_processes as u64).max(OUTPUT_BYTES as u64);
+        let decoder_threads = NonZeroUsize::new(cpus.isqrt()).unwrap_or(NonZeroUsize::MIN);
+        let max_processes =
+            NonZeroUsize::new(cpus / decoder_threads.get()).unwrap_or(NonZeroUsize::MIN);
+        let address_space = (memory_bytes / max_processes.get() as u64).max(OUTPUT_BYTES as u64);
         Self {
             output_bytes: OUTPUT_BYTES,
             call_deadline: CALL_DEADLINE,
@@ -131,29 +222,11 @@ impl ChildLimits {
         }
     }
 
-    /// Effective per-child FFmpeg thread count (always at least 1).
-    pub const fn effective_threads(&self) -> usize {
-        if self.decoder_threads == 0 {
-            1
-        } else {
-            self.decoder_threads
-        }
-    }
-
-    /// Per-call CPU-time budget (`RLIMIT_CPU`) derived from `effective_threads() * call_deadline`.
+    /// Per-call CPU-time budget (`RLIMIT_CPU`) derived from `decoder_threads * call_deadline`.
     pub const fn cpu_limit(&self) -> Duration {
-        let threads = self.effective_threads() as u64;
+        let threads = self.decoder_threads.get() as u64;
         let secs = threads.saturating_mul(self.call_deadline.as_secs());
         Duration::from_secs(if secs == 0 { 1 } else { secs })
-    }
-
-    /// Effective stateless child pool capacity (always at least 1).
-    pub const fn pool_capacity(&self) -> usize {
-        if self.max_processes == 0 {
-            1
-        } else {
-            self.max_processes
-        }
     }
 }
 
@@ -166,20 +239,52 @@ mod tests {
         // 144-core, 512 GiB host: balanced 12 processes x 12 threads <= 144 CPUs, total RLIMIT_AS
         // across pool stays within 1x host RAM instead of multiplying linearly by core count.
         let large = ChildLimits::for_host_resources(144, 512u64 << 30);
-        assert_eq!(large.decoder_threads, 12);
-        assert_eq!(large.max_processes, 12);
-        assert!(large.max_processes * large.decoder_threads <= 144);
-        assert!(large.address_space * large.max_processes as u64 <= (512u64 << 30));
+        assert_eq!(large.decoder_threads.get(), 12);
+        assert_eq!(large.max_processes.get(), 12);
+        assert!(large.max_processes.get() * large.decoder_threads.get() <= 144);
+        assert!(large.address_space * large.max_processes.get() as u64 <= (512u64 << 30));
         assert_eq!(large.cpu_limit(), Duration::from_secs(12 * 60));
 
         // 1-core, tiny memory container: still grants at least 1 process, 1 thread, OUTPUT_BYTES.
         let tiny = ChildLimits::for_host_resources(1, 512u64 << 20);
-        assert_eq!(tiny.decoder_threads, 1);
-        assert_eq!(tiny.max_processes, 1);
+        assert_eq!(tiny.decoder_threads.get(), 1);
+        assert_eq!(tiny.max_processes.get(), 1);
         assert_eq!(tiny.address_space, OUTPUT_BYTES as u64);
         assert_eq!(tiny.cpu_limit(), CALL_DEADLINE);
 
         let host = ChildLimits::for_host();
-        assert!(host.max_processes * host.decoder_threads <= host_parallelism());
+        assert!(host.max_processes.get() * host.decoder_threads.get() <= host_parallelism());
+    }
+
+    #[test]
+    fn cgroup_memory_limit_walks_own_cgroup_and_ancestors() {
+        let root = tempfile::tempdir().unwrap();
+        let slice = root.path().join("kubepods.slice/pod-abc.slice/container-1");
+        std::fs::create_dir_all(&slice).unwrap();
+        // Root is unlimited ("max"), intermediate slice caps at 8 GiB, leaf caps at 4 GiB.
+        std::fs::write(root.path().join("memory.max"), "max\n").unwrap();
+        std::fs::write(
+            root.path().join("kubepods.slice/memory.max"),
+            format!("{}\n", 8u64 << 30),
+        )
+        .unwrap();
+        std::fs::write(slice.join("memory.max"), format!("{}\n", 4u64 << 30)).unwrap();
+
+        let proc_cgroup = "0::/kubepods.slice/pod-abc.slice/container-1\n";
+        assert_eq!(
+            cgroup_memory_limit_in(proc_cgroup, root.path()),
+            Some(4u64 << 30)
+        );
+
+        // If the leaf is "max" while an ancestor is bounded, the ancestor's limit applies.
+        std::fs::write(slice.join("memory.max"), "max\n").unwrap();
+        assert_eq!(
+            cgroup_memory_limit_in(proc_cgroup, root.path()),
+            Some(8u64 << 30)
+        );
+
+        // If every level is "max", no cgroup ceiling is reported.
+        std::fs::write(root.path().join("kubepods.slice/memory.max"), "max\n").unwrap();
+        assert_eq!(cgroup_memory_limit_in(proc_cgroup, root.path()), None);
     }
 }

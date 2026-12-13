@@ -88,8 +88,11 @@ pub(crate) fn sinc_resample_with_limits(
     orig_freq: u32,
     new_freq: u32,
     max_bytes: usize,
+    deadline: crate::limits::CallDeadline,
 ) -> Result<Vec<f32>> {
-    sinc::sinc_resample_with_limits(input, channels, length, orig_freq, new_freq, max_bytes)
+    sinc::sinc_resample_with_limits(
+        input, channels, length, orig_freq, new_freq, max_bytes, deadline,
+    )
 }
 
 #[cfg(all(test, feature = "ffmpeg"))]
@@ -107,6 +110,7 @@ pub(crate) fn sinc_resample(
         orig_freq,
         new_freq,
         crate::limits::OUTPUT_BYTES,
+        crate::limits::CallDeadline::after(crate::limits::CALL_DEADLINE),
     )
 }
 

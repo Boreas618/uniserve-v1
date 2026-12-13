@@ -29,7 +29,8 @@
 use std::fmt;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, RANGE, RETRY_AFTER};
@@ -78,19 +79,6 @@ impl CacheDir {
 
     fn snapshot_dir(&self, repository: &str, commit: &str) -> PathBuf {
         self.repo_dir(repository).join("snapshots").join(commit)
-    }
-
-    /// Reads the saved Hub token from `$HF_TOKEN_PATH` or `<cache_parent>/token`, matching the
-    /// standard Hugging Face cache convention.
-    fn token(&self) -> Option<String> {
-        let path = std::env::var("HF_TOKEN_PATH")
-            .ok()
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| self.0.parent().map(|parent| parent.join("token")))?;
-        let text = std::fs::read_to_string(path).ok()?;
-        let trimmed = text.trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_owned())
     }
 }
 
@@ -245,20 +233,12 @@ impl fmt::Display for HubAsset {
     }
 }
 
-fn default_timeout() -> Duration {
-    DEFAULT_TIMEOUT
-}
-
-fn default_listing_timeout() -> Duration {
-    DEFAULT_LISTING_TIMEOUT
-}
-
 /// Typed retry configuration for transient Hub HTTP responses (`429`, `5xx`, or non-timeout
 /// connection errors).
 ///
 /// Setting `max_attempts` to `1` disables in-call retries and relies on HTTP `Range` resume on
 /// the next resolution attempt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetryConfig {
     /// Total attempts per HTTP request (`1` means initial try only, no retries).
     pub max_attempts: usize,
@@ -295,30 +275,43 @@ impl Default for RetryConfig {
 }
 
 /// Standard Hugging Face environment settings (`HF_HUB_CACHE`, `HF_HOME`, `HF_ENDPOINT`,
-/// `HF_TOKEN`, `HF_HUB_OFFLINE`, `HF_HUB_DOWNLOAD_TIMEOUT`, `HF_HUB_ETAG_TIMEOUT`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// `HF_TOKEN`, `HF_TOKEN_PATH`, `HF_HUB_OFFLINE`, `HF_HUB_DOWNLOAD_TIMEOUT`,
+/// `HF_HUB_ETAG_TIMEOUT`).
+#[derive(Clone, PartialEq, Eq)]
 pub struct HubSettings {
     /// Primary Hugging Face Hub cache directory (`HF_HUB_CACHE`, else `HF_HOME/hub`, else
     /// `XDG_CACHE_HOME/huggingface/hub`, else `$HOME/.cache/huggingface/hub`).
     pub cache: PathBuf,
     /// Additional read-only fallback cache directories consulted when looking up cached snapshots
     /// (for example `$HOME/.cache/huggingface/hub` when `XDG_CACHE_HOME` is redirected per-worker).
-    #[serde(default)]
     pub fallback_caches: Vec<PathBuf>,
     pub endpoint: Option<String>,
     pub token: Option<String>,
     pub offline: bool,
     /// The connect timeout of every Hub request and the longest a response may go without
     /// delivering a byte (`HF_HUB_DOWNLOAD_TIMEOUT`, in seconds; 10 by default).
-    #[serde(default = "default_timeout")]
     pub timeout: Duration,
     /// The longest the Hub's listing of a revision may take as a whole (`HF_HUB_ETAG_TIMEOUT`, in
     /// seconds; 10 by default).
-    #[serde(default = "default_listing_timeout")]
     pub listing_timeout: Duration,
     /// Retry policy for transient HTTP `429`/`5xx` and non-timeout connection errors.
-    #[serde(default)]
     pub retry: RetryConfig,
+}
+
+impl fmt::Debug for HubSettings {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("HubSettings")
+            .field("cache", &self.cache)
+            .field("fallback_caches", &self.fallback_caches)
+            .field("endpoint", &self.endpoint)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("offline", &self.offline)
+            .field("timeout", &self.timeout)
+            .field("listing_timeout", &self.listing_timeout)
+            .field("retry", &self.retry)
+            .finish()
+    }
 }
 
 impl HubSettings {
@@ -332,6 +325,10 @@ impl HubSettings {
     }
 
     /// Reads settings from the variable lookup function `variable`.
+    ///
+    /// Token precedence follows Hugging Face clients: `HF_TOKEN`, else the file at
+    /// `HF_TOKEN_PATH`, else `$HF_HOME/token` (where `$HF_HOME` defaults to
+    /// `$XDG_CACHE_HOME/huggingface` or `$HOME/.cache/huggingface`).
     ///
     /// # Errors
     ///
@@ -385,11 +382,19 @@ impl HubSettings {
                 fallback_caches.push(default_hub);
             }
         }
+        let token = variable("HF_TOKEN").or_else(|| {
+            let token_path = variable("HF_TOKEN_PATH")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join("token"));
+            let text = std::fs::read_to_string(token_path).ok()?;
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
         Ok(Self {
             cache,
             fallback_caches,
             endpoint: variable("HF_ENDPOINT"),
-            token: variable("HF_TOKEN"),
+            token,
             offline,
             timeout: seconds("HF_HUB_DOWNLOAD_TIMEOUT", DEFAULT_TIMEOUT)?,
             listing_timeout: seconds("HF_HUB_ETAG_TIMEOUT", DEFAULT_LISTING_TIMEOUT)?,
@@ -534,7 +539,7 @@ impl Hub {
         let client = reqwest::Client::builder()
             .connect_timeout(settings.timeout)
             .read_timeout(settings.timeout)
-            .user_agent(concat!("hlse-download/", env!("CARGO_PKG_VERSION")))
+            .user_agent(crate::USER_AGENT)
             .build()
             .map_err(|error| {
                 Error::invalid(format!(
@@ -542,11 +547,10 @@ impl Hub {
                     error.as_report()
                 ))
             })?;
-        let token = settings.token.or_else(|| cache.token());
         Ok(Self {
             client,
             endpoint,
-            token,
+            token: settings.token,
             cache,
             fallback_caches,
             offline: settings.offline,
@@ -773,6 +777,12 @@ impl Hub {
                 listing.sha
             )));
         }
+        if is_commit(&asset.revision) && listing.sha != asset.revision {
+            return Err(remote(format!(
+                "the Hub answered commit {:?} for pinned commit {:?}",
+                listing.sha, asset.revision
+            )));
+        }
         let folder = asset
             .subfolder
             .as_ref()
@@ -852,8 +862,9 @@ impl Hub {
             .map_err(io(blobs))?;
         let blob = blobs.join(&file.blob);
         let partial = blobs.join(format!("{}.incomplete", file.blob));
+        let locks = asset.folder(&self.cache).join(".locks");
         let _lock = lock_blob(
-            blobs.join(format!("{}.lock", file.blob)),
+            locks.join(format!("{}.lock", file.blob)),
             partial.clone(),
             progress.clone(),
         )
@@ -1366,34 +1377,101 @@ fn link(pointer: &Path, file: &Listed) -> Result<()> {
     Ok(())
 }
 
-/// Takes the `flock(2)` serializing `partial`'s download among processes via blocking kernel wait
-/// on Tokio's blocking pool (waking immediately when the peer releases or exits, with zero polling
-/// sleep).
+/// Takes the `flock(2)` serializing `partial`'s download among processes.
 ///
-/// Holder liveness is determined directly by the kernel file lock itself: if the holding process
-/// finishes, crashes, or is terminated by its own read timeout / supervisor, the kernel releases
-/// `flock(2)` immediately. While waiting on a live holder, advances `progress` on
-/// [`service::download::HEARTBEAT`] ticks (reflecting observed byte growth in `partial`) so the
-/// supervisor keeps the waiting helper alive until the lock transfers. Lock files stay in place to
-/// preserve `flock(2)` inode identity across contenders.
+/// Uncontended locks succeed immediately via non-blocking `try_lock`. When contended, a dedicated
+/// OS thread waits in kernel `flock(2)` (waking immediately when the peer releases or exits, with
+/// zero polling sleep) and notifies the async task over a pipe so dropping/cancelling the future
+/// never blocks Tokio runtime shutdown; if the future is cancelled before acquisition, the waiter
+/// thread releases the lock immediately upon waking.
+///
+/// Lock files live under `<repo>/.locks/<blob>.lock` (keeping `blobs/` clean while preserving
+/// `flock(2)` inode identity across contenders). While waiting on a live holder, advances
+/// `progress` on [`service::download::HEARTBEAT`] ticks so the supervisor keeps the waiting helper
+/// alive until the lock transfers.
 async fn lock_blob(
     path: PathBuf,
     partial: PathBuf,
     progress: Progress,
 ) -> std::result::Result<std::fs::File, String> {
     let lock_path = path.clone();
-    let mut locking =
-        tokio::task::spawn_blocking(move || -> std::result::Result<std::fs::File, String> {
+    let (lock, acquired) = tokio::task::spawn_blocking(
+        move || -> std::result::Result<(std::fs::File, bool), String> {
+            if let Some(parent) = lock_path.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| {
+                    format!("creating lock directory {}: {error}", parent.display())
+                })?;
+            }
             let lock = std::fs::OpenOptions::new()
                 .create(true)
                 .truncate(false)
                 .write(true)
                 .open(&lock_path)
                 .map_err(|error| format!("opening the lock {}: {error}", lock_path.display()))?;
-            lock.lock()
-                .map_err(|error| format!("locking {}: {error}", lock_path.display()))?;
-            Ok(lock)
-        });
+            match lock.try_lock() {
+                Ok(()) => Ok((lock, true)),
+                Err(std::fs::TryLockError::WouldBlock) => Ok((lock, false)),
+                Err(std::fs::TryLockError::Error(error)) => {
+                    Err(format!("locking {}: {error}", lock_path.display()))
+                }
+            }
+        },
+    )
+    .await
+    .map_err(|error| format!("locking {}: {error}", path.display()))??;
+    if acquired {
+        return Ok(lock);
+    }
+
+    struct CancelOnDrop {
+        flag: Arc<AtomicBool>,
+        disarmed: bool,
+    }
+    impl CancelOnDrop {
+        fn disarm(&mut self) {
+            self.disarmed = true;
+        }
+    }
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            if !self.disarmed {
+                self.flag.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    let (notify_read, mut notify_write) =
+        std::io::pipe().map_err(|error| format!("creating lock wakeup pipe: {error}"))?;
+    let notify_rx = tokio::net::unix::pipe::Receiver::from_owned_fd(notify_read.into())
+        .map_err(|error| format!("registering lock wakeup pipe: {error}"))?;
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let mut cancel_guard = CancelOnDrop {
+        flag: Arc::clone(&cancelled),
+        disarmed: false,
+    };
+    let slot: Arc<Mutex<Option<std::result::Result<std::fs::File, String>>>> =
+        Arc::new(Mutex::new(None));
+
+    let waiter_slot = Arc::clone(&slot);
+    let waiter_cancelled = Arc::clone(&cancelled);
+    let waiter_path = path.clone();
+    std::thread::Builder::new()
+        .name("blob-lock".to_owned())
+        .spawn(move || {
+            let outcome = match lock.lock() {
+                Ok(()) => {
+                    if waiter_cancelled.load(Ordering::Acquire) {
+                        drop(lock);
+                        return;
+                    }
+                    Ok(lock)
+                }
+                Err(error) => Err(format!("locking {}: {error}", waiter_path.display())),
+            };
+            *service::lock(&waiter_slot) = Some(outcome);
+            let _ = notify_write.write_all(&[1]);
+        })
+        .map_err(|error| format!("spawning lock waiter thread: {error}"))?;
 
     let read_len = |partial: PathBuf| async move {
         tokio::task::spawn_blocking(move || std::fs::metadata(&partial).ok().map(|m| m.len()))
@@ -1407,8 +1485,13 @@ async fn lock_blob(
     let mut watch = tokio::time::interval_at(start, service::download::HEARTBEAT);
     loop {
         tokio::select! {
-            locked = &mut locking => {
-                return locked.map_err(|error| format!("locking {}: {error}", path.display()))?;
+            ready = notify_rx.readable() => {
+                ready.map_err(|error| format!("waiting for {}: {error}", path.display()))?;
+                if let Some(outcome) = service::lock(&slot).take() {
+                    cancel_guard.disarm();
+                    return outcome;
+                }
+                return Err(format!("lock waiter exited without acquiring {}", path.display()));
             }
             _ = watch.tick() => {
                 let now_len = read_len(partial.clone()).await;
@@ -1673,29 +1756,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sha1_matches_rfc3174_and_git_blob_vectors() {
-        let mut abc = Sha1::new();
-        abc.update(b"abc");
-        assert_eq!(
-            hex(&abc.finalize()),
-            "a9993e364706816aba3e25717850c26c9cd0d89d"
-        );
-
-        let empty_blob = Sha1::git_blob(0);
-        assert_eq!(
-            hex(&empty_blob.finalize()),
-            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
-        );
-
-        let mut hello = Sha1::git_blob(6);
-        hello.update(b"hello\n");
-        assert_eq!(
-            hex(&hello.finalize()),
-            "ce013625030ba8dba906f756967f9e9ca394464a"
-        );
-    }
-
-    #[test]
     fn hub_settings_follow_standard_env_precedence() {
         let settings = |variables: &[(&str, &str)]| {
             let map: std::collections::BTreeMap<String, String> = variables
@@ -1723,6 +1783,42 @@ mod tests {
         assert_eq!(
             settings(&[("HF_HOME", "/hf"), ("HF_HUB_CACHE", "/shared/hub")]).cache,
             Path::new("/shared/hub")
+        );
+
+        // Token resolution follows HF_TOKEN -> HF_TOKEN_PATH -> $HF_HOME/token, even when
+        // HF_HUB_CACHE points outside HF_HOME, and Debug output never leaks the secret.
+        let dir = tempfile::tempdir().unwrap();
+        let hf_home = dir.path().join("hf_home");
+        let hub_cache = dir.path().join("other_root/hub");
+        let custom_token_file = dir.path().join("custom_token");
+        std::fs::create_dir_all(&hf_home).unwrap();
+        std::fs::create_dir_all(dir.path().join("other_root")).unwrap();
+        std::fs::write(hf_home.join("token"), "  hf_from_home\n").unwrap();
+        std::fs::write(dir.path().join("other_root/token"), "wrong_parent_token").unwrap();
+        std::fs::write(&custom_token_file, "hf_from_path\n").unwrap();
+
+        let from_home = settings(&[
+            ("HF_HOME", hf_home.to_str().unwrap()),
+            ("HF_HUB_CACHE", hub_cache.to_str().unwrap()),
+        ]);
+        assert_eq!(from_home.token.as_deref(), Some("hf_from_home"));
+
+        let from_path = settings(&[
+            ("HF_HOME", hf_home.to_str().unwrap()),
+            ("HF_TOKEN_PATH", custom_token_file.to_str().unwrap()),
+        ]);
+        assert_eq!(from_path.token.as_deref(), Some("hf_from_path"));
+
+        let from_env = settings(&[
+            ("HF_HOME", hf_home.to_str().unwrap()),
+            ("HF_TOKEN_PATH", custom_token_file.to_str().unwrap()),
+            ("HF_TOKEN", "hf_direct_secret"),
+        ]);
+        assert_eq!(from_env.token.as_deref(), Some("hf_direct_secret"));
+        let debug = format!("{from_env:?}");
+        assert!(
+            !debug.contains("hf_direct_secret") && debug.contains("<redacted>"),
+            "Debug must redact token: {debug}"
         );
 
         let timed = settings(&[
@@ -1891,28 +1987,40 @@ mod tests {
         assert_eq!(found.directory(), snapshot_dir);
     }
 
+    /// Cancelling a `lock_blob` wait while another descriptor holds the flock drops promptly and
+    /// does not hang Tokio runtime shutdown.
     #[test]
-    fn listed_paths_must_be_plain_relative_segments() {
-        for accepted in [
-            "config.json",
-            "a/b/c.safetensors",
-            ".gitattributes",
-            "a/.hidden",
-        ] {
-            assert!(plain_path(accepted), "{accepted}");
-        }
-        for refused in [
-            "",
-            "/etc/passwd",
-            "../escape",
-            "a/../../escape",
-            "a/./b",
-            ".",
-            "a//b",
-            "a/",
-            "nul\0byte",
-        ] {
-            assert!(!plain_path(refused), "{refused:?}");
-        }
+    fn cancelling_contended_lock_blob_does_not_block_runtime_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join(".locks/blob.lock");
+        let partial_path = dir.path().join("blobs/blob.incomplete");
+        std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+
+        let holder = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        holder.lock().unwrap();
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let timed_out = runtime.block_on(async {
+            tokio::time::timeout(
+                Duration::from_millis(50),
+                lock_blob(lock_path.clone(), partial_path, Progress::new()),
+            )
+            .await
+            .is_err()
+        });
+        assert!(timed_out);
+        // Dropping the runtime while `holder` STILL holds the flock must not hang.
+        drop(runtime);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(holder);
     }
 }

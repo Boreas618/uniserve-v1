@@ -8,7 +8,13 @@
 #[cfg(feature = "ffmpeg")]
 use std::ffi::CStr;
 
-use crate::limits::{ChildLimits, elements_within};
+#[cfg(feature = "ffmpeg")]
+use crate::ffi::ShimBuffer;
+#[cfg(not(feature = "ffmpeg"))]
+use crate::limits::OUTPUT_BYTES;
+use crate::limits::elements_within;
+#[cfg(feature = "ffmpeg")]
+use crate::limits::{CallDeadline, ChildLimits};
 
 pub use crate::types::Rgb24Frames;
 
@@ -32,7 +38,7 @@ pub(crate) struct Encoder {
 
 /// Builds the video encoder specification (`libx264` at `preset=ultrafast:tune=zerolatency`,
 /// baseline CAVLC without B-frames under its own rate control) using the caller's slice thread
-/// budget (`ChildLimits::effective_threads`).
+/// budget (`ChildLimits::decoder_threads`).
 #[cfg(feature = "ffmpeg")]
 pub(crate) fn video_encoder(threads: usize) -> Encoder {
     Encoder {
@@ -71,30 +77,17 @@ fn encoder_spec(encoder: &Encoder) -> crate::ffi::EncoderSpec {
 /// Verifies that the FFmpeg runtime provides both encoders under `limits`.
 #[cfg(feature = "ffmpeg")]
 pub(crate) fn require_codecs_with_limits(limits: &ChildLimits) -> crate::Result<()> {
-    let video = video_encoder(limits.effective_threads());
+    let video = video_encoder(limits.decoder_threads.get());
     crate::ffi::require_codecs(encoder_spec(&video), encoder_spec(&AUDIO_ENCODER))
 }
 
-/// Encodes one media unit into a self-contained MP4 starting at a keyframe.
-///
-/// Frame timestamps start at zero in every unit; the container assembly shifts
-/// them onto the request's timeline ([`crate::mux::Mp4Muxer::append`]).
-///
-/// # Errors
-///
-/// [`crate::Error::Invalid`] when the frames hold no frame, are not exactly
-/// `height * width * 3` bytes per frame, exceed [`crate::limits::OUTPUT_BYTES`],
-/// or the frame rate is not positive; [`crate::Error::Codec`] when the encoder
-/// or muxer fails.
-pub fn encode_video_unit(frames: Rgb24Frames<'_>, frame_rate: u32) -> crate::Result<Vec<u8>> {
-    encode_video_unit_with_limits(frames, frame_rate, &ChildLimits::for_host())
-}
-
-pub(crate) fn encode_video_unit_with_limits(
+/// Validates RGB24 video unit extents and frame rate against `max_bytes`, returning the frame
+/// count.
+fn validate_video_unit(
     frames: Rgb24Frames<'_>,
     frame_rate: u32,
-    limits: &ChildLimits,
-) -> crate::Result<Vec<u8>> {
+    max_bytes: usize,
+) -> crate::Result<u32> {
     let Some(frame_bytes) = frames.checked_frame_bytes() else {
         return Err(crate::Error::invalid(
             "video capture has invalid RGB24 dimensions",
@@ -117,7 +110,7 @@ pub(crate) fn encode_video_unit_with_limits(
     let expected = elements_within::<u8>(
         "a video capture",
         &[count, frames.height as usize, frames.width as usize, 3],
-        limits.output_bytes,
+        max_bytes,
     )?;
     if frames.pixels.len() != expected || frame_bytes == 0 {
         return Err(crate::Error::invalid(
@@ -129,27 +122,75 @@ pub(crate) fn encode_video_unit_with_limits(
             "video frame rate must be a positive integer",
         ));
     }
+    Ok(count as u32)
+}
+
+/// Encodes one media unit into a self-contained MP4 starting at a keyframe.
+///
+/// Frame timestamps start at zero in every unit; the container assembly shifts
+/// them onto the request's timeline ([`crate::mux::Mp4Muxer::append`]).
+///
+/// # Errors
+///
+/// [`crate::Error::Invalid`] when the frames hold no frame, are not exactly
+/// `height * width * 3` bytes per frame, exceed [`crate::limits::OUTPUT_BYTES`],
+/// or the frame rate is not positive; [`crate::Error::Codec`] when the encoder
+/// or muxer fails.
+pub fn encode_video_unit(frames: Rgb24Frames<'_>, frame_rate: u32) -> crate::Result<Vec<u8>> {
     #[cfg(feature = "ffmpeg")]
     {
-        let count = count as u32;
-        let encoder = video_encoder(limits.effective_threads());
-        crate::ffi::encode_video_unit(
-            encoder_spec(&encoder),
-            frames.pixels,
-            count,
-            frames.height,
-            frames.width,
-            frame_rate,
-            limits,
-        )
+        let limits = ChildLimits::for_host();
+        let deadline = CallDeadline::after(limits.call_deadline);
+        encode_video_unit_shim(frames, frame_rate, &limits, deadline).map(ShimBuffer::into_vec)
     }
     #[cfg(not(feature = "ffmpeg"))]
     {
         use proto::media::ArtifactMedia as _;
-        let _ = limits;
+        validate_video_unit(frames, frame_rate, OUTPUT_BYTES)?;
         let mapped = crate::subprocess::shared_client().encode_video_unit(frames, frame_rate)?;
         Ok(mapped.bytes().to_vec())
     }
+}
+
+#[cfg(feature = "ffmpeg")]
+pub(crate) fn encode_video_unit_shim(
+    frames: Rgb24Frames<'_>,
+    frame_rate: u32,
+    limits: &ChildLimits,
+    deadline: CallDeadline,
+) -> crate::Result<ShimBuffer<u8>> {
+    let count = validate_video_unit(frames, frame_rate, limits.output_bytes)?;
+    let encoder = video_encoder(limits.decoder_threads.get());
+    crate::ffi::encode_video_unit(
+        encoder_spec(&encoder),
+        frames,
+        count,
+        frame_rate,
+        limits,
+        deadline,
+    )
+}
+
+/// Validates stereo PCM track arguments against `max_bytes`, returning the total `i16` element
+/// count (`samples * PCM_CHANNELS`).
+fn validate_audio_track(
+    pcm: &[i16],
+    samples: usize,
+    rate: u32,
+    max_bytes: usize,
+) -> crate::Result<usize> {
+    let channels = PCM_CHANNELS as usize;
+    if !pcm.len().is_multiple_of(channels) {
+        return Err(crate::Error::invalid(
+            "audio capture has invalid stereo dimensions",
+        ));
+    }
+    if samples < 1 || rate < 1 || samples > i32::MAX as usize || rate > i32::MAX as u32 {
+        return Err(crate::Error::invalid(
+            "audio track length and rate must be positive",
+        ));
+    }
+    elements_within::<i16>("an audio track", &[samples, channels], max_bytes)
 }
 
 /// Encodes interleaved stereo int16 PCM as a self-contained AAC MP4.
@@ -164,60 +205,55 @@ pub(crate) fn encode_video_unit_with_limits(
 /// `samples` or `rate` are not positive, or the track exceeds [`crate::limits::OUTPUT_BYTES`];
 /// [`crate::Error::Codec`] when the encoder or muxer fails.
 pub fn encode_audio_track(pcm: &[i16], samples: usize, rate: u32) -> crate::Result<Vec<u8>> {
-    encode_audio_track_with_limits(pcm, samples, rate, &ChildLimits::for_host())
-}
-
-pub(crate) fn encode_audio_track_with_limits(
-    pcm: &[i16],
-    samples: usize,
-    rate: u32,
-    limits: &ChildLimits,
-) -> crate::Result<Vec<u8>> {
-    let channels = PCM_CHANNELS as usize;
-    if !pcm.len().is_multiple_of(channels) {
-        return Err(crate::Error::invalid(
-            "audio capture has invalid stereo dimensions",
-        ));
-    }
-    if samples < 1 || rate < 1 || samples > i32::MAX as usize || rate > i32::MAX as u32 {
-        return Err(crate::Error::invalid(
-            "audio track length and rate must be positive",
-        ));
-    }
-    let total_elements =
-        elements_within::<i16>("an audio track", &[samples, channels], limits.output_bytes)?;
     #[cfg(feature = "ffmpeg")]
     {
-        // The soundtrack is the video's duration: samples past the captured track
-        // are silence, and captured samples past that duration are dropped.
-        let available = pcm.len() / channels;
-        if available >= samples {
-            crate::ffi::encode_audio_track(
-                encoder_spec(&AUDIO_ENCODER),
-                &pcm[..total_elements],
-                samples as u32,
-                rate,
-                limits,
-            )
-        } else {
-            let mut padded = Vec::with_capacity(total_elements);
-            padded.extend_from_slice(pcm);
-            padded.resize(total_elements, 0);
-            crate::ffi::encode_audio_track(
-                encoder_spec(&AUDIO_ENCODER),
-                &padded,
-                samples as u32,
-                rate,
-                limits,
-            )
-        }
+        let limits = ChildLimits::for_host();
+        let deadline = CallDeadline::after(limits.call_deadline);
+        encode_audio_track_shim(pcm, samples, rate, &limits, deadline).map(ShimBuffer::into_vec)
     }
     #[cfg(not(feature = "ffmpeg"))]
     {
         use proto::media::ArtifactMedia as _;
-        let _ = (total_elements, limits);
+        validate_audio_track(pcm, samples, rate, OUTPUT_BYTES)?;
         let mapped = crate::subprocess::shared_client().encode_audio_track(pcm, samples, rate)?;
         Ok(mapped.bytes().to_vec())
+    }
+}
+
+#[cfg(feature = "ffmpeg")]
+pub(crate) fn encode_audio_track_shim(
+    pcm: &[i16],
+    samples: usize,
+    rate: u32,
+    limits: &ChildLimits,
+    deadline: CallDeadline,
+) -> crate::Result<ShimBuffer<u8>> {
+    let total_elements = validate_audio_track(pcm, samples, rate, limits.output_bytes)?;
+    let channels = PCM_CHANNELS as usize;
+    // The soundtrack is the video's duration: samples past the captured track
+    // are silence, and captured samples past that duration are dropped.
+    let available = pcm.len() / channels;
+    if available >= samples {
+        crate::ffi::encode_audio_track(
+            encoder_spec(&AUDIO_ENCODER),
+            &pcm[..total_elements],
+            samples as u32,
+            rate,
+            limits,
+            deadline,
+        )
+    } else {
+        let mut padded = Vec::with_capacity(total_elements);
+        padded.extend_from_slice(pcm);
+        padded.resize(total_elements, 0);
+        crate::ffi::encode_audio_track(
+            encoder_spec(&AUDIO_ENCODER),
+            &padded,
+            samples as u32,
+            rate,
+            limits,
+            deadline,
+        )
     }
 }
 
