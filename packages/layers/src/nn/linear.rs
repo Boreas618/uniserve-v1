@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use hlse::Result;
-use hlse::checkpoint::{Selection, Weights};
+use hlse::checkpoint::{AxisRuns, Weights};
 use hlse::kernel::call;
 use hlse::mesh::{Axis, Parallel, Split};
 use hlse::tensor::{DType, Tensor};
@@ -176,7 +176,7 @@ impl Linear {
             }
             // Each part selects its runs along dimension 0, the rows.
             let selections: Vec<_> = dense.iter().map(|&(_, runs)| [(0, runs)]).collect();
-            let selected: Vec<(Weights<'_>, Selection<'_>)> = dense
+            let selected: Vec<(Weights<'_>, AxisRuns<'_>)> = dense
                 .iter()
                 .zip(&selections)
                 .map(|((weights, _), selection)| (weights.clone(), &selection[..]))

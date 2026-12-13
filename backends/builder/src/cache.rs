@@ -16,7 +16,7 @@
 //!
 //! A reader takes a module by its content, never by its name: a directory of the writable root
 //! is a module only if its seal verifies under the root's key, and one of a read-only root only
-//! if its files are the ones its seal lists ([`Trust::Content`]: such a root is sealed by the
+//! if its files are the ones its seal lists ([`ArtifactVerification::Content`]: such a root is sealed by the
 //! host that compiled it and trusted by the configuration that names it). A directory that does
 //! not verify is no module; the next job of its key replaces it.
 //!
@@ -37,7 +37,7 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use crate::key::{Key, Toolchains};
-use crate::seal::{self, MacKey, Trust};
+use crate::seal::{self, ArtifactVerification, MacKey};
 use crate::{Error, Result};
 
 /// The record that makes a module directory a committed module.
@@ -70,7 +70,7 @@ const STALE_STAGED_AGE: Duration = Duration::from_secs(60 * 60);
 
 /// What a committed module's record states: what built it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Record {
+pub struct BuildRecord {
     /// The source's kind and name.
     pub source: String,
     /// The constants it was compiled with, as the compile request stated them.
@@ -139,8 +139,11 @@ impl Cache {
     pub fn find(&self, key: &Key) -> Option<PathBuf> {
         self.read_only
             .iter()
-            .map(|root| (root, Trust::Content))
-            .chain(std::iter::once((&self.writable, Trust::Key(&self.key))))
+            .map(|root| (root, ArtifactVerification::Content))
+            .chain(std::iter::once((
+                &self.writable,
+                ArtifactVerification::Key(&self.key),
+            )))
             .map(|(root, trust)| (root.join(key.as_str()), trust))
             .find(|(directory, trust)| {
                 directory.join(COMMITTED).is_file()
@@ -163,7 +166,7 @@ impl Cache {
             .and_then(|name| name.to_str())
             .unwrap_or_default();
         let key = Key::parse(name)?;
-        seal::verify_tree(directory, &context(&key), Trust::Content)?;
+        seal::verify_tree(directory, &context(&key), ArtifactVerification::Content)?;
         Ok(())
     }
 
@@ -356,7 +359,7 @@ impl Cache {
     /// [`Error::Altered`] when `staged` holds anything but regular files and directories (a named
     /// pipe, a socket, a device, a symbolic link, a hard link); [`Error::Io`] when a file cannot
     /// be written, synced or renamed.
-    pub fn publish(&self, key: &Key, staged: &Path, record: &Record) -> Result<PathBuf> {
+    pub fn publish(&self, key: &Key, staged: &Path, record: &BuildRecord) -> Result<PathBuf> {
         let place = self.writable.join(key.as_str());
 
         #[expect(
@@ -370,7 +373,8 @@ impl Cache {
         sync_tree(staged)?;
 
         if place.join(COMMITTED).is_file()
-            && seal::verify_tree(&place, &context(key), Trust::Key(&self.key)).is_ok()
+            && seal::verify_tree(&place, &context(key), ArtifactVerification::Key(&self.key))
+                .is_ok()
         {
             seal::remove_tree(staged).map_err(|error| Error::io(staged, error))?;
             return Ok(place);
@@ -396,7 +400,8 @@ impl Cache {
             // Another host on shared NFS without cross-host flock may have published a valid
             // module for the same key first: verify and keep the winner idempotently.
             if place.join(COMMITTED).is_file()
-                && seal::verify_tree(&place, &context(key), Trust::Key(&self.key)).is_ok()
+                && seal::verify_tree(&place, &context(key), ArtifactVerification::Key(&self.key))
+                    .is_ok()
             {
                 let _ = seal::remove_tree(staged);
                 return Ok(place);
@@ -486,8 +491,8 @@ fn sync_tree(directory: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
-    fn record() -> Record {
-        Record {
+    fn record() -> BuildRecord {
+        BuildRecord {
             source: "triton norm.kernel".to_owned(),
             constants: serde_json::json!({"BLOCK": 128}),
             target: "sm_100a".to_owned(),

@@ -33,7 +33,7 @@
 
 use std::ops::Range;
 
-use hlse::checkpoint::Selection;
+use hlse::checkpoint::AxisRuns;
 use hlse::compute::{self, Arg, File, Grid, Source, Value, collective};
 use layers::nn::{ChosenRoutes, RmsNorm, SparseMoeConfig};
 use layers::prelude::*;
@@ -186,7 +186,7 @@ impl FoldedProjection {
             parts.push((shared_gate_proj.at("weight"), [(0, slice)]));
             parts.push((shared_up_proj.at("weight"), [(0, slice)]));
         }
-        let selected: Vec<(Weights<'_>, Selection<'_>)> =
+        let selected: Vec<(Weights<'_>, AxisRuns<'_>)> =
             parts.iter().map(|(w, sel)| (w.clone(), &sel[..])).collect();
         let w_lin = Weights::concat(&[RLIN_ROWS, HIDDEN], &selected)?;
 

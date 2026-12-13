@@ -8,7 +8,7 @@
 
 use std::ops::Range;
 
-use hlse::checkpoint::{Layout, Selection, Weights};
+use hlse::checkpoint::{AxisRuns, Layout, Weights};
 use hlse::kernel::call;
 use hlse::mesh::Parallel;
 use hlse::tensor::{DType, Tensor};
@@ -98,7 +98,7 @@ impl ProjectionShard {
     /// The share's entries of the tensor at `position`, of `columns` columns a row in this
     /// share's units, in `layout`.
     fn read(&self, position: Weights<'_>, layout: Layout) -> Result<Tensor> {
-        let selection: Selection<'_> = &self.selection();
+        let selection: AxisRuns<'_> = &self.selection();
         position
             .layout(layout)
             .select(&[self.row_count(), self.columns.len()], selection)

@@ -1,6 +1,6 @@
 //! The renderer's behavior over the messages of a conversation.
 
-use hlse::processor::Refusal;
+use hlse::processor::RenderError;
 
 use crate::conversation::{Function, GenerationPromptMode, Message, Render, Tool};
 use expect_test::expect;
@@ -10,7 +10,7 @@ use super::metadata::{NamedSpecialToken, SpecialTokens};
 use super::{CHATML_TEMPLATE, ContentFormat, HfChatRenderer};
 use crate::testing::chat;
 
-type Result<T> = std::result::Result<T, Refusal>;
+type Result<T> = std::result::Result<T, RenderError>;
 
 fn sample_request(messages: Vec<Message>) -> Render {
     chat::request(messages)
@@ -36,7 +36,7 @@ fn render_as(
     mode: GenerationPromptMode,
 ) -> Result<String> {
     HfChatRenderer::new(template.map(str::to_owned), Map::new(), None)
-        .map_err(|error| Refusal::new(error.to_string()))?
+        .map_err(|error| RenderError::new(error.to_string()))?
         .render(request, mode)
 }
 
@@ -46,7 +46,7 @@ fn render_mm(
     content_format: Option<ContentFormat>,
 ) -> Result<String> {
     HfChatRenderer::new(Some(template.to_string()), Map::new(), content_format)
-        .map_err(|error| Refusal::new(error.to_string()))?
+        .map_err(|error| RenderError::new(error.to_string()))?
         .with_image_markup(Some("<image>".to_owned()))
         .render(request, GenerationPromptMode::StartNewAssistant)
 }

@@ -3,7 +3,7 @@
 
 use chat::{Chat, Formats, ToolCallFormat};
 use hlse::checkpoint::Checkpoint;
-use hlse::processor::{Completion, Messages, Processor, Prompt, Refusal};
+use hlse::processor::{Completion, Messages, Processor, Prompt, RenderError};
 
 /// What Qwen3 writes; its prompts take no images.
 const FORMATS: Formats = Formats {
@@ -20,7 +20,7 @@ impl Processor for Qwen3Processor {
         Chat::open(checkpoint, FORMATS).map(Self)
     }
 
-    fn render(&self, messages: &Messages) -> Result<Prompt, Refusal> {
+    fn render(&self, messages: &Messages) -> Result<Prompt, RenderError> {
         self.0.render(messages)
     }
 

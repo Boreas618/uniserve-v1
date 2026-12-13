@@ -13,7 +13,7 @@
 
 use std::cell::RefCell;
 
-use hlse::checkpoint::Selection;
+use hlse::checkpoint::AxisRuns;
 use hlse::compute::Started;
 use layers::nn::RmsNorm;
 use layers::ops::{Gemm, GemmArgs, InvFreq, InvFreqArgs};
@@ -329,7 +329,7 @@ impl Attention {
             (true, Some(source)) => {
                 let compressor = weights.at("compressor");
                 let indexer = weights.at("indexer");
-                let whole: Selection<'_> = &[];
+                let whole: AxisRuns<'_> = &[];
                 let mut joined = vec![(compressor.at("wkv").at("weight"), whole)];
                 let proj_rows = if source.ratio > 1 {
                     joined.push((compressor.at("wgate").at("weight"), whole));
@@ -386,7 +386,7 @@ impl Attention {
             false => None,
         };
 
-        let whole: Selection<'_> = &[];
+        let whole: AxisRuns<'_> = &[];
         let wq_kv_weight = Weights::concat(
             &[q_lora_rank + dim, hidden],
             &[

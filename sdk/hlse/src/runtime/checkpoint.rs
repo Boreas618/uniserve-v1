@@ -137,7 +137,7 @@ pub fn lend_checkpoint<R>(handle: u32, body: impl FnOnce(&Checkpoint) -> R) -> R
 
 /// Which entries of a stored tensor a read takes: along each axis it lists, the runs of that
 /// axis in their order, every other axis whole.
-pub type Selection<'a> = &'a [(usize, &'a [Range<usize>])];
+pub type AxisRuns<'a> = &'a [(usize, &'a [Range<usize>])];
 
 impl std::fmt::Display for Layout {
     /// The layout's stable name, which retained storage keeps a weight's bytes under: the
@@ -389,7 +389,7 @@ impl<'checkpoint> Weights<'checkpoint> {
     }
 
     /// Loads a selection of this tensor of resulting shape `shape` through the [`Load`] operator.
-    pub fn select(&self, shape: &[usize], selection: Selection<'_>) -> Result<Tensor> {
+    pub fn select(&self, shape: &[usize], selection: AxisRuns<'_>) -> Result<Tensor> {
         let selected = Self {
             selection: Some(vec![self.part(selection)]),
             ..self.clone()
@@ -402,7 +402,7 @@ impl<'checkpoint> Weights<'checkpoint> {
     /// An empty `shape` views it in the parts' own extents as the checkpoint stores them: the
     /// first axes of their selections summed, every later axis the parts' common one. A model
     /// whose configuration does not state a stored table's rows reads it so.
-    pub fn concat(shape: &[usize], parts: &[(Weights<'_>, Selection<'_>)]) -> Result<Tensor> {
+    pub fn concat(shape: &[usize], parts: &[(Weights<'_>, AxisRuns<'_>)]) -> Result<Tensor> {
         let Some((first, _)) = parts.first() else {
             return Err(Error::new("a concatenation of no tensors"));
         };
@@ -418,7 +418,7 @@ impl<'checkpoint> Weights<'checkpoint> {
     }
 
     /// The part descriptor for `selection`.
-    fn part(&self, selection: Selection<'_>) -> crate::abi::Part {
+    fn part(&self, selection: AxisRuns<'_>) -> crate::abi::Part {
         let selection = selection
             .iter()
             .map(|(axis, runs)| {

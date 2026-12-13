@@ -17,7 +17,7 @@
 //! lands on the same side.
 
 use hlse::checkpoint::Checkpoint;
-use hlse::processor::{Input, Refusal};
+use hlse::processor::{Input, RenderError};
 use hlse::{Error, Result as SdkResult};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -415,9 +415,9 @@ impl ImageRules {
     ///
     /// An image the base cannot probe, or one of an aspect beyond 200:1, refused as the
     /// request's `messages`.
-    pub fn size(&self, inputs: &mut [Input]) -> Result<(), Refusal> {
+    pub fn size(&self, inputs: &mut [Input]) -> Result<(), RenderError> {
         for input in inputs {
-            let refused = |message: String| Refusal::of("messages", message);
+            let refused = |message: String| RenderError::of("messages", message);
             let probed = hlse::media::probe("image", &input.bytes)
                 .map_err(|error| refused(format!("an image cannot be read: {error}")))?;
             let (width, height) = probed_size(&probed).map_err(refused)?;

@@ -10,7 +10,8 @@
 
 use hlse::checkpoint::Checkpoint;
 use hlse::processor::{
-    Completion, Decoded, Messages, Muxing, Processor, Prompt as SdkPrompt, Refusal, Served, Video,
+    Completion, Decoded, Messages, Muxing, Processor, ProcessorLimits, Prompt as SdkPrompt,
+    RenderError, Video,
 };
 use hlse::request::{
     AudioDecode, Capacity, Condition as RecordCondition, Decode, Media, Role, Span, Vision as Seen,
@@ -439,7 +440,7 @@ impl H3Processor {
     ///
     /// When the deployment states no condition capacity, a request may take the rows of two
     /// keyframes at the largest resolution it serves: every `fl2va` request fits.
-    fn deployed(&self, served: &Served) -> Result<Self, InputError> {
+    fn deployed(&self, served: &ProcessorLimits) -> Result<Self, InputError> {
         let mut deployed = self.clone();
         let options: Map<String, Value> = match served.options.is_empty() {
             true => Map::new(),
@@ -518,14 +519,14 @@ impl H3Processor {
     /// that holds the prompt (the prompt's own length when it states none), the smallest
     /// condition-row rung that holds its conditions ([`ConditionPacking::rung`]), the
     /// deployment's condition capacity and the frames of its longest output.
-    fn record(&self, input: VideoInput, served: &Served) -> Media {
+    fn record(&self, input: VideoInput, served: &ProcessorLimits) -> Media {
         let rung = self.denoiser.condition_packing.rung(input.condition_rows);
         self.record_in(input, served, rung)
     }
 
     /// The record of a lowered request computed in the condition-row rung `rung`, which holds its
     /// conditions ([`Self::record`]).
-    fn record_in(&self, input: VideoInput, served: &Served, rung: u32) -> Media {
+    fn record_in(&self, input: VideoInput, served: &ProcessorLimits, rung: u32) -> Media {
         let prompt = u32::try_from(input.prompt_token_ids.len()).unwrap_or(u32::MAX);
         let text_rows = served
             .text_capacities
@@ -739,13 +740,13 @@ fn media_facts(facts: &Value) -> Result<MediaMetadata, String> {
 }
 
 /// The refusal a client reads of a request the rules refuse.
-fn refusal(error: InputError) -> Refusal {
+fn refusal(error: InputError) -> RenderError {
     match error {
-        InputError::Invalid { param, message } => Refusal::of(param, message),
+        InputError::Invalid { param, message } => RenderError::of(param, message),
         InputError::Capacity { ref param, .. } | InputError::PromptCapacity { ref param, .. } => {
-            Refusal::of(param.clone(), error.to_string())
+            RenderError::of(param.clone(), error.to_string())
         }
-        InputError::Internal(message) => Refusal::new(message),
+        InputError::Internal(message) => RenderError::new(message),
     }
 }
 
@@ -1190,7 +1191,7 @@ impl H3Processor {
     /// rung ([`ConditionPacking::rungs`]) the conditioned ones the rung holds as its capacity,
     /// recorded in that rung, so the profile compiles and captures every rung a request can be
     /// computed in.
-    fn dummy_records(&self, vocabulary: &dyn Vocabulary, served: &Served) -> Vec<Media> {
+    fn dummy_records(&self, vocabulary: &dyn Vocabulary, served: &ProcessorLimits) -> Vec<Media> {
         let mut records: Vec<Media> = self
             .dummy_inputs(vocabulary)
             .into_iter()
@@ -1313,8 +1314,8 @@ impl Processor for H3Processor {
 
     /// MiniMax-H3 generates video from a video request ([`Processor::process`]); it renders no
     /// conversation.
-    fn render(&self, _messages: &Messages) -> std::result::Result<SdkPrompt, Refusal> {
-        Err(Refusal::new(
+    fn render(&self, _messages: &Messages) -> std::result::Result<SdkPrompt, RenderError> {
+        Err(RenderError::new(
             "MiniMax-H3 generates video: its requests are video requests, not conversations",
         ))
     }
@@ -1330,7 +1331,11 @@ impl Processor for H3Processor {
     /// prepared ([`H3Processor::process_with`]); and the conditioner's prompt is tokenized
     /// through the checkpoint's vocabulary. The record states each condition's decoding and
     /// vision input and the capacities the deployment computes the request in.
-    fn process(&self, video: &Video, served: &Served) -> std::result::Result<Media, Refusal> {
+    fn process(
+        &self,
+        video: &Video,
+        served: &ProcessorLimits,
+    ) -> std::result::Result<Media, RenderError> {
         let deployed = self.deployed(served).map_err(refusal)?;
         let spec = spec_of(video);
         deployed.check(&spec).map_err(refusal)?;
@@ -1350,7 +1355,7 @@ impl Processor for H3Processor {
 
     /// The largest requests of each task the deployment `served` serves, at each of its sizes,
     /// lowered as [`Processor::process`] lowers a request ([`H3Processor::dummy_inputs`]).
-    fn dummy_requests(&self, served: &Served) -> SdkResult<Vec<Media>> {
+    fn dummy_requests(&self, served: &ProcessorLimits) -> SdkResult<Vec<Media>> {
         let deployed = self
             .deployed(served)
             .map_err(|error| SdkError::new(error.to_string()))?;
@@ -1359,7 +1364,7 @@ impl Processor for H3Processor {
 
     /// What the deployment `served` generates: the capabilities of the processor bound to it
     /// ([`H3Processor::capabilities_value`]).
-    fn capabilities(&self, served: &Served) -> SdkResult<Vec<u8>> {
+    fn capabilities(&self, served: &ProcessorLimits) -> SdkResult<Vec<u8>> {
         let deployed = self
             .deployed(served)
             .map_err(|error| SdkError::new(error.to_string()))?;
