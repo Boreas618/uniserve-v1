@@ -1,7 +1,7 @@
 //! DeepSeek-V4.1's attention (`Attention`, `Compressor` and two-level sparse `Indexer`) over
 //! the 16-plane compact MXFP8/NVFP4 paged context layout.
 //!
-//! Layout (`PLANES = 16`, `PLANE_WIDTH = 1216` BF16 = `2,432 B` per plane):
+//! PlaneMap (`PLANES = 16`, `PLANE_WIDTH = 1216` BF16 = `2,432 B` per plane):
 //! - Planes `0..10`: 40 layers' packed MXFP8 sliding-window keys (4 layers/plane, `272` BF16
 //!   = `544 B` each: `512` E4M3 codes + `16` UE8M0 scales + `16 B` pad).
 //! - Planes `10..16`:
@@ -22,25 +22,26 @@ use layers::prelude::*;
 use crate::config::{AttentionConfig, Config, RopeConfig};
 use crate::hyper::{NormQuant, Partial};
 use crate::kernels::indexer::{
-    IndexScoreCandidatesSharded, IndexScoreCandidatesShardedArgs, IndexScoreFullBlkmaxSharded,
-    IndexScoreFullBlkmaxShardedArgs, ReindexSelectArgs, SelectCandidateBlocksBlkmaxSharded,
-    SelectCandidateBlocksBlkmaxShardedArgs, SelectTopkCandidatesSharded,
-    SelectTopkCandidatesShardedArgs, SelectTopkFullBlkmaxSharded, SelectTopkFullBlkmaxShardedArgs,
-    SliceSwizzledScales, SliceSwizzledScalesArgs, start_reindex_select,
+    IndexScoreCandidatesSharded, IndexScoreCandidatesShardedArgs, IndexScoreFullBlockMaxSharded,
+    IndexScoreFullBlockMaxShardedArgs, ReindexSelectArgs, SelectCandidateBlocksBlockMaxSharded,
+    SelectCandidateBlocksBlockMaxShardedArgs, SelectTopkCandidatesSharded,
+    SelectTopkCandidatesShardedArgs, SelectTopkFullBlockMaxSharded,
+    SelectTopkFullBlockMaxShardedArgs, SliceSwizzledScales, SliceSwizzledScalesArgs,
+    start_reindex_select,
 };
 use crate::kernels::{
     AttendRopeInvQuant, AttendRopeInvQuantDedup, AttendRopeInvQuantDedupArgs, AttentionQuant,
-    AttentionQuantArgs, AttnOverlapCompressArgs, AttnOverlapSelectCandidateBlocksBlkmaxArgs,
-    AttnOverlapSelectTopkCandidatesArgs, AttnOverlapSelectTopkFullBlkmaxArgs,
-    AttnOverlapWeightsProj, AttnOverlapWeightsProjArgs, Compress, CompressArgs, DedupSelectionG4,
-    DedupSelectionG4Args, IndexScoreCandidates, IndexScoreCandidatesArgs, IndexScoreFull,
-    IndexScoreFullArgs, IndexScoreFullBlkmax, IndexScoreFullBlkmaxArgs, Place, REINDEX_MAX_ROWS,
-    RopeHeads, RopeHeadsArgs, RopeHeadsIndex, RopeHeadsIndexArgs, Rotation, SelectCandidateBlocks,
-    SelectCandidateBlocksArgs, SelectCandidateBlocksBlkmax, SelectCandidateBlocksBlkmaxArgs,
+    AttentionQuantArgs, AttnOverlapCompressArgs, AttnOverlapSelectCandidateBlocksBlockMaxArgs,
+    AttnOverlapSelectTopkCandidatesArgs, AttnOverlapSelectTopkFullBlockMaxArgs,
+    AttnOverlapWeightsProj, AttnOverlapWeightsProjArgs, Compress, CompressArgs,
+    IndexScoreCandidates, IndexScoreCandidatesArgs, IndexScoreFull, IndexScoreFullArgs,
+    IndexScoreFullBlockMax, IndexScoreFullBlockMaxArgs, Place, REINDEX_MAX_ROWS, RopeHeads,
+    RopeHeadsArgs, RopeHeadsIndex, RopeHeadsIndexArgs, Rotation, SelectCandidateBlocks,
+    SelectCandidateBlocksArgs, SelectCandidateBlocksBlockMax, SelectCandidateBlocksBlockMaxArgs,
     SelectTopkAndBlocks, SelectTopkAndBlocksArgs, SelectTopkCandidates, SelectTopkCandidatesArgs,
-    SelectTopkFull, SelectTopkFullArgs, SelectTopkFullBlkmax, SelectTopkFullBlkmaxArgs, SourceRows,
-    SplitQKvNormCommit, SplitQKvNormCommitArgs, is_sm10x, start_compress,
-    start_select_candidate_blocks_blkmax, start_select_topk_candidates,
+    SelectTopkFull, SelectTopkFullArgs, SelectTopkFullBlockMax, SelectTopkFullBlockMaxArgs,
+    SelectionUnion, SelectionUnionArgs, SourceRows, SplitQKvNormCommit, SplitQKvNormCommitArgs,
+    is_sm10x, start_compress, start_select_candidate_blocks_blkmax, start_select_topk_candidates,
     start_select_topk_full_blkmax, start_weights_proj,
 };
 use crate::linear::BlockScaled;
@@ -87,13 +88,13 @@ pub struct LayerRows {
     pub win_off: usize,
     /// Positions one compressed entry pools (`0` for pure sliding-window layers).
     pub ratio: usize,
-    /// Index into [`Layout::sources`].
+    /// Index into [`PlaneMap::sources`].
     pub source: Option<usize>,
 }
 
 /// The 16-plane compact context layout for all 40 backbone layers and 4 KV sources.
 #[derive(Clone, Debug)]
-pub struct Layout {
+pub struct PlaneMap {
     pub layers: Vec<LayerRows>,
     pub sources: Vec<SourceRows>,
     pub window: usize,
@@ -101,7 +102,7 @@ pub struct Layout {
     pub plane_width: usize,
 }
 
-impl Layout {
+impl PlaneMap {
     /// Builds the 16-plane compact layout for `attention` across `num_hidden_layers` layers and
     /// `positions` maximum sequence positions.
     pub fn new(
@@ -293,7 +294,7 @@ impl Attention {
         weights: Weights<'_>,
         mesh: &DeviceMesh,
         layer: usize,
-        layout: &Layout,
+        layout: &PlaneMap,
     ) -> Result<Self> {
         let attn = &config.attention;
         let idx = &config.indexer;
@@ -638,7 +639,7 @@ impl Attention {
                 let page_size = batch.planes.borrow()[self.rows.win_plane].shape()[1];
                 let mut meta = Tensor::temporary(&[num_groups, 16], DType::I32);
                 let mut upack = Tensor::temporary(&[num_groups, 2048], DType::U32);
-                call::<DedupSelectionG4>(DedupSelectionG4Args {
+                call::<SelectionUnion>(SelectionUnionArgs {
                     list: &sel,
                     place: batch.place(),
                     window: self.window,
@@ -768,7 +769,7 @@ impl Attention {
 
 fn split_compress_planes(planes: &mut [Tensor], s: SourceRows) -> (&mut Tensor, &Tensor, &Tensor) {
     // `src_plane`, `pool_kv_plane`, and `pool_sc_plane` are guaranteed pairwise distinct by
-    // `Layout::new`, so split the slice safely into disjoint borrows.
+    // `PlaneMap::new`, so split the slice safely into disjoint borrows.
     if s.src_plane > s.pool_sc_plane {
         let (lo, hi) = planes.split_at_mut(s.src_plane);
         (&mut hi[0], &lo[s.pool_kv_plane], &lo[s.pool_sc_plane])
@@ -1245,8 +1246,8 @@ impl Indexer {
         };
 
         // Fast single-chunk block-max path (100% of decode/verify BS=1..64 at 128K): overlap
-        // non-TMEM `SelectTopkFullBlkmax`, started beside the forward, with `Attention::wq_b`, and
-        // on sharded layer 20 overlap non-TMEM `SelectCandidateBlocksBlkmax` with
+        // non-TMEM `SelectTopkFullBlockMax`, started beside the forward, with `Attention::wq_b`, and
+        // on sharded layer 20 overlap non-TMEM `SelectCandidateBlocksBlockMax` with
         // `lamport_all_gather_i32`.
         if use_blkmax
             && shard_len > 0
@@ -1259,7 +1260,7 @@ impl Indexer {
                 let planes = batch.planes.borrow();
                 let src_plane = &planes[source.src_plane];
                 if sharded {
-                    call::<IndexScoreFullBlkmaxSharded>(IndexScoreFullBlkmaxShardedArgs {
+                    call::<IndexScoreFullBlockMaxSharded>(IndexScoreFullBlockMaxShardedArgs {
                         q_codes: &q_codes,
                         q_scales: &q_scales,
                         weights,
@@ -1275,7 +1276,7 @@ impl Indexer {
                         blk_max,
                     })?;
                 } else {
-                    call::<IndexScoreFullBlkmax>(IndexScoreFullBlkmaxArgs {
+                    call::<IndexScoreFullBlockMax>(IndexScoreFullBlockMaxArgs {
                         q_codes: &q_codes,
                         q_scales: &q_scales,
                         weights,
@@ -1293,9 +1294,9 @@ impl Indexer {
             }
             drop((q_codes, q_scales, weights));
 
-            // Window #2 (Pair A): `SelectTopkFullBlkmax` started beside the forward's
+            // Window #2 (Pair A): `SelectTopkFullBlockMax` started beside the forward's
             // `Attention::wq_b`.
-            let started = start_select_topk_full_blkmax(AttnOverlapSelectTopkFullBlkmaxArgs {
+            let started = start_select_topk_full_blkmax(AttnOverlapSelectTopkFullBlockMaxArgs {
                 scores: &scores,
                 blk_max,
                 slots: place.slots,
@@ -1313,7 +1314,7 @@ impl Indexer {
             started.map(Started::wait).transpose()?;
             drop(scores);
 
-            // Window #3 (Layer 20): when sharded, start non-TMEM `SelectCandidateBlocksBlkmax`
+            // Window #3 (Layer 20): when sharded, start non-TMEM `SelectCandidateBlocksBlockMax`
             // beside the forward's `lamport_all_gather_i32`.
             let overlap_cand = sharded
                 && cand_out.is_some()
@@ -1321,7 +1322,7 @@ impl Indexer {
                 && self.candidate_topk_blocks == 2048;
             let cand_started = match cand_out.as_mut() {
                 Some(cand) if overlap_cand => start_select_candidate_blocks_blkmax(
-                    AttnOverlapSelectCandidateBlocksBlkmaxArgs {
+                    AttnOverlapSelectCandidateBlocksBlockMaxArgs {
                         blk_max,
                         slots: place.slots,
                         positions: place.positions,
@@ -1338,8 +1339,8 @@ impl Indexer {
                 )?,
                 Some(cand) => {
                     if sharded {
-                        call::<SelectCandidateBlocksBlkmaxSharded>(
-                            SelectCandidateBlocksBlkmaxShardedArgs {
+                        call::<SelectCandidateBlocksBlockMaxSharded>(
+                            SelectCandidateBlocksBlockMaxShardedArgs {
                                 blk_max,
                                 place,
                                 source,
@@ -1351,7 +1352,7 @@ impl Indexer {
                             },
                         )?;
                     } else {
-                        call::<SelectCandidateBlocksBlkmax>(SelectCandidateBlocksBlkmaxArgs {
+                        call::<SelectCandidateBlocksBlockMax>(SelectCandidateBlocksBlockMaxArgs {
                             blk_max,
                             place,
                             source,
@@ -1389,7 +1390,7 @@ impl Indexer {
             let q_offset = shard_off + local_off;
             if use_blkmax && let Some(blk_max) = block_scores.as_mut() {
                 if sharded {
-                    call::<IndexScoreFullBlkmaxSharded>(IndexScoreFullBlkmaxShardedArgs {
+                    call::<IndexScoreFullBlockMaxSharded>(IndexScoreFullBlockMaxShardedArgs {
                         q_codes: &q_codes,
                         q_scales: &q_scales,
                         weights,
@@ -1404,7 +1405,7 @@ impl Indexer {
                         scores: &mut scores,
                         blk_max,
                     })?;
-                    call::<SelectTopkFullBlkmaxSharded>(SelectTopkFullBlkmaxShardedArgs {
+                    call::<SelectTopkFullBlockMaxSharded>(SelectTopkFullBlockMaxShardedArgs {
                         scores: &scores,
                         blk_max,
                         place,
@@ -1415,8 +1416,8 @@ impl Indexer {
                         out: &mut list_local,
                     })?;
                     if let Some(cand) = cand_out.as_mut() {
-                        call::<SelectCandidateBlocksBlkmaxSharded>(
-                            SelectCandidateBlocksBlkmaxShardedArgs {
+                        call::<SelectCandidateBlocksBlockMaxSharded>(
+                            SelectCandidateBlocksBlockMaxShardedArgs {
                                 blk_max,
                                 place,
                                 source,
@@ -1429,7 +1430,7 @@ impl Indexer {
                         )?;
                     }
                 } else {
-                    call::<IndexScoreFullBlkmax>(IndexScoreFullBlkmaxArgs {
+                    call::<IndexScoreFullBlockMax>(IndexScoreFullBlockMaxArgs {
                         q_codes: &q_codes,
                         q_scales: &q_scales,
                         weights,
@@ -1443,7 +1444,7 @@ impl Indexer {
                         scores: &mut scores,
                         blk_max,
                     })?;
-                    call::<SelectTopkFullBlkmax>(SelectTopkFullBlkmaxArgs {
+                    call::<SelectTopkFullBlockMax>(SelectTopkFullBlockMaxArgs {
                         scores: &scores,
                         blk_max,
                         place,
@@ -1453,7 +1454,7 @@ impl Indexer {
                         out: &mut list_local,
                     })?;
                     if let Some(cand) = cand_out.as_mut() {
-                        call::<SelectCandidateBlocksBlkmax>(SelectCandidateBlocksBlkmaxArgs {
+                        call::<SelectCandidateBlocksBlockMax>(SelectCandidateBlocksBlockMaxArgs {
                             blk_max,
                             place,
                             source,

@@ -554,7 +554,7 @@ pub struct Step<'a> {
 
 /// The target's computations a DSpark drafter shares: its token embedding, which embeds the
 /// block, and its head, which projects the block's hidden states to the base logits.
-pub struct Target<'a> {
+pub struct TargetModules<'a> {
     pub embedding: &'a Embedding,
     pub head: &'a Head,
 }
@@ -751,7 +751,7 @@ impl Drafter {
     pub fn propose(
         &self,
         step: &Step<'_>,
-        target: &Target<'_>,
+        target: &TargetModules<'_>,
         context: &mut Context,
     ) -> Result<Proposal> {
         let rows = step.offsets.len().saturating_sub(1);

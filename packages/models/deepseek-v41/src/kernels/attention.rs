@@ -9,8 +9,8 @@ use super::kv::{Place, SourceRows, shared_stride};
 use super::rope::{RopeHeadsInvQuantArgs, RopeHeadsInvQuantKernel, Rotation};
 use super::{ATTEND_SM100, Param, device_sms, is_sm10x, launch, warps};
 
-/// The arguments of [`Attend`].
-pub struct AttendArgs<'a> {
+/// The arguments of [`SparseAttention`].
+pub struct SparseAttentionArgs<'a> {
     pub query: &'a Tensor,
     pub list: &'a Tensor,
     pub win_plane: &'a Tensor,
@@ -25,13 +25,13 @@ pub struct AttendArgs<'a> {
 }
 
 /// Each token's heads over packed MXFP8 window keys and packed NVFP4 selected compressed entries.
-pub struct Attend;
+pub struct SparseAttention;
 
-impl Op for Attend {
+impl Op for SparseAttention {
     const NAME: &'static str = "attend";
-    type Args<'a> = AttendArgs<'a>;
+    type Args<'a> = SparseAttentionArgs<'a>;
 
-    fn arguments<'a>(a: &'a mut AttendArgs<'_>) -> Vec<Arg<'a>> {
+    fn arguments<'a>(a: &'a mut SparseAttentionArgs<'_>) -> Vec<Arg<'a>> {
         let mut arguments = vec![
             Arg::Read(a.query),
             Arg::Read(a.list),
@@ -59,7 +59,7 @@ impl Op for Attend {
         arguments
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<AttendArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<SparseAttentionArgs<'a>> {
         let [
             query,
             list,
@@ -95,7 +95,7 @@ impl Op for Attend {
                 capacity,
             ])?),
         };
-        Ok(AttendArgs {
+        Ok(SparseAttentionArgs {
             query: query.read()?,
             list: list.read()?,
             win_plane: win_plane.read()?,
@@ -111,7 +111,7 @@ impl Op for Attend {
     }
 }
 
-struct AttendKernel;
+struct SparseAttentionKernel;
 
 const ATTEND_BLOCK: usize = 32;
 const ATTEND_PARTS: usize = 10;
@@ -149,7 +149,7 @@ fn sm100_attend_parts(
 }
 
 fn launch_sm100_attend(
-    a: AttendArgs<'_>,
+    a: SparseAttentionArgs<'_>,
     shape: (usize, usize, usize),
     sparse: (usize, usize, usize),
     sms: usize,
@@ -251,7 +251,7 @@ fn launch_sm100_attend(
 }
 
 fn launch_triton_attend(
-    a: AttendArgs<'_>,
+    a: SparseAttentionArgs<'_>,
     shape: (usize, usize, usize),
     sparse: (usize, usize, usize),
     sms: usize,
@@ -336,8 +336,8 @@ fn launch_triton_attend(
     )
 }
 
-impl Kernel<Attend> for AttendKernel {
-    fn launch(&self, a: AttendArgs<'_>) -> Result<()> {
+impl Kernel<SparseAttention> for SparseAttentionKernel {
+    fn launch(&self, a: SparseAttentionArgs<'_>) -> Result<()> {
         let shape = a.query.shape();
         let (tokens, heads, dim) = (shape[0], shape[1], shape[2]);
         if tokens == 0 {
@@ -497,10 +497,10 @@ impl Op for AttendRopeInvQuant {
 /// Standalone once-per-indexer 4-token selection deduplication (`dsv41_dedup_selection_g4_cuda`):
 /// emits deterministic `meta[num_groups, 16]` and pre-resolved `(held_slot << 4) | vmask`
 /// `upack[num_groups, 2048]` shared by all layers consuming that indexer selection.
-pub struct DedupSelectionG4;
+pub struct SelectionUnion;
 
-/// The arguments of [`DedupSelectionG4`].
-pub struct DedupSelectionG4Args<'a> {
+/// The arguments of [`SelectionUnion`].
+pub struct SelectionUnionArgs<'a> {
     pub list: &'a Tensor,
     pub place: Place<'a>,
     pub window: usize,
@@ -510,11 +510,11 @@ pub struct DedupSelectionG4Args<'a> {
     pub upack: &'a mut Tensor,
 }
 
-impl Op for DedupSelectionG4 {
+impl Op for SelectionUnion {
     const NAME: &'static str = "dedup_selection_g4";
-    type Args<'a> = DedupSelectionG4Args<'a>;
+    type Args<'a> = SelectionUnionArgs<'a>;
 
-    fn arguments<'a>(a: &'a mut DedupSelectionG4Args<'_>) -> Vec<Arg<'a>> {
+    fn arguments<'a>(a: &'a mut SelectionUnionArgs<'_>) -> Vec<Arg<'a>> {
         let mut arguments = vec![Arg::Read(a.list)];
         arguments.extend(a.place.arguments());
         arguments.extend([
@@ -527,7 +527,7 @@ impl Op for DedupSelectionG4 {
         arguments
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<DedupSelectionG4Args<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<SelectionUnionArgs<'a>> {
         let [
             list,
             tables,
@@ -540,7 +540,7 @@ impl Op for DedupSelectionG4 {
             meta,
             upack,
         ] = listed(Self::NAME, arguments)?;
-        Ok(DedupSelectionG4Args {
+        Ok(SelectionUnionArgs {
             list: list.read()?,
             place: Place::from_arguments([tables, slots, positions, offsets])?,
             window: window.integer()?,
@@ -597,11 +597,11 @@ impl Op for AttendRopeInvQuantDedup {
 
 struct AttentionQuantKernel;
 struct AttendRopeInvQuantKernel;
-struct DedupSelectionG4Kernel;
+struct SelectionUnionKernel;
 struct AttendRopeInvQuantDedupKernel;
 
-impl Kernel<DedupSelectionG4> for DedupSelectionG4Kernel {
-    fn launch(&self, a: DedupSelectionG4Args<'_>) -> Result<()> {
+impl Kernel<SelectionUnion> for SelectionUnionKernel {
+    fn launch(&self, a: SelectionUnionArgs<'_>) -> Result<()> {
         let tokens = a.list.len();
         if tokens == 0 {
             return Ok(());
@@ -918,7 +918,7 @@ fn launch_attend_inv_quant(
     }
 
     let mut attended = a.query.like();
-    AttendKernel.launch(AttendArgs {
+    SparseAttentionKernel.launch(SparseAttentionArgs {
         query: a.query,
         list: a.list,
         win_plane: a.win_plane,
@@ -959,9 +959,9 @@ impl Kernel<AttendRopeInvQuantDedup> for AttendRopeInvQuantDedupKernel {
 }
 
 pub(super) fn register() {
-    register::kernel::<Attend>("", AttendKernel);
+    register::kernel::<SparseAttention>("", SparseAttentionKernel);
     register::kernel::<AttentionQuant>("", AttentionQuantKernel);
     register::kernel::<AttendRopeInvQuant>("", AttendRopeInvQuantKernel);
-    register::kernel::<DedupSelectionG4>("", DedupSelectionG4Kernel);
+    register::kernel::<SelectionUnion>("", SelectionUnionKernel);
     register::kernel::<AttendRopeInvQuantDedup>("", AttendRopeInvQuantDedupKernel);
 }

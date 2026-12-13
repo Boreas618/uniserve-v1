@@ -30,7 +30,7 @@ use layers::prelude::*;
 
 use crate::attention::{MARK, PLANE_FIELDS, Rope, WIN_STRIDE_BF16};
 use crate::config::{AttentionConfig, Config};
-use crate::hyper::{Connection, NormQuant, Partial, Spread, Streams, lamport_reduce_argmax};
+use crate::hyper::{Connection, HcMixes, NormQuant, Partial, Streams, lamport_reduce_argmax};
 use crate::kernels::{
     DsparkAttend, DsparkAttendArgs, DsparkAttentionQuant, DsparkAttentionQuantArgs,
     DsparkBuildBlock, DsparkBuildBlockArgs, DsparkPackProposal3, DsparkPackProposal3Args,
@@ -316,7 +316,7 @@ enum DraftTail<'a> {
 /// What a draft block hands the next: the streams, their spread and the next block's normalized
 /// input (boxed, as `BlockOut`), or the final normalized rows.
 enum DraftOut {
-    Streams(Box<(Tensor, Spread, NormQuant)>),
+    Streams(Box<(Tensor, HcMixes, NormQuant)>),
     Normalized(Tensor),
 }
 
@@ -348,7 +348,7 @@ impl DraftBlock {
     fn forward(
         &self,
         h: Tensor,
-        pre: (Option<Spread>, Option<NormQuant>),
+        pre: (Option<HcMixes>, Option<NormQuant>),
         tail: DraftTail<'_>,
         streams: &Streams,
         step: &DraftStep<'_>,
