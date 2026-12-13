@@ -1309,19 +1309,7 @@ impl EpochLoop {
                 // One report per host whose quotas the release freed memory in: the daemon has the
                 // target engines with ranks there grow into it.
                 Ok((devices, bytes)) => {
-                    let launch = &proc.launch;
-                    let hosts =
-                        epoch::by_host(&launch.engine_config.parallel, &launch.host, devices);
-                    for (host, devices) in hosts {
-                        let shrunk = proto::process::Shrunk {
-                            devices,
-                            bytes,
-                            host,
-                        };
-                        proc.report(lifecycle::report(proto::process::report::Kind::Shrunk(
-                            shrunk,
-                        )));
-                    }
+                    proc.report_shrunk(devices, bytes);
                 }
                 Err(error) => {
                     let reason = format!("releasing region {region} past unit {units}: {error:#}");

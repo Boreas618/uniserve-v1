@@ -47,7 +47,6 @@ use hlse_core::device_storage::{
 use super::Server;
 use super::holders::SegmentIndex;
 use super::ledger::{Backing, Names, Store, refused};
-use crate::ClientId;
 
 /// One entry of a quota's storages: its tag, the scope that alone holds it (`None` when several
 /// do), the epochs that hold it, and the segment of a cache segment. Ordered as a quota states
@@ -751,15 +750,6 @@ impl Server {
     }
 
     /// Forwarding alias retained for `server/reclaim.rs` (in-flight hotspot file).
-    pub(super) fn quotas_for(
-        &self,
-        _id: Option<ClientId>,
-        gpus: &[[u8; 16]],
-        deployment: Option<&str>,
-    ) -> Vec<Quota> {
-        self.quotas(gpus, deployment)
-    }
-
     /// The refusal of a request doing `what` that would take the quota of `deployment` on `gpu`
     /// past its limit, naming every reservation of the quota.
     pub(super) fn quota_refusal(

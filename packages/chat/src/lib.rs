@@ -32,7 +32,8 @@ use std::marker::PhantomData;
 
 use hlse::checkpoint::Checkpoint;
 use hlse::processor::{
-    ChatOptions, Completion, Input, Messages, Piece, Processor, Prompt, ReasoningParser, RenderError,
+    ChatOptions, Completion, Input, Messages, Piece, Processor, Prompt, ReasoningParser,
+    RenderError,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
