@@ -453,11 +453,11 @@ impl Server {
     /// Prepares and dispatches one buffer-pool or helper notice on the server's main loop.
     fn dispatch_notice(&mut self, notice: sessions::Pending) {
         let connector_connected = self.kv_storage.is_connected();
-        let calibration = self.transfers.calibration();
+        let calibration = self.transfers.calibration_arc();
         let port = self.connections.tcp_port();
         match self
             .sessions
-            .prepare_notice(notice, connector_connected, calibration, port)
+            .prepare_notice(notice, connector_connected, &calibration, port)
         {
             None => {}
             Some(sessions::Dispatch::ReclaimSegments(deployment)) => {
