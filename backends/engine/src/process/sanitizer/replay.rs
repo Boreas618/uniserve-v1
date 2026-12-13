@@ -22,7 +22,7 @@
 //! holds, so the natural noise is estimated from every such row of real traffic.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 #[cfg(test)]
 use std::sync::{Condvar, Mutex};
 #[cfg(test)]
@@ -74,6 +74,18 @@ fn hash_row(hasher: &mut Sha256, row: &ReplayRow) {
             hasher.update(token.to_le_bytes());
         }
     }
+}
+
+/// Counts how many distinct replay contents `(kind, prefix, step, followup)` exist in `batch`,
+/// ignoring request IDs and sampling seeds (which do not affect greedy replay).
+pub(crate) fn distinct_content_rows(batch: &ReplayBatch) -> usize {
+    let mut seen: HashSet<[u8; 32]> = HashSet::with_capacity(batch.rows.len());
+    for row in &batch.rows {
+        let mut hasher = Sha256::new();
+        hash_row(&mut hasher, row);
+        seen.insert(hasher.finalize().into());
+    }
+    seen.len()
 }
 
 /// Puts `rows` in the canonical order of their content: ascending by the SHA-256 digest of what
