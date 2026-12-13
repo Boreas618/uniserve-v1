@@ -234,6 +234,11 @@ pub(in crate::scheduler) struct Bound {
     /// `yielded_owners`) or `Finish` (for a key in `keeping`/`offloading`) whose `BufferPool`
     /// retirement was deferred behind an in-flight GPU batch.
     pub(in crate::scheduler) deferred_until: BTreeMap<runtime::GroupId, u64>,
+    /// One-shot snapshot of batch stamps already in flight on groups using `arena` when a
+    /// [`BoundMode::Compact`] bound submitted `SetTarget`: keeps `advance_compact_bounds` from
+    /// declaring `Bounded::Held` before `Hold::Retiring` frees deferred behind those batches
+    /// arrive, without blocking `approach_bounds` from retrying `SetTarget` on copy completions.
+    compact_retiring_until: BTreeMap<runtime::GroupId, u64>,
     /// Event-driven compaction phase for [`BoundMode::Compact`]; `None` for all other modes.
     compact: Option<CompactState>,
     /// In-flight intra-arena compaction moves on `arena`, cleared once the worker reports
@@ -260,6 +265,13 @@ pub(in crate::scheduler) struct Bound {
     /// immediately probes `Request::SetTarget` instead of waiting for unrelated lends below the
     /// bound to finish too; cleared when `approach_bounds` submits `Request::SetTarget`.
     lend_returned: bool,
+}
+
+impl Bound {
+    /// Whether this bound is an active [`BoundMode::Compact`] shrink.
+    pub(super) fn is_compact(&self) -> bool {
+        self.compact.is_some()
+    }
 }
 
 /// One live unheld cached tail block eligible for switch-time host offload.
@@ -653,6 +665,7 @@ impl Scheduler {
             yielding: BTreeSet::new(),
             yielded_owners: BTreeSet::new(),
             deferred_until: BTreeMap::new(),
+            compact_retiring_until: BTreeMap::new(),
             compact: None,
             moving: MovingSet::default(),
             move_readers: HashSet::new(),
@@ -698,6 +711,7 @@ impl Scheduler {
             yielding: BTreeSet::new(),
             yielded_owners: BTreeSet::new(),
             deferred_until: BTreeMap::new(),
+            compact_retiring_until: BTreeMap::new(),
             compact: is_compact.then_some(CompactState::Resizing),
             moving: MovingSet::default(),
             move_readers: HashSet::new(),
@@ -1258,6 +1272,7 @@ impl Scheduler {
             return;
         };
         let bound = self.arenas.bounds.remove(position);
+        self.arenas.compact_held.remove(&arena);
         self.sync_expand_bound(arena);
         self.allocator.bound(arena, None);
         self.release_bound_yielding(bound.yielding);
@@ -1374,10 +1389,13 @@ impl Scheduler {
     }
 
     /// Records deferred `BufferPool::retire` batch stamps from a completed host-store `Finish`
-    /// strictly on active bounds waiting on any of `keys` in `keeping` or `offloading`.
+    /// strictly on active bounds waiting on any of `keys` in `keeping` or `offloading`, or on any
+    /// active [`BoundMode::Compact`] bound covering an arena mapped to `class` (so background
+    /// `offer()` stores finishing with deferred `HeldEnd` stamps never let `Compact` probe early).
     pub(in crate::scheduler) fn note_bound_deferred_store(
         &mut self,
         keys: &[Key],
+        class: u8,
         after: &[(runtime::GroupId, u64)],
     ) {
         if keys.is_empty() || after.is_empty() || self.arenas.bounds.is_empty() {
@@ -1394,15 +1412,25 @@ impl Scheduler {
         if pending.is_empty() {
             return;
         }
+        let compact_arenas: Vec<u32> = self
+            .arenas
+            .bounds
+            .iter()
+            .filter(|bound| {
+                bound.compact.is_some() && self.class_placed_on_arena(class, bound.arena)
+            })
+            .map(|bound| bound.arena)
+            .collect();
         for bound in &mut self.arenas.bounds {
-            let relevant = keys.iter().any(|key| {
-                bound.offloading.contains(key)
-                    || bound.move_readers.contains(key)
-                    || bound
-                        .keeping
-                        .as_ref()
-                        .is_some_and(|(keeping, _)| keeping.contains(key))
-            });
+            let relevant = compact_arenas.contains(&bound.arena)
+                || keys.iter().any(|key| {
+                    bound.offloading.contains(key)
+                        || bound.move_readers.contains(key)
+                        || bound
+                            .keeping
+                            .as_ref()
+                            .is_some_and(|(keeping, _)| keeping.contains(key))
+                });
             if !relevant {
                 continue;
             }
@@ -1428,23 +1456,31 @@ impl Scheduler {
         }
         let mut woke = false;
         for bound in &mut self.arenas.bounds {
-            let cleared = bound
+            let cleared_deferred = bound
                 .deferred_until
                 .get(&group)
                 .is_some_and(|&stamp| returned >= stamp);
-            if cleared {
+            if cleared_deferred {
                 bound.deferred_until.remove(&group);
-                if bound.deferred_until.is_empty()
-                    && bound.moving.is_empty()
-                    && bound.move_readers.is_empty()
-                    && bound.move_clones.is_empty()
-                {
-                    bound.freed = true;
-                    if matches!(bound.compact, Some(CompactState::Probing { .. })) {
-                        bound.compact = Some(CompactState::Preparing);
-                    }
-                    woke = true;
+            }
+            let cleared_compact = bound
+                .compact_retiring_until
+                .get(&group)
+                .is_some_and(|&stamp| returned >= stamp);
+            if cleared_compact {
+                bound.compact_retiring_until.remove(&group);
+            }
+            if (cleared_deferred || cleared_compact)
+                && bound.deferred_until.is_empty()
+                && bound.moving.is_empty()
+                && bound.move_readers.is_empty()
+                && bound.move_clones.is_empty()
+            {
+                bound.freed = true;
+                if matches!(bound.compact, Some(CompactState::Probing { .. })) {
+                    bound.compact = Some(CompactState::Preparing);
                 }
+                woke = true;
             }
         }
         if woke {
@@ -1605,6 +1641,38 @@ impl Scheduler {
                     }
                 }
             }
+            // Snapshot any GPU batches already in flight on groups using `arena` when a
+            // `BoundMode::Compact` bound submits `SetTarget`: `BufferPool::converge_target_slice`
+            // defers freeing evicted tail blocks read by an in-flight batch (`Hold::Retiring`)
+            // until that batch returns, so `Compact` must wait for those finite stamps before
+            // concluding the tail is pinned.
+            let compact_in_flight_stamps: Vec<(runtime::GroupId, u64)> = if self
+                .arenas
+                .bounds
+                .iter()
+                .any(|bound| bound.arena == arena && bound.compact.is_some())
+            {
+                self.groups
+                    .iter()
+                    .filter(|group| {
+                        group.in_flight > 0
+                            && self.arenas.contexts.iter().any(|&class| {
+                                group
+                                    .regions(class)
+                                    .iter()
+                                    .any(|&region| self.arena(region) == arena)
+                            })
+                    })
+                    .map(|group| {
+                        (
+                            group.id(),
+                            group.returned().saturating_add(u64::from(group.in_flight)),
+                        )
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             if let Some(bound) = self
                 .arenas
                 .bounds
@@ -1616,6 +1684,13 @@ impl Scheduler {
                 bound.last_resize_reach_units = Some(reach_units);
                 if bound.compact.is_some() {
                     bound.compact = Some(CompactState::Resizing);
+                    for &(gid, stamp) in &compact_in_flight_stamps {
+                        bound
+                            .compact_retiring_until
+                            .entry(gid)
+                            .and_modify(|cur| *cur = (*cur).max(stamp))
+                            .or_insert(stamp);
+                    }
                 }
             }
             self.submit_target(arena, bytes, None);
@@ -1757,6 +1832,7 @@ impl Scheduler {
             return;
         }
         let bound = self.arenas.bounds.remove(position);
+        self.arenas.compact_held.remove(&arena);
         self.sync_expand_bound(arena);
         self.allocator.bound(arena, None);
         self.release_bound_yielding(bound.yielding);
@@ -2084,6 +2160,49 @@ impl Scheduler {
         if need_approach {
             self.approach_bounds(Some(&[]));
         }
+        if self.serving.shortage_waiting() > 0 {
+            self.take(hlse_core::serving::Input::WakeShortage { group: None });
+            self.perform();
+        }
+    }
+
+    /// Notes that all in-flight dual-arena `Commit`/`Publish` promotions (`blocks.publishes`)
+    /// have completed, waking any active [`BoundMode::Compact`] bound on a dual-arena immutable
+    /// half (`kv_ro`) so it retries `SetTarget` immediately.
+    ///
+    /// Does not emit `expand_donor_freed(ro)` unconditionally when no `Compact` bound is waiting:
+    /// routine steady-state `Commit`s on unrelated requests must not clear a genuine `DonorPinned`
+    /// state held by a remote cross-host P/D `StandingLend`.
+    pub(in crate::scheduler::serving) fn note_publish_drained(&mut self) {
+        if self.arenas.bounds.is_empty() {
+            return;
+        }
+        let mut ro_arenas: Vec<u32> = Vec::new();
+        for arena in self.context_arenas() {
+            if let Some((_, ro)) = self.dual_pair(arena)
+                && !ro_arenas.contains(&ro)
+            {
+                ro_arenas.push(ro);
+            }
+        }
+        if ro_arenas.is_empty() {
+            return;
+        }
+        let mut need_approach = false;
+        for &ro in &ro_arenas {
+            for bound in &mut self.arenas.bounds {
+                if bound.arena == ro && bound.compact.is_some() {
+                    bound.freed = true;
+                    if matches!(bound.compact, Some(CompactState::Probing { .. })) {
+                        bound.compact = Some(CompactState::Preparing);
+                    }
+                    need_approach = true;
+                }
+            }
+        }
+        if need_approach {
+            self.approach_bounds(Some(&[]));
+        }
     }
 
     /// Drives [`BoundMode::Compact`] bounds after `refill()` and `flush_evicts()`:
@@ -2171,6 +2290,18 @@ impl Scheduler {
                         .any(|&region| self.arena(region) == arena)
                 })
             });
+            let pending_releases = groups_of_arena
+                .iter()
+                .any(|&(_, gid)| self.pair.has_pending_releases_for_group(gid));
+            let pending_publishes = self.dual_pair(arena).is_some_and(|(_, ro)| ro == arena)
+                && !self.blocks.publishes.is_empty();
+            let pending_compact_retires = self.arenas.bounds[index]
+                .compact_retiring_until
+                .iter()
+                .any(|(&group, &stamp)| {
+                    self.group_index(group)
+                        .is_some_and(|gidx| self.groups[gidx].returned() < stamp)
+                });
             let copies_reading_arena = stores_reading_arena || clones_reading_arena;
             let in_flight = self.resizing(arena)
                 || !self.arenas.bounds[index].offloading.is_empty()
@@ -2179,14 +2310,21 @@ impl Scheduler {
                 || !self.arenas.bounds[index].move_readers.is_empty()
                 || !self.arenas.bounds[index].move_clones.is_empty()
                 || self.has_pending_deferred_retires(&self.arenas.bounds[index])
+                || pending_compact_retires
                 || self.allocator.has_unstarted(arena)
                 || self.pair.has_moves()
                 || self.tier.has_pending_listings()
                 || evictions_in_flight
-                || copies_reading_arena;
+                || copies_reading_arena
+                || pending_releases
+                || pending_publishes;
 
             if in_flight {
-                if (evictions_in_flight || copies_reading_arena)
+                if (evictions_in_flight
+                    || copies_reading_arena
+                    || pending_releases
+                    || pending_publishes
+                    || pending_compact_retires)
                     && matches!(
                         self.arenas.bounds[index].compact,
                         Some(CompactState::Probing { .. })
@@ -2346,7 +2484,17 @@ impl Scheduler {
         }
     }
 
-    fn answer_held(&mut self, bound: Bound, running: &HashMap<OwnerId, RequestId>) {
+    pub(in crate::scheduler::serving) fn answer_held(
+        &mut self,
+        bound: Bound,
+        running: &HashMap<OwnerId, RequestId>,
+    ) {
+        if bound.compact.is_some() {
+            let seq = self.arenas.donor_free_seq_of(bound.arena);
+            self.arenas
+                .compact_held
+                .insert(bound.arena, (bound.bytes, seq));
+        }
         let requests = self.reclaim_holders(&bound, running);
         self.release_bound_yielding(bound.yielding);
         let Some(reply) = bound.reply else {
@@ -2467,7 +2615,7 @@ impl Scheduler {
 
     /// Synchronizes whether `arena` currently holds any active `Bound` into
     /// [`hlse_core::dual_pool::DualExpandPolicy`].
-    fn sync_expand_bound(&mut self, arena: u32) {
+    pub(in crate::scheduler::serving) fn sync_expand_bound(&mut self, arena: u32) {
         let bounded = self.arenas.bounds.iter().any(|bound| bound.arena == arena);
         if let Err(error) = self.arenas.expand_take_if_dual(
             arena,
@@ -3572,6 +3720,7 @@ mod tests {
             yielding: std::collections::BTreeSet::from([req_id]),
             yielded_owners: std::collections::BTreeSet::new(),
             deferred_until: std::collections::BTreeMap::new(),
+            compact_retiring_until: std::collections::BTreeMap::new(),
             compact: None,
             moving: MovingSet::default(),
             move_readers: std::collections::HashSet::new(),
@@ -3610,6 +3759,7 @@ mod tests {
             yielding: std::collections::BTreeSet::from([req_id]),
             yielded_owners: std::collections::BTreeSet::new(),
             deferred_until: std::collections::BTreeMap::new(),
+            compact_retiring_until: std::collections::BTreeMap::new(),
             compact: None,
             moving: MovingSet::default(),
             move_readers: std::collections::HashSet::new(),
