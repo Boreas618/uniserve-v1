@@ -497,6 +497,7 @@ impl Scheduler {
         }
         self.allocator.set_fences(arena, normalized);
         if lifted {
+            self.expand_donor_freed(arena);
             self.admit();
         }
     }
@@ -510,6 +511,7 @@ impl Scheduler {
         let fenced: Vec<u32> = self.arenas.fences.drain().map(|(arena, _)| arena).collect();
         for arena in fenced {
             self.allocator.set_fences(arena, Vec::new());
+            self.expand_donor_freed(arena);
         }
         self.admit();
     }

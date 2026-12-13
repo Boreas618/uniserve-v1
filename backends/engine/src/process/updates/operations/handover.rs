@@ -92,6 +92,10 @@ pub(crate) struct Parts<'a> {
 #[derive(Default)]
 pub(crate) struct Plans {
     gpus: HashMap<[u8; 16], GpuPlan>,
+    /// GPUs with an active or in-flight release plan (`describe_release` entered through `lift` /
+    /// `end_switch`). Checked alongside `ReclaimState::has_active_reclaim` so `GrowRound` and
+    /// `ExpandArena` never mutate segment tables behind an active release plan.
+    active: BTreeSet<[u8; 16]>,
     /// Per-group plan/release locks (`GroupId` -> `Arc<Mutex<()>>`), acquired in strict ascending
     /// `GroupId` order so GPUs belonging to disjoint worker groups (e.g. DP4 / DEP4) state and
     /// release their plans concurrently while GPUs sharing a region still serialize its bounds,
@@ -102,6 +106,48 @@ pub(crate) struct Plans {
     /// The requests handed over while the epoch leaves: none holds anything in a plan's objects
     /// any more, so no plan names them, including one stated while the hand over ended.
     handed: BTreeSet<RequestKey>,
+}
+
+impl Plans {
+    /// Whether any GPU on this epoch has an active or in-flight handover release plan.
+    pub(crate) fn is_active(&self) -> bool {
+        !self.active.is_empty() || !self.gpus.is_empty()
+    }
+}
+
+/// Keeps `gpu` registered in `Plans::active` while `describe_release` runs; if `describe_release`
+/// returns an error before installing a plan for `gpu`, removes `gpu` so `is_active()` does not
+/// stay stuck.
+struct ActivePlanGuard<'a> {
+    plans: &'a Mutex<Plans>,
+    gpu: [u8; 16],
+    committed: bool,
+}
+
+impl<'a> ActivePlanGuard<'a> {
+    fn enter(plans: &'a Mutex<Plans>, gpu: [u8; 16]) -> Self {
+        lock(plans).active.insert(gpu);
+        Self {
+            plans,
+            gpu,
+            committed: false,
+        }
+    }
+
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for ActivePlanGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut plans = lock(self.plans);
+            if !plans.gpus.contains_key(&self.gpu) {
+                plans.active.remove(&self.gpu);
+            }
+        }
+    }
 }
 
 /// Returns the sorted ascending plan/release mutexes for the worker groups residing on `gpu`
@@ -302,7 +348,6 @@ impl Region {
 
 /// The KV regions of the epoch that span `gpu` and can give segments back.
 fn regions_on(parts: &Parts<'_>, gpu: [u8; 16]) -> Result<Vec<Region>> {
-    let shared = reclaim::gpu_reclaim_info(parts.head, parts.binding, gpu)?.shared_cache_segments;
     let gpu_groups = parts.binding.groups_on_gpu(gpu);
     let _held = parts.binding.restructuring_groups(&gpu_groups);
     let (open, opened) = epoch::session(parts.head)?;
@@ -365,7 +410,7 @@ fn regions_on(parts: &Parts<'_>, gpu: [u8; 16]) -> Result<Vec<Region>> {
             let peer_floor = owned_tail_end.saturating_sub(mapped_owned_cap);
             interior_borrowed_end.max(peer_floor).max(1)
         } else {
-            reclaim::unshared_tail_start(&table, &shared)
+            1
         };
         if table.len() <= 1 {
             continue;
@@ -384,6 +429,18 @@ fn regions_on(parts: &Parts<'_>, gpu: [u8; 16]) -> Result<Vec<Region>> {
             retained,
             unsegmented,
         });
+    }
+    drop(_held);
+    // Query `gpu_reclaim_info` after `device_rooms` has populated remote `peer_gpus` so even a
+    // cold first call on a remote GPU routes to that peer's Storage Server for shared segments.
+    if regions.iter().any(|region| !region.unsegmented) {
+        let shared =
+            reclaim::gpu_reclaim_info(parts.head, parts.binding, gpu)?.shared_cache_segments;
+        for region in &mut regions {
+            if !region.unsegmented {
+                region.tail_start = reclaim::unshared_tail_start(&region.table, &shared);
+            }
+        }
     }
     Ok(regions)
 }
@@ -736,6 +793,9 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
     // serialize its plan, fences, and releases.
     let serial = releasing_locks(parts, gpu);
     let _serial: Vec<_> = serial.iter().map(|mutex| lock(mutex)).collect();
+    // Mark this GPU active before reading regions so concurrent `GrowRound` and `ExpandArena`
+    // jobs pause and never append segments behind the stated release plan.
+    let mut active_guard = ActivePlanGuard::enter(parts.plans, gpu);
     // A dual arena's writable half that maps no page past its floor gives its borrowed handles
     // back before the plan is read: no request holds that return.
     let regions = regions_on(parts, gpu)?;
@@ -807,8 +867,17 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
             .or_insert(object.segment);
     }
 
-    // Each region is fenced, before its holders are read, at the lowest segment the plan could
-    // take from it: what covers the rest of the demand by this region alone.
+    // Two-tier planning: drain unshared segmented/read-only cache tails (`kv_ro` / non-dual `kv`)
+    // FIRST so the live serving epoch keeps its active working buffer (`kv_rw`) untouched whenever
+    // `kv_ro` covers `need`. Only fence, query, and plan epoch-private `kv_rw` (`unsegmented`) if
+    // the primary tier cannot satisfy `need` (e.g. same-layout switches where `kv_ro` is 100%
+    // shared, or after all unshared `kv_ro` is exhausted).
+    type RegionQueues = Vec<(usize, Vec<usize>)>;
+    let (mut primary_queues, mut private_rw_queues): (RegionQueues, RegionQueues) = queues
+        .into_iter()
+        .partition(|(at, _)| !regions[*at].unsegmented);
+
+    // Tier 1: fence and read holders for non-unsegmented (`kv_ro` / non-dual `kv`) regions.
     let mut holders: HashMap<(usize, usize), SegmentHolders> = HashMap::new();
     let mut tail_floors: BTreeMap<u8, u64> = BTreeMap::new();
     for region in &regions {
@@ -816,7 +885,7 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
             tail_floors.insert(region.number, region.start_bytes(segment));
         }
     }
-    for (at, candidates) in &mut queues {
+    for (at, candidates) in &mut primary_queues {
         let region = &regions[*at];
         let mut covered = listed;
         let mut take = 0;
@@ -851,12 +920,19 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
     // releases nothing before the epoch retires.
     let mut return_cut: BTreeSet<u8> = BTreeSet::new();
     let mut returns: BTreeMap<u8, Vec<(RequestKey, bool)>> = BTreeMap::new();
+    let mut tier1_writable_fences: BTreeMap<u8, Vec<(u64, u64)>> = BTreeMap::new();
     for (at, region) in regions.iter().enumerate() {
-        let takes = queues
+        let takes = primary_queues
             .iter()
             .any(|(queued, candidates)| *queued == at && !candidates.is_empty());
         if !takes && !planned.contains_key(&region.number) {
             continue;
+        }
+        if let Some(writable) = writable_of(parts, region)? {
+            tier1_writable_fences
+                .entry(writable.region)
+                .or_default()
+                .extend(writable.fence_ranges());
         }
         let Some((scheduler, found)) = fence_writable(parts, region, &tail_floors)? else {
             continue;
@@ -885,13 +961,13 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
             returns.insert(region.number, waits);
         }
     }
-    queues.retain(|(at, _)| !return_cut.contains(&regions[*at].number));
+    primary_queues.retain(|(at, _)| !return_cut.contains(&regions[*at].number));
     plan.returns = returns;
 
     // A region the plan holds no object of yet: its first appended object is held by the
     // requests its writable half's return waits for, beside its own holders.
     let mut waiting: HashMap<(usize, usize), usize> = HashMap::new();
-    for (at, candidates) in &queues {
+    for (at, candidates) in &primary_queues {
         let region = &regions[*at];
         let (Some(&first), Some(waits)) = (candidates.first(), plan.returns.get(&region.number))
         else {
@@ -912,9 +988,9 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
         waiting.insert((*at, first), more);
     }
 
-    // Merge the region tails: each time the next segment of the region whose next segment has
+    // Merge Tier 1 tails: each time the next segment of the region whose next segment has
     // the fewest holders. A segment a foreign owner holds ends its region's part of the plan.
-    let mut cursors: Vec<(usize, std::vec::IntoIter<usize>, Option<usize>)> = queues
+    let mut cursors: Vec<(usize, std::vec::IntoIter<usize>, Option<usize>)> = primary_queues
         .into_iter()
         .map(|(at, candidates)| {
             let mut iter = candidates.into_iter();
@@ -957,6 +1033,86 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
             holders: found.holders,
         });
     }
+
+    // Tier 2: only when Tier 1 (`kv_ro` / non-dual `kv`) did not cover `need`, fence, read
+    // holders of, and merge epoch-private `kv_rw` tails (composing with any Tier 1 writable fence).
+    if listed < need && !private_rw_queues.is_empty() {
+        for (at, candidates) in &mut private_rw_queues {
+            let region = &regions[*at];
+            let mut covered = listed;
+            let mut take = 0;
+            for &segment in candidates.iter() {
+                if covered >= need && take > 0 {
+                    break;
+                }
+                covered = covered.saturating_add(region.segment_bytes(segment));
+                take += 1;
+            }
+            candidates.truncate(take);
+            let Some(&lowest) = candidates.last() else {
+                continue;
+            };
+            let floor = planned
+                .get(&region.number)
+                .map_or(lowest, |&segment| segment.min(lowest));
+            let mut ranges = tier1_writable_fences
+                .get(&region.number)
+                .cloned()
+                .unwrap_or_default();
+            ranges.push((region.start_bytes(floor), u64::MAX));
+            let inbox = parts
+                .schedulers
+                .get(region.scheduler)
+                .ok_or_else(|| stopped(region.scheduler))?;
+            inbox
+                .send(Message::Fence(region.number, ranges))
+                .map_err(|_| stopped(region.scheduler))?;
+            let mut ascending = candidates.clone();
+            ascending.reverse();
+            for (segment, found) in ascending.iter().zip(holders_of(parts, region, &ascending)?) {
+                holders.insert((*at, *segment), found);
+            }
+        }
+        let tier2_start = cursors.len();
+        cursors.extend(private_rw_queues.into_iter().map(|(at, candidates)| {
+            let mut iter = candidates.into_iter();
+            let next = iter.next();
+            (at, iter, next)
+        }));
+        while listed < need {
+            let pick = cursors[tier2_start..]
+                .iter()
+                .enumerate()
+                .filter_map(|(offset, (at, _, next))| {
+                    let segment = (*next)?;
+                    let found = holders.get(&(*at, segment))?;
+                    (!found.foreign).then_some((found.holders.len(), tier2_start + offset))
+                })
+                .min();
+            let Some((_, slot)) = pick else {
+                break;
+            };
+            let (at, iter, next) = &mut cursors[slot];
+            let Some(segment) = next.take() else {
+                break;
+            };
+            *next = iter.next();
+            let region = &regions[*at];
+            let found = holders.remove(&(*at, segment)).unwrap_or_default();
+            for &(key, _) in &found.holders {
+                plan.holders.insert(key, region.scheduler);
+            }
+            let bytes = region.segment_bytes(segment);
+            listed = listed.saturating_add(bytes);
+            appended += 1;
+            plan.objects.push(Object {
+                region: region.number,
+                segment,
+                bytes,
+                holders: found.holders,
+            });
+        }
+    }
     // The requests a writable half's return waits for hold the plan's first object of its
     // read-only half; a region the plan took nothing of has no object they hold.
     let objects = &plan.objects;
@@ -995,6 +1151,7 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
     }
     plan.returns.retain(|_, waits| !waits.is_empty());
     plans.gpus.insert(gpu, plan);
+    active_guard.commit();
     let mut lowest: BTreeMap<u8, usize> = BTreeMap::new();
     for object in plans.gpus.values().flat_map(|plan| &plan.objects) {
         lowest
@@ -1742,7 +1899,8 @@ pub(crate) fn report_failed(parts: &Parts<'_>, gpu: [u8; 16], error: &anyhow::Er
 pub(crate) fn lift(schedulers: &[Sender<Message>], plans: &Mutex<Plans>, gpu: [u8; 16]) {
     let mut plans = lock(plans);
     plans.gpus.remove(&gpu);
-    if plans.gpus.is_empty() {
+    plans.active.remove(&gpu);
+    if !plans.is_active() {
         for inbox in schedulers {
             let _ = inbox.send(Message::Unfence);
         }
@@ -1755,6 +1913,7 @@ pub(crate) fn lift(schedulers: &[Sender<Message>], plans: &Mutex<Plans>, gpu: [u
 pub(crate) fn end_switch(schedulers: &[Sender<Message>], plans: &Mutex<Plans>) {
     let mut plans = lock(plans);
     plans.gpus.clear();
+    plans.active.clear();
     plans.handed.clear();
     for inbox in schedulers {
         let _ = inbox.send(Message::ReleaseHanded);

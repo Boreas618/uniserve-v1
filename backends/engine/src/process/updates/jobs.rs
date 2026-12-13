@@ -444,6 +444,7 @@ pub(super) struct GrowState {
     pub(super) binding: Arc<binding::WeightBinding>,
     pub(super) relist: Option<u64>,
     pub(super) switch_host: Arc<std::sync::Mutex<operations::reclaim::ReclaimState>>,
+    pub(super) plans: Arc<std::sync::Mutex<operations::handover::Plans>>,
     pub(super) grow_retrigger: Arc<AtomicU64>,
     pub(super) transfers: Option<Arc<std::sync::Mutex<Option<epoch::Transfers>>>>,
     pub(super) round: u32,
@@ -500,7 +501,7 @@ pub(super) fn dispatch_grow_round(proc: &mut EpochLoop, mut state: GrowState) {
                 state.first_round = false;
             }
 
-            if lock(&state.switch_host).has_active_reclaim() {
+            if lock(&state.switch_host).has_active_reclaim() || lock(&state.plans).is_active() {
                 let _ = epoch::state_growth(&state.schedulers, &state.head, &state.binding, false);
                 return Ok(GrowStep {
                     predecessor_retired,
@@ -566,7 +567,8 @@ pub(super) fn dispatch_grow_round(proc: &mut EpochLoop, mut state: GrowState) {
                 consumed_retrigger_gen,
                 next: Some(mut next),
             }) => {
-                let reclaim_active = lock(&proc.storage.switch_host).has_active_reclaim();
+                let reclaim_active = lock(&proc.storage.switch_host).has_active_reclaim()
+                    || lock(&proc.storage.plans).is_active();
                 for output in proc.step_control(EpochInput::GrowRoundContinue {
                     predecessor_retired,
                     consumed_retrigger_gen,
@@ -604,7 +606,8 @@ pub(super) fn dispatch_grow_round(proc: &mut EpochLoop, mut state: GrowState) {
                 consumed_retrigger_gen: _,
                 next: None,
             }) => {
-                let reclaim_active = lock(&proc.storage.switch_host).has_active_reclaim();
+                let reclaim_active = lock(&proc.storage.switch_host).has_active_reclaim()
+                    || lock(&proc.storage.plans).is_active();
                 let has_session = proc.segment_parts().is_ok();
                 let done_waiters = std::mem::take(&mut proc.storage.growth.waiters);
                 for (front, id) in done_waiters {
@@ -629,6 +632,7 @@ pub(super) fn dispatch_grow_round(proc: &mut EpochLoop, mut state: GrowState) {
                         restarted = true;
                         proc.storage.growth.waiters = queued.clone();
                         let switch_host = Arc::clone(&proc.storage.switch_host);
+                        let plans = Arc::clone(&proc.storage.plans);
                         let grow_retrigger = Arc::clone(&proc.storage.growth.retrigger_signal);
                         let transfers = proc
                             .engine
@@ -642,6 +646,7 @@ pub(super) fn dispatch_grow_round(proc: &mut EpochLoop, mut state: GrowState) {
                                 binding,
                                 relist,
                                 switch_host,
+                                plans,
                                 grow_retrigger,
                                 transfers,
                                 round: 1,

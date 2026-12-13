@@ -1083,9 +1083,24 @@ impl EpochLoop {
         };
         let binding = Arc::clone(&engine.execution.binding);
         let switch_host = Arc::clone(&self.storage.switch_host);
+        let plans = Arc::clone(&self.storage.plans);
         self.dispatch(FnJob::new(
             Lane::Scheduler(scheduler),
             move |background| {
+                // While any handover release plan is active on this epoch, do not mutate dual-arena
+                // segment tables (neither `try_grow_private_rw` nor cross-frontier `RoToRw`/
+                // `RwToRo` migration), preventing segment-table growth behind a stated release plan
+                // and avoiding lock contention with `handover::release`. `Message::Unfence` clears
+                // `donor_pinned` once the release plan lifts or the switch rolls back.
+                if lock(&plans).is_active() {
+                    let _ = inbox.send(crate::scheduler::Message::CancelExpand {
+                        target,
+                        flight_id,
+                        free_units: None,
+                        donor_pinned: true,
+                    });
+                    return Ok(());
+                }
                 let reclaim_active = lock(&switch_host).has_active_reclaim();
                 epoch::expand_arena(
                     background,
@@ -1427,12 +1442,8 @@ impl EpochLoop {
             self.dispatch(FnJob::new(
                 Lane::Serial,
                 move |background| {
-                    let overflow = epoch::release_overflow_dual_rw(
-                        background,
-                        &schedulers,
-                        &head,
-                        &binding,
-                    );
+                    let overflow =
+                        epoch::release_overflow_dual_rw(background, &schedulers, &head, &binding);
                     let detached = if detach_hosts {
                         Some(operations::reclaim::detach_switch_hosts(
                             &schedulers,
@@ -1548,7 +1559,8 @@ impl EpochLoop {
             GrowTrigger::ReclaimLifted => (GrowKind::ReclaimLifted, None),
             GrowTrigger::Operated { front, id } => (GrowKind::Operated, Some((front, id))),
         };
-        let reclaim_active = lock(&self.storage.switch_host).has_active_reclaim();
+        let reclaim_active = lock(&self.storage.switch_host).has_active_reclaim()
+            || lock(&self.storage.plans).is_active();
         let has_session = self.segment_parts().is_ok();
         let outputs = self.step_control(EpochInput::RequestGrow {
             kind,
@@ -1640,6 +1652,7 @@ impl EpochLoop {
                         .retrigger_signal
                         .store(0, Ordering::Release);
                     let switch_host = Arc::clone(&self.storage.switch_host);
+                    let plans = Arc::clone(&self.storage.plans);
                     let grow_retrigger = Arc::clone(&self.storage.growth.retrigger_signal);
                     let transfers = self
                         .engine
@@ -1653,6 +1666,7 @@ impl EpochLoop {
                             binding,
                             relist: relist_predecessor,
                             switch_host,
+                            plans,
                             grow_retrigger,
                             transfers,
                             round: 1,
@@ -1669,7 +1683,8 @@ impl EpochLoop {
 
     /// Applies the grow kept while the engine could not grow, once it serves.
     pub(super) fn grow_kept(&mut self) {
-        let reclaim_active = lock(&self.storage.switch_host).has_active_reclaim();
+        let reclaim_active = lock(&self.storage.switch_host).has_active_reclaim()
+            || lock(&self.storage.plans).is_active();
         let has_session = self.segment_parts().is_ok();
         let outputs = self.step_control(EpochInput::ApplyKeptGrow {
             reclaim_active,
