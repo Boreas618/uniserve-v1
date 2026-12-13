@@ -451,7 +451,7 @@ impl UnionMember {
 pub(crate) type DeferredCopy = Box<
     dyn FnOnce(
             &crate::profiling::copies::CopyTiming,
-            &mut Vec<(platform::CudaEvent, platform::CudaEvent)>,
+            &mut Vec<crate::profiling::copies::TimedCopy>,
         ) -> Result<Event<Pending>>
         + Send,
 >;

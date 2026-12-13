@@ -21,7 +21,7 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use platform::{CudaEvent, EventFlags};
+use platform::{Completed, CudaEvent, Event, EventFlags, Stream};
 use service::lock;
 
 /// Cap on cached event pairs per rank to keep driver handle count bounded.
@@ -34,6 +34,40 @@ const NS_PER_US: u64 = 1_000;
 /// hardware quantization floor of `cuEventElapsedTime`) rounds up to `1 us` when drained rather
 /// than waiting indefinitely for a subsequent copy.
 const HALF_US_NS: u64 = 500;
+
+/// Non-`Copy`, non-`Clone` linear typestate holding a timing event pair whose `start` event has
+/// already been recorded on a copy stream and whose `end` event is not yet recorded.
+///
+/// Dropping a [`StartedCopy`] without calling [`Self::finish`] (for example when copy submission
+/// fails partway through) destroys both [`CudaEvent`] RAII handles cleanly without returning them
+/// to the recycling pool.
+#[must_use = "call finish(stream) after issuing the copy so its end event is recorded"]
+pub(crate) struct StartedCopy {
+    start: CudaEvent,
+    end: CudaEvent,
+}
+
+impl StartedCopy {
+    /// Records the closing timing event on `stream` and advances the typestate to [`TimedCopy`].
+    pub(crate) fn finish(self, stream: &Stream) -> platform::Result<TimedCopy> {
+        self.end.record(stream)?;
+        Ok(TimedCopy {
+            start: self.start,
+            end: self.end,
+        })
+    }
+}
+
+/// Non-`Copy`, non-`Clone` linear typestate holding a timing event pair whose `start` and `end`
+/// events have both been recorded around one host-tier copy issue.
+///
+/// The wrapped [`CudaEvent`] handles remain private to this module so no caller outside
+/// `profiling::copies` can touch raw events, duplicate handles, or recycle an in-flight pair.
+#[must_use = "hand completed TimedCopy values back to CopyTiming::complete_after or complete_on_error"]
+pub(crate) struct TimedCopy {
+    start: CudaEvent,
+    end: CudaEvent,
+}
 
 /// Per-rank host-tier copy timing state shared between one rank's worker thread (`worker-{rank}`)
 /// and its copy lander thread (`worker-{rank}-copies`).
@@ -54,7 +88,7 @@ impl CopyTiming {
 
     /// Returns a timing `(start, end)` event pair for this rank's device, reusing a completed pair
     /// from the rank's bounded pool when available. Never holds the pool lock across CUDA calls.
-    pub(crate) fn take_pair(&self) -> (CudaEvent, CudaEvent) {
+    fn take_pair(&self) -> (CudaEvent, CudaEvent) {
         if let Some(pair) = lock(&self.recycled).pop() {
             return pair;
         }
@@ -65,15 +99,32 @@ impl CopyTiming {
         (CudaEvent::new(timing), CudaEvent::new(timing))
     }
 
+    /// Begins timing one host-tier copy issue on `stream`, returning a linear [`StartedCopy`]
+    /// whose `start` event has been recorded on `stream`.
+    pub(crate) fn start(&self, stream: &Stream) -> platform::Result<StartedCopy> {
+        let (start, end) = self.take_pair();
+        start.record(stream)?;
+        Ok(StartedCopy { start, end })
+    }
+
     /// Folds `pairs` recorded by one completed copy set into this rank's accumulated copy time
     /// and returns completed pairs to the bounded recycling pool.
     ///
-    /// When `waited` is `true`, the caller has already waited on the completion event recorded
-    /// behind every pair in `pairs` on the same stream. When `waited` is `false` (for example on a
-    /// partial submission failure or device error), each pair's end event is queried without
-    /// blocking and any incomplete or faulted pair is dropped immediately so `CUevent` handles
-    /// never leak.
-    pub(crate) fn complete(&self, pairs: Vec<(CudaEvent, CudaEvent)>, waited: bool) {
+    /// Requiring `&Event<Completed>` enforces at compile time that the caller waited on the
+    /// completion event recorded behind every pair in `pairs` on the same stream before reading
+    /// elapsed times or recycling handles.
+    pub(crate) fn complete_after(&self, pairs: Vec<TimedCopy>, _completed: &Event<Completed>) {
+        self.fold(pairs, true);
+    }
+
+    /// Folds any already-completed pairs after a partial submission or device wait failure,
+    /// querying each pair non-blockingly and immediately dropping incomplete or faulted pairs so
+    /// `CUevent` handles never leak and are never recycled while in flight.
+    pub(crate) fn complete_on_error(&self, pairs: Vec<TimedCopy>) {
+        self.fold(pairs, false);
+    }
+
+    fn fold(&self, pairs: Vec<TimedCopy>, waited: bool) {
         if pairs.is_empty() {
             return;
         }
@@ -81,7 +132,7 @@ impl CopyTiming {
         let mut total_ms = 0.0_f64;
         let mut reusable = Vec::new();
 
-        for (start, end) in pairs {
+        for TimedCopy { start, end } in pairs {
             if !waited {
                 match end.query() {
                     Ok(true) => {}
@@ -253,9 +304,13 @@ mod tests {
         let lander = Arc::clone(&timing);
         std::thread::spawn(move || {
             let pairs: Vec<_> = (0..(MAX_RECYCLED * 3))
-                .map(|_| lander.take_pair())
+                .map(|_| {
+                    let (start, end) = lander.take_pair();
+                    TimedCopy { start, end }
+                })
                 .collect();
-            lander.complete(pairs, true);
+            let completed = Event::empty().wait().unwrap();
+            lander.complete_after(pairs, &completed);
         })
         .join()
         .unwrap();
@@ -303,17 +358,16 @@ mod tests {
 
             let lander_timing = Arc::clone(&timing);
             let lander_result: platform::Result<()> = std::thread::spawn(move || {
-                let (start, end) = lander_timing.take_pair();
-                start.record(&stream)?;
+                let started = lander_timing.start(&stream)?;
                 let half = (BYTES / 2) as u64;
                 let (host, storage) = (host.lease(), storage.lease());
                 let mut batch = platform::CopyBatch::new();
                 batch.push(host.slice(0, half)?, storage.slice(0, half)?)?;
                 batch.push(host.slice(half, half)?, storage.slice(half, half)?)?;
                 let copied = batch.submit(&stream)?;
-                end.record(&stream)?;
-                copied.wait()?;
-                lander_timing.complete(vec![(start, end)], true);
+                let finished = started.finish(&stream)?;
+                let completed = copied.record()?.wait()?;
+                lander_timing.complete_after(vec![finished], &completed);
                 Ok(())
             })
             .join()
