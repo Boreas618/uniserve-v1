@@ -450,8 +450,12 @@ impl Pools {
     /// From now on, records each pool's trace in `trace`; a pool's trace starts again from its
     /// image.
     pub(super) fn watch(&mut self, trace: Option<PathBuf>) {
+        let mut notices = Vec::new();
         for (deployment, hosted) in &mut self.deployments {
-            hosted.rewatch(deployment, trace.as_deref());
+            notices.extend(hosted.rewatch(deployment, trace.as_deref()));
+        }
+        for notice in notices {
+            self.notify(notice);
         }
         self.trace = trace;
     }
@@ -623,9 +627,17 @@ impl Pools {
     /// [`Notice::HostRegionRetired`] once nothing holds them, unless a session names it before.
     /// A region the pool does not name holds nothing: it is retired.
     pub(super) fn retire_region(&mut self, deployment: &str, region: &str) -> bool {
-        self.deployments
+        let Some((retired, notices)) = self
+            .deployments
             .get_mut(deployment)
-            .is_none_or(|hosted| hosted.retire_region(deployment, region))
+            .map(|hosted| hosted.retire_region(deployment, region))
+        else {
+            return true;
+        };
+        for notice in notices {
+            self.notify(notice);
+        }
+        retired
     }
 
     /// Attaches a temporary switch host region to open session `client` in `deployment`'s pool,
@@ -639,7 +651,11 @@ impl Pools {
         let Some(hosted) = self.deployments.get_mut(deployment) else {
             return Err(format!("deployment {deployment} has no open buffer pool"));
         };
-        hosted.attach_host(deployment, client, attach)
+        let (attached, notices) = hosted.attach_host(deployment, client, attach)?;
+        for notice in notices {
+            self.notify(notice);
+        }
+        Ok(attached)
     }
 
     /// Reserves `units` free units of host region `region` for open session `client` in
@@ -655,7 +671,11 @@ impl Pools {
         let Some(hosted) = self.deployments.get_mut(deployment) else {
             return Err(format!("deployment {deployment} has no open buffer pool"));
         };
-        hosted.reserve_host(deployment, client, region, (units, grow))
+        let (reserved, notices) = hosted.reserve_host(deployment, client, region, (units, grow))?;
+        for notice in notices {
+            self.notify(notice);
+        }
+        Ok(reserved)
     }
 
     /// Ends reservation `reservation` of open session `client` in `deployment`'s pool, returning
@@ -666,9 +686,14 @@ impl Pools {
         client: ClientId,
         reservation: u64,
     ) -> Option<u32> {
-        self.deployments
-            .get_mut(deployment)
-            .and_then(|hosted| hosted.end_reservation(deployment, client, reservation))
+        let (left, notices) =
+            self.deployments
+                .get_mut(deployment)?
+                .end_reservation(deployment, client, reservation);
+        for notice in notices {
+            self.notify(notice);
+        }
+        left
     }
 
     /// Detaches host region `region` from open session `client` in `deployment`'s pool.
@@ -679,11 +704,17 @@ impl Pools {
         client: ClientId,
         region: &str,
     ) -> (bool, bool) {
-        self.deployments
+        let Some((detached, notices)) = self
+            .deployments
             .get_mut(deployment)
-            .map_or((true, true), |hosted| {
-                hosted.detach_host(deployment, client, region)
-            })
+            .map(|hosted| hosted.detach_host(deployment, client, region))
+        else {
+            return (true, true);
+        };
+        for notice in notices {
+            self.notify(notice);
+        }
+        detached
     }
 
     /// Reports, as [`Notice::HostRegionRetired`], each retiring host region that is retired: its
@@ -897,11 +928,12 @@ impl Pools {
             return;
         }
         let waiting = std::mem::take(&mut carrying.waiting);
+        let mut notices = Vec::new();
         for deployment in waiting {
             let Some(hosted) = self.deployments.get_mut(&deployment) else {
                 continue;
             };
-            match hosted.snapshot(&deployment, carrying.format) {
+            match hosted.snapshot(&deployment, carrying.format, &mut notices) {
                 Ok(Some(image)) => {
                     carrying
                         .outbox
@@ -917,6 +949,9 @@ impl Pools {
                     carrying.waiting.insert(deployment);
                 }
             }
+        }
+        for notice in notices {
+            self.notify(notice);
         }
     }
 
@@ -1002,12 +1037,18 @@ impl Pools {
         self.carrying = None;
         let mut descriptors = Vec::new();
         let mut boundaries = Vec::with_capacity(self.deployments.len());
-        for (deployment, hosted) in &mut self.deployments {
-            boundaries.push((
-                deployment.clone(),
-                hosted.boundary(deployment, &mut descriptors)?,
-            ));
+        let mut notices = Vec::new();
+        let built = (|| -> io::Result<()> {
+            for (deployment, hosted) in &mut self.deployments {
+                let boundary = hosted.boundary(deployment, &mut descriptors, &mut notices)?;
+                boundaries.push((deployment.clone(), boundary));
+            }
+            Ok(())
+        })();
+        for notice in notices {
+            self.notify(notice);
         }
+        built?;
         self.stopped = true;
         Ok(Some((boundaries, descriptors)))
     }

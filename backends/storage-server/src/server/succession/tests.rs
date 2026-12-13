@@ -1604,3 +1604,339 @@ fn a_successor_agrees_its_predecessors_protocol_until_the_update_commits() {
     control.stop();
     assert!(!thread.join().unwrap().0);
 }
+
+/// Regression: when cross-host streaming follows close concurrently with receiver-side host-region
+/// control operations (`AttachHost` / `ReserveHost` / `EndReservation` / `DetachHost`) and a live
+/// receiver Storage Server switchover (`handed`), neither the control operations nor switchover
+/// pre-copy (`snapshot`) may drop `Output::StopFollowRemote`:
+/// 1. The receiver's `SessionsInFlight::remote_follows` drains completely so live switchover
+///    converges cleanly (never hitting `something of the server stayed in flight (sessions)`).
+/// 2. Every receiver `lend-follow` helper returns its borrow cleanly to the lender, leaving zero
+///    pinned blocks on the lender so the lender's `Request::Evict` / `Request::SetTarget(0)`
+///    reclaims every committed block cleanly.
+#[test]
+fn receiver_host_control_ops_and_switchover_release_lender_follow_borrows() {
+    use ::storage::protocol::Key;
+    use ::storage::runtime::{HostAttachment, Region};
+
+    let secret = PeerSecret([0x6C; 32]);
+    let dir = tempfile::tempdir().unwrap();
+
+    // Lender server with TCP listener.
+    let lender_sock = dir.path().join("lender.sock");
+    let (l_listener, l_lock) = bound(&lender_sock);
+    let l_tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut l_server = server_on(l_listener);
+    let l_tcp_addr = match l_server.listen_tcp(l_tcp).unwrap() {
+        ::service::Endpoint::Tcp { host, port } => format!("{host}:{port}"),
+        other => panic!("expected TCP endpoint, got {other:?}"),
+    };
+    let l_control = Arc::new(Control::new().unwrap());
+    let l_thread = running(l_server, Arc::clone(&l_control), l_lock);
+
+    let mut l_daemon = ::storage::Client::connect(
+        &lender_sock,
+        Role::Head {
+            deployment: "model".into(),
+            epoch: 0,
+            generation: 0,
+            claim: None,
+        },
+    )
+    .unwrap();
+    let l_claim = l_daemon
+        .claim(Claimant::Head, 0, Vec::new(), Vec::new())
+        .unwrap();
+    l_daemon.admit_peers(secret).unwrap();
+    let mut l_engine = ::storage::Client::connect(
+        &lender_sock,
+        Role::Head {
+            deployment: "model".into(),
+            epoch: 0,
+            generation: 0,
+            claim: Some(l_claim),
+        },
+    )
+    .unwrap();
+
+    let make_open = || {
+        let region = |name: &str, units| Region {
+            name: name.into(),
+            tier: Medium::Device,
+            space: name.into(),
+            unit_bytes: 64,
+            part_bytes: 64,
+            reserved: 0,
+            units,
+            limit: units + 1,
+            segments: Vec::new(),
+            memory: String::new(),
+        };
+        Open {
+            oldest: runtime::VERSIONS.oldest(),
+            newest: Some(runtime::VERSIONS.newest()),
+            epoch: 0,
+            trial: false,
+            regions: vec![region("units", 8), region("rows", 8)],
+            classes: vec![Class {
+                units: 1,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: Some(::storage::runtime::Context::Appended { positions: 64 }),
+                pages: vec![(64, 64)],
+            }],
+            trajectory: 0,
+            groups: vec![Group {
+                id: GroupId(0),
+                memory: "gpu0".into(),
+                slots: 1,
+                regions: vec![vec![0]],
+                receives: Vec::new(),
+                parts: Vec::new(),
+            }],
+            schedulers: vec![vec![GroupId(0)]],
+        }
+    };
+    let (l_opened, l_descs) = l_engine.open_pool(make_open()).unwrap();
+    let mut l_pair = ::storage::QueuePair::open(l_descs.into_iter().next().unwrap(), true).unwrap();
+
+    // Lender attaches 4 owners, grows and commits one block each so `borrow_follow` pins real
+    // `shared` blocks in the lender's `BufferPool`.
+    let mut l_req = 1u64;
+    for owner in 1u64..=4 {
+        submit(
+            &mut l_pair,
+            l_req,
+            Request::Attach {
+                owner: OwnerId(owner),
+                group: GroupId(0),
+            },
+        );
+        assert!(matches!(
+            completion(&mut l_pair),
+            (id, Completion::Attached { .. }) if id == RequestId(l_req)
+        ));
+        l_req += 1;
+
+        submit(
+            &mut l_pair,
+            l_req,
+            Request::Grow {
+                group: GroupId(0),
+                stamp: owner,
+                items: vec![(OwnerId(owner), vec![(0, 1)])],
+            },
+        );
+        let place_req = l_req;
+        l_req += 1;
+        let (qid, comp) = completion(&mut l_pair);
+        assert_eq!(qid, RequestId(0));
+        let Completion::Upcall { question, .. } = comp else {
+            panic!("expected allocate Upcall, got {comp:?}");
+        };
+        submit(
+            &mut l_pair,
+            l_req,
+            Request::Reply {
+                question,
+                offsets: vec![Some((owner - 1) * 64)],
+                moves: Vec::new(),
+            },
+        );
+        l_req += 1;
+        assert!(matches!(
+            completion(&mut l_pair),
+            (id, Completion::Place { .. }) if id == RequestId(place_req)
+        ));
+
+        submit(
+            &mut l_pair,
+            l_req,
+            Request::Commit {
+                owner: OwnerId(owner),
+                class: 0,
+                at: 0,
+                key: Key([owner as u8; 32]),
+                tokens: 64,
+                after: Vec::new(),
+            },
+        );
+        assert_eq!(
+            completion(&mut l_pair),
+            (RequestId(l_req), Completion::Committed)
+        );
+        l_req += 1;
+    }
+
+    // Receiver server opens its session and starts 4 cross-host streaming follows against the
+    // lender's 4 owners.
+    let recv_sock = dir.path().join("receiver.sock");
+    let (r_listener, r_lock) = bound(&recv_sock);
+    let r_server = server_on(r_listener);
+    let r_control = Arc::new(Control::new().unwrap());
+    let r_thread = running(r_server, Arc::clone(&r_control), r_lock);
+
+    let mut r_daemon = ::storage::Client::connect(
+        &recv_sock,
+        Role::Head {
+            deployment: "model".into(),
+            epoch: 0,
+            generation: 0,
+            claim: None,
+        },
+    )
+    .unwrap();
+    let r_claim = r_daemon
+        .claim(Claimant::Head, 0, Vec::new(), Vec::new())
+        .unwrap();
+    r_daemon.admit_peers(secret).unwrap();
+    let mut r_engine = ::storage::Client::connect(
+        &recv_sock,
+        Role::Head {
+            deployment: "model".into(),
+            epoch: 0,
+            generation: 0,
+            claim: Some(r_claim),
+        },
+    )
+    .unwrap();
+    let (_r_opened, r_descs) = r_engine.open_pool(make_open()).unwrap();
+    let mut r_pair = ::storage::QueuePair::open(r_descs.into_iter().next().unwrap(), true).unwrap();
+
+    let mut r_req = 1u64;
+    for owner in 1u64..=4 {
+        submit(
+            &mut r_pair,
+            r_req,
+            Request::Attach {
+                owner: OwnerId(100 + owner),
+                group: GroupId(0),
+            },
+        );
+        assert!(matches!(
+            completion(&mut r_pair),
+            (id, Completion::Attached { .. }) if id == RequestId(r_req)
+        ));
+        r_req += 1;
+
+        submit(
+            &mut r_pair,
+            r_req,
+            Request::Import {
+                owner: OwnerId(100 + owner),
+                tables: vec![(0, 0, 2)],
+                lender: ::storage::runtime::Lender {
+                    endpoint: Some(l_tcp_addr.clone()),
+                    session: l_opened.session,
+                    owner: OwnerId(owner),
+                },
+                follow: true,
+                transport: ::storage::runtime::TransportCode(0),
+                trace: 0,
+            },
+        );
+        r_req += 1;
+    }
+
+    // Barrier: ensure all 4 follow requests are registered in the receiver's BufferPool.
+    submit(
+        &mut r_pair,
+        r_req,
+        Request::Attach {
+            owner: OwnerId(200),
+            group: GroupId(0),
+        },
+    );
+    assert!(matches!(
+        completion(&mut r_pair),
+        (id, Completion::Attached { .. }) if id == RequestId(r_req)
+    ));
+
+    // Detach all 4 owners on the lender (emitting `Event::FollowEnded` to the receiver) while
+    // concurrently driving host-region control ops on the receiver (`AttachHost` / `ReserveHost` /
+    // `EndReservation` / `DetachHost`), the exact overlap that previously dropped
+    // `Output::StopFollowRemote` in `Deployment::deliver`.
+    for owner in 1u64..=4 {
+        submit(
+            &mut l_pair,
+            l_req,
+            Request::Detach {
+                owner: OwnerId(owner),
+                after: Vec::new(),
+            },
+        );
+        assert_eq!(
+            completion(&mut l_pair),
+            (RequestId(l_req), Completion::Done)
+        );
+        l_req += 1;
+    }
+
+    let attach = HostAttachment {
+        region: Region {
+            name: "switch-host".into(),
+            tier: Medium::Host,
+            space: "switch-host".into(),
+            unit_bytes: 64,
+            part_bytes: 64,
+            reserved: 0,
+            units: 4,
+            limit: 8,
+            segments: Vec::new(),
+            memory: String::new(),
+        },
+        bindings: vec![(0, 1)],
+        parts: Vec::new(),
+    };
+    let _ = r_engine.attach_host(attach).unwrap();
+    for _ in 0..8 {
+        let (reservation, _) = r_engine
+            .reserve_host("switch-host".into(), 2, 8)
+            .unwrap()
+            .expect("host reservation must succeed");
+        r_engine.end_reservation(reservation).unwrap();
+    }
+    let _ = r_engine.detach_host("switch-host".into()).unwrap();
+
+    // Live switchover on the receiver MUST converge cleanly (proving `SessionsInFlight` is empty
+    // with zero leaked `remote_follows` entries), and a second back-to-back idle switchover must
+    // also converge cleanly.
+    let (r_thread, r_control, _) = handed(r_thread, &r_control);
+    let (r_thread, r_control, _) = handed(r_thread, &r_control);
+
+    // Every follow borrow on the lender must have been returned so the lender can evict all 4
+    // cached blocks cleanly and report 0 blocks left in `"units"`.
+    let keys: Vec<Key> = (1u8..=4).map(|owner| Key([owner; 32])).collect();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        submit(&mut l_pair, l_req, Request::Evict { keys: keys.clone() });
+        assert!(matches!(
+            completion(&mut l_pair),
+            (id, Completion::Evicted { .. }) if id == RequestId(l_req)
+        ));
+        l_req += 1;
+
+        let listing = l_daemon.list().unwrap();
+        let units_blocks: u32 = listing
+            .buffer_pools
+            .iter()
+            .flat_map(|bp| &bp.blocks)
+            .filter(|b| b.region == "units")
+            .map(|b| b.blocks)
+            .sum();
+        if units_blocks == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "lender still had {units_blocks} pinned blocks after receiver switchover (leaked follow borrow)"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    r_control.stop();
+    assert!(!r_thread.join().unwrap().0);
+    l_control.stop();
+    assert!(!l_thread.join().unwrap().0);
+}
