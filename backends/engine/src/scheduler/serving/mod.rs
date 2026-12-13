@@ -1279,7 +1279,7 @@ impl Scheduler {
         if self.blocks.evicts.pending_evicts.is_empty() {
             return;
         }
-        let keys = std::mem::take(&mut self.blocks.evicts.pending_evicts);
+        let keys = self.blocks.evicts.pending_evicts.take();
         let marked = &self.blocks.evicts.maintenance;
         let (maintenance, online): (Vec<storage::Key>, Vec<storage::Key>) =
             keys.into_iter().partition(|key| marked.contains(key));
@@ -1304,7 +1304,7 @@ impl Scheduler {
         if self.blocks.evicts.kept.is_empty() {
             return;
         }
-        let keys = std::mem::take(&mut self.blocks.evicts.kept);
+        let keys = self.blocks.evicts.kept.take();
         self.submit_evicts(keys);
     }
 
@@ -1319,7 +1319,7 @@ impl Scheduler {
         for key in keys {
             self.blocks.reserve.kept(key);
         }
-        self.pair.cancel_held_evicts(|key| keys.contains(key));
+        self.pair.cancel_held_evict_keys(keys);
     }
 
     /// Single-key variant of [`Self::clear_evict_retries`] for `Completion::Committed` and
@@ -1327,7 +1327,7 @@ impl Scheduler {
     pub(super) fn clear_evict_retry_key(&mut self, key: &storage::Key) {
         self.blocks.evicts.clear_retry_key(key);
         self.blocks.reserve.kept(key);
-        self.pair.cancel_held_evicts(|k| k == key);
+        self.pair.cancel_held_evict_key(key);
     }
 
     /// Whether every group that caches `key` currently holds it (`holder_count > 0`), so no group
@@ -2354,12 +2354,8 @@ impl Scheduler {
                     || !self.tier.store_copies.is_empty()
                     || !self.tier.load_copies.is_empty();
                 if has_active_hold {
-                    let mut kept_seen: HashSet<
-                        storage::Key,
-                        crate::scheduler::catalogue::FastBuildHasher,
-                    > = self.blocks.evicts.kept.iter().copied().collect();
                     for key in asked {
-                        if !evicted.contains(key) && kept_seen.insert(*key) {
+                        if !evicted.contains(key) {
                             self.blocks.evicts.kept.push(*key);
                         }
                     }

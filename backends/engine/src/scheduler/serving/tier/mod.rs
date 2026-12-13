@@ -90,7 +90,7 @@ pub(in crate::scheduler) struct DemoteUnheld {
     pub(super) reservations: Reservations,
     /// Pending host-store keys awaited by this region's `DemoteUnheld`, mapped to the exact
     /// `Contexts` block on this region to demote once the store of the key settles.
-    pub(super) pending: HashMap<Key, QueuedDemote>,
+    pub(super) pending: HashMap<Key, QueuedDemote, FastBuildHasher>,
     /// Remaining superseded checkpoints and sub-block tail blocks queued for incremental
     /// `Input::Reclaim` slices bounded by `Pair::max_evict_keys()`.
     pub(super) queued_reclaims: VecDeque<usize>,
@@ -119,7 +119,7 @@ pub(in crate::scheduler) struct Freeing {
 #[derive(Default)]
 pub(in crate::scheduler) struct EvictionDemotes {
     /// Active eviction-demote keys mapped to their `(group_index, class)` when known.
-    keys: HashMap<Key, Option<(usize, u8)>>,
+    keys: HashMap<Key, Option<(usize, u8)>, FastBuildHasher>,
     /// Exact count of active eviction-demote keys per `(group_index, class)`.
     by_group_class: HashMap<(usize, u8), usize>,
     /// Exact count of active eviction-demote keys per `group_index`.
@@ -227,14 +227,14 @@ pub(in crate::scheduler) struct TierState {
     pub(in crate::scheduler) closed: Vec<u8>,
     /// The keys of the blocks the closed classes' host regions still hold. A
     /// `Message::CloseHost` is answered once none is left.
-    pub(in crate::scheduler) closed_keys: HashSet<Key>,
+    pub(in crate::scheduler) closed_keys: HashSet<Key, FastBuildHasher>,
     /// The `Message::CloseHost` replies not yet sent: `true` once the closed regions hold no
     /// block of this scheduler, `false` when the regions are stored to again or detached first.
     pub(in crate::scheduler) pending_closes: Vec<Sender<bool>>,
     /// The keys of the blocks the switch under way stored to its switch-time host regions. A
     /// close ends the switch, after which every block the regions hold is an earlier switch's;
     /// a reservation short of units frees those first ([`Scheduler::evict_host`]).
-    pub(in crate::scheduler) kept: HashSet<Key>,
+    pub(in crate::scheduler) kept: HashSet<Key, FastBuildHasher>,
     /// The `Message::EvictHost`s waiting for the pool to answer their evictions.
     pub(in crate::scheduler) freeing: Vec<Freeing>,
     /// The stores queued under each reservation so far, one unit each: an upper bound of the
@@ -244,11 +244,11 @@ pub(in crate::scheduler) struct TierState {
     /// Calibrated host-link transfer rate (`bytes/s`) for load-phase lower-bound logging.
     pub(in crate::scheduler) host_link_bytes_per_second: Option<u64>,
     /// Keys the write policy offered to the host tier, each once.
-    pub(in crate::scheduler) offered: HashSet<Key>,
+    pub(in crate::scheduler) offered: HashSet<Key, FastBuildHasher>,
     /// Keys admitted into `Contexts.shared` after an immediate `Completion::Loaded` with no copy.
-    pub(in crate::scheduler) unfilled_loaded: HashSet<Key>,
+    pub(in crate::scheduler) unfilled_loaded: HashSet<Key, FastBuildHasher>,
     /// Machine `Store`s not yet ended, by the digest key they copy.
-    pub(in crate::scheduler) storing: HashMap<Key, Storing>,
+    pub(in crate::scheduler) storing: HashMap<Key, Storing, FastBuildHasher>,
     /// Queued host-tier store keys waiting to be submitted within `copy_budget`, by bucket.
     pub(in crate::scheduler) pending_stores: BTreeMap<Bucket, VecDeque<Key>>,
     /// Total device bytes of host-tier `Request::Store` batches currently in flight per group:
@@ -259,8 +259,9 @@ pub(in crate::scheduler) struct TierState {
     /// paired with the copy's `(group, class)` so `Message::DetachHost` can expedite and drain
     /// in-flight copies for detached classes.
     pub(in crate::scheduler) store_copies: HashMap<u64, (GroupId, u8, Vec<Key>)>,
-    /// Keys of granted reclaims whose block a host-tier store still copies.
-    pub(in crate::scheduler) behind_stores: Vec<Key>,
+    /// Keys of granted reclaims whose block a host-tier store still copies (O(1) removal in
+    /// [`Scheduler::stored`]).
+    pub(in crate::scheduler) behind_stores: HashSet<Key, FastBuildHasher>,
     /// Keys whose host-tier store was triggered (or joined) by device eviction pressure.
     pub(in crate::scheduler) eviction_demotes: EvictionDemotes,
     /// `List`s submitted in FIFO order.
@@ -292,19 +293,19 @@ impl TierState {
             hosted,
             switch_hosted: Vec::new(),
             closed: Vec::new(),
-            closed_keys: HashSet::new(),
+            closed_keys: HashSet::with_hasher(FastBuildHasher),
             pending_closes: Vec::new(),
-            kept: HashSet::new(),
+            kept: HashSet::with_hasher(FastBuildHasher),
             freeing: Vec::new(),
             reserved_stores: HashMap::new(),
             host_link_bytes_per_second: None,
-            offered: HashSet::new(),
-            unfilled_loaded: HashSet::new(),
-            storing: HashMap::new(),
+            offered: HashSet::with_hasher(FastBuildHasher),
+            unfilled_loaded: HashSet::with_hasher(FastBuildHasher),
+            storing: HashMap::with_hasher(FastBuildHasher),
             pending_stores: BTreeMap::new(),
             store_bytes_in_flight: HashMap::new(),
             store_copies: HashMap::new(),
-            behind_stores: Vec::new(),
+            behind_stores: HashSet::with_hasher(FastBuildHasher),
             eviction_demotes: EvictionDemotes::default(),
             listing: VecDeque::new(),
             catalogue_known: false,
@@ -1156,11 +1157,8 @@ impl Scheduler {
                 .filter(|key| !all_held.contains(key) && !self.committing(key))
                 .collect();
             if !stale.is_empty() {
-                self.blocks
-                    .evicts
-                    .pending_evicts
-                    .retain(|key| !stale.contains(key));
-                self.blocks.evicts.kept.retain(|key| !stale.contains(key));
+                self.blocks.evicts.pending_evicts.remove_all(&stale);
+                self.blocks.evicts.kept.remove_all(&stale);
             }
         }
         self.perform();
