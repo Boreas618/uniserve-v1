@@ -1240,12 +1240,29 @@ impl EpochLoop {
     /// update's other side grow into them (`Shrunk`), and states the chunks the group still maps
     /// to the scheduler (`Message::StepChunks`). A release whose unmapping diverged between ranks
     /// fails the epoch: no later step of it is safe.
-    fn release_vacant_chunks(
+    pub(in crate::process) fn release_vacant_chunks(
         &mut self,
         scheduler: usize,
         group: storage::runtime::GroupId,
         chunks: Vec<u32>,
     ) {
+        // `Output::VacantStepChunks` is emitted exclusively by a draining scheduler. Ignore stale
+        // drain chunk releases once `Promote` begins or outside `Lifecycle::Draining`, and run
+        // active drain releases on `Lane::Scheduler(scheduler)` so `scheduler_barriers()` in
+        // `Promote` and `Drain` waits for them before `grow_step_pages` or `Drained`.
+        if self.control.lifecycle() != hlse_core::epoch::Lifecycle::Draining
+            || self.control.is_promoting()
+        {
+            tracing::info!(
+                scheduler,
+                group = group.0,
+                ?chunks,
+                lifecycle = ?self.control.lifecycle(),
+                promoting = self.control.is_promoting(),
+                "ignoring stale vacant step-chunk release outside active drain"
+            );
+            return;
+        }
         let Some(engine) = self.engine.as_ref() else {
             return;
         };
@@ -1260,7 +1277,7 @@ impl EpochLoop {
         let binding = Arc::clone(&engine.execution.binding);
         let cancel = Arc::clone(&self.cancel);
         self.dispatch(FnJob::new(
-            Lane::Detached("release-step-chunks"),
+            Lane::Scheduler(scheduler),
             move |background| {
                 if cancel.is_cancelled() {
                     return None;
