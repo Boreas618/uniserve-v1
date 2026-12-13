@@ -569,6 +569,13 @@ impl Allocator {
             .map_or((0, 0), |idx| self.instances[idx].usage(arena))
     }
 
+    /// Physical slab-occupied `(occupied_bytes, effective_quota_bytes)` for `arena`, counting
+    /// carved small-class slab cells that cannot back larger classes until their runs empty.
+    pub(super) fn occupied_usage(&self, arena: u32) -> (u64, u64) {
+        self.lookup_instance(arena)
+            .map_or((0, 0), |idx| self.instances[idx].occupied_usage(arena))
+    }
+
     pub(super) fn bytes(&self, arena: u32) -> u64 {
         self.lookup_instance(arena)
             .map_or(0, |idx| self.instances[idx].bytes(arena))
@@ -1146,6 +1153,14 @@ impl LedgerAllocator {
                 .fold(0u64, u64::saturating_add),
         };
         (held, self.effective_quota(arena))
+    }
+
+    fn occupied_usage(&self, arena: u32) -> (u64, u64) {
+        let occupied = match &self.backend {
+            Backend::Native(slabs) => slabs.occupied_bytes(arena),
+            Backend::Custom(_) => return self.usage(arena),
+        };
+        (occupied, self.effective_quota(arena))
     }
 
     fn bytes(&self, arena: u32) -> u64 {

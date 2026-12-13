@@ -2310,6 +2310,87 @@ impl Scheduler {
         (wanted, running)
     }
 
+    /// Pages every running request on groups placing in `rw` owes in `rw` through its next block
+    /// boundary, including one upcoming checkpoint per active writing request for each
+    /// overwritten context in `rw`.
+    ///
+    /// For overwritten recurrent-state contexts whose fixed live slot is already held,
+    /// `whole.beyond(&held)` in [`Self::running_owed`] yields zero until a checkpoint `Grow` is in
+    /// flight. Including one upcoming checkpoint per active writing request (when no checkpoint
+    /// `Grow` is already in flight for that request) accounts for the next boundary's checkpoint
+    /// working set across both [`Self::writable_unmet`] and [`Scheduler::dual_rw_reserve_bytes`],
+    /// while returning zero when idle so unused `rw` segments still yield to `ro`.
+    pub(in crate::scheduler) fn writable_next_block_places(&self, rw: u32) -> Places {
+        let block = self.arenas.block_size.max(1);
+        let preempted = self.serving.preempted();
+        let mut wanted = Places::default();
+        for index in 0..self.groups.len() {
+            if !self.group_places_in(index, rw) {
+                continue;
+            }
+            let (owed, _) = self.running_owed(index, None, |record, reserved| {
+                record.max(reserved).next_multiple_of(block) + 1
+            });
+            for (&size, &pages) in owed.iter() {
+                if size.0 == rw && pages > 0 {
+                    wanted.add(size, pages);
+                }
+            }
+            if self.arenas.overwritten.is_empty() {
+                continue;
+            }
+            let mut overwritten_rw = Places::default();
+            for &class in &self.arenas.overwritten {
+                if let Some(each) = self.class_places(index, class) {
+                    for (&size, &pages) in each.iter() {
+                        if size.0 == rw && pages > 0 {
+                            overwritten_rw.add(size, pages);
+                        }
+                    }
+                }
+            }
+            if overwritten_rw.is_empty() {
+                continue;
+            }
+            let mut upcoming_checkpoints = 0u64;
+            for (&request, &home) in &self.requests.homes {
+                if home != index || preempted.contains(&request) {
+                    continue;
+                }
+                if self.serving.requests().get(request).is_none() {
+                    continue;
+                }
+                let Some(entry) = self.requests.get(&request) else {
+                    continue;
+                };
+                if !entry.binding.writes {
+                    continue;
+                }
+                let has_live_overwritten = self
+                    .arenas
+                    .overwritten
+                    .iter()
+                    .all(|&class| entry.binding.strays.contains(&(class, 0)));
+                if !has_live_overwritten {
+                    continue;
+                }
+                let growing_checkpoint = self.control.growing_values().iter().any(|grow| {
+                    grow.request() == request && {
+                        let (base, top) = grow.positions();
+                        self.checkpoint(request, base, top) > 0
+                    }
+                });
+                if !growing_checkpoint {
+                    upcoming_checkpoints = upcoming_checkpoints.saturating_add(1);
+                }
+            }
+            if upcoming_checkpoints > 0 {
+                wanted.add_all(&overwritten_rw, upcoming_checkpoints);
+            }
+        }
+        wanted
+    }
+
     /// Whether writable arena `rw` has demand its room would not meet once it gave `segments`
     /// whole segments of `segment_bytes` to its read-only partner, so that the partner evicts its
     /// own unheld blocks instead of taking them ([`Scheduler::grow_immutable`]). The demand of the
@@ -2320,10 +2401,10 @@ impl Scheduler {
     /// - a request that ran there and was preempted waits to be readmitted
     ///   ([`Scheduler::resumable_preempted`], of the requests a step launched): its pages come
     ///   back to `rw` when it resumes, and a segment taken meanwhile keeps it out;
-    /// - the pages every running request owes through its next block ([`Scheduler::running_owed`]
-    ///   through the end of the block after the one its record or reservation reaches into) are
-    ///   not placed, now and together, by `rw`'s free slots and cells beside pages of the largest
-    ///   of their sizes that fill the segments given ([`Scheduler::room_now_holds`]).
+    /// - the pages every running request owes through its next block
+    ///   ([`Scheduler::writable_next_block_places`], including upcoming overwritten checkpoints)
+    ///   are not placed, now and together, by `rw`'s free slots and cells beside pages of the
+    ///   largest of their sizes that fill the segments given ([`Scheduler::room_now_holds`]).
     ///
     /// Requests of equal lengths that decode together reach their next blocks at the same step,
     /// and a page size is short whatever the arena's free bytes when no slot of it is vacant and
@@ -2336,7 +2417,6 @@ impl Scheduler {
         segment_bytes: u64,
         segments: u64,
     ) -> bool {
-        let block = self.arenas.block_size.max(1);
         // The requests that ran and gave way, and wait to be readmitted: not those still to be
         // admitted for the first time, nor those whose blocks load from the host tier.
         let readmitting: Vec<RequestId> = self
@@ -2344,7 +2424,6 @@ impl Scheduler {
             .into_iter()
             .filter(|id| self.requests.get(id).is_some_and(|entry| entry.cursor.seen))
             .collect();
-        let mut wanted = Places::default();
         for index in 0..self.groups.len() {
             if !self.group_places_in(index, rw) {
                 continue;
@@ -2360,15 +2439,8 @@ impl Scheduler {
             if waiting || readmitting.iter().any(homed) {
                 return true;
             }
-            let (owed, _) = self.running_owed(index, None, |record, reserved| {
-                record.max(reserved).next_multiple_of(block) + 1
-            });
-            for (&size, &pages) in owed.iter() {
-                if size.0 == rw && pages > 0 {
-                    wanted.add(size, pages);
-                }
-            }
         }
+        let mut wanted = self.writable_next_block_places(rw);
         // The largest page size owed stands for the segments given: pages of it that fill them.
         let Some(largest) = wanted
             .iter()

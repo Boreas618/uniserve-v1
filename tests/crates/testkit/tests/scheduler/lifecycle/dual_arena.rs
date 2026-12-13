@@ -2782,3 +2782,134 @@ fn concurrent_host_hits_beyond_dual_arena_device_cache_all_finish() {
         );
     }
 }
+
+/// Regression for `#743`: on a hybrid model combining a large overwritten recurrent-state class
+/// with small KV/state classes in a dual-arena pool (`free_pool == 0`), steady concurrent decode
+/// across multiple checkpoint waves must account for both physical carved small-class slab cells
+/// (`Slabs::occupied_bytes`) and active requests' upcoming checkpoint working set
+/// (`writable_next_block_places`) so `RwToRo` and `RoToRw` never ping-pong and zero requests are
+/// preempted.
+#[test]
+fn dual_arena_hybrid_overwritten_and_small_kv_stays_free_of_ping_pong() {
+    let hybrid = [
+        (ContextDecl::append(), BLOCK),    // kv
+        (ContextDecl::overwrite(), BLOCK), // gdn (large overwritten state)
+        (ContextDecl::overwrite(), BLOCK), // ple
+        (ContextDecl::overwrite(), BLOCK), // ring
+        (ContextDecl::append(), BLOCK),    // mtp
+        (ContextDecl::overwrite(), BLOCK), // mtp_ring (tiny state)
+    ];
+    // Large overwritten class (3 MiB -> 4 MiB slab cell) + 5 small classes (2 KiB..64 KiB) that
+    // carve 5 whole 4 MiB cells while holding tiny logical bytes.
+    let shapes = [64 << 10, 3 << 20, 32 << 10, 8 << 10, 16 << 10, 2 << 10];
+    let pool_units = 96u32;
+    let mut rw_mapped = 48u32;
+    let mut ro_mapped = 48u32;
+    let mut harness = Deployment::tokens()
+        .cache(&hybrid)
+        .shapes(&shapes)
+        .kv_units(rw_mapped)
+        .dual_arena(ro_mapped)
+        .kv_limit(pool_units)
+        .batch(8, 32)
+        .chunk(16)
+        .build();
+    let rw = harness.region("kv-0");
+    let ro = harness.region("kv-0-ro");
+    harness.apply(Message::PoolCapacity(rw, pool_units, 1));
+
+    // Launch 6 concurrent decode requests crossing 6 checkpoint boundaries each (prompt 12,
+    // decode 24 = 6 blocks of 4 tokens).
+    let ids: Vec<_> = (1u64..=6)
+        .map(|seq| harness.submit(token(seq, 12, 24)))
+        .collect();
+
+    let mut seen_outputs = harness.outputs().len();
+    let mut rw_to_ro_shifts = 0usize;
+    let mut ro_to_rw_shifts = 0usize;
+    let mut trace = Vec::new();
+    for _ in 0..1200 {
+        harness.step();
+        let all_outputs = harness.outputs();
+        let pending: Vec<(u8, u8, u32, engine::scheduler::ExpandFlightId)> = all_outputs
+            [seen_outputs..]
+            .iter()
+            .filter_map(|out| match out {
+                Output::ExpandArena {
+                    target,
+                    donor,
+                    units,
+                    flight_id,
+                } => Some((*target, *donor, *units, *flight_id)),
+                _ => None,
+            })
+            .collect();
+        seen_outputs = all_outputs.len();
+        for (target, donor, units, flight_id) in pending {
+            trace.push((target, donor, units, rw_mapped, ro_mapped));
+            let donor_cur = if donor == rw { rw_mapped } else { ro_mapped };
+            let shift = units.min(donor_cur.saturating_sub(1));
+            if shift == 0 {
+                harness.apply(Message::CancelExpand {
+                    target,
+                    flight_id,
+                    free_units: None,
+                    donor_pinned: true,
+                });
+                continue;
+            }
+            let new_donor = donor_cur - shift;
+            let (tx_d, rx_d) = bounded(1);
+            harness.apply(Message::Resize(donor, new_donor, tx_d));
+            harness.run_until(40, |_| !rx_d.is_empty());
+            let Ok(actual_donor) = rx_d.try_recv() else {
+                harness.apply(Message::CancelExpand {
+                    target,
+                    flight_id,
+                    free_units: None,
+                    donor_pinned: true,
+                });
+                continue;
+            };
+            let freed = donor_cur.saturating_sub(actual_donor);
+            if freed == 0 {
+                harness.apply(Message::CancelExpand {
+                    target,
+                    flight_id,
+                    free_units: None,
+                    donor_pinned: true,
+                });
+                continue;
+            }
+            if target == ro {
+                rw_to_ro_shifts += 1;
+                rw_mapped = actual_donor;
+                ro_mapped += freed;
+            } else {
+                ro_to_rw_shifts += 1;
+                ro_mapped = actual_donor;
+                rw_mapped += freed;
+            }
+            let new_target = if target == ro { ro_mapped } else { rw_mapped };
+            let (tx_t, rx_t) = bounded(1);
+            harness.apply(Message::Resize(target, new_target, tx_t));
+            harness.run_until(40, |_| !rx_t.is_empty());
+            let _ = rx_t.try_recv();
+        }
+        if ids.iter().all(|&id| harness.terminal(id).is_some()) {
+            break;
+        }
+    }
+
+    for &id in &ids {
+        assert!(
+            harness.finished_with(id, FinishReason::MaxTokens),
+            "hybrid dual-arena request {id:?} must finish cleanly (trace={trace:?}): {:?}",
+            harness.terminal(id)
+        );
+    }
+    assert!(
+        rw_to_ro_shifts == 0 || ro_to_rw_shifts == 0,
+        "hybrid dual-arena steady decode must not ping-pong between RwToRo ({rw_to_ro_shifts}) and RoToRw ({ro_to_rw_shifts}); trace={trace:?}"
+    );
+}

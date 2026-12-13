@@ -310,6 +310,21 @@ impl Scheduler {
                             });
                         }
                     }
+                    StoreEnd::Lost(StoreLoss::Skipped) => {
+                        // The pool skipped copying `key` because a usable host copy already exists
+                        // or is being filled by another group, or no device copy remains in this
+                        // group. For an unheld cached block, none of these is a host-keep failure:
+                        // reclaim this group's local device entry (if still present) without
+                        // failing the reclaim pass or re-queueing under the reservation.
+                        if handled_blocks.insert(target.block)
+                            && self.blocks.catalogue.key_of(target.block).is_some()
+                        {
+                            self.reclaim_for_maintenance(target.block);
+                            self.take(Input::Reclaim {
+                                block: target.block,
+                            });
+                        }
+                    }
                     StoreEnd::Lost(loss) => {
                         let group = self.groups.get(target.group_idx).map(WorkerGroup::id);
                         let Some(demote) = self.tier.demoting_unheld.get_mut(&region) else {
@@ -358,7 +373,7 @@ impl Scheduler {
                 failed_buckets.insert(bucket);
             }
             let loss = match &effective_end {
-                StoreEnd::Held => None,
+                StoreEnd::Held | StoreEnd::Lost(StoreLoss::Skipped) => None,
                 StoreEnd::Lost(loss) => Some(KeepFailure::Store {
                     key,
                     loss: loss.clone(),
@@ -398,6 +413,15 @@ impl Scheduler {
         self.store_again_for_bounds(bounds_again);
         for (index, block, key, class) in completed_eviction_demotes {
             if self.blocks.catalogue.key_of(block).is_some() {
+                continue;
+            }
+            // Only track `Reserve::awaiting_evict` when `self.perform()` actually queued an
+            // eviction for `key`. If a concurrent `SetTarget` + `Listing::Shrunk` already forgot
+            // `block`, no `Request::Evict` will be sent and registering `key` would leak
+            // `returning(index)` forever, deadlocking `BoundMode::Compact`.
+            if !self.blocks.evicts.pending_evicts.contains(&key)
+                && !self.tier.behind_stores.contains(&key)
+            {
                 continue;
             }
             if let Some(places) = self.eviction_places_for_class(index, class) {

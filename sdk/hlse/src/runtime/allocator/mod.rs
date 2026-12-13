@@ -451,4 +451,60 @@ mod tests {
         assert_eq!(echo.deallocated, [page]);
         assert_eq!(echo.fixed, [(page, true), (page, false)]);
     }
+
+    #[test]
+    fn slabs_occupied_bytes_counts_carved_small_class_cells_beyond_held_bytes() {
+        const LARGE: u64 = 28_864_512;
+        const SMALL_A: u64 = 2_304;
+        const SMALL_B: u64 = 15_360;
+        const ARENA_BYTES: u64 = 256 * 1024 * 1024;
+        let arena = Arena {
+            index: 0,
+            medium: Medium::Device,
+            bytes: ARENA_BYTES,
+            pages: vec![(SMALL_A, 256), (SMALL_B, 256), (LARGE, 256)],
+            granularity: 0,
+        };
+        let mut slabs = slab::Slabs::new_native(1, u64::MAX, vec![arena]);
+        assert_eq!(slabs.held_bytes(0), 0);
+        assert_eq!(slabs.occupied_bytes(0), 0);
+
+        let demand = |bytes: u64| Demand {
+            request: Request::new(RequestId(1), None),
+            context: 0,
+            arena: 0,
+            bytes,
+            align: 256,
+            position: 0,
+            optional: false,
+            copy_of: None,
+        };
+        let offsets = slabs.allocate_native(&[demand(SMALL_A), demand(SMALL_B)], |_| 0);
+        let off_a = offsets[0].expect("small class A placed");
+        let off_b = offsets[1].expect("small class B placed");
+
+        // Two small pages hold ~17 KiB logically, yet carve two whole LARGE-sized slab cells.
+        assert_eq!(slabs.held_bytes(0), SMALL_A + SMALL_B);
+        assert_eq!(slabs.occupied_bytes(0), 2 * LARGE);
+
+        // A bounded shrink below the higher carved cell must still count past-end occupied cells.
+        slabs.set_arena_quota(0, LARGE);
+        assert_eq!(slabs.occupied_bytes(0), 2 * LARGE);
+
+        // Releasing both small pages frees both runs and returns occupied bytes to zero.
+        slabs.deallocate_native(&[
+            Page {
+                arena: 0,
+                offset: off_a,
+                bytes: SMALL_A,
+            },
+            Page {
+                arena: 0,
+                offset: off_b,
+                bytes: SMALL_B,
+            },
+        ]);
+        assert_eq!(slabs.held_bytes(0), 0);
+        assert_eq!(slabs.occupied_bytes(0), 0);
+    }
 }

@@ -1161,6 +1161,9 @@ impl Scheduler {
                     .pending_evicts
                     .retain(|key| !stale.contains(key));
                 self.blocks.evicts.kept.retain(|key| !stale.contains(key));
+                for key in &stale {
+                    self.blocks.reserve.kept(key);
+                }
             }
         }
         self.perform();

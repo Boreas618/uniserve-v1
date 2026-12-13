@@ -611,7 +611,7 @@ impl Scheduler {
                 if step_demand == 0 {
                     continue;
                 }
-                let (rw_held, rw_size) = self.allocator.usage(rw);
+                let (rw_held, rw_size) = self.allocator.occupied_usage(rw);
                 let rw_free = rw_size.saturating_sub(rw_held);
                 let free_pool = match self.free_pool_bytes(rw, ro) {
                     Ok(bytes) => bytes,
@@ -726,7 +726,7 @@ impl Scheduler {
                     }
                 };
                 if free_pool > 0 {
-                    let (ro_held, ro_size) = self.allocator.usage(ro);
+                    let (ro_held, ro_size) = self.allocator.occupied_usage(ro);
                     let ro_free = ro_size.saturating_sub(ro_held);
                     let ro_step_demand = ro_need.bytes().get(&ro).copied().unwrap_or(0);
                     let low = match self.dual_low_watermark_bytes(rw, ro_step_demand) {
@@ -772,7 +772,11 @@ impl Scheduler {
             // while it is in flight (or temporarily deferred by `SharedSession`/`Draining` while
             // `rw` retains surplus above `rw_high`), the publishes that lack room stay parked in
             // `rw` instead of evicting shared prefix blocks from `ro`.
-            let rw_reserve = rw_reserve_bytes.get(&rw).copied().unwrap_or(0);
+            let rw_reserve = rw_reserve_bytes
+                .get(&rw)
+                .copied()
+                .unwrap_or(0)
+                .max(self.dual_rw_reserve_bytes(rw));
             if !ro_bounded {
                 match self.grow_immutable(ro, lack_bytes, rw_reserve) {
                     super::super::arenas::ImmutableGrowth::Expanding
@@ -1027,9 +1031,11 @@ impl Scheduler {
         }
     }
 
-    /// Exact scheduled-batch reserve bytes required in mutable arena `rw` across all groups that
-    /// map it, so reactive publish relief (`relieve_immutable_publish`) respects the same
-    /// `rw_keep` floor as proactive [`Self::refill_immutable`].
+    /// Reserve bytes required in mutable arena `rw` across all groups that map it: the maximum of
+    /// currently scheduled batch demand and running requests' next-block working set (including
+    /// upcoming overwritten checkpoints), so neither proactive [`Self::refill_immutable`] nor
+    /// reactive `relieve_immutable_publish` strips `rw` below its next checkpoint wave between
+    /// `Grow` steps.
     pub(in crate::scheduler) fn dual_rw_reserve_bytes(&self, rw: u32) -> u64 {
         let mut need = Places::default();
         for index in 0..self.groups.len() {
@@ -1037,7 +1043,14 @@ impl Scheduler {
                 need.add_all(&class.places, class.demand);
             }
         }
-        need.bytes().get(&rw).copied().unwrap_or(0)
+        let scheduled = need.bytes().get(&rw).copied().unwrap_or(0);
+        let next_block = self
+            .writable_next_block_places(rw)
+            .bytes()
+            .get(&rw)
+            .copied()
+            .unwrap_or(0);
+        scheduled.max(next_block)
     }
 
     /// Dual-arena context classes on group `index` targeting their immutable partner (`ro`), each
@@ -1310,6 +1323,8 @@ impl Scheduler {
         for (block, key, places) in reclaim_offered {
             if self.blocks.catalogue.key_of(block).is_none()
                 && let (Some(group), Some(key), Some(places)) = (reserve_group, key, places)
+                && (self.blocks.evicts.pending_evicts.contains(&key)
+                    || self.tier.behind_stores.contains(&key))
             {
                 self.blocks.reserve.evicted(group, key, &places);
             }
@@ -1320,6 +1335,8 @@ impl Scheduler {
                 demoted += 1;
             } else if self.blocks.catalogue.key_of(block).is_none()
                 && let (Some(group), Some(places)) = (reserve_group, places)
+                && (self.blocks.evicts.pending_evicts.contains(&key)
+                    || self.tier.behind_stores.contains(&key))
             {
                 self.blocks.reserve.evicted(group, key, &places);
             }

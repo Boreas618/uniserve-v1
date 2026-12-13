@@ -4452,3 +4452,181 @@ fn evict_in_and_unheld_count_skip_held_and_demoting_blocks_in_o1() {
     assert_eq!(sched.blocks.catalogue.evictable_len(host_class), 1);
     assert_eq!(sched.unheld_named_for_class(0, host_class), 1);
 }
+
+/// Regression for `#750`: when a block undergoing eviction-triggered host demotion (or sitting in
+/// `pending_evicts`) is already evicted server-side by `SetTarget` and forgotten via
+/// `Listing::Shrunk`, neither `stored()` nor `finish_forget_shrunk()` may leave a phantom key in
+/// `Reserve::awaiting_evict` (which would keep `returning(group) > 0` forever and deadlock
+/// `BoundMode::Compact`).
+#[test]
+fn eviction_demote_forgotten_by_shrunk_listing_does_not_leak_reserve() {
+    use super::super::reserve::EvictOutcome;
+
+    let prompt_a: Vec<u32> = (400..424).collect();
+    let prompt_b: Vec<u32> = (500..524).collect();
+    let (_prefix_a, snap_a) = derive_hybrid_block_keys(&prompt_a);
+    let (_prefix_b, snap_b) = derive_hybrid_block_keys(&prompt_b);
+
+    let (mut sched, mut pool, _, _) = make_hybrid_scheduler();
+    finish_listing(&mut sched, &mut pool, Vec::new());
+
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::AttachHost(vec![0, 1], None, tx));
+    sched.step();
+    assert_eq!(rx.try_recv(), Ok(()));
+
+    sched.apply(Message::Relist);
+    finish_listing(
+        &mut sched,
+        &mut pool,
+        vec![(snap_a, 1, 16, 0, 1, 0), (snap_b, 1, 16, 0, 1, 0)],
+    );
+
+    let id_a = sched.blocks.catalogue.id_of(&snap_a).expect("snap_a");
+    let id_b = sched.blocks.catalogue.id_of(&snap_b).expect("snap_b");
+
+    // (1) Start eviction-demote `Store` for `snap_a`.
+    assert_eq!(sched.evict_or_demote_block(id_a), EvictOutcome::Demoting);
+    sched.flush_stores();
+    sched.step();
+    let store_a = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(id, req)| match req {
+            PoolRequest::Store { keys, .. } if keys.contains(&snap_a) => Some(id),
+            _ => None,
+        })
+        .expect("Request::Store submitted for snap_a");
+
+    // (2) Queue a normal eviction for `snap_b` into `pending_evicts` + `Reserve::awaiting_evict`
+    // without flushing it yet (simulating a stale pending evict when `SetTarget` shrinks first).
+    let places_b = sched
+        .eviction_places_for_class(0, 1)
+        .expect("places for class 1");
+    sched.blocks.evicts.pending_evicts.push(snap_b);
+    sched.blocks.reserve.evicted(0, snap_b, &places_b);
+    assert!(!sched.blocks.reserve.returning(0).is_empty());
+
+    // (3) Deliver `Listing::Shrunk` reporting both `snap_a` and `snap_b` already evicted by
+    // `SetTarget`: `finish_forget_shrunk` must clear `snap_b` from `Reserve` too.
+    sched.relist_shrunk();
+    sched.pair.post().unwrap();
+    let list_id = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(id, req)| matches!(req, PoolRequest::List).then_some(id))
+        .expect("relist_shrunk submitted Request::List");
+    push_completion(&mut pool, list_id, Completion::Listing { keys: Vec::new() });
+    sched.step();
+    assert!(
+        sched.blocks.reserve.returning(0).is_empty(),
+        "finish_forget_shrunk must clear dropped stale pending evicts from Reserve"
+    );
+    let _ = id_b;
+
+    // (4) Now complete the in-flight `Store` for the already-forgotten `snap_a`: `stored()` must
+    // NOT emit `Request::Evict` and must NOT leak `snap_a` into `Reserve::awaiting_evict`.
+    push_completion(
+        &mut pool,
+        store_a,
+        Completion::Stored { keys: vec![snap_a] },
+    );
+    sched.step();
+    assert!(
+        sched.blocks.reserve.returning(0).is_empty(),
+        "completed eviction-demote for already-forgotten block must not leak into Reserve::returning"
+    );
+    assert!(
+        !drain_requests(&mut pool)
+            .iter()
+            .any(|(_, req)| matches!(req, PoolRequest::Evict { keys } if keys.contains(&snap_a))),
+        "already-forgotten block must not emit a redundant Request::Evict"
+    );
+}
+
+/// Regression for `#751`: when `BufferPool::store` skips a block (`StoreLoss::Skipped`) because a
+/// sibling DP group already stored or is filling its shared canonical host copy (or its device
+/// copy is already gone), `Message::DemoteUnheld` must NOT fail with `unkept` (which aborts the
+/// entire GPU switch reclaim) and must still reclaim the group's local device entry cleanly.
+#[test]
+fn demote_unheld_treats_skipped_store_as_non_failing_and_reclaims_local_copy() {
+    let prompt_a: Vec<u32> = (600..624).collect();
+    let prompt_b: Vec<u32> = (700..724).collect();
+    let (_prefix_a, snap_a) = derive_hybrid_block_keys(&prompt_a);
+    let (_prefix_b, snap_b) = derive_hybrid_block_keys(&prompt_b);
+
+    let (mut sched, mut pool, _, _) = make_hybrid_scheduler();
+    finish_listing(&mut sched, &mut pool, Vec::new());
+
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::AttachHost(vec![0, 1], None, tx));
+    sched.step();
+    assert_eq!(rx.try_recv(), Ok(()));
+
+    sched.apply(Message::Relist);
+    finish_listing(
+        &mut sched,
+        &mut pool,
+        vec![(snap_a, 1, 16, 0, 1, 0), (snap_b, 1, 16, 0, 1, 0)],
+    );
+
+    let blocks = std::sync::Arc::from(vec![
+        storage::protocol::CachedBlock {
+            group: storage::runtime::GroupId(0),
+            class: 1,
+            key: snap_a,
+            hosted: false,
+        },
+        storage::protocol::CachedBlock {
+            group: storage::runtime::GroupId(0),
+            class: 1,
+            key: snap_b,
+            hosted: false,
+        },
+    ]);
+    let (demote_tx, demote_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::DemoteUnheld(
+        0,
+        blocks,
+        crate::scheduler::Reservations::new(vec![(1, 77, 2)]),
+        demote_tx,
+    ));
+    sched.step();
+
+    let store_id = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(id, req)| match req {
+            PoolRequest::Store { keys, .. } if keys.contains(&snap_a) && keys.contains(&snap_b) => {
+                Some(id)
+            }
+            _ => None,
+        })
+        .expect("DemoteUnheld submitted batched Request::Store");
+
+    // Pool copied `snap_a` and skipped `snap_b` (already hosted / filling by sibling DP group).
+    push_completion(
+        &mut pool,
+        store_id,
+        Completion::Stored { keys: vec![snap_a] },
+    );
+    sched.step();
+
+    let reply = demote_rx
+        .try_recv()
+        .expect("DemoteUnheld must reply once store finishes");
+    assert_eq!(
+        reply.unkept, None,
+        "StoreLoss::Skipped must not fail DemoteUnheld or abort switch reclaim"
+    );
+    assert_eq!(reply.blocks, 1, "copied block counted as offloaded");
+    assert!(
+        sched.blocks.catalogue.id_of(&snap_a).is_none()
+            && sched.blocks.catalogue.id_of(&snap_b).is_none(),
+        "both copied and skipped blocks must release their local device catalogue entries"
+    );
+    let evicts = drain_requests(&mut pool);
+    assert!(
+        evicts
+            .iter()
+            .any(|(_, req)| matches!(req, PoolRequest::Evict { keys } if keys.contains(&snap_b))),
+        "skipped block must still reclaim its local device copy: {evicts:?}"
+    );
+}

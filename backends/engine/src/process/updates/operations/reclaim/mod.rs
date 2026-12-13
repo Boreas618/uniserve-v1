@@ -1440,12 +1440,6 @@ fn reclaim_claimed_regions(
                     )?;
                     freed_bytes = freed_bytes.saturating_add(released);
                 }
-                if had_retained {
-                    retained_unpinned_remaining = retained_unpinned_remaining.saturating_sub(1);
-                    if !has_unshared_tail(&candidate.table, true) {
-                        retained_releasable = retained_releasable.saturating_sub(1);
-                    }
-                }
                 let allows_wait = requests > 0
                     && bytes > freed_bytes
                     && !candidate.left()
@@ -1455,6 +1449,12 @@ fn reclaim_claimed_regions(
                         u64::from(reach).saturating_mul(candidate.part_bytes.max(1)),
                         kept_bytes,
                     );
+                if had_retained {
+                    retained_unpinned_remaining = retained_unpinned_remaining.saturating_sub(1);
+                    if !has_unshared_tail(&candidate.table, true) || !allows_wait {
+                        retained_releasable = retained_releasable.saturating_sub(1);
+                    }
+                }
                 if allows_wait {
                     pinned.push(candidate);
                 }
