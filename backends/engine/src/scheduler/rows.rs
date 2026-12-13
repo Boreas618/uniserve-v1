@@ -155,12 +155,29 @@ impl Scheduler {
     /// the device writes it. The expected positions are those the machine's reservation keeps for
     /// the step now: below the reach of every later step's reservation, some of which may not
     /// be placed yet, and within what the step's own placement covered (`base + bound`).
+    ///
+    /// Reads `RequestRecord::computed()` when `Serving::view()` returns `None` because an earlier
+    /// step just ended the request (`entry.ended.is_some()` via `FinishReason::Length`/`Stop` or
+    /// cancellation) while this launched row was still waiting in `groups[index].queued`:
+    /// `Contexts::commit` on that ending step already released blocks past
+    /// `computed + remaining_bounds` ahead of this batch, so falling back to stale `row.base`
+    /// would write into a released block (`commit.rs:1287` missing entry).
     fn continued_start(&self, row: &LaunchRow, step: Option<u64>) -> usize {
-        let Some(view) = self.serving.view(row.request) else {
+        let computed = self
+            .serving
+            .view(row.request)
+            .map(|view| view.computed)
+            .or_else(|| {
+                self.serving
+                    .requests()
+                    .get(row.request)
+                    .map(hlse_core::requests::RequestRecord::computed)
+            });
+        let Some(computed) = computed else {
             return row.base;
         };
         let before = self.exec.pending_bound_for(row.request, step);
-        view.computed.saturating_add(before).min(row.base)
+        computed.saturating_add(before).min(row.base)
     }
 
     /// States again, from the machine's view now, the expected positions of each row of `batch`
