@@ -1543,13 +1543,34 @@ impl Scheduler {
         }
         let preemptible = self.serving.preemptible();
         let yielding = self.all_yielding();
+        let mut touched_bounds = false;
         for request in yielding {
             if self.serving.view(request).is_none() || self.serving.preempted().contains(&request) {
+                if self
+                    .arenas
+                    .bounds
+                    .iter()
+                    .any(|bound| bound.yielding.contains(&request))
+                {
+                    touched_bounds = true;
+                }
                 self.remove_yielding(request);
                 continue;
             }
             if !preemptible.contains(&request) || self.has_in_flight_pins(request) {
                 continue;
+            }
+            let owner = self
+                .requests
+                .get(&request)
+                .and_then(|entry| entry.owner.map(|(owner, _)| owner));
+            for bound in &mut self.arenas.bounds {
+                if bound.yielding.contains(&request) {
+                    touched_bounds = true;
+                    if let Some(owner) = owner {
+                        bound.yielded_owners.insert(owner);
+                    }
+                }
             }
             self.remove_yielding(request);
             // The places its pages hold, which its preemption gives back.
@@ -1573,6 +1594,9 @@ impl Scheduler {
         }
         self.perform();
         self.flush_evicts();
+        if touched_bounds {
+            self.wake_idle_reclaim_bounds();
+        }
     }
 
     /// Preempts or marks yielding every running non-continuation (`lend.is_none()`) on group
