@@ -95,10 +95,7 @@ pub(crate) fn release(
     region: u8,
     units: u32,
 ) -> Result<(Released, u64)> {
-    // The release reads the region's table and dual layout and changes both from what it read,
-    // with no wait on running requests: it holds the structural lock throughout.
-    let mut held = binding.restructuring();
-    let (index, unsegmented, reserved, part_bytes, groups, mut table) = {
+    let (index, unsegmented, reserved, part_bytes, groups) = {
         let (open, opened) = session(head)?;
         let index = index_of(&opened, region)?;
         let stated = open
@@ -107,15 +104,21 @@ pub(crate) fn release(
             .context("the session states no such region")?;
         let unsegmented = dual_mutable_regions(&open).contains(&index);
         let groups = groups_of(&open, index);
-        let table = region_segment_table(&open, &opened, binding, index, region, &groups)?;
         (
             index,
             unsegmented,
             stated.reserved,
             stated.part_bytes,
             groups,
-            table,
         )
+    };
+    // The release reads the region's table and dual layout and performs the host-side detach under
+    // ONLY this region's group lock(s); `cuMemUnmap`, `cuMemRelease`, and Storage Server
+    // `Request::Retain` run after `held` is dropped.
+    let mut held = binding.restructuring_groups(&groups);
+    let mut table = {
+        let (open, opened) = session(head)?;
+        region_segment_table(&open, &opened, binding, index, region, &groups)?
     };
 
     let bounded_mapped = bounded_mapped_segments(&table, reserved, units);
@@ -277,7 +280,7 @@ pub(crate) fn release(
         return Ok((Vec::new(), 0));
     }
 
-    let devices = binding.release_segments_bounded(
+    let (devices, pending_releases) = binding.release_segments_bounded_deferred(
         background,
         &groups,
         region,
@@ -291,6 +294,8 @@ pub(crate) fn release(
             .saturating_mul(u64::from(seg_units));
     }
     binding.place_peers(head, Some(&groups))?;
+    drop(held);
+    pending_releases.finish()?;
     Ok((devices, released.saturating_mul(part_bytes)))
 }
 
