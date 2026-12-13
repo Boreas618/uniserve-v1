@@ -638,7 +638,7 @@ impl Scheduler {
             if lack
                 .bytes()
                 .into_iter()
-                .any(|(arena, _)| self.arenas.is_expanding(arena))
+                .any(|(arena, _)| self.arenas.is_pair_expanding(arena))
                 && self.handoff.imports.values().any(|entry| {
                     entry.home == index && entry.is_precopy() && !entry.held.is_empty()
                 })
@@ -1524,32 +1524,11 @@ impl Scheduler {
             .collect()
     }
 
-    /// Live unplaced byte demand targeting `arena` from currently waiting requests: sums
-    /// currently scheduled unplaced grows/loads/imports plus the next-step page deficit of any
-    /// request currently parked in shortage wait (`Serving::is_shortage_waiting`). Drops to zero
-    /// immediately once waiting requests are satisfied, reclaimed, or cancelled.
-    pub(in crate::scheduler) fn live_shortage_bytes(&self, arena: u32) -> u64 {
+    /// Next-step byte deficit on `arena` from requests currently parked in shortage wait
+    /// (`Serving::is_shortage_waiting`). Returns zero when no request is deferred on a shortage,
+    /// avoiding spurious reverse expansions triggered by normal in-flight grows that already fit.
+    pub(in crate::scheduler) fn deferred_shortage_bytes(&self, arena: u32) -> u64 {
         let mut total: u64 = 0;
-        for group_idx in 0..self.groups.len() {
-            let mut classes = self.arenas.contexts.clone();
-            classes.sort_unstable();
-            classes.dedup();
-            for class in classes {
-                let blocks = self.scheduled_grow_blocks(group_idx, class);
-                if blocks == 0 {
-                    continue;
-                }
-                if let Some(places) = self.class_places(group_idx, class) {
-                    let bytes = places
-                        .times(blocks)
-                        .bytes()
-                        .get(&arena)
-                        .copied()
-                        .unwrap_or(0);
-                    total = total.saturating_add(bytes);
-                }
-            }
-        }
         for (&id, &home) in &self.requests.homes {
             if !self.serving.is_shortage_waiting(id) {
                 continue;
@@ -1577,6 +1556,35 @@ impl Scheduler {
             total = total.saturating_add(delta_bytes);
         }
         total
+    }
+
+    /// Live unplaced byte demand targeting `arena` from currently waiting requests: sums
+    /// currently scheduled unplaced grows/loads/imports plus the next-step page deficit of any
+    /// request currently parked in shortage wait (`Serving::is_shortage_waiting`). Drops to zero
+    /// immediately once waiting requests are satisfied, reclaimed, or cancelled.
+    pub(in crate::scheduler) fn live_shortage_bytes(&self, arena: u32) -> u64 {
+        let mut total: u64 = 0;
+        for group_idx in 0..self.groups.len() {
+            let mut classes = self.arenas.contexts.clone();
+            classes.sort_unstable();
+            classes.dedup();
+            for class in classes {
+                let blocks = self.scheduled_grow_blocks(group_idx, class);
+                if blocks == 0 {
+                    continue;
+                }
+                if let Some(places) = self.class_places(group_idx, class) {
+                    let bytes = places
+                        .times(blocks)
+                        .bytes()
+                        .get(&arena)
+                        .copied()
+                        .unwrap_or(0);
+                    total = total.saturating_add(bytes);
+                }
+            }
+        }
+        total.saturating_add(self.deferred_shortage_bytes(arena))
     }
 
     /// Preempts each request giving way (either shortage/import `exec.yielding` or an active
@@ -2041,7 +2049,7 @@ impl Scheduler {
                     .allocator
                     .bytes(rw)
                     .saturating_add(self.allocator.bytes(ro));
-                if mapped < self.reach(rw)? || self.arenas.is_expanding(rw) {
+                if mapped < self.reach(rw)? || self.arenas.is_pair_expanding(rw) {
                     return Ok(true);
                 }
             } else if self.allocator.bytes(arena) < self.reach(arena)? {

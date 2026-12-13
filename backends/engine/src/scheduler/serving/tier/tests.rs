@@ -5679,3 +5679,208 @@ fn online_demote_unheld_wave_not_truncated_by_pair_signals_or_mid_wave_submit() 
         "mid-wave pair.signals() mismatch or submit tick must not truncate Wave 2 to 1 block"
     );
 }
+
+/// Regression for `#829`: while a reverse `RwToRo` conversion (`target = kv_ro`, `donor = kv_rw`)
+/// is in flight on a dual-arena pair, `DualExpandPolicy` serializes conversions per pair with
+/// `ExpandRule::InFlight`. An `alone` host-loading request hitting `Shortage` on `kv_rw` during
+/// that window must observe `below_reach == true` (`is_pair_expanding(rw)`), defer cleanly instead
+/// of failing with HTTP 500 (`nothing gives way and no growth is outstanding: Size`), and wake
+/// immediately to trigger `RoToRw` once the `RwToRo` conversion settles.
+#[test]
+fn host_load_shortage_during_reverse_rw_to_ro_defers_and_expands_rw_when_ro_settles() {
+    const SEG_UNITS: u32 = 4;
+    let (mut sched, mut pool, out_rx) = make_dual_host_tier_scheduler(SEG_UNITS);
+
+    let prompt: Vec<u32> = (900..936).collect();
+    let computation = sched.serving.contexts().computation();
+    let decls = sched.serving.contexts().decls().to_vec();
+    let chained = hlse_core::contexts::Chained::new(
+        Vec::new(),
+        prompt.clone(),
+        Vec::new(),
+        16,
+        computation,
+        &decls,
+    )
+    .expect("chained digests");
+    let block_keys: Vec<Key> = chained.block_digests()[0]
+        .iter()
+        .map(|d| Key(d.0))
+        .collect();
+    assert_eq!(block_keys.len(), 2);
+    finish_listing(
+        &mut sched,
+        &mut pool,
+        block_keys
+            .iter()
+            .map(|&key| (key, 0u8, 16u16, 0u8, 0u64, 1u64))
+            .collect(),
+    );
+
+    // Give `kv_rw` 2 idle units above headroom so `expand_arena(kv_ro)` starts a genuine in-flight
+    // reverse `RwToRo` (`target = 1, donor = 0`) conversion (`is_expanding(1) == true`,
+    // `is_expanding(0) == false`).
+    assert!(
+        sched.expand_arena(1, PAGE),
+        "idle kv_rw must allow starting reverse RwToRo expansion on kv_ro"
+    );
+    assert!(
+        out_rx.try_iter().any(|out| matches!(
+            out,
+            crate::scheduler::Output::ExpandArena {
+                target: 1,
+                donor: 0,
+                ..
+            }
+        )),
+        "reverse RwToRo ExpandArena emitted"
+    );
+    assert!(sched.arenas.is_expanding(1));
+    assert!(!sched.arenas.is_expanding(0));
+    assert!(sched.arenas.is_pair_expanding(0));
+    assert!(
+        sched.below_reach(0).unwrap(),
+        "below_reach(group) must stay true while reverse RwToRo is in flight on the dual pair"
+    );
+
+    // Fill `kv_rw` (arena 0) and `kv_ro` (arena 1) so `free_holds == false` for the alone request
+    // (matching live `published_unheld > 0` in `kv_ro` with full `kv_rw`).
+    let held_rw: Vec<Page> = (0..u64::from(SEG_UNITS))
+        .map(|i| Page {
+            arena: 0,
+            offset: i * PAGE,
+            bytes: PAGE,
+        })
+        .collect();
+    let held_ro: Vec<Page> = (0..u64::from(2 * SEG_UNITS))
+        .map(|i| Page {
+            arena: 1,
+            offset: i * PAGE,
+            bytes: PAGE,
+        })
+        .collect();
+    push_completion(
+        &mut pool,
+        PoolRequestId(0),
+        Completion::Upcall {
+            question: 1,
+            migrate: false,
+            arena: Some(0),
+            demands: Vec::new(),
+            held: Some(held_rw),
+        },
+    );
+    push_completion(
+        &mut pool,
+        PoolRequestId(0),
+        Completion::Upcall {
+            question: 2,
+            migrate: false,
+            arena: Some(1),
+            demands: Vec::new(),
+            held: Some(held_ro),
+        },
+    );
+    sched.step();
+    let _ = drain_requests(&mut pool);
+
+    // Submit the alone host-hitting request and answer its `Request::Load`s with `Shortage` while
+    // `RwToRo` is still in flight.
+    sched.apply(Message::AddRequest(
+        gen_request(15, prompt),
+        NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    let mut answered_loads = 0usize;
+    for _ in 0..6 {
+        sched.step();
+        let reqs = drain_requests(&mut pool);
+        if reqs.is_empty() && answered_loads > 0 {
+            break;
+        }
+        for (id, req) in reqs {
+            match req {
+                PoolRequest::Attach { .. } => {
+                    push_completion(&mut pool, id, Completion::Attached { slot: 0 });
+                }
+                PoolRequest::Load { class: 0, .. } => {
+                    answered_loads += 1;
+                    push_completion(
+                        &mut pool,
+                        id,
+                        Completion::Shortage {
+                            owner: None,
+                            rollback_pages: Vec::new(),
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(answered_loads > 0);
+    let during_rw_to_ro: Vec<_> = out_rx.try_iter().collect();
+    assert!(
+        !during_rw_to_ro.iter().any(
+            |out| matches!(out, crate::scheduler::Output::Events(events) if !events.is_empty())
+        ),
+        "alone host-load shortage during in-flight reverse RwToRo must defer instead of failing \
+         with Size refusal: {during_rw_to_ro:?}"
+    );
+    assert!(
+        sched.requests.get(&ProtoRequestId(15)).is_some()
+            && !sched.tier.loading.is_empty()
+            && !sched.tier.loading[0].short.is_empty(),
+        "request 15 must stay alive and parked in loading.short until RwToRo settles"
+    );
+
+    // Now complete the reverse `RwToRo` conversion through the exact `Message::Resize(ro)` ->
+    // `Completion::Resized` path (`dual_arena.rs:1038`): `resized(1)` -> `wake_after_expand_settled(1)`
+    // must clear `is_expanding(1)`, wake `loading.short` via `load_room()`, and immediately emit
+    // `Output::ExpandArena { target: 0, donor: 1 }` (`RoToRw`) for the deferred `kv_rw` shortage.
+    let (resize_tx, _resize_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Resize(1, 2 * SEG_UNITS + 1, resize_tx));
+    sched.step();
+    let mut saw_set_target_ro = false;
+    for (id, req) in drain_requests(&mut pool) {
+        match req {
+            PoolRequest::Lease { arena: 1 } => {
+                push_completion(&mut pool, id, Completion::Done);
+            }
+            PoolRequest::SetTarget { arena: 1, .. } => {
+                saw_set_target_ro = true;
+                push_completion(
+                    &mut pool,
+                    id,
+                    Completion::Resized {
+                        bytes: u64::from(2 * SEG_UNITS + 1) * PAGE,
+                    },
+                );
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_set_target_ro,
+        "Message::Resize(ro) submitted SetTarget for reverse RwToRo"
+    );
+    sched.step();
+    assert!(!sched.arenas.is_expanding(1));
+    assert!(
+        drain_requests(&mut pool)
+            .iter()
+            .any(|(_, req)| matches!(req, PoolRequest::Load { class: 0, .. })),
+        "settling reverse RwToRo must wake stranded loading.short via load_room()"
+    );
+    assert!(
+        out_rx.try_iter().any(|out| matches!(
+            out,
+            crate::scheduler::Output::ExpandArena {
+                target: 0,
+                donor: 1,
+                ..
+            }
+        )),
+        "settling reverse RwToRo must immediately request RoToRw ExpandArena for deferred kv_rw shortage"
+    );
+}
