@@ -280,15 +280,44 @@ fn reclaiming_withdraws_only_entries_whose_storage_this_host_sees() {
             .unwrap();
     }
 
+    let await_pool_reply = |sessions: &mut Sessions, expected_req: u64| -> super::Response {
+        let calibration = super::CopyCosts::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            for notice in sessions.take_notices() {
+                if let Some(super::Dispatch::PoolReply {
+                    request, response, ..
+                }) = sessions.prepare_notice(notice, false, &calibration, None)
+                {
+                    sessions.note_pool_query_finished();
+                    assert_eq!(request, expected_req);
+                    return response;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        panic!("timed out waiting for PoolReply for request {expected_req}");
+    };
+
     // Both heads grant two segments; only the local deployment's are this host's storage.
+    let mut next_req = 1_u64;
     for (id, deployment, holders) in [
         (1, remote, held_by(1, 1, &[])),
         (2, local, held_by(1, 2, &[0, 1])),
     ] {
         let run = vec![(segment(0), 4), (segment(1), 4)];
-        sessions
-            .grant(id, (deployment, 1), region, (0, run), holders)
-            .unwrap();
+        let req = next_req;
+        next_req += 1;
+        assert!(matches!(
+            sessions
+                .grant((id, req), (deployment, 1), region, (0, run), holders)
+                .unwrap(),
+            super::Handling::Held
+        ));
+        assert!(matches!(
+            await_pool_reply(&mut sessions, req),
+            super::Response::Granted
+        ));
     }
 
     // Epoch 1 retired. This host's ledger holds none of the remote deployment's storage, and
@@ -297,9 +326,13 @@ fn reclaiming_withdraws_only_entries_whose_storage_this_host_sees() {
     sessions.reclaim(remote, held_by(2, 1, &[]));
     // The last segment is live. Dropping its predecessor would leave a table starting at unit four.
     sessions.reclaim(local, held_by(2, 2, &[1]));
-    let super::Handling::Response(super::Response::Segments { segments, .. }, _) =
-        sessions.segments(2, (local, 1), region).unwrap()
-    else {
+    let req = next_req;
+    next_req += 1;
+    assert!(matches!(
+        sessions.segments((2, req), (local, 1), region).unwrap(),
+        super::Handling::Held
+    ));
+    let super::Response::Segments { segments, .. } = await_pool_reply(&mut sessions, req) else {
         panic!("reading the local region should return its segment table");
     };
     assert_eq!(segments, [(segment(0), 0, 4), (segment(1), 4, 4)]);
@@ -307,19 +340,41 @@ fn reclaiming_withdraws_only_entries_whose_storage_this_host_sees() {
     sessions.reclaim(local, held_by(2, 2, &[0]));
 
     for ordinal in [1, 0] {
-        sessions
-            .withdraw(1, (remote, 1), region, segment(ordinal))
-            .unwrap();
+        let req = next_req;
+        next_req += 1;
+        assert!(matches!(
+            sessions
+                .withdraw((1, req), (remote, 1), region, segment(ordinal))
+                .unwrap(),
+            super::Handling::Held
+        ));
+        assert!(matches!(
+            await_pool_reply(&mut sessions, req),
+            super::Response::Withdrawn
+        ));
     }
-    let super::Handling::Response(super::Response::Segments { segments, .. }, _) =
-        sessions.segments(2, (local, 1), region).unwrap()
-    else {
+    let req = next_req;
+    next_req += 1;
+    assert!(matches!(
+        sessions.segments((2, req), (local, 1), region).unwrap(),
+        super::Handling::Held
+    ));
+    let super::Response::Segments { segments, .. } = await_pool_reply(&mut sessions, req) else {
         panic!("reading the local region should return its segment table");
     };
     assert_eq!(segments, [(segment(0), 0, 4)]);
-    sessions
-        .withdraw(2, (local, 1), region, segment(0))
-        .unwrap();
+    let req = next_req;
+    assert!(matches!(
+        sessions
+            .withdraw((2, req), (local, 1), region, segment(0))
+            .unwrap(),
+        super::Handling::Held
+    ));
+    assert!(matches!(
+        await_pool_reply(&mut sessions, req),
+        super::Response::Withdrawn
+    ));
+    assert!(sessions.prove_empty().is_some());
 }
 
 /// Two live epochs that share a device region and memory name (such as dual-arena `kv_rw` on a

@@ -253,6 +253,14 @@ pub(super) enum Dispatch {
         request: u64,
         result: Result<RetainedWeights, (ErrorKind, String)>,
     },
+    /// The buffer pool's thread finished a non-blocking head RPC (`Request::Segments`,
+    /// `Request::Grant`, `Request::Withdraw`) and delivers its response without having stalled the
+    /// server's main `poll(2)` loop.
+    PoolReply {
+        client: ClientId,
+        request: u64,
+        response: Response,
+    },
     /// The buffer pool lifted an active-writer peer cap for the open engine session `engine`.
     RegionCapLifted {
         engine: Engine,
@@ -423,6 +431,9 @@ pub(in crate::server) struct SessionsInFlight {
     pub(super) measuring_peers: BTreeSet<String>,
     /// In-flight `peer-weights` helper threads delivering via [`Sessions::notifier`].
     peer_weights: usize,
+    /// In-flight asynchronous buffer-pool RPCs (`Request::Segments`, `Request::Grant`,
+    /// `Request::Withdraw`) delivering via [`Notice::PoolReply`].
+    pool_queries: usize,
     /// Active receiver-side cross-host streaming follow streams (`Output::FollowRemote`).
     remote_follows: BTreeMap<(String, PoolTask), imports::RemoteFollowState>,
     /// Active `"quarantine-probe"` helper threads awaiting peer `ConfirmStopped` replies.
@@ -438,6 +449,7 @@ impl MustBeEmpty for SessionsInFlight {
             pending_plans,
             measuring_peers,
             peer_weights,
+            pool_queries,
             remote_follows,
             probing_quarantined,
         } = self;
@@ -447,6 +459,7 @@ impl MustBeEmpty for SessionsInFlight {
             && pending_plans.is_empty()
             && measuring_peers.is_empty()
             && *peer_weights == 0
+            && *pool_queries == 0
             && remote_follows.is_empty()
             && probing_quarantined.is_empty()
     }
@@ -463,6 +476,7 @@ impl SessionsInFlight {
             pending_plans,
             measuring_peers,
             peer_weights,
+            pool_queries,
             remote_follows,
             probing_quarantined,
         } = self;
@@ -484,6 +498,9 @@ impl SessionsInFlight {
         }
         if *peer_weights > 0 {
             parts.push(format!("peer_weights={peer_weights}"));
+        }
+        if *pool_queries > 0 {
+            parts.push(format!("pool_queries={pool_queries}"));
         }
         if !remote_follows.is_empty() {
             parts.push(format!("remote_follows={}", remote_follows.len()));
@@ -933,6 +950,34 @@ impl Sessions {
         self.in_flight.peer_weights = self.in_flight.peer_weights.saturating_sub(1);
     }
 
+    /// Records completion of one asynchronous buffer-pool RPC delivered via [`Notice::PoolReply`].
+    pub(super) fn note_pool_query_finished(&mut self) {
+        self.in_flight.pool_queries = self.in_flight.pool_queries.saturating_sub(1);
+    }
+
+    /// Enqueues a pure buffer-pool RPC onto the pool's thread without blocking the server's main
+    /// `poll(2)` loop. The result arrives in strict pool-thread FIFO order as [`Notice::PoolReply`]
+    /// and is accounted in [`SessionsInFlight::pool_queries`] for live handover quiescence.
+    fn dispatch_pool_rpc(
+        &mut self,
+        (client, request): (ClientId, u64),
+        work: impl FnOnce(&mut polling::Pools) -> Response + Send + 'static,
+    ) -> Result<Handling, (ErrorKind, String)> {
+        let notifier = self.thread.notifier();
+        self.thread
+            .try_send(move |pools| {
+                let response = work(pools);
+                notifier.send(Notice::PoolReply {
+                    client,
+                    request,
+                    response,
+                });
+            })
+            .map_err(resource)?;
+        self.in_flight.pool_queries += 1;
+        Ok(Handling::Held)
+    }
+
     /// Whether no off-main-loop peer helper threads or import planning jobs are currently in
     /// flight.
     #[cfg(test)]
@@ -940,6 +985,13 @@ impl Sessions {
         self.in_flight.peer_weights == 0
             && self.in_flight.measuring_peers.is_empty()
             && self.in_flight.pending_plans.is_empty()
+    }
+
+    /// Runs `work` on the buffer-pool thread so unit tests can deterministically hold the pool
+    /// thread mid-turn while asserting non-blocking main-loop behavior.
+    #[cfg(test)]
+    pub(in crate::server) fn send_test_pool_work(&self, work: impl FnOnce() + Send + 'static) {
+        self.thread.send(move |_| work());
     }
 
     /// Proves that every transient in-flight table of [`Sessions`] is empty for a switchover
@@ -1484,10 +1536,11 @@ impl Sessions {
     }
 
     /// See [`Request::Grant`], from the local head `id` of `epoch` of `deployment`: the run of
-    /// consecutive segments from unit `first`, each with its units.
+    /// consecutive segments from unit `first`, each with its units. Dispatched asynchronously onto
+    /// the buffer-pool thread so long pool turns never stall the server's main loop.
     pub(super) fn grant(
         &mut self,
-        id: ClientId,
+        (id, request_id): (ClientId, u64),
         (deployment, epoch): (&str, u64),
         region: &str,
         (first, run): (u32, Vec<(Segment, u32)>),
@@ -1497,49 +1550,63 @@ impl Sessions {
         let (named, region_name) = (deployment.to_owned(), region.to_owned());
         let segments = run.len();
         let granted = Grant { epoch, first, run };
-        self.thread
-            .call(move |pools| pools.grant(&named, &region_name, granted, &holders.read()))
-            .map_err(resource)?
-            .map_err(|refusal| invalid(&format!("{region}: {refusal}")))?;
-        tracing::debug!(
-            deployment,
-            region,
-            epoch,
-            first,
-            segments,
-            "a run of segments joined a memory space"
-        );
-        Ok(Handling::Response(Response::Granted, Vec::new()))
+        self.dispatch_pool_rpc((id, request_id), move |pools| {
+            match pools.grant(&named, &region_name, granted, &holders.read()) {
+                Ok(()) => {
+                    tracing::debug!(
+                        deployment = %named,
+                        region = %region_name,
+                        epoch,
+                        first,
+                        segments,
+                        "a run of segments joined a memory space"
+                    );
+                    Response::Granted
+                }
+                Err(refusal) => {
+                    let (kind, message) = invalid(&format!("{region_name}: {refusal}"));
+                    Response::Error { kind, message }
+                }
+            }
+        })
     }
 
-    /// See [`Request::Withdraw`], from the local head `id` of `epoch` of `deployment`.
+    /// See [`Request::Withdraw`], from the local head `id` of `epoch` of `deployment`. Dispatched
+    /// asynchronously onto the buffer-pool thread so long pool turns never stall the main loop.
     pub(super) fn withdraw(
         &mut self,
-        id: ClientId,
+        (id, request_id): (ClientId, u64),
         (deployment, epoch): (&str, u64),
         region: &str,
         segment: Segment,
     ) -> Result<Handling, (ErrorKind, String)> {
         self.session_head(id, deployment, epoch)?;
         let (named, region_name) = (deployment.to_owned(), region.to_owned());
-        self.thread
-            .call(move |pools| pools.withdraw(&named, &region_name, segment, Some(epoch)))
-            .map_err(resource)?
-            .map_err(|refusal| invalid(&format!("{region}: {refusal}")))?;
-        tracing::debug!(
-            deployment,
-            region,
-            epoch = segment.epoch,
-            ordinal = segment.ordinal,
-            "a segment left a memory space"
-        );
-        Ok(Handling::Response(Response::Withdrawn, Vec::new()))
+        self.dispatch_pool_rpc((id, request_id), move |pools| {
+            match pools.withdraw(&named, &region_name, segment, Some(epoch)) {
+                Ok(()) => {
+                    tracing::debug!(
+                        deployment = %named,
+                        region = %region_name,
+                        epoch = segment.epoch,
+                        ordinal = segment.ordinal,
+                        "a segment left a memory space"
+                    );
+                    Response::Withdrawn
+                }
+                Err(refusal) => {
+                    let (kind, message) = invalid(&format!("{region_name}: {refusal}"));
+                    Response::Error { kind, message }
+                }
+            }
+        })
     }
 
-    /// Only the session's own head may resolve its device pages.
+    /// Only the session's own head may resolve its device pages. Dispatched asynchronously onto
+    /// the buffer-pool thread so long pool turns never stall the main loop.
     pub(super) fn cached_blocks(
         &mut self,
-        id: ClientId,
+        (id, request_id): (ClientId, u64),
         (deployment, epoch): (&str, u64),
         pages: storage::protocol::TailPages,
     ) -> Result<Handling, (ErrorKind, String)> {
@@ -1551,18 +1618,23 @@ impl Sessions {
             .ok_or_else(|| invalid("the engine holds no open session"))?
             .pool;
         let named = deployment.to_owned();
-        let blocks = self
-            .thread
-            .call(move |pools| pools.cached_blocks(&named, session, pages))
-            .map_err(resource)?
-            .map_err(|reason| invalid(&reason))?;
-        Ok(Handling::ok(Response::Cached { blocks }))
+        self.dispatch_pool_rpc((id, request_id), move |pools| {
+            match pools.cached_blocks(&named, session, pages) {
+                Ok(blocks) => Response::Cached { blocks },
+                Err(reason) => {
+                    let (kind, message) = invalid(&reason);
+                    Response::Error { kind, message }
+                }
+            }
+        })
     }
 
-    /// See [`Request::Segments`], from the local head `id` of `epoch` of `deployment`.
+    /// See [`Request::Segments`], from the local head `id` of `epoch` of `deployment`. Dispatched
+    /// asynchronously onto the buffer-pool thread so concurrent retiring-epoch polls never block
+    /// main-loop switchover `LocalCopy` dispatch during busy pool turns.
     pub(super) fn segments(
         &mut self,
-        id: ClientId,
+        (id, request_id): (ClientId, u64),
         (deployment, epoch): (&str, u64),
         region: &str,
     ) -> Result<Handling, (ErrorKind, String)> {
@@ -1573,19 +1645,19 @@ impl Sessions {
             .get(&engine)
             .map(|session| session.pool);
         let (named, region_name) = (deployment.to_owned(), region.to_owned());
-        let (segments, peer_mapped_units, sessions) = self
-            .thread
-            .call(move |pools| pools.segments(&named, &region_name, caller, epoch))
-            .map_err(resource)?
-            .map_err(|refusal| invalid(&format!("{region}: {refusal}")))?;
-        Ok(Handling::Response(
-            Response::Segments {
-                segments,
-                peer_mapped_units,
-                sessions: Some(sessions),
-            },
-            Vec::new(),
-        ))
+        self.dispatch_pool_rpc((id, request_id), move |pools| {
+            match pools.segments(&named, &region_name, caller, epoch) {
+                Ok((segments, peer_mapped_units, sessions)) => Response::Segments {
+                    segments,
+                    peer_mapped_units,
+                    sessions: Some(sessions),
+                },
+                Err(refusal) => {
+                    let (kind, message) = invalid(&format!("{region_name}: {refusal}"));
+                    Response::Error { kind, message }
+                }
+            }
+        })
     }
 
     /// The session `pool` of the local head `id` of `epoch` of `deployment`, and `attach` as
@@ -2576,6 +2648,15 @@ impl Sessions {
                 client,
                 request,
                 result,
+            }),
+            Notice::PoolReply {
+                client,
+                request,
+                response,
+            } => Some(Dispatch::PoolReply {
+                client,
+                request,
+                response,
             }),
             Notice::RegionCapLifted { deployment, client } => {
                 let engine = self

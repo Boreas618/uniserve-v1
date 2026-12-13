@@ -472,6 +472,21 @@ impl Server {
                 request,
                 result,
             }) => self.finish_peer_weights(client, request, result),
+            Some(sessions::Dispatch::PoolReply {
+                client,
+                request,
+                response,
+            }) => {
+                self.sessions.note_pool_query_finished();
+                self.respond(client, request, response, &[]);
+                self.send_events();
+                self.connections.clear_held(client);
+                if self.has_active_local_imports() {
+                    while self.serve_one(client, true) == StepQueue::Continued {}
+                } else {
+                    self.serve_queue(client);
+                }
+            }
             Some(sessions::Dispatch::RegionCapLifted { engine }) => {
                 self.notify_region_cap_lifted(&engine);
             }

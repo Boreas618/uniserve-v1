@@ -257,6 +257,22 @@ impl Thread {
         self.awake.wake();
     }
 
+    /// Runs `work` on the thread at its next turn, returning an error if the thread has already
+    /// ended so callers that track in-flight asynchronous replies never leak counts.
+    pub(super) fn try_send(
+        &self,
+        work: impl FnOnce(&mut Pools) + Send + 'static,
+    ) -> io::Result<()> {
+        let Some(sender) = &self.work else {
+            return Err(io::Error::other("the buffer pool's thread ended"));
+        };
+        sender
+            .send(Box::new(work))
+            .map_err(|_| io::Error::other("the buffer pool's thread ended"))?;
+        self.awake.wake();
+        Ok(())
+    }
+
     /// Runs `work` on the thread and returns its result; `None` when the
     /// thread has ended. The thread responds within one of its turns.
     pub(super) fn call<T: Send + 'static>(
