@@ -192,27 +192,33 @@ impl Scheduler {
     /// here so they cannot double-count.
     pub(super) fn count_observed(&mut self, output: &BatchOutput) {
         if let Some(forward) = &output.forward_stats {
-            let target = self
-                .obs
-                .stats
-                .worker_forward_stats
-                .get_or_insert_with(ForwardStats::default);
-            let has_spec = forward.spec_verify_rows != 0
-                || forward.spec_verify_draft_tokens != 0
-                || forward.spec_verify_accepted_tokens != 0
-                || forward.spec_verify_rejected_tokens != 0
-                || forward.spec_verify_committed_tokens != 0;
-            if has_spec {
-                let mut worker_only = forward.clone();
-                worker_only.spec_verify_rows = 0;
-                worker_only.spec_verify_draft_tokens = 0;
-                worker_only.spec_verify_accepted_tokens = 0;
-                worker_only.spec_verify_rejected_tokens = 0;
-                worker_only.spec_verify_committed_tokens = 0;
-                target.merge(&worker_only);
-            } else {
-                target.merge(forward);
-            }
+            self.count_forward_stats(forward);
+        }
+    }
+
+    /// Merges worker-observed `ForwardStats` into the current reporting interval, stripping
+    /// `spec_verify_*` fields owned exclusively by [`Scheduler::count_speculation`].
+    pub(super) fn count_forward_stats(&mut self, forward: &ForwardStats) {
+        let target = self
+            .obs
+            .stats
+            .worker_forward_stats
+            .get_or_insert_with(ForwardStats::default);
+        let has_spec = forward.spec_verify_rows != 0
+            || forward.spec_verify_draft_tokens != 0
+            || forward.spec_verify_accepted_tokens != 0
+            || forward.spec_verify_rejected_tokens != 0
+            || forward.spec_verify_committed_tokens != 0;
+        if has_spec {
+            let mut worker_only = forward.clone();
+            worker_only.spec_verify_rows = 0;
+            worker_only.spec_verify_draft_tokens = 0;
+            worker_only.spec_verify_accepted_tokens = 0;
+            worker_only.spec_verify_rejected_tokens = 0;
+            worker_only.spec_verify_committed_tokens = 0;
+            target.merge(&worker_only);
+        } else {
+            target.merge(forward);
         }
     }
 

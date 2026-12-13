@@ -3957,6 +3957,38 @@ fn default_report_period_none_publishes_stats_and_copy_stream_time_at_stats_peri
     assert_eq!(copy_us, Some(1_234));
 }
 
+#[test]
+fn observed_copy_stream_time_from_stamp_publishes_without_follow_up_batch() {
+    let (mut sched, mut pool, out_rx, _stamped) = make_dual_scheduler_stamped(64, 64);
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+    while out_rx.try_recv().is_ok() {}
+
+    let copy_busy = proto::report::StreamTime {
+        stream: "copy".to_owned(),
+        state: "busy".to_owned(),
+    };
+    let mut forward = proto::report::ForwardStats::default();
+    forward.stream_us.insert(copy_busy.clone(), 1_750);
+    sched.apply(Message::Observed(forward));
+
+    sched.obs.published = sched.clock.now() - crate::scheduler::STATS_PERIOD;
+    sched.step();
+    let stats = std::iter::from_fn(|| out_rx.try_recv().ok())
+        .find_map(|out| match out {
+            Output::Stats(stats) => Some(stats),
+            _ => None,
+        })
+        .expect("Message::Observed copy stream time must publish at STATS_PERIOD");
+    assert_eq!(
+        stats
+            .worker_forward_stats
+            .as_ref()
+            .and_then(|worker| worker.stream_us.get(&copy_busy))
+            .copied(),
+        Some(1_750)
+    );
+}
+
 /// During an in-place generation trial (`SetSchedule` -> `CommitSchedule` / `RollbackSchedule`):
 /// 1. `SetSchedule` pauses prefix-cache publication on `Contexts` (`publishing() == false`), so
 ///    trial commits keep filled blocks private and never register them in the pool;
