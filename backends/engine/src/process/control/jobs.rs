@@ -187,34 +187,30 @@ impl ControlHandle {
 /// Dropping the queue closes every pool channel and joins all persistent worker threads so
 /// retiring one epoch inside a multi-epoch [`super::host::Process`] leaves zero leaked OS threads.
 pub(crate) struct JobQueue {
-    completed: (Sender<Done>, Receiver<Done>),
+    completed_tx: Sender<Done>,
+    completed_rx: Option<Receiver<Done>>,
     operations: Option<Sender<Task>>,
     work_pool: Option<Sender<Task>>,
     admin_pool: Option<Sender<Task>>,
     query_pool: Option<Sender<Task>>,
     handles: Vec<std::thread::JoinHandle<()>>,
+    /// Handles for `Lane::Detached` jobs submitted through [`Self::submit`], pruned lazily on
+    /// submission and joined in [`Self::join_all`] so detached `reclaim`/`work` jobs cannot retain
+    /// `Arc<WeightBinding>` past storage teardown.
+    detached: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>,
     detach_on_drop: bool,
     context: EpochContext,
 }
 
 impl Drop for JobQueue {
     fn drop(&mut self) {
-        // Close every pool channel first so idle workers wake and exit immediately.
-        drop(self.operations.take());
-        drop(self.work_pool.take());
-        drop(self.admin_pool.take());
-        drop(self.query_pool.take());
-
+        self.begin_shutdown();
         if self.detach_on_drop {
             self.handles.clear();
+            service::lock(&self.detached).clear();
             return;
         }
-        let current = std::thread::current().id();
-        for handle in self.handles.drain(..) {
-            if handle.thread().id() != current {
-                let _ = handle.join();
-            }
-        }
+        self.join_all();
     }
 }
 
@@ -227,29 +223,31 @@ impl JobQueue {
     ) -> Result<Self> {
         let work_threads = work_threads.max(1);
         let query_threads = query_threads.max(1);
-        let completed = crossbeam_channel::unbounded::<Done>();
+        let (completed_tx, completed_rx) = crossbeam_channel::unbounded::<Done>();
         let mut handles = Vec::with_capacity(2 + work_threads + query_threads);
-        let (operations, op_handles) = spawn_pool("operations", 1, &completed.0, &context)
+        let (operations, op_handles) = spawn_pool("operations", 1, &completed_tx, &context)
             .context("starting the operations thread")?;
         handles.extend(op_handles);
         let (work_pool, work_handles) =
-            spawn_pool("work-pool", work_threads, &completed.0, &context)
+            spawn_pool("work-pool", work_threads, &completed_tx, &context)
                 .context("starting the engine work pool")?;
         handles.extend(work_handles);
-        let (admin_pool, admin_handles) = spawn_pool("admin-pool", 1, &completed.0, &context)
+        let (admin_pool, admin_handles) = spawn_pool("admin-pool", 1, &completed_tx, &context)
             .context("starting the engine admin pool")?;
         handles.extend(admin_handles);
         let (query_pool, query_handles) =
-            spawn_pool("query-pool", query_threads, &completed.0, &context)
+            spawn_pool("query-pool", query_threads, &completed_tx, &context)
                 .context("starting the engine query pool")?;
         handles.extend(query_handles);
         Ok(Self {
-            completed,
+            completed_tx,
+            completed_rx: Some(completed_rx),
             operations: Some(operations),
             work_pool: Some(work_pool),
             admin_pool: Some(admin_pool),
             query_pool: Some(query_pool),
             handles,
+            detached: std::sync::Mutex::new(Vec::new()),
             detach_on_drop: false,
             context,
         })
@@ -261,15 +259,54 @@ impl JobQueue {
         self.detach_on_drop = true;
     }
 
-    /// Receiver of finished job completions watched by the control thread's `Select` loop.
+    /// Closes all persistent lane senders and drops the completion receiver so no new jobs start,
+    /// idle pool threads exit immediately, and any background job waiting on a
+    /// [`ControlHandle::post`] reply wakes with a disconnected channel.
+    pub(in crate::process) fn begin_shutdown(&mut self) {
+        drop(self.operations.take());
+        drop(self.work_pool.take());
+        drop(self.admin_pool.take());
+        drop(self.query_pool.take());
+        drop(self.completed_rx.take());
+    }
+
+    /// Closes all lane senders and joins every persistent pool thread and tracked detached job
+    /// thread so every background `Arc<WeightBinding>` reference drops before storage teardown.
+    pub(in crate::process) fn join_all(&mut self) {
+        self.begin_shutdown();
+        let current = std::thread::current().id();
+        for handle in self.handles.drain(..) {
+            if handle.thread().id() != current {
+                let _ = handle.join();
+            }
+        }
+        let detached: Vec<_> = service::lock(&self.detached).drain(..).collect();
+        for handle in detached {
+            if handle.thread().id() != current {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    /// Receiver of finished job completions watched by unit tests.
+    #[cfg(test)]
     pub(crate) fn completions(&self) -> Receiver<Done> {
-        self.completed.1.clone()
+        self.completed_rx
+            .as_ref()
+            .expect("job queue completion receiver already taken")
+            .clone()
+    }
+
+    /// Takes sole ownership of the completion receiver for the control loop so dropping it on loop
+    /// exit disconnects every [`ControlHandle::post`] sender before background threads join.
+    pub(in crate::process) fn take_completions(&mut self) -> Option<Receiver<Done>> {
+        self.completed_rx.take()
     }
 
     /// Cloneable handle for asynchronous mid-job callbacks to the control thread.
     pub(crate) fn control(&self) -> ControlHandle {
         ControlHandle {
-            tx: self.completed.0.clone(),
+            tx: self.completed_tx.clone(),
         }
     }
 
@@ -320,7 +357,13 @@ impl JobQueue {
                 "the engine query pool ended",
                 job,
             ),
-            Lane::Detached(name) => self.spawn_detached(name, job).map(drop),
+            Lane::Detached(name) => {
+                let handle = self.spawn_detached(name, job)?;
+                let mut detached = service::lock(&self.detached);
+                detached.retain(|existing| !existing.is_finished());
+                detached.push(handle);
+                Ok(())
+            }
         }
     }
 
@@ -344,7 +387,7 @@ impl JobQueue {
         name: &'static str,
         job: J,
     ) -> std::result::Result<std::thread::JoinHandle<()>, (proto::process::FaultKind, String)> {
-        let done = self.completed.0.clone();
+        let done = self.completed_tx.clone();
         let context = self.context.clone();
         let admission = context.admission();
         platform::background::spawn(
@@ -395,6 +438,16 @@ fn spawn_pool(
             move |background| {
                 let _slot_ctx = context.enter();
                 for job in rx {
+                    // Once epoch cancellation triggers, drop queued unstarted jobs immediately
+                    // without launching new storage or scheduler work during shutdown.
+                    if context
+                        .cancel
+                        .as_ref()
+                        .is_some_and(|cancel| cancel.is_cancelled())
+                    {
+                        drop(job);
+                        continue;
+                    }
                     if let Some(finished) = job.execute(background)
                         && done.send(finished).is_err()
                     {
