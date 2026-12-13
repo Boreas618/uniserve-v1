@@ -398,7 +398,7 @@ impl EpochLoop {
             let taken: Vec<Arc<MappedMedia>> = media.by_ref().take(conditions).collect();
             // A request that arrives while others wait at the gate waits behind them, so the
             // gate releases in arrival order.
-            if self.requests.paused && self.lifecycle == Lifecycle::Serving {
+            if self.requests.paused && self.control.lifecycle() == Lifecycle::Serving {
                 self.requests.held.push_back((front, request, taken));
             } else {
                 self.admit(front, request, taken);
@@ -443,11 +443,24 @@ impl EpochLoop {
     fn admit(&mut self, front: usize, request: wire::Request, media: Vec<Arc<MappedMedia>>) {
         let id = request.id;
         let named = request.scheduler;
-        match self.lifecycle.admission() {
+        match self.control.admission() {
             Admission::Admit => {}
             Admission::HandBack => return self.hand_back(front, id),
-            Admission::Refuse(reason) => {
-                return self.reject(front, id, RejectionKind::Overloaded, reason.to_owned());
+            Admission::RefuseStarting => {
+                return self.reject(
+                    front,
+                    id,
+                    RejectionKind::Overloaded,
+                    "the engine is starting and serves nothing yet".to_owned(),
+                );
+            }
+            Admission::RefuseEnded => {
+                return self.reject(
+                    front,
+                    id,
+                    RejectionKind::Overloaded,
+                    "the engine serves nothing more".to_owned(),
+                );
             }
         }
         if self
@@ -1486,7 +1499,7 @@ mod tests {
         let (engine_front, daemon_front) = UnixStream::pair().unwrap();
         let (engine_process, _daemon_process) = UnixStream::pair().unwrap();
         let (mut main, mailbox, _outputs) = serving(engine_front, engine_process);
-        main.lifecycle = Lifecycle::Serving;
+        main.enter_serving_for_test();
         // The operator paused admissions: the first request waits at the gate.
         main.requests.paused = true;
 
