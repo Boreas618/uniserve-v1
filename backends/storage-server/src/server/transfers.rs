@@ -82,7 +82,7 @@
 //! connected a submission or an exposure is refused
 //! ([`ErrorKind::Unavailable`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
@@ -717,6 +717,7 @@ impl Transfers {
 /// One of the server's allocations as the Transfer Server maps it
 /// ([`Event::Allocation`], the Transfer Server's own `Mapping` of it): the
 /// allocation, the end of the link it lies at and its size.
+#[derive(Clone)]
 struct Mapping {
     allocation: Allocation,
     end: LinkEnd,
@@ -726,6 +727,35 @@ struct Mapping {
     attachment: Option<Attachment>,
     /// Whether the Transfer Server maps it for writing.
     writable: bool,
+}
+
+/// Borrowed result of [`Server::resolve_cached`] for one `(Region, destination)` pair.
+struct CachedRegion<'c> {
+    mapping: &'c Mapping,
+    base: u64,
+    limit: u64,
+    newly_cached: bool,
+}
+
+/// Per-batch memoization cache for [`Server::resolve_cached`] so thousands of spans touching the
+/// same KV/weight regions resolve each `(Region, destination)` and `StorageId` writability once
+/// instead of re-querying the device ledger on every span.
+struct ResolveCache<'a> {
+    deployment: &'a str,
+    deployment_id: Option<hlse_core::device_storage::DeploymentId>,
+    writable: HashMap<StorageId, bool>,
+    regions: HashMap<(&'a Region, bool), (Mapping, u64, u64)>,
+}
+
+impl<'a> ResolveCache<'a> {
+    fn new(server: &Server, deployment: &'a str) -> Self {
+        Self {
+            deployment,
+            deployment_id: server.store.names.find_deployment(deployment),
+            writable: HashMap::new(),
+            regions: HashMap::new(),
+        }
+    }
 }
 
 impl Server {
@@ -979,6 +1009,7 @@ impl Server {
         let mut bytes = Vec::with_capacity(ranges.len());
         let mut fabric = Vec::with_capacity(ranges.len());
         let mut needed = BTreeMap::new();
+        let mut cache = ResolveCache::new(self, deployment);
         for range in ranges {
             if !matches!(range.region, Region::Tensor { .. } | Region::Part { .. }) {
                 return Err(invalid(
@@ -988,9 +1019,14 @@ impl Server {
             if range.bytes == 0 {
                 return Err(invalid("an exposed range holds at least one byte"));
             }
-            let (mapping, base, limit) = self.resolve(deployment, &range.region, false)?;
+            let CachedRegion {
+                mapping,
+                base,
+                limit,
+                newly_cached,
+            } = self.resolve_cached(&mut cache, &range.region, false)?;
             let first = within(
-                &mapping,
+                mapping,
                 (base, limit),
                 range.offset,
                 range.bytes,
@@ -1015,7 +1051,9 @@ impl Server {
                 bytes: range.bytes,
             });
             bytes.push((mapping.allocation.clone(), first, end));
-            need(&mut needed, mapping);
+            if newly_cached {
+                need(&mut needed, mapping.clone());
+            }
         }
         if self.transfers.exposures.revoking(deployment, &bytes) {
             return Err(invalid(
@@ -1346,12 +1384,28 @@ impl Server {
         // Every span is checked before anything is given or forwarded, so
         // a refused task copies nothing.
         let mut moves = Vec::with_capacity(spans.len());
-        let mut touches = Vec::new();
+        let mut touches = Vec::with_capacity(spans.len() * 2);
         let mut needed: BTreeMap<Allocation, Mapping> = BTreeMap::new();
         let mut round_demands: BTreeMap<u32, BTreeMap<Link, u64>> = BTreeMap::new();
         let mut task_links: BTreeSet<Link> = BTreeSet::new();
         let mut task_gpus: BTreeSet<[u8; 16]> = BTreeSet::new();
         let mut bytes = 0_u64;
+        let mut cache = ResolveCache::new(self, deployment);
+        let mut last_link: Option<(u32, LinkEnd, LinkEnd, u64)> = None;
+        let flush_link =
+            |last: &mut Option<(u32, LinkEnd, LinkEnd, u64)>,
+             task_links: &mut BTreeSet<Link>,
+             round_demands: &mut BTreeMap<u32, BTreeMap<Link, u64>>| {
+                if let Some((r, src, dst, sum)) = last.take() {
+                    let link = Link {
+                        source: src,
+                        destination: dst,
+                    };
+                    task_links.insert(link.clone());
+                    let entry = round_demands.entry(r).or_default().entry(link).or_insert(0);
+                    *entry = entry.saturating_add(sum);
+                }
+            };
         for (span, round) in spans.iter().zip(span_rounds) {
             if span.bytes == 0 || span.rows == 0 {
                 return Err(invalid("a span copies at least one byte"));
@@ -1377,30 +1431,49 @@ impl Server {
             );
             // A derivation's spans write its derived tensors alone, each in the storage the
             // Transfer Server created for it.
-            let (destination, base, limit) = if targets.is_empty() {
-                self.resolve(deployment, &span.destination, true)?
+            let (dest_alloc, dest_end, dest_offset, dest_reach) = if targets.is_empty() {
+                let CachedRegion {
+                    mapping: destination,
+                    base,
+                    limit,
+                    newly_cached,
+                } = self.resolve_cached(&mut cache, &span.destination, true)?;
+                let reach = extent(span.destination_pitch)?;
+                let offset = within(
+                    destination,
+                    (base, limit),
+                    span.destination_offset,
+                    reach,
+                    "destination",
+                )?;
+                let alloc = destination.allocation.clone();
+                let end = destination.end.clone();
+                if newly_cached {
+                    need(&mut needed, destination.clone());
+                }
+                (alloc, end, offset, reach)
             } else {
                 let Some(storage) = derived.get(&span.destination) else {
                     return Err(invalid(
                         "a derivation's span writes one of its derived tensors",
                     ));
                 };
-                self.derived_target(*storage)?
+                let (destination, base, limit) = self.derived_target(*storage)?;
+                let reach = extent(span.destination_pitch)?;
+                let offset = within(
+                    &destination,
+                    (base, limit),
+                    span.destination_offset,
+                    reach,
+                    "destination",
+                )?;
+                let alloc = destination.allocation.clone();
+                let end = destination.end.clone();
+                need(&mut needed, destination);
+                (alloc, end, offset, reach)
             };
-            let reach = extent(span.destination_pitch)?;
-            let destination_offset = within(
-                &destination,
-                (base, limit),
-                span.destination_offset,
-                reach,
-                "destination",
-            )?;
-            if !matches!(destination.allocation, Allocation::Fabric { .. }) {
-                touches.push((
-                    destination.allocation.clone(),
-                    destination_offset,
-                    destination_offset + reach,
-                ));
+            if !matches!(dest_alloc, Allocation::Fabric { .. }) {
+                touches.push((dest_alloc.clone(), dest_offset, dest_offset + dest_reach));
             }
             let (source, source_offset, source_end) = match &span.source {
                 // Another host's region: that host checks it, and the span
@@ -1411,28 +1484,35 @@ impl Server {
                     region,
                     transport,
                 } => {
-                    if matches!(destination.allocation, Allocation::Fabric { .. }) {
+                    if matches!(dest_alloc, Allocation::Fabric { .. }) {
                         return Err(crossing);
                     }
                     let source = remote(deployment, endpoint, region, *transport)?;
                     (source, span.source_offset, None)
                 }
                 region => {
-                    let (source, base, limit) = self.resolve(deployment, region, false)?;
+                    let CachedRegion {
+                        mapping: source,
+                        base,
+                        limit,
+                        newly_cached,
+                    } = self.resolve_cached(&mut cache, region, false)?;
                     if matches!(source.allocation, Allocation::Fabric { .. })
-                        && matches!(destination.allocation, Allocation::Fabric { .. })
+                        && matches!(dest_alloc, Allocation::Fabric { .. })
                     {
                         return Err(crossing);
                     }
                     let reach = extent(span.source_pitch)?;
                     let offset =
-                        within(&source, (base, limit), span.source_offset, reach, "source")?;
+                        within(source, (base, limit), span.source_offset, reach, "source")?;
                     if !matches!(source.allocation, Allocation::Fabric { .. }) {
                         touches.push((source.allocation.clone(), offset, offset + reach));
                     }
                     let allocation = source.allocation.clone();
                     let end = source.end.clone();
-                    need(&mut needed, source);
+                    if newly_cached {
+                        need(&mut needed, source.clone());
+                    }
                     (allocation, offset, Some(end))
                 }
             };
@@ -1443,37 +1523,37 @@ impl Server {
             bytes = bytes
                 .checked_add(copied)
                 .ok_or_else(|| invalid("the spans' bytes overflow"))?;
-            if let LinkEnd::Device { gpu } = destination.end {
+            if let LinkEnd::Device { gpu } = dest_end {
                 task_gpus.insert(gpu);
             }
             if let Some(source_end) = source_end {
                 if let LinkEnd::Device { gpu } = source_end {
                     task_gpus.insert(gpu);
                 }
-                let link = Link {
-                    source: source_end,
-                    destination: destination.end.clone(),
-                };
-                task_links.insert(link.clone());
-                let entry = round_demands
-                    .entry(round)
-                    .or_default()
-                    .entry(link)
-                    .or_insert(0);
-                *entry = entry.saturating_add(copied);
+                match &mut last_link {
+                    Some((r, src, dst, sum))
+                        if *r == round && *src == source_end && *dst == dest_end =>
+                    {
+                        *sum = sum.saturating_add(copied);
+                    }
+                    _ => {
+                        flush_link(&mut last_link, &mut task_links, &mut round_demands);
+                        last_link = Some((round, source_end, dest_end, copied));
+                    }
+                }
             }
             moves.push(Span {
                 source,
                 source_offset,
-                destination: destination.allocation.clone(),
-                destination_offset,
+                destination: dest_alloc,
+                destination_offset: dest_offset,
                 bytes: span.bytes,
                 rows: span.rows,
                 source_pitch: span.source_pitch,
                 destination_pitch: span.destination_pitch,
             });
-            need(&mut needed, destination);
         }
+        flush_link(&mut last_link, &mut task_links, &mut round_demands);
         if self.transfers.exposures.revoking(deployment, &touches) {
             return Err(invalid(
                 "a span copies blocks of a lend whose borrow is being revoked",
@@ -1861,18 +1941,68 @@ impl Server {
         region: &Region,
         destination: bool,
     ) -> Result<(Mapping, u64, u64), (ErrorKind, String)> {
+        let deployment_id = self.store.names.find_deployment(deployment);
+        self.resolve_uncached(deployment, deployment_id, region, destination, None)
+    }
+
+    /// Resolves `(region, destination)` through `cache`, returning the cached mapping bounds and
+    /// whether this key was newly inserted into `cache`.
+    fn resolve_cached<'a, 'c>(
+        &self,
+        cache: &'c mut ResolveCache<'a>,
+        region: &'a Region,
+        destination: bool,
+    ) -> Result<CachedRegion<'c>, (ErrorKind, String)> {
+        if cache.regions.contains_key(&(region, destination)) {
+            let (mapping, base, limit) = &cache.regions[&(region, destination)];
+            return Ok(CachedRegion {
+                mapping,
+                base: *base,
+                limit: *limit,
+                newly_cached: false,
+            });
+        }
+        let resolved = self.resolve_uncached(
+            cache.deployment,
+            cache.deployment_id,
+            region,
+            destination,
+            Some(&mut cache.writable),
+        )?;
+        let entry = cache
+            .regions
+            .entry((region, destination))
+            .or_insert(resolved);
+        Ok(CachedRegion {
+            mapping: &entry.0,
+            base: entry.1,
+            limit: entry.2,
+            newly_cached: true,
+        })
+    }
+
+    fn resolve_uncached(
+        &self,
+        deployment: &str,
+        deployment_id: Option<hlse_core::device_storage::DeploymentId>,
+        region: &Region,
+        destination: bool,
+        writable_cache: Option<&mut HashMap<StorageId, bool>>,
+    ) -> Result<(Mapping, u64, u64), (ErrorKind, String)> {
         match region {
             Region::Tensor { key, at } => {
                 // The copy at `at`, or the key's only copy.
-                let copies = self.retained_copies(deployment, key, at.as_slice());
-                let tensor = match copies.as_slice() {
-                    [tensor] => tensor,
-                    [] => {
+                let tensor = match deployment_id
+                    .map(|id| self.retained_copy(id, key, at.as_ref()))
+                    .unwrap_or(super::ledger::RetainedCopy::None)
+                {
+                    super::ledger::RetainedCopy::One(tensor) => tensor,
+                    super::ledger::RetainedCopy::None => {
                         return Err(invalid(&format!(
                             "{key:?} is no retained tensor of {deployment}"
                         )));
                     }
-                    _ => {
+                    super::ledger::RetainedCopy::Ambiguous => {
                         return Err(invalid(&format!(
                             "{key:?} has a copy at several locations; a region names one"
                         )));
@@ -1881,13 +2011,13 @@ impl Server {
                 if destination && tensor.access == Sharing::Shared {
                     return Err(invalid(&format!(
                         "{} is read-only and is not written",
-                        tensor.name
+                        tensor.name()
                     )));
                 }
                 let storage = self
                     .store
                     .storage(&tensor.storage)
-                    .ok_or_else(|| invalid(&format!("{} has no storage", tensor.name)))?;
+                    .ok_or_else(|| invalid(&format!("{} has no storage", tensor.name())))?;
                 // The tensor's own bytes are the range its put stated, which the ledger keeps
                 // within its storage.
                 let end = tensor
@@ -1897,10 +2027,17 @@ impl Server {
                     .ok_or_else(|| {
                         invalid(&format!(
                             "{} reaches past its storage of {} bytes",
-                            tensor.name, storage.record.bytes
+                            tensor.name(),
+                            storage.record.bytes
                         ))
                     })?;
                 let end_point = LinkEnd::from(storage.record.location);
+                let writable = match writable_cache {
+                    Some(cache) => *cache
+                        .entry(tensor.storage)
+                        .or_insert_with(|| self.writable(tensor.storage)),
+                    None => self.writable(tensor.storage),
+                };
                 let mapping = Mapping {
                     allocation: Allocation::Storage {
                         storage: tensor.storage,
@@ -1908,7 +2045,7 @@ impl Server {
                     end: end_point,
                     bytes: storage.record.bytes,
                     attachment: Some(Attachment::Storage(tensor.storage)),
-                    writable: self.writable(tensor.storage),
+                    writable,
                 };
                 Ok((mapping, tensor.offset, end))
             }

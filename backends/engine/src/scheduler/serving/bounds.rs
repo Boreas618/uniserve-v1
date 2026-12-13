@@ -1507,16 +1507,25 @@ impl Scheduler {
         for bound in &mut self.arenas.bounds {
             let arena = bound.arena;
             let was_moving = !bound.moving.is_empty();
-            let mut touched = false;
-            for page in pages {
-                if page.arena != arena {
-                    continue;
+            let touched = if was_moving {
+                let mut offsets: HashSet<u64, FastBuildHasher> =
+                    HashSet::with_hasher(FastBuildHasher);
+                for page in pages {
+                    if page.arena == arena {
+                        offsets.insert(page.offset);
+                    }
                 }
-                touched = true;
-                bound
-                    .moving
-                    .retain(|&(src, dst)| src != page.offset && dst != page.offset);
-            }
+                if offsets.is_empty() {
+                    false
+                } else {
+                    bound
+                        .moving
+                        .retain(|&(src, dst)| !offsets.contains(&src) && !offsets.contains(&dst));
+                    true
+                }
+            } else {
+                pages.iter().any(|page| page.arena == arena)
+            };
             if was_moving && bound.moving.is_empty() {
                 bound.freed = true;
             }

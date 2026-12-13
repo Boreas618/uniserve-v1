@@ -850,6 +850,8 @@ impl Deployment {
             let mut quantum = 1usize;
             let mut more = true;
             while more {
+                let step_start = Instant::now();
+                let mut completed_item = false;
                 turn.watch
                     .acted(deployment, || Input::StepMaintenance(quantum));
                 Machine::take(
@@ -857,18 +859,29 @@ impl Deployment {
                     PoolInput::StepMaintenance { budget: quantum },
                 );
                 while let Some(output) = self.pool.next() {
+                    completed_item |= matches!(
+                        output,
+                        Output::Completion {
+                            completion: Completion::Listing { .. }
+                                | Completion::Evicted { .. }
+                                | Completion::Resized { .. },
+                            ..
+                        }
+                    );
                     turn.perform(output);
                 }
                 turn.settle();
                 more = self.pool.has_pending_maintenance();
-                if !more
-                    || turn.any_hot_signal()
-                    || turn.any_ready_deferred()
-                    || Instant::now() >= deadline
-                {
+                let now = Instant::now();
+                if !more || turn.any_hot_signal() || turn.any_ready_deferred() || now >= deadline {
                     break;
                 }
-                quantum = quantum.saturating_mul(2);
+                quantum = next_maintenance_quantum(
+                    quantum,
+                    now.saturating_duration_since(step_start),
+                    deadline.saturating_duration_since(now),
+                    completed_item,
+                );
             }
             if !more && let Some(advance) = turn.again(true) {
                 Machine::take(&mut self.pool, advance);
@@ -3271,6 +3284,31 @@ impl Deployment {
         });
         Ok(hosted)
     }
+}
+
+/// Computes the next `StepMaintenance` quantum from the measured duration of the previous slice
+/// and the remaining time in the current turn's `maintenance_slice`:
+/// - resets to `1` whenever a maintenance item completed so a fast item (such as `List`) never
+///   carries an oversized quantum into a heavier item (such as `ConvergeTarget`);
+/// - otherwise scales proportionally to target at most half of `remaining`, clamped to
+///   `[1, quantum * 2]`, so slices taper down as the deadline approaches instead of overshooting.
+fn next_maintenance_quantum(
+    quantum: usize,
+    step_elapsed: Duration,
+    remaining: Duration,
+    completed_item: bool,
+) -> usize {
+    if completed_item {
+        return 1;
+    }
+    let max_next = (quantum as u128).saturating_mul(2).max(1);
+    let elapsed_ns = step_elapsed.as_nanos();
+    if elapsed_ns == 0 {
+        return usize::try_from(max_next).unwrap_or(usize::MAX);
+    }
+    let target =
+        (quantum as u128).saturating_mul(remaining.as_nanos()) / elapsed_ns.saturating_mul(2);
+    usize::try_from(target.clamp(1, max_next)).unwrap_or(usize::MAX)
 }
 
 #[cfg(test)]
