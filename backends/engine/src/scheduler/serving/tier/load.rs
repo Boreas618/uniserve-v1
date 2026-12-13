@@ -565,8 +565,15 @@ impl Scheduler {
                     return;
                 };
                 // Releasing the clone's read lock on the source page lets any deferred eviction
-                // of that key proceed now.
+                // of that key proceed now and wakes any compact bound or pinned-donor expansion
+                // waiting on the read-only source arena.
                 self.evict_kept();
+                let group_idx = self
+                    .request_of(tail.0)
+                    .and_then(|id| self.requests.get(&id))
+                    .and_then(|entry| entry.owner)
+                    .and_then(|(_, group)| self.group_index(group));
+                self.note_copy_released_class(group_idx, tail.1);
                 let failed = (*completion != Completion::Cloned)
                     .then(|| format!("the copy of the request's tail ended {completion:?}"));
                 (tail, false, false, failed)
