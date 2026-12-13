@@ -258,6 +258,11 @@ mod image_tests {
             },
         );
         answer(&mut pool, vec![Some(64)]);
+        assert!(matches!(
+            pool.next_asked(),
+            Some(Output::Fixed { queue, ref pages, fixed: true })
+                if queue == q && pages.len() == 1 && pages[0].offset == 64
+        ));
         while pool.next_completion().is_some() {}
         assert_eq!(pool.next_started(), Some((q, RequestId(5))));
         Machine::take(

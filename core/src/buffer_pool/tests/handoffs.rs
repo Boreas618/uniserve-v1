@@ -7569,3 +7569,512 @@ fn shortage_stays_o1_with_thousands_of_held_imported_blocks() {
         "remaining held imported blocks must stay intact"
     );
 }
+
+/// Regression test for `#450` Defect 1: destination pages placed for an in-flight `Request::Import`
+/// (cross-host or local) must be pinned against arena compaction (`Output::Fixed(true)`) before
+/// `StartTask` leaves the pool, remain pinned across `Snapshot`/`from_snapshot`, refuse any
+/// `Migrate` move while the Transfer Server copy is in flight, and become movable again
+/// (`Output::Fixed(false)`) once `BufferPool::ended` completes the import.
+#[test]
+fn inflight_import_destination_pages_stay_pinned_against_compaction_until_ended() {
+    use crate::buffer_pool::Snapshot;
+    use crate::machine::Machine;
+    use crate::storage::{Group, Location, Open, Region as OpenRegion, TransportCode, VERSIONS};
+
+    let mut pool = BufferPool::new((1_000_000, 1_000_000));
+    let open = Open {
+        oldest: VERSIONS.oldest(),
+        newest: Some(VERSIONS.newest()),
+        epoch: 1,
+        trial: false,
+        regions: vec![
+            OpenRegion {
+                name: "kv-rw".to_owned(),
+                tier: Medium::Device,
+                space: "dev-rw".to_owned(),
+                unit_bytes: PAGE,
+                part_bytes: PAGE,
+                reserved: 0,
+                units: 8,
+                limit: 8,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            OpenRegion {
+                name: "slots".to_owned(),
+                tier: Medium::Device,
+                space: "slot-dev".to_owned(),
+                unit_bytes: 8,
+                part_bytes: 8,
+                reserved: 1,
+                units: 4,
+                limit: 5,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+        ],
+        classes: vec![
+            Class {
+                units: 0,
+                host: None,
+                tensors: [0u8; 32],
+                encoding: [1u8; 32],
+                context: Some(Context::Appended { positions: 64 }),
+                pages: vec![(PAGE, PAGE)],
+            },
+            Class {
+                units: 0,
+                host: None,
+                tensors: [1u8; 32],
+                encoding: [2u8; 32],
+                context: Some(Context::Overwritten),
+                pages: vec![(PAGE, PAGE)],
+            },
+        ],
+        trajectory: 0,
+        groups: vec![Group {
+            id: GroupId(0),
+            memory: "gpu-tp8".to_owned(),
+            slots: 1,
+            regions: vec![vec![0], vec![0]],
+            receives: Vec::new(),
+            parts: vec![vec![("host".to_owned(), 0)], vec![("host".to_owned(), 0)]],
+        }],
+        schedulers: vec![vec![GroupId(0)]],
+    };
+
+    let assigned = pool.admit(1, &open).expect("admit target session");
+    let kv_arena = u32::from(assigned[0].0);
+    let q = (1, 0);
+
+    pool.take(
+        q,
+        RequestId(1),
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    while pool.next_completion().is_some() {}
+
+    // Start a cross-host Import covering class 0 (KV) and class 1 (GDN state).
+    let import_id = RequestId(2);
+    pool.take(
+        q,
+        import_id,
+        Request::Import {
+            owner: OwnerId(1),
+            tables: vec![(0, 0, 1), (1, 0, 1)],
+            lender: Lender {
+                endpoint: Some("remote-lender".to_owned()),
+                session: 99,
+                owner: OwnerId(99),
+            },
+            follow: false,
+            transport: TransportCode(1),
+            trace: 0,
+        },
+    );
+
+    let kv_page = crate::storage::Page {
+        arena: kv_arena,
+        offset: 0,
+        bytes: PAGE,
+    };
+    let state_page = crate::storage::Page {
+        arena: kv_arena,
+        offset: PAGE,
+        bytes: PAGE,
+    };
+    let compact_dst = crate::storage::Page {
+        arena: kv_arena,
+        offset: 2 * PAGE,
+        bytes: PAGE,
+    };
+
+    let mut placed_offsets = [Some(kv_page.offset), Some(state_page.offset)].into_iter();
+    let mut fixed_events: Vec<(Vec<crate::storage::Page>, bool)> = Vec::new();
+    while let Some(out) = pool.next_asked() {
+        match out {
+            PoolOutput::Allocate(alloc) => {
+                let off = placed_offsets.next().expect("two allocate questions");
+                Machine::take(&mut pool, alloc.answer(vec![off]));
+            }
+            PoolOutput::Fixed { pages, fixed, .. } => fixed_events.push((pages, fixed)),
+            _ => {}
+        }
+    }
+
+    assert_eq!(pool.next_started(), Some((q, import_id)));
+    assert_eq!(
+        fixed_events,
+        vec![(vec![kv_page], true), (vec![state_page], true)],
+        "both freshly placed import destination pages must be stated fixed=true before StartTask"
+    );
+
+    // Advance triggers a step-end `Migrate`: attempting to compact `state_page` while the import
+    // is still copying into it must be refused with ZERO `Output::Move`.
+    pool.advance(1, GroupId(0), 1);
+    let mut saw_migrate = false;
+    let mut moves_while_inflight = 0usize;
+    while let Some(out) = pool.next_asked() {
+        match out {
+            PoolOutput::Migrate(mig) => {
+                saw_migrate = true;
+                Machine::take(
+                    &mut pool,
+                    mig.answer(vec![(state_page, Location::Page(compact_dst))]),
+                );
+            }
+            PoolOutput::Move(_) => moves_while_inflight += 1,
+            _ => {}
+        }
+    }
+    assert!(saw_migrate, "expected step-end Migrate question");
+    assert_eq!(
+        moves_while_inflight, 0,
+        "compaction must NEVER move an in-flight Import destination page"
+    );
+
+    // Snapshot & restore while the import is still in flight must preserve the copy-write pin.
+    let snap: Snapshot = pool.snapshot().expect("snapshot with in-flight import");
+    let mut restored = BufferPool::from_snapshot(snap).expect("restore snapshot");
+    restored.advance(1, GroupId(0), 2);
+    let mut moves_after_restore = 0usize;
+    while let Some(out) = restored.next_asked() {
+        match out {
+            PoolOutput::Migrate(mig) => {
+                Machine::take(
+                    &mut restored,
+                    mig.answer(vec![(state_page, Location::Page(compact_dst))]),
+                );
+            }
+            PoolOutput::Move(_) => moves_after_restore += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(
+        moves_after_restore, 0,
+        "compaction must NEVER move an in-flight Import destination page after snapshot restore"
+    );
+
+    // Once the Transfer Server finishes (`ended`), both destination pages unpin (`fixed=false`)
+    // and compaction can cleanly relocate `state_page`.
+    restored.ended((q, import_id), true);
+    let mut unfixed: Vec<crate::storage::Page> = Vec::new();
+    while let Some(out) = restored.next_asked() {
+        if let PoolOutput::Fixed {
+            pages,
+            fixed: false,
+            ..
+        } = out
+        {
+            unfixed.extend(pages);
+        }
+    }
+    assert!(
+        unfixed.contains(&kv_page) && unfixed.contains(&state_page),
+        "ending import must unfix both destination pages: {unfixed:?}"
+    );
+
+    restored.advance(1, GroupId(0), 3);
+    let mut moved_after_end = Vec::new();
+    while let Some(out) = restored.next_asked() {
+        match out {
+            PoolOutput::Migrate(mig) => {
+                Machine::take(
+                    &mut restored,
+                    mig.answer(vec![(state_page, Location::Page(compact_dst))]),
+                );
+            }
+            PoolOutput::Move(mv) => moved_after_end.push((mv.page(), mv.to())),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        moved_after_end,
+        vec![(state_page, Location::Page(compact_dst))],
+        "destination page must become compactable again once Import ends"
+    );
+}
+
+/// Multi-class `Import` hitting partial `Shortage` on its second class and worker `Request::Clone`
+/// on a paged block must both pin freshly placed copy-write pages while in flight and cleanly
+/// release those pins on shortage rollback / `Request::Finish` without leaking stale pins onto
+/// reused offsets.
+#[test]
+fn import_shortage_and_clone_manage_copy_write_pins_cleanly() {
+    use crate::machine::Machine;
+    use crate::storage::{Group, Location, Open, Region as OpenRegion, TransportCode, VERSIONS};
+
+    let mut pool = BufferPool::new((1_000_000, 1_000_000));
+    let open = Open {
+        oldest: VERSIONS.oldest(),
+        newest: Some(VERSIONS.newest()),
+        epoch: 1,
+        trial: false,
+        regions: vec![
+            OpenRegion {
+                name: "kv-rw".to_owned(),
+                tier: Medium::Device,
+                space: "dev-rw".to_owned(),
+                unit_bytes: PAGE,
+                part_bytes: PAGE,
+                reserved: 0,
+                units: 8,
+                limit: 8,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            OpenRegion {
+                name: "slots".to_owned(),
+                tier: Medium::Device,
+                space: "slot-dev".to_owned(),
+                unit_bytes: 8,
+                part_bytes: 8,
+                reserved: 1,
+                units: 4,
+                limit: 5,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+        ],
+        classes: vec![
+            Class {
+                units: 0,
+                host: None,
+                tensors: [0u8; 32],
+                encoding: [1u8; 32],
+                context: Some(Context::Appended { positions: 64 }),
+                pages: vec![(PAGE, PAGE)],
+            },
+            Class {
+                units: 0,
+                host: None,
+                tensors: [1u8; 32],
+                encoding: [2u8; 32],
+                context: Some(Context::Overwritten),
+                pages: vec![(PAGE, PAGE)],
+            },
+        ],
+        trajectory: 0,
+        groups: vec![Group {
+            id: GroupId(0),
+            memory: "gpu-tp8".to_owned(),
+            slots: 1,
+            regions: vec![vec![0], vec![0]],
+            receives: Vec::new(),
+            parts: vec![vec![("host".to_owned(), 0)], vec![("host".to_owned(), 0)]],
+        }],
+        schedulers: vec![vec![GroupId(0)]],
+    };
+
+    let assigned = pool.admit(1, &open).expect("admit session");
+    let kv_arena = u32::from(assigned[0].0);
+    let q = (1, 0);
+    pool.take(
+        q,
+        RequestId(1),
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    while pool.next_completion().is_some() {}
+
+    // 1) Multi-class Import: class 0 places at offset 0 (write-pinned), class 1 hits Shortage.
+    pool.take(
+        q,
+        RequestId(2),
+        Request::Import {
+            owner: OwnerId(1),
+            tables: vec![(0, 0, 1), (1, 0, 1)],
+            lender: Lender {
+                endpoint: Some("remote-lender".to_owned()),
+                session: 99,
+                owner: OwnerId(99),
+            },
+            follow: false,
+            transport: TransportCode(1),
+            trace: 0,
+        },
+    );
+    let mut step_num = 0usize;
+    while let Some(out) = pool.next_asked() {
+        match out {
+            PoolOutput::Allocate(alloc) => {
+                step_num += 1;
+                if step_num == 1 {
+                    Machine::take(&mut pool, alloc.answer(vec![Some(0)]));
+                } else {
+                    Machine::take(&mut pool, alloc.answer(vec![None]));
+                }
+            }
+            PoolOutput::Migrate(mig) => {
+                Machine::take(&mut pool, mig.answer(Vec::new()));
+            }
+            _ => {}
+        }
+    }
+    let mut saw_rollback = false;
+    while let Some((_, _, comp)) = pool.next_completion() {
+        if let Completion::Shortage { rollback_pages, .. } = comp {
+            assert_eq!(
+                rollback_pages,
+                vec![crate::storage::Page {
+                    arena: kv_arena,
+                    offset: 0,
+                    bytes: PAGE,
+                }]
+            );
+            saw_rollback = true;
+        }
+    }
+    assert!(
+        saw_rollback,
+        "expected Shortage rolling back placed class-0 page"
+    );
+
+    // Reallocate offset 0 via Grow + Commit (verifying no stale write pin leaked on offset 0).
+    let p0 = crate::storage::Page {
+        arena: kv_arena,
+        offset: 0,
+        bytes: PAGE,
+    };
+    let p1 = crate::storage::Page {
+        arena: kv_arena,
+        offset: PAGE,
+        bytes: PAGE,
+    };
+    let p2 = crate::storage::Page {
+        arena: kv_arena,
+        offset: 2 * PAGE,
+        bytes: PAGE,
+    };
+    pool.take(
+        q,
+        RequestId(3),
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, 64)])],
+        },
+    );
+    while let Some(out) = pool.next_asked() {
+        if let PoolOutput::Allocate(alloc) = out {
+            Machine::take(&mut pool, alloc.answer(vec![Some(p0.offset)]));
+        }
+    }
+    while pool.next_completion().is_some() {}
+    pool.advance(1, GroupId(0), 1);
+    while let Some(out) = pool.next_asked() {
+        if let PoolOutput::Migrate(mig) = out {
+            Machine::take(&mut pool, mig.answer(Vec::new()));
+        }
+    }
+
+    let key = Key([7u8; 32]);
+    pool.take(
+        q,
+        RequestId(4),
+        Request::Commit {
+            owner: OwnerId(1),
+            class: 0,
+            at: 0,
+            key,
+            tokens: 64,
+            after: vec![(GroupId(0), 1)],
+        },
+    );
+    while pool.next_completion().is_some() {}
+
+    // 2) Worker Clone into offset PAGE: must pin `p1` while Copy is in flight, refuse Migrate on
+    // `p1`, and unpin `p1` once `Request::Finish` completes.
+    let clone_id = RequestId(5);
+    pool.take(
+        q,
+        clone_id,
+        Request::Clone {
+            owner: OwnerId(1),
+            class: 0,
+            at: 1,
+            key,
+        },
+    );
+    let mut saw_clone_fixed = false;
+    while let Some(out) = pool.next_asked() {
+        match out {
+            PoolOutput::Allocate(alloc) => {
+                Machine::take(&mut pool, alloc.answer(vec![Some(p1.offset)]));
+            }
+            PoolOutput::Fixed {
+                pages, fixed: true, ..
+            } if pages == [p1] => saw_clone_fixed = true,
+            _ => {}
+        }
+    }
+    assert!(
+        saw_clone_fixed,
+        "Clone destination page must be fixed=true while Copy is in flight"
+    );
+    while pool.next_completion().is_some() {}
+
+    pool.advance(1, GroupId(0), 2);
+    let mut clone_moves = 0usize;
+    while let Some(out) = pool.next_asked() {
+        match out {
+            PoolOutput::Migrate(mig) => {
+                Machine::take(&mut pool, mig.answer(vec![(p1, Location::Page(p2))]));
+            }
+            PoolOutput::Move(_) => clone_moves += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(
+        clone_moves, 0,
+        "compaction must not move Clone destination while Copy is in flight"
+    );
+
+    pool.take(
+        q,
+        RequestId(6),
+        Request::Finish {
+            copy: clone_id,
+            ok: true,
+            after: vec![(GroupId(0), 2)],
+        },
+    );
+    let mut saw_clone_unfixed = false;
+    while let Some(out) = pool.next_asked() {
+        if let PoolOutput::Fixed {
+            pages,
+            fixed: false,
+            ..
+        } = out
+            && pages == [p1]
+        {
+            saw_clone_unfixed = true;
+        }
+    }
+    assert!(
+        saw_clone_unfixed,
+        "Request::Finish must unfix Clone destination page"
+    );
+
+    pool.advance(1, GroupId(0), 3);
+    let mut moved_after_finish = Vec::new();
+    while let Some(out) = pool.next_asked() {
+        match out {
+            PoolOutput::Migrate(mig) => {
+                Machine::take(&mut pool, mig.answer(vec![(p1, Location::Page(p2))]));
+            }
+            PoolOutput::Move(mv) => moved_after_finish.push((mv.page(), mv.to())),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        moved_after_finish,
+        vec![(p1, Location::Page(p2))],
+        "Clone destination page must be movable again after Finish"
+    );
+}

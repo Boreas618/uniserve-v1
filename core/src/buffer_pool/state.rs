@@ -6104,6 +6104,7 @@ proof fn lemma_tail_order_insert_multiset(
     assert(sorted.to_multiset() =~= entries_next.to_multiset());
 }
 
+#[verifier::spinoff_prover]
 proof fn lemma_tail_order_insert_sorted(
     pre_sorted: Seq<TailReclaimEntry>,
     pos: int,

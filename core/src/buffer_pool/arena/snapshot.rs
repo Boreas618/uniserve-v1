@@ -759,6 +759,7 @@ impl Arenas {
         }
         proof {
             assert(pending_publishes.view().subrange(0, pp_len as int) =~= pending_publishes.view());
+            reveal(page_pins_wf);
             reveal(spec_flights_map_wf);
             reveal(spec_flight_index_wf);
         }

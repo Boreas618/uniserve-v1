@@ -2661,7 +2661,12 @@ impl BufferPool {
                 ));
             };
         }
+        let is_copy_write = match &placing.then {
+            Continuation::Grow { .. } => false,
+            Continuation::Copy { .. } | Continuation::Task => true,
+        };
         let mut stated: Vec<(u8, u32, Vec<Page>)> = Vec::new();
+        let mut write_pins: Vec<Page> = Vec::new();
         let mut at: usize = 0;
         let mut i: usize = 0;
         while i < placing.blocks.len()
@@ -2704,6 +2709,17 @@ impl BufferPool {
             self.set_block_pages(bid, &own);
             // Only the placement references a block its holder gave up before it was placed.
             if self.store.refs(bid) > 1 {
+                if is_copy_write {
+                    let mut p_idx: usize = 0;
+                    while p_idx < own.len()
+                        invariant
+                            0 <= p_idx <= own@.len(),
+                        decreases own@.len() - p_idx,
+                    {
+                        write_pins.push(own[p_idx]);
+                        p_idx = p_idx + 1;
+                    }
+                }
                 stated.push((class, position, own));
             }
             proof {
@@ -2737,6 +2753,22 @@ impl BufferPool {
         }
         proof {
             assert(placing.blocks@.subrange(0, placing.blocks@.len() as int) =~= placing.blocks@);
+        }
+        // Pin freshly placed pages of a live `Copy` (`Import`/`Follow`/`Clone`/`Load`) against
+        // arena compaction before handing their physical offsets to the Transfer Server or workers.
+        // Without this pin, `Migrate` can relocate and recycle a destination page while an
+        // asynchronous copy (whose `BoundManifest` or `Completion::Copy` still targets the old
+        // offset) is in flight, causing the late copy write to overwrite a newly allocated live
+        // block at that offset.
+        if write_pins.len() > 0 {
+            let ghost pre_pin = *self;
+            let _ = self.ledger_take(
+                ledger,
+                arena::Input::PinWrite { block: set, pages: write_pins },
+            );
+            proof {
+                super::invariants::lemma_keeps_outputs_trans(*old(self), pre_pin, *self);
+            }
         }
         let task = (placing.queue, placing.request);
         match placing.then {
@@ -2836,6 +2868,11 @@ impl BufferPool {
             };
         }
         if let Some(copies) = self.copies_remove(task) {
+            let ghost pre_unpin = *self;
+            self.unpin_copy_writes(&copies);
+            proof {
+                super::invariants::lemma_keeps_outputs_trans(*old(self), pre_unpin, *self);
+            }
             let mut rest = copies;
             let ghost orig_copies = rest@;
             super::util::vec_reverse(&mut rest);
@@ -3232,6 +3269,406 @@ impl BufferPool {
                 };
             }
             k = k + 1;
+        }
+    }
+
+    /// Pins every placed page of paged block `bid` against compaction for one active copy writer
+    /// (`arena::Input::PinWrite`). No-op for unit-backed blocks or blocks whose pages are not yet
+    /// placed.
+    pub(crate) fn pin_copy_write_block(&mut self, bid: BlockId)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).store.cache == old(self).store.cache,
+            final(self).topology.classes == old(self).topology.classes,
+            final(self).topology.trial == old(self).topology.trial,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
+            final(self).store.blocks@ == old(self).store.blocks@,
+    {
+        if bid >= self.store.blocks.len() {
+            return;
+        }
+        let (fallback, set, pages): (LedgerId, usize, Vec<Page>) = match &self.store.blocks[bid] {
+            Some(b) => match &b.paged {
+                Some(paged) => {
+                    let mut out: Vec<Page> = Vec::new();
+                    let mut i: usize = 0;
+                    while i < paged.pages.len()
+                        invariant
+                            0 <= i <= paged.pages@.len(),
+                        decreases paged.pages@.len() - i,
+                    {
+                        if let Location::Page(p) = paged.pages[i] {
+                            out.push(p);
+                        }
+                        i = i + 1;
+                    }
+                    ((paged.ledger, paged.tag), paged.set, out)
+                }
+                None => return,
+            },
+            None => return,
+        };
+        if pages.len() == 0 {
+            return;
+        }
+        let mut cur_ledger: Option<LedgerId> = None;
+        let mut batch: Vec<Page> = Vec::new();
+        let mut i: usize = 0;
+        while i < pages.len()
+            invariant
+                self.inv(),
+                self._ghost_held@ == old(self)._ghost_held@,
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
+                keeps_outputs(*old(self), *self),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@ == old(self).topology.regions@,
+                self.workload.groups == old(self).workload.groups,
+                self.workload.copies == old(self).workload.copies,
+                self.topology.sessions == old(self).topology.sessions,
+                self.handoffs.imports == old(self).handoffs.imports,
+                self.handoffs.imported_sources == old(self).handoffs.imported_sources,
+                self.workload.owners == old(self).workload.owners,
+                self.store.cache == old(self).store.cache,
+                self.topology.classes == old(self).topology.classes,
+                self.topology.trial == old(self).topology.trial,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                self.paging.placing == old(self).paging.placing,
+                self.store.blocks@ == old(self).store.blocks@,
+                0 <= i <= pages@.len(),
+            decreases pages@.len() - i,
+        {
+            let p = pages[i];
+            let owner_ledger: LedgerId = if p.arena <= 255 {
+                match self.arena_ledger(p.arena as u8) {
+                    Some(lidx) => *self.paging.ledgers.key_at(lidx),
+                    None => fallback,
+                }
+            } else {
+                fallback
+            };
+            let same = match cur_ledger {
+                Some(cl) => cl.0.0 == owner_ledger.0.0 && cl.0.1 == owner_ledger.0.1 && cl.1 == owner_ledger.1,
+                None => true,
+            };
+            if !same {
+                if let Some(cl) = cur_ledger {
+                    if batch.len() > 0 {
+                        let mut send: Vec<Page> = Vec::new();
+                        core::mem::swap(&mut send, &mut batch);
+                        let ghost mid = *self;
+                        let _ = self.ledger_take(cl, arena::Input::PinWrite { block: set, pages: send });
+                        proof {
+                            super::invariants::lemma_keeps_outputs_trans(*old(self), mid, *self);
+                        }
+                    }
+                }
+            }
+            cur_ledger = Some(owner_ledger);
+            batch.push(p);
+            i = i + 1;
+        }
+        if let Some(cl) = cur_ledger {
+            if batch.len() > 0 {
+                let ghost mid = *self;
+                let _ = self.ledger_take(cl, arena::Input::PinWrite { block: set, pages: batch });
+                proof {
+                    super::invariants::lemma_keeps_outputs_trans(*old(self), mid, *self);
+                }
+            }
+        }
+    }
+
+    /// Releases one copy-writer compaction pin on every placed page of paged block `bid`
+    /// (`arena::Input::UnpinWrite`). No-op for unit-backed blocks or blocks whose pages are not
+    /// yet placed.
+    pub(crate) fn unpin_copy_write_block(&mut self, bid: BlockId)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).store.cache == old(self).store.cache,
+            final(self).topology.classes == old(self).topology.classes,
+            final(self).topology.trial == old(self).topology.trial,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
+            final(self).store.blocks@ == old(self).store.blocks@,
+    {
+        if bid >= self.store.blocks.len() {
+            return;
+        }
+        let (fallback, set, pages): (LedgerId, usize, Vec<Page>) = match &self.store.blocks[bid] {
+            Some(b) => match &b.paged {
+                Some(paged) => {
+                    let mut out: Vec<Page> = Vec::new();
+                    let mut i: usize = 0;
+                    while i < paged.pages.len()
+                        invariant
+                            0 <= i <= paged.pages@.len(),
+                        decreases paged.pages@.len() - i,
+                    {
+                        if let Location::Page(p) = paged.pages[i] {
+                            out.push(p);
+                        }
+                        i = i + 1;
+                    }
+                    ((paged.ledger, paged.tag), paged.set, out)
+                }
+                None => return,
+            },
+            None => return,
+        };
+        if pages.len() == 0 {
+            return;
+        }
+        let mut cur_ledger: Option<LedgerId> = None;
+        let mut batch: Vec<Page> = Vec::new();
+        let mut i: usize = 0;
+        while i < pages.len()
+            invariant
+                self.inv(),
+                self._ghost_held@ == old(self)._ghost_held@,
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
+                keeps_outputs(*old(self), *self),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@ == old(self).topology.regions@,
+                self.workload.groups == old(self).workload.groups,
+                self.workload.copies == old(self).workload.copies,
+                self.topology.sessions == old(self).topology.sessions,
+                self.handoffs.imports == old(self).handoffs.imports,
+                self.handoffs.imported_sources == old(self).handoffs.imported_sources,
+                self.workload.owners == old(self).workload.owners,
+                self.store.cache == old(self).store.cache,
+                self.topology.classes == old(self).topology.classes,
+                self.topology.trial == old(self).topology.trial,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                self.paging.placing == old(self).paging.placing,
+                self.store.blocks@ == old(self).store.blocks@,
+                0 <= i <= pages@.len(),
+            decreases pages@.len() - i,
+        {
+            let p = pages[i];
+            let owner_ledger: LedgerId = if p.arena <= 255 {
+                match self.arena_ledger(p.arena as u8) {
+                    Some(lidx) => *self.paging.ledgers.key_at(lidx),
+                    None => fallback,
+                }
+            } else {
+                fallback
+            };
+            let same = match cur_ledger {
+                Some(cl) => cl.0.0 == owner_ledger.0.0 && cl.0.1 == owner_ledger.0.1 && cl.1 == owner_ledger.1,
+                None => true,
+            };
+            if !same {
+                if let Some(cl) = cur_ledger {
+                    if batch.len() > 0 {
+                        let mut send: Vec<Page> = Vec::new();
+                        core::mem::swap(&mut send, &mut batch);
+                        let ghost mid = *self;
+                        let _ = self.ledger_take(cl, arena::Input::UnpinWrite { block: set, pages: send });
+                        proof {
+                            super::invariants::lemma_keeps_outputs_trans(*old(self), mid, *self);
+                        }
+                    }
+                }
+            }
+            cur_ledger = Some(owner_ledger);
+            batch.push(p);
+            i = i + 1;
+        }
+        if let Some(cl) = cur_ledger {
+            if batch.len() > 0 {
+                let ghost mid = *self;
+                let _ = self.ledger_take(cl, arena::Input::UnpinWrite { block: set, pages: batch });
+                proof {
+                    super::invariants::lemma_keeps_outputs_trans(*old(self), mid, *self);
+                }
+            }
+        }
+    }
+
+    /// Releases copy-writer compaction pins for every paged destination block in `copies`, batching
+    /// consecutive pages sharing `(owner_ledger, set)` into a single `UnpinWrite` (and thus one
+    /// `Output::Fixed` notification) per page set.
+    pub(crate) fn unpin_copy_writes(&mut self, copies: &Vec<super::Copy>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).store.cache == old(self).store.cache,
+            final(self).topology.classes == old(self).topology.classes,
+            final(self).topology.trial == old(self).topology.trial,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
+            final(self).store.blocks@ == old(self).store.blocks@,
+    {
+        let mut cur_key: Option<(LedgerId, usize)> = None;
+        let mut batch: Vec<Page> = Vec::new();
+        let mut ci: usize = 0;
+        while ci < copies.len()
+            invariant
+                self.inv(),
+                self._ghost_held@ == old(self)._ghost_held@,
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
+                keeps_outputs(*old(self), *self),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@ == old(self).topology.regions@,
+                self.workload.groups == old(self).workload.groups,
+                self.workload.copies == old(self).workload.copies,
+                self.topology.sessions == old(self).topology.sessions,
+                self.handoffs.imports == old(self).handoffs.imports,
+                self.handoffs.imported_sources == old(self).handoffs.imported_sources,
+                self.workload.owners == old(self).workload.owners,
+                self.store.cache == old(self).store.cache,
+                self.topology.classes == old(self).topology.classes,
+                self.topology.trial == old(self).topology.trial,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                self.paging.placing == old(self).paging.placing,
+                self.store.blocks@ == old(self).store.blocks@,
+                0 <= ci <= copies@.len(),
+            decreases copies@.len() - ci,
+        {
+            let bid = copies[ci].write;
+            if bid < self.store.blocks.len() {
+                let block_pages: Option<(LedgerId, usize, Vec<Page>)> = match &self.store.blocks[bid] {
+                    Some(b) => match &b.paged {
+                        Some(paged) => {
+                            let mut out: Vec<Page> = Vec::new();
+                            let mut pi: usize = 0;
+                            while pi < paged.pages.len()
+                                invariant
+                                    0 <= pi <= paged.pages@.len(),
+                                decreases paged.pages@.len() - pi,
+                            {
+                                if let Location::Page(p) = paged.pages[pi] {
+                                    out.push(p);
+                                }
+                                pi = pi + 1;
+                            }
+                            Some(((paged.ledger, paged.tag), paged.set, out))
+                        }
+                        None => None,
+                    },
+                    None => None,
+                };
+                if let Some((fallback, set, pages)) = block_pages {
+                    let mut pi: usize = 0;
+                    while pi < pages.len()
+                        invariant
+                            self.inv(),
+                            self._ghost_held@ == old(self)._ghost_held@,
+                            self._ghost_priv@ == old(self)._ghost_priv@,
+                            self._ghost_commit@ == old(self)._ghost_commit@,
+                            keeps_outputs(*old(self), *self),
+                            self.workload.now == old(self).workload.now,
+                            self.topology.regions@ == old(self).topology.regions@,
+                            self.workload.groups == old(self).workload.groups,
+                            self.workload.copies == old(self).workload.copies,
+                            self.topology.sessions == old(self).topology.sessions,
+                            self.handoffs.imports == old(self).handoffs.imports,
+                            self.handoffs.imported_sources == old(self).handoffs.imported_sources,
+                            self.workload.owners == old(self).workload.owners,
+                            self.store.cache == old(self).store.cache,
+                            self.topology.classes == old(self).topology.classes,
+                            self.topology.trial == old(self).topology.trial,
+                            self.handoffs.borrows == old(self).handoffs.borrows,
+                            self.paging.placing == old(self).paging.placing,
+                            self.store.blocks@ == old(self).store.blocks@,
+                            0 <= pi <= pages@.len(),
+                        decreases pages@.len() - pi,
+                    {
+                        let p = pages[pi];
+                        let owner_ledger: LedgerId = if p.arena <= 255 {
+                            match self.arena_ledger(p.arena as u8) {
+                                Some(lidx) => *self.paging.ledgers.key_at(lidx),
+                                None => fallback,
+                            }
+                        } else {
+                            fallback
+                        };
+                        let same = match cur_key {
+                            Some((cl, cs)) => {
+                                cl.0.0 == owner_ledger.0.0
+                                    && cl.0.1 == owner_ledger.0.1
+                                    && cl.1 == owner_ledger.1
+                                    && cs == set
+                            }
+                            None => true,
+                        };
+                        if !same {
+                            if let Some((cl, cs)) = cur_key {
+                                if batch.len() > 0 {
+                                    let mut send: Vec<Page> = Vec::new();
+                                    core::mem::swap(&mut send, &mut batch);
+                                    let ghost mid = *self;
+                                    let _ = self.ledger_take(
+                                        cl,
+                                        arena::Input::UnpinWrite { block: cs, pages: send },
+                                    );
+                                    proof {
+                                        super::invariants::lemma_keeps_outputs_trans(*old(self), mid, *self);
+                                    }
+                                }
+                            }
+                        }
+                        cur_key = Some((owner_ledger, set));
+                        batch.push(p);
+                        pi = pi + 1;
+                    }
+                }
+            }
+            ci = ci + 1;
+        }
+        if let Some((cl, cs)) = cur_key {
+            if batch.len() > 0 {
+                let ghost mid = *self;
+                let _ = self.ledger_take(cl, arena::Input::UnpinWrite { block: cs, pages: batch });
+                proof {
+                    super::invariants::lemma_keeps_outputs_trans(*old(self), mid, *self);
+                }
+            }
         }
     }
 
@@ -4215,6 +4652,11 @@ impl BufferPool {
                 let mut answered = growing;
                 if !growing {
                     if let Some(copies) = self.copies_remove(task) {
+                        let ghost pre_unpin = *self;
+                        self.unpin_copy_writes(&copies);
+                        proof {
+                            super::invariants::lemma_keeps_outputs_trans(*old(self), pre_unpin, *self);
+                        }
                         answered = true;
                         let mut rest = copies;
                         let ghost orig_copies = rest@;
