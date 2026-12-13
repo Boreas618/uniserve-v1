@@ -670,6 +670,30 @@ impl Scheduler {
         Ok(self.serving.allows_arena_expansion() && self.arenas.expand.can_grow_private_quota(rw))
     }
 
+    /// Single source of truth for whether writable dual-arena `rw` (paired with `ro`) can expand
+    /// via any verified [`DualExpandPolicy`] path:
+    /// 1. unmapped segments in the shared free pool (`free_pool > 0`),
+    /// 2. epoch-private quota-backed growth under shared `kv_ro` (`can_grow_private_quota`), or
+    /// 3. cross-frontier `ro -> rw` migration when `ro` is unshared (`region_sessions(ro) <= 1`)
+    ///    and the caller confirms `ro_has_donor_room`.
+    pub(in crate::scheduler) fn can_grow_dual_mutable(
+        &self,
+        rw: u32,
+        ro: u32,
+        ro_has_donor_room: bool,
+    ) -> Result<bool, Error> {
+        if !self.serving.allows_arena_expansion() {
+            return Ok(false);
+        }
+        if self.free_pool_bytes(rw, ro)? > 0 {
+            return Ok(true);
+        }
+        if self.arenas.expand.can_grow_private_quota(rw) {
+            return Ok(true);
+        }
+        Ok(self.arenas.region_sessions(ro) <= 1 && ro_has_donor_room)
+    }
+
     /// Delegates dual-arena expansion admission and coarse batch sizing exclusively to the verified
     /// [`DualExpandPolicy`] with zero extra writable-half reserve (`rw_reserve_bytes == 0`) and
     /// emits `Output::ExpandArena` iff it outputs `ExpandOutput::Expand`.

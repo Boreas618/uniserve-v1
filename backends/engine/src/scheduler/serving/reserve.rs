@@ -531,22 +531,21 @@ impl Scheduler {
                     if let Some((rw, ro)) = self.dual_pair(arena)
                         && arena == rw
                     {
-                        let free_pool = match self.free_pool_bytes(rw, ro) {
-                            Ok(bytes) => bytes,
+                        let ro_shiftable = self.allocator.bytes(ro) > 0
+                            && self.immutable_has_shiftable_room(index, ro);
+                        let can_grow = match self.can_grow_dual_mutable(rw, ro, ro_shiftable) {
+                            Ok(v) => v,
                             Err(error) => {
                                 self.fail(error);
                                 return;
                             }
                         };
-                        if free_pool > 0
-                            || (self.allocator.bytes(ro) > 0
-                                && self.immutable_has_shiftable_room(index, ro))
-                        {
+                        if can_grow {
                             // In dual-arena mode (`[rw, ro]`), committed cached blocks publish to `ro`,
                             // not `rw`: evicting the prefix cache on `rw`'s reserve check would destroy
-                            // `ro`'s cache without freeing `rw`. Expand `rw` from the shared free pool
-                            // or shift the frontier `ro -> rw` instead (only when `ro` has at least one
-                            // whole free segment or an unheld cached block to give up).
+                            // `ro`'s cache without freeing `rw`. Expand `rw` from the shared free pool,
+                            // epoch-private quota under shared `ro`, or by shifting the frontier
+                            // `ro -> rw` when unshared `ro` has room to give up.
                             self.expand_arena(rw, lack_bytes);
                         }
                     }
@@ -606,24 +605,35 @@ impl Scheduler {
                         let lack = low.saturating_sub(rw_free);
                         self.expand_arena(rw, lack);
                     }
-                } else if self.allocator.bytes(ro) > 0 {
-                    // Once `free_pool == 0`, trigger proactive `RoToRw` only below the compact
-                    // steady-state headroom band (`rw_headroom_units`) and only when `ro`
-                    // holds at least one whole free segment or an unheld cached block (never
-                    // sub-segment tail fragmentation) and returning `rw` frees do not already cover
-                    // it.
-                    let steady = match self.dual_steady_rw_headroom_bytes(rw, step_demand) {
-                        Ok(bytes) => bytes,
+                } else {
+                    // Once `free_pool == 0`, trigger proactive growth (either epoch-private quota
+                    // expansion under shared `kv_ro` or single-session `RoToRw` when `ro` holds at
+                    // least one whole free segment or unheld cached block) only below the compact
+                    // steady-state headroom band (`rw_headroom_units`) and when returning `rw`
+                    // frees do not already cover it.
+                    let ro_shiftable = self.allocator.bytes(ro) > 0
+                        && self.immutable_has_shiftable_room(index, ro);
+                    let can_grow = match self.can_grow_dual_mutable(rw, ro, ro_shiftable) {
+                        Ok(v) => v,
                         Err(error) => {
                             self.fail(error);
                             return;
                         }
                     };
-                    let rw_effective_free =
-                        rw_free.saturating_add(rw_returning_bytes.get(&rw).copied().unwrap_or(0));
-                    if rw_effective_free < steady && self.immutable_has_shiftable_room(index, ro) {
-                        let lack = steady.saturating_sub(rw_effective_free);
-                        self.expand_arena(rw, lack);
+                    if can_grow {
+                        let steady = match self.dual_steady_rw_headroom_bytes(rw, step_demand) {
+                            Ok(bytes) => bytes,
+                            Err(error) => {
+                                self.fail(error);
+                                return;
+                            }
+                        };
+                        let rw_effective_free = rw_free
+                            .saturating_add(rw_returning_bytes.get(&rw).copied().unwrap_or(0));
+                        if rw_effective_free < steady {
+                            let lack = steady.saturating_sub(rw_effective_free);
+                            self.expand_arena(rw, lack);
+                        }
                     }
                 }
             }

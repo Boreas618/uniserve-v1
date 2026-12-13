@@ -919,3 +919,42 @@ fn explicit_full_wave_limit_lends_all_running_requests_in_one_wave() {
     assert!(s.wave_active().is_empty());
     assert_eq!(s.wave_done(), 16);
 }
+
+/// A complete drain (`deadline: None, lend: false`, e.g. a same-layout model-file change where
+/// in-flight requests must decode to completion while the successor holds the shared `kv_ro`
+/// lease) closes admission without forbidding epoch-private `kv_rw` arena expansion.
+#[test]
+fn complete_drain_permits_arena_expansion_until_uncordoned_or_drained() {
+    let mut s = serving(2);
+    let out = arrive(&mut s, RequestId(1), &[1, 2, 3, 4, 5], 16);
+    let _ = answer_next(&mut s, out, 5);
+    let out = decide(&mut s, &[(RequestId(1), 5)]);
+    let mut out = place(&mut s, out);
+    let launch = launches(&mut out).pop_front().expect("prompt launches");
+    let _ = answer_next(&mut s, out, 1);
+    let out = finish(&mut s, launch, &[&[10]]);
+    let _ = answer_next(&mut s, out, 1);
+    assert!(s.allows_arena_expansion());
+
+    s.take(Input::Drain {
+        deadline: None,
+        lend: false,
+        fallback: None,
+        wave_limit: None,
+    });
+    let _ = settled(&mut s);
+    assert!(
+        s.allows_arena_expansion(),
+        "complete non-lending drain must permit private kv_rw expansion for running requests"
+    );
+    assert!(!s.drained());
+
+    // A lending or deadline drain still enforces `NoExpandDuringDrain`.
+    s.take(Input::Drain {
+        deadline: Some(0),
+        lend: false,
+        fallback: None,
+        wave_limit: None,
+    });
+    assert!(!s.allows_arena_expansion());
+}

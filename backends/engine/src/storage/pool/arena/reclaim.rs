@@ -557,7 +557,20 @@ impl Arena {
             (Some(dual), Some(sub)) => {
                 let owned = dual.pool.owned_count(sub) as u32;
                 let table_len = dual.table_target_len(sub);
-                let room = (dual.pool.capacity() - dual.pool.total_held()) as u32;
+                let capacity = dual.pool.capacity();
+                let room = match to {
+                    // Explicit subregion target (e.g., epoch-private `kv_rw` growth under shared
+                    // `kv_ro`): bounded by `DualPool`'s per-subregion VA ceiling (`capacity`) and
+                    // combined `2 * capacity` slot ceiling.
+                    Some(_) => capacity.saturating_sub(dual.pool.owned_count(sub)).min(
+                        capacity
+                            .saturating_mul(2)
+                            .saturating_sub(dual.pool.total_held()),
+                    ) as u32,
+                    // Implicit restore to table budget (`to == None`): preserve single-session
+                    // physical conservation `ro + rw + free <= capacity`.
+                    None => capacity.saturating_sub(dual.pool.total_held()) as u32,
+                };
                 let target = to.map_or(table_len, |t| t.min(owned.saturating_add(room)));
                 if target <= owned || room == 0 {
                     return Ok(None);
@@ -714,11 +727,12 @@ impl Arena {
                     }
 
                     if parked.is_some() {
-                        if !dual.pool.can_allocate_parked(validated.len()) {
+                        if !dual.pool.can_allocate_parked(sub, validated.len()) {
                             return Err(Error::Invariant(format!(
                                 "DualPool cannot allocate {} parked handles for {sub:?} \
-                                 (total_held={}, capacity={}, detaching={})",
+                                 (owned={}, total_held={}, capacity={}, detaching={})",
                                 validated.len(),
+                                dual.pool.owned_count(sub),
                                 dual.pool.total_held(),
                                 dual.pool.capacity(),
                                 dual.pool.detaching().is_some()
