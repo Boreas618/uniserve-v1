@@ -49,6 +49,8 @@ pub(in crate::process::sanitizer) use self::replay::{
     project_forced_for_half, project_published_row_prefix, resolve_publish_baseline,
     tally_against_predecessor,
 };
+#[cfg(test)]
+pub(in crate::process::sanitizer) use self::succession::published_calibration_is_sufficient;
 
 use self::session::Session;
 
@@ -691,7 +693,7 @@ fn run_leader_loop(
                 .succeed(predecessor, tolerance, &peers)
                 .map(|succession| WorkerEvent::Succeeded(Box::new(succession))),
             SanitizerRequest::PublishReference => session
-                .publish(&peers)
+                .publish_for_hold(&peers)
                 .and_then(|()| peers.agree((), drop))
                 .map(|()| WorkerEvent::Ack),
             SanitizerRequest::Shutdown => {
@@ -819,9 +821,9 @@ fn run_member_loop(background: &Background, mut spec: SanitizerSpec, cancel: Arc
                 predecessor,
                 tolerance,
             } => session.succeed(predecessor, tolerance, &peers).map(|_| ()),
-            SanitizerRequest::PublishReference => {
-                session.publish(&peers).and_then(|()| peers.agree((), drop))
-            }
+            SanitizerRequest::PublishReference => session
+                .publish_for_hold(&peers)
+                .and_then(|()| peers.agree((), drop)),
             SanitizerRequest::Shutdown => {
                 session.teardown(false);
                 return;

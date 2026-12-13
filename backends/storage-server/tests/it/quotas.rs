@@ -1860,7 +1860,7 @@ fn overrun_beside_a_waiting_reservation_names_the_whole_gap_to_the_predecessor()
         .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
         .unwrap();
 
-    let mut pred_head = Client::connect(
+    let mut pred_head = pass_head(
         &server.socket,
         Role::Head {
             deployment: "model".to_owned(),
@@ -1981,7 +1981,7 @@ fn a_request_never_waits_for_an_epoch_without_a_connected_head() {
 
     // A head of epoch 1 connects again, and a reservation of epoch 2 waits on it: the head is
     // told the 200-byte shortfall.
-    let mut relaunched_head = Client::connect(
+    let mut relaunched_head = pass_head(
         &server.socket,
         Role::Head {
             deployment: "model".to_owned(),
@@ -9452,4 +9452,337 @@ fn peer_exposure_staging_and_context_release_converge_across_completion_abort_an
             0
         );
     }
+}
+
+/// Regression for `#913` (`stall-05-dp4tep2` 32.24s three-way AB-BA deadlock):
+/// - Immediate path: when a successor epoch waits at the head of `ReclaimQueue::pending_on(gpu)`
+///   for predecessor reclaim while free quota headroom already covers a transient Transfer Server
+///   `StorageTag::Staging` reservation (`!window_busy && overrun == 0 && physical_shortfall == 0`),
+///   Transfer Server staging must be admitted immediately instead of head-of-line blocking behind
+///   the waiting epoch.
+/// - Reclaim wakeup path: when Transfer Server staging DOES have `physical_shortfall > 0`, it must
+///   still enqueue cleanly, and as soon as the predecessor frees enough room for staging (even
+///   before the FIFO-head epoch's larger request fits), `try_resolve_pending` must resolve the
+///   staging waiter via `ReclaimQueue::Resolve` while keeping the epoch waiter queued.
+#[test]
+fn transfer_staging_bypasses_pending_epoch_reclaim_head_when_headroom_exists() {
+    use std::time::{Duration, Instant};
+
+    use ::storage::protocol::{Event, Request as ServerRequest, Response as ServerResponse};
+
+    let (server, mut transfer, _transfer_keepalive, _handoff_dir) =
+        crate::server::with_transfer_client();
+    let deadline = || Instant::now() + Duration::from_secs(5);
+
+    let mut daemon = head(&server.socket);
+    let claim = daemon
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    daemon.publish(vec![1]).unwrap();
+    daemon
+        .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+
+    let mut pred_head = pass_head(
+        &server.socket,
+        Role::Head {
+            deployment: "model".to_owned(),
+            epoch: 1,
+            generation: 1,
+            claim: Some(claim),
+        },
+    )
+    .unwrap();
+    let mut pred_worker = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+    // Epoch 1 holds 700 B out of 1000 B quota -> 300 B free headroom.
+    pred_worker
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 700)])
+        .unwrap();
+
+    // Epoch 2 requests 600 B (shortfall 300 B) -> parks at FIFO head of `pending_on(GPU)` and
+    // emits `Event::Reclaim(300)` to Epoch 1.
+    let socket = server.socket.clone();
+    let ep2_thread = std::thread::spawn(move || {
+        let mut w2 = epoch_worker(&socket, scope("text", 0), 2, claim);
+        w2.reserve(GPU, 2000, None, vec![(StorageTag::Private, 600)])
+            .expect("epoch 2 must complete once predecessor frees 600 B");
+        w2
+    });
+    match pred_head.wait_next_event(None, Some(deadline())).unwrap() {
+        ::storage::client::Wait::Done((Event::Reclaim { gpu, bytes }, _)) => {
+            assert_eq!((gpu, bytes), (GPU, 300));
+        }
+        other => panic!("expected Event::Reclaim(300) for epoch 2, got {other:?}"),
+    }
+
+    // 1) Immediate path: 200 B transient Transfer Server Staging fits in the 300 B free headroom
+    //    (`physical_shortfall == 0`, `!window_busy`, `overrun == 0`) and MUST succeed immediately
+    //    without waiting behind epoch 2.
+    let staging_200 = transfer
+        .submit(
+            &ServerRequest::Quota {
+                gpu: GPU,
+                total: 2000,
+                limit: None,
+                outside_limit: None,
+                reservations: vec![(StorageTag::Staging, 200)],
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            transfer
+                .wait_response(staging_200, None, Some(deadline()))
+                .unwrap(),
+            ::storage::client::Wait::Done((ServerResponse::Usage(_), _))
+        ),
+        "transient Transfer Server staging with zero shortfall must not head-of-line block behind a waiting epoch"
+    );
+
+    // Release Staging -> 0 (still 300 B free).
+    let release_0 = transfer
+        .submit(
+            &ServerRequest::Quota {
+                gpu: GPU,
+                total: 2000,
+                limit: None,
+                outside_limit: None,
+                reservations: vec![(StorageTag::Staging, 0)],
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(matches!(
+        transfer
+            .wait_response(release_0, None, Some(deadline()))
+            .unwrap(),
+        ::storage::client::Wait::Done((ServerResponse::Usage(_), _))
+    ));
+
+    // 2) Shortfall path: 400 B Staging exceeds the 300 B free headroom (`physical_shortfall == 100`)
+    //    and MUST enqueue cleanly in ReclaimQueue.
+    let staging_400 = transfer
+        .submit(
+            &ServerRequest::Quota {
+                gpu: GPU,
+                total: 2000,
+                limit: None,
+                outside_limit: None,
+                reservations: vec![(StorageTag::Staging, 400)],
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            transfer
+                .wait_response(
+                    staging_400,
+                    None,
+                    Some(Instant::now() + Duration::from_millis(80))
+                )
+                .unwrap(),
+            ::storage::client::Wait::TimedOut
+        ),
+        "staging with physical_shortfall > 0 must wait in ReclaimQueue"
+    );
+
+    // Epoch 1 frees 100 B (700 -> 600, so 400 B is free — enough for Transfer Server's 400 B
+    // staging, NOT yet enough for epoch 2's 600 B at the FIFO head). `try_resolve_pending` must
+    // resolve Transfer Server's staging waiter via `ReclaimQueue::Resolve` while epoch 2 waits.
+    pred_worker
+        .reserve(GPU, 2000, None, vec![(StorageTag::Private, 600)])
+        .unwrap();
+    assert!(
+        matches!(
+            transfer
+                .wait_response(staging_400, None, Some(deadline()))
+                .unwrap(),
+            ::storage::client::Wait::Done((ServerResponse::Usage(_), _))
+        ),
+        "queued staging waiter must wake as soon as its own shortfall reaches 0 even while FIFO-head epoch still waits"
+    );
+    assert!(
+        !ep2_thread.is_finished(),
+        "epoch 2 must remain queued until 600 B is free"
+    );
+
+    // Transfer Server releases staging -> 0, and Epoch 1 frees 200 B more (600 -> 400, 600 B free)
+    // -> epoch 2 completes cleanly.
+    let release_final = transfer
+        .submit(
+            &ServerRequest::Quota {
+                gpu: GPU,
+                total: 2000,
+                limit: None,
+                outside_limit: None,
+                reservations: vec![(StorageTag::Staging, 0)],
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(matches!(
+        transfer
+            .wait_response(release_final, None, Some(deadline()))
+            .unwrap(),
+        ::storage::client::Wait::Done((ServerResponse::Usage(_), _))
+    ));
+    pred_worker
+        .reserve(GPU, 2000, None, vec![(StorageTag::Private, 400)])
+        .unwrap();
+    let _ep2_worker = ep2_thread.join().unwrap();
+}
+
+/// Regression for `#913` window wakeup path: if a transient Transfer Server `StorageTag::Staging`
+/// reservation (`physical_shortfall == 0`) arrives while another process holds the GPU's device
+/// measurement window, it MUST queue in `ReclaimQueue` rather than bypassing the window; once the
+/// window exits, `try_resolve_pending` must resolve the staging waiter via `ReclaimQueue::Resolve`
+/// ahead of a still-blocked FIFO-head epoch waiter.
+#[test]
+fn transfer_staging_waits_for_active_window_then_wakes_ahead_of_blocked_epoch() {
+    use std::time::{Duration, Instant};
+
+    use ::storage::protocol::{Event, Request as ServerRequest, Response as ServerResponse};
+
+    let (server, mut transfer, _transfer_keepalive, _handoff_dir) =
+        crate::server::with_transfer_client();
+    let deadline = || Instant::now() + Duration::from_secs(5);
+
+    let mut daemon = head(&server.socket);
+    let claim = daemon
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    daemon.publish(vec![1]).unwrap();
+    daemon
+        .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+
+    let mut pred_head = pass_head(
+        &server.socket,
+        Role::Head {
+            deployment: "model".to_owned(),
+            epoch: 1,
+            generation: 1,
+            claim: Some(claim),
+        },
+    )
+    .unwrap();
+    let mut pred_worker = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+    // Epoch 1 holds 700 B out of 1000 B quota -> 300 B free headroom.
+    pred_worker
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 700)])
+        .unwrap();
+
+    // Epoch 2 requests 600 B (shortfall 300 B) -> parks at FIFO head of `pending_on(GPU)`.
+    let socket = server.socket.clone();
+    let ep2_thread = std::thread::spawn(move || {
+        let mut w2 = epoch_worker(&socket, scope("text", 0), 2, claim);
+        w2.reserve(GPU, 2000, None, vec![(StorageTag::Private, 600)])
+            .expect("epoch 2 must complete once predecessor frees 600 B");
+        w2
+    });
+    match pred_head.wait_next_event(None, Some(deadline())).unwrap() {
+        ::storage::client::Wait::Done((Event::Reclaim { gpu, bytes }, _)) => {
+            assert_eq!((gpu, bytes), (GPU, 300));
+        }
+        other => panic!("expected Event::Reclaim(300) for epoch 2, got {other:?}"),
+    }
+
+    // Epoch 1's worker enters the serial device measurement window on GPU.
+    let wb = pred_worker
+        .submit(&ServerRequest::WindowBegin { gpu: GPU }, &[])
+        .unwrap();
+    assert!(matches!(
+        pred_worker
+            .wait_response(wb, None, Some(deadline()))
+            .unwrap(),
+        ::storage::client::Wait::Done((ServerResponse::WindowEntered, _))
+    ));
+
+    // Transfer Server submits 200 B Staging while `window_busy == true` (despite 300 B free):
+    // MUST queue in ReclaimQueue behind the active measurement window.
+    let staging_200 = transfer
+        .submit(
+            &ServerRequest::Quota {
+                gpu: GPU,
+                total: 2000,
+                limit: None,
+                outside_limit: None,
+                reservations: vec![(StorageTag::Staging, 200)],
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            transfer
+                .wait_response(
+                    staging_200,
+                    None,
+                    Some(Instant::now() + Duration::from_millis(80))
+                )
+                .unwrap(),
+            ::storage::client::Wait::TimedOut
+        ),
+        "staging must still respect an active device measurement window"
+    );
+
+    // Epoch 1 exits the measurement window leaving usage unchanged at 700 B (300 B free — still
+    // insufficient for FIFO-head epoch 2's 600 B). `ExitWindow` -> `try_resolve_pending` must
+    // immediately resolve Transfer Server's 200 B staging waiter via `ReclaimQueue::Resolve`.
+    let we = pred_worker
+        .submit(
+            &ServerRequest::WindowEnd {
+                gpu: GPU,
+                total: 2000,
+                tag: StorageTag::Private,
+                bytes: 700,
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(matches!(
+        pred_worker
+            .wait_response(we, None, Some(deadline()))
+            .unwrap(),
+        ::storage::client::Wait::Done((ServerResponse::WindowSettled(_), _))
+    ));
+    assert!(
+        matches!(
+            transfer
+                .wait_response(staging_200, None, Some(deadline()))
+                .unwrap(),
+            ::storage::client::Wait::Done((ServerResponse::Usage(_), _))
+        ),
+        "WindowEnd must wake queued zero-shortfall Transfer Server staging ahead of a still-blocked epoch waiter"
+    );
+    assert!(
+        !ep2_thread.is_finished(),
+        "epoch 2 must remain queued until 600 B is free"
+    );
+
+    // Cleanup: Transfer Server drops Staging -> 0, Epoch 1 frees to 400 B -> epoch 2 finishes.
+    let release_0 = transfer
+        .submit(
+            &ServerRequest::Quota {
+                gpu: GPU,
+                total: 2000,
+                limit: None,
+                outside_limit: None,
+                reservations: vec![(StorageTag::Staging, 0)],
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(matches!(
+        transfer
+            .wait_response(release_0, None, Some(deadline()))
+            .unwrap(),
+        ::storage::client::Wait::Done((ServerResponse::Usage(_), _))
+    ));
+    pred_worker
+        .reserve(GPU, 2000, None, vec![(StorageTag::Private, 400)])
+        .unwrap();
+    let _ep2_worker = ep2_thread.join().unwrap();
 }
