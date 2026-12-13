@@ -425,9 +425,7 @@ impl Member {
     /// Member `rank` of `ranks` of `group`, with the heap of symmetric buffers its communicator
     /// has.
     pub fn new(group: Option<Arc<Group>>, rank: u64, ranks: u64) -> Self {
-        let symmetric = group
-            .as_ref()
-            .and_then(|group| group.communicator().symmetric());
+        let symmetric = group.as_ref().and_then(|group| group.symmetric());
         Self {
             group,
             rank,

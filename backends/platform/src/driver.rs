@@ -194,9 +194,10 @@ impl sys::CUmemAccessDesc {
 
 /// Declares the driver table: plain metadata/query entry points remain direct function pointers,
 /// blocking GPU-completion waits (`cuStreamSynchronize`, `cuEventSynchronize`) route through
-/// `crate::driver_gate::cuda_sync_call`, and heavy driver/RM entry points (`cuMem*`, `cuGraph*`,
-/// `cuLibrary*`, `cuMemcpy*`, `cuMemset*`) route through `crate::driver_gate::cuda_call` so no
-/// caller can bypass Layer 1 stall attribution.
+/// `crate::observability::cuda_sync_call`, heavy driver/RM entry points route through
+/// `crate::observability::cuda_call`, and resource-mutating/graph/capture/launch entry points
+/// require a live typed [`crate::driver_gate::GateGuard`] reference at compile time so bypassing
+/// `&Reclaim`/`&Background` capabilities or lock-order gates is a compile error.
 macro_rules! driver_table {
     (
         plain {
@@ -211,12 +212,28 @@ macro_rules! driver_table {
         timed {
             $($tfield:ident = $tsymbol:literal: fn($($targ:ident: $targ_ty:ty),* $(,)?);)*
         }
+        driver_gated {
+            $($dfield:ident = $dsymbol:literal: fn($($darg:ident: $darg_ty:ty),* $(,)?);)*
+        }
+        graph_gated {
+            $($gfield:ident = $gsymbol:literal: fn($($garg:ident: $garg_ty:ty),* $(,)?);)*
+        }
+        capture_gated {
+            $($cfield:ident = $csymbol:literal: fn($($carg:ident: $carg_ty:ty),* $(,)?);)*
+        }
+        launch_gated {
+            $($lfield:ident = $lsymbol:literal: fn($($larg:ident: $larg_ty:ty),* $(,)?);)*
+        }
     ) => {
         pub(crate) struct Driver {
             $(pub(crate) $pfield: unsafe extern "C" fn($($parg),*) -> CuResult,)*
             $($rfield: unsafe extern "C" fn($($rarg),*) -> CuResult,)*
             $($sfield: unsafe extern "C" fn($($sarg_ty),*) -> CuResult,)*
             $($tfield: unsafe extern "C" fn($($targ_ty),*) -> CuResult,)*
+            $($dfield: unsafe extern "C" fn($($darg_ty),*) -> CuResult,)*
+            $($gfield: unsafe extern "C" fn($($garg_ty),*) -> CuResult,)*
+            $($cfield: unsafe extern "C" fn($($carg_ty),*) -> CuResult,)*
+            $($lfield: unsafe extern "C" fn($($larg_ty),*) -> CuResult,)*
             /// Optional CUDA Green Context symbols (present on CUDA 12.4+ / 13.0 drivers).
             green_ctx: Option<GreenCtxApi>,
             /// Optional NVSwitch multicast symbols (present on CUDA 12.1+ / 13.0 drivers).
@@ -237,6 +254,10 @@ macro_rules! driver_table {
                         $($rfield: symbol(&library, $rsymbol)?,)*
                         $($sfield: symbol(&library, $ssymbol)?,)*
                         $($tfield: symbol(&library, $tsymbol)?,)*
+                        $($dfield: symbol(&library, $dsymbol)?,)*
+                        $($gfield: symbol(&library, $gsymbol)?,)*
+                        $($cfield: symbol(&library, $csymbol)?,)*
+                        $($lfield: symbol(&library, $lsymbol)?,)*
                         green_ctx,
                         multicast,
                         _library: library,
@@ -262,6 +283,70 @@ macro_rules! driver_table {
                     crate::observability::cuda_call($tsymbol, || {
                         // SAFETY: caller upholds the CUDA driver FFI contract of `$tsymbol`.
                         unsafe { (self.$tfield)($($targ),*) }
+                    })
+                }
+            )*
+
+            $(
+                #[track_caller]
+                #[inline]
+                pub(crate) unsafe fn $dfield(
+                    &self,
+                    _gate: &crate::driver_gate::DriverOpGuard,
+                    $($darg: $darg_ty),*
+                ) -> CuResult {
+                    crate::observability::cuda_call($dsymbol, || {
+                        // SAFETY: caller holds a live `DriverOpGuard` and upholds `$dsymbol`.
+                        unsafe { (self.$dfield)($($darg),*) }
+                    })
+                }
+            )*
+
+            $(
+                #[track_caller]
+                #[inline]
+                pub(crate) unsafe fn $gfield(
+                    &self,
+                    _gate: (
+                        &crate::driver_gate::GraphDriverGuard,
+                        &crate::driver_gate::DriverOpGuard,
+                    ),
+                    $($garg: $garg_ty),*
+                ) -> CuResult {
+                    crate::observability::cuda_call($gsymbol, || {
+                        // SAFETY: caller holds both `GraphDriverGuard` and `DriverOpGuard` and
+                        // upholds `$gsymbol`.
+                        unsafe { (self.$gfield)($($garg),*) }
+                    })
+                }
+            )*
+
+            $(
+                #[track_caller]
+                #[inline]
+                pub(crate) unsafe fn $cfield(
+                    &self,
+                    _gate: &crate::driver_gate::CaptureGuard,
+                    $($carg: $carg_ty),*
+                ) -> CuResult {
+                    crate::observability::cuda_call($csymbol, || {
+                        // SAFETY: caller holds a live `CaptureGuard` and upholds `$csymbol`.
+                        unsafe { (self.$cfield)($($carg),*) }
+                    })
+                }
+            )*
+
+            $(
+                #[track_caller]
+                #[inline]
+                pub(crate) unsafe fn $lfield(
+                    &self,
+                    _gate: &crate::driver_gate::GraphLaunchGuard,
+                    $($larg: $larg_ty),*
+                ) -> CuResult {
+                    crate::observability::cuda_call($lsymbol, || {
+                        // SAFETY: caller holds a live `GraphLaunchGuard` and upholds `$lsymbol`.
+                        unsafe { (self.$lfield)($($larg),*) }
                     })
                 }
             )*
@@ -374,68 +459,12 @@ driver_table! {
         event_synchronize = "cuEventSynchronize": fn(event: Handle);
     }
     timed {
-        graph_launch = "cuGraphLaunch": fn(exec: Handle, stream: Handle);
-        graph_instantiate = "cuGraphInstantiateWithFlags": fn(
-            out: *mut Handle,
-            graph: Handle,
-            flags: u64,
-        );
-        graph_exec_destroy = "cuGraphExecDestroy": fn(exec: Handle);
-        graph_exec_update = "cuGraphExecUpdate_v2": fn(
-            exec: Handle,
-            graph: Handle,
-            info: *mut ExecUpdateInfo,
-        );
-        device_graph_mem_trim = "cuDeviceGraphMemTrim": fn(device: i32);
-        stream_begin_capture = "cuStreamBeginCapture_v2": fn(
-            stream: Handle,
-            mode: sys::CUstreamCaptureMode,
-        );
-        stream_end_capture = "cuStreamEndCapture": fn(stream: Handle, graph: *mut Handle);
-        graph_destroy = "cuGraphDestroy": fn(graph: Handle);
-        graph_clone = "cuGraphClone": fn(out: *mut Handle, graph: Handle);
         graph_kernel_node_set_params = "cuGraphKernelNodeSetParams_v2": fn(
             node: Handle,
             params: *const sys::CUDA_KERNEL_NODE_PARAMS,
         );
 
-        mem_alloc = "cuMemAlloc_v2": fn(ptr: *mut u64, bytes: usize);
-        mem_free = "cuMemFree_v2": fn(ptr: u64);
         mem_get_info = "cuMemGetInfo_v2": fn(free: *mut usize, total: *mut usize);
-        mem_host_alloc = "cuMemHostAlloc": fn(ptr: *mut Handle, bytes: usize, flags: u32);
-        mem_free_host = "cuMemFreeHost": fn(ptr: Handle);
-        mem_host_register = "cuMemHostRegister_v2": fn(ptr: Handle, bytes: usize, flags: u32);
-        mem_host_unregister = "cuMemHostUnregister": fn(ptr: Handle);
-
-        mem_create = "cuMemCreate": fn(
-            handle: *mut u64,
-            bytes: usize,
-            prop: *const sys::CUmemAllocationProp,
-            flags: u64,
-        );
-        mem_release = "cuMemRelease": fn(handle: u64);
-        mem_address_reserve = "cuMemAddressReserve": fn(
-            ptr: *mut u64,
-            bytes: usize,
-            alignment: usize,
-            addr: u64,
-            flags: u64,
-        );
-        mem_address_free = "cuMemAddressFree": fn(ptr: u64, bytes: usize);
-        mem_map = "cuMemMap": fn(
-            ptr: u64,
-            bytes: usize,
-            offset: usize,
-            handle: u64,
-            flags: u64,
-        );
-        mem_unmap = "cuMemUnmap": fn(ptr: u64, bytes: usize);
-        mem_set_access = "cuMemSetAccess": fn(
-            ptr: u64,
-            bytes: usize,
-            desc: *const sys::CUmemAccessDesc,
-            count: usize,
-        );
         mem_export_to_shareable_handle = "cuMemExportToShareableHandle": fn(
             shareable: Handle,
             handle: u64,
@@ -486,8 +515,73 @@ driver_table! {
             copy: *const sys::CUDA_MEMCPY3D_PEER,
             stream: Handle,
         );
+    }
+    driver_gated {
+        device_graph_mem_trim = "cuDeviceGraphMemTrim": fn(device: i32);
+
+        mem_alloc = "cuMemAlloc_v2": fn(ptr: *mut u64, bytes: usize);
+        mem_free = "cuMemFree_v2": fn(ptr: u64);
+        mem_host_alloc = "cuMemHostAlloc": fn(ptr: *mut Handle, bytes: usize, flags: u32);
+        mem_free_host = "cuMemFreeHost": fn(ptr: Handle);
+        mem_host_register = "cuMemHostRegister_v2": fn(ptr: Handle, bytes: usize, flags: u32);
+        mem_host_unregister = "cuMemHostUnregister": fn(ptr: Handle);
+
+        mem_create = "cuMemCreate": fn(
+            handle: *mut u64,
+            bytes: usize,
+            prop: *const sys::CUmemAllocationProp,
+            flags: u64,
+        );
+        mem_release = "cuMemRelease": fn(handle: u64);
+        mem_address_reserve = "cuMemAddressReserve": fn(
+            ptr: *mut u64,
+            bytes: usize,
+            alignment: usize,
+            addr: u64,
+            flags: u64,
+        );
+        mem_address_free = "cuMemAddressFree": fn(ptr: u64, bytes: usize);
+        mem_map = "cuMemMap": fn(
+            ptr: u64,
+            bytes: usize,
+            offset: usize,
+            handle: u64,
+            flags: u64,
+        );
+        mem_unmap = "cuMemUnmap": fn(ptr: u64, bytes: usize);
+        mem_set_access = "cuMemSetAccess": fn(
+            ptr: u64,
+            bytes: usize,
+            desc: *const sys::CUmemAccessDesc,
+            count: usize,
+        );
 
         library_unload = "cuLibraryUnload": fn(library: Handle);
+    }
+    graph_gated {
+        graph_instantiate = "cuGraphInstantiateWithFlags": fn(
+            out: *mut Handle,
+            graph: Handle,
+            flags: u64,
+        );
+        graph_exec_destroy = "cuGraphExecDestroy": fn(exec: Handle);
+        graph_exec_update = "cuGraphExecUpdate_v2": fn(
+            exec: Handle,
+            graph: Handle,
+            info: *mut ExecUpdateInfo,
+        );
+        graph_destroy = "cuGraphDestroy": fn(graph: Handle);
+        graph_clone = "cuGraphClone": fn(out: *mut Handle, graph: Handle);
+    }
+    capture_gated {
+        stream_begin_capture = "cuStreamBeginCapture_v2": fn(
+            stream: Handle,
+            mode: sys::CUstreamCaptureMode,
+        );
+        stream_end_capture = "cuStreamEndCapture": fn(stream: Handle, graph: *mut Handle);
+    }
+    launch_gated {
+        graph_launch = "cuGraphLaunch": fn(exec: Handle, stream: Handle);
     }
 }
 
@@ -732,11 +826,13 @@ pub(crate) fn reserve_addresses(
         Some(updated)
     });
     let mut address = 0;
-    let _gate = crate::driver_gate::enter_driver_op(background, "cuMemAddressReserve");
+    let gate = crate::driver_gate::enter_driver_op(background, "cuMemAddressReserve");
     driver.check(
         // SAFETY: the driver writes the base of a new range to the local
         // `address`.
-        unsafe { driver.mem_address_reserve(&mut address, bytes, alignment as usize, hint, 0) },
+        unsafe {
+            driver.mem_address_reserve(&gate, &mut address, bytes, alignment as usize, hint, 0)
+        },
         "cuMemAddressReserve",
     )?;
     Ok(address)
@@ -934,7 +1030,11 @@ impl Driver {
     /// `green_ctx` must be a live `CUgreenCtx` handle with no remaining streams referencing it,
     /// destroyed at most once.
     #[track_caller]
-    pub(crate) unsafe fn green_ctx_destroy(&self, green_ctx: Handle) {
+    pub(crate) unsafe fn green_ctx_destroy(
+        &self,
+        _gate: &crate::driver_gate::DriverOpGuard,
+        green_ctx: Handle,
+    ) {
         if let Some(api) = &self.green_ctx {
             let _ = crate::observability::cuda_call("cuGreenCtxDestroy", || {
                 // SAFETY: forwarded from caller.

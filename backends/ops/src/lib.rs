@@ -61,7 +61,7 @@ pub use backend::{
     cuda, empty, external, external_strided, lent, meta, meta_at, meta_strided_at, meta_tensor,
     operand, retained, unread,
 };
-pub use base::{Allocator, Error, Profiler, Result};
+pub use base::{Allocator, CommunicatorGuard, Error, Profiler, Result};
 pub use batch::{ContentBatch, ExpertExchange, ForwardBatch, NO_PAGE, NO_SLOT, spans};
 pub use comparison::{Compared, Comparison};
 pub use context::{

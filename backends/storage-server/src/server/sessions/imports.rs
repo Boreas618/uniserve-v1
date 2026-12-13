@@ -1529,12 +1529,14 @@ pub(super) fn compute_import_tasks(
                 .insert(page.position, page.destination.as_slice());
         }
         let blocks: Vec<arena::Blocks<'_>> = blocks.into_values().collect();
-        // The import brings every position its blocks hold.
+        // The import brings every position of every imported block (`ImportSpan::WholeBlocks`),
+        // including zeroed tail padding relied on by hybrid arenas (`Completion::Imported` sets
+        // `reset = false`).
         let plan = arena::plan_cached(
             &region.from,
             &region.to_ranks,
             &blocks,
-            (u32::MAX, transport),
+            (arena::ImportSpan::WholeBlocks, transport),
             calibration,
             templates,
         )?;

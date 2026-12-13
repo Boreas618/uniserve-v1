@@ -525,87 +525,167 @@ impl Drop for GroupMember {
     }
 }
 
-#[derive(Clone, Copy)]
-enum GuardKind {
-    DeviceWindow,
-    Capture,
-    Plan,
-    GraphDriver,
-    DriverOp,
-    GraphLaunch,
+mod sealed {
+    pub trait GateKind {
+        fn exit(token: Option<u64>);
+    }
 }
 
-/// `!Send` / `!Sync` RAII guard tracking one single-thread lock entry in [`ThreadLockState`] and
-/// releasing the backing gate on outermost drop.
-pub struct GateGuard {
-    kind: GuardKind,
+/// Sealed compile-time marker for the lock rank and gate side proven by a [`GateGuard`].
+pub trait GateKind: sealed::GateKind {}
+impl<K: sealed::GateKind> GateKind for K {}
+
+/// Compile-time marker proving rank 1 (`DeviceWindow`) is held on this thread.
+pub struct DeviceWindow(());
+/// Compile-time marker proving rank 2 Side A (`CAPTURE_PLAN_GATE`, stream capture) is held on
+/// this thread (requires `&Background`).
+pub struct Capture(());
+/// Compile-time marker proving rank 2 Side B (`CAPTURE_PLAN_GATE`, planning/library load) is held
+/// on this thread.
+pub struct Plan(());
+/// Compile-time marker proving rank 3 (`GRAPH_DRIVER_LOCK`) is held on this thread (requires
+/// `&Reclaim`).
+pub struct GraphDriver(());
+/// Compile-time marker proving rank 4 Side B (`GATE`, driver-syncing op) is held on this thread
+/// (requires `&Reclaim` or an active [`Capture`]).
+pub struct DriverOp(());
+/// Compile-time marker proving rank 4 Side A (`GATE`, solo `GraphExec::launch`) is held on this
+/// thread.
+pub struct GraphLaunch(());
+
+impl sealed::GateKind for DeviceWindow {
+    fn exit(_token: Option<u64>) {
+        let mut ts = LOCK_STATE.get();
+        let exited = lock_unit(&mut ts, ThreadLockInput::ExitDeviceWindow);
+        debug_assert!(exited.is_ok());
+        LOCK_STATE.set(ts);
+    }
+}
+
+impl sealed::GateKind for Capture {
+    fn exit(token: Option<u64>) {
+        let mut ts = LOCK_STATE.get();
+        let release = lock_flag(&mut ts, ThreadLockInput::ExitCapture);
+        debug_assert!(release.is_ok());
+        LOCK_STATE.set(ts);
+        if release == Ok(true)
+            && let Some(tok) = token
+        {
+            CAPTURE_PLAN_GATE.exit(Side::A, tok);
+        }
+    }
+}
+
+impl sealed::GateKind for Plan {
+    fn exit(token: Option<u64>) {
+        let mut ts = LOCK_STATE.get();
+        let release = lock_flag(&mut ts, ThreadLockInput::ExitPlan);
+        debug_assert!(release.is_ok());
+        LOCK_STATE.set(ts);
+        if release == Ok(true)
+            && let Some(tok) = token
+        {
+            CAPTURE_PLAN_GATE.exit(Side::B, tok);
+        }
+    }
+}
+
+impl sealed::GateKind for GraphDriver {
+    fn exit(_token: Option<u64>) {
+        let mut ts = LOCK_STATE.get();
+        let exited = lock_unit(&mut ts, ThreadLockInput::ExitGraphDriver);
+        debug_assert!(exited.is_ok());
+        LOCK_STATE.set(ts);
+    }
+}
+
+impl sealed::GateKind for DriverOp {
+    fn exit(token: Option<u64>) {
+        let mut ts = LOCK_STATE.get();
+        let release = lock_flag(&mut ts, ThreadLockInput::ExitDriverOp);
+        debug_assert!(release.is_ok());
+        LOCK_STATE.set(ts);
+        if release == Ok(true)
+            && let Some(tok) = token
+        {
+            GATE.exit(Side::B, tok);
+        }
+    }
+}
+
+impl sealed::GateKind for GraphLaunch {
+    fn exit(token: Option<u64>) {
+        if let Some(tok) = token {
+            let mut ts = LOCK_STATE.get();
+            let exited = lock_unit(&mut ts, ThreadLockInput::ExitGraphLaunch);
+            debug_assert!(exited.is_ok());
+            LOCK_STATE.set(ts);
+            GATE.exit(Side::A, tok);
+        }
+    }
+}
+
+/// `!Send` / `!Sync` RAII guard tracking one single-thread lock entry of kind `K` in
+/// [`ThreadLockState`] and releasing the backing gate on outermost drop.
+///
+/// The phantom marker `K` distinguishes gate capabilities at compile time so a capture guard
+/// cannot satisfy a driver-op requirement (or vice versa), and guards cannot cross thread
+/// boundaries:
+///
+/// ```compile_fail,E0277
+/// fn require_send<T: Send>() {}
+/// require_send::<platform::driver_gate::DriverOpGuard>();
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn require_sync<T: Sync>() {}
+/// require_sync::<platform::driver_gate::CaptureGuard>();
+/// ```
+///
+/// ```compile_fail,E0308
+/// fn needs_driver_op(_: &platform::driver_gate::DriverOpGuard) {}
+/// fn reject_capture(cap: &platform::driver_gate::CaptureGuard) {
+///     needs_driver_op(cap);
+/// }
+/// ```
+pub struct GateGuard<K: GateKind> {
     token: Option<u64>,
     /// The timing of a driver call that [`crate::step_slack`] admitted, ended when the call
     /// leaves the gate.
     admitted: Option<crate::step_slack::Admitted>,
+    _kind: PhantomData<K>,
     _not_send: PhantomData<*const ()>,
 }
 
-impl Drop for GateGuard {
+/// Typed RAII proof that `GATE Side B` (rank 4, driver-syncing op) is held on this thread.
+pub type DriverOpGuard = GateGuard<DriverOp>;
+/// Typed RAII proof that `CAPTURE_PLAN_GATE Side A` (rank 2, stream capture) is held on this thread.
+pub type CaptureGuard = GateGuard<Capture>;
+/// Typed RAII proof that `CAPTURE_PLAN_GATE Side B` (rank 2, planning/library load) is held.
+pub(crate) type PlanGuard = GateGuard<Plan>;
+/// Typed RAII proof that `GRAPH_DRIVER_LOCK` (rank 3) is held on this thread.
+pub(crate) type GraphDriverGuard = GateGuard<GraphDriver>;
+/// Typed RAII proof that `DeviceWindow` (rank 1) is held on this thread.
+pub(crate) type DeviceWindowGuard = GateGuard<DeviceWindow>;
+/// Typed RAII proof that `GATE Side A` (rank 4, solo `GraphExec::launch`) is held on this thread.
+pub(crate) type GraphLaunchGuard = GateGuard<GraphLaunch>;
+
+impl<K: GateKind> GateGuard<K> {
+    fn new(token: Option<u64>, admitted: Option<crate::step_slack::Admitted>) -> Self {
+        Self {
+            token,
+            admitted,
+            _kind: PhantomData,
+            _not_send: PhantomData,
+        }
+    }
+}
+
+impl<K: GateKind> Drop for GateGuard<K> {
     fn drop(&mut self) {
-        match self.kind {
-            GuardKind::DeviceWindow => {
-                let mut ts = LOCK_STATE.get();
-                let exited = lock_unit(&mut ts, ThreadLockInput::ExitDeviceWindow);
-                debug_assert!(exited.is_ok());
-                LOCK_STATE.set(ts);
-            }
-            GuardKind::Capture => {
-                let mut ts = LOCK_STATE.get();
-                let release = lock_flag(&mut ts, ThreadLockInput::ExitCapture);
-                debug_assert!(release.is_ok());
-                LOCK_STATE.set(ts);
-                if release == Ok(true)
-                    && let Some(tok) = self.token.take()
-                {
-                    CAPTURE_PLAN_GATE.exit(Side::A, tok);
-                }
-            }
-            GuardKind::Plan => {
-                let mut ts = LOCK_STATE.get();
-                let release = lock_flag(&mut ts, ThreadLockInput::ExitPlan);
-                debug_assert!(release.is_ok());
-                LOCK_STATE.set(ts);
-                if release == Ok(true)
-                    && let Some(tok) = self.token.take()
-                {
-                    CAPTURE_PLAN_GATE.exit(Side::B, tok);
-                }
-            }
-            GuardKind::GraphDriver => {
-                let mut ts = LOCK_STATE.get();
-                let exited = lock_unit(&mut ts, ThreadLockInput::ExitGraphDriver);
-                debug_assert!(exited.is_ok());
-                LOCK_STATE.set(ts);
-            }
-            GuardKind::DriverOp => {
-                let mut ts = LOCK_STATE.get();
-                let release = lock_flag(&mut ts, ThreadLockInput::ExitDriverOp);
-                debug_assert!(release.is_ok());
-                LOCK_STATE.set(ts);
-                if release == Ok(true)
-                    && let Some(tok) = self.token.take()
-                {
-                    GATE.exit(Side::B, tok);
-                }
-                if let Some(admitted) = self.admitted.take() {
-                    admitted.left();
-                }
-            }
-            GuardKind::GraphLaunch => {
-                if let Some(tok) = self.token.take() {
-                    let mut ts = LOCK_STATE.get();
-                    let exited = lock_unit(&mut ts, ThreadLockInput::ExitGraphLaunch);
-                    debug_assert!(exited.is_ok());
-                    LOCK_STATE.set(ts);
-                    GATE.exit(Side::A, tok);
-                }
-            }
+        K::exit(self.token.take());
+        if let Some(admitted) = self.admitted.take() {
+            admitted.left();
         }
     }
 }
@@ -624,7 +704,7 @@ pub fn check_enter_launch_barrier() -> Result<(), GateError> {
 pub(crate) fn try_enter_device_window<T>(
     _background: &Background,
     acquire: impl FnOnce() -> T,
-) -> Result<(T, GateGuard), GateError> {
+) -> Result<(T, DeviceWindowGuard), GateError> {
     if crate::reclaim::on_reclaimer() || crate::reclaim::on_park_reclaimer() {
         return Err(GateError::LockOrderViolation);
     }
@@ -632,15 +712,7 @@ pub(crate) fn try_enter_device_window<T>(
     lock_unit(&mut ts, ThreadLockInput::EnterDeviceWindow)?;
     let value = acquire();
     LOCK_STATE.set(ts);
-    Ok((
-        value,
-        GateGuard {
-            kind: GuardKind::DeviceWindow,
-            token: None,
-            admitted: None,
-            _not_send: PhantomData,
-        },
-    ))
+    Ok((value, GateGuard::new(None, None)))
 }
 
 /// Validates lock rank 1 (`DeviceWindow`) before running `acquire`, panicking on lock-order
@@ -649,30 +721,22 @@ pub(crate) fn try_enter_device_window<T>(
 pub(crate) fn enter_device_window<T>(
     background: &Background,
     acquire: impl FnOnce() -> T,
-) -> (T, GateGuard) {
+) -> (T, DeviceWindowGuard) {
     try_enter_device_window(background, acquire)
         .unwrap_or_else(|err| panic!("device window entry violated lock order: {err:?}"))
 }
 
 /// Validates lock rank 3 (`GraphDriver`) before running `acquire`, then records the held lock in
-/// [`ThreadLockState`] until the returned [`GateGuard`] drops.
+/// [`ThreadLockState`] until the returned [`GraphDriverGuard`] drops.
 pub(crate) fn try_enter_graph_driver<T>(
     _reclaim: &Reclaim,
     acquire: impl FnOnce() -> T,
-) -> Result<(T, GateGuard), GateError> {
+) -> Result<(T, GraphDriverGuard), GateError> {
     let mut ts = LOCK_STATE.get();
     lock_unit(&mut ts, ThreadLockInput::EnterGraphDriver)?;
     let value = acquire();
     LOCK_STATE.set(ts);
-    Ok((
-        value,
-        GateGuard {
-            kind: GuardKind::GraphDriver,
-            token: None,
-            admitted: None,
-            _not_send: PhantomData,
-        },
-    ))
+    Ok((value, GateGuard::new(None, None)))
 }
 
 /// Validates lock rank 3 (`GraphDriver`) before running `acquire`, panicking on lock-order
@@ -681,7 +745,7 @@ pub(crate) fn try_enter_graph_driver<T>(
 pub(crate) fn enter_graph_driver<T>(
     reclaim: &Reclaim,
     acquire: impl FnOnce() -> T,
-) -> (T, GateGuard) {
+) -> (T, GraphDriverGuard) {
     try_enter_graph_driver(reclaim, acquire)
         .unwrap_or_else(|err| panic!("graph driver lock entry violated lock order: {err:?}"))
 }
@@ -690,7 +754,7 @@ pub(crate) fn enter_graph_driver<T>(
 /// exclusive with planning and eager group holds). A capture ends in a graph that is instantiated
 /// before it replays, so only background work captures ([`Background`]).
 #[track_caller]
-pub fn try_enter_capture(_background: &Background) -> Result<GateGuard, GateError> {
+pub fn try_enter_capture(_background: &Background) -> Result<CaptureGuard, GateError> {
     let caller = Location::caller();
     let mut ts = LOCK_STATE.get();
     let outer = lock_flag(&mut ts, ThreadLockInput::EnterCapture)?;
@@ -705,24 +769,19 @@ pub fn try_enter_capture(_background: &Background) -> Result<GateGuard, GateErro
         )
     });
     LOCK_STATE.set(ts);
-    Ok(GateGuard {
-        kind: GuardKind::Capture,
-        token,
-        admitted: None,
-        _not_send: PhantomData,
-    })
+    Ok(GateGuard::new(token, None))
 }
 
 /// Enters stream capture (re-entrant on the same thread; mutually exclusive with planning).
 #[track_caller]
-pub fn enter_capture(background: &Background) -> GateGuard {
+pub fn enter_capture(background: &Background) -> CaptureGuard {
     try_enter_capture(background)
         .unwrap_or_else(|err| panic!("stream capture violated lock order: {err:?}"))
 }
 
 /// Attempts to enter planning / library load (Tier 1 Side B, re-entrant on the same thread).
 #[track_caller]
-pub(crate) fn try_enter_plan(tag: &'static str) -> Result<GateGuard, GateError> {
+pub(crate) fn try_enter_plan(tag: &'static str) -> Result<PlanGuard, GateError> {
     let caller = Location::caller();
     let mut ts = LOCK_STATE.get();
     let outer = lock_flag(&mut ts, ThreadLockInput::EnterPlan)?;
@@ -737,22 +796,18 @@ pub(crate) fn try_enter_plan(tag: &'static str) -> Result<GateGuard, GateError> 
         )
     });
     LOCK_STATE.set(ts);
-    Ok(GateGuard {
-        kind: GuardKind::Plan,
-        token,
-        admitted: None,
-        _not_send: PhantomData,
-    })
+    Ok(GateGuard::new(token, None))
 }
 
 #[track_caller]
-pub(crate) fn enter_plan(tag: &'static str) -> GateGuard {
+pub(crate) fn enter_plan(tag: &'static str) -> PlanGuard {
     try_enter_plan(tag)
         .unwrap_or_else(|err| panic!("planning/library op `{tag}` violated lock order: {err:?}"))
 }
 
-#[cfg(test)]
-pub(crate) fn in_capture() -> bool {
+/// Whether the calling thread currently holds an active [`CaptureGuard`] (`CAPTURE_PLAN_GATE`
+/// Side A).
+pub fn in_capture() -> bool {
     LOCK_STATE.get().in_capture()
 }
 
@@ -790,7 +845,10 @@ pub fn run_plan_gated<T>(has_scratch: bool, call: impl FnOnce() -> T) -> T {
 /// outermost entry first waits for the slack of the online steps in flight, for a time
 /// [`crate::step_slack`]'s rule bounds.
 #[track_caller]
-pub fn try_enter_driver_op(reclaim: &Reclaim, tag: &'static str) -> Result<GateGuard, GateError> {
+pub fn try_enter_driver_op(
+    reclaim: &Reclaim,
+    tag: &'static str,
+) -> Result<DriverOpGuard, GateError> {
     let caller = Location::caller();
     let site = await_step_slack_at(reclaim, caller);
     try_enter_driver_op_at(tag, caller, site)
@@ -798,9 +856,27 @@ pub fn try_enter_driver_op(reclaim: &Reclaim, tag: &'static str) -> Result<GateG
 
 /// Enters a driver-syncing CUDA call (re-entrant; yields priority to collective submission).
 #[track_caller]
-pub fn enter_driver_op(reclaim: &Reclaim, tag: &'static str) -> GateGuard {
+pub fn enter_driver_op(reclaim: &Reclaim, tag: &'static str) -> DriverOpGuard {
     try_enter_driver_op(reclaim, tag)
         .unwrap_or_else(|err| panic!("driver-op `{tag}` violated lock order: {err:?}"))
+}
+
+/// Acquires `GATE Side B` (rank 4, re-entrant; yields priority to foreground collective submits)
+/// strictly on behalf of an NCCL communicator call recorded inside an active stream capture.
+///
+/// Serializes background capture calls touching `ncclComm_t` (`Group::beside()` / `Communicator`)
+/// against concurrent foreground `GroupMode::GraphSubmit` (`StepExecution::GraphLaunch`) and solo
+/// `GraphExec::launch` (`GATE Side A`). Lock order `CapturePlan (2) < DriverGate (4)` is strictly
+/// acyclic and verified in [`hlse_core::graph_lease::gate::ThreadLockState::inv`].
+///
+/// Refuses immediately with [`GateError::LockOrderViolation`] if this thread does not hold an
+/// active [`CaptureGuard`] (which itself requires [`Background`]).
+#[track_caller]
+pub fn try_enter_capture_nccl(tag: &'static str) -> Result<DriverOpGuard, GateError> {
+    if !LOCK_STATE.get().in_capture() {
+        return Err(GateError::LockOrderViolation);
+    }
+    try_enter_driver_op_at(tag, Location::caller(), None)
 }
 
 /// Waits for the slack of online steps on behalf of the driver call the calling thread makes
@@ -830,7 +906,7 @@ pub(crate) fn enter_driver_op_admitted(
     _reclaim: &Reclaim,
     tag: &'static str,
     site: Option<crate::step_slack::Site>,
-) -> GateGuard {
+) -> DriverOpGuard {
     try_enter_driver_op_at(tag, Location::caller(), site)
         .unwrap_or_else(|err| panic!("driver-op `{tag}` violated lock order: {err:?}"))
 }
@@ -839,7 +915,7 @@ fn try_enter_driver_op_at(
     tag: &'static str,
     caller: &'static Location<'static>,
     site: Option<crate::step_slack::Site>,
-) -> Result<GateGuard, GateError> {
+) -> Result<DriverOpGuard, GateError> {
     let mut ts = LOCK_STATE.get();
     let outer = lock_flag(&mut ts, ThreadLockInput::EnterDriverOp)?;
     let token = outer.then(|| GATE.enter(Side::B, true, tag, caller, None, u64::MAX));
@@ -847,18 +923,13 @@ fn try_enter_driver_op_at(
     let admitted = site.filter(|_| outer).map(crate::step_slack::entered);
     LOCK_STATE.set(ts);
 
-    Ok(GateGuard {
-        kind: GuardKind::DriverOp,
-        token,
-        admitted,
-        _not_send: PhantomData,
-    })
+    Ok(GateGuard::new(token, admitted))
 }
 
 /// Enters a CUDA graph launch, acquiring Tier 2 Side A only when [`ThreadLockState`] reports that
 /// no enclosing [`GroupHold`], capture, driver op, or outer launch already covers this thread.
 #[track_caller]
-pub(crate) fn enter_graph_launch() -> GateGuard {
+pub(crate) fn enter_graph_launch() -> GraphLaunchGuard {
     let mut ts = LOCK_STATE.get();
     let token = if lock_acquired(&mut ts, ThreadLockInput::EnterGraphLaunch) {
         let tok = GATE.enter(
@@ -874,12 +945,7 @@ pub(crate) fn enter_graph_launch() -> GateGuard {
     } else {
         None
     };
-    GateGuard {
-        kind: GuardKind::GraphLaunch,
-        token,
-        admitted: None,
-        _not_send: PhantomData,
-    }
+    GateGuard::new(token, None)
 }
 
 #[cfg(test)]
@@ -1430,6 +1496,123 @@ mod tests {
         assert!(
             !p2_jumped.load(Ordering::Acquire),
             "late Side B plan daisy-chained ahead of waiting Side A capture"
+        );
+    }
+
+    #[test]
+    fn capture_nccl_fails_closed_outside_active_capture() {
+        assert_eq!(
+            super::try_enter_capture_nccl("ncclAllGather").err(),
+            Some(GateError::LockOrderViolation)
+        );
+        let _eager = GroupHold::enter(GroupMode::Eager);
+        assert_eq!(
+            super::try_enter_capture_nccl("ncclAllGather").err(),
+            Some(GateError::LockOrderViolation)
+        );
+        drop(_eager);
+        let _graph = GroupHold::enter(GroupMode::GraphSubmit);
+        assert_eq!(
+            super::try_enter_capture_nccl("ncclAllGather").err(),
+            Some(GateError::LockOrderViolation)
+        );
+    }
+
+    #[test]
+    fn capture_nccl_and_graph_submit_are_strictly_mutually_exclusive_without_deadlock() {
+        // Models the #558 concurrency boundary: background cold-bucket capture (`enter_capture`
+        // + `try_enter_capture_nccl`, rank 2 -> rank 4 Side B) racing against foreground
+        // `GroupMode::GraphSubmit` (`StepExecution::GraphLaunch`, rank 4 Side A) and foreground
+        // `GroupMode::Eager` (rank 2 Side B -> rank 4 Side A). Verifies zero overlap between
+        // NCCL-under-capture and `GraphSubmit`, zero overlap between `Capture` and `Eager`,
+        // re-entrant nesting (`Group::communicator_for` -> `nccl::group` -> `Communicator`),
+        // and zero deadlock.
+        let active_capture_nccl = Arc::new(AtomicUsize::new(0));
+        let active_capture = Arc::new(AtomicUsize::new(0));
+        let active_graph_submit = Arc::new(AtomicUsize::new(0));
+        let active_eager = Arc::new(AtomicUsize::new(0));
+        let nccl_graph_overlap = Arc::new(AtomicBool::new(false));
+        let capture_eager_overlap = Arc::new(AtomicBool::new(false));
+
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let cap_nccl = Arc::clone(&active_capture_nccl);
+            let cap = Arc::clone(&active_capture);
+            let graph = Arc::clone(&active_graph_submit);
+            let eager = Arc::clone(&active_eager);
+            let nccl_ov = Arc::clone(&nccl_graph_overlap);
+            let cap_ov = Arc::clone(&capture_eager_overlap);
+            handles.push(crate::background::spawn_immediate(move |background| {
+                for _ in 0..120 {
+                    let _cap_guard = super::enter_capture(background);
+                    cap.fetch_add(1, Ordering::AcqRel);
+                    if eager.load(Ordering::Acquire) > 0 {
+                        cap_ov.store(true, Ordering::Release);
+                    }
+                    // Simulate nested `Group::communicator_for` -> `nccl::group` -> `Communicator`.
+                    let outer = super::try_enter_capture_nccl("ops::Group::communicator_for")
+                        .expect("active capture must allow capture-NCCL entry");
+                    let inner = super::try_enter_capture_nccl("ncclAllGather")
+                        .expect("nested capture-NCCL entry must re-enter cleanly");
+                    cap_nccl.fetch_add(1, Ordering::AcqRel);
+                    if graph.load(Ordering::Acquire) > 0 || eager.load(Ordering::Acquire) > 0 {
+                        nccl_ov.store(true, Ordering::Release);
+                    }
+                    cap_nccl.fetch_sub(1, Ordering::AcqRel);
+                    drop(inner);
+                    drop(outer);
+                    cap.fetch_sub(1, Ordering::AcqRel);
+                }
+            }));
+        }
+
+        for _ in 0..2 {
+            let cap_nccl = Arc::clone(&active_capture_nccl);
+            let graph = Arc::clone(&active_graph_submit);
+            let nccl_ov = Arc::clone(&nccl_graph_overlap);
+            handles.push(thread::spawn(move || {
+                for _ in 0..200 {
+                    let _submit = GroupHold::enter(GroupMode::GraphSubmit);
+                    graph.fetch_add(1, Ordering::AcqRel);
+                    if cap_nccl.load(Ordering::Acquire) > 0 {
+                        nccl_ov.store(true, Ordering::Release);
+                    }
+                    graph.fetch_sub(1, Ordering::AcqRel);
+                }
+            }));
+        }
+
+        {
+            let cap_nccl = Arc::clone(&active_capture_nccl);
+            let cap = Arc::clone(&active_capture);
+            let eager = Arc::clone(&active_eager);
+            let nccl_ov = Arc::clone(&nccl_graph_overlap);
+            let cap_ov = Arc::clone(&capture_eager_overlap);
+            handles.push(thread::spawn(move || {
+                for _ in 0..120 {
+                    let _submit = GroupHold::enter(GroupMode::Eager);
+                    eager.fetch_add(1, Ordering::AcqRel);
+                    if cap.load(Ordering::Acquire) > 0 {
+                        cap_ov.store(true, Ordering::Release);
+                    }
+                    if cap_nccl.load(Ordering::Acquire) > 0 {
+                        nccl_ov.store(true, Ordering::Release);
+                    }
+                    eager.fetch_sub(1, Ordering::AcqRel);
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("stress worker must not panic");
+        }
+        assert!(
+            !nccl_graph_overlap.load(Ordering::Acquire),
+            "background NCCL capture overlapped foreground GraphSubmit/Eager on GATE"
+        );
+        assert!(
+            !capture_eager_overlap.load(Ordering::Acquire),
+            "background Capture overlapped foreground Eager on CAPTURE_PLAN_GATE"
         );
     }
 }

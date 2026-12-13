@@ -118,9 +118,9 @@ impl Drop for LocalAllocation {
                 reclaim::defer(move |reclaim| {
                     let result = match driver() {
                         Ok(driver) => {
-                            let _op = crate::driver_gate::enter_driver_op(reclaim, "cuMemRelease");
+                            let op = crate::driver_gate::enter_driver_op(reclaim, "cuMemRelease");
                             // SAFETY: `raw` is this unmapped `LocalAllocation`'s sole handle.
-                            driver.check(unsafe { driver.mem_release(raw) }, "cuMemRelease")
+                            driver.check(unsafe { driver.mem_release(&op, raw) }, "cuMemRelease")
                         }
                         Err(error) => Err(error),
                     };
@@ -254,18 +254,18 @@ fn map_contiguous_spans(
     for &(raw, len) in spans {
         let addr = base_addr + mapped_bytes as u64;
         let map_res = {
-            let _gate = crate::driver_gate::enter_driver_op(background, "cuMemMap");
+            let gate = crate::driver_gate::enter_driver_op(background, "cuMemMap");
             driver.check(
                 // SAFETY: `[addr, addr + len)` lies inside the reserved unmapped range; `offset == 0`.
-                unsafe { driver.mem_map(addr, len, 0, raw, 0) },
+                unsafe { driver.mem_map(&gate, addr, len, 0, raw, 0) },
                 "cuMemMap",
             )
         };
         if let Err(error) = map_res {
             if mapped_bytes > 0 {
-                let _gate = crate::driver_gate::enter_driver_op(background, "cuMemUnmap");
+                let gate = crate::driver_gate::enter_driver_op(background, "cuMemUnmap");
                 // SAFETY: unwind the fresh prefix mapped above before returning the error.
-                let _ = unsafe { driver.mem_unmap(base_addr, mapped_bytes) };
+                let _ = unsafe { driver.mem_unmap(&gate, base_addr, mapped_bytes) };
             }
             return Err(error);
         }
@@ -2723,9 +2723,9 @@ fn map_targets_in_context<P>(
             && let Err(error) = map_contiguous_spans(background, driver, rw_addr, &spans)
         {
             {
-                let _gate = crate::driver_gate::enter_driver_op(background, "cuMemUnmap");
+                let gate = crate::driver_gate::enter_driver_op(background, "cuMemUnmap");
                 // SAFETY: unwind kernel mapping made immediately above.
-                let _ = unsafe { driver.mem_unmap(kernel_addr, bytes) };
+                let _ = unsafe { driver.mem_unmap(&gate, kernel_addr, bytes) };
             }
             if let Some(region) = rw_region {
                 let _ = region.retire_and_unmap();
@@ -2758,14 +2758,14 @@ fn map_targets_in_context<P>(
         let mut restored: Vec<Option<PendingMap<P>>> = (0..total).map(|_| None).collect();
         for item in staged {
             if let Some((_, rw_addr)) = item.rw_target {
-                let _gate = crate::driver_gate::enter_driver_op(background, "cuMemUnmap");
+                let gate = crate::driver_gate::enter_driver_op(background, "cuMemUnmap");
                 // SAFETY: `rw_addr` was freshly mapped inside this call and never exposed.
-                let _ = unsafe { driver.mem_unmap(rw_addr, item.bytes) };
+                let _ = unsafe { driver.mem_unmap(&gate, rw_addr, item.bytes) };
             }
             {
-                let _gate = crate::driver_gate::enter_driver_op(background, "cuMemUnmap");
+                let gate = crate::driver_gate::enter_driver_op(background, "cuMemUnmap");
                 // SAFETY: `kernel_addr` was freshly mapped inside this call and never exposed.
-                let _ = unsafe { driver.mem_unmap(item.kernel_addr, item.bytes) };
+                let _ = unsafe { driver.mem_unmap(&gate, item.kernel_addr, item.bytes) };
             }
             if let Some(region) = item.rw_region {
                 let _ = region.retire_and_unmap();
@@ -2846,10 +2846,16 @@ fn execute_unmap_spans(
     rw_spans: Vec<(u64, usize, usize)>,
     kernel_spans: Vec<(u64, usize, usize)>,
 ) -> (Result<()>, Vec<bool>, Vec<bool>) {
-    execute_unmap_spans_with(reclaim, count, rw_spans, kernel_spans, |addr, bytes| {
-        // SAFETY: `[addr, addr + bytes)` is one mapped segment owned by this mapping.
-        driver.check(unsafe { driver.mem_unmap(addr, bytes) }, "cuMemUnmap")
-    })
+    execute_unmap_spans_with(
+        reclaim,
+        count,
+        rw_spans,
+        kernel_spans,
+        |gate, addr, bytes| {
+            // SAFETY: `[addr, addr + bytes)` is one mapped segment owned by this mapping.
+            driver.check(unsafe { driver.mem_unmap(gate, addr, bytes) }, "cuMemUnmap")
+        },
+    )
 }
 
 /// Runs `unmap` once per non-empty segment in ascending address order (first `rw_spans`, then
@@ -2860,7 +2866,7 @@ fn execute_unmap_spans_with(
     count: usize,
     mut rw_spans: Vec<(u64, usize, usize)>,
     mut kernel_spans: Vec<(u64, usize, usize)>,
-    mut unmap: impl FnMut(u64, usize) -> Result<()>,
+    mut unmap: impl FnMut(&crate::driver_gate::DriverOpGuard, u64, usize) -> Result<()>,
 ) -> (Result<()>, Vec<bool>, Vec<bool>) {
     let mut rw_unmapped = vec![false; count];
     let mut kernel_unmapped = vec![false; count];
@@ -2870,8 +2876,8 @@ fn execute_unmap_spans_with(
     rw_spans.sort_unstable_by_key(|&(addr, _, _)| addr);
     for (rw_addr, bytes, pos) in rw_spans {
         let res = {
-            let _gate = crate::driver_gate::enter_driver_op(reclaim, "cuMemUnmap");
-            unmap(rw_addr, bytes)
+            let gate = crate::driver_gate::enter_driver_op(reclaim, "cuMemUnmap");
+            unmap(&gate, rw_addr, bytes)
         };
         if res.is_ok() {
             rw_unmapped[pos] = true;
@@ -2883,8 +2889,8 @@ fn execute_unmap_spans_with(
     kernel_spans.sort_unstable_by_key(|&(addr, _, _)| addr);
     for (kernel_addr, bytes, pos) in kernel_spans {
         let res = {
-            let _gate = crate::driver_gate::enter_driver_op(reclaim, "cuMemUnmap");
-            unmap(kernel_addr, bytes)
+            let gate = crate::driver_gate::enter_driver_op(reclaim, "cuMemUnmap");
+            unmap(&gate, kernel_addr, bytes)
         };
         if res.is_ok() {
             kernel_unmapped[pos] = true;
@@ -4363,15 +4369,20 @@ mod tests {
                 (0x1_0000, 0x1000, 0),
             ];
             let mut observed = Vec::new();
-            let (result, rw_unmapped, kernel_unmapped) =
-                execute_unmap_spans_with(background, 4, rw_spans, kernel_spans, |addr, bytes| {
+            let (result, rw_unmapped, kernel_unmapped) = execute_unmap_spans_with(
+                background,
+                4,
+                rw_spans,
+                kernel_spans,
+                |_gate, addr, bytes| {
                     observed.push((addr, bytes));
                     if addr == 0x1_2000 {
                         Err(Error::invalid("injected segment unmap error"))
                     } else {
                         Ok(())
                     }
-                });
+                },
+            );
 
             assert!(result.is_err());
             assert_eq!(
@@ -4406,7 +4417,7 @@ mod tests {
                     1,
                     vec![(0x1000, 0x1000, 0)],
                     Vec::new(),
-                    |_addr, _bytes| {
+                    |_gate, _addr, _bytes| {
                         enter_bg.wait();
                         leave_bg.wait();
                         Ok(())
@@ -4460,8 +4471,13 @@ mod tests {
                     let spans: Vec<(u64, usize, usize)> = (0..8)
                         .map(|i| (0x10_0000 + (i as u64) * 0x1000, 0x1000, i))
                         .collect();
-                    let (res, _, kern) =
-                        execute_unmap_spans_with(background, 8, Vec::new(), spans, |_, _| Ok(()));
+                    let (res, _, kern) = execute_unmap_spans_with(
+                        background,
+                        8,
+                        Vec::new(),
+                        spans,
+                        |_, _, _| Ok(()),
+                    );
                     assert!(res.is_ok());
                     assert!(kern.iter().all(|&done| done));
                 }
