@@ -386,6 +386,7 @@ fn switch_reclaim_withdraws_tail_segments_and_lifts_reclaim_cleanly() {
         for inbox in &node.schedulers {
             inbox.send(Message::LiftBound(None)).unwrap();
         }
+        let plans = std::sync::Mutex::new(super::handover::Plans::default());
         let lift_gen = lock(&switch_host).clear_pending(gpu);
         let should_grow = super::reclaim::lift_reclaim(
             background,
@@ -393,8 +394,8 @@ fn switch_reclaim_withdraws_tail_segments_and_lifts_reclaim_cleanly() {
             &node.head,
             &node.binding,
             &switch_host,
-            gpu,
-            lift_gen,
+            &plans,
+            (gpu, lift_gen),
         )
         .unwrap();
         assert!(
@@ -755,6 +756,7 @@ fn lift_reclaim_reissues_region_resizes_for_mapped_shared_kv() {
         });
 
         let switch_host = Mutex::new(super::reclaim::ReclaimState::default());
+        let plans = Mutex::new(super::handover::Plans::default());
         let lift_gen = lock(&switch_host).clear_pending(gpu);
         let should_grow = super::reclaim::lift_reclaim(
             background,
@@ -762,8 +764,8 @@ fn lift_reclaim_reissues_region_resizes_for_mapped_shared_kv() {
             &head,
             &binding,
             &switch_host,
-            gpu,
-            lift_gen,
+            &plans,
+            (gpu, lift_gen),
         )
         .unwrap();
         assert!(should_grow);
