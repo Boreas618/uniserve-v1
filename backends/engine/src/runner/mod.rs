@@ -448,12 +448,18 @@ impl UnionMember {
 
 /// Off-thread host-tier copy submission run on the rank's copy lander (`worker-{rank}-copies`)
 /// so bulk D2H/H2D page copies never execute CUDA submission loops on `hlse.worker.execute`.
-pub type DeferredCopy = Box<dyn FnOnce() -> Result<Event<Pending>> + Send>;
+pub(crate) type DeferredCopy = Box<
+    dyn FnOnce(
+            &crate::profiling::copies::CopyTiming,
+            &mut Vec<crate::profiling::copies::TimedCopy>,
+        ) -> Result<Event<Pending>>
+        + Send,
+>;
 
 /// Pending device work and optional off-thread host-tier submission tasks returned by [`Runner::copy`].
 pub struct CopyWork {
     pub pending: Event<Pending, Result<()>>,
-    pub deferred: Vec<DeferredCopy>,
+    pub(crate) deferred: Vec<DeferredCopy>,
 }
 
 impl CopyWork {

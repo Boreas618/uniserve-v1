@@ -73,17 +73,20 @@ struct CopyLanding {
     set: u64,
     copied: Event<Pending>,
     deferred: Vec<crate::runner::DeferredCopy>,
+    timing: Arc<profiling::copies::CopyTiming>,
     ends: Arc<CopyEnds>,
     queue: Arc<Queue>,
 }
 
 impl CopyLanding {
     /// Submits any deferred host-tier copies off `hlse.worker.execute`, waits until the device
-    /// ran the set's copies, publishes its end, and resumes every job parked for it.
+    /// ran the set's copies, folds the completed copy timing into the rank's [`CopyTiming`],
+    /// publishes its end, and resumes every job parked for it.
     fn land(mut self) {
         let mut ok = true;
+        let mut timed = Vec::new();
         for submit in self.deferred {
-            match submit() {
+            match submit(&self.timing, &mut timed) {
                 Ok(pending) => self.copied.join(pending),
                 Err(error) => {
                     tracing::warn!(
@@ -96,14 +99,21 @@ impl CopyLanding {
                 }
             }
         }
-        if let Err(error) = self.copied.wait() {
-            tracing::error!(
-                set = self.set,
-                %error,
-                "the block copies that started with a batch did not end on the device; they are \
-                 reported failed"
-            );
-            ok = false;
+        // Fold elapsed device time strictly before publishing completion so any `Job::Copied`
+        // stamp awakened by `ends.publish` observes the completed copy time immediately.
+        match (ok, self.copied.wait()) {
+            (true, Ok(completed)) => self.timing.complete_after(timed, &completed),
+            (false, Ok(_)) => self.timing.complete_on_error(timed),
+            (_, Err(error)) => {
+                tracing::error!(
+                    set = self.set,
+                    %error,
+                    "the block copies that started with a batch did not end on the device; they \
+                     are reported failed"
+                );
+                ok = false;
+                self.timing.complete_on_error(timed);
+            }
         }
         for id in self.ends.publish(self.set, ok) {
             self.queue.resume(ParkKey::Copies(id));
@@ -235,6 +245,8 @@ pub(super) struct Thread {
     /// The thread that observes the end of the block copies the rank started beside its batches
     /// and publishes it in [`Thread::ends`]. Spawned lazily with the first copy.
     copy_lander: Option<crate::runner::Lander<CopyLanding>>,
+    /// Per-rank host-tier copy timing shared between this worker thread and its copy lander.
+    copy_timing: Arc<profiling::copies::CopyTiming>,
     /// The end of the rank's block copies, as the copy lander publishes it.
     ends: Arc<CopyEnds>,
     /// Every block copy the rank started whose `Finish` it has not applied, by the number of the
@@ -395,6 +407,7 @@ impl Thread {
             stamp_lander: None,
             next_stamp: 0,
             copy_lander: None,
+            copy_timing: Arc::new(profiling::copies::CopyTiming::new()),
             ends: Arc::new(CopyEnds::default()),
             copying: HashMap::new(),
             copy_set_remaining: HashMap::new(),
@@ -1071,10 +1084,11 @@ impl Thread {
                     Error::Invariant("stamp resumed before its settle event completed".into())
                 })?;
                 result?;
-                Ok(ControlFlow::Break(Ended::value((
-                    BatchOutput::default(),
-                    requests,
-                ))))
+                let output = BatchOutput {
+                    forward_stats: self.copy_timing.forward_stats(),
+                    ..BatchOutput::default()
+                };
+                Ok(ControlFlow::Break(Ended::value((output, requests))))
             }
             Job::AttachHostRegions { regions, parts } => {
                 self.tables.attach_host_regions(&regions, &parts);
@@ -1360,10 +1374,11 @@ impl Thread {
         }
 
         if settled.is_complete()? {
-            return Ok(ControlFlow::Break(Ended::value((
-                BatchOutput::default(),
-                requests,
-            ))));
+            let output = BatchOutput {
+                forward_stats: self.copy_timing.forward_stats(),
+                ..BatchOutput::default()
+            };
+            return Ok(ControlFlow::Break(Ended::value((output, requests))));
         }
 
         let id = self.next_stamp;
@@ -1657,6 +1672,7 @@ impl Thread {
                 ran,
                 step_us,
                 self.markers.as_deref(),
+                Some(self.copy_timing.as_ref()),
             );
         }
         self.counters.steps.fetch_add(1, Ordering::Relaxed);
@@ -2040,6 +2056,7 @@ impl Thread {
             set,
             copied,
             deferred,
+            timing: Arc::clone(&self.copy_timing),
             ends: Arc::clone(&self.ends),
             queue: Arc::clone(&self.queue),
         };

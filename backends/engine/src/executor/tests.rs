@@ -59,6 +59,9 @@ struct Stub {
     /// Optional `(batch_id, wakers)` hook for tests that park a specific in-flight batch without
     /// relying on process-global static state.
     hold: Option<(u64, HeldWakers)>,
+    /// Optional synthetic host-tier copy time recorded inside a deferred copy closure on the
+    /// copy lander thread (`worker-{rank}-copies`), paired with a counter of off-thread runs.
+    deferred_copy: Option<(f64, Arc<std::sync::atomic::AtomicUsize>)>,
 }
 
 impl Forward for Stub {
@@ -145,7 +148,25 @@ impl Runner for Stub {
     }
 
     fn copy(&mut self, _: &[BlockCopy]) -> crate::runner::CopyWork {
-        crate::runner::CopyWork::immediate(platform::Event::pending(Ok(()), Vec::new(), Vec::new()))
+        let pending = platform::Event::pending(Ok(()), Vec::new(), Vec::new());
+        let Some((ms, ran_on_lander)) = &self.deferred_copy else {
+            return crate::runner::CopyWork::immediate(pending);
+        };
+        let ms = *ms;
+        let ran_on_lander = Arc::clone(ran_on_lander);
+        crate::runner::CopyWork {
+            pending,
+            deferred: vec![Box::new(move |timing, _timed| {
+                let name = std::thread::current().name().unwrap_or("").to_owned();
+                assert!(
+                    name.ends_with("-copies"),
+                    "deferred host copy must execute on worker-{{rank}}-copies, ran on {name:?}"
+                );
+                ran_on_lander.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                timing.add_ms(ms);
+                Ok(platform::Event::empty())
+            })],
+        }
     }
 
     /// The test's runner holds the device and host regions every copy of these tests names.
@@ -183,6 +204,16 @@ fn node_with_hold(
     ranks: usize,
     hold: Option<(u64, HeldWakers)>,
 ) -> (Arc<Route>, Vec<Arc<crate::worker::Worker>>) {
+    node_with_options(background, ranks, hold, None)
+}
+
+/// As [`node`], configuring optional held-batch and deferred-copy hooks on every stub runner.
+fn node_with_options(
+    background: &Background,
+    ranks: usize,
+    hold: Option<(u64, HeldWakers)>,
+    deferred_copy: Option<(f64, Arc<std::sync::atomic::AtomicUsize>)>,
+) -> (Arc<Route>, Vec<Arc<crate::worker::Worker>>) {
     let kernels = Arc::new(crate::modules::kernels::meta_generation(1));
     let watermark = Watermark::new(GROUP, ranks, Vec::new());
 
@@ -192,6 +223,9 @@ fn node_with_hold(
                 functions: vec!["decode".to_owned()],
                 graphs: Graphs::meta(Arc::clone(&kernels), 0),
                 hold: hold.as_ref().map(|(id, w)| (*id, Arc::clone(w))),
+                deferred_copy: deferred_copy
+                    .as_ref()
+                    .map(|(ms, count)| (*ms, Arc::clone(count))),
             };
             let worker = crate::worker::Worker::spawn(
                 background,
@@ -567,6 +601,73 @@ fn a_copy_s_finish_arrives_apart_from_the_outputs_stamped_with_the_batch_that_st
         };
         assert_eq!(submitted, [&vec![finish]], "{sent:?}");
         assert_eq!(sent.len(), 3, "{sent:?}");
+    })
+}
+
+/// Regression test for cross-thread host-tier copy timing (`worker-{rank}-copies` ->
+/// `worker-{rank}` -> `Wait::Ends` -> `Message::Observed`): a single copy-carrying batch with no
+/// subsequent forward batch must still report `("copy", "busy")` microseconds once across the
+/// group rather than leaving the copy stream counter at zero.
+#[test]
+fn deferred_host_copy_reports_copy_stream_time_on_stamp_without_follow_up_batch() {
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let ran_on_lander = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (route, _) = node_with_options(
+            background,
+            2,
+            None,
+            Some((1.750, Arc::clone(&ran_on_lander))),
+        );
+        let (groups, messages) = groups(&route);
+
+        let store = Request::Store {
+            group: GROUP,
+            keys: vec![Key([9; 32])],
+            tier: Medium::Host,
+            reservation: None,
+        };
+        let copy = Completion::Copy {
+            group: GROUP,
+            keys: vec![Key([9; 32])],
+            from: vec![page((DEVICE, 7, 1))],
+            to: vec![page((HOST, 3, 1))],
+            encodings: None,
+            parts: Vec::new(),
+        };
+        groups.map(
+            GROUP,
+            vec![crate::scheduler::Mapping {
+                slot: 0,
+                id: runtime::RequestId(10),
+                request: Some(store),
+                completion: copy,
+            }],
+        );
+        // Submit only a single empty copy-carrier batch and no follow-up batch.
+        groups.submit(decode(1, 0));
+
+        let sent = sent(groups, &messages);
+        assert_eq!(
+            ran_on_lander.load(std::sync::atomic::Ordering::Acquire),
+            2,
+            "both ranks must execute their deferred host copy on worker-{{rank}}-copies"
+        );
+        let copy_busy = proto::report::StreamTime {
+            stream: "copy".to_owned(),
+            state: "busy".to_owned(),
+        };
+        let observed_us: Vec<u64> = sent
+            .iter()
+            .filter_map(|message| match message {
+                Message::Observed(forward) => forward.stream_us.get(&copy_busy).copied(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            observed_us,
+            vec![1_750],
+            "completed copy stamp must report single-group copy stream time without double-summing: {sent:?}"
+        );
     })
 }
 

@@ -1,18 +1,22 @@
 //! KV data-plane page moves, recurrent-state restores, host-tier mapping, and device-host block
 //! transfers.
 
+use std::sync::{Arc, Mutex};
+
 use platform::{
     Background, CopyBatch, Event, Lease, Pending, Pitched, PitchedBatch, ReadWrite, SmCopyBatch,
     Stream,
 };
+use service::lock;
 use storage::runtime::Page;
 
-use super::KvStorage;
 use super::host::{HostCache, HostRegionSpec};
 use super::host_pages::HostParts;
 use super::layout;
 use super::per_page::push_matching_moves;
+use super::{BlockCopy, KvStorage};
 use crate::error::{Error, Result};
+use crate::profiling::copies::{CopyTiming, TimedCopy};
 use crate::storage::client::StorageClient;
 
 impl KvStorage {
@@ -247,6 +251,7 @@ impl KvStorage {
         &mut self,
         copies: &[(Page, Page)],
         stream: Option<&Stream>,
+        mut timing: Option<(&CopyTiming, &mut Vec<TimedCopy>)>,
     ) -> Result<Vec<Event<Pending>>> {
         if copies.is_empty() {
             return Ok(Vec::new());
@@ -433,20 +438,28 @@ impl KvStorage {
             let result = (|| -> Result<Event<Pending>> {
                 // The host tier's copy stream is timed by events around each issue
                 // (`profiling::copies`): CUPTI records no batch of copies.
-                let timed = (!inside).then(crate::profiling::copies::take_pair);
-                if let Some((started, _)) = &timed {
-                    started.record(on)?;
-                }
+                let started = if !inside {
+                    match &timing {
+                        Some((timing, _)) => Some(timing.start(on)?),
+                        None => None,
+                    }
+                } else {
+                    None
+                };
                 // The destinations are written by these copies alone until they are reported.
                 let mut submitted = batch.submit(on)?;
                 if scaled {
                     submitted.join(scales.submit(on)?)?;
                 }
-                if let Some((started, ended)) = timed {
-                    ended.record(on)?;
-                    crate::profiling::copies::record(started, ended);
+                let finished = match started {
+                    Some(started) => Some(started.finish(on)?),
+                    None => None,
+                };
+                let pending = submitted.record()?;
+                if let (Some(pair), Some((_, timed))) = (finished, timing.as_mut()) {
+                    timed.push(pair);
                 }
-                Ok(submitted.record()?)
+                Ok(pending)
             })();
             match result {
                 Ok(copied) => events.push(copied),
@@ -486,6 +499,86 @@ impl KvStorage {
             }
         }
         Ok((device, host))
+    }
+
+    /// Plans a runner's block `copies` against `cache_arc`: intra-arena device copies issue
+    /// immediately on `stream` into `copied`, while host-tier copies are deferred onto the rank's
+    /// copy lander (`worker-{rank}-copies`) so bulk `cuMemcpyAsync` loops and timing live off
+    /// `hlse.worker.execute`. When `stream` is `None` (meta/CPU mode), copies validate and apply
+    /// directly without device work.
+    pub(crate) fn plan_block_copies(
+        cache_arc: &Arc<Mutex<Self>>,
+        copies: &[BlockCopy],
+        stream: Option<&Stream>,
+        copied: &mut Event<Pending>,
+        deferred: &mut Vec<crate::runner::DeferredCopy>,
+    ) -> Result<()> {
+        // The arena copies a page's bytes as its own layout holds them: a copy of another
+        // encoding is refused, and the worker reports it failed.
+        if let Some(copy) = copies.iter().find(|copy| copy.encodings.is_some()) {
+            return Err(Error::Unsupported(format!(
+                "the copies of request {} read a block of another encoding, which the arena does \
+                 not convert",
+                copy.request.0
+            )));
+        }
+        let pages: Vec<(Page, Page)> = copies
+            .iter()
+            .flat_map(|copy| copy.pages.iter().copied())
+            .collect();
+
+        let mut cache = lock(cache_arc);
+        let Some(fallback_stream) = stream else {
+            for issued in cache.copy(&pages, None, None)? {
+                copied.join(issued);
+            }
+            return Ok(());
+        };
+
+        let (device_pages, mut host_pages) = cache.split_copy_pages(&pages)?;
+        if !device_pages.is_empty() {
+            for issued in cache.copy(&device_pages, Some(fallback_stream), None)? {
+                copied.join(issued);
+            }
+        }
+        drop(cache);
+
+        if !host_pages.is_empty() {
+            let cache_ref = Arc::clone(cache_arc);
+            let fallback = fallback_stream.clone();
+            deferred.push(Box::new(move |timing, timed| {
+                // Sort by destination/source offsets so adjacent blocks land in the same chunk
+                // and coalesce into contiguous DMA transfers.
+                host_pages.sort_unstable_by_key(|(from, to)| {
+                    (from.arena, to.arena, to.offset, from.offset)
+                });
+                let mut all = Event::empty();
+                for chunk in host_pages.chunks(platform::COPY_BATCH_CAPACITY) {
+                    let prepared = {
+                        let guard = lock(&cache_ref);
+                        guard.prepare_host_copy_chunk(chunk, &fallback)
+                    };
+                    let Some(prepared) = (match prepared {
+                        Ok(prepared) => prepared,
+                        Err(error) => {
+                            let _ = all.wait();
+                            return Err(error);
+                        }
+                    }) else {
+                        continue;
+                    };
+                    match prepared.submit(timing, timed) {
+                        Ok(event) => all.join(event),
+                        Err(error) => {
+                            let _ = all.wait();
+                            return Err(error);
+                        }
+                    }
+                }
+                Ok(all)
+            }));
+        }
+        Ok(())
     }
 
     /// Resolves leases, scale transfers, and the copy stream for one chunk of host-tier `copies`
@@ -665,21 +758,27 @@ pub(crate) struct PreparedHostCopy {
 }
 
 impl PreparedHostCopy {
-    /// Submits the resolved host-tier chunk onto its copy stream and returns the recorded
-    /// completion [`Event<Pending>`] holding all operand leases.
-    pub(crate) fn submit(self) -> Result<Event<Pending>> {
+    /// Submits the resolved host-tier chunk onto its copy stream, bracketing it with a linear
+    /// [`StartedCopy`] -> [`TimedCopy`] pair from `timing` and appending the pair to `timed` once
+    /// submission succeeds, and returns the recorded completion [`Event<Pending>`] holding all
+    /// operand leases.
+    pub(crate) fn submit(
+        self,
+        timing: &CopyTiming,
+        timed: &mut Vec<TimedCopy>,
+    ) -> Result<Event<Pending>> {
         for (from, to) in self.traced {
             platform::trace::try_issue(self.stream.raw(), from, (false, false), false, 0)?;
             platform::trace::try_issue(self.stream.raw(), to, (true, true), false, 0)?;
         }
-        let (started, ended) = crate::profiling::copies::take_pair();
-        started.record(&self.stream)?;
+        let started = timing.start(&self.stream)?;
         let mut submitted = self.batch.submit(&self.stream)?;
         if !self.scales.is_empty() {
             submitted.join(self.scales.submit(&self.stream)?)?;
         }
-        ended.record(&self.stream)?;
-        crate::profiling::copies::record(started, ended);
-        Ok(submitted.record()?)
+        let finished = started.finish(&self.stream)?;
+        let pending = submitted.record()?;
+        timed.push(finished);
+        Ok(pending)
     }
 }
