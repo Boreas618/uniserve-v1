@@ -173,7 +173,7 @@ pub enum Rotation {
 /// layout, `span` a row when strided (0 packed); `slots` names each query token's cache slot in
 /// the layer, which the layer writes its key and value at where the row's table gives the
 /// token's position (`PagedAttentionArgs::slots`).
-pub struct Placement<'a> {
+pub struct AttentionMetadata<'a> {
     /// `[rows]` U32: the keys each row holds once the step's are written.
     pub lengths: &'a Tensor,
     /// `[rows + 1]` U32: where each row's queries begin, with the total after the last.
@@ -542,7 +542,7 @@ impl Attention {
         rope: Option<(&Tensor, &Tensor)>,
         context: &mut Context,
         layer: usize,
-        placement: &Placement<'_>,
+        placement: &AttentionMetadata<'_>,
     ) -> Result<Partial> {
         let mut out = Tensor::temporary(&[x.len(), self.output.features()], x.dtype());
         let over = self.attend_into(x, rope, context, layer, Some(placement), &mut out)?;
@@ -651,7 +651,7 @@ impl Attention {
         rope: Option<(&Tensor, &Tensor)>,
         context: &mut Context,
         layer: usize,
-        placement: Option<&Placement<'_>>,
+        placement: Option<&AttentionMetadata<'_>>,
         out: &mut Tensor,
     ) -> Result<Option<Axis>> {
         let Heads {

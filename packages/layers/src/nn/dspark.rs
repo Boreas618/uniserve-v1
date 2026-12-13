@@ -43,7 +43,7 @@ use hlse::model::Proposal;
 use hlse::progress::Drafting;
 use serde::Deserialize;
 
-use super::attention::{Attention, Heads, Placement, attention_context, kv_split};
+use super::attention::{Attention, AttentionMetadata, Heads, attention_context, kv_split};
 use super::embedding::Embedding;
 use super::head::Head;
 use super::linear::{Linear, Partial};
@@ -861,7 +861,7 @@ impl Drafter {
 
         let mut hidden: Option<Partial> = None;
         let slots = self.slots(context, 0, &positions, &queries)?;
-        let placement = Placement {
+        let placement = AttentionMetadata {
             lengths: &lengths,
             offsets: &offsets,
             queries: &queries,

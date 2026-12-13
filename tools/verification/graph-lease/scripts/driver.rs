@@ -2,12 +2,12 @@
 //!
 //! Replays simulated TLC behaviours of `MC_GraphLease`, `MC_Lifecycle`, `MC_Capture`, and `MC_Gate`
 //! against the real Verus-verified Rust production types (`GraphLifecycle`, `CaptureCoordinator`,
-//! `BipartiteGate`, `ThreadLockState`) and checks full post-state agreement at every step.
+//! `GroupMutex`, `ThreadLockState`) and checks full post-state agreement at every step.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use hlse_core::graph_lease::{
-    BipartiteGate, BucketId, BucketRole, CaptureCoordinator, CaptureInput, CaptureOutput,
+    GroupMutex, BucketId, BucketRole, CaptureCoordinator, CaptureInput, CaptureOutput,
     ColdFinishKind, ColdState, GateError, GateInput, GateOutput, Generation, GraphId, GraphLifecycle,
     GraphState, GroupMode, InstallOutcome, LifecycleInput, LifecycleOutput, LockRank, Phase,
     RangeId, RunnerId, StreamItemKind, ThreadLockInput, ThreadLockOutput, ThreadLockState,
@@ -25,19 +25,19 @@ fn cc_step(cc: &mut CaptureCoordinator, input: CaptureInput) -> CaptureOutput {
     cc.next().expect("CaptureCoordinator::take emits one output")
 }
 
-fn gate_ok(gate: &mut BipartiteGate, input: GateInput) -> bool {
+fn gate_ok(gate: &mut GroupMutex, input: GateInput) -> bool {
     gate.take(input);
     match gate.next() {
         Some(GateOutput::Ok(ok)) => ok,
-        other => panic!("unexpected BipartiteGate output {other:?}"),
+        other => panic!("unexpected GroupMutex output {other:?}"),
     }
 }
 
-fn gate_notify(gate: &mut BipartiteGate, input: GateInput) -> bool {
+fn gate_notify(gate: &mut GroupMutex, input: GateInput) -> bool {
     gate.take(input);
     match gate.next() {
         Some(GateOutput::Notify(notify)) => notify,
-        other => panic!("unexpected BipartiteGate output {other:?}"),
+        other => panic!("unexpected GroupMutex output {other:?}"),
     }
 }
 
@@ -75,12 +75,12 @@ struct Ids {
     capture_gens: Vec<Generation>,
 }
 
-/// Replay harness over the exact production `BipartiteGate` + `ThreadLockState` primitives
+/// Replay harness over the exact production `GroupMutex` + `ThreadLockState` primitives
 /// mirroring `backends/platform/src/driver_gate.rs` (two independent gates, per-thread lock
 /// states, explicit wait tracking, exclusive DeviceWindow / GraphDriver holders, and GroupHold).
 struct GateHarness {
-    tier1: BipartiteGate,
-    tier2: BipartiteGate,
+    tier1: GroupMutex,
+    tier2: GroupMutex,
     dev_win_holder: Option<usize>,
     graph_drv_holder: Option<usize>,
     grp_graph_held: bool,
@@ -101,8 +101,8 @@ impl GateHarness {
             waiting.insert(t, "none");
         }
         Self {
-            tier1: BipartiteGate::new(),
-            tier2: BipartiteGate::new(),
+            tier1: GroupMutex::new(),
+            tier2: GroupMutex::new(),
             dev_win_holder: None,
             graph_drv_holder: None,
             grp_graph_held: false,
@@ -832,7 +832,7 @@ impl TraceReplay for GraphLeaseReplay {
                 );
             }
 
-            // Part 4: Production BipartiteGate + ThreadLockState + GroupHold actions
+            // Part 4: Production GroupMutex + ThreadLockState + GroupHold actions
             "GateBeginWaitDevWin" => {
                 let t = ids.threads[args[0].as_str()];
                 assert!(st.gate.thread(t).can_wait_for(LockRank::DeviceWindow), "{ctx}: can_wait_for(DeviceWindow)");

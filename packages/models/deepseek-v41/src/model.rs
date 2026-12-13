@@ -8,7 +8,7 @@ use layers::ops::{Accept, AcceptArgs, KEYS, KvWrite, KvWriteArgs, VALUES};
 use layers::prelude::*;
 use layers::step::{VERIFY, greedy, next_step};
 
-use crate::attention::{Attention, Lent, MARK, PLANE_FIELDS, PLANES, PlaneMap, Rope};
+use crate::attention::{Attention, AttentionMetadata, MARK, PLANE_FIELDS, PLANES, PlaneMap, Rope};
 use crate::config::Config;
 use crate::dspark::{Captures, Dspark, TARGET_LAYERS};
 use crate::engram::{Engram, EngramPlan, Hashing};
@@ -157,7 +157,7 @@ impl Block {
         pre: (Option<HcMixes>, Option<NormQuant>),
         engram: EngramInput<'_>,
         streams: &Streams,
-        lent: &mut Lent<'_>,
+        lent: &mut AttentionMetadata<'_>,
     ) -> Result<AttnOut> {
         let (pre_spread, pre_input) = pre;
         let sm100 = is_sm10x().unwrap_or(false);
@@ -298,7 +298,7 @@ impl Block {
         engram: EngramInput<'_>,
         tail: BlockTail<'_>,
         streams: &Streams,
-        lent: &mut Lent<'_>,
+        lent: &mut AttentionMetadata<'_>,
     ) -> Result<BlockOut> {
         let attn = self.forward_attn(h, pre, engram, streams, lent)?;
         self.forward_ffn(attn, tail, streams)
@@ -721,11 +721,11 @@ impl DeepseekV41 {
         positions: &'s Tensor,
         offsets: &'s Tensor,
         rows: &mut Context,
-    ) -> Result<(Tensor, Lent<'s>)> {
+    ) -> Result<(Tensor, AttentionMetadata<'s>)> {
         let streams = self.streams.embed(&self.embed, ids)?;
         let (tables, slots, planes) = self.place(&streams, rows)?;
 
-        let lent = Lent {
+        let lent = AttentionMetadata {
             positions,
             offsets,
             tables,
@@ -775,7 +775,7 @@ impl DeepseekV41 {
         engram: EngramInput<'_>,
         carry: &mut StreamCarry,
         captured: &mut Captures<'_>,
-        lent: &mut Lent<'_>,
+        lent: &mut AttentionMetadata<'_>,
     ) -> Result<()> {
         let tail = self.block_tail(layer_id);
         let cur_h = carry.take_h()?;

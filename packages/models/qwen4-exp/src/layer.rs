@@ -15,7 +15,7 @@ use layers::ops::{Nvfp4FusedMoeArgs, activation};
 use layers::prelude::*;
 use layers::quantization::Quantization;
 
-use crate::attention::{Attention, Placement};
+use crate::attention::{Attention, AttentionMetadata};
 use crate::config::{LayerType, TextConfig};
 use crate::fused::{ExpertShape, GatedDeltaMoeLayer, IndexedMoeLayer};
 
@@ -220,7 +220,7 @@ impl DecoderLayer {
         columns: &Columns,
         context: Option<&Tensor>,
         contexts: LayerContexts<'_>,
-        (fused, placement): (bool, Placement<'_>),
+        (fused, placement): (bool, AttentionMetadata<'_>),
     ) -> Result<(Tensor, Tensor, Tensor)> {
         let LayerContexts {
             kv,

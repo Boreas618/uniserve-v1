@@ -5,7 +5,7 @@ use hlse::kernel::{Kernel, Op, listed};
 use hlse::tensor::{DType, Tensor};
 use hlse::{Result, register};
 
-use super::kv::{Place, SourceRows, shared_stride};
+use super::kv::{KvPlacement, SourceRows, shared_stride};
 use super::rope::{RopeHeadsInvQuantArgs, RopeHeadsInvQuantKernel, Rotation};
 use super::{ATTEND_SM100, Param, device_sms, is_sm10x, launch, warps};
 
@@ -15,7 +15,7 @@ pub struct SparseAttentionArgs<'a> {
     pub list: &'a Tensor,
     pub win_plane: &'a Tensor,
     pub src_plane: &'a Tensor,
-    pub place: Place<'a>,
+    pub place: KvPlacement<'a>,
     pub sink: &'a Tensor,
     pub window: usize,
     pub positions: usize,
@@ -100,7 +100,7 @@ impl Op for SparseAttention {
             list: list.read()?,
             win_plane: win_plane.read()?,
             src_plane: src_plane.read()?,
-            place: Place::from_arguments([tables, slots, positions, offsets])?,
+            place: KvPlacement::from_arguments([tables, slots, positions, offsets])?,
             sink: sink.read()?,
             window: window.integer()?,
             positions: window_positions.integer()?,
@@ -365,7 +365,7 @@ pub struct AttentionQuantArgs<'a> {
     pub list: &'a Tensor,
     pub win_plane: &'a Tensor,
     pub src_plane: &'a Tensor,
-    pub place: Place<'a>,
+    pub place: KvPlacement<'a>,
     pub sink: &'a Tensor,
     pub rotation: Rotation<'a>,
     pub window: usize,
@@ -464,7 +464,7 @@ impl Op for AttentionQuant {
             list: list.read()?,
             win_plane: win_plane.read()?,
             src_plane: src_plane.read()?,
-            place: Place::from_arguments([tables, slots, positions, offsets])?,
+            place: KvPlacement::from_arguments([tables, slots, positions, offsets])?,
             sink: sink.read()?,
             rotation: Rotation::from_arguments([freq, has_yarn, factor, low, high])?,
             window: window.integer()?,
@@ -502,7 +502,7 @@ pub struct SelectionUnion;
 /// The arguments of [`SelectionUnion`].
 pub struct SelectionUnionArgs<'a> {
     pub list: &'a Tensor,
-    pub place: Place<'a>,
+    pub place: KvPlacement<'a>,
     pub window: usize,
     pub ratio: usize,
     pub page_size: usize,
@@ -542,7 +542,7 @@ impl Op for SelectionUnion {
         ] = listed(Self::NAME, arguments)?;
         Ok(SelectionUnionArgs {
             list: list.read()?,
-            place: Place::from_arguments([tables, slots, positions, offsets])?,
+            place: KvPlacement::from_arguments([tables, slots, positions, offsets])?,
             window: window.integer()?,
             ratio: ratio.integer()?,
             page_size: page_size.integer()?,

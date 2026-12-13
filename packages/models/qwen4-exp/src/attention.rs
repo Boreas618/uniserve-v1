@@ -48,10 +48,10 @@ use layers::quantization::Quantization;
 use crate::config::TextConfig;
 
 /// Where an attention pass writes and reads beside the step's own columns. The decoder stack's
-/// layers take the step's ([`Placement::step`]); a drafter's chained pass, one token a row past
+/// layers take the step's ([`AttentionMetadata::step`]); a drafter's chained pass, one token a row past
 /// what the step commits, states its own (`layers::nn::Pass`).
 #[derive(Clone, Copy)]
-pub struct Placement<'a> {
+pub struct AttentionMetadata<'a> {
     /// `[rows]` U32: the positions each row holds once its tokens are written, or unbound.
     pub lengths: &'a Tensor,
     /// `[rows + 1]` U32: where each row's tokens begin, or unbound.
@@ -68,7 +68,7 @@ pub struct Placement<'a> {
     pub ring: &'a Tensor,
 }
 
-impl<'a> Placement<'a> {
+impl<'a> AttentionMetadata<'a> {
     /// The step's own columns, every override `unbound`.
     pub fn step(unbound: &'a Tensor) -> Self {
         Self {
@@ -212,7 +212,7 @@ impl Attention {
         (rope, rotary, coordinates): ((&Tensor, &Tensor), &Rotary, &Tensor),
         columns: &Columns,
         (kv, ring, layer): (&mut Context, &mut Context, usize),
-        placement: Placement<'_>,
+        placement: AttentionMetadata<'_>,
     ) -> Result<Partial> {
         let tokens = hidden.len();
         let (heads, kv_heads, head_dim) = (self.heads, self.kv_heads, self.head_dim);
@@ -306,7 +306,7 @@ impl Attention {
         (rope, rotary, coordinates): ((&Tensor, &Tensor), &Rotary, &Tensor),
         columns: &Columns,
         (kv, ring, layer): (&mut Context, &mut Context, usize),
-        placement: Placement<'_>,
+        placement: AttentionMetadata<'_>,
     ) -> Result<Tensor> {
         use hlse::primitives::Binary::{
             Add, Div, Eq, Ge, Gt, Lt, Maximum, Minimum, Mul, Remainder, Sub,
