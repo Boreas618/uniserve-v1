@@ -14,6 +14,17 @@
 //! A thread that serves online steps itself (a worker) is started by [`spawn`] too and lends its
 //! capability only to the work between its steps: its step functions take none.
 //!
+//! Deferred releases running on the process-wide `cuda-reclaim` thread ([`crate::reclaim`]) sit at
+//! the bottom of the acyclic wait hierarchy
+//! `external caller (&Background) -> lock_device_window -> park lanes -> cuda-reclaim (&Reclaim)`
+//! and receive only a [`Reclaim`] capability: it permits driver-syncing teardown calls
+//! (`cuMemUnmap`, `cuMemRelease`, `cuGraphDestroy`, `cuLibraryUnload`, `ncclCommAbort`), while
+//! excluding `reclaim::flush`, `reclaim::Completion::wait`, `private::flush_releases`,
+//! `private::lock_device_window`, `private::MeasuredWindow`, and allocation/init entry points at
+//! compile time. [`Background`] dereferences one-way to [`Reclaim`], so external background threads
+//! may call any teardown routine directly, while a deferred release can never call back up the wait
+//! hierarchy.
+//!
 //! The capability also states *when* the thread's driver calls enter the gate
 //! ([`Admission`]): at once, or in the slack of the online steps another thread of the process has
 //! in flight ([`crate::step_slack`]).
@@ -22,8 +33,10 @@
 //!
 //! ```compile_fail,E0451
 //! let background = platform::Background {
-//!     admission: platform::Admission::Immediate,
-//!     _thread: std::marker::PhantomData,
+//!     reclaim: platform::Reclaim {
+//!         admission: platform::Admission::Immediate,
+//!         _thread: std::marker::PhantomData,
+//!     },
 //! };
 //! ```
 //!
@@ -36,14 +49,43 @@
 //!     });
 //! });
 //! ```
+//!
+//! and a deferred release on `cuda-reclaim` cannot flush the reclaimer or acquire a device window:
+//!
+//! ```compile_fail,E0308
+//! platform::reclaim::defer(|reclaim| {
+//!     platform::reclaim::flush(reclaim)
+//! });
+//! ```
+//!
+//! ```compile_fail,E0308
+//! platform::reclaim::defer(|reclaim| {
+//!     let _window = platform::private::lock_device_window(reclaim, platform::DeviceId(0));
+//!     Ok(())
+//! });
+//! ```
+//!
+//! ```compile_fail,E0308
+//! platform::reclaim::defer(|reclaim| {
+//!     let _window = platform::private::MeasuredWindow::enter(
+//!         reclaim,
+//!         platform::DeviceId(0),
+//!         platform::private::StorageTag::Process,
+//!         0,
+//!     )?;
+//!     Ok(())
+//! });
+//! ```
 
 use std::io;
 use std::marker::PhantomData;
+use std::ops::Deref;
 use std::thread::{Builder, JoinHandle, Scope, ScopedJoinHandle};
 
 use crate::step_slack::StepSlack;
 
-/// When the driver calls of a thread that holds a [`Background`] enter the driver's gate.
+/// When the driver calls of a thread that holds a [`Background`] or [`Reclaim`] enter the driver's
+/// gate.
 #[derive(Clone, Debug)]
 pub enum Admission {
     /// At once: the thread runs while no other thread of the process launches online steps, or
@@ -54,24 +96,65 @@ pub enum Admission {
     Slack(StepSlack),
 }
 
-/// The capability of background work (module documentation).
+/// The capability of deferred release work on `cuda-reclaim` (module documentation).
+///
+/// Permits driver-syncing teardown calls (`driver_gate`, `GRAPH_DRIVER_LOCK`, `cuMemUnmap`,
+/// `cuMemRelease`, `cuGraphDestroy`, deferred communicator abort) without permitting any upward
+/// wait or lock acquisition (`reclaim::flush`, `reclaim::Completion::wait`,
+/// `private::flush_releases`, `private::lock_device_window`, `private::MeasuredWindow`).
+///
+/// Cannot be copied, cloned, constructed publicly, or sent to another thread. [`Background`]
+/// dereferences one-way to [`Reclaim`].
+#[derive(Debug)]
+pub struct Reclaim {
+    admission: Admission,
+    _thread: PhantomData<*const ()>,
+}
+
+impl Reclaim {
+    /// Creates a release-only capability for the calling thread.
+    pub(crate) fn new(admission: Admission) -> Self {
+        Self {
+            admission,
+            _thread: PhantomData,
+        }
+    }
+
+    /// The step slack this thread's driver calls wait for, when they yield to online steps.
+    pub(crate) fn slack(&self) -> Option<&StepSlack> {
+        match &self.admission {
+            Admission::Immediate => None,
+            Admission::Slack(slack) => Some(slack),
+        }
+    }
+}
+
+/// The capability of external background work (module documentation).
+///
+/// Strictly stronger than [`Reclaim`] (dereferences one-way to [`Reclaim`]): external background
+/// threads may additionally acquire `private::lock_device_window`, enter `MeasuredWindow`, flush
+/// `cuda-reclaim` / `private-accounting`, and spawn scoped background helpers.
 ///
 /// It cannot be copied, cloned or sent to another thread: it belongs to the thread [`spawn`]
 /// started and is lent down that thread's calls by reference.
 #[derive(Debug)]
 pub struct Background {
-    admission: Admission,
-    _thread: PhantomData<*const ()>,
+    reclaim: Reclaim,
+}
+
+impl Deref for Background {
+    type Target = Reclaim;
+
+    fn deref(&self) -> &Self::Target {
+        &self.reclaim
+    }
 }
 
 impl Background {
-    /// The capability of the calling thread, which must be one whose work holds a capability
-    /// already: [`spawn`] makes one for each thread it starts, and the release thread
-    /// ([`crate::reclaim`]) one for each release a release defers, which runs inside it.
+    /// The capability of an external background thread started by [`spawn`] or [`run`].
     pub(crate) fn new(admission: Admission) -> Self {
         Self {
-            admission,
-            _thread: PhantomData,
+            reclaim: Reclaim::new(admission),
         }
     }
 
@@ -92,7 +175,7 @@ impl Background {
         F: FnOnce(&Background) -> T + Send + 'scope,
         T: Send + 'scope,
     {
-        let admission = self.admission.clone();
+        let admission = self.reclaim.admission.clone();
         builder.spawn_scoped(scope, move || work(&Background::new(admission)))
     }
 
@@ -109,16 +192,8 @@ impl Background {
         F: FnOnce(&Background) -> T + Send + 'scope,
         T: Send + 'scope,
     {
-        let admission = self.admission.clone();
+        let admission = self.reclaim.admission.clone();
         scope.spawn(move || work(&Background::new(admission)))
-    }
-
-    /// The step slack this thread's driver calls wait for, when they yield to online steps.
-    pub(crate) fn slack(&self) -> Option<&StepSlack> {
-        match &self.admission {
-            Admission::Immediate => None,
-            Admission::Slack(slack) => Some(slack),
-        }
     }
 }
 
@@ -129,12 +204,18 @@ impl Background {
 ///
 /// # Panics
 ///
-/// When `work` panics: the panic resumes on the calling thread.
+/// When `work` panics (the panic resumes on the calling thread), or if called from `cuda-reclaim`
+/// or a per-device park lane (which would launder a full [`Background`] capability and risk
+/// deadlocking against `reclaim::flush` or `lock_device_window`).
 pub fn run<F, T>(admission: Admission, work: F) -> T
 where
     F: FnOnce(&Background) -> T + Send,
     T: Send,
 {
+    assert!(
+        !crate::reclaim::on_reclaimer() && !crate::reclaim::on_park_reclaimer(),
+        "platform::background::run cannot be called from cuda-reclaim or a park lane"
+    );
     std::thread::scope(|scope| {
         let worker = scope.spawn(move || work(&Background::new(admission)));
         worker

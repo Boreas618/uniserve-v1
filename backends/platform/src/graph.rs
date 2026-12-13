@@ -23,7 +23,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use crate::driver::{self, Handle};
 use crate::sys::cuda as sys;
 use crate::{
-    Background, DeviceGuard, DeviceId, Error, Function, PrimaryContext, Result, Stream, reclaim,
+    Background, DeviceGuard, DeviceId, Error, Function, PrimaryContext, Reclaim, Result, Stream,
+    reclaim,
 };
 
 /// Process-wide leaf serializer for heavy CUDA graph driver operations
@@ -52,13 +53,13 @@ struct GraphDriverOpGuard {
 }
 
 #[track_caller]
-fn enter_graph_driver_op(background: &Background, tag: &'static str) -> GraphDriverOpGuard {
+fn enter_graph_driver_op(reclaim: &Reclaim, tag: &'static str) -> GraphDriverOpGuard {
     // The wait for the slack of online steps comes before `GRAPH_DRIVER_LOCK`: a background
     // instantiation that waits for it keeps no other thread's graph call out meanwhile.
-    let site = crate::driver_gate::await_step_slack(background);
+    let site = crate::driver_gate::await_step_slack(reclaim);
     let (lock, rank) =
-        crate::driver_gate::enter_graph_driver(background, || crate::lock(&GRAPH_DRIVER_LOCK));
-    let gate = crate::driver_gate::enter_driver_op_admitted(background, tag, site);
+        crate::driver_gate::enter_graph_driver(reclaim, || crate::lock(&GRAPH_DRIVER_LOCK));
+    let gate = crate::driver_gate::enter_driver_op_admitted(reclaim, tag, site);
     GraphDriverOpGuard {
         _gate: gate,
         _lock: lock,

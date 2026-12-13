@@ -5,7 +5,7 @@ use std::sync::Arc;
 use super::dual::SegmentBacking;
 use super::physical::PhysicalAllocation;
 use super::range::VirtualRange;
-use crate::Background;
+use crate::Reclaim;
 use crate::context::DeviceState;
 use crate::driver::driver;
 use crate::{Result, reclaim};
@@ -155,7 +155,7 @@ fn release_handles_with(
 /// `driver_gate::enter_driver_op`, updates each handle's originating `DeviceState::created_bytes`,
 /// and drops private reservations strictly after physical HBM returns to the driver.
 fn release_handles_on_reclaimer(
-    background: &Background,
+    reclaim: &Reclaim,
     raw_handles: Vec<ReleaseHandle>,
     reservations: Vec<crate::private::PrivateReservation>,
 ) -> Result<()> {
@@ -165,7 +165,7 @@ fn release_handles_on_reclaimer(
     }
     let driver = driver()?;
     release_handles_with(raw_handles, reservations, |raw| {
-        let _gate = crate::driver_gate::enter_driver_op(background, "cuMemRelease");
+        let _gate = crate::driver_gate::enter_driver_op(reclaim, "cuMemRelease");
         // SAFETY: caller detached the sole remaining handle reference after all
         // virtual mappings were unmapped.
         driver.check(unsafe { driver.mem_release(raw) }, "cuMemRelease")

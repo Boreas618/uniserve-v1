@@ -5,10 +5,10 @@ use std::ffi::c_void;
 use std::sync::{Mutex, PoisonError};
 
 use super::handle::{OwnedAllocationHandle, Protection};
-use crate::Background;
 use crate::driver::{driver, in_context, reserve_addresses};
 use crate::regions::{Region, RegionAccess, region_access};
 use crate::sys::cuda as sys;
+use crate::{Background, Reclaim};
 use crate::{DeviceId, Error, PrimaryContext, Quiet, Result, reclaim};
 
 /// A reserved virtual address range, the segments mapped into it and the
@@ -401,7 +401,7 @@ impl VirtualRange {
     /// and its handles) as one teardown that releases them in that order; `None` when it holds
     /// nothing, or when the process discards its releases for exit. The range holds nothing
     /// afterwards.
-    fn take_teardown(&mut self) -> Option<impl FnOnce(&Background) -> Result<()> + Send + 'static> {
+    fn take_teardown(&mut self) -> Option<impl FnOnce(&Reclaim) -> Result<()> + Send + 'static> {
         let context = self.context.clone();
         let (address, reserved) = (self.address, self.reserved);
         let mapped = std::mem::take(&mut self.mapped);
@@ -439,7 +439,7 @@ impl VirtualRange {
             }
             return None;
         }
-        Some(move |background: &Background| {
+        Some(move |background: &Reclaim| {
             if reclaim::discarding() {
                 return Ok(());
             }
@@ -500,9 +500,9 @@ impl VirtualRange {
     /// # Errors
     ///
     /// The driver's first refusal; every step runs whatever an earlier one reported.
-    pub(crate) fn release(mut self, background: &Background) -> Result<()> {
+    pub(crate) fn release(mut self, reclaim: &Reclaim) -> Result<()> {
         match self.take_teardown() {
-            Some(teardown) => reclaim::relaxed(|| teardown(background)),
+            Some(teardown) => reclaim::relaxed(|| teardown(reclaim)),
             None => Ok(()),
         }
     }
