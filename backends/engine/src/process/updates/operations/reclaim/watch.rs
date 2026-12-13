@@ -568,22 +568,76 @@ impl ReclaimWatch {
                 let _ctx = copy_ctx.enter();
                 let buffers = Arc::clone(copy_head.device_buffers());
                 let runtime = copy_head.runtime().cloned();
-                run_local_copy_pipeline(
-                    local_copy_rx,
-                    move || runtime.clone(),
-                    &buffers,
-                    move |number, ok, fallback| {
-                        if let Err(error) = copy_head.local_copy_done(number, ok, fallback) {
-                            tracing::warn!(
-                                number,
-                                ok,
-                                fallback,
-                                %error,
-                                "reporting LocalCopyDone to Storage Server failed"
-                            );
-                        }
-                    },
-                );
+                // Pipeline `Request::LocalCopyDone` acknowledgments on a scoped thread so
+                // `head-local-copy-wait` never blocks draining finished `CopyTicket`s behind
+                // sequential Unix-socket round-trips during 64-request switch bursts.
+                let (ack_tx, ack_rx) = crossbeam_channel::unbounded::<(
+                    u64,
+                    bool,
+                    bool,
+                    crate::storage::client::PendingLocalCopyDone,
+                )>();
+                std::thread::scope(|scope| {
+                    let ack_ctx = copy_ctx.clone();
+                    let ack_spawn = std::thread::Builder::new()
+                        .name("head-local-copy-ack".into())
+                        .spawn_scoped(scope, move || {
+                            let _ctx = ack_ctx.enter();
+                            for (number, ok, fallback, pending) in ack_rx {
+                                if let Err(error) = pending.wait() {
+                                    tracing::warn!(
+                                        number,
+                                        ok,
+                                        fallback,
+                                        %error,
+                                        "reporting LocalCopyDone to Storage Server failed"
+                                    );
+                                }
+                            }
+                        });
+                    let ack_tx = ack_spawn.ok().map(|_| ack_tx);
+                    run_local_copy_pipeline(
+                        local_copy_rx,
+                        move || runtime.clone(),
+                        &buffers,
+                        move |number, ok, fallback| match copy_head
+                            .submit_local_copy_done(number, ok, fallback)
+                        {
+                            Ok(pending) => {
+                                if let Some(tx) = &ack_tx {
+                                    if let Err(send_err) = tx.send((number, ok, fallback, pending))
+                                        && let Err(error) = send_err.into_inner().3.wait()
+                                    {
+                                        tracing::warn!(
+                                            number,
+                                            ok,
+                                            fallback,
+                                            %error,
+                                            "reporting LocalCopyDone to Storage Server failed"
+                                        );
+                                    }
+                                } else if let Err(error) = pending.wait() {
+                                    tracing::warn!(
+                                        number,
+                                        ok,
+                                        fallback,
+                                        %error,
+                                        "reporting LocalCopyDone to Storage Server failed"
+                                    );
+                                }
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    number,
+                                    ok,
+                                    fallback,
+                                    %error,
+                                    "reporting LocalCopyDone to Storage Server failed"
+                                );
+                            }
+                        },
+                    );
+                });
             })
             .context("spawning head local-copy executor thread")?;
 
