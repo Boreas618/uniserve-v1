@@ -96,8 +96,13 @@ impl WalRowRef {
 
     /// Materializes a full [`ReplayRow`] on demand from the referenced WAL token range.
     fn materialize(&self) -> ReplayRow {
+        self.materialize_with_followup(self.followup_len())
+    }
+
+    /// Materializes a full [`ReplayRow`] using a pre-snapshotted `followup_len` so concurrent WAL
+    /// growth cannot push a materialized row past an already-checked token budget.
+    fn materialize_with_followup(&self, followup_len: usize) -> ReplayRow {
         let step_end = self.step_start.saturating_add(self.step_len);
-        let followup_len = self.followup_len();
 
         let mut prefix_tokens = Vec::with_capacity(self.prefix_len);
         if self.prefix_len > 0 {
@@ -128,30 +133,110 @@ impl WalRowRef {
         }
     }
 
-    /// Materializes only a contiguous position-0 prefix window of at most `budget` tokens without
-    /// copying the full context.
+    /// Materializes a contiguous trailing real token window of at most `budget` tokens without
+    /// copying the full context, matching `sanitizer::replay::trim_row_to_cap`: preserves
+    /// `self.kind`, the captured step and real follow-up tokens (for `Decode`), and the prompt's
+    /// trailing question / chat turn boundary (for `Prefill`) rather than severing long prompts
+    /// mid-prefix.
     fn materialize_window(&self, budget: usize) -> Option<ReplayRow> {
-        let total = self.total_tokens();
+        // Snapshot `followup_len` once so concurrent WAL appends cannot shift slice lengths.
+        let followup_len = self.followup_len();
+        let total = self
+            .prefix_len
+            .saturating_add(self.step_len)
+            .saturating_add(followup_len);
         if budget == 0 || total == 0 {
             return None;
         }
         if total <= budget {
-            return Some(self.materialize());
+            return Some(self.materialize_with_followup(followup_len));
         }
         if self.has_multimodal {
             return None;
         }
 
-        // Copy only `budget` contiguous tokens from position 0 rather than the full context.
-        let mut window = Vec::with_capacity(budget);
-        self.source.copy_range(0, budget, &mut window);
-        split_window_row(
-            self.request_id,
-            self.seed,
-            self.kind,
-            self.has_multimodal,
-            window,
-        )
+        let step_end = self.step_start.saturating_add(self.step_len);
+        let (prefix_tokens, step_tokens, followup_tokens) = match self.kind {
+            ReplayKind::Decode => {
+                let tail_non_prefix = self.step_len.saturating_add(followup_len);
+                if tail_non_prefix <= budget {
+                    let keep_prefix = budget - tail_non_prefix;
+                    let prefix_start = self.prefix_len.saturating_sub(keep_prefix);
+                    let mut prefix = Vec::with_capacity(keep_prefix);
+                    if keep_prefix > 0 {
+                        self.source
+                            .copy_range(prefix_start, keep_prefix, &mut prefix);
+                    }
+                    let mut step = Vec::with_capacity(self.step_len);
+                    if self.step_len > 0 {
+                        self.source
+                            .copy_range(self.step_start, self.step_len, &mut step);
+                    }
+                    let mut followup = Vec::with_capacity(followup_len);
+                    if followup_len > 0 {
+                        self.source
+                            .copy_range(step_end, followup_len, &mut followup);
+                    }
+                    (prefix, step, followup)
+                } else if self.step_len <= budget {
+                    let keep_followup = budget - self.step_len;
+                    let mut step = Vec::with_capacity(self.step_len);
+                    if self.step_len > 0 {
+                        self.source
+                            .copy_range(self.step_start, self.step_len, &mut step);
+                    }
+                    let mut followup = Vec::with_capacity(keep_followup);
+                    if keep_followup > 0 {
+                        self.source
+                            .copy_range(step_end, keep_followup, &mut followup);
+                    }
+                    (Vec::new(), step, followup)
+                } else {
+                    let step_start = step_end.saturating_sub(budget);
+                    let mut step = Vec::with_capacity(budget);
+                    self.source.copy_range(step_start, budget, &mut step);
+                    (Vec::new(), step, Vec::new())
+                }
+            }
+            ReplayKind::Prefill => {
+                let captured_total = self.prefix_len.saturating_add(self.step_len);
+                let keep_followup = followup_len.min(budget.saturating_sub(1));
+                let keep_captured = (budget - keep_followup).min(captured_total);
+                let keep_start = captured_total.saturating_sub(keep_captured);
+                let mut step = Vec::with_capacity(keep_captured);
+                if keep_start < self.prefix_len {
+                    let from_prefix = self.prefix_len - keep_start;
+                    self.source.copy_range(keep_start, from_prefix, &mut step);
+                    if self.step_len > 0 {
+                        self.source
+                            .copy_range(self.step_start, self.step_len, &mut step);
+                    }
+                } else if keep_captured > 0 {
+                    let step_off = keep_start - self.prefix_len;
+                    self.source.copy_range(
+                        self.step_start.saturating_add(step_off),
+                        keep_captured,
+                        &mut step,
+                    );
+                }
+                let mut followup = Vec::with_capacity(keep_followup);
+                if keep_followup > 0 {
+                    self.source
+                        .copy_range(step_end, keep_followup, &mut followup);
+                }
+                (Vec::new(), step, followup)
+            }
+        };
+
+        Some(ReplayRow {
+            request_id: self.request_id,
+            prefix_tokens,
+            step_tokens,
+            followup_tokens,
+            seed: self.seed,
+            kind: self.kind,
+            has_multimodal: self.has_multimodal,
+        })
     }
 }
 
@@ -1272,82 +1357,87 @@ impl ReplayBuffer {
     }
 }
 
-/// Splits a contiguous position-0 prefix `window` into `(prefix, step, followup)` while preserving
-/// up to [`MAX_FOLLOWUP_TOKENS`] contiguous real follow-up decode tokens whenever at least two
-/// captured tokens precede them.
-fn split_window_row(
-    request_id: u64,
-    seed: Option<u64>,
-    kind: ReplayKind,
-    has_multimodal: bool,
-    window: Vec<u32>,
-) -> Option<ReplayRow> {
-    let len = window.len();
-    if len == 0 {
-        return None;
-    }
-
-    let followup_len = if len >= MAX_FOLLOWUP_TOKENS + 2 {
-        MAX_FOLLOWUP_TOKENS
-    } else if len >= 3 {
-        len - 2
-    } else {
-        0
-    };
-    let captured_end = len - followup_len;
-    let (prefix_tokens, step_tokens, followup_tokens) = match kind {
-        ReplayKind::Decode if captured_end >= 2 => (
-            window[..captured_end - 1].to_vec(),
-            window[captured_end - 1..captured_end].to_vec(),
-            window[captured_end..].to_vec(),
-        ),
-        ReplayKind::Decode | ReplayKind::Prefill => (
-            Vec::new(),
-            window[..captured_end].to_vec(),
-            window[captured_end..].to_vec(),
-        ),
-    };
-
-    Some(ReplayRow {
-        request_id,
-        prefix_tokens,
-        step_tokens,
-        followup_tokens,
-        seed,
-        kind,
-        has_multimodal,
-    })
-}
-
-/// Extracts a contiguous position-0 real prefix window of at most `budget` tokens from `row`,
-/// preserving causal token order, `row.kind`, and up to [`MAX_FOLLOWUP_TOKENS`] real follow-up
-/// tokens. Never slices multimodal rows (whose placeholder token spans cannot be split safely).
+/// Extracts a contiguous trailing real token window of at most `budget` tokens from `row`,
+/// unified with `sanitizer::replay::trim_row_to_cap`: preserves `row.kind`, exact `step_tokens`
+/// and real `followup_tokens` (for `Decode`), and the prompt's trailing question / chat turn
+/// boundary plus real `followup_tokens` (for `Prefill`) without severing long prompts mid-prefix
+/// or converting prompt tokens into synthetic follow-ups. Never slices multimodal rows (whose
+/// placeholder token spans cannot be split safely).
 fn window_row(row: &ReplayRow, budget: usize) -> Option<ReplayRow> {
-    if budget == 0 || row.total_tokens() == 0 {
+    let total = row.total_tokens();
+    if budget == 0 || total == 0 {
         return None;
     }
-    if row.total_tokens() <= budget {
+    if total <= budget {
         return Some(row.clone());
     }
     if row.has_multimodal {
         return None;
     }
 
-    let window: Vec<u32> = row
-        .prefix_tokens
-        .iter()
-        .chain(&row.step_tokens)
-        .chain(&row.followup_tokens)
-        .take(budget)
-        .copied()
-        .collect();
-    split_window_row(
-        row.request_id,
-        row.seed,
-        row.kind,
-        row.has_multimodal,
-        window,
-    )
+    let (prefix_tokens, step_tokens, followup_tokens) = match row.kind {
+        ReplayKind::Decode => {
+            let tail_non_prefix = row
+                .step_tokens
+                .len()
+                .saturating_add(row.followup_tokens.len());
+            if tail_non_prefix <= budget {
+                let keep_prefix = budget - tail_non_prefix;
+                let prefix_start = row.prefix_tokens.len().saturating_sub(keep_prefix);
+                (
+                    row.prefix_tokens[prefix_start..].to_vec(),
+                    row.step_tokens.clone(),
+                    row.followup_tokens.clone(),
+                )
+            } else if row.step_tokens.len() <= budget {
+                let keep_followup = budget - row.step_tokens.len();
+                (
+                    Vec::new(),
+                    row.step_tokens.clone(),
+                    row.followup_tokens[..keep_followup].to_vec(),
+                )
+            } else {
+                let step_start = row.step_tokens.len().saturating_sub(budget);
+                (
+                    Vec::new(),
+                    row.step_tokens[step_start..].to_vec(),
+                    Vec::new(),
+                )
+            }
+        }
+        ReplayKind::Prefill => {
+            let captured_total = row
+                .prefix_tokens
+                .len()
+                .saturating_add(row.step_tokens.len());
+            let keep_followup = row.followup_tokens.len().min(budget.saturating_sub(1));
+            let keep_captured = (budget - keep_followup).min(captured_total);
+            let keep_start = captured_total.saturating_sub(keep_captured);
+            let mut tail = Vec::with_capacity(keep_captured);
+            if keep_start < row.prefix_tokens.len() {
+                tail.extend_from_slice(&row.prefix_tokens[keep_start..]);
+                tail.extend_from_slice(&row.step_tokens);
+            } else if keep_captured > 0 {
+                let step_start = keep_start - row.prefix_tokens.len();
+                tail.extend_from_slice(&row.step_tokens[step_start..]);
+            }
+            (
+                Vec::new(),
+                tail,
+                row.followup_tokens[..keep_followup].to_vec(),
+            )
+        }
+    };
+
+    Some(ReplayRow {
+        request_id: row.request_id,
+        prefix_tokens,
+        step_tokens,
+        followup_tokens,
+        seed: row.seed,
+        kind: row.kind,
+        has_multimodal: row.has_multimodal,
+    })
 }
 
 /// Derives the per-row token budget when windowing `target_rows` rows inside `filter`: splits
@@ -1742,9 +1832,17 @@ mod tests {
             assert_eq!(snap_row.request_id, idx as u64);
             assert_eq!(snap_row.kind, ReplayKind::Decode);
             assert_eq!(snap_row.total_tokens(), expected_quad_budget);
-            assert_eq!(snap_row.step_tokens.len(), 1);
-            assert_eq!(snap_row.followup_tokens.len(), MAX_FOLLOWUP_TOKENS);
-            // Reconstructed tokens must match the exact position-0 real prefix verbatim.
+            assert_eq!(snap_row.step_tokens, decode_rows[idx].step_tokens);
+            assert_eq!(snap_row.followup_tokens, decode_rows[idx].followup_tokens);
+            // Reconstructed tokens must match the exact trailing real suffix verbatim (preserving
+            // the captured decode step and trailing chat/generation boundary).
+            let full: Vec<u32> = decode_rows[idx]
+                .prefix_tokens
+                .iter()
+                .chain(&decode_rows[idx].step_tokens)
+                .chain(&decode_rows[idx].followup_tokens)
+                .copied()
+                .collect();
             let joined: Vec<u32> = snap_row
                 .prefix_tokens
                 .iter()
@@ -1752,17 +1850,17 @@ mod tests {
                 .chain(&snap_row.followup_tokens)
                 .copied()
                 .collect();
-            assert_eq!(
-                joined,
-                decode_rows[idx].prefix_tokens[..expected_quad_budget]
-            );
+            assert_eq!(joined, full[full.len() - expected_quad_budget..]);
         }
 
-        // Also verify single-request 128K prefill windowing preserves Prefill kind + D=4 follow-up.
+        // Also verify single-request 128K prefill windowing preserves Prefill kind, trailing chat
+        // boundary, and real observed D=4 follow-up tokens verbatim.
         let expected_single_budget = windowed_row_budget(&filter, 1);
         let prefill_buf = ReplayBuffer::default();
         let prompt: Vec<u32> = (10..131_082_u32).collect();
-        prefill_buf.record_request_step(row(99, &[], &prompt, ReplayKind::Prefill));
+        let mut prefill_row = row(99, &[], &prompt, ReplayKind::Prefill);
+        prefill_row.followup_tokens = vec![200_001, 200_002, 200_003, 200_004];
+        prefill_buf.record_request_step(prefill_row.clone());
         let prefill_batches = prefill_buf.snapshot(&filter);
         assert_eq!(prefill_batches.len(), 1);
         let prow = &prefill_batches[0].rows[0];
@@ -1772,14 +1870,11 @@ mod tests {
             prow.step_tokens.len(),
             expected_single_budget - MAX_FOLLOWUP_TOKENS
         );
-        assert_eq!(prow.followup_tokens.len(), MAX_FOLLOWUP_TOKENS);
-        let joined: Vec<u32> = prow
-            .step_tokens
-            .iter()
-            .chain(&prow.followup_tokens)
-            .copied()
-            .collect();
-        assert_eq!(joined, prompt[..expected_single_budget]);
+        assert_eq!(prow.followup_tokens, prefill_row.followup_tokens);
+        assert_eq!(
+            prow.step_tokens,
+            prompt[prompt.len() - (expected_single_budget - MAX_FOLLOWUP_TOKENS)..]
+        );
     }
 
     #[test]
@@ -1897,7 +1992,15 @@ mod tests {
             assert_eq!(snap_row.request_id, idx as u64);
             assert_eq!(snap_row.kind, ReplayKind::Decode);
             assert_eq!(snap_row.total_tokens(), expected_quad_budget);
-            assert_eq!(snap_row.followup_tokens.len(), MAX_FOLLOWUP_TOKENS);
+            assert_eq!(snap_row.step_tokens, decode_rows[idx].step_tokens);
+            assert_eq!(snap_row.followup_tokens, decode_rows[idx].followup_tokens);
+            let full: Vec<u32> = decode_rows[idx]
+                .prefix_tokens
+                .iter()
+                .chain(&decode_rows[idx].step_tokens)
+                .chain(&decode_rows[idx].followup_tokens)
+                .copied()
+                .collect();
             let joined: Vec<u32> = snap_row
                 .prefix_tokens
                 .iter()
@@ -1905,10 +2008,7 @@ mod tests {
                 .chain(&snap_row.followup_tokens)
                 .copied()
                 .collect();
-            assert_eq!(
-                joined,
-                decode_rows[idx].prefix_tokens[..expected_quad_budget]
-            );
+            assert_eq!(joined, full[full.len() - expected_quad_budget..]);
         }
 
         // A newer isolated 1-row tail batch (e.g. end of a wave) must not crowd out the 4-row
@@ -2057,7 +2157,8 @@ mod tests {
             buf.used_bytes()
         );
 
-        // Windowed snapshot copies ONLY the requested `max_total_tokens` prefix window, not 32K.
+        // Windowed snapshot copies ONLY the requested `max_total_tokens` trailing window, not 32K,
+        // preserving the captured decode step and its real D=4 follow-up tokens verbatim.
         let windowed = buf.snapshot(&ReplayFilter {
             max_total_tokens: 128,
             max_row_tokens: Some(prompt_len + gen_len),
@@ -2067,8 +2168,12 @@ mod tests {
         assert_eq!(windowed.len(), 1);
         assert_eq!(windowed[0].rows[0].total_tokens(), 128);
         assert_eq!(
-            windowed[0].rows[0].followup_tokens.len(),
-            MAX_FOLLOWUP_TOKENS
+            windowed[0].rows[0].step_tokens,
+            vec![tokens[prompt_len + 19]]
+        );
+        assert_eq!(
+            windowed[0].rows[0].followup_tokens,
+            tokens[prompt_len + 20..prompt_len + 24]
         );
         assert!(
             source.tokens_copied.load(Ordering::Relaxed) <= 21 * 128,
@@ -2082,7 +2187,8 @@ mod tests {
             .chain(&windowed[0].rows[0].followup_tokens)
             .copied()
             .collect();
-        assert_eq!(joined, tokens[..128]);
+        let expected_end = prompt_len + 24;
+        assert_eq!(joined, tokens[expected_end - 128..expected_end]);
 
         // Full verbatim snapshot materializes exact prefix, step, and D=4 real follow-up tokens.
         let verbatim = buf.snapshot(&ReplayFilter {
@@ -2590,5 +2696,99 @@ mod tests {
             "duplicate growing probes must collapse rather than panic or flood: got {} rows",
             batches[0].rows.len()
         );
+    }
+
+    #[test]
+    fn wal_row_ref_and_owned_window_agree_on_trailing_chat_boundary_and_followups() {
+        struct SliceSource(Vec<u32>);
+        impl TokenRangeSource for SliceSource {
+            fn total_len(&self) -> usize {
+                self.0.len()
+            }
+            fn copy_range(&self, start: usize, len: usize, out: &mut Vec<u32>) {
+                let end = start.saturating_add(len).min(self.0.len());
+                let start = start.min(end);
+                out.extend_from_slice(&self.0[start..end]);
+            }
+        }
+
+        // Long chat prompt with shared leading system prefix (0..1000) and distinct trailing
+        // question + `<|im_end|><|im_start|>assistant` boundary (1000..1024), followed by 4 real
+        // generated tokens (9000..9004).
+        let mut prefill_log: Vec<u32> = (0..1024_u32).collect();
+        prefill_log.extend_from_slice(&[9000, 9001, 9002, 9003]);
+        let prefill_ref = WalRowRef {
+            request_id: 7,
+            source: Arc::new(SliceSource(prefill_log.clone())),
+            prefix_len: 0,
+            step_start: 0,
+            step_len: 1024,
+            seed: Some(42),
+            kind: ReplayKind::Prefill,
+            has_multimodal: false,
+        };
+        let prefill_owned = prefill_ref.materialize();
+        for budget in [128, 64, 5, 3, 1] {
+            let from_ref = prefill_ref.materialize_window(budget).unwrap();
+            let from_owned = window_row(&prefill_owned, budget).unwrap();
+            assert_eq!(
+                from_ref, from_owned,
+                "Prefill WAL and owned tail window must match for budget={budget}"
+            );
+            assert_eq!(from_ref.total_tokens(), budget);
+            assert!(from_ref.prefix_tokens.is_empty());
+            let expected_followup = MAX_FOLLOWUP_TOKENS.min(budget - 1);
+            let expected_step = budget - expected_followup;
+            assert_eq!(
+                from_ref.followup_tokens,
+                &prefill_log[1024..1024 + expected_followup]
+            );
+            assert_eq!(
+                from_ref.step_tokens,
+                &prefill_log[1024 - expected_step..1024],
+                "tail window must preserve the prompt's trailing boundary for budget={budget}"
+            );
+        }
+
+        // Long decode row with 1023 prefix tokens, 1 captured decode token (7777), and 3 real
+        // follow-up tokens (8001..8004).
+        let mut decode_log: Vec<u32> = (100..1123_u32).collect();
+        decode_log.push(7777);
+        decode_log.extend_from_slice(&[8001, 8002, 8003]);
+        let decode_ref = WalRowRef {
+            request_id: 8,
+            source: Arc::new(SliceSource(decode_log.clone())),
+            prefix_len: 1023,
+            step_start: 1023,
+            step_len: 1,
+            seed: Some(99),
+            kind: ReplayKind::Decode,
+            has_multimodal: false,
+        };
+        let decode_owned = decode_ref.materialize();
+        for budget in [128, 10, 4, 2, 1] {
+            let from_ref = decode_ref.materialize_window(budget).unwrap();
+            let from_owned = window_row(&decode_owned, budget).unwrap();
+            assert_eq!(
+                from_ref, from_owned,
+                "Decode WAL and owned tail window must match for budget={budget}"
+            );
+            assert_eq!(from_ref.total_tokens(), budget);
+            assert_eq!(from_ref.step_tokens, vec![7777]);
+            if budget >= 4 {
+                let keep_prefix = budget - 4;
+                assert_eq!(
+                    from_ref.prefix_tokens,
+                    &decode_log[1023 - keep_prefix..1023]
+                );
+                assert_eq!(from_ref.followup_tokens, vec![8001, 8002, 8003]);
+            } else {
+                assert!(from_ref.prefix_tokens.is_empty());
+                assert_eq!(
+                    from_ref.followup_tokens,
+                    &decode_log[1024..1024 + budget - 1]
+                );
+            }
+        }
     }
 }

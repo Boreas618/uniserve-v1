@@ -2049,6 +2049,7 @@ fn publish_calibration_never_emits_zero_baseline_and_reuses_existing_calibrated_
             poison_tampered_bytes: 0,
             poison_tampering: None,
             worst_step: None,
+            ..GateMetrics::default()
         }
     };
 
@@ -2970,7 +2971,7 @@ fn a_reference_of_other_replay_steps_is_compared_by_the_place_each_row_predicts(
             for &slot in &slots {
                 // The unscored prefix chunks predict nothing the comparison reads.
                 if !step.scored {
-                    places.push(RowPlace {
+                    places.push(super::replay::RowPlace {
                         slot,
                         position: 0,
                         context: 0,
@@ -5742,4 +5743,189 @@ fn forced_cross_epoch_calibration_measures_target_noise_on_predecessor_trajector
             "drafts={drafts}: matched-sample forced calibration must admit under alpha = 2.0"
         );
     }
+}
+
+#[test]
+fn gate_metrics_records_top3_distinct_worst_rows_and_percentiles_with_speculative_acceptance() {
+    let batch = ReplayBatch {
+        seq: 11,
+        rows: vec![
+            ReplayRow {
+                request_id: 1,
+                prefix_tokens: Vec::new(),
+                step_tokens: vec![1, 2, 3, 4],
+                followup_tokens: Vec::new(),
+                seed: Some(1),
+                kind: ReplayKind::Prefill,
+                has_multimodal: false,
+            },
+            ReplayRow {
+                request_id: 2,
+                prefix_tokens: Vec::new(),
+                step_tokens: vec![5, 6, 7, 8],
+                followup_tokens: Vec::new(),
+                seed: Some(2),
+                kind: ReplayKind::Prefill,
+                has_multimodal: false,
+            },
+        ],
+    };
+    let mut shape = test_shape(8);
+    shape.drafts = 3;
+    let plan = CalibratedPlan::build(&batch, &shape, 16).expect("speculative plan");
+
+    // Build identical reference and candidate speculative outputs with `stride = 4`:
+    // - Prefill commits length 4 on both slots.
+    // - `followup decode 1`: slot 1 accepts only 1 token (`lengths = 5`, so `t_in_stride = 1..3`
+    //   are rejected drafts) while slot 2 accepts all 4 tokens (`lengths = 8`).
+    // - Inject 3 distinct divergences on `followup decode 1`:
+    //   1. slot 1, `t_in_stride = 2` (rejected draft, `t >= accepted_len = 1`): huge JS (> 0.30)
+    //   2. slot 2, `t_in_stride = 1` (accepted draft, `t < accepted_len = 4`): medium JS
+    //   3. slot 1, `t_in_stride = 0` (committed root, `t < accepted_len = 1`): small JS
+    //   Every other row has exact 0.0 JS so p50 == 0.0 while worst_rows captures all 3 distinct
+    //   rows even after merging across 2 identical TP ranks.
+    let vocab = 8_usize;
+    let base_logits = [4.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let make_suite = |perturb: bool| -> SuiteOutputs {
+        let mut steps = Vec::with_capacity(plan.full.steps.len());
+        let mut prev_len = [0_u32; 2];
+        let mut decode_idx = 0_usize;
+        for step in &plan.full.steps {
+            let bucket = &plan.full.buckets[step.bucket];
+            let active = step.active_logits_rows(bucket);
+            if !step.scored {
+                steps.push(StepOutputs::default());
+                continue;
+            }
+            let mut logits = Vec::with_capacity(active * vocab);
+            let mut places = Vec::with_capacity(active);
+            let mut inputs = Vec::with_capacity(active);
+            let mut chosen = Vec::with_capacity(active);
+            let row_inputs = step.logits_inputs(bucket);
+            for (row_idx, &(slot, token)) in row_inputs.iter().enumerate() {
+                let mut row_logits = base_logits;
+                if perturb && bucket.is_decode() && decode_idx == 0 {
+                    // Row layout for 2 slots x stride 4: slot 1 -> rows 0..4, slot 2 -> rows 4..8.
+                    match row_idx {
+                        2 => {
+                            // slot 1, t_in_stride = 2 (rejected draft): strong argmax flip.
+                            row_logits[0] = 0.0;
+                            row_logits[1] = 4.0;
+                        }
+                        5 => {
+                            // slot 2, t_in_stride = 1 (accepted draft): moderate shift.
+                            row_logits[0] = 2.0;
+                            row_logits[1] = 2.5;
+                        }
+                        0 => {
+                            // slot 1, t_in_stride = 0 (committed root): mild shift.
+                            row_logits[0] = 3.2;
+                            row_logits[1] = 1.0;
+                        }
+                        3 => {
+                            // slot 1, t_in_stride = 3: 4th smaller shift (>5% of rows so p95 > 0,
+                            // while `worst_rows` truncates strictly to the top 3).
+                            row_logits[0] = 3.7;
+                            row_logits[1] = 0.5;
+                        }
+                        _ => {}
+                    }
+                }
+                logits.extend_from_slice(&row_logits);
+                let pos = step.columns.rows.positions[token] as u32 + 1;
+                places.push(super::replay::RowPlace {
+                    slot,
+                    position: pos,
+                    context: u64::from(slot) * 1000 + u64::from(pos),
+                });
+                inputs.push(token as u32);
+                let argmax = row_logits
+                    .iter()
+                    .enumerate()
+                    .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                    .map_or(0, |(idx, _)| idx as u32);
+                chosen.push(argmax);
+            }
+            let lengths = if !bucket.is_decode() {
+                prev_len = [4, 4];
+                vec![4, 4]
+            } else {
+                let delta = if decode_idx == 0 { [1, 4] } else { [4, 4] };
+                prev_len[0] += delta[0];
+                prev_len[1] += delta[1];
+                decode_idx += 1;
+                vec![prev_len[0], prev_len[1]]
+            };
+            steps.push(StepOutputs {
+                rows: active,
+                chosen,
+                logits,
+                futures: vec![vec![0; 4]; 2],
+                lengths,
+                scored: true,
+                places,
+                inputs,
+            });
+        }
+        SuiteOutputs { steps }
+    };
+
+    let reference = make_suite(false);
+    let candidate = make_suite(true);
+
+    // Evaluate across 2 TP ranks and merge across 2 hosts to verify per-row deduplication keeps 3
+    // distinct `(slot, pos, t_in_stride)` rows rather than repeating the #1 row across ranks.
+    let mut host0 = GateTally::of_refs(
+        &plan.full,
+        &[Some(&reference), Some(&reference)],
+        &[Some(&candidate), Some(&candidate)],
+    );
+    let host1 = GateTally::of_refs(
+        &plan.full,
+        &[Some(&reference), Some(&reference)],
+        &[Some(&candidate), Some(&candidate)],
+    );
+    host0.merge(host1);
+
+    let metrics = host0.into_metrics(CalibrationBaseline::default(), 2.0);
+    assert_eq!(metrics.worst_rows.len(), 3);
+    assert_eq!(metrics.js_p50, 0.0, "bulk rows are exact zero");
+    assert!(
+        metrics.js_p95 > 0.0 && metrics.js_p95 < metrics.d_max,
+        "p95={} must sit strictly below single-row spike d_max={}",
+        metrics.js_p95,
+        metrics.d_max
+    );
+
+    // #1: slot 1, t_in_stride = 2, accepted_len = Some(1) -> rejected draft (`t >= accepted_len`).
+    let r0 = &metrics.worst_rows[0];
+    assert_eq!(
+        (r0.slot, r0.pos, r0.t_in_stride, r0.accepted_len),
+        (1, 7, 2, Some(1))
+    );
+    assert!(r0.flipped);
+    assert!((r0.js - metrics.d_max).abs() < 1e-12);
+
+    // #2: slot 2, t_in_stride = 1, accepted_len = Some(4) -> committed/accepted draft.
+    let r1 = &metrics.worst_rows[1];
+    assert_eq!(
+        (r1.slot, r1.pos, r1.t_in_stride, r1.accepted_len),
+        (2, 6, 1, Some(4))
+    );
+    assert!(r1.flipped);
+    assert!(r0.js > r1.js && r1.js > 0.0);
+
+    // #3: slot 1, t_in_stride = 0, accepted_len = Some(1) -> committed root token.
+    let r2 = &metrics.worst_rows[2];
+    assert_eq!(
+        (r2.slot, r2.pos, r2.t_in_stride, r2.accepted_len),
+        (1, 5, 0, Some(1))
+    );
+    assert!(!r2.flipped);
+    assert!(r1.js > r2.js && r2.js > 0.0);
+
+    let formatted = metrics.format_worst_rows();
+    assert!(formatted.contains("slot=1 pos=7 t_in_stride=2 accepted_len=1"));
+    assert!(formatted.contains("slot=2 pos=6 t_in_stride=1 accepted_len=4"));
+    assert!(formatted.contains("slot=1 pos=5 t_in_stride=0 accepted_len=1"));
 }
