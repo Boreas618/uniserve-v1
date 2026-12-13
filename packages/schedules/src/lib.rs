@@ -36,6 +36,7 @@ pub mod reclaim;
 mod roles;
 pub mod shortest_first;
 pub mod speculation;
+pub mod survival;
 
 pub use arrival::Arrival;
 pub use cache_aware::CacheAware;

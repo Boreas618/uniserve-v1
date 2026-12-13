@@ -43,7 +43,9 @@ use hlse::controller::Controller;
 use hlse::options::Options;
 use hlse::register;
 use hlse::stats::stats;
-use hlse::time::{Duration, secs};
+use hlse::time::Duration;
+
+use crate::MIN_OBSERVATION_BUCKET;
 
 /// The series of the deployment's running requests.
 pub const RUNNING: &str = "hlse_scheduler_running_requests";
@@ -109,19 +111,19 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// The controller of `bounds`, sampling at `bounds.window` (at least one second), with nothing
-    /// measured.
+    /// The controller of `bounds`, sampling at `bounds.window` (at least one observation bucket),
+    /// with nothing measured.
     pub fn new(bounds: Bounds) -> Self {
-        let period = bounds.window.max(secs(1));
+        let period = bounds.window.max(MIN_OBSERVATION_BUCKET);
         Self::with_period(bounds, period)
     }
 
-    /// The controller of `bounds`, sampling every `period` (at least one second), with nothing
-    /// measured.
+    /// The controller of `bounds`, sampling every `period` (at least one observation bucket), with
+    /// nothing measured.
     pub fn with_period(bounds: Bounds, period: Duration) -> Self {
         Self {
             bounds,
-            period: period.max(secs(1)),
+            period: period.max(MIN_OBSERVATION_BUCKET),
             records: BTreeMap::new(),
             tried: BTreeSet::new(),
             serving: None,
@@ -351,7 +353,7 @@ pub fn register(bounds: Bounds) {
 mod tests {
     use hlse::Checkpointable;
     use hlse::controller::{Event, Trial, TrialPhase};
-    use hlse::time::Instant;
+    use hlse::time::{Instant, secs};
     use hlse_testing::Base;
 
     use super::*;

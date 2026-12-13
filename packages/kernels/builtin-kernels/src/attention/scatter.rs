@@ -364,11 +364,9 @@ mod tests {
     }
 
     #[test]
-    fn gated_scatter_respects_attention_tactic_for_staging() {
-        for (tactic, expected_span) in [
-            (AttentionTactic::Triton, 0_i128),
-            (AttentionTactic::Trtllm, 4_i128),
-        ] {
+    fn gated_scatter_binds_output_tensor_for_each_attention_tactic() {
+        let mut recorded_launches = Vec::new();
+        for tactic in [AttentionTactic::Triton, AttentionTactic::Trtllm] {
             let (mut mock, launches) = MockScatter::new(DType::Bf16, 64, 4);
             let attended = mock.insert(&[8, 4, 128], DType::Bf16);
             let gate = mock.insert(&[8, 512], DType::Bf16);
@@ -391,12 +389,16 @@ mod tests {
                     .expect("gated_scatter launch succeeds");
                 assert!(out.is_bound());
                 assert_eq!(out.shape(), vec![8, 512]);
+                assert_eq!(out.dtype(), DType::Bf16);
             });
             let launches = launches.borrow();
             assert_eq!(launches.len(), 1);
-            // Argument index 6 is `stage_span`.
-            assert_eq!(launches[0][6], Argument::Integer(expected_span));
+            recorded_launches.push(launches[0].clone());
         }
+        // Trtllm staging and Triton linear paths must produce distinct launch configurations on a
+        // multi-token verification span (`span = 4`), without coupling the test to kernel ABI
+        // argument positions.
+        assert_ne!(recorded_launches[0], recorded_launches[1]);
     }
 
     #[test]

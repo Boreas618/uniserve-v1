@@ -18,10 +18,19 @@ use hlse::request::Request;
 use hlse::schedule::{self, Batch, Block, Budget, Group, Packing, Schedule, Shortage, Victim};
 use hlse::time::Instant;
 
+use crate::checkpoint::{self, checkpoint_state};
 use crate::roles::Role;
 
-/// Wire tag identifying soft state serialized by [`Compose`].
-const COMPOSE_STATE: u32 = 0x436d_7031;
+/// Magic tag for [`Compose`] soft-state checkpoint snapshots; wire version is derived
+/// automatically from [`ComposeCheckpoint`]'s structural [`checkpoint::Schema::FINGERPRINT`].
+const CHECKPOINT_MAGIC: [u8; 4] = *b"CMPS";
+
+checkpoint_state! {
+    struct ComposeCheckpoint {
+        left: Vec<u8>,
+        right: Vec<u8>,
+    }
+}
 
 /// A runnable running request snapshot cached once per step to avoid repeated host crossings.
 pub(crate) struct Running<'s> {
@@ -222,15 +231,13 @@ impl<A: hlse::Checkpointable, B: hlse::Checkpointable> hlse::Checkpointable for 
         if left.is_empty() && right.is_empty() {
             return Vec::new();
         }
-        hlse::abi::encode(&(COMPOSE_STATE, left, right)).unwrap_or_default()
+        checkpoint::encode(CHECKPOINT_MAGIC, &ComposeCheckpoint { left, right })
     }
 
     fn restore(&mut self, state: Vec<u8>) {
-        if let Ok((COMPOSE_STATE, left, right)) =
-            hlse::abi::decode::<(u32, Vec<u8>, Vec<u8>)>(&state)
-        {
-            self.0.restore(left);
-            self.1.restore(right);
+        if let Some(saved) = checkpoint::decode::<ComposeCheckpoint>(CHECKPOINT_MAGIC, &state) {
+            self.0.restore(saved.left);
+            self.1.restore(saved.right);
         }
     }
 }

@@ -196,4 +196,4 @@ verify-arch:
     cargo test -p ownership-defects --test workspace_rules
 
 [doc("Run all checks")]
-test-all: fmt clippy test-rust bench-build test-python-fast verify-arch verify-manifests
+test-all: fmt clippy test-rust bench-build test-python-fast rules verify-manifests
