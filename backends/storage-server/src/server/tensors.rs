@@ -9,7 +9,7 @@ use std::os::fd::OwnedFd;
 
 use ::storage::protocol::{
     Claim, Claimant, ErrorKind, FabricHandle, HostStorage, Key, Location, Mode, Response, Scope,
-    Segment, StorageRecord, StorageTag, TensorRecord, Tensors, Usage,
+    Segment, StorageRecord, StorageTag, TensorRecord, Tensors, UNNAMED_HOST_REGIONS, Usage,
 };
 use hlse_core::device_storage::{Allocate, AllocateBatch, Done, Put, Refusal, WindowOwner};
 
@@ -303,52 +303,52 @@ impl Server {
         }
     }
 
-    /// Admits `bytes` of new host storage, or refuses what the host cannot hold: its available
-    /// storage less the server's reserve and what retained storage has yet to allocate. When
-    /// that room is short of `bytes`, host regions no session names retire, the oldest first,
-    /// until the bytes they return cover what the host lacks
-    /// ([`super::sessions::Sessions::make_host_room`]), and their parts are released. When even
-    /// all of them would not cover it, none retires and the refusal states by how many bytes
-    /// `bytes` exceeds what the host could hold with all of them back.
+    /// Admits `bytes` of new host storage, or refuses what the host cannot hold
+    /// ([`HostStorage::room`]): its available storage, with the bytes the host regions no session
+    /// names return as they retire, less the server's reserve and what retained storage has yet
+    /// to allocate. When `bytes` fits only with some of those regions' bytes, the regions unnamed
+    /// longest retire until the bytes they return cover what the host lacks
+    /// ([`HostStorage::lacking`], [`super::sessions::Sessions::make_host_room`]), and their parts
+    /// are released. A refusal retires none and states the bytes still lacking.
     pub(super) fn admit_host(&mut self, bytes: u64) -> Result<(), (ErrorKind, String)> {
         let host = self.host_storage().map_err(resource)?;
-        if bytes <= host.room() {
-            return Ok(());
+        if bytes > host.room() {
+            return Err(host_refusal(bytes, &host));
         }
 
-        // The bytes the host must get back before it holds `bytes`: what `bytes`, the reserve
-        // and the unallocated promises take beyond the memory available now. The room saturates
-        // at zero, so its shortfall alone understates them when the reserve and the promises
-        // already exceed what is available.
-        let lacking = bytes
-            .saturating_add(host.reserve)
-            .saturating_add(host.unallocated)
-            .saturating_sub(host.available);
-        let (released, returned) = self.sessions.make_host_room(lacking);
-        self.release_host_parts(released);
-        // The room once the retired regions' bytes are back: they add to what is available,
-        // before the reserve and the promises are taken from it.
-        let admitted = HostStorage {
-            available: host.available.saturating_add(returned),
-            ..host
-        }
-        .room();
-        if bytes > admitted {
-            return Err((
-                ErrorKind::Resource,
-                format!(
-                    "{bytes} bytes of host storage exceed the {admitted} bytes the host can hold, \
-                     {} bytes short: {} bytes available, less {} bytes retained storage has yet \
-                     to allocate and the server's reserve of {} bytes, with the {returned} bytes \
-                     the host regions no session names would return",
-                    bytes - admitted,
-                    host.available,
-                    host.unallocated,
-                    host.reserve
-                ),
-            ));
+        let lacking = host.lacking(bytes);
+        if lacking > 0 {
+            let (released, returned) = self.sessions.make_host_room(lacking);
+            self.release_host_parts(released);
+            // The room counted every unnamed region, so their bytes cover what the host lacks
+            // unless the buffer pools' thread retired fewer of them than it was asked to: then
+            // the host holds what the regions that did retire returned.
+            if returned < lacking {
+                let retired = HostStorage {
+                    available: host.available.saturating_add(returned),
+                    unnamed: 0,
+                    ..host
+                };
+                return Err(host_refusal(bytes, &retired));
+            }
         }
         Ok(())
+    }
+
+    /// What the host admits of new host storage now, as the connection `id` is told it: one of a
+    /// version before [`UNNAMED_HOST_REGIONS`] is told no unnamed bytes
+    /// ([`HostStorage::unnamed`]), which its version does not state.
+    pub(super) fn host_report(&self, id: ClientId) -> io::Result<HostStorage> {
+        let mut host = self.host_storage()?;
+        let version = self
+            .connections
+            .clients
+            .get(&id)
+            .map_or(0, |client| client.version);
+        if version < UNNAMED_HOST_REGIONS {
+            host.unnamed = 0;
+        }
+        Ok(host)
     }
 
     /// What the host admits of new host storage now ([`Self::admit_host`]).
@@ -356,6 +356,7 @@ impl Server {
         Ok(HostStorage {
             available: platform::host::available_memory()?,
             reserve: self.settings.server.host_reserve_bytes(),
+            unnamed: self.sessions.unnamed_bytes(),
             // Every host storage the server holds was admitted as it was created: what it has yet
             // to allocate of what it promises counts here. A host storage promises its bytes,
             // except a part of a host region, which promises its region's active prefix
@@ -762,7 +763,7 @@ impl Server {
                     Response::Usage(Usage {
                         quotas: self.quotas_for(Some(id), &[gpu], deployment.as_deref()),
                         host: self
-                            .host_storage()
+                            .host_report(id)
                             .map_err(resource)
                             .map_err(ReserveError::Immediate)?,
                         tasks: Vec::new(),
@@ -1875,6 +1876,26 @@ impl Server {
 /// A claim token as the ledger states it, for a worker's or a head's hello.
 pub(super) fn stated(claim: Option<Claim>) -> Option<u128> {
     claim.map(token)
+}
+
+/// The refusal of `bytes` of new host storage that `host`'s room cannot hold
+/// ([`HostStorage::room`]), with the bytes it lacks and the figures the room is made of.
+fn host_refusal(bytes: u64, host: &HostStorage) -> (ErrorKind, String) {
+    let room = host.room();
+    (
+        ErrorKind::Resource,
+        format!(
+            "{bytes} bytes of host storage exceed the {room} bytes the host can hold, {} bytes \
+             short: {} bytes available and {} bytes the host regions no session names return as \
+             they retire, less {} bytes retained storage has yet to allocate and the server's \
+             reserve of {} bytes",
+            bytes.saturating_sub(room),
+            host.available,
+            host.unnamed,
+            host.unallocated,
+            host.reserve
+        ),
+    )
 }
 
 /// The refusal of a request the ledger answered with nothing it could answer it with.

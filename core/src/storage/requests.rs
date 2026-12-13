@@ -409,6 +409,21 @@ impl Request {
         }
     }
 
+    /// Appends the wire record of a session's admission (`Request::Admission`) under `id`.
+    pub(super) fn encode_admission(&self, id: RequestId, record: &mut Vec<u8>)
+        requires
+            spec_request_wire_valid(*self),
+            matches!(*self, Self::Admission {.. }),
+        ensures
+            final(record)@ =~= old(record)@ + spec_encode_request(id, *self),
+    {
+        push_u64_le(record, id.0);
+        if let Self::Admission { open } = self {
+            record.push(33);
+            record.push(if *open { 1 } else { 0 });
+        }
+    }
+
     pub(super) fn encode_part_d(&self, id: RequestId, record: &mut Vec<u8>)
         requires
             spec_request_wire_valid(*self),
@@ -536,6 +551,7 @@ impl Request {
             | Self::Owners
             | Self::Take {.. }
             | Self::SwapOut {.. } => self.encode_part_d(id, record),
+            Self::Admission {.. } => self.encode_admission(id, record),
         }
     }
 
@@ -1531,11 +1547,13 @@ impl Request {
             DecodedRequest::Ready(Self::EvictHost { keys: reader.keys()? })
         } else if tag == 32 {
             Self::decode_reserved_swap(Ghost(id), &mut reader)?
+        } else if tag == 33 {
+            DecodedRequest::Ready(Self::Admission { open: reader.flag()? })
         } else {
             return Err(wire_err_u8(
                 "request variant ",
                 tag,
-                " is of no version this build speaks (23)",
+                " is of no version this build speaks (21 to 24)",
             ));
         };
         reader.end()?;

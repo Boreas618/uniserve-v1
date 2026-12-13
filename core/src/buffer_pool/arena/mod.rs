@@ -1131,6 +1131,34 @@ impl Arenas {
 }
 
 impl Arenas {
+    /// The page set (the arena's block) whose page the move numbered `id` copies, while that move
+    /// is in flight: `None` once it ended or for a number the ledger never gave.
+    #[verifier::opaque]
+    pub open(in crate::buffer_pool::arena) spec fn spec_flight_set(&self, id: u64) -> Option<BlockId> {
+        if self.flights.dom_spec().contains(id) {
+            Some(self.flights.map_view()[id].block)
+        } else {
+            None
+        }
+    }
+
+    /// The page set (the arena's block) whose page the move numbered `id` copies, while that move
+    /// is in flight: `None` once it ended or for a number the ledger never gave.
+    pub(crate) fn flight_set(&self, id: u64) -> (set: Option<BlockId>)
+        requires
+            self.wf(),
+        ensures
+            set == self.spec_flight_set(id),
+    {
+        proof {
+            reveal(Arenas::spec_flight_set);
+        }
+        match self.flights.get(&id) {
+            Some(flight) => Some(flight.block),
+            None => None,
+        }
+    }
+
     /// Whether block `b` is fixed: a queue pair other than the lessee names it ([`fixed`]).
     pub(super) fn is_fixed(&self, b: BlockId) -> (yes: bool)
         requires

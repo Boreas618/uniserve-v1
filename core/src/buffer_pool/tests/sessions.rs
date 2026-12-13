@@ -2247,7 +2247,7 @@ fn an_older_image_format_waits_for_reservations_to_end() {
     assert_eq!(fixture.pool.end_reservation(SERVING, reservation), Some(1));
     let mut older = fixture.pool.snapshot().unwrap();
     assert!(older.express(before).is_ok());
-    assert_eq!(older.issued, 0, "the count of reservations is left out");
+    assert_eq!(older.issued, None, "the count of reservations is left out");
     fixture.checked();
 }
 
@@ -3052,12 +3052,103 @@ fn a_move_carried_across_lease_sends_freed_to_open_mover_before_lessee() {
     fixture2.checked();
 }
 
+/// A predecessor that drains holding no owner (it ran no request, or its requests ended before
+/// its drain, or a drain that recomputes ended them) runs no step once its admission is closed:
+/// the successor's cap lifts at once (`Output::RegionCapLifted`) and its region grows to its own
+/// units without waiting for the predecessor to close (`DrainedLenderUnblocksSuccessor`). While
+/// its admission is open, the same idle predecessor caps the successor, as it may attach an owner
+/// whose steps the successor's allocator would place past its mapped units.
+#[test]
+fn an_idle_predecessor_uncaps_its_successor_once_its_admission_is_closed() {
+    let mut pool = BufferPool::new((1_000, 1_000));
+    let mut layout1 = paged_layout(vec![stated(0, "process a", 1, vec![vec![0], vec![3]])]);
+    layout1.regions[0].units = 0;
+    layout1.regions[0].limit = 8;
+    layout1.regions[1].units = 4;
+    layout1.regions[1].limit = 5;
+    pool.admit(1, &layout1).unwrap();
+    let units_reg = pool.region_number("units").unwrap();
+    let seg1_0 = Segment {
+        epoch: 1,
+        ordinal: 0,
+    };
+    let seg2_1 = Segment {
+        epoch: 2,
+        ordinal: 1,
+    };
+    pool.grant_segments(units_reg, 0, &[(seg1_0, 4)], Some(1))
+        .unwrap();
+
+    let mut layout2 = layout1.clone();
+    layout2.epoch = 2;
+    pool.admit(2, &layout2).unwrap();
+    pool.grant_segments(units_reg, 4, &[(seg2_1, 4)], Some(2))
+        .unwrap();
+    while pool.next_asked().is_some() {}
+
+    // Epoch 1 holds no owner, but its admission is open: it caps epoch 2 at its 4 mapped units.
+    let (q1, q2) = ((1, 0), (2, 0));
+    assert_eq!(pool.active_peer_cap(2, units_reg), Some(4));
+    pool.take(
+        q2,
+        RequestId(1),
+        Request::Lease {
+            arena: u32::from(units_reg),
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q2, RequestId(1), Completion::Done))
+    );
+    while pool.next_asked().is_some() {}
+    let resize = |pool: &mut BufferPool, id| {
+        pool.take(
+            q2,
+            RequestId(id),
+            Request::SetTarget {
+                arena: u32::from(units_reg),
+                bytes: 8 * PAGE,
+            },
+        );
+        pool.next_completion()
+    };
+    assert_eq!(
+        resize(&mut pool, 2),
+        Some((q2, RequestId(2), Completion::Resized { bytes: 4 * PAGE }))
+    );
+
+    // Epoch 1 drains: closing its admission makes it passive at once.
+    pool.take(q1, RequestId(1), Request::Admission { open: false });
+    assert_eq!(
+        pool.next_completion(),
+        Some((q1, RequestId(1), Completion::Done))
+    );
+    let lifted = std::iter::from_fn(|| pool.next_asked()).any(|out| {
+        out == Output::RegionCapLifted {
+            client: 2,
+            region: units_reg,
+            cap_units: None,
+        }
+    });
+    assert!(
+        lifted,
+        "closing an idle predecessor's admission lifts its successor's cap"
+    );
+    assert_eq!(pool.active_peer_cap(2, units_reg), None);
+    assert_eq!(
+        resize(&mut pool, 3),
+        Some((q2, RequestId(3), Completion::Resized { bytes: 8 * PAGE }))
+    );
+    pool.check().unwrap();
+}
+
 /// Authoritative session-mapped cap (`ActiveWriterCapExact` + `NoAllocPastPeerMapped` +
 /// `DrainedLenderUnblocksSuccessor`):
 /// - An active-writer peer caps a segmented device region's `Resize` growth to its mapped units.
-/// - Once an older predecessor (`epoch 1 < epoch 2`) finishes lending all live owners, it becomes
-///   a passive read-only lender, `Output::RegionCapLifted` fires immediately, and epoch 2 grows
-///   uncapped without waiting for epoch 1 to close.
+/// - An older predecessor (`epoch 1 < epoch 2`) whose admission is closed caps epoch 2 while it
+///   holds an owner it has not lent; once it lends its last one it runs no step,
+///   `Output::RegionCapLifted` fires immediately, and epoch 2 grows uncapped without waiting for
+///   epoch 1 to close.
 /// - Epoch 1 cannot `Pin` a block placed past its mapped virtual range.
 /// - In the rollback/canary direction (`epoch 1 <= epoch 2`), epoch 2 remains an active writer
 ///   even after lending.
@@ -3150,11 +3241,20 @@ fn active_writer_peer_caps_shared_resize_and_drained_lender_uncaps_immediately()
         Some((q2, RequestId(2), Completion::Resized { bytes: 4 * PAGE }))
     );
 
-    // Epoch 1 lends its only live owner -> transitions to passive read-only lender ->
+    // Epoch 1 drains: it closes its admission before it lends anything. Its owner is not lent
+    // yet, so it may still step and epoch 2 stays capped.
+    pool.take(q1, RequestId(2), Request::Admission { open: false });
+    assert_eq!(
+        pool.next_completion(),
+        Some((q1, RequestId(2), Completion::Done))
+    );
+    assert_eq!(pool.active_peer_cap(2, units_reg), Some(4));
+
+    // Epoch 1 lends its only live owner -> it runs no step any more ->
     // `Output::RegionCapLifted { client: 2, region: units_reg, cap_units: None }` fires immediately!
     pool.take(
         q1,
-        RequestId(2),
+        RequestId(3),
         Request::Lend {
             owner: OwnerId(1),
             lease: 100,
@@ -3163,7 +3263,7 @@ fn active_writer_peer_caps_shared_resize_and_drained_lender_uncaps_immediately()
     );
     assert_eq!(
         pool.next_completion(),
-        Some((q1, RequestId(2), Completion::Done))
+        Some((q1, RequestId(3), Completion::Done))
     );
     let mut saw_lift = false;
     while let Some(out) = pool.next_asked() {
@@ -3242,9 +3342,36 @@ fn active_writer_peer_caps_shared_resize_and_drained_lender_uncaps_immediately()
         Some((q2, RequestId(6), Completion::Committed))
     );
 
+    // While its admission is closed, epoch 1 attaches no owner.
     pool.take(
         q1,
-        RequestId(3),
+        RequestId(4),
+        Request::Attach {
+            owner: OwnerId(3),
+            group: GroupId(0),
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((
+            q1,
+            RequestId(4),
+            Completion::Refused {
+                cause: Cause::Request
+            }
+        ))
+    );
+
+    // Epoch 1 admits again, as a rollback's promotion resumes it: it attaches an owner, which
+    // pins no block past its mapped range.
+    pool.take(q1, RequestId(5), Request::Admission { open: true });
+    assert_eq!(
+        pool.next_completion(),
+        Some((q1, RequestId(5), Completion::Done))
+    );
+    pool.take(
+        q1,
+        RequestId(6),
         Request::Attach {
             owner: OwnerId(3),
             group: GroupId(0),
@@ -3252,11 +3379,11 @@ fn active_writer_peer_caps_shared_resize_and_drained_lender_uncaps_immediately()
     );
     assert!(matches!(
         pool.next_completion(),
-        Some((q, RequestId(3), Completion::Attached { .. })) if q == q1
+        Some((q, RequestId(6), Completion::Attached { .. })) if q == q1
     ));
     pool.take(
         q1,
-        RequestId(4),
+        RequestId(7),
         Request::Pin {
             owner: OwnerId(3),
             class: KV,
@@ -3268,7 +3395,7 @@ fn active_writer_peer_caps_shared_resize_and_drained_lender_uncaps_immediately()
         pool.next_completion(),
         Some((
             q1,
-            RequestId(4),
+            RequestId(7),
             Completion::Pinned {
                 blocks: Vec::new(),
                 host: 0,
@@ -6571,6 +6698,175 @@ fn snapshot_persists_unpublished_retries_and_canonical_order() {
     assert_eq!(retry_alloc.demands()[0].1.arena, u32::from(ro_num));
 }
 
+#[test]
+fn snapshot_preserves_unpublished_fifo_order_across_swap_removals() {
+    let (mut pool, _rw_num, ro_num) = dual_arena_pool(6, 1, 2, false);
+    let q = (SERVING, 0);
+
+    pool.take(
+        q,
+        RequestId(10),
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    let _ = pool.next_completion();
+
+    // Grow 5 pages in kv_rw: pos 0 will publish into kv_ro (filling its 1 page),
+    // pos 1..=4 will park in `unpublished` and `unpublished_queues[ro]`.
+    pool.take(
+        q,
+        RequestId(11),
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(KV, 5)])],
+        },
+    );
+    let Some(Output::Allocate(a)) = pool.next_asked() else {
+        panic!("grow asks allocate");
+    };
+    crate::machine::Machine::take(
+        &mut pool,
+        a.answer(vec![
+            Some(0),
+            Some(PAGE),
+            Some(2 * PAGE),
+            Some(3 * PAGE),
+            Some(4 * PAGE),
+        ]),
+    );
+    let _ = pool.next_completion();
+
+    // Commit pos 0 and let its publish into kv_ro succeed, occupying kv_ro's single page.
+    pool.take(
+        q,
+        RequestId(12),
+        Request::Commit {
+            owner: OwnerId(1),
+            class: KV,
+            at: 0,
+            key: key(1),
+            tokens: 16,
+            after: vec![],
+        },
+    );
+    let _ = pool.next_completion();
+    let pub0 = next_allocate(&mut pool).expect("publish allocate for pos 0");
+    crate::machine::Machine::take(&mut pool, pub0.answer(vec![Some(0)]));
+    let mut moved = Vec::new();
+    while let Some(out) = pool.next_asked() {
+        if let Output::Move(m) = out {
+            moved.push(m);
+        }
+    }
+    assert_eq!(moved.len(), 1);
+    crate::machine::Machine::take(&mut pool, moved.pop().unwrap().finished(true, vec![]));
+    while pool.next_asked().is_some() {}
+
+    // Commit pos 1..=4 while kv_ro is full -> all four park in FIFO order [1, 2, 3, 4].
+    for (idx, pos) in (1u32..=4).enumerate() {
+        pool.take(
+            q,
+            RequestId(20 + idx as u64),
+            Request::Commit {
+                owner: OwnerId(1),
+                class: KV,
+                at: pos,
+                key: key(10 + pos as u8),
+                tokens: 16,
+                after: vec![],
+            },
+        );
+        let _ = pool.next_completion();
+        let ask = next_allocate(&mut pool).expect("publish allocate while kv_ro is full");
+        crate::machine::Machine::take(&mut pool, ask.answer(vec![None]));
+        while pool.next_asked().is_some() {}
+    }
+
+    // Release owner 1 so committed blocks are only held by cache, then evict pos 0 (`key(1)`)
+    // from kv_ro. That frees 1 page in kv_ro, so `retry_unpublished(ro, Some(PAGE))` pops pos 1
+    // via `DenseMap::remove`, which swap-removes pos 4 into slot 0 (DenseMap order becomes
+    // [4, 2, 3] while FIFO queue order stays [2, 3, 4]).
+    pool.take(
+        q,
+        RequestId(30),
+        Request::Detach {
+            owner: OwnerId(1),
+            after: vec![],
+        },
+    );
+    let _ = pool.next_completion();
+    pool.advance(SERVING, GroupId(0), 1);
+    while let Some(out) = pool.next_asked() {
+        if let Output::Migrate(m) = out {
+            crate::machine::Machine::take(&mut pool, m.answer(vec![]));
+        }
+    }
+    pool.take(q, RequestId(31), Request::Evict { keys: vec![key(1)] });
+    let _ = pool.next_completion();
+    let take_retry_allocate = |p: &mut BufferPool| {
+        while let Some(out) = p.next_asked() {
+            if let Output::Allocate(a) = out {
+                return a;
+            }
+        }
+        panic!("freed kv_ro page must trigger budgeted retry_unpublished");
+    };
+    let pub1 = take_retry_allocate(&mut pool);
+    assert_eq!(pub1.demands().len(), 1);
+    assert_eq!(pub1.demands()[0].1.position, 1);
+    crate::machine::Machine::take(&mut pool, pub1.answer(vec![Some(0)]));
+    let mut moved1 = Vec::new();
+    while let Some(out) = pool.next_asked() {
+        if let Output::Move(m) = out {
+            moved1.push(m);
+        }
+    }
+    assert_eq!(moved1.len(), 1);
+    crate::machine::Machine::take(&mut pool, moved1.pop().unwrap().finished(true, vec![]));
+    while pool.next_asked().is_some() {}
+
+    // Snapshot in newest format (27) and older format (26) and resume both successors.
+    let snap27 = pool.snapshot().expect("format 27 snapshot");
+    assert_eq!(snap27.unpublished.len(), 3);
+    let mut snap26 = pool.snapshot_in(26).expect("format 26 snapshot");
+    snap26.express(26).expect("express format 26");
+
+    let (mut resumed27, _) = BufferPool::resume(snap27.clone()).expect("resume format 27");
+    let snap27_again = resumed27.snapshot().expect("re-snapshot format 27");
+    assert_eq!(
+        snap27.unpublished, snap27_again.unpublished,
+        "re-snapshotting must preserve canonical unpublished FIFO order"
+    );
+    let (mut resumed26, _) = BufferPool::resume(snap26).expect("resume format 26");
+
+    // Evicting pos 1 (`key(11)`) frees one page in kv_ro (`Effect::Freed` with budget = PAGE),
+    // triggering `retry_unpublished(ro, Some(PAGE))`. Predecessor and both successors must all
+    // pop pos 2 (the FIFO head), not pos 4 (which DenseMap swap-remove moved to slot 0).
+    let evict_ro = |p: &mut BufferPool| {
+        p.take(
+            q,
+            RequestId(32),
+            Request::Evict {
+                keys: vec![key(11)],
+            },
+        );
+        let _ = p.next_completion();
+        take_retry_allocate(p)
+    };
+    let pred_alloc = evict_ro(&mut pool);
+    let succ27_alloc = evict_ro(&mut resumed27);
+    let succ26_alloc = evict_ro(&mut resumed26);
+
+    assert_eq!(pred_alloc.demands().len(), 1);
+    assert_eq!(pred_alloc.demands()[0].1.arena, u32::from(ro_num));
+    assert_eq!(pred_alloc.demands()[0].1.position, 2);
+    assert_eq!(succ27_alloc.demands(), pred_alloc.demands());
+    assert_eq!(succ26_alloc.demands(), pred_alloc.demands());
+}
+
 /// Regression for `S9-011`: verified `composed()` merges chained moves, cancels round-trips,
 /// and reports every vacated transit page without duplicates.
 #[test]
@@ -6602,8 +6898,8 @@ fn dual_arena_per_page_publish_pin_keeps_sibling_class_movable_and_restores_v17_
     const STATE: u8 = 2;
     assert_eq!(
         crate::buffer_pool::FORMATS,
-        crate::storage::Versions::new(21, 24),
-        "snapshot formats must be v21 (budgeted segmented maintenance log/trace wire kinds) through v24 (swap copies)"
+        crate::storage::Versions::new(21, 27),
+        "snapshot formats must be v21 through v27 (closed admissions)"
     );
 
     let mut layout = paged_layout(vec![stated(
@@ -7820,4 +8116,278 @@ fn a_layout_is_refused_once_every_space_number_holds_a_space() {
     );
     pool.check()
         .expect("the refused layout leaves the pool consistent");
+}
+
+/// Regression for the two-host rollback livelock: when a cross-ledger `Question::Publish`
+/// targeting `kv_ro` is answered with a free offset, but the publish move cannot start (for
+/// instance because a peer session opened during a rolled-back update still names the page set in
+/// `kv_ro`, making the set fixed), the arena returns that unused destination offset via
+/// `Deallocate` and keeps the demand in `unpublished`. Returning an unused allocation answer must
+/// not trigger `Effect::Freed -> retry_unpublished`, or the pool spins forever emitting
+/// `Output::Allocate` on every answer and starving subsequent `SetTarget` requests on `kv_ro`.
+#[test]
+fn dual_arena_unstarted_publish_deallocate_does_not_spin_after_rollback_lease() {
+    const STATE: u8 = 2;
+    const TARGET: u32 = SERVING + 1;
+
+    let make_layout = |epoch: u32| {
+        let mut layout = paged_layout(vec![stated(
+            0,
+            "process a",
+            1,
+            vec![vec![0], vec![3], vec![0]],
+        )]);
+        layout.classes.push(Class {
+            units: 1,
+            host: Some((5, 1)),
+            tensors: [2; 32],
+            encoding: [0; 32],
+            context: Some(Context::Appended { positions: 1 }),
+            pages: vec![(PAGE, PAGE)],
+        });
+        layout.regions[0].name = format!("kv-rw-{epoch}");
+        layout.regions[0].space = format!("kv-rw-{epoch}");
+        layout.regions[0].reserved = 0;
+        layout.regions[0].units = 0;
+        layout.regions[0].limit = 16;
+        let mut ro = layout.regions[0].clone();
+        ro.name = "kv-ro".into();
+        ro.space = "kv-ro".into();
+        ro.reserved = 0;
+        ro.units = 0;
+        ro.limit = 16;
+        let ro_idx = layout.regions.len() as u8;
+        layout.regions.push(ro);
+        layout.groups[0].regions[0].push(ro_idx);
+        layout.groups[0].regions[2].push(ro_idx);
+        (layout, ro_idx)
+    };
+
+    let (layout1, ro_idx) = make_layout(1);
+    let mut pool = BufferPool::new((1000, 1000));
+    let opened1 = pool.admit(SERVING, &layout1).expect("epoch 1 admits");
+    let rw_num = opened1[0].0;
+    let ro_num = opened1[usize::from(ro_idx)].0;
+    let segs: Vec<(Segment, u32)> = (0..6)
+        .map(|ord| {
+            (
+                Segment {
+                    epoch: 1,
+                    ordinal: 200 + ord,
+                },
+                1,
+            )
+        })
+        .collect();
+    pool.grant_segments(ro_num, 0, &segs, None).unwrap();
+
+    let q1 = (SERVING, 0);
+    pool.take(
+        q1,
+        RequestId(1),
+        Request::SetTarget {
+            arena: u32::from(rw_num),
+            bytes: 8 * PAGE,
+        },
+    );
+    let _ = pool.next_completion();
+    pool.take(
+        q1,
+        RequestId(2),
+        Request::SetTarget {
+            arena: u32::from(ro_num),
+            bytes: 4 * PAGE,
+        },
+    );
+    let _ = pool.next_completion();
+    while pool.next_asked().is_some() {}
+
+    // Epoch 1 grows both `KV` and `STATE` (2 positions each) in one `Grow` item so all four
+    // blocks share one page set.
+    pool.take(
+        q1,
+        RequestId(3),
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    let _ = pool.next_completion();
+    pool.take(
+        q1,
+        RequestId(4),
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(KV, 2), (STATE, 2)])],
+        },
+    );
+    let alloc_rw = next_allocate(&mut pool).expect("grow allocates both classes in rw");
+    crate::machine::Machine::take(
+        &mut pool,
+        alloc_rw.answer(vec![Some(0), Some(PAGE), Some(2 * PAGE), Some(3 * PAGE)]),
+    );
+    let _ = pool.next_completion();
+    while pool.next_asked().is_some() {}
+
+    // Commit `KV` pos 0 and complete its publish move into `kv_ro`, so `kv_ro` holds a live page
+    // of `set`.
+    pool.take(
+        q1,
+        RequestId(5),
+        Request::Commit {
+            owner: OwnerId(1),
+            class: KV,
+            at: 0,
+            key: key(211),
+            tokens: 16,
+            after: vec![],
+        },
+    );
+    let _ = pool.next_completion();
+    let pub_kv = next_allocate(&mut pool).expect("KV publish asks kv_ro");
+    crate::machine::Machine::take(&mut pool, pub_kv.answer(vec![Some(0)]));
+    let mut mv_kv = None;
+    while let Some(out) = pool.next_asked() {
+        if let Output::Move(m) = out {
+            mv_kv = Some(m);
+        }
+    }
+    let mv_kv = mv_kv.expect("KV publish starts a move");
+    crate::machine::Machine::take(&mut pool, mv_kv.finished(true, vec![]));
+    while pool.next_asked().is_some() {}
+
+    // Epoch 2 (update target) opens mapping the shared `kv_ro` and takes its lease.
+    let (layout2, _) = make_layout(2);
+    let opened2 = pool.admit(TARGET, &layout2).expect("epoch 2 admits");
+    assert_eq!(opened2[usize::from(ro_idx)].0, ro_num);
+    let q2 = (TARGET, 0);
+    pool.take(
+        q2,
+        RequestId(1),
+        Request::Lease {
+            arena: u32::from(ro_num),
+        },
+    );
+    let _ = pool.next_completion();
+    while pool.next_asked().is_some() {}
+
+    // Rollback: Epoch 1 takes the lease of `kv_ro` back while Epoch 2 is still open, fixing the
+    // page set in `kv_ro` (Epoch 2's session still names every block live in `kv_ro`).
+    pool.take(
+        q1,
+        RequestId(6),
+        Request::Lease {
+            arena: u32::from(ro_num),
+        },
+    );
+    let _ = pool.next_completion();
+    while pool.next_asked().is_some() {}
+
+    // Epoch 1 commits `STATE` pos 0 first (parks it in `unpublished` because `set` is fixed),
+    // then commits `STATE` pos 1 (same fixed `set`): returning pos 1's unused destination offset
+    // via `Deallocate` MUST NOT trigger `Effect::Freed -> retry_unpublished` to pop pos 0 and
+    // spin forever in a ping-pong Allocate/Deallocate livelock!
+    pool.take(
+        q1,
+        RequestId(7),
+        Request::Commit {
+            owner: OwnerId(1),
+            class: STATE,
+            at: 0,
+            key: key(212),
+            tokens: 16,
+            after: vec![],
+        },
+    );
+    let _ = pool.next_completion();
+    let alloc0 = next_allocate(&mut pool).expect("STATE pos 0 publish asks kv_ro");
+    crate::machine::Machine::take(&mut pool, alloc0.answer(vec![Some(PAGE)]));
+    while pool.next_asked().is_some() {}
+
+    pool.take(
+        q1,
+        RequestId(8),
+        Request::Commit {
+            owner: OwnerId(1),
+            class: STATE,
+            at: 1,
+            key: key(213),
+            tokens: 16,
+            after: vec![],
+        },
+    );
+    let _ = pool.next_completion();
+    let alloc = next_allocate(&mut pool).expect("STATE pos 1 publish asks kv_ro");
+
+    // Answering with a free offset cannot start the move while `set` is fixed by Epoch 2: the
+    // unused destination offset must be returned via `Output::Freed` and MUST NOT immediately
+    // emit another `Output::Allocate` (which would ping-pong pos 0 <-> pos 1 forever!).
+    {
+        crate::machine::Machine::take(&mut pool, alloc.answer(vec![Some(PAGE)]));
+        let mut returned = false;
+        let mut follow_up_allocs = 0usize;
+        while let Some(out) = pool.next_asked() {
+            match out {
+                Output::Freed { queue, pages } if queue == q1 => {
+                    if pages
+                        .iter()
+                        .any(|p| p.arena == u32::from(ro_num) && p.offset == PAGE)
+                    {
+                        returned = true;
+                    }
+                }
+                Output::Allocate(_) => {
+                    follow_up_allocs += 1;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            returned,
+            "the unused destination offset of an unstarted publish must be returned to the allocator"
+        );
+        assert_eq!(
+            follow_up_allocs, 0,
+            "returning an unused publish offset must not self-trigger another Allocate (livelock)"
+        );
+    }
+
+    // Once Epoch 2 closes, the set is no longer fixed and a subsequent resize publishes `STATE`
+    // cleanly into `kv_ro`.
+    pool.end(TARGET);
+    while pool.next_asked().is_some() {}
+    pool.take(
+        q1,
+        RequestId(9),
+        Request::SetTarget {
+            arena: u32::from(ro_num),
+            bytes: 6 * PAGE,
+        },
+    );
+    let _ = pool.next_completion();
+    let pub_after_close = next_allocate(&mut pool)
+        .expect("after peer closes, growing kv_ro retries and publishes STATE");
+    assert_eq!(pub_after_close.demands().len(), 2);
+    crate::machine::Machine::take(
+        &mut pool,
+        pub_after_close.answer(vec![Some(PAGE), Some(2 * PAGE)]),
+    );
+    let mut moves = Vec::new();
+    while let Some(out) = pool.next_asked() {
+        if let Output::Move(m) = out {
+            moves.push(m);
+        }
+    }
+    assert_eq!(
+        moves.len(),
+        2,
+        "both STATE blocks start publish moves once peer session closed"
+    );
+    for mv in moves {
+        crate::machine::Machine::take(&mut pool, mv.finished(true, vec![]));
+        while pool.next_asked().is_some() {}
+    }
+    pool.check()
+        .expect("pool remains consistent after rollback publish");
 }

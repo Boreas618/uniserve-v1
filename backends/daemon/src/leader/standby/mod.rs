@@ -70,8 +70,10 @@ pub struct StandbyRoom {
     /// serving engine leaves beside it for graphs and activations.
     pub crowded: bool,
     /// Whether the standby's graph pools fit on host storage and can be
-    /// restored at their addresses at the promotion. A node where they do
-    /// not keep no standby at all.
+    /// restored at their addresses at the promotion: within the host's room,
+    /// which counts what the host regions no running epoch names return as
+    /// they retire for new host storage ([`storage::protocol::HostStorage::room`]).
+    /// A node where they do not keep no standby at all.
     pub fits_suspended: bool,
 }
 

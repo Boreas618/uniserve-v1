@@ -280,26 +280,25 @@ fn a_layout_that_replicates_heads_states_host_regions_of_its_own_and_opens_besid
     previous.unwrap().close().unwrap();
 }
 
-/// A class with a field stored in E4M3 keeps its per-page scales beside the arena's pages, which
-/// a host copy of the pages would not carry: it has no host region, while the recurrent state,
-/// kept in its declared type, has one.
+/// A class with fields stored in E4M3 keeps a scale per page and field beside the arena's pages:
+/// its host region's unit holds a block whole on a rank, the block's pages and then the scales of
+/// its two layers' keys and values, four F32s padded to 256 bytes, which every rank of a group
+/// copies with. The recurrent state, kept in its declared type, takes its block's bytes.
 #[test]
-fn a_class_stored_in_e4m3_has_no_host_region() {
+fn a_class_stored_in_e4m3_has_a_host_region_of_its_pages_and_scales() {
     let launch = layout_launch(2, 1);
     let cache = rank_cache(2, DType::F8E4M3);
     let open = session(&launch, &cache, 2);
+    let regions = host_regions(&open, 2);
+    let blocks = block_bytes(&cache);
 
-    assert_eq!(
-        open.classes[0].host, None,
-        "the attention context's pages carry no scales"
-    );
-    let (region, _) = open.classes[1].host.expect("the state has a host region");
-    assert!(
-        open.regions[usize::from(region)]
-            .name
-            .starts_with("host kv 1 ")
-    );
-    assert!(open.groups[0].parts[0].is_empty());
+    // Two layers' pages of 64 positions of two E4M3 heads of 64 keys and as many values.
+    assert_eq!(blocks[0], 2 * 2 * 64 * 2 * 64);
+    assert_eq!(regions[0].part_bytes, blocks[0] + 256);
+    assert_eq!(regions[0].unit_bytes, 2 * (blocks[0] + 256));
+    assert!(regions[0].name.starts_with("host kv 0 "));
+    assert_eq!(regions[1].part_bytes, blocks[1]);
+    assert_eq!(open.groups[0].parts[0].len(), 2);
     assert_eq!(open.groups[0].parts[1].len(), 2);
 }
 

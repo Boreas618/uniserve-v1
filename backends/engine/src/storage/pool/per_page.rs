@@ -398,6 +398,47 @@ impl PerPage {
         }
     }
 
+    /// The scales of field `part` (its index among the class's parts) of `count` pages, the
+    /// first at page index `first` and each next `stride` indices on: the bytes of the field's
+    /// scale plane from the first page's F32 to the last's, which a pitched copy of rows of one F32
+    /// at a pitch of `4 · stride` bytes reads or writes. `None` for a meta arena, which holds no
+    /// plane.
+    ///
+    /// # Errors
+    ///
+    /// A field the class keeps no scales of, or pages past the plane's indices.
+    pub(crate) fn scale_rows(
+        &self,
+        part: usize,
+        (first, stride, count): (u64, u64, u64),
+    ) -> Result<Option<Lease>> {
+        if !self.scaled_parts.get(part).copied().unwrap_or(false) {
+            return Err(Error::Invalid(format!(
+                "field {part} of class {} keeps no scales",
+                self.class
+            )));
+        }
+        let PerPageBacking::Device {
+            indices, scales, ..
+        } = &self.backing
+        else {
+            return Ok(None);
+        };
+        let plane = scales[part].as_ref().ok_or_else(|| {
+            Error::Invariant(format!(
+                "field {part} of class {} keeps scales and has no plane",
+                self.class
+            ))
+        })?;
+        let spanned = count
+            .checked_sub(1)
+            .and_then(|last| last.checked_mul(stride))
+            .and_then(|last| last.checked_add(1))
+            .ok_or_else(|| Error::Invalid("a scale rows span of no page overflows".into()))?;
+        Self::check_range(first, spanned, *indices, "scale rows")?;
+        Ok(Some(plane.lease().slice(4 * first, 4 * spanned)?))
+    }
+
     /// Resets `[first, first + count)` (`written = 0`, `scales = 1.0f32`).
     pub(crate) fn reset_run(
         &self,

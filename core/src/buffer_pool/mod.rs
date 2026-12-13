@@ -71,7 +71,7 @@ use crate::storage::{GroupId, OwnerId, RequestId};
 pub use crate::storage::Class;
 
 pub use image::{FORMATS, Snapshot};
-pub use lends::{ImportWork, LentBlocks, NamedPage, REVOKING, Revoke, Revoked};
+pub use lends::{ImportWork, LentBlocks, LentRead, NamedPage, REVOKING, Revoke, Revoked};
 pub use state::{
     TailReclaimEntry, allows_switch_reclaim_bound, reclaimable_tail_order, safe_reclaim_bound,
 };
@@ -401,6 +401,7 @@ impl BufferPool {
             reveal(immutable_partners_wf);
             reveal(trial_keys_wf);
             reveal(non_paged_keys_wf);
+            reveal(free_blocks_wf);
             reveal(extents_unheld_sound);
             res.lemma_new_refines_spec_safety();
         }

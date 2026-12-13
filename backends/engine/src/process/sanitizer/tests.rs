@@ -272,6 +272,8 @@ impl ReplaySide for SimulatedModel {
             futures: Vec::new(),
             lengths: Vec::new(),
             scored: step.scored,
+            places: Vec::new(),
+            inputs: Vec::new(),
         }))
     }
 
@@ -1041,7 +1043,7 @@ fn verify_fails_fast_when_no_real_batches_exist_and_close_fences_spawn() {
     // Empty batches fail fast instead of blocking for `sanitizer.timeout`.
     let began = Instant::now();
     let err = sandbox
-        .verify(1, gen0.clone(), Vec::new())
+        .verify(1, gen0.clone(), Vec::new(), None)
         .expect_err("empty batches must fail fast");
     assert!(
         err.to_string().contains("zero real batches"),
@@ -1056,7 +1058,7 @@ fn verify_fails_fast_when_no_real_batches_exist_and_close_fences_spawn() {
     sandbox.close();
     assert!(service::lock(&sandbox.core).closing);
     let err = sandbox
-        .verify(2, gen0, Vec::new())
+        .verify(2, gen0, Vec::new(), None)
         .expect_err("closed sanitizer must refuse new verification runs");
     assert!(
         err.to_string().contains("cannot start"),
@@ -1143,6 +1145,7 @@ fn published_identity_detects_checkpoint_format_batch_and_layout_changes() {
         build_digest: [7; 32],
         kernel_digest: [11; 32],
         options_digest: [22; 32],
+        speculative: None,
     };
     assert!(base.uncompared(&base, 1).is_none());
     assert!(base.reordered(&base, 1).is_none());
@@ -1192,6 +1195,7 @@ fn compact_binary_reference_round_trips_and_rejects_corrupt_frames() {
         build_digest: [5; 32],
         kernel_digest: [3; 32],
         options_digest: [4; 32],
+        speculative: None,
     };
     let calibration = CalibrationBaseline {
         eps_nat_max: 0.004982,
@@ -1209,6 +1213,8 @@ fn compact_binary_reference_round_trips_and_rejects_corrupt_frames() {
                 futures: Vec::new(),
                 lengths: Vec::new(),
                 scored: false,
+                places: Vec::new(),
+                inputs: Vec::new(),
             },
             StepOutputs {
                 rows: 4,
@@ -1217,6 +1223,8 @@ fn compact_binary_reference_round_trips_and_rejects_corrupt_frames() {
                 futures: vec![vec![5, 9], vec![6, 10]],
                 lengths: vec![12, 13],
                 scored: true,
+                places: Vec::new(),
+                inputs: Vec::new(),
             },
         ],
     };
@@ -1280,6 +1288,7 @@ fn same_logits_epoch_chain_preserves_each_epochs_reference_after_retirement() {
         build_digest: [0; 32],
         kernel_digest: [0; 32],
         options_digest: [0; 32],
+        speculative: None,
     };
     let calibration = CalibrationBaseline {
         eps_nat_max: 0.002,
@@ -1296,6 +1305,8 @@ fn same_logits_epoch_chain_preserves_each_epochs_reference_after_retirement() {
             futures: Vec::new(),
             lengths: Vec::new(),
             scored: true,
+            places: Vec::new(),
+            inputs: Vec::new(),
         }],
     };
 
@@ -1372,6 +1383,7 @@ fn multi_replica_same_and_cross_epoch_reads_preserve_published_reference() {
         build_digest: [0; 32],
         kernel_digest: [0; 32],
         options_digest: [0; 32],
+        speculative: None,
     };
     let calibration = CalibrationBaseline {
         eps_nat_max: 0.004,
@@ -1388,6 +1400,8 @@ fn multi_replica_same_and_cross_epoch_reads_preserve_published_reference() {
             futures: Vec::new(),
             lengths: Vec::new(),
             scored: true,
+            places: Vec::new(),
+            inputs: Vec::new(),
         }],
     };
 
@@ -1499,6 +1513,8 @@ fn needs_forced_rerun_skips_second_pass_only_when_feeding_steps_match() {
                     futures: Vec::new(),
                     lengths: Vec::new(),
                     scored: step.scored,
+                    places: Vec::new(),
+                    inputs: Vec::new(),
                 }
             })
             .collect();
@@ -1548,6 +1564,8 @@ fn parallel_gate_tally_and_agreement_match_sequential_on_large_vocab() {
                         futures: Vec::new(),
                         lengths: Vec::new(),
                         scored: false,
+                        places: Vec::new(),
+                        inputs: Vec::new(),
                     };
                 }
                 let mut logits = Vec::with_capacity(rows * vocab);
@@ -1581,6 +1599,8 @@ fn parallel_gate_tally_and_agreement_match_sequential_on_large_vocab() {
                     futures: Vec::new(),
                     lengths: Vec::new(),
                     scored: true,
+                    places: Vec::new(),
+                    inputs: Vec::new(),
                 }
             })
             .collect();
@@ -2156,6 +2176,8 @@ fn multi_row_calibration_halves_bisect_rows_two_ways_and_split_prefill_chunks() 
                             futures: Vec::new(),
                             lengths: Vec::new(),
                             scored: true,
+                            places: Vec::new(),
+                            inputs: Vec::new(),
                         }
                     })
                     .collect();
@@ -2331,6 +2353,8 @@ fn project_published_row_prefix_matches_narrowed_subset_and_detects_fault() {
                         futures,
                         lengths,
                         scored: true,
+                        places: Vec::new(),
+                        inputs: Vec::new(),
                     }
                 })
                 .collect();
@@ -2591,6 +2615,8 @@ fn reassemble_preserves_speculative_lengths_and_filters_diverged_multi_row_slots
                     futures,
                     lengths,
                     scored: true,
+                    places: Vec::new(),
+                    inputs: Vec::new(),
                 }
             })
             .collect();
@@ -2712,6 +2738,7 @@ fn published_layout_distinguishes_expert_parallel_and_expert_union_topologies() 
             build_digest: [0; 32],
             kernel_digest: [0; 32],
             options_digest: [0; 32],
+            speculative: None,
         }
     };
 
@@ -2840,6 +2867,7 @@ fn isomorphic_fingerprints_skip_identical_updates_and_never_skip_divergent_or_ze
         build_digest: [10; 32],
         kernel_digest: k_a,
         options_digest: options_digest_of(&gen0),
+        speculative: None,
     };
     assert!(base.isomorphic_to(&base));
     assert!(!base.isomorphic_to(&Identity {
@@ -2876,7 +2904,7 @@ fn isomorphic_fingerprints_skip_identical_updates_and_never_skip_divergent_or_ze
     let batch = sample_multi_row_batch(1, 2);
     let began = Instant::now();
     let outcome = sanitizer
-        .verify(1, runtime_only, vec![batch])
+        .verify(1, runtime_only, vec![batch], None)
         .expect("isomorphic same-epoch update skips GPU replay cleanly");
     assert_eq!(outcome.verdict, Verdict::Admitted);
     assert_eq!(outcome.forward_ms, 0);
@@ -2908,13 +2936,186 @@ fn hold_of_a_published_epoch_returns_immediately() {
     // An earlier update of the epoch published the reference: `hold()` computes nothing.
     let batch = sample_multi_row_batch(7, 2);
     let began = Instant::now();
-    sanitizer.hold(vec![batch]);
+    sanitizer.hold(vec![batch], None);
     assert!(
         began.elapsed() < Duration::from_millis(50),
         "hold() of an epoch that published its GoldenRef must return immediately, took {:?}",
         began.elapsed()
     );
     sanitizer.release_hold();
+}
+
+/// A predecessor's reference that replayed other steps than the target (another speculative
+/// stride verifies four positions of a slot per decode step where the target verifies one) is
+/// compared row by row where both computed the same prediction: the same slot and position in
+/// the same context. A row the reference computed only in another context diverged; a position
+/// the reference never computed is no row of the comparison.
+#[test]
+fn a_reference_of_other_replay_steps_is_compared_by_the_place_each_row_predicts() {
+    use super::numeric_gate::{CalibrationBaseline, GateTally};
+    use super::replay::{RowPlace, SuiteOutputs};
+
+    let page = 16_u32;
+    let vocab = 64_usize;
+    let rows: Vec<ReplayRow> = (0..2_u64)
+        .map(|id| {
+            let prefix: Vec<u32> = (0..100_u32).map(|k| (id as u32 * 7 + k) % 50 + 1).collect();
+            sample_row(
+                id + 1,
+                &prefix,
+                &[10 + id as u32],
+                &[
+                    20 + id as u32,
+                    30 + id as u32,
+                    40 + id as u32,
+                    50 + id as u32,
+                ],
+                ReplayKind::Decode,
+            )
+        })
+        .collect();
+    let all: Vec<usize> = (0..rows.len()).collect();
+    let mut shape = test_shape(4);
+    shape.vocabulary = vocab as u32;
+    let plan = ReplayPlan::build_subset(&rows, &all, &shape, page, false).expect("target plan");
+
+    // A row's logits are a function of the context it is conditioned on alone, as a model's
+    // are: one-hot at an argmax the context names.
+    let context = |slot: u32, position: u32, diverged: bool| -> u64 {
+        u64::from(slot) << 40 | u64::from(position) << 1 | u64::from(diverged)
+    };
+    let logits_of = |context: u64| -> Vec<f32> {
+        (0..vocab)
+            .map(|v| {
+                if v == (context % vocab as u64) as usize {
+                    5.0
+                } else {
+                    0.0
+                }
+            })
+            .collect()
+    };
+
+    // The target: one row per slot and scored step, at consecutive positions from 1000. Slot 2
+    // chose another token at its third scored row, so its later rows are in another context.
+    let mut next_position: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut target_places = Vec::new();
+    let steps = plan
+        .steps
+        .iter()
+        .map(|step| {
+            let slots = step.logits_slots(&plan.buckets[step.bucket]);
+            let mut places = Vec::with_capacity(slots.len());
+            let mut logits = Vec::with_capacity(slots.len() * vocab);
+            for &slot in &slots {
+                // The unscored prefix chunks predict nothing the comparison reads.
+                if !step.scored {
+                    places.push(RowPlace {
+                        slot,
+                        position: 0,
+                        context: 0,
+                    });
+                    continue;
+                }
+                let position = next_position.entry(slot).or_insert(1000);
+                let diverged = slot == 2 && *position >= 1002;
+                let place = RowPlace {
+                    slot,
+                    position: *position,
+                    context: context(slot, *position, diverged),
+                };
+                *position += 1;
+                logits.extend(logits_of(place.context));
+                places.push(place);
+            }
+            if step.scored {
+                target_places.extend(places.iter().copied());
+            }
+            StepOutputs {
+                rows: slots.len(),
+                chosen: vec![0; slots.len()],
+                logits: if step.scored { logits } else { Vec::new() },
+                futures: Vec::new(),
+                lengths: Vec::new(),
+                scored: step.scored,
+                places,
+                inputs: Vec::new(),
+            }
+        })
+        .collect();
+    let target = SuiteOutputs { steps };
+
+    // The reference: decode steps of stride 4 over every slot the target scored, covering the
+    // positions 1000 to 1003 in the undiverged contexts, and position 1001 once more in a
+    // rejected draft's context, which pairs with nothing.
+    let slots: BTreeSet<u32> = target_places.iter().map(|place| place.slot).collect();
+    let mut places = Vec::new();
+    for &slot in &slots {
+        for position in 1000..1004 {
+            places.push(RowPlace {
+                slot,
+                position,
+                context: context(slot, position, false),
+            });
+        }
+        places.push(RowPlace {
+            slot,
+            position: 1001,
+            context: context(slot, 1001, false) ^ 0xff,
+        });
+    }
+    let reference = SuiteOutputs {
+        steps: vec![StepOutputs {
+            rows: places.len(),
+            chosen: vec![0; places.len()],
+            logits: places
+                .iter()
+                .flat_map(|place| logits_of(place.context))
+                .collect(),
+            futures: Vec::new(),
+            lengths: Vec::new(),
+            scored: true,
+            places,
+            inputs: Vec::new(),
+        }],
+    };
+
+    let tally = GateTally::of_refs(&plan, &[Some(&reference)], &[Some(&target)]);
+    let covered = |place: &RowPlace| (1000..1004).contains(&place.position);
+    let expected = target_places.iter().filter(|place| covered(place)).count();
+    let diverged = target_places
+        .iter()
+        .filter(|place| covered(place) && place.slot == 2 && place.position >= 1002)
+        .count();
+    assert!(expected > diverged && diverged > 0);
+    assert!(!tally.suite_mismatch);
+    assert_eq!(tally.non_finite_rows, 0);
+    assert_eq!(tally.diverged_rows, diverged);
+    assert_eq!(tally.js.len(), expected - diverged);
+    let metrics = tally.into_metrics(
+        CalibrationBaseline {
+            eps_nat_max: 0.0,
+            eps_nat_mean: 0.0,
+            rows: expected,
+            non_finite_rows: 0,
+            ..CalibrationBaseline::default()
+        },
+        DEFAULT_SANITIZER_TOLERANCE,
+    );
+    assert_eq!(metrics.d_max, 0.0);
+    assert_eq!(metrics.expected_rows, expected);
+    assert_eq!(
+        evaluate_gate(&metrics, DEFAULT_SANITIZER_TOLERANCE),
+        Verdict::Admitted
+    );
+
+    // The same reference with its places left out, as a build before row places published it,
+    // replayed other steps than the target and is refused as such, never compared out of step.
+    let mut unplaced = reference.clone();
+    unplaced.steps[0].places.clear();
+    let tally = GateTally::of_refs(&plan, &[Some(&unplaced)], &[Some(&target)]);
+    assert!(tally.suite_mismatch);
+    assert!(tally.l_inf.is_nan());
 }
 
 /// Cross-epoch replay comparing a predecessor captured at `chunked_prefill_size = 1024`
@@ -2991,6 +3192,8 @@ fn cross_chunk_scored_step_alignment_passes_gate_forced_replay_and_rejects_score
                         futures: Vec::new(),
                         lengths: Vec::new(),
                         scored: false,
+                        places: Vec::new(),
+                        inputs: Vec::new(),
                     };
                 }
                 let scored_ord = ord;
@@ -3011,6 +3214,8 @@ fn cross_chunk_scored_step_alignment_passes_gate_forced_replay_and_rejects_score
                     futures: Vec::new(),
                     lengths: Vec::new(),
                     scored: true,
+                    places: Vec::new(),
+                    inputs: Vec::new(),
                 }
             })
             .collect();
@@ -3074,6 +3279,8 @@ fn cross_chunk_scored_step_alignment_passes_gate_forced_replay_and_rejects_score
                     futures: Vec::new(),
                     lengths: Vec::new(),
                     scored: false,
+                    places: Vec::new(),
+                    inputs: Vec::new(),
                 }));
             }
             // Emit deliberately different chosen tokens `(99)` so every scored step forces
@@ -3087,6 +3294,8 @@ fn cross_chunk_scored_step_alignment_passes_gate_forced_replay_and_rejects_score
                 futures: Vec::new(),
                 lengths: Vec::new(),
                 scored: true,
+                places: Vec::new(),
+                inputs: Vec::new(),
             }))
         }
         fn force(&mut self, slot: u32, futures: &[u32]) -> Result<()> {
@@ -3209,6 +3418,8 @@ fn a_rank_without_logits_executes_every_step_of_the_replay() {
                 futures: Vec::new(),
                 lengths: Vec::new(),
                 scored: false,
+                places: Vec::new(),
+                inputs: Vec::new(),
             }))
         }
 
@@ -3293,12 +3504,15 @@ fn sanitizer_and_member_specs_adopt_tuned_chunked_prefill_size() {
     tuned_config.sanitizer.tolerance = 2.5;
     sanitizer.apply_engine_config(&tuned_config);
 
-    let spec = sanitizer.build_spec(&sanitizer.settings(), Vec::new());
+    let spec = sanitizer.build_spec(&sanitizer.settings(), Vec::new(), None);
     assert_eq!(
         spec.launch.engine_config.scheduler.chunked_prefill_size,
         NonZeroUsize::new(512)
     );
     assert_eq!(spec.launch.engine_config.sanitizer.tolerance, 2.5);
+
+    let room_maker: crate::storage::client::RoomMaker = Arc::new(|_| Ok(()));
+    member.take_room_through(room_maker);
 
     let start = MemberStart {
         instance: 1,
@@ -3308,8 +3522,13 @@ fn sanitizer_and_member_specs_adopt_tuned_chunked_prefill_size() {
         golden: Box::new(spec.golden.clone()),
         batches: Vec::new(),
         replay_tokens: spec.replay_tokens,
+        own_room: true,
     };
     let member_spec = member.build_spec(&start);
+    assert!(
+        member_spec.room.is_some(),
+        "a serving epoch's peer member must carry the peer's own-room maker"
+    );
     assert_eq!(
         member_spec
             .launch
@@ -3321,6 +3540,15 @@ fn sanitizer_and_member_specs_adopt_tuned_chunked_prefill_size() {
     assert_eq!(
         member.launch_config().scheduler.chunked_prefill_size,
         NonZeroUsize::new(512)
+    );
+
+    let succession_start = MemberStart {
+        own_room: false,
+        ..start
+    };
+    assert!(
+        member.build_spec(&succession_start).room.is_none(),
+        "a starting epoch's succession member must not ask the scheduler node for own-epoch room"
     );
 }
 
@@ -3514,6 +3742,7 @@ fn cross_epoch_isomorphic_skip_rejects_every_weight_numerical_config_package_and
             build_digest: bd,
             kernel_digest: [0x42; 32],
             options_digest: options_digest_of(g),
+            speculative: None,
         };
 
     let base_id = make_identity(&cfg, &golden, build_digest);
@@ -3528,6 +3757,8 @@ fn cross_epoch_isomorphic_skip_rejects_every_weight_numerical_config_package_and
                 futures: Vec::new(),
                 lengths: Vec::new(),
                 scored: true,
+                places: Vec::new(),
+                inputs: Vec::new(),
             }],
         },
         calibration: CalibrationBaseline {
@@ -3717,7 +3948,7 @@ fn hold_cancels_an_active_verify_and_returns_without_waiting_for_the_timeout() {
     active_rx.recv().unwrap();
 
     let began = Instant::now();
-    sanitizer.hold(Vec::new());
+    sanitizer.hold(Vec::new(), None);
     let elapsed = began.elapsed();
     let was_cancelled = verify_thread.join().unwrap();
 
@@ -3904,6 +4135,8 @@ fn serving_aligned_padded_buckets_calibrate_and_evaluate_active_rows() {
                         futures: Vec::new(),
                         lengths: Vec::new(),
                         scored: false,
+                        places: Vec::new(),
+                        inputs: Vec::new(),
                     };
                 }
                 if require_padded {
@@ -3931,6 +4164,8 @@ fn serving_aligned_padded_buckets_calibrate_and_evaluate_active_rows() {
                     futures: vec![vec![1, 2, 3, 4]; slot_count],
                     lengths: vec![512; slot_count],
                     scored: true,
+                    places: Vec::new(),
+                    inputs: Vec::new(),
                 }
             })
             .collect();
@@ -4249,6 +4484,7 @@ fn published_calibration_states_its_sample_and_is_reused_with_it() {
         build_digest: [3; 32],
         kernel_digest: [4; 32],
         options_digest: [5; 32],
+        speculative: None,
     };
     let outputs = SuiteOutputs {
         steps: vec![StepOutputs {
@@ -4258,6 +4494,8 @@ fn published_calibration_states_its_sample_and_is_reused_with_it() {
             futures: Vec::new(),
             lengths: Vec::new(),
             scored: true,
+            places: Vec::new(),
+            inputs: Vec::new(),
         }],
     };
     let measured = CalibrationBaseline {
@@ -4366,7 +4604,7 @@ fn abandon_cancels_the_active_run_and_returns_without_waiting_for_it() {
     // The handle admits no further publish: it returns without starting one, where an open
     // handle would refuse to start a run beside the live one.
     sanitizer
-        .publish_reference(vec![sample_multi_row_batch(950, 2)])
+        .publish_reference(vec![sample_multi_row_batch(950, 2)], None)
         .expect("an abandoned handle starts no publish");
     assert!(!sanitizer.has_published());
 
@@ -4397,7 +4635,7 @@ fn verify_waiting_for_a_resolving_generation_ends_when_the_sanitizer_closes() {
     let verifying = {
         let sanitizer = Arc::clone(&sanitizer);
         std::thread::spawn(move || {
-            let outcome = sanitizer.verify(2, gen0, vec![sample_multi_row_batch(960, 2)]);
+            let outcome = sanitizer.verify(2, gen0, vec![sample_multi_row_batch(960, 2)], None);
             let _ = ended_tx.send(outcome.map(|_| ()));
         })
     };
@@ -4874,4 +5112,380 @@ fn a_single_real_row_is_calibrated_at_the_design_width() {
     // Calibrating the same real row again measures the same bound.
     let (_, again) = calibrated(&single);
     assert_eq!(again, single_cal);
+}
+
+/// A replay side whose logits are a fixed function of each row's context, as a model's are, and
+/// which verifies speculative drafts greedily: a draft is accepted while it equals the token the
+/// row before it chose, the slot commits through its last accepted draft, and the next step's
+/// first input is the token chosen after it. It proposes as many drafts as the replayed plan's
+/// verification steps carry. Its choices lie in the upper half of the vocabulary and its drafter
+/// proposes tokens of the lower half, as the replayed rows' recorded tokens are, so every draft it
+/// verifies is rejected.
+struct ContextModel {
+    vocab: u32,
+    /// Tokens fed to each slot by absolute position.
+    fed: BTreeMap<u32, Vec<u32>>,
+    /// Each slot's next inputs `[token, draft_1, ...]`.
+    next: BTreeMap<u32, Vec<u32>>,
+}
+
+impl ContextModel {
+    fn new(vocab: u32) -> Self {
+        Self {
+            vocab,
+            fed: BTreeMap::new(),
+            next: BTreeMap::new(),
+        }
+    }
+
+    /// The token the model chooses after `context`, always in the upper half of the vocabulary.
+    fn choose(&self, context: &[u32]) -> u32 {
+        let half = self.vocab / 2;
+        let digest = context.iter().fold(17_u32, |digest, &token| {
+            digest.wrapping_mul(31).wrapping_add(token + 1)
+        });
+        half + digest % half
+    }
+}
+
+impl ReplaySide for ContextModel {
+    fn start(&mut self, _plan: &ReplayPlan) -> Result<()> {
+        self.fed.clear();
+        self.next.clear();
+        Ok(())
+    }
+
+    fn step(&mut self, plan: &ReplayPlan, index: usize) -> Result<Option<StepOutputs>> {
+        let step = &plan.steps[index];
+        let decode = plan.buckets[step.bucket].is_decode();
+        let drafts = plan
+            .buckets
+            .iter()
+            .map(|bucket| bucket.stride())
+            .max()
+            .unwrap_or(1)
+            - 1;
+        let rows = &step.columns.rows;
+        let mut outputs = StepOutputs {
+            scored: step.scored,
+            ..StepOutputs::default()
+        };
+        for call in &rows.calls {
+            let first = rows.query_offsets[call.rows.start as usize] as usize;
+            let end = rows.query_offsets[call.rows.end as usize] as usize;
+            let next = self.next.get(&call.slot).cloned().unwrap_or_default();
+            let mut fed = self.fed.remove(&call.slot).unwrap_or_default();
+            let mut chosen = Vec::new();
+            for token in first..end {
+                let id = u32::try_from(step.columns.input_ids[token])
+                    .unwrap_or_else(|_| next[token - first]);
+                fed.truncate(rows.positions[token] as usize);
+                fed.push(id);
+                // A decode row emits logits on every token, a prefill row on its last one.
+                if decode || token + 1 == end {
+                    chosen.push(self.choose(&fed));
+                }
+            }
+            self.fed.insert(call.slot, fed);
+
+            // Greedy verification: inputs after the first are drafts of the tokens chosen before.
+            let accepted = match decode {
+                true => (1..end - first)
+                    .take_while(|&draft| next.get(draft) == chosen.get(draft - 1))
+                    .count(),
+                false => 0,
+            };
+            let committed = match decode {
+                true => rows.positions[first] as u32 + accepted as u32 + 1,
+                false => rows.positions[end - 1] as u32 + 1,
+            };
+            let bonus = if decode {
+                chosen[accepted]
+            } else {
+                chosen[chosen.len() - 1]
+            };
+            let half = self.vocab / 2;
+            let future: Vec<u32> = std::iter::once(bonus)
+                .chain((1..=drafts).map(|draft| (bonus + draft) % half))
+                .collect();
+            self.next.insert(call.slot, future.clone());
+
+            for &token in &chosen {
+                if step.scored {
+                    outputs
+                        .logits
+                        .extend((0..self.vocab).map(|v| if v == token { 5.0_f32 } else { 0.0 }));
+                }
+            }
+            outputs.rows += chosen.len();
+            outputs.chosen.extend(chosen);
+            if drafts > 0 {
+                outputs.futures.push(future);
+                outputs.lengths.push(committed);
+            }
+        }
+        Ok(Some(outputs))
+    }
+
+    fn force(&mut self, slot: u32, futures: &[u32]) -> Result<()> {
+        let next = self.next.entry(slot).or_default();
+        if next.len() < futures.len() {
+            next.resize(futures.len(), 0);
+        }
+        next[..futures.len()].copy_from_slice(futures);
+        Ok(())
+    }
+
+    fn verify_poison(&mut self) -> Result<Option<PoisonTampering>> {
+        Ok(None)
+    }
+}
+
+/// The same replayed rows run once without speculative decoding and once verifying three drafts
+/// per step, each in turn the reference the other is teacher-forced onto. Every position both
+/// replays computed for a slot is an expected row; the candidate is fed the reference's token at
+/// every position, so each such row is compared, except a row after a verification step that
+/// rejected a draft, whose recurrent state rolled back to another commit length than the other
+/// replay's: that row diverged and is not compared.
+#[test]
+fn replays_of_other_speculative_strides_compare_every_position_both_computed() {
+    use super::replay::RowPlace;
+
+    let vocab = 64_u32;
+    // Two decode rows captured on a speculative server (the step carries three drafts), whose
+    // recorded tokens lie in the lower half of the vocabulary the model never chooses.
+    let rows: Vec<ReplayRow> = (0..2_u32)
+        .map(|row| {
+            let prefix: Vec<u32> = (0..100).map(|k| (row * 7 + k) % 30 + 1).collect();
+            sample_row(
+                u64::from(row) + 1,
+                &prefix,
+                &[1 + row, 2 + row, 3 + row, 4 + row],
+                &[10 + row, 11 + row, 12 + row, 13 + row],
+                ReplayKind::Decode,
+            )
+        })
+        .collect();
+    let all: Vec<usize> = (0..rows.len()).collect();
+    let plan = |drafts: u32| {
+        let mut shape = test_shape(4);
+        shape.vocabulary = vocab;
+        shape.drafts = drafts;
+        ReplayPlan::build_subset(&rows, &all, &shape, 16, false).expect("replay plan")
+    };
+
+    // The first input position at which a run's rows of a slot follow a draft rejection: the end
+    // of the slot's first verification step that committed short of the positions it fed.
+    let rejections = |plan: &ReplayPlan, outputs: &SuiteOutputs| -> BTreeMap<u32, u32> {
+        let mut first = BTreeMap::new();
+        for (step, out) in plan.steps.iter().zip(&outputs.steps) {
+            for (index, &slot) in step.columns.slots.iter().enumerate() {
+                let slot = slot as u32;
+                let end = out
+                    .places
+                    .iter()
+                    .filter(|place| place.slot == slot)
+                    .map(|place| place.position)
+                    .max();
+                if let (Some(end), Some(&committed)) = (end, out.lengths.get(index))
+                    && committed < end
+                {
+                    first.entry(slot).or_insert(end);
+                }
+            }
+        }
+        first
+    };
+
+    for (reference_drafts, candidate_drafts) in [(0, 3), (3, 0)] {
+        let reference_plan = plan(reference_drafts);
+        let candidate_plan = plan(candidate_drafts);
+        let reference = run_replay_steps(&mut ContextModel::new(vocab), &reference_plan, None)
+            .expect("reference replay")
+            .expect("reference outputs");
+        let candidate = run_replay_steps(
+            &mut ContextModel::new(vocab),
+            &candidate_plan,
+            Some(&reference),
+        )
+        .expect("candidate replay")
+        .expect("candidate outputs");
+
+        // Expected rows: the candidate's scored rows at a slot and position the reference scored.
+        let computed: BTreeSet<(u32, u32)> = reference
+            .scored_steps()
+            .iter()
+            .flat_map(|step| step.places.iter().map(|place| (place.slot, place.position)))
+            .collect();
+        let shared: Vec<RowPlace> = candidate
+            .scored_steps()
+            .iter()
+            .flat_map(|step| step.places.iter().copied())
+            .filter(|place| computed.contains(&(place.slot, place.position)))
+            .collect();
+        // Diverged rows: those after a rejection in either replay.
+        let rejected = [
+            rejections(&reference_plan, &reference),
+            rejections(&candidate_plan, &candidate),
+        ];
+        let after_rejection = |place: &RowPlace| {
+            rejected.iter().any(|first| {
+                first
+                    .get(&place.slot)
+                    .is_some_and(|&end| place.position > end)
+            })
+        };
+        let diverged = shared.iter().filter(|place| after_rejection(place)).count();
+
+        let tally = GateTally::of_refs(&candidate_plan, &[Some(&reference)], &[Some(&candidate)]);
+        let case =
+            format!("{reference_drafts} reference drafts, {candidate_drafts} candidate drafts");
+        assert!(diverged > 0 && shared.len() > diverged, "{case}");
+        assert!(!tally.suite_mismatch, "{case}");
+        assert_eq!(tally.non_finite_rows, 0, "{case}");
+        assert_eq!(tally.expected_rows, shared.len(), "{case}");
+        assert_eq!(tally.diverged_rows, diverged, "{case}");
+        assert_eq!(tally.js.len(), shared.len() - diverged, "{case}");
+        assert!(tally.js.iter().all(|&js| js == 0.0), "{case}");
+    }
+}
+
+/// A target whose speculative decoding differs from the predecessor's reference replays its
+/// cross-epoch comparison under the speculative decoding the reference states, so both run the
+/// same steps: every row the target computes is a row of the reference in the same context, and
+/// identical computations compare with zero divergence in both directions (a plain target against
+/// a reference of three drafts, and the reverse). A reference that states no speculative decoding
+/// is replayed under the target's own and aligned by step order: equal speculative decoding
+/// compares every row, another one is refused.
+#[test]
+fn a_target_replays_under_the_speculative_decoding_its_reference_states() {
+    use super::published::{Speculation, decode_published, encode_published};
+    use super::replay::RowPlace;
+
+    let vocab = 64_u32;
+    let rows: Vec<ReplayRow> = (0..2_u32)
+        .map(|row| {
+            let prefix: Vec<u32> = (0..100).map(|k| (row * 7 + k) % 30 + 1).collect();
+            sample_row(
+                u64::from(row) + 1,
+                &prefix,
+                &[1 + row, 2 + row, 3 + row, 4 + row],
+                &[10 + row, 11 + row, 12 + row, 13 + row],
+                ReplayKind::Decode,
+            )
+        })
+        .collect();
+    let batch = ReplayBatch { seq: 0, rows };
+    let all: Vec<usize> = (0..batch.rows.len()).collect();
+    let shape = |drafts: u32| ReplayShape {
+        vocabulary: vocab,
+        drafts,
+        ..test_shape(4)
+    };
+    let plan = |shape: &ReplayShape| {
+        ReplayPlan::build_subset(&batch.rows, &all, shape, 16, false).expect("replay plan")
+    };
+    let speculation = |drafts: u32| Speculation {
+        drafts,
+        rejection: hlse::progress::Rule::Standard,
+        drafting: hlse::progress::Drafting::Argmax,
+        acceptance_length: None,
+        drafter: None,
+    };
+    // The reference an epoch of `drafts` drafts publishes, as its successor reads it back.
+    let published = |drafts: u32, speculative: Option<Speculation>| {
+        let outputs = run_replay_steps(&mut ContextModel::new(vocab), &plan(&shape(drafts)), None)
+            .expect("reference replay")
+            .expect("reference outputs");
+        let identity = Identity {
+            checkpoint: "/checkpoints/model".into(),
+            format: "auto:BFloat16".into(),
+            batch_digest: batch_digest(&batch),
+            layout: "Model [text tp1 pp1 Local None]".into(),
+            weights_digest: [1; 32],
+            config_digest: [2; 32],
+            build_digest: [3; 32],
+            kernel_digest: [4; 32],
+            options_digest: [5; 32],
+            speculative,
+        };
+        let encoded =
+            encode_published(&identity, &batch, &outputs, &CalibrationBaseline::default())
+                .expect("encoded reference");
+        decode_published(&encoded).expect("decoded reference")
+    };
+    let scored_places = |outputs: &SuiteOutputs| -> Vec<Vec<RowPlace>> {
+        outputs
+            .scored_steps()
+            .iter()
+            .map(|step| step.places.clone())
+            .collect()
+    };
+
+    for (reference_drafts, target_drafts) in [(3, 0), (0, 3)] {
+        let case = format!("{reference_drafts} reference drafts, {target_drafts} target drafts");
+        let reference = published(reference_drafts, Some(speculation(reference_drafts)));
+        let stated = reference.identity.speculative.as_ref().expect("stated");
+        assert_eq!(stated, &speculation(reference_drafts), "{case}");
+
+        // The target replays under the reference's speculative decoding.
+        let replayed = ReplayShape {
+            drafts: stated.drafts,
+            ..shape(target_drafts)
+        };
+        let target_plan = plan(&replayed);
+        let target = run_replay_steps(
+            &mut ContextModel::new(vocab),
+            &target_plan,
+            Some(&reference.outputs),
+        )
+        .expect("target replay")
+        .expect("target outputs");
+        assert_eq!(
+            scored_places(&target),
+            scored_places(&reference.outputs),
+            "{case}"
+        );
+
+        let tally = GateTally::of_refs(&target_plan, &[Some(&reference.outputs)], &[Some(&target)]);
+        let rows: usize = target.scored_steps().iter().map(|step| step.rows).sum();
+        assert!(rows > 0, "{case}");
+        assert!(!tally.suite_mismatch, "{case}");
+        assert_eq!(tally.non_finite_rows, 0, "{case}");
+        assert_eq!(tally.expected_rows, rows, "{case}");
+        assert_eq!(tally.diverged_rows, 0, "{case}");
+        assert_eq!(tally.js.len(), rows, "{case}");
+        assert!(tally.js.iter().all(|&js| js == 0.0), "{case}");
+
+        // A reference that states no speculative decoding is replayed under the target's own:
+        // aligned by step order, compared when both ran the same steps and refused otherwise.
+        let unstated = published(reference_drafts, None);
+        assert!(
+            unstated
+                .outputs
+                .steps
+                .iter()
+                .all(|step| step.places.is_empty()),
+            "{case}"
+        );
+        for drafts in [reference_drafts, target_drafts] {
+            let own_plan = plan(&shape(drafts));
+            let own = run_replay_steps(
+                &mut ContextModel::new(vocab),
+                &own_plan,
+                Some(&unstated.outputs),
+            )
+            .expect("target replay")
+            .expect("target outputs");
+            let tally = GateTally::of_refs(&own_plan, &[Some(&unstated.outputs)], &[Some(&own)]);
+            assert_eq!(
+                tally.suite_mismatch,
+                drafts != reference_drafts,
+                "{case}, {drafts}"
+            );
+            if drafts == reference_drafts {
+                assert!(tally.js.iter().all(|&js| js == 0.0), "{case}");
+            }
+        }
+    }
 }

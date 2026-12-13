@@ -293,6 +293,7 @@ pub fn stated_request(request: &Request, session: &str, of: &dyn Fn(ClientId) ->
         Request::Instance => "instance".into(),
         Request::Lease { arena } => format!("lease a={arena}"),
         Request::Owners => "owners".to_owned(),
+        Request::Admission { open } => format!("admission open={open}"),
         Request::Take {
             owner,
             session: from,

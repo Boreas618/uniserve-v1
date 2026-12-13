@@ -1042,9 +1042,28 @@ impl ModelRunner {
         pages: Option<PrivateReservation>,
         graphs: impl FnOnce(u64) -> Result<Graphs>,
     ) -> Result<Form> {
+        self.shape_buckets(
+            (options.buckets.clone(), options.candidates),
+            model,
+            (background, device),
+            pages,
+            None,
+            graphs,
+        )
+    }
+
+    pub(super) fn shape_buckets(
+        &self,
+        (configured_buckets, candidates): (Buckets, u32),
+        model: &Arc<crate::package::PackageModel>,
+        (background, device): (&platform::Background, bool),
+        pages: Option<PrivateReservation>,
+        alt_cache: Option<&crate::storage::pool::KvStorage>,
+        graphs: impl FnOnce(u64) -> Result<Graphs>,
+    ) -> Result<Form> {
         let mut config = StepConfig {
-            buckets: options.buckets.clone(),
-            candidates: options.candidates,
+            buckets: configured_buckets,
+            candidates,
             ..self.active.config.clone()
         };
         for bucket in config.buckets.iter() {
@@ -1125,10 +1144,16 @@ impl ModelRunner {
             )));
         }
 
-        // The recurrent state the shape steps through, its own step pages mapped on the device
-        // when it needs more than the arena laid out; last, so nothing after it can refuse the
-        // shape while it holds them.
-        let state = self.shape_state(background, &config, device, pages)?;
+        // The recurrent state the shape steps through: when an explicit alternate cache is supplied
+        // (such as a temporary wider PoisonPool opened for replaying a predecessor's speculative
+        // steps), bind its natively-sized step pages directly; otherwise take from `self.arena`
+        // (mapping a spare segment when the shape steps through more than the arena laid out).
+        let state = match alt_cache {
+            Some(cache) => {
+                plan::wiring::state(cache, &config, stream.map(|s| (background, s)), None)?
+            }
+            None => self.shape_state(background, &config, device, pages)?,
+        };
 
         let policy = Policy::new(
             (model.builtins(), model.module().as_ref()),

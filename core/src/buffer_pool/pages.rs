@@ -414,6 +414,32 @@ pub(crate) struct Paging {
     /// entire `unpublished` map (`#1433` A2). Stale keys removed from `unpublished` are lazily
     /// skipped on pop. Rebuilt from `unpublished` on snapshot restore (`FORMATS` stays 17).
     pub(crate) unpublished_queues: DenseMap<u32, FifoQueue<UnpublishedKey>>,
+    /// The ends of moves carried out whose block a copy of the pool still reads, in the order
+    /// they came ([`BufferPool::answered`]): each move stays in flight, its old place the block's
+    /// page, until no copy reads the block, and its ledger takes the end then
+    /// ([`BufferPool::answer_held_ends`]).
+    pub(crate) held_ends: Vec<HeldEnd>,
+}
+
+/// The end of a move whose workers carried it out while a copy of the pool read the moved block.
+///
+/// A copy reads the pages its block stated when the copy was planned: for a block that moved
+/// meanwhile, the move's old place. Taking the end would make the new place the block's page and
+/// retire the old one under the stamps of the batches that read it, which no copy is among, so
+/// the old place could be placed again and cleared while the copy still reads it. The pool holds
+/// the end instead, and its ledger takes it once no copy reads the block: the old place is then
+/// retired under the same stamps, which those batches reached already.
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
+pub(crate) struct HeldEnd {
+    /// The ledger the move is in flight in (for a publish across ledgers, the read-only one).
+    pub(crate) ledger: LedgerId,
+    /// The queue pair whose workers ended the move.
+    pub(crate) owner: QueueId,
+    /// The move's number in its ledger.
+    pub(crate) id: u64,
+    /// The stamps of the last batches launched with the page's old place.
+    pub(crate) after: Vec<arena::Stamp>,
 }
 
 impl Paging {
@@ -453,12 +479,133 @@ impl Paging {
             next_set: 0,
             unpublished: DenseMap::new(),
             unpublished_queues: DenseMap::new(),
+            held_ends: Vec::new(),
         };
         proof {
             reveal(super::dirty_ledgers_wf);
             reveal(unpublished_queues_wf);
         }
         res
+    }
+
+    /// Re-inserts entries from `saved` in each arena's FIFO queue order (`saved.queues`),
+    /// optionally excluding entries belonging to `exclude_ledger`, so neither swap-removals in
+    /// `saved.map` nor snapshot restoration can scramble retry pop order.
+    pub(crate) fn reinsert_saved(
+        &mut self,
+        mut saved: SavedUnpublished,
+        exclude_ledger: Option<LedgerId>,
+    )
+        requires
+            old(self).wf(),
+            saved.wf(),
+        ensures
+            final(self).wf(),
+            final(self).ledgers == old(self).ledgers,
+            final(self).dirty_ledgers == old(self).dirty_ledgers,
+            final(self).placing == old(self).placing,
+            final(self).places == old(self).places,
+            final(self).next_set == old(self).next_set,
+            final(self).held_ends == old(self).held_ends,
+    {
+        proof {
+            reveal(unpublished_queues_wf);
+            saved.queues.lemma_wf_lens();
+        }
+        let qn = saved.queues.len();
+        let mut qi: usize = 0;
+        while qi < qn
+            invariant
+                self.wf(),
+                saved.wf(),
+                saved.queues.wf(),
+                qn == saved.queues.keys_spec().len(),
+                qn == saved.queues.vals_spec().len(),
+                0 <= qi <= qn,
+                self.ledgers == old(self).ledgers,
+                self.dirty_ledgers == old(self).dirty_ledgers,
+                self.placing == old(self).placing,
+                self.places == old(self).places,
+                self.next_set == old(self).next_set,
+                self.held_ends == old(self).held_ends,
+            decreases qn - qi,
+        {
+            proof {
+                reveal(unpublished_queues_wf);
+                saved.queues.lemma_map_view_at(qi as int);
+            }
+            let qlen = saved.queues.val_at(qi).len();
+            let mut j: usize = 0;
+            while j < qlen
+                invariant
+                    self.wf(),
+                    saved.wf(),
+                    saved.queues.wf(),
+                    qn == saved.queues.keys_spec().len(),
+                    qn == saved.queues.vals_spec().len(),
+                    0 <= qi < qn,
+                    qlen == saved.queues.vals_spec()[qi as int].view().len(),
+                    saved.queues.vals_spec()[qi as int].wf(),
+                    0 <= j <= qlen,
+                    self.ledgers == old(self).ledgers,
+                    self.dirty_ledgers == old(self).dirty_ledgers,
+                    self.placing == old(self).placing,
+                    self.places == old(self).places,
+                    self.next_set == old(self).next_set,
+                    self.held_ends == old(self).held_ends,
+                decreases qlen - j,
+            {
+                if let Some(&key) = saved.queues.val_at(qi).get(j) {
+                    if let Some(item) = saved.map.remove(&key) {
+                        let keep = match exclude_ledger {
+                            Some(ledger) => {
+                                item.ledger.0.0 != ledger.0.0
+                                    || item.ledger.0.1 != ledger.0.1
+                                    || item.ledger.1 != ledger.1
+                            },
+                            None => true,
+                        };
+                        if keep {
+                            self.insert_unpublished(key, item);
+                        }
+                    }
+                }
+                j = j + 1;
+            }
+            qi = qi + 1;
+        }
+        // Preserve any entry that was present in `saved.map` but absent from `saved.queues`.
+        let rem = saved.map.len();
+        let mut i: usize = 0;
+        while i < rem
+            invariant
+                self.wf(),
+                saved.map.wf(),
+                rem == saved.map.keys_spec().len(),
+                0 <= i <= rem,
+                self.ledgers == old(self).ledgers,
+                self.dirty_ledgers == old(self).dirty_ledgers,
+                self.placing == old(self).placing,
+                self.places == old(self).places,
+                self.next_set == old(self).next_set,
+                self.held_ends == old(self).held_ends,
+            decreases rem - i,
+        {
+            let key = *saved.map.key_at(i);
+            let item = *saved.map.val_at(i);
+            let keep = match exclude_ledger {
+                Some(ledger) => {
+                    item.ledger.0.0 != ledger.0.0
+                        || item.ledger.0.1 != ledger.0.1
+                        || item.ledger.1 != ledger.1
+                },
+                None => true,
+            };
+            if keep {
+                self.insert_unpublished(key, item);
+            }
+            i = i + 1;
+        }
     }
 
     /// Inserts `(key, item)` into `self.unpublished` and appends `key` to its target arena's
@@ -473,6 +620,7 @@ impl Paging {
             final(self).placing == old(self).placing,
             final(self).places == old(self).places,
             final(self).next_set == old(self).next_set,
+            final(self).held_ends == old(self).held_ends,
     {
         let existed = self.unpublished.insert(key, item).is_some();
         if !existed {
@@ -491,6 +639,7 @@ impl Paging {
             final(self).placing == old(self).placing,
             final(self).places == old(self).places,
             final(self).next_set == old(self).next_set,
+            final(self).held_ends == old(self).held_ends,
             final(self).unpublished == old(self).unpublished,
             forall|q: LedgerId, idx: u32, h: arena::Held|
                 final(self).ledgers.dom_spec().contains(q)
@@ -1305,6 +1454,11 @@ impl BufferPool {
     }
 
     /// Removes page set `set` from `self.paging.placing`, transferring its block references into `ghost_held`.
+    ///
+    /// Its proof runs in a prover instance of its own: it re-establishes the reference counts of
+    /// every block after one placement leaves, which the shared instance's context of the pool's
+    /// other state otherwise outweighs.
+    #[verifier::spinoff_prover]
     pub(crate) fn placing_remove(&mut self, set: u64) -> (res: Option<Placing>)
         requires
             old(self).inv(),
@@ -1756,6 +1910,7 @@ impl BufferPool {
             final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
+        let may_free_held = !matches!(input, arena::Input::Answered(_));
         let ghost pre_ledgers = self.paging.ledgers.map_view();
         match self.paging.take_ledger_outputs(queue, input) {
             Some((lessee, first_arena, outputs)) => {
@@ -1769,7 +1924,7 @@ impl BufferPool {
                         self.handoffs.imported_by_block.dom_spec(),
                     );
                 }
-                self.drain_ledger_outputs(queue, lessee, first_arena, outputs)
+                self.drain_ledger_outputs(queue, lessee, first_arena, outputs, may_free_held)
             }
             None => Vec::new(),
         }
@@ -1814,7 +1969,7 @@ impl BufferPool {
                         self.handoffs.imported_by_block.dom_spec(),
                     );
                 }
-                self.drain_ledger_outputs(queue, lessee, first_arena, outputs)
+                self.drain_ledger_outputs(queue, lessee, first_arena, outputs, true)
             }
             None => Vec::new(),
         }
@@ -1997,12 +2152,21 @@ impl BufferPool {
 
     /// Translates `outputs` drained from ledger `queue` into backend [`Output`]s (queued via
     /// [`Self::ask`]) and internal pool [`Effect`]s in original FIFO order in O(N) time.
+    ///
+    /// `may_free_held` is `false` for [`arena::Input::Answered`]: per `emitted_one`, an
+    /// `Answered` step never releases pre-step held bytes (it only returns unused offsets from
+    /// its own allocation answer, such as an unstarted cross-ledger publish whose source set is
+    /// fixed by another open epoch). Forwarding [`Output::Freed`] to the lessee still returns
+    /// those offsets to the backend allocator, but omitting [`Effect::Freed`] prevents returning
+    /// an unused answer from self-triggering `retry_unpublished` in an infinite
+    /// `Allocate`/`Answered`/`Deallocate` livelock.
     fn drain_ledger_outputs(
         &mut self,
         queue: LedgerId,
         lessee: QueueId,
         first_arena: Option<u32>,
         mut outputs: Vec<arena::Output>,
+        may_free_held: bool,
     ) -> (effects: Vec<Effect>)
         requires
             old(self).inv(),
@@ -2057,40 +2221,42 @@ impl BufferPool {
                             }
                         },
                         None => {
-                            let mut freed: Vec<(u8, u64)> = Vec::new();
-                            let mut pi: usize = 0;
-                            while pi < pages.len()
-                                invariant
-                                    0 <= pi <= pages@.len(),
-                                decreases pages@.len() - pi,
-                            {
-                                let a = pages[pi].arena;
-                                let b = pages[pi].bytes;
-                                if a <= 255 {
-                                    let region = a as u8;
-                                    let mut found = false;
-                                    let mut fi: usize = 0;
-                                    while fi < freed.len()
-                                        invariant
-                                            0 <= fi <= freed@.len(),
-                                        decreases freed@.len() - fi,
-                                    {
-                                        if freed[fi].0 == region {
-                                            let next = super::util::sat_add_u64(freed[fi].1, b);
-                                            freed.set(fi, (region, next));
-                                            found = true;
-                                            break;
+                            if may_free_held {
+                                let mut freed: Vec<(u8, u64)> = Vec::new();
+                                let mut pi: usize = 0;
+                                while pi < pages.len()
+                                    invariant
+                                        0 <= pi <= pages@.len(),
+                                    decreases pages@.len() - pi,
+                                {
+                                    let a = pages[pi].arena;
+                                    let b = pages[pi].bytes;
+                                    if a <= 255 {
+                                        let region = a as u8;
+                                        let mut found = false;
+                                        let mut fi: usize = 0;
+                                        while fi < freed.len()
+                                            invariant
+                                                0 <= fi <= freed@.len(),
+                                            decreases freed@.len() - fi,
+                                        {
+                                            if freed[fi].0 == region {
+                                                let next = super::util::sat_add_u64(freed[fi].1, b);
+                                                freed.set(fi, (region, next));
+                                                found = true;
+                                                break;
+                                            }
+                                            fi = fi + 1;
                                         }
-                                        fi = fi + 1;
+                                        if !found {
+                                            freed.push((region, b));
+                                        }
                                     }
-                                    if !found {
-                                        freed.push((region, b));
-                                    }
+                                    pi = pi + 1;
                                 }
-                                pi = pi + 1;
-                            }
-                            if freed.len() > 0 {
-                                effects.push(Effect::Freed { freed });
+                                if freed.len() > 0 {
+                                    effects.push(Effect::Freed { freed });
+                                }
                             }
                             forward.push(Output::Freed { queue: lessee, pages });
                         },
@@ -2779,6 +2945,7 @@ impl BufferPool {
         proof { super::swap::lemma_host_lent_meta(pre_host, *self); }
         proof {
             super::lemma_regions_covered_same_runs(self.topology.regions@, pre_blocks, self.store.blocks@);
+            super::lemma_free_blocks_same_slots(self.store.free_blocks@, pre_blocks, self.store.blocks@);
             assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
                 self.store.blocks@,
                 self._ghost_held@,
@@ -3234,6 +3401,7 @@ impl BufferPool {
         proof { super::swap::lemma_host_lent_meta(pre_host, *self); }
         proof {
             super::lemma_regions_covered_same_runs(self.topology.regions@, pre_blocks, self.store.blocks@);
+            super::lemma_free_blocks_same_slots(self.store.free_blocks@, pre_blocks, self.store.blocks@);
             assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
                 self.store.blocks@,
                 self._ghost_held@,
@@ -4765,37 +4933,7 @@ impl BufferPool {
             return;
         }
         let saved = self.take_unpublished();
-        let n = saved.map.len();
-        let mut i: usize = 0;
-        while i < n
-            invariant
-                self.inv(),
-                saved.wf(),
-                n == saved.map.keys_spec().len(),
-                self._ghost_held@ == old(self)._ghost_held@,
-                self._ghost_priv@ == old(self)._ghost_priv@,
-                self._ghost_commit@ == old(self)._ghost_commit@,
-                keeps_outputs(*old(self), *self),
-                self.workload.now == old(self).workload.now,
-                self.topology.regions@ == old(self).topology.regions@,
-                self.workload.groups == old(self).workload.groups,
-                self.workload.owners == old(self).workload.owners,
-                self.store.cache == old(self).store.cache,
-                self.workload.copies == old(self).workload.copies,
-                self.topology.sessions == old(self).topology.sessions,
-                0 <= i <= n,
-            decreases n - i,
-        {
-            let key = *saved.map.key_at(i);
-            let item = *saved.map.val_at(i);
-            if item.ledger.0.0 != ledger.0.0
-                || item.ledger.0.1 != ledger.0.1
-                || item.ledger.1 != ledger.1
-            {
-                self.paging.insert_unpublished(key, item);
-            }
-            i = i + 1;
-        }
+        self.paging.reinsert_saved(saved, Some(ledger));
     }
 
     /// Removes any queued unpublished publish retry items belonging to `bid` across page indices
@@ -6022,38 +6160,7 @@ impl BufferPool {
             self.paging.unpublished_queues = items.queues;
             return;
         }
-        let n = items.map.len();
-        let mut i: usize = 0;
-        while i < n
-            invariant
-                self.inv(),
-                items.wf(),
-                n == items.map.keys_spec().len(),
-                self._ghost_held@ == old(self)._ghost_held@,
-                self._ghost_priv@ == old(self)._ghost_priv@,
-                self._ghost_commit@ == old(self)._ghost_commit@,
-                keeps_outputs(*old(self), *self),
-                self.workload.now == old(self).workload.now,
-                self.topology.regions@ == old(self).topology.regions@,
-                self.workload.groups == old(self).workload.groups,
-                self.workload.owners == old(self).workload.owners,
-                self.store.cache == old(self).store.cache,
-                self.workload.copies == old(self).workload.copies,
-                self.topology.sessions == old(self).topology.sessions,
-                self.handoffs.imports == old(self).handoffs.imports,
-                self.topology.classes == old(self).topology.classes,
-                self.topology.trial == old(self).topology.trial,
-                self.handoffs.borrows == old(self).handoffs.borrows,
-                self.paging.placing == old(self).paging.placing,
-                self.store.blocks@ == old(self).store.blocks@,
-                0 <= i <= n,
-            decreases n - i,
-        {
-            let key = *items.map.key_at(i);
-            let item = *items.map.val_at(i);
-            self.paging.insert_unpublished(key, item);
-            i = i + 1;
-        }
+        self.paging.reinsert_saved(items, None);
     }
 
     /// Collects the region indices of all epoch-private [`LEDGER_MUTABLE`] arenas leased by
@@ -6971,8 +7078,91 @@ impl BufferPool {
         Some(out)
     }
 
+    /// Whether block `block` is live in `blocks` and its pages are page set `set`.
+    pub(crate) open spec fn block_has_set(
+        blocks: Seq<Option<super::Block>>,
+        block: BlockId,
+        set: BlockId,
+    ) -> bool {
+        (block as int) < blocks.len()
+            && match blocks[block as int] {
+                Some(read) => match read.paged {
+                    Some(paged) => paged.set == set,
+                    None => false,
+                },
+                None => false,
+            }
+    }
+
+    /// Whether any block read by one copy (`reads`) has page set `set`.
+    pub(crate) open spec fn copy_reads_set(
+        blocks: Seq<Option<super::Block>>,
+        reads: Seq<BlockId>,
+        set: BlockId,
+    ) -> bool {
+        exists|r: int| 0 <= r < reads.len() && Self::block_has_set(blocks, #[trigger] reads[r], set)
+    }
+
+    /// Whether any copy of one task (`copies`) reads a block with page set `set`.
+    pub(crate) open spec fn task_copies_read_set(
+        blocks: Seq<Option<super::Block>>,
+        copies: Seq<super::types::Copy>,
+        set: BlockId,
+    ) -> bool {
+        exists|c: int|
+            0 <= c < copies.len()
+                && Self::copy_reads_set(blocks, (#[trigger] copies[c]).reads@, set)
+    }
+
+    /// Whether any live copy of the pool reads a block whose pages are page set `set`.
+    pub(crate) open spec fn spec_reads_set(&self, set: BlockId) -> bool {
+        exists|t: int|
+            0 <= t < self.workload.copies.keys_spec().len()
+                && Self::task_copies_read_set(
+                    self.store.blocks@,
+                    (#[trigger] self.workload.copies.vals_spec()[t])@,
+                    set,
+                )
+    }
+
+    /// Whether a live copy of the pool reads the block of the in-flight move numbered `id` in
+    /// `ledger`.
+    pub(crate) open spec fn spec_reads_moving(&self, ledger: LedgerId, id: u64) -> bool {
+        self.paging.ledgers.dom_spec().contains(ledger)
+            && match self.paging.ledgers.map_view()[ledger].spec_flight_set(id) {
+                Some(set) => self.spec_reads_set(set),
+                None => false,
+            }
+    }
+
+    /// Whether `answer` is the successful end of a move whose block a live copy of `self` reads.
+    pub open(in crate::buffer_pool::pages) spec fn spec_holds_move_end(
+        &self,
+        answer: Reply,
+    ) -> bool {
+        match answer.input {
+            arena::Input::Finished(end) => {
+                end.spec_ok() && self.spec_reads_moving(answer.ledger, end.spec_id())
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `pre` and `post` have identical arena ledgers and block tables.
+    pub open(in crate::buffer_pool::pages) spec fn spec_ledgers_and_blocks_unchanged(
+        pre: BufferPool,
+        post: BufferPool,
+    ) -> bool {
+        post.paging.ledgers == pre.paging.ledgers && post.store.blocks@ == pre.store.blocks@
+    }
+
     /// The end of an allocator's question or of a move, made by consuming its token: given to
     /// the ledger of the queue pair whose allocator was asked.
+    ///
+    /// The end of a move its workers carried out while a copy of the pool reads the moved block
+    /// is held instead ([`HeldEnd`]): the copy reads the block's old place, which the end would
+    /// retire, so the move stays in flight and the old place the block's page until no copy reads
+    /// the block ([`Self::answer_held_ends`]).
     pub fn answered(&mut self, answer: Reply)
         requires
             old(self).inv(),
@@ -6982,7 +7172,26 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
+            old(self).spec_holds_move_end(answer)
+                ==> BufferPool::spec_ledgers_and_blocks_unchanged(*old(self), *final(self)),
     {
+        let held = match &answer.input {
+            arena::Input::Finished(end) => end.ok() && self.reads_moving(answer.ledger, end.id()),
+            _ => false,
+        };
+        if held {
+            if let arena::Input::Finished(end) = answer.input {
+                let id = end.id();
+                self.paging.held_ends.push(HeldEnd {
+                    ledger: answer.ledger,
+                    owner: answer.owner,
+                    id,
+                    after: end.into_after(),
+                });
+            }
+            return;
+        }
+
         let effects = self.ledger_take(answer.ledger, answer.input);
         self.apply(effects);
         if answer.vacated.len() > 0 {
@@ -6991,6 +7200,171 @@ impl BufferPool {
             self.ask(freed);
         }
         self.settle();
+    }
+
+    /// Gives each held end of a move whose block no copy of the pool reads any more to its
+    /// ledger, in the order the ends came, as the ledger would have taken it when the move's
+    /// workers ended it ([`Self::answered`]); an end whose block a copy still reads stays held.
+    /// Called once an input may have ended copies.
+    pub(crate) fn answer_held_ends(&mut self)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            super::keeps_held(*old(self), *final(self)),
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now_spec() == old(self).now_spec(),
+            final(self).num_regions_spec() == old(self).num_regions_spec(),
+    {
+        if self.paging.held_ends.len() == 0 {
+            return;
+        }
+        let mut held: Vec<HeldEnd> = Vec::new();
+        core::mem::swap(&mut held, &mut self.paging.held_ends);
+        // Reverse once and pop from the back so held ends are processed in FIFO arrival order in
+        // O(n) total work rather than shifting the vector on each step.
+        super::util::vec_reverse(&mut held);
+        while held.len() > 0
+            invariant
+                self.inv(),
+                super::keeps_held(*old(self), *self),
+                keeps_outputs(*old(self), *self),
+                self.now_spec() == old(self).now_spec(),
+                self.num_regions_spec() == old(self).num_regions_spec(),
+            decreases held@.len(),
+        {
+            let Some(end) = held.pop() else {
+                break;
+            };
+            // A ledger that closed, or ended the move unfinished as its lessee's session closed,
+            // keeps no flight of that number: the move's end was stated already.
+            let flying = match self.paging.ledgers.get(&end.ledger) {
+                Some(arenas) => arenas.flight_set(end.id).is_some(),
+                None => false,
+            };
+            if flying {
+                let ghost mid = *self;
+                self.answered(Reply {
+                    ledger: end.ledger,
+                    owner: end.owner,
+                    input: arena::Input::Finished(arena::Finished::carried(end.id, end.after)),
+                    vacated: Vec::new(),
+                });
+                proof {
+                    super::invariants::lemma_keeps_held_trans(*old(self), mid, *self);
+                    super::invariants::lemma_keeps_outputs_trans(*old(self), mid, *self);
+                }
+            }
+        }
+    }
+
+    /// Whether a copy of the pool reads the block of the move numbered `id` in the ledger of
+    /// `ledger`, while that move is in flight.
+    fn reads_moving(&self, ledger: LedgerId, id: u64) -> (yes: bool)
+        requires
+            self.inv(),
+        ensures
+            yes == self.spec_reads_moving(ledger, id),
+    {
+        let set = match self.paging.ledgers.get(&ledger) {
+            Some(arenas) => match arenas.flight_set(id) {
+                Some(set) => set,
+                None => return false,
+            },
+            None => return false,
+        };
+        self.reads_set(set)
+    }
+
+    /// Whether a copy of the pool reads a block whose pages are page set `set`: the copies
+    /// read the pages their blocks stated when they were planned.
+    fn reads_set(&self, set: BlockId) -> (yes: bool)
+        requires
+            self.inv(),
+        ensures
+            yes == self.spec_reads_set(set),
+    {
+        let mut t: usize = 0;
+        while t < self.workload.copies.len()
+            invariant
+                self.inv(),
+                0 <= t <= self.workload.copies.keys_spec().len(),
+                forall|k: int|
+                    0 <= k < t ==> !Self::task_copies_read_set(
+                        self.store.blocks@,
+                        (#[trigger] self.workload.copies.vals_spec()[k])@,
+                        set,
+                    ),
+            decreases self.workload.copies.keys_spec().len() - t,
+        {
+            let copies = self.workload.copies.val_at(t);
+            let mut c: usize = 0;
+            while c < copies.len()
+                invariant
+                    self.inv(),
+                    0 <= t < self.workload.copies.keys_spec().len(),
+                    *copies == self.workload.copies.vals_spec()[t as int],
+                    0 <= c <= copies@.len(),
+                    forall|k: int|
+                        0 <= k < c ==> !Self::copy_reads_set(
+                            self.store.blocks@,
+                            (#[trigger] copies@[k]).reads@,
+                            set,
+                        ),
+                decreases copies@.len() - c,
+            {
+                let reads = &copies[c].reads;
+                let mut r: usize = 0;
+                while r < reads.len()
+                    invariant
+                        self.inv(),
+                        0 <= t < self.workload.copies.keys_spec().len(),
+                        *copies == self.workload.copies.vals_spec()[t as int],
+                        0 <= c < copies@.len(),
+                        *reads == copies@[c as int].reads,
+                        0 <= r <= reads@.len(),
+                        forall|k: int|
+                            0 <= k < r ==> !Self::block_has_set(
+                                self.store.blocks@,
+                                #[trigger] reads@[k],
+                                set,
+                            ),
+                    decreases reads@.len() - r,
+                {
+                    let block = reads[r];
+                    if block < self.store.blocks.len() {
+                        if let Some(read) = &self.store.blocks[block] {
+                            if let Some(paged) = &read.paged {
+                                if paged.set == set {
+                                    proof {
+                                        assert(Self::block_has_set(
+                                            self.store.blocks@,
+                                            reads@[r as int],
+                                            set,
+                                        ));
+                                        assert(Self::copy_reads_set(
+                                            self.store.blocks@,
+                                            copies@[c as int].reads@,
+                                            set,
+                                        ));
+                                        assert(Self::task_copies_read_set(
+                                            self.store.blocks@,
+                                            self.workload.copies.vals_spec()[t as int]@,
+                                            set,
+                                        ));
+                                    }
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                    r = r + 1;
+                }
+                c = c + 1;
+            }
+            t = t + 1;
+        }
+        false
     }
 
     /// `Instance`: a new allocator instance answers the queue pair from now on, forwarded to
@@ -7937,6 +8311,14 @@ impl BufferPool {
                     arena::Output::Migrate(question) => {
                         outstanding.push(Output::Migrate(question.with_arena(tag_arena)));
                     }
+                    // A move whose end the pool holds for its block's copies was ended by its
+                    // workers already, and its token was consumed then: none goes back.
+                    arena::Output::Move(inner)
+                        if self
+                            .paging
+                            .held_ends
+                            .iter()
+                            .any(|held| held.ledger == *name && held.id == inner.id()) => {}
                     // A move made before the lease passed is carried out by the workers of the
                     // lessee that named it, which the image states: its token goes back to them.
                     arena::Output::Move(inner) => outstanding.push(Output::Move(inner)),

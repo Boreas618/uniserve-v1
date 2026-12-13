@@ -542,6 +542,43 @@ impl Finished {
     pub open(in crate::buffer_pool::arena) spec fn spec_after(&self) -> Seq<Stamp> {
         self.after@
     }
+
+    /// The number of the move that ended.
+    pub(crate) fn id(&self) -> (id: u64)
+        ensures
+            id == self.spec_id(),
+    {
+        self.id
+    }
+
+    /// Whether the move's copy and the repointing of its block's tables were carried out.
+    pub(crate) fn ok(&self) -> (ok: bool)
+        ensures
+            ok == self.spec_ok(),
+    {
+        self.ok
+    }
+
+    /// The stamps of the last batches launched with the page's old place, taken out of the end
+    /// by a pool that holds the end until its copies stop reading the move's block
+    /// ([`crate::buffer_pool::pages::HeldEnd`]).
+    pub(crate) fn into_after(self) -> (after: Vec<Stamp>)
+        ensures
+            after@ == self.spec_after(),
+    {
+        self.after
+    }
+
+    /// The end of move `id`, carried out, whose old place batches stamped `after` read: the end a
+    /// held end states once its ledger takes it.
+    pub(crate) fn carried(id: u64, after: Vec<Stamp>) -> (end: Finished)
+        ensures
+            end.spec_id() == id,
+            end.spec_ok(),
+            end.spec_after() == after@,
+    {
+        Finished { id, ok: true, after }
+    }
 }
 
 impl Output {

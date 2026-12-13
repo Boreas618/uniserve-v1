@@ -678,10 +678,12 @@ impl ClaimHolder {
     }
 
     /// Commits the node's storage to this image once the deployment is committed to it: before
-    /// then a rollback executes the previous image again, whose Storage Server reads only what
-    /// that image reads. The node's Storage Server writes its pools' images in this image's
-    /// newest format from now on ([`storage_server::Handle::commit`]), and the node's claim moves
-    /// to a connection in this image's window of the storage protocol ([`Self::upgrade`]).
+    /// then a rollback executes the previous image again, whose Storage Server reads and speaks
+    /// only what that image does. The node's Storage Server writes its pools' images in this
+    /// image's newest format and agrees on its newest versions from now on
+    /// ([`storage_server::Handle::commit`], which returns once the server took it), and then the
+    /// node's claim moves to a connection in this image's window of the storage protocol
+    /// ([`Self::upgrade`]), whose hello the server answers in its newest version.
     pub(crate) fn commit(&mut self) {
         if let Some(storage) = &self.storage {
             storage.handle().commit();

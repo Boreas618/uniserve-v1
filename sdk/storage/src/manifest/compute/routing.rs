@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::super::layout::Encoding;
+use super::super::pages::Pages;
 use super::super::sources::{Demand, Load, Pair};
 use super::super::{Binding, Error, LinkLoad, Missing, Reason, Result, Side};
 use super::context::{Block, Candidates, Cell, FieldRef, Form, Gather, Traffic};
@@ -256,6 +257,15 @@ impl<'c, 'r> Draft<'c, 'r> {
             let boxes = match &cell.what {
                 Block::Region(logical) => vec![logical.clone()],
                 Block::Bytes(_) => product_spans(&field.logical),
+                Block::Pages(pages) => {
+                    let paged = Pages::stored(field)?.ok_or_else(|| {
+                        Error::Manifest(format!(
+                            "field {} is not stored in E4M3 pages",
+                            field.tensor
+                        ))
+                    })?;
+                    pages.clone().flat_map(|page| paged.boxes(page)).collect()
+                }
             };
             for logical in boxes {
                 self.missing.push(Missing {
@@ -355,8 +365,8 @@ impl<'c, 'r> Draft<'c, 'r> {
     }
 
     /// The rows a block is cut at: the count and bytes of the indices of its outermost
-    /// dimension that holds more than one, or of the elements of an encoded field's bytes. A
-    /// block of one element is one row.
+    /// dimension that holds more than one, of the elements of an encoded field's bytes, or of
+    /// an E4M3 page field's pages (their mean bytes). A block of one element is one row.
     fn rows(&self, cell: &Cell) -> (u64, u64) {
         match &cell.what {
             Block::Region(logical) => logical
@@ -373,6 +383,12 @@ impl<'c, 'r> Draft<'c, 'r> {
                 } else {
                     (length, 1)
                 }
+            }
+            // A page's values and scale come from one source page: a block is cut between
+            // pages only.
+            Block::Pages(pages) => {
+                let count = pages.end - pages.start;
+                (count, cell.bytes / count.max(1))
             }
         }
     }
@@ -397,6 +413,11 @@ impl<'c, 'r> Draft<'c, 'r> {
                 let middle = range.start + rows * row;
                 head.what = Block::Bytes(range.start..middle);
                 tail.what = Block::Bytes(middle..range.end);
+            }
+            Block::Pages(pages) => {
+                let middle = pages.start + rows;
+                head.what = Block::Pages(pages.start..middle);
+                tail.what = Block::Pages(middle..pages.end);
             }
         }
         head.bytes = rows * row;
@@ -642,6 +663,10 @@ impl<'c, 'r> Draft<'c, 'r> {
                 let from_view = self.context.view(Side::Source, source, form)?;
                 let into_view = self.context.view(Side::Target, cell.target, cell.form)?;
                 for_each_region_run(logical, &from_view, &into_view, accumulate)?;
+            }
+            Block::Pages(pages) => {
+                self.context
+                    .page_runs((cell.target, source), pages.clone(), accumulate)?;
             }
         }
         Ok(traffic)

@@ -9,6 +9,7 @@ use proto::config::WorkerGroupConfig;
 use storage::QueuePair;
 use storage::runtime::{Group, GroupId, Open, Opened, Segments};
 
+use super::SIBLING_ABORT_MSG;
 use super::layout::group_numbers;
 use super::load::{Loaded, LoadedRank, TextRank, join_hook};
 use super::memory::{fewest_units, plane_segments};
@@ -166,10 +167,6 @@ pub(crate) fn open_ranks_with(
 type RegionTable<'a> = (u32, &'a Segments);
 type RankRegionSpec<'a> = (RegionTable<'a>, Option<RegionTable<'a>>);
 
-/// Marker embedded in sibling cancellation errors so [`run_rank_opens`] surfaces the real
-/// root-cause rank failure ahead of secondary abort/cancellation consequences.
-const SIBLING_ABORT_MSG: &str = "aborted after a sibling rank failed to open";
-
 /// RAII guard that aborts all local expert-union [`crate::parallel::HostGroup`]s and sets
 /// `open_abort` if a `rank-open-*` thread returns `Err` or unwinds from a panic, waking any
 /// sibling rank blocked inside `all_gather_bytes` / `barrier` within milliseconds.
@@ -262,26 +259,15 @@ where
     });
 
     let mut values = Vec::with_capacity(outcomes.len());
-    let mut root_causes = Vec::new();
-    let mut secondary = Vec::new();
+    let mut failures = Vec::new();
     for (rank, outcome) in outcomes {
         match outcome {
             Ok(value) => values.push(value),
-            Err(error) => {
-                let rendered = format!("{error:#}");
-                if rendered.contains(SIBLING_ABORT_MSG) || rendered.contains("host group aborted") {
-                    secondary.push(format!("rank {rank}: {rendered}"));
-                } else {
-                    root_causes.push(format!("rank {rank}: {rendered}"));
-                }
-            }
+            Err(error) => failures.push((rank, format!("{error:#}"))),
         }
     }
-    if !root_causes.is_empty() {
-        bail!("opening the ranks failed: {}", root_causes.join("; "));
-    }
-    if !secondary.is_empty() {
-        bail!("opening the ranks failed: {}", secondary.join("; "));
+    if let Some(summary) = super::summarize_rank_failures("opening the ranks failed", &failures) {
+        bail!("{summary}");
     }
     Ok(values)
 }

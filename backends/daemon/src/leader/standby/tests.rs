@@ -543,6 +543,44 @@ fn one_crowded_device_suspends_the_whole_domain() {
     );
 }
 
+/// A node's suspended graph pools fit in its host's room, which counts what the host regions no
+/// running epoch names return as they retire for new host storage: graph pools the available
+/// memory alone cannot hold fit once those bytes are counted, and not while they fall short.
+#[test]
+fn the_host_regions_no_epoch_names_count_toward_a_suspended_standby() {
+    let node = |unnamed| proto::admin::NodeUsage {
+        host: "a".to_owned(),
+        quotas: vec![storage::protocol::Quota {
+            gpu: [0; 16],
+            deployment: Some("model".to_owned()),
+            total: 1000,
+            limit: Some(900),
+            reservations: vec![storage::protocol::Reservation {
+                tag: storage::StorageTag::GraphPool,
+                scope: None,
+                epochs: vec![1],
+                segment: None,
+                bytes: 100,
+            }],
+            host_link_bytes_per_second: None,
+        }],
+        // 150 bytes available less a reserve of 40 and 30 unallocated: a room of 80.
+        host_storage: storage::protocol::HostStorage {
+            available: 150,
+            reserve: 40,
+            unallocated: 30,
+            unnamed,
+        },
+        tasks: Vec::new(),
+        devices: Vec::new(),
+    };
+    let fits = |unnamed| rooms(&[node(unnamed)], "model")["a"].fits_suspended;
+
+    assert!(!fits(0), "100 bytes of graph pools exceed a room of 80");
+    assert!(!fits(19), "19 returned bytes leave the room a byte short");
+    assert!(fits(20), "20 returned bytes make the room 100");
+}
+
 #[test]
 fn a_standby_that_cannot_fit_even_suspended_is_not_kept() {
     let mut standbys = standbys();

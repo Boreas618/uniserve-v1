@@ -1822,7 +1822,7 @@ fn sanitizer_accounting_guard_survives_loader_drop_when_cloned_into_session_owne
         )
         .unwrap();
         let full_duplex = FullDuplex::from_client(sanitizer_client, false).unwrap();
-        let backend = Arc::new(SanitizerAccounting::new(gpu, GPU_TOTAL, full_duplex));
+        let backend = Arc::new(SanitizerAccounting::new(gpu, GPU_TOTAL, full_duplex, None));
 
         let private_scope = PrivateScope::new();
         let _entered = private_scope.enter();
@@ -1931,7 +1931,7 @@ fn sanitizer_single_connection_books_measured_bytes_and_releases_the_window() {
     )
     .unwrap();
     let dedicated = FullDuplex::from_client(dedicated_raw, false).unwrap();
-    let accounting = Arc::new(SanitizerAccounting::new(gpu, GPU_TOTAL, dedicated));
+    let accounting = Arc::new(SanitizerAccounting::new(gpu, GPU_TOTAL, dedicated, None));
     rank_client.bind_sanitizer_accounting_for_test(dev, &accounting);
 
     let sibling_raw = Client::connect(
@@ -1979,6 +1979,165 @@ fn sanitizer_single_connection_books_measured_bytes_and_releases_the_window() {
 
     accounting.clear_reservations();
     let _ = sibling.reserve(gpu, GPU_TOTAL, None, None, vec![(StorageTag::Process, 0)]);
+}
+
+/// A serving epoch's KV cache fills its GPU, so the Storage Server refuses a raise of the
+/// sanitizer's storage for want of the GPU's room. The sanitizer that verifies the epoch's
+/// generation then asks the epoch's own reclaim pass for exactly the bytes the raise adds, and
+/// the raise is made once more once the room is made; when the epoch cannot give the room back
+/// (its running requests hold the tail), the refusal states both and nothing is committed.
+#[test]
+fn a_sanitizer_raise_refused_for_room_takes_it_from_the_serving_epoch() {
+    use std::collections::BTreeMap;
+    use std::os::unix::net::UnixListener;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use platform::private::StorageAccounting as _;
+    use storage::protocol::{ClientMessage, ErrorKind, Request, Response, ServerMessage, Welcome};
+
+    use super::accounting::SanitizerAccounting;
+
+    const MIB: u64 = 1024 * 1024;
+    const GPU_TOTAL_BYTES: u64 = 1024 * MIB;
+    let gpu = [0xE9_u8; 16];
+    let dev = DeviceId(9_105);
+
+    // The Storage Server's side: the GPU's free room for the sanitizer, which the serving epoch's
+    // own reclaim pass widens by the bytes it gives back. It admits a statement of the
+    // sanitizer's storage within that room and refuses one past it, as `DeviceBound` does.
+    let room = Arc::new(AtomicU64::new(64 * MIB));
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("sanitizer-room.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    // Each accounting connection is served on its own thread, as the Storage Server serves its
+    // clients at once.
+    let served = Arc::clone(&room);
+    let serve = |stream: std::os::unix::net::UnixStream, served: Arc<AtomicU64>| {
+        let mut conn = Connection::new(stream).unwrap();
+        let (ClientMessage::Hello(hello), _) = conn.recv_next_with::<ClientMessage>().unwrap()
+        else {
+            panic!("expected Hello");
+        };
+        conn.deliver(&ServerMessage::Welcome(Welcome::of_version(
+            &hello,
+            storage::protocol::VERSIONS.newest(),
+        )))
+        .unwrap();
+        while let Ok((ClientMessage::Request { id, request }, _)) =
+            conn.recv_next_with::<ClientMessage>()
+        {
+            let Request::Quota { reservations, .. } = request else {
+                panic!("unexpected request: {request:?}");
+            };
+            let bytes = reservations
+                .iter()
+                .find(|(tag, _)| *tag == StorageTag::Sanitizer)
+                .map_or(0, |&(_, bytes)| bytes);
+            let response = if bytes <= served.load(Ordering::SeqCst) {
+                Response::Usage(storage::protocol::Usage::default())
+            } else {
+                Response::Error {
+                    kind: ErrorKind::Quota,
+                    message: "the storage would take the GPU's usage past its calibrated room"
+                        .into(),
+                }
+            };
+            conn.deliver(&ServerMessage::Response { id, response })
+                .unwrap();
+        }
+    };
+    let server = std::thread::spawn(move || {
+        let connections: Vec<_> = (0..2)
+            .map(|_| {
+                let (stream, _) = listener.accept().unwrap();
+                let served = Arc::clone(&served);
+                std::thread::spawn(move || serve(stream, served))
+            })
+            .collect();
+        for connection in connections {
+            connection.join().unwrap();
+        }
+    });
+    let connect = || {
+        let client = Client::connect(
+            &socket,
+            Role::Worker {
+                scope: Scope {
+                    deployment: "room".into(),
+                    group: "model-0".into(),
+                    rank: 0,
+                },
+                generation: 2,
+                claim: storage::Claim([0; 16]),
+                epoch: 1,
+            },
+        )
+        .unwrap();
+        FullDuplex::from_client(client, false).unwrap()
+    };
+
+    // The serving epoch gives back its tail: it records what it was asked for (bytes by GPU
+    // UUID, one map per request) and widens the GPU's room by it.
+    type Asked = Vec<BTreeMap<[u8; 16], u64>>;
+    let asked: Arc<Mutex<Asked>> = Arc::default();
+    let (asked_by, widened) = (Arc::clone(&asked), Arc::clone(&room));
+    let accounting = SanitizerAccounting::new(
+        gpu,
+        GPU_TOTAL_BYTES,
+        connect(),
+        Some(Arc::new(move |devices: BTreeMap<[u8; 16], u64>| {
+            widened.fetch_add(devices.values().sum::<u64>(), Ordering::SeqCst);
+            service::lock(&asked_by).push(devices);
+            Ok(())
+        })),
+    );
+
+    // 48 MiB fit the free room; raising to 80 MiB does not, so the epoch is asked for exactly the
+    // 32 MiB the raise adds, and the raise is made.
+    accounting.apply_delta(dev, 1, (48 * MIB) as i64).unwrap();
+    assert!(service::lock(&asked).is_empty());
+    accounting.apply_delta(dev, 2, (32 * MIB) as i64).unwrap();
+    assert_eq!(
+        *service::lock(&asked),
+        vec![BTreeMap::from([(gpu, 32 * MIB)])]
+    );
+    assert_eq!(
+        service::lock(&accounting.ledger).delta.committed_bytes(),
+        80 * MIB
+    );
+
+    // An epoch whose running requests hold its tail cannot make the room: the raise is refused
+    // with both statements, and the sanitizer keeps what it held.
+    let pinned = SanitizerAccounting::new(
+        gpu,
+        GPU_TOTAL_BYTES,
+        connect(),
+        Some(Arc::new(|_: BTreeMap<[u8; 16], u64>| {
+            Err("running requests hold 7340032 bytes of its tail".to_owned())
+        })),
+    );
+    pinned.apply_delta(dev, 1, (96 * MIB) as i64).unwrap();
+    let refused = pinned
+        .apply_delta(dev, 2, (16 * MIB) as i64)
+        .expect_err("a raise the epoch cannot make room for is refused");
+    assert!(refused.is_quota(), "{refused}");
+    let statement = refused.to_string();
+    assert!(
+        statement.contains("past its calibrated room"),
+        "{statement}"
+    );
+    assert!(
+        statement.contains("running requests hold 7340032 bytes"),
+        "{statement}"
+    );
+    assert_eq!(
+        service::lock(&pinned.ledger).delta.committed_bytes(),
+        96 * MIB
+    );
+
+    drop((accounting, pinned));
+    server.join().unwrap();
 }
 
 /// Verifies RAII `SegmentAllocationTxn` releases every allocated storage ID on uncommitted drop

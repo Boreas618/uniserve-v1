@@ -148,13 +148,20 @@ pub(super) fn prepare_generation(
     let room_control = control.clone();
     let room = move |devices: std::collections::BTreeMap<[u8; 16], u64>| -> Result<()> {
         let (reply, replied) = crossbeam_channel::bounded(1);
-        if !room_control.post(move |proc, _| proc.own_room(devices, reply)) {
+        let devices_bound = (devices, crate::storage::capacity::Bound::Quota);
+        let answer = move |made| {
+            let _ = reply.send(made);
+        };
+        if !room_control.post(move |proc, _| proc.own_room(devices_bound, answer)) {
             bail!("the control thread ended before making room for the generation");
         }
         replied.recv().map_err(|_| {
             anyhow::anyhow!("the engine ended before making room for the generation")
         })?
     };
+    // The epoch's sanitizer verifies the generation with storage of its own outside every quota,
+    // and takes the room a raise of it lacks from the same tail, on one device as on several.
+    let sanitizer_room = super::sanitizer_room(control.clone());
 
     // Loads staged CUDA modules on the operations thread inside a single batch boundary so no
     // NCCL collective is in flight on any rank during `cuLibraryLoadData` /
@@ -215,7 +222,7 @@ pub(super) fn prepare_generation(
         verify(
             &sandbox,
             (generation, options.as_ref()),
-            replay_batches.clone(),
+            (replay_batches.clone(), Some(Arc::clone(&sanitizer_room))),
             (&serving_options, &engine_config),
             (probing.as_deref(), &store, &egress),
         )
