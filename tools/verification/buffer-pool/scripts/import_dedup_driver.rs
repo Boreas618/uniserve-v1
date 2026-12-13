@@ -21,6 +21,7 @@ use hlse_core::storage::{
 };
 
 const PAGE: u64 = 64;
+const KV_PAGES: u64 = 13;
 const LENDER_CLIENT: u32 = 10;
 
 fn session_id(name: &str) -> u32 {
@@ -140,7 +141,7 @@ impl DedupRig {
                     part_bytes: 8,
                     reserved: 1,
                     units: 12,
-                    limit: 13,
+                    limit: KV_PAGES as u32,
                     segments: Vec::new(),
                     memory: String::new(),
                 },
@@ -222,6 +223,47 @@ impl DedupRig {
             }
         }
         found
+    }
+
+    fn set_target_converged(
+        &mut self,
+        q: (u32, u16),
+        arena: u32,
+        bytes: u64,
+        ctx: &str,
+    ) -> Option<Completion> {
+        let id = self.next_id();
+        Machine::take(
+            &mut self.pool,
+            hlse_core::buffer_pool::Input::Request {
+                queue: q,
+                id,
+                request: Request::SetTarget { arena, bytes },
+                budget: usize::MAX,
+            },
+        );
+        let mut found = None;
+        let mut slices = 0u64;
+        loop {
+            self.answer();
+            while let Some((cq, cid, comp)) = self.pool.next_completion() {
+                if cq == q && cid == id {
+                    found = Some(comp);
+                }
+            }
+            if found.is_some() || !self.pool.has_pending_maintenance() {
+                return found;
+            }
+            slices += 1;
+            assert!(
+                slices <= KV_PAGES + 1,
+                "{ctx}: shrink of arena {arena} to {bytes} bytes did not converge"
+            );
+            Machine::take(
+                &mut self.pool,
+                hlse_core::buffer_pool::Input::StepMaintenance { budget: 1 },
+            );
+        }
     }
 
     fn ensure_attached(&mut self, dst: u32, ow: u64, pos: u32) -> u64 {
@@ -563,18 +605,17 @@ impl TraceReplay for Driver {
                             .iter()
                             .any(|(&(d, p), pg)| d == dst && p != pos && pg.offset >= page.offset);
                         if !any_pinned && no_other_above {
-                            let _ = rig.take_sync(
+                            let _ = rig.set_target_converged(
                                 (dst, 0),
-                                Request::Resize {
-                                    arena: u32::from(kv),
-                                    bytes: page.offset,
-                                },
+                                u32::from(kv),
+                                page.offset,
+                                &ctx,
                             );
                             let _ = rig.take_sync(
                                 (dst, 0),
-                                Request::Resize {
+                                Request::SetTarget {
                                     arena: u32::from(kv),
-                                    bytes: 13 * PAGE,
+                                    bytes: KV_PAGES * PAGE,
                                 },
                             );
                             rig.dedup_page.retain(|&(d, p), _| !(d == dst && p == pos));
