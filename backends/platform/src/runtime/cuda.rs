@@ -186,43 +186,23 @@ impl CudaCopyBackend {
         lock(&self.streams).clear();
     }
 
-    /// Submits one already-validated, coalesced chunk of [`Pitched`] copies fanned out by
-    /// destination device stream and returns an [`Event<Pending>`] holding every submitted
-    /// source/destination lease behind one blocking completion [`Point`] per touched stream.
+    /// Submits one destination device's chunk of [`Pitched`] copies on `stream`, returning every
+    /// lease already handed to asynchronous CUDA work alongside the recorded completion [`Point`].
     ///
-    /// Every stream that receives asynchronous DMA is registered with `drain` before submission so
-    /// any partial failure drains already-queued DMA while `held_leases` still pin every backing
-    /// allocation.
-    fn submit_chunk<A: Access>(
+    /// Returning `held` even on error guarantees callers park every already-submitted lease behind
+    /// `stream` before propagating the error.
+    fn submit_device_ops<A: Access>(
         &self,
-        ops: Vec<(DeviceId, DeviceId, Pitched<A>)>,
-        priority: CopyPriority,
-        background: Option<&Background>,
-        drain: &mut DrainOnError,
-    ) -> Result<Vec<Point>> {
-        let mut by_dst: BTreeMap<DeviceId, Vec<(DeviceId, Pitched<A>)>> = BTreeMap::new();
-        for (src_device, dst_device, op) in ops {
-            if op.total_bytes() == 0 {
-                continue;
-            }
-            by_dst.entry(dst_device).or_default().push((src_device, op));
-        }
-        if by_dst.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let drv = driver()?;
-        let batch_flags = match priority {
-            CopyPriority::Background => CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE,
-            CopyPriority::Critical => 0,
-        };
-        let trace_issue = crate::trace::wants("issue");
-        let mut points = Vec::with_capacity(by_dst.len());
-
-        for (dst_device, device_ops) in by_dst {
-            let stream = self.stream_for(dst_device, priority)?;
+        drv: &crate::driver::Driver,
+        target: (DeviceId, &Stream, &PrimaryContext),
+        device_ops: Vec<(DeviceId, Pitched<A>)>,
+        options: (u32, bool, Option<&Background>),
+    ) -> (Vec<HeldLease>, Result<Point>) {
+        let (dst_device, stream, dst_ctx) = target;
+        let (batch_flags, trace_issue, background) = options;
+        let mut held = Vec::with_capacity(device_ops.len() * 2);
+        let res = (|| {
             let _scope = stream.enter()?;
-            let dst_ctx = self.context_for(dst_device)?;
 
             // Cache unique source contexts and peer-batch capability once per destination device
             // rather than locking `self.contexts` on every op.
@@ -280,22 +260,18 @@ impl CudaCopyBackend {
                 }
             }
 
-            // Register `stream` before the first driver copy so any mid-batch or later-device
-            // error synchronizes every already-enqueued asynchronous transfer.
-            drain.track(&stream);
-
             // Same-device and peer-accessible cross-device 1D copies via `CopyBatch`
             // (`cuMemcpyBatchAsync_v2`, coalesced and chunked by `COPY_BATCH_CAPACITY`).
             if !batched_linear.is_empty() {
-                let mut rec = batched_linear.submit_with(&stream, batch_flags, background)?;
-                drain.held.extend(rec.take_leases());
+                let mut rec = batched_linear.submit_with(stream, batch_flags, background)?;
+                held.extend(rec.take_leases());
             }
 
             // Same-device and peer-accessible cross-device 2D/3D strided copies via `PitchedBatch`
             // (`cuMemcpy3DBatchAsync_v2`, chunked by `COPY_BATCH_CAPACITY`).
             if !batched_strided.is_empty() {
-                let mut rec = batched_strided.submit_with(&stream, batch_flags, background)?;
-                drain.held.extend(rec.take_leases());
+                let mut rec = batched_strided.submit_with(stream, batch_flags, background)?;
+                held.extend(rec.take_leases());
             }
 
             if !peer_linear.is_empty() || !peer_strided.is_empty() {
@@ -315,8 +291,8 @@ impl CudaCopyBackend {
                 // Hold every fallback operand's lease before submitting DMA so `drain`
                 // synchronizes any partial failure while all leases remain live.
                 for (_, op) in peer_linear.iter().chain(&peer_strided) {
-                    drain.held.push(op.source.clone().into_held());
-                    drain.held.push(op.destination.clone().into_held());
+                    held.push(op.source.clone().into_held());
+                    held.push(op.destination.clone().into_held());
                 }
 
                 // Fallback cross-device contiguous 1D copies when source VMM access does not
@@ -328,7 +304,7 @@ impl CudaCopyBackend {
                         .map(|bg| crate::driver_gate::enter_driver_op(bg, "cuMemcpyPeerAsync"));
                     drv.check(
                         // SAFETY: both peer operands lie inside validated `Lease`s held by
-                        // `held_leases` until `CopyTicket` completes; both contexts are retained.
+                        // `held` until `CopyTicket` completes; both contexts are retained.
                         unsafe {
                             drv.memcpy_peer_async(
                                 op.dst_address(),
@@ -383,14 +359,134 @@ impl CudaCopyBackend {
                         .map(|bg| crate::driver_gate::enter_driver_op(bg, "cuMemcpy3DPeerAsync"));
                     drv.check(
                         // SAFETY: both strided peer operands lie inside validated `Lease`s held by
-                        // `held_leases` until completion; both contexts are retained.
+                        // `held` until completion; both contexts are retained.
                         unsafe { drv.memcpy_3d_peer_async(&params, stream.handle()) },
                         "cuMemcpy3DPeerAsync",
                     )?;
                 }
             }
 
-            points.push(Point::record_blocking(&stream)?);
+            Point::record_blocking(stream)
+        })();
+        (held, res)
+    }
+
+    /// Submits one already-validated, coalesced chunk of [`Pitched`] copies fanned out by
+    /// destination device stream and returns an [`Event<Pending>`] holding every submitted
+    /// source/destination lease behind one blocking completion [`Point`] per touched stream.
+    ///
+    /// For critical multi-GPU fanout (`background.is_none()` and `by_dst.len() > 1`), destination
+    /// GPUs submit concurrently via scoped threads so 4-GPU / 8-GPU handoff bursts do not
+    /// serialize driver batch setup and event recording on one thread.
+    ///
+    /// Every stream that receives asynchronous DMA is registered with `drain` before submission so
+    /// any partial failure parks all submitted leases behind their streams.
+    fn submit_chunk<A: Access>(
+        &self,
+        ops: Vec<(DeviceId, DeviceId, Pitched<A>)>,
+        priority: CopyPriority,
+        background: Option<&Background>,
+        drain: &mut DrainOnError,
+    ) -> Result<Vec<Point>> {
+        let mut by_dst: BTreeMap<DeviceId, Vec<(DeviceId, Pitched<A>)>> = BTreeMap::new();
+        for (src_device, dst_device, op) in ops {
+            if op.total_bytes() == 0 {
+                continue;
+            }
+            by_dst.entry(dst_device).or_default().push((src_device, op));
+        }
+        if by_dst.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let drv = driver()?;
+        let batch_flags = match priority {
+            CopyPriority::Background => CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE,
+            CopyPriority::Critical => 0,
+        };
+        let trace_issue = crate::trace::wants("issue");
+
+        // Pre-resolve every destination stream and context and register all streams with `drain`
+        // before spawning or submitting any DMA.
+        let mut prepared = Vec::with_capacity(by_dst.len());
+        for (dst_device, device_ops) in by_dst {
+            let stream = self.stream_for(dst_device, priority)?;
+            let dst_ctx = self.context_for(dst_device)?;
+            drain.track(&stream);
+            prepared.push((dst_device, stream, dst_ctx, device_ops));
+        }
+
+        let outcomes: Vec<(Vec<HeldLease>, Result<Point>)> =
+            if prepared.len() > 1 && background.is_none() {
+                let mut iter = prepared.into_iter();
+                let Some(first) = iter.next() else {
+                    return Ok(Vec::new());
+                };
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = iter
+                        .map(|(dst_device, stream, dst_ctx, device_ops)| {
+                            scope.spawn(move || {
+                                self.submit_device_ops(
+                                    drv,
+                                    (dst_device, &stream, &dst_ctx),
+                                    device_ops,
+                                    (batch_flags, trace_issue, None),
+                                )
+                            })
+                        })
+                        .collect();
+                    let first_outcome = self.submit_device_ops(
+                        drv,
+                        (first.0, &first.1, &first.2),
+                        first.3,
+                        (batch_flags, trace_issue, None),
+                    );
+                    let mut all = Vec::with_capacity(1 + handles.len());
+                    all.push(first_outcome);
+                    for handle in handles {
+                        match handle.join() {
+                            Ok(outcome) => all.push(outcome),
+                            Err(_) => all.push((
+                                Vec::new(),
+                                Err(crate::Error::invalid(
+                                    "per-device CopyEngine submit thread panicked",
+                                )),
+                            )),
+                        }
+                    }
+                    all
+                })
+            } else {
+                prepared
+                    .into_iter()
+                    .map(|(dst_device, stream, dst_ctx, device_ops)| {
+                        self.submit_device_ops(
+                            drv,
+                            (dst_device, &stream, &dst_ctx),
+                            device_ops,
+                            (batch_flags, trace_issue, background),
+                        )
+                    })
+                    .collect()
+            };
+
+        // Always transfer every submitted lease into `drain.held` BEFORE propagating any error so
+        // `DrainOnError::drop` parks all streams' leases safely.
+        let mut points = Vec::with_capacity(outcomes.len());
+        let mut first_error = None;
+        for (held, res) in outcomes {
+            drain.held.extend(held);
+            match res {
+                Ok(point) => points.push(point),
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
         }
 
         Ok(points)
