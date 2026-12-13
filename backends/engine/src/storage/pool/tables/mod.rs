@@ -608,10 +608,21 @@ impl PageTable {
                 self.dirty.insert(*key);
             }
         }
-        self.named
-            .entry(place(&moved.to))
-            .or_default()
-            .extend(positions);
+        let holders = self.named.entry(place(&moved.to)).or_default();
+        holders.extend(positions);
+        if holders.len() > 1 {
+            // Any physical page referenced by more than one position is shared (`Held::Shared`)
+            // and must remain read-only across every holder.
+            for &key in holders.iter() {
+                if let Some(entry) = self.entries.get_mut(&key)
+                    && (entry.writable || entry.reset)
+                {
+                    entry.writable = false;
+                    entry.reset = false;
+                    self.dirty.insert(key);
+                }
+            }
+        }
     }
 
     /// Applies one buffer-pool `(request, completion)` pair to the host authority.
@@ -1204,10 +1215,27 @@ impl PageTable {
         self.slots.entry(owner).or_insert((slot, false));
         self.named.reserve(entries.len());
 
-        for (class, position, pages, writable) in entries {
+        for (class, position, pages, mut writable) in entries {
             let key = (slot, class, position);
             for page in &pages {
-                self.named.entry(place(page)).or_default().insert(key);
+                let holders = self.named.entry(place(page)).or_default();
+                holders.insert(key);
+                if holders.len() > 1 {
+                    // A physical page referenced by more than one table position is shared
+                    // (`Held::Shared` in `BufferPool`, e.g. `imported_sources` dedup inside
+                    // `MutableArena`) and must never remain writable for any holder.
+                    writable = false;
+                    for &other in holders.iter() {
+                        if other != key
+                            && let Some(existing) = self.entries.get_mut(&other)
+                            && (existing.writable || existing.reset)
+                        {
+                            existing.writable = false;
+                            existing.reset = false;
+                            self.dirty.insert(other);
+                        }
+                    }
+                }
             }
             self.entries.insert(
                 key,

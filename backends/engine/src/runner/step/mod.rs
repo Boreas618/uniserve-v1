@@ -255,6 +255,14 @@ pub(crate) enum PageWork<'a> {
     /// Whether the cache's memory holds the region of this number (`KvStorage::holds`): the
     /// hook sets the flag when it does, and issues nothing.
     Holds(u8, &'a Cell<bool>),
+    /// Cold-path single-shot forensic snapshot invoked strictly after a step observes
+    /// `ErrorCode::NumericalFault`: scans the faulted slots' overwritten states, spare ring pages,
+    /// and appended KV blocks on this rank's arena.
+    DiagnoseNumericalFault(
+        &'a platform::Background,
+        &'a PageTable,
+        &'a crate::storage::pool::NumericalFaultContext<'a>,
+    ),
 }
 
 /// The seam through which the rank's cache issues a batch's page work on the runner's stream

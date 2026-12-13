@@ -1535,8 +1535,8 @@ fn dual_arena_move_into_immutable_clears_writable_across_all_imported_slots() {
         trace: 0,
     };
 
-    // Both precopy owners mount the same deduplicated `imported_sources` block at pos 0 in
-    // `ARENA_RW`, while slot 1 also holds an uncommitted private tail block at pos 1.
+    // Slot 1 imports both `shared_rw` and its private tail `private_rw` in `ARENA_RW`; while
+    // slot 1 is the sole holder in `PageTable`, both remain writable until shared or committed.
     tables
         .map(
             1,
@@ -1547,6 +1547,14 @@ fn dual_arena_move_into_immutable_clears_writable_across_all_imported_slots() {
             },
         )
         .unwrap();
+    assert!(tables.writable(1, KV, 0));
+    assert!(tables.writable(1, KV, 1));
+    // Flush slot 1's initial writes so the second import must re-dirty slot 1 pos 0.
+    let _ = written(&mut tables);
+
+    // Slot 2 mounts the same deduplicated `imported_sources` block `shared_rw` in `ARENA_RW`:
+    // both holders immediately become read-only (`writable = false`, `reset = false`) even before
+    // any `kv_rw -> kv_ro` publication move, while slot 1's private tail stays writable.
     tables
         .map(
             2,
@@ -1557,9 +1565,18 @@ fn dual_arena_move_into_immutable_clears_writable_across_all_imported_slots() {
             },
         )
         .unwrap();
-    assert!(tables.writable(1, KV, 0));
+    assert!(!tables.writable(1, KV, 0));
     assert!(tables.writable(1, KV, 1));
-    assert!(tables.writable(2, KV, 0));
+    assert!(!tables.writable(2, KV, 0));
+    let shared_updates = written(&mut tables);
+    for slot in [1, 2] {
+        let entry = shared_updates
+            .iter()
+            .find(|u| u.slot == slot && u.class == KV && u.position == 0)
+            .expect("shared imported slot entry must be dirty when second holder mounts it");
+        assert_eq!(entry.pages, vec![shared_rw]);
+        assert!(!entry.writable && !entry.reset);
+    }
 
     // Publication moves the shared block from `ARENA_RW` into hardware read-only `ARENA_RO`
     // (as triggered by `prefix_seed`'s unstamped `Commit` -> `publish_block_if_dual`).
@@ -1601,11 +1618,6 @@ fn dual_arena_move_into_immutable_clears_writable_across_all_imported_slots() {
         assert_eq!(entry.pages, vec![ro_page]);
         assert!(!entry.writable && !entry.reset);
     }
-    let tail = updates
-        .iter()
-        .find(|u| u.slot == 1 && u.class == KV && u.position == 1)
-        .expect("private tail entry must be dirty");
-    assert!(tail.writable);
 }
 
 #[test]

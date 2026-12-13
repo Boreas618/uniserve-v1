@@ -19,13 +19,28 @@ use super::{
     COUNT_PERIOD, Change, ControlOperation, Counters, Error, Fault, Job, PassGate, PassGuard,
     Profiled, Reshape, Result, Started, Watermark, alone, empty, forwards,
 };
-use crate::batch::{BatchOutput, ScheduleOutput};
+use crate::batch::{BatchOutput, ErrorCode, ScheduleOutput};
 use crate::profiling;
 use crate::runner::Runner;
 use crate::runner::buckets::Bucket;
 use crate::runner::graphs::Retargeted;
-use crate::storage::pool::{BlockCopy, PageTable};
+use crate::storage::pool::{BlockCopy, NumericalFaultContext, PageTable};
 use platform::Background;
+
+/// Step-sequence window retained for cold-path `NumericalFault` correlation: covers the faulted
+/// batch and the overlapping in-flight pipeline predecessor (2-step pipelining depth).
+const FAULT_WINDOW_STEPS: u64 = 2;
+
+/// Pending single-shot forensic snapshot captured when a completed batch observes
+/// [`ErrorCode::NumericalFault`], executed on the cold path right after `Thread::turn` returns
+/// where `&Background` is in scope and before `Queue::complete` releases the faulted slots.
+struct PendingNumericalFault {
+    batch: u64,
+    sequence: u64,
+    runner: usize,
+    function: String,
+    slots: Vec<u32>,
+}
 
 /// The retarget plans of a generation's modules, each by the key of the module it replaces.
 type Retargets = Vec<(Key, crate::runner::graphs::RetargetPlan)>;
@@ -275,6 +290,19 @@ pub(super) struct Thread {
     /// when the instantiated executables are installed.
     renewing: HashMap<usize, Arc<AtomicBool>>,
     step_times: HashMap<(usize, usize, usize), Duration>,
+    /// Moves `(sequence, from, to)` carried within the active 2-step pipeline window; populated
+    /// only when `carry_moves` executes non-empty moves and read only on a cold `NumericalFault`.
+    recent_moves: Vec<(u64, storage::runtime::Page, storage::runtime::Page)>,
+    /// Checkpoint state restores `(sequence, slot, position)` issued within the active 2-step
+    /// pipeline window; populated only when a batch carries `state_copies` and read only on a
+    /// cold `NumericalFault`.
+    recent_state_copies: Vec<(u64, u32, u32)>,
+    /// Single-shot forensic snapshot queued by `Thread::ended` strictly when a step observes
+    /// `ErrorCode::NumericalFault`, drained in `Thread::run` before completing the submission.
+    pending_numerical_fault: Option<PendingNumericalFault>,
+    /// Ensures at most one full arena readback snapshot runs per worker epoch (avoiding duplicate
+    /// dumps on the immediately pipelined follow-up batch).
+    numerical_fault_diagnosed: bool,
 }
 
 /// The moves carried out with one batch: their `Moved`, and the pending work over their copies'
@@ -418,6 +446,10 @@ impl Thread {
             step_times: HashMap::new(),
             staging: HashMap::new(),
             renewing: HashMap::new(),
+            recent_moves: Vec::new(),
+            recent_state_copies: Vec::new(),
+            pending_numerical_fault: None,
+            numerical_fault_diagnosed: false,
         }
     }
 
@@ -602,6 +634,9 @@ impl Thread {
                 }
                 Ok(Turn::Complete(returned)) => {
                     self.staging.remove(&number);
+                    if let Some(fault) = self.pending_numerical_fault.take() {
+                        self.diagnose_numerical_fault(background, &fault);
+                    }
                     self.queue.complete(submission, Ok(returned));
                 }
                 Ok(Turn::Detached) => {
@@ -1065,7 +1100,7 @@ impl Thread {
 
                 let index = self.runner_of(&batch.function)?;
                 let output = self.runners[index].execute(&batch, &self.tables);
-                let ended = self.ended(&batch, sequence, output, copies, queued)?;
+                let ended = self.ended(index, &batch, sequence, output, copies, queued)?;
 
                 let launch_to_landing = Duration::from_micros(ended.value.0.timing.device_us);
                 if !launch_to_landing.is_zero() {
@@ -1506,6 +1541,15 @@ impl Thread {
         {
             self.carry_moves((sequence, batch.copy_budget), tables);
         }
+        if !batch.columns.state_copies.is_empty() {
+            let seq = sequence.unwrap_or(self.numbered.launched());
+            self.recent_state_copies
+                .retain(|(prev, _, _)| seq.saturating_sub(*prev) <= FAULT_WINDOW_STEPS);
+            for copy in &batch.columns.state_copies {
+                self.recent_state_copies
+                    .push((seq, copy.slot, copy.position));
+            }
+        }
         let writing = service::span::now();
         // The table writes and resets every runner issued on its stream end with the batch,
         // whichever runner serves it.
@@ -1623,6 +1667,7 @@ impl Thread {
 
         let output = self.runners[index].execute(&batch, &self.tables);
         let result = self.ended(
+            index,
             &batch,
             sequence.unwrap_or(self.numbered.launched()),
             output,
@@ -1645,6 +1690,7 @@ impl Thread {
     /// whose starts the batch's settlement carries ([`Thread::settle`]).
     fn ended(
         &mut self,
+        runner: usize,
         batch: &ScheduleOutput,
         sequence: u64,
         output: Result<Event<Completed, BatchOutput>>,
@@ -1709,6 +1755,30 @@ impl Thread {
             );
         }
         self.counters.steps.fetch_add(1, Ordering::Relaxed);
+
+        if !self.numerical_fault_diagnosed
+            && output
+                .calls
+                .iter()
+                .any(|call| call.error_code == Some(ErrorCode::NumericalFault))
+        {
+            let mut slots: Vec<u32> = output
+                .calls
+                .iter()
+                .zip(&batch.columns.rows.calls)
+                .filter(|(out, _)| out.error_code == Some(ErrorCode::NumericalFault))
+                .map(|(_, call)| call.slot)
+                .collect();
+            slots.sort_unstable();
+            slots.dedup();
+            self.pending_numerical_fault = Some(PendingNumericalFault {
+                batch: batch.id.0,
+                sequence,
+                runner,
+                function: batch.function.to_string(),
+                slots,
+            });
+        }
 
         // A media call is seconds of work a few times per request, so one line each is the
         // request's timeline; a token batch's would be the log.
@@ -1922,9 +1992,15 @@ impl Thread {
         };
 
         let mut moved = Vec::with_capacity(moves.len());
+        self.recent_moves
+            .retain(|(prev, _, _)| sequence.saturating_sub(*prev) <= FAULT_WINDOW_STEPS);
         for page_move in &moves {
             let ok = page_move.possible && (!page_move.copies || issued);
             self.tables.moved(page_move, ok);
+            if ok {
+                self.recent_moves
+                    .push((sequence, page_move.page, page_move.to));
+            }
             let mut request = PageTable::moved_request(page_move, ok, Vec::new());
             add_stamp(&mut request, group, sequence);
             moved.push(request);
@@ -1932,6 +2008,52 @@ impl Thread {
         let carried = self.moved.entry(sequence).or_default();
         carried.moved.extend(moved);
         carried.copies.extend(completion);
+    }
+
+    /// Runs the single-shot cold-path forensic snapshot for a step that observed
+    /// [`ErrorCode::NumericalFault`] before completing the worker submission.
+    fn diagnose_numerical_fault(&mut self, background: &Background, fault: &PendingNumericalFault) {
+        if self.numerical_fault_diagnosed {
+            return;
+        }
+        self.numerical_fault_diagnosed = true;
+
+        let recent_moves: Vec<(u64, storage::runtime::Page, storage::runtime::Page)> = self
+            .recent_moves
+            .iter()
+            .copied()
+            .filter(|(seq, _, _)| {
+                *seq <= fault.sequence && fault.sequence.saturating_sub(*seq) <= FAULT_WINDOW_STEPS
+            })
+            .collect();
+        let recent_state_copies: Vec<(u64, u32, u32)> = self
+            .recent_state_copies
+            .iter()
+            .copied()
+            .filter(|(seq, _, _)| {
+                *seq <= fault.sequence && fault.sequence.saturating_sub(*seq) <= FAULT_WINDOW_STEPS
+            })
+            .collect();
+        let ctx = NumericalFaultContext {
+            batch: fault.batch,
+            sequence: fault.sequence,
+            function: &fault.function,
+            slots: &fault.slots,
+            recent_moves: &recent_moves,
+            recent_state_copies: &recent_state_copies,
+        };
+        tracing::error!(
+            rank = self.rank,
+            device = ?self.device,
+            batch = fault.batch,
+            sequence = fault.sequence,
+            function = %fault.function,
+            slots = ?fault.slots,
+            recent_moves = recent_moves.len(),
+            recent_state_copies = recent_state_copies.len(),
+            "NumericalFault forensic snapshot: starting single-shot per-rank dump"
+        );
+        self.runners[fault.runner].diagnose_numerical_fault(background, &self.tables, &ctx);
     }
 
     /// Starts, beside the batch numbered `sequence` that runner `index` runs next, every copy no

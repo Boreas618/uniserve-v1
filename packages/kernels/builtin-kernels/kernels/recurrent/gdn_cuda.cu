@@ -1407,9 +1407,13 @@ __device__ __forceinline__ void gdn_conv_recurrent_norm_impl(
       }
     }
 
-    // Every CTA of the key head read its Q/K window before the first CTA may write it back.
+    // Every CTA of the key head read its Q/K window before the first CTA may write it back, and
+    // every thread in the CTA must observe `tid == 0`'s writes to `s_conv_page` / `s_page` /
+    // `s_meta` even when `kClusterSize == 1`.
     if constexpr (kClusterSize > 1) {
       cluster_sync();
+    } else {
+      __syncthreads();
     }
 
     if constexpr (!kSmemState) {
@@ -3009,8 +3013,12 @@ __device__ __forceinline__ void gdn_conv_recurrent_norm_reg_impl(
         }
       }
     }
+    // Synchronize CTA-wide (or cluster-wide when `kClusterSize > 1`) so every thread observes
+    // `tid == 0`'s writes to `s_pages` / `s_meta` before entering the token loop.
     if constexpr (kClusterSize > 1) {
       cluster_sync();
+    } else {
+      __syncthreads();
     }
 
     state_t* const head_base = state_ptr + static_cast<int64_t>(head) * kKeyDim * kValueDim;

@@ -232,8 +232,9 @@ impl KvStorage {
     pub(crate) fn complete_dual_retire(
         &mut self,
         background: &platform::Background,
+        stream: &platform::Stream,
     ) -> Result<(u32, u32)> {
-        self.arena.complete_dual_retire(background)
+        self.arena.complete_dual_retire(background, stream)
     }
 
     /// Cancels an active two-phase dual-arena retire before VMM remapping and restores extents.

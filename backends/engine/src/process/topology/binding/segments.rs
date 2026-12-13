@@ -7,7 +7,7 @@ use crate::process::topology::ranks::Place;
 use crate::storage::capacity::CapacityPlanner;
 use crate::storage::client::unit_runs;
 use crate::storage::pool::info::{DualLayout, SegmentReach};
-use platform::Background;
+use platform::{Background, Stream};
 
 /// Dual-arena pool unit capacities `(ro_units, rw_units, free_units, seg_units)` paired with the
 /// exact count of parked segments mapped by one `MapFreeSegments` step.
@@ -1597,11 +1597,11 @@ impl WeightBinding {
         use hlse_core::dual_pool::Subregion;
 
         let selected = self.select_dual_ranks(groups)?;
-        self.run_dual_pool_op(background, selected, |background, cache, client, gauge| {
+        self.run_dual_pool_op(background, selected, |background, rank| {
             let mut changed = false;
             for target in [Subregion::Mutable, Subregion::Immutable] {
                 let mapped = run_two_phase_dual_vmm(
-                    cache,
+                    &rank.cache,
                     |guard| {
                         if guard.arena_subregion(region).is_none() {
                             return Ok(None);
@@ -1618,13 +1618,13 @@ impl WeightBinding {
                     },
                     |(storage, _, _, output)| {
                         platform::reclaim::relaxed(|| {
-                            storage.apply_dual_map_free(background, output)
+                            storage.apply_dual_map_free(background, output, &rank.stream)
                         })?;
                         Ok(())
                     },
                     |guard, (_, target, requested, output)| {
                         let mapped = guard.commit_map_free(target, requested, &output)?;
-                        publish(gauge, guard);
+                        publish(rank.gauge.as_deref(), guard);
                         crate::profiling::storage_remapped();
                         Ok(mapped)
                     },
@@ -1635,14 +1635,14 @@ impl WeightBinding {
                 }
             }
             let pool = {
-                let guard = lock(cache);
+                let guard = lock(&rank.cache);
                 if guard.arena_subregion(region).is_none() {
                     return Ok(None);
                 }
                 guard.dual_pool_units()
             };
             if changed {
-                place_units(client, cache)?;
+                place_units(&rank.client, &rank.cache)?;
             }
             Ok(pool)
         })
@@ -1725,9 +1725,9 @@ impl WeightBinding {
         count: u32,
     ) -> Result<Option<MappedDualPool>> {
         let selected = self.select_dual_ranks(groups)?;
-        self.run_dual_pool_op_with(background, selected, |background, cache, client, gauge| {
+        self.run_dual_pool_op_with(background, selected, |background, rank| {
             let mapped = run_two_phase_dual_vmm(
-                cache,
+                &rank.cache,
                 |guard| {
                     let Some(Some(subregion)) = guard.arena_subregion(region) else {
                         return Ok(None);
@@ -1738,19 +1738,21 @@ impl WeightBinding {
                     guard.prepare_map_free(subregion, count)
                 },
                 |(storage, _, _, output)| {
-                    platform::reclaim::relaxed(|| storage.apply_dual_map_free(background, output))?;
+                    platform::reclaim::relaxed(|| {
+                        storage.apply_dual_map_free(background, output, &rank.stream)
+                    })?;
                     Ok(())
                 },
                 |guard, (_, target, requested, output)| {
                     let n = guard.commit_map_free(target, requested, &output)?;
-                    publish(gauge, guard);
+                    publish(rank.gauge.as_deref(), guard);
                     crate::profiling::storage_remapped();
                     Ok(n)
                 },
                 |_guard, _error| {},
             )?;
             let pool = {
-                let guard = lock(cache);
+                let guard = lock(&rank.cache);
                 if guard.arena_subregion(region).is_none() {
                     return Ok(None);
                 }
@@ -1758,7 +1760,7 @@ impl WeightBinding {
             };
             let actual_mapped = mapped.unwrap_or(0);
             if actual_mapped > 0 {
-                place_units(client, cache)?;
+                place_units(&rank.client, &rank.cache)?;
             }
             Ok(pool.map(|p| (p, actual_mapped)))
         })
@@ -1860,9 +1862,9 @@ impl WeightBinding {
         use hlse_core::dual_pool::{MigrateDir, Subregion};
 
         let selected = self.select_dual_ranks(groups)?;
-        self.run_dual_pool_op(background, selected, |background, cache, client, gauge| {
+        self.run_dual_pool_op(background, selected, |background, rank| {
             let direction = {
-                let mut guard = lock(cache);
+                let mut guard = lock(&rank.cache);
                 let Some(Some(target)) = guard.arena_subregion(target_region) else {
                     return Ok(None);
                 };
@@ -1878,9 +1880,7 @@ impl WeightBinding {
             };
             finish_dual_retire(
                 background,
-                cache,
-                client,
-                gauge,
+                rank,
                 &format!("{direction:?} migration of {count} segments"),
             )
         })
@@ -1994,9 +1994,9 @@ impl WeightBinding {
         count: u32,
     ) -> Result<Option<(u32, u32, u32, u32)>> {
         let selected = self.select_dual_ranks(groups)?;
-        self.run_dual_pool_op(background, selected, |background, cache, client, gauge| {
+        self.run_dual_pool_op(background, selected, |background, rank| {
             let unparked = run_two_phase_dual_vmm(
-                cache,
+                &rank.cache,
                 |guard| {
                     let Some(Some(subregion)) = guard.arena_subregion(region) else {
                         return Ok(None);
@@ -2007,26 +2007,28 @@ impl WeightBinding {
                     guard.prepare_unpark(subregion, count)
                 },
                 |(storage, _, _, output)| {
-                    platform::reclaim::relaxed(|| storage.apply_dual_map_free(background, output))?;
+                    platform::reclaim::relaxed(|| {
+                        storage.apply_dual_map_free(background, output, &rank.stream)
+                    })?;
                     Ok(())
                 },
                 |guard, (_, target, indices, _)| {
                     let n = guard.commit_unpark(target, &indices)?;
-                    publish(gauge, guard);
+                    publish(rank.gauge.as_deref(), guard);
                     crate::profiling::storage_remapped();
                     Ok(n)
                 },
                 |_guard, _error| {},
             )?;
             let pool = {
-                let guard = lock(cache);
+                let guard = lock(&rank.cache);
                 if guard.arena_subregion(region).is_none() {
                     return Ok(None);
                 }
                 guard.dual_pool_units()
             };
             if unparked.is_some() {
-                place_units(client, cache)?;
+                place_units(&rank.client, &rank.cache)?;
             }
             Ok(pool)
         })
@@ -2040,9 +2042,9 @@ impl WeightBinding {
         count: u32,
     ) -> Result<Option<(u32, u32, u32, u32)>> {
         let selected = self.select_dual_ranks(groups)?;
-        self.run_dual_pool_op(background, selected, |background, cache, client, gauge| {
+        self.run_dual_pool_op(background, selected, |background, rank| {
             {
-                let mut guard = lock(cache);
+                let mut guard = lock(&rank.cache);
                 if guard.arena_subregion(region).is_none() || guard.dual_pool_units().is_none() {
                     return Ok(None);
                 }
@@ -2050,9 +2052,7 @@ impl WeightBinding {
             }
             finish_dual_retire(
                 background,
-                cache,
-                client,
-                gauge,
+                rank,
                 &format!("parking {count} segments of region {region}"),
             )
         })
@@ -2110,8 +2110,8 @@ impl WeightBinding {
         region: u8,
     ) -> Result<Option<(u32, u32, u32, u32)>> {
         let selected = self.select_dual_ranks(groups)?;
-        self.run_dual_pool_op(background, selected, |_, cache, _client, _gauge| {
-            let mut guard = lock(cache);
+        self.run_dual_pool_op(background, selected, |_, rank| {
+            let mut guard = lock(&rank.cache);
             if guard.arena_subregion(region).is_none() || guard.dual_pool_units().is_none() {
                 return Ok(None);
             }
@@ -3023,11 +3023,12 @@ impl WeightBinding {
             }
             let _worker = rank.worker()?;
             if let Some(cache) = rank.cache.as_ref() {
-                selected.push((
-                    Arc::clone(cache),
-                    Arc::clone(&rank.client),
-                    self.kv_gauge(index),
-                ));
+                selected.push(DualRankTarget {
+                    cache: Arc::clone(cache),
+                    client: Arc::clone(&rank.client),
+                    stream: rank.stream.clone(),
+                    gauge: self.kv_gauge(index),
+                });
             }
         }
         Ok(selected)
@@ -3040,13 +3041,7 @@ impl WeightBinding {
         op: F,
     ) -> Result<Option<(u32, u32, u32, u32)>>
     where
-        F: Fn(
-                &Background,
-                &Mutex<KvStorage>,
-                &StorageClient,
-                Option<&AtomicU64>,
-            ) -> Result<Option<(u32, u32, u32, u32)>>
-            + Sync,
+        F: Fn(&Background, &DualRankTarget) -> Result<Option<(u32, u32, u32, u32)>> + Sync,
     {
         self.run_dual_pool_op_with(background, selected, op)
     }
@@ -3059,19 +3054,13 @@ impl WeightBinding {
     ) -> Result<Option<T>>
     where
         T: Copy + PartialEq + std::fmt::Debug + Send,
-        F: Fn(
-                &Background,
-                &Mutex<KvStorage>,
-                &StorageClient,
-                Option<&AtomicU64>,
-            ) -> Result<Option<T>>
-            + Sync,
+        F: Fn(&Background, &DualRankTarget) -> Result<Option<T>> + Sync,
     {
         let results = run_serialized_rank_ops(
             background,
             selected,
-            |(cache, _, _)| lock(cache).vmm_gate(),
-            |background, (cache, client, gauge)| op(background, &cache, &client, gauge.as_deref()),
+            |rank| lock(&rank.cache).vmm_gate(),
+            |background, rank| op(background, &rank),
         )?;
         let first = results.iter().flatten().copied().next();
         if let Some(expected) = first
@@ -3262,11 +3251,10 @@ pub(super) fn run_two_phase_dual_vmm<S, W, R>(
 /// under a brief lock, publishes the KV gauge, and refreshes Storage Server `Place`.
 fn finish_dual_retire(
     background: &Background,
-    cache: &Mutex<KvStorage>,
-    client: &StorageClient,
-    gauge: Option<&AtomicU64>,
+    rank: &DualRankTarget,
     what: &str,
 ) -> Result<Option<(u32, u32, u32, u32)>> {
+    let cache = &rank.cache;
     loop {
         if crate::process::control::host::epoch_shutting_down() {
             lock(cache).cancel_dual_retire();
@@ -3333,7 +3321,7 @@ fn finish_dual_retire(
             // serving worker thread before issuing `move_segments_range` / `park_range`.
             let fence = platform::StreamFence::fence_device(background, device)?;
             platform::reclaim::relaxed(|| {
-                storage.apply_dual_retire_output(background, output, &fence)
+                storage.apply_dual_retire_output(background, output, &fence, &rank.stream)
             })?;
             Ok(())
         },
@@ -3342,7 +3330,7 @@ fn finish_dual_retire(
                 guard.cancel_dual_retire();
                 return Err(error);
             }
-            publish(gauge, guard);
+            publish(rank.gauge.as_deref(), guard);
             crate::profiling::storage_remapped();
             Ok(guard.dual_pool_units())
         },
@@ -3355,15 +3343,16 @@ fn finish_dual_retire(
         },
     )?
     .flatten();
-    place_units(client, cache)?;
+    place_units(&rank.client, cache)?;
     Ok(pool)
 }
 
-type DualRankTarget = (
-    Arc<Mutex<KvStorage>>,
-    Arc<StorageClient>,
-    Option<Arc<AtomicU64>>,
-);
+struct DualRankTarget {
+    cache: Arc<Mutex<KvStorage>>,
+    client: Arc<StorageClient>,
+    stream: Stream,
+    gauge: Option<Arc<AtomicU64>>,
+}
 
 /// States again, at the rank's Storage Server, where its part of the units of `cache`'s arena
 /// lies: the runs of the segments the arena holds now, with its pages' layout

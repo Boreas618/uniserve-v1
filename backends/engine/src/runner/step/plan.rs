@@ -1905,6 +1905,9 @@ pub(crate) mod wiring {
                     cache.trace_forward_pages(batch, tables, stream.as_ref())?;
                 }
                 PageWork::Holds(region, held) => held.set(cache.holds(region)),
+                PageWork::DiagnoseNumericalFault(background, tables, ctx) => {
+                    cache.diagnose_numerical_fault(background, tables, ctx, stream.as_ref());
+                }
             }
             Ok(())
         })
