@@ -192,6 +192,7 @@ pub(super) fn run_epoch(
     let epoch = launch.epoch;
     ctx.cancel.get_or_insert_with(|| Arc::clone(&cancel));
     let _base_ctx = ctx.enter();
+    let _retire_accounting = ctx.retire_accounting_on_drop(background);
 
     let (req_conn, proc_conn) = preconnected;
     let mut requests = match req_conn {
@@ -512,6 +513,9 @@ pub fn serve(
     // This thread is the epoch's control thread, which holds the capability of the epoch's
     // background work on the thread the platform starts for it.
     platform::background::run(platform::Admission::Immediate, |background| {
+        let ctx = host::EpochContext::current().with_accounting_scope();
+        let _ctx_guard = ctx.enter();
+        let _retire_accounting = ctx.retire_accounting_on_drop(background);
         EpochLoop::new(requests, window, agreed, process, launch)?.serve(
             background,
             start,
