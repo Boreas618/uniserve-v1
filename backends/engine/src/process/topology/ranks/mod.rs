@@ -30,3 +30,33 @@ pub(crate) use self::open::{open_ranks, spawn};
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+/// Sentinel message emitted when a rank aborts only because a sibling rank already failed.
+pub(super) const SIBLING_ABORT_MSG: &str = "aborted after a sibling rank failed to open";
+
+/// Summarizes per-rank failures into an O(1)-bounded error string suitable for a single daemon
+/// control frame. Logs every failed rank's full error locally, prefers the first non-sibling
+/// root cause, and appends only the count of remaining failed ranks rather than concatenating
+/// every rank's full error message.
+pub(super) fn summarize_rank_failures(phase: &str, failures: &[(u32, String)]) -> Option<String> {
+    if failures.is_empty() {
+        return None;
+    }
+    for (rank, error) in failures {
+        tracing::warn!(phase, rank, error = %error, "rank failed");
+    }
+    let is_secondary =
+        |error: &str| error.contains(SIBLING_ABORT_MSG) || error.contains("host group aborted");
+    let (rank, primary) = failures
+        .iter()
+        .find(|(_, error)| !is_secondary(error))
+        .unwrap_or(&failures[0]);
+    let others = failures.len() - 1;
+    if others == 0 {
+        Some(format!("{phase}: rank {rank}: {primary}"))
+    } else {
+        Some(format!(
+            "{phase}: rank {rank}: {primary} (+ {others} other failed rank(s))"
+        ))
+    }
+}
