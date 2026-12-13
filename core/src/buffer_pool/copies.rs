@@ -4335,7 +4335,7 @@ impl BufferPool {
             super::lemma_made_by_visible(self.topology.sessions.map_view(), self.topology.trial.map_view(), client);
         }
         let cidx = self.cache_ensure(key, class, 0);
-        if self.store.entry_copy_in_at(cidx, region).is_some() {
+        if self.entry_has_copy_for(client, cidx, region, copy.write) {
             // R4: the key gained a device block meanwhile; this block stays private to the owner,
             // its loaded bytes final: it is marked committed (`Block::committed`).
             self.set_block_committed(copy.write);

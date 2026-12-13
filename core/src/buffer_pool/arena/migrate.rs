@@ -15,7 +15,9 @@ use crate::collections::DenseMap;
 
 verus! {
 
-/// Whether the move's end retires its source: it ended well, or its block was released.
+/// Whether the move's end retires its source: it ended well or its block was released.
+/// A failed move or zero-copy repoint (`ok == false` while un-released) leaves the source live
+/// so `Completion::Freed` is never emitted while a worker's `PageTable` still names the page.
 pub open spec fn retires(f: Finished, fl: Flight) -> bool {
     f.spec_ok() || fl.released.is_some()
 }
@@ -63,9 +65,9 @@ pub open spec fn kept_by_end(
     da: int,
     dst: Held,
 ) -> bool {
-    ||| (pre.arenas[b].held.contains(x) && !(!fl.external && b == sa && x == src) && !(is_page(fl.to) && b == da && x == dst))
+    ||| (pre.arenas[b].held.contains(x) && !(!fl.external && b == sa && x == src) && !(has_moving_dst(fl) && b == da && x == dst))
     ||| (!fl.external && b == sa && x == source_after(f, fl, src))
-    ||| (is_page(fl.to) && b == da && f.spec_ok() && x == destination_after(fl, dst))
+    ||| (has_moving_dst(fl) && b == da && f.spec_ok() && x == destination_after(fl, dst))
 }
 
 /// The ledger `s1` once the move `fl` (the `j`-th) ended by `f`: its source at `src` in the arena
@@ -114,7 +116,7 @@ pub(super) open spec fn move_ended(
         &&& src.bytes == fl.from.bytes
         &&& src.hold == Hold::Live(fl.block)
     }
-    &&& is_page(fl.to) ==> {
+    &&& has_moving_dst(fl) ==> {
         &&& at_arena(pre, da, page_in(fl.to).arena)
         &&& pre.arenas[da].held.contains(dst)
         &&& dst.offset == page_in(fl.to).offset
@@ -133,11 +135,11 @@ pub(super) open spec fn move_ended(
             da,
             dst,
         ))
-    &&& (is_page(fl.to) && !f.spec_ok()) ==> free_in(s1.arenas[da].held, dst.offset as int, dst.bytes as int)
+    &&& (has_moving_dst(fl) && !f.spec_ok()) ==> free_in(s1.arenas[da].held, dst.offset as int, dst.bytes as int)
     &&& super::seq_extends(pre.outputs, s1.outputs)
     &&& forall|k: int| pre.outputs.len() <= k < s1.outputs.len() ==> match #[trigger] s1.outputs[k] {
-        Output::Deallocate(d) => is_page(fl.to) && !f.spec_ok() && d.spec_pages() == seq![page_in(fl.to)],
-        Output::Repointed(r) => f.spec_ok() && fl.released.is_none() && r.spec_block() == fl.block && r.spec_from()
+        Output::Deallocate(d) => has_moving_dst(fl) && !f.spec_ok() && d.spec_pages() == seq![page_in(fl.to)],
+        Output::Repointed(r) => f.spec_ok() && fl.released.is_none() && !fl.repoint && r.spec_block() == fl.block && r.spec_from()
             == fl.from && r.spec_to() == fl.to,
         Output::ExternalEnded(e) => fl.external && (!f.spec_ok() || fl.released.is_some()) && e.spec_block() == fl.block
             && e.spec_from() == fl.from && e.spec_released() == fl.released.is_some(),
@@ -145,7 +147,7 @@ pub(super) open spec fn move_ended(
             0 <= i < x.spec_pages().len() ==> stated_fixity(s1, #[trigger] x.spec_pages()[i], x.spec_fixed()),
         _ => false,
     }
-    &&& (is_page(fl.to) && !f.spec_ok()) ==> deallocated(pre, s1, page_in(fl.to))
+    &&& (has_moving_dst(fl) && !f.spec_ok()) ==> deallocated(pre, s1, page_in(fl.to))
 }
 
 /// I1 once a move ended.
@@ -216,7 +218,7 @@ pub(super) proof fn lemma_end_ranges(pre: ArenasView, s1: ArenasView, post: Aren
             } else {
                 assert(x == e);
             }
-        } else if is_page(fl.to) && e == dst && a == da {
+        } else if has_moving_dst(fl) && e == dst && a == da {
             if f.spec_ok() {
                 let x = destination_after(fl, dst);
                 assert(s1.arenas[a].held.contains(x) <==> kept_by_end(pre, a, x, f, fl, sa, src, da, dst));
@@ -316,7 +318,7 @@ pub(super) proof fn lemma_end_musts(pre: ArenasView, s1: ArenasView, post: Arena
             let k = choose|k: int| 0 <= k < post.arenas[sa].held.len() && post.arenas[sa].held[k] == x;
             assert(holds(post, fl.from, x.hold));
         }
-        if is_page(fl.to) {
+        if has_moving_dst(fl) {
             let q = page_in(fl.to);
             assert(fl.to == Location::Page(q));
             if f.spec_ok() {
@@ -511,10 +513,10 @@ pub(super) proof fn lemma_end_flights(pre: ArenasView, s1: ArenasView, post: Are
     reveal(swap_removed);
     assert forall|jj: int| 0 <= jj < post.flights.len() implies {
         &&& (!post.flights[jj].external ==> holds(post, (#[trigger] post.flights[jj]).from, Hold::Live(post.flights[jj].block)))
-        &&& (post.flights[jj].external ==> external_arena(post, post.flights[jj].from.arena))
+        &&& (post.flights[jj].external ==> external_arena(post, post.flights[jj].from.arena) && !post.flights[jj].repoint)
         &&& match post.flights[jj].to {
-            Location::Page(q) => holds(post, q, Hold::Moving { move_id: post.flights[jj].id }),
-            Location::Tier(_) => !post.flights[jj].external,
+            Location::Page(q) => post.flights[jj].repoint || holds(post, q, Hold::Moving { move_id: post.flights[jj].id }),
+            Location::Tier(_) => !post.flights[jj].external && !post.flights[jj].repoint,
         }
     } by {
         let kk = if jj == j { pre.flights.len() - 1 } else { jj };
@@ -551,18 +553,20 @@ pub(super) proof fn lemma_end_flights(pre: ArenasView, s1: ArenasView, post: Are
         }
         match g.to {
             Location::Page(q) => {
-                assert(holds(pre, q, Hold::Moving { move_id: g.id }));
-                let (b, n) = choose|b: int, n: int|
-                    #![trigger pre.arenas[b].held[n]]
-                    at_arena(pre, b, q.arena) && 0 <= n < pre.arenas[b].held.len() && pre.arenas[b].held[n].offset
-                        == q.offset && pre.arenas[b].held[n].bytes == q.bytes && pre.arenas[b].held[n].hold
-                        == Hold::Moving { move_id: g.id };
-                let d = pre.arenas[b].held[n];
-                assert(pre.arenas[b].held.contains(d));
-                assert(kept_by_end(pre, b, d, f, fl, sa, src, da, dst));
-                assert(post.arenas[b].held.contains(d));
-                let o = choose|o: int| 0 <= o < post.arenas[b].held.len() && post.arenas[b].held[o] == d;
-                assert(at_arena(post, b, q.arena));
+                if !g.repoint {
+                    assert(holds(pre, q, Hold::Moving { move_id: g.id }));
+                    let (b, n) = choose|b: int, n: int|
+                        #![trigger pre.arenas[b].held[n]]
+                        at_arena(pre, b, q.arena) && 0 <= n < pre.arenas[b].held.len() && pre.arenas[b].held[n].offset
+                            == q.offset && pre.arenas[b].held[n].bytes == q.bytes && pre.arenas[b].held[n].hold
+                            == Hold::Moving { move_id: g.id };
+                    let d = pre.arenas[b].held[n];
+                    assert(pre.arenas[b].held.contains(d));
+                    assert(kept_by_end(pre, b, d, f, fl, sa, src, da, dst));
+                    assert(post.arenas[b].held.contains(d));
+                    let o = choose|o: int| 0 <= o < post.arenas[b].held.len() && post.arenas[b].held[o] == d;
+                    assert(at_arena(post, b, q.arena));
+                }
             },
             Location::Tier(_) => {},
         }
@@ -589,14 +593,15 @@ pub(super) proof fn lemma_end_holds(pre: ArenasView, s1: ArenasView, post: Arena
         Hold::Retired { retirement } => exists|i: int|
             0 <= i < post.retirements.len() && (#[trigger] post.retirements[i]).id == retirement,
         Hold::Moving { move_id } => exists|jj: int|
-            0 <= jj < post.flights.len() && (#[trigger] post.flights[jj]).id == move_id && post.flights[jj].to
-                == Location::Page(page_of(post.arenas[a].index, post.arenas[a].held[k])),
+            0 <= jj < post.flights.len() && (#[trigger] post.flights[jj]).id == move_id
+                && !post.flights[jj].repoint
+                && post.flights[jj].to == Location::Page(page_of(post.arenas[a].index, post.arenas[a].held[k])),
         Hold::Live(_) => true,
     } by {
         let x = post.arenas[a].held[k];
         assert(post.arenas[a].held.contains(x));
         assert(kept_by_end(pre, a, x, f, fl, sa, src, da, dst));
-        if pre.arenas[a].held.contains(x) && !(!fl.external && a == sa && x == src) && !(is_page(fl.to) && a == da && x == dst) {
+        if pre.arenas[a].held.contains(x) && !(!fl.external && a == sa && x == src) && !(has_moving_dst(fl) && a == da && x == dst) {
             let i = choose|i: int| 0 <= i < pre.arenas[a].held.len() && pre.arenas[a].held[i] == x;
             match x.hold {
                 Hold::Retired { retirement } => {
@@ -605,11 +610,12 @@ pub(super) proof fn lemma_end_holds(pre: ArenasView, s1: ArenasView, post: Arena
                 },
                 Hold::Moving { move_id } => {
                     let g = choose|g: int|
-                        0 <= g < pre.flights.len() && (#[trigger] pre.flights[g]).id == move_id && pre.flights[g].to
-                            == Location::Page(page_of(pre.arenas[a].index, pre.arenas[a].held[i]));
+                        0 <= g < pre.flights.len() && (#[trigger] pre.flights[g]).id == move_id
+                            && !pre.flights[g].repoint
+                            && pre.flights[g].to == Location::Page(page_of(pre.arenas[a].index, pre.arenas[a].held[i]));
                     if g == j {
                         // The ended move's destination is `dst`, at its own place.
-                        assert(is_page(fl.to));
+                        assert(has_moving_dst(fl));
                         assert(page_in(fl.to) == page_of(pre.arenas[a].index, x));
                         assert(at_arena(pre, a, page_in(fl.to).arena));
                         lemma_arena_unique(pre, a, da, page_in(fl.to).arena);
@@ -818,7 +824,7 @@ pub(super) proof fn lemma_end_state(
                 == source_after(f, fl, src))
         },
         // The destination.
-        is_page(fl.to) ==> {
+        has_moving_dst(fl) ==> {
             &&& at_arena(pre, da, page_in(fl.to).arena)
             &&& pre.arenas[da].held.contains(dst)
             &&& v1.arenas[da].held.contains(dst)
@@ -827,8 +833,8 @@ pub(super) proof fn lemma_end_state(
             &&& dst.hold == Hold::Moving { move_id: fl.id }
         },
         v2 == (ArenasView { arenas: v2.arenas, ..v1 }),
-        !is_page(fl.to) ==> v2.arenas == v1.arenas,
-        is_page(fl.to) ==> {
+        !has_moving_dst(fl) ==> v2.arenas == v1.arenas,
+        has_moving_dst(fl) ==> {
             &&& v2.arenas.len() == v1.arenas.len()
             &&& forall|b: int| 0 <= b < pre.arenas.len() && b != da ==> #[trigger] v2.arenas[b] == v1.arenas[b]
             &&& v2.arenas[da].index == v1.arenas[da].index
@@ -842,12 +848,12 @@ pub(super) proof fn lemma_end_state(
             &&& !f.spec_ok() ==> free_in(v2.arenas[da].held, dst.offset as int, dst.bytes as int)
         },
         // The outputs.
-        dealloc == (if is_page(fl.to) && !f.spec_ok() { seq![page_in(fl.to)] } else { Seq::<Page>::empty() }),
+        dealloc == (if has_moving_dst(fl) && !f.spec_ok() { seq![page_in(fl.to)] } else { Seq::<Page>::empty() }),
         s1 == (ArenasView { outputs: s1.outputs, ..v2 }),
         super::seq_extends(v2.outputs, s1.outputs),
         forall|k: int| v2.outputs.len() <= k < s1.outputs.len() ==> match #[trigger] s1.outputs[k] {
             Output::Deallocate(d) => d.spec_pages() == dealloc && dealloc.len() > 0,
-            Output::Repointed(r) => f.spec_ok() && fl.released.is_none() && r.spec_block() == fl.block && r.spec_from()
+            Output::Repointed(r) => f.spec_ok() && fl.released.is_none() && !fl.repoint && r.spec_block() == fl.block && r.spec_from()
                 == fl.from && r.spec_to() == fl.to,
             Output::ExternalEnded(e) => fl.external && (!f.spec_ok() || fl.released.is_some()) && e.spec_block() == fl.block
                 && e.spec_from() == fl.from && e.spec_released() == fl.released.is_some(),
@@ -875,7 +881,7 @@ pub(super) proof fn lemma_end_state(
         if fl.external || b != sa {
             assert(v1.arenas[b] == pre.arenas[b]);
         }
-        if is_page(fl.to) && b != da {
+        if has_moving_dst(fl) && b != da {
             assert(v2.arenas[b] == v1.arenas[b]);
         }
     };
@@ -893,7 +899,7 @@ pub(super) proof fn lemma_end_state(
     )) by {
         let sa_ = source_after(f, fl, src);
         // The source's new range is not the destination: their holds differ.
-        assert(fl.external || sa_ != dst || !is_page(fl.to));
+        assert(fl.external || sa_ != dst || !has_moving_dst(fl));
         // `v1`'s arena `b` against `pre`'s.
         let in1 = v1.arenas[b].held.contains(x);
         if !fl.external && b == sa {
@@ -901,7 +907,7 @@ pub(super) proof fn lemma_end_state(
         } else {
             assert(v1.arenas[b] == pre.arenas[b]);
         }
-        if is_page(fl.to) {
+        if has_moving_dst(fl) {
             if b == da {
                 if f.spec_ok() {
                     assert(s1.arenas[b].held.contains(x) <==> ((in1 && x != dst) || x == destination_after(fl, dst)));
@@ -928,7 +934,7 @@ pub(super) proof fn lemma_end_state(
         }
     };
     // The outputs.
-    if is_page(fl.to) && !f.spec_ok() {
+    if has_moving_dst(fl) && !f.spec_ok() {
         let k = v2.outputs.len() as int;
         assert(v2.outputs == pre.outputs);
         match s1.outputs[k] {
@@ -943,8 +949,8 @@ pub(super) proof fn lemma_end_state(
     }
     assert(v2.outputs == pre.outputs);
     assert forall|k: int| pre.outputs.len() <= k < s1.outputs.len() implies match #[trigger] s1.outputs[k] {
-        Output::Deallocate(d) => is_page(fl.to) && !f.spec_ok() && d.spec_pages() == seq![page_in(fl.to)],
-        Output::Repointed(r) => f.spec_ok() && fl.released.is_none() && r.spec_block() == fl.block && r.spec_from()
+        Output::Deallocate(d) => has_moving_dst(fl) && !f.spec_ok() && d.spec_pages() == seq![page_in(fl.to)],
+        Output::Repointed(r) => f.spec_ok() && fl.released.is_none() && !fl.repoint && r.spec_block() == fl.block && r.spec_from()
             == fl.from && r.spec_to() == fl.to,
         Output::ExternalEnded(e) => fl.external && (!f.spec_ok() || fl.released.is_some()) && e.spec_block() == fl.block
             && e.spec_from() == fl.from && e.spec_released() == fl.released.is_some(),
@@ -967,6 +973,7 @@ pub open spec fn move_out(pre: ArenasView, v: ArenasView, m: Move) -> bool {
     &&& exists|j: int|
         0 <= j < v.flights.len() && (#[trigger] v.flights[j]).id == m.spec_id() && v.flights[j].block == m.spec_block()
             && v.flights[j].from == m.spec_page() && v.flights[j].to == m.spec_to() && v.flights[j].released.is_none()
+            && !v.flights[j].repoint && !m.spec_repoint()
             && v.flights[j].owner == m.spec_owner() && m.spec_owner() == pre.lessee
             && (!v.flights[j].external ==> holds(v, m.spec_page(), Hold::Live(m.spec_block())))
     &&& match m.spec_to() {
@@ -1084,10 +1091,11 @@ pub open spec fn move_step(
         next_id: (fid + 1) as u64,
         ..c0
     })
-    &&& c1.flights.last() == (Flight { id: fid, block, from: page, to, align, released: None, owner: c0.lessee, external })
+    &&& c1.flights.last() == (Flight { id: fid, block, from: page, to, align, released: None, owner: c0.lessee, external, repoint: false })
     &&& match c1.outputs.last() {
         Output::Move(m) => m.spec_id() == fid && m.spec_ledger() == (c0.owner, c0.tag) && m.spec_block() == block
-            && m.spec_page() == page && m.spec_to() == to && m.spec_after() == c0.writers && m.spec_owner() == c0.lessee,
+            && m.spec_page() == page && m.spec_to() == to && m.spec_after() == c0.writers && m.spec_owner() == c0.lessee
+            && !m.spec_repoint(),
         _ => false,
     }
     &&& c1.arenas.len() == c0.arenas.len()
@@ -1264,10 +1272,10 @@ pub(super) proof fn lemma_move_flights(
     assert(c1.flights[last] == c1.flights.last());
     assert forall|j: int| 0 <= j < c1.flights.len() implies {
         &&& (!c1.flights[j].external ==> holds(c1, (#[trigger] c1.flights[j]).from, Hold::Live(c1.flights[j].block)))
-        &&& (c1.flights[j].external ==> external_arena(c1, c1.flights[j].from.arena))
+        &&& (c1.flights[j].external ==> external_arena(c1, c1.flights[j].from.arena) && !c1.flights[j].repoint)
         &&& match c1.flights[j].to {
-            Location::Page(q) => holds(c1, q, Hold::Moving { move_id: c1.flights[j].id }),
-            Location::Tier(_) => !c1.flights[j].external,
+            Location::Page(q) => c1.flights[j].repoint || holds(c1, q, Hold::Moving { move_id: c1.flights[j].id }),
+            Location::Tier(_) => !c1.flights[j].external && !c1.flights[j].repoint,
         }
     } by {
         if j < last {
@@ -1283,7 +1291,9 @@ pub(super) proof fn lemma_move_flights(
             }
             match g.to {
                 Location::Page(q) => {
-                    lemma_holds_grow(c0, c1, q, Hold::Moving { move_id: g.id });
+                    if !g.repoint {
+                        lemma_holds_grow(c0, c1, q, Hold::Moving { move_id: g.id });
+                    }
                 },
                 Location::Tier(_) => {},
             }
@@ -1330,8 +1340,9 @@ pub(super) proof fn lemma_move_holds(
         Hold::Retired { retirement } => exists|i: int|
             0 <= i < c1.retirements.len() && (#[trigger] c1.retirements[i]).id == retirement,
         Hold::Moving { move_id } => exists|j: int|
-            0 <= j < c1.flights.len() && (#[trigger] c1.flights[j]).id == move_id && c1.flights[j].to
-                == Location::Page(page_of(c1.arenas[b].index, c1.arenas[b].held[k])),
+            0 <= j < c1.flights.len() && (#[trigger] c1.flights[j]).id == move_id
+                && !c1.flights[j].repoint
+                && c1.flights[j].to == Location::Page(page_of(c1.arenas[b].index, c1.arenas[b].held[k])),
         Hold::Live(_) => true,
     } by {
         let x = c1.arenas[b].held[k];
@@ -1340,6 +1351,7 @@ pub(super) proof fn lemma_move_holds(
             assert(c1.arenas[b].index == page_in(to).arena);
             assert(page_of(c1.arenas[b].index, x) == page_in(to));
             assert(to == Location::Page(page_in(to)));
+            assert(!c1.flights[last].repoint);
             assert(c1.flights[last].to == Location::Page(page_of(c1.arenas[b].index, x)));
         } else {
             assert(c0.arenas[b].held.contains(x));
@@ -1351,8 +1363,9 @@ pub(super) proof fn lemma_move_holds(
                 },
                 Hold::Moving { move_id } => {
                     let j = choose|j: int|
-                        0 <= j < c0.flights.len() && (#[trigger] c0.flights[j]).id == move_id && c0.flights[j].to
-                            == Location::Page(page_of(c0.arenas[b].index, c0.arenas[b].held[i]));
+                        0 <= j < c0.flights.len() && (#[trigger] c0.flights[j]).id == move_id
+                            && !c0.flights[j].repoint
+                            && c0.flights[j].to == Location::Page(page_of(c0.arenas[b].index, c0.arenas[b].held[i]));
                     assert(c1.flights[j] == c0.flights[j]);
                 },
                 _ => {},
@@ -1862,7 +1875,7 @@ impl Arenas {
         requires
             spec_arenas_wf(self.view()),
             !fl.external ==> holds(self.view(), fl.from, Hold::Live(fl.block)),
-            is_page(fl.to) ==> holds(self.view(), page_in(fl.to), Hold::Moving { move_id: fl.id }),
+            has_moving_dst(*fl) ==> holds(self.view(), page_in(fl.to), Hold::Moving { move_id: fl.id }),
         ensures
             !fl.external ==> {
                 &&& at_arena(self.view(), res.0 as int, fl.from.arena)
@@ -1871,16 +1884,19 @@ impl Arenas {
                 &&& self.view().arenas[res.0 as int].held[extents::place(self.view().arenas[res.0 as int].held, fl.from.offset)].bytes == fl.from.bytes
                 &&& self.view().arenas[res.0 as int].held[extents::place(self.view().arenas[res.0 as int].held, fl.from.offset)].hold == Hold::Live(fl.block)
             },
-            is_page(fl.to) ==> {
+            has_moving_dst(*fl) ==> {
                 &&& at_arena(self.view(), res.1 as int, page_in(fl.to).arena)
                 &&& 0 <= extents::place(self.view().arenas[res.1 as int].held, page_in(fl.to).offset) < self.view().arenas[res.1 as int].held.len()
                 &&& self.view().arenas[res.1 as int].held[extents::place(self.view().arenas[res.1 as int].held, page_in(fl.to).offset)].offset == page_in(fl.to).offset
                 &&& self.view().arenas[res.1 as int].held[extents::place(self.view().arenas[res.1 as int].held, page_in(fl.to).offset)].bytes == page_in(fl.to).bytes
                 &&& self.view().arenas[res.1 as int].held[extents::place(self.view().arenas[res.1 as int].held, page_in(fl.to).offset)].hold == Hold::Moving { move_id: fl.id }
             },
-            !is_page(fl.to) ==> res.1 == res.0,
+            !has_moving_dst(*fl) ==> res.1 == res.0,
     {
         let sa = if fl.external { 0 } else { self.locate(fl.from, Ghost(Hold::Live(fl.block))) };
+        if fl.repoint {
+            return (sa, sa);
+        }
         match fl.to {
             Location::Page(q) => {
                 let da = self.locate(q, Ghost(Hold::Moving { move_id: fl.id }));
@@ -1980,7 +1996,7 @@ impl Arenas {
     /// a tier changes nothing. Only the destination's arena changes.
     pub(super) fn end_destination(&mut self, fin: &Finished, fl: &Flight, da: usize, Ghost(dk): Ghost<int>, Ghost(dst): Ghost<Held>) -> (pages: Vec<Page>)
         requires
-            is_page(fl.to) ==> {
+            has_moving_dst(*fl) ==> {
                 &&& 0 <= da < old(self).view().arenas.len()
                 &&& arena_wf(old(self).view().arenas[da as int].held, old(self).view().arenas[da as int].bytes)
                 &&& 0 <= dk < old(self).view().arenas[da as int].held.len()
@@ -2000,9 +2016,9 @@ impl Arenas {
             final(self).outputs == old(self).outputs,
             final(self).pending == old(self).pending,
             final(self).pending_publishes == old(self).pending_publishes,
-            pages@ == (if is_page(fl.to) && !fin.spec_ok() { seq![page_in(fl.to)] } else { Seq::<Page>::empty() }),
-            !is_page(fl.to) ==> final(self).view().arenas == old(self).view().arenas,
-            is_page(fl.to) ==> {
+            pages@ == (if has_moving_dst(*fl) && !fin.spec_ok() { seq![page_in(fl.to)] } else { Seq::<Page>::empty() }),
+            !has_moving_dst(*fl) ==> final(self).view().arenas == old(self).view().arenas,
+            has_moving_dst(*fl) ==> {
                 &&& final(self).view().arenas.len() == old(self).view().arenas.len()
                 &&& forall|b: int|
                     0 <= b < old(self).view().arenas.len() && b != da ==> #[trigger] final(self).view().arenas[b]
@@ -2022,21 +2038,23 @@ impl Arenas {
             unheld_monotone(*old(self), *final(self)),
     {
         let mut pages: Vec<Page> = Vec::new();
-        match fl.to {
-            Location::Page(q) => {
-                if !fin.ok {
-                    self.arenas[da].held.remove(q.offset, Ghost(dk));
-                    pages.push(q);
-                } else if fl.released.is_none() {
-                    self.arenas[da].held.set_hold(q.offset, Ghost(dk), Hold::Live(fl.block));
-                } else {
-                    self.arenas[da].held.set_hold(q.offset, Ghost(dk), Hold::Retired { retirement: fl.id });
-                }
-            },
-            Location::Tier(_) => {},
+        if !fl.repoint {
+            match fl.to {
+                Location::Page(q) => {
+                    if !fin.ok {
+                        self.arenas[da].held.remove(q.offset, Ghost(dk));
+                        pages.push(q);
+                    } else if fl.released.is_none() {
+                        self.arenas[da].held.set_hold(q.offset, Ghost(dk), Hold::Live(fl.block));
+                    } else {
+                        self.arenas[da].held.set_hold(q.offset, Ghost(dk), Hold::Retired { retirement: fl.id });
+                    }
+                },
+                Location::Tier(_) => {},
+            }
         }
         proof {
-            if is_page(fl.to) && !fin.spec_ok() {
+            if has_moving_dst(*fl) && !fin.spec_ok() {
                 assert(pages@ =~= seq![page_in(fl.to)]);
             } else {
                 assert(pages@ =~= Seq::<Page>::empty());
@@ -2071,7 +2089,7 @@ impl Arenas {
                 old(self).view().outputs.len() <= k < final(self).view().outputs.len()
                     ==> match #[trigger] final(self).view().outputs[k] {
                     Output::Deallocate(d) => d.spec_pages() == pages@ && pages@.len() > 0,
-                    Output::Repointed(r) => fin.spec_ok() && fl.released.is_none() && r.spec_block() == fl.block
+                    Output::Repointed(r) => fin.spec_ok() && fl.released.is_none() && !fl.repoint && r.spec_block() == fl.block
                         && r.spec_from() == fl.from && r.spec_to() == fl.to,
                     Output::ExternalEnded(e) => fl.external && (!fin.spec_ok() || fl.released.is_some())
                         && e.spec_block() == fl.block && e.spec_from() == fl.from
@@ -2086,10 +2104,10 @@ impl Arenas {
         if pages.len() > 0 {
             self.outputs.push_back(Output::Deallocate(Deallocate { owner: self.lessee, mover: None, pages }));
         }
-        if fin.ok && fl.released.is_none() {
+        if fin.ok && fl.released.is_none() && !fl.repoint {
             let after = copy_stamps(&fin.after);
             self.outputs.push_back(Output::Repointed(Repointed { block: fl.block, from: fl.from, to: fl.to, after }));
-        } else if fl.external {
+        } else if fl.external && !fl.repoint {
             let mut after = copy_stamps(&fin.after);
             if let Some(rs) = &fl.released {
                 append_stamps(&mut after, rs);
@@ -2136,7 +2154,7 @@ impl Arenas {
             }),
             spec_arenas_wf(final(self).view()),
             !fl.external ==> holds(final(self).view(), fl.from, Hold::Live(fl.block)),
-            is_page(fl.to) ==> holds(final(self).view(), page_in(fl.to), Hold::Moving { move_id: fl.id }),
+            has_moving_dst(fl) ==> holds(final(self).view(), page_in(fl.to), Hold::Moving { move_id: fl.id }),
             unheld_monotone(*old(self), *final(self)),
     {
         let ghost pre_self = *self;
@@ -2164,11 +2182,13 @@ impl Arenas {
             if !fl.external {
                 assert(holds(pre, fl.from, Hold::Live(fl.block)));
             }
-            match fl.to {
-                Location::Page(q) => {
-                    assert(holds(pre, q, Hold::Moving { move_id: fl.id }));
-                },
-                Location::Tier(_) => {},
+            if !fl.repoint {
+                match fl.to {
+                    Location::Page(q) => {
+                        assert(holds(pre, q, Hold::Moving { move_id: fl.id }));
+                    },
+                    Location::Tier(_) => {},
+                }
             }
             assert(v0.arenas == pre.arenas);
             lemma_same_arenas(pre, v0);
@@ -2216,7 +2236,7 @@ impl Arenas {
             if !fl.external {
                 late_pages.push(fl.from);
             }
-            if fl.released.is_some() {
+            if !fl.repoint && fl.released.is_some() {
                 if let Location::Page(q) = fl.to {
                     late_pages.push(q);
                 }
@@ -2225,7 +2245,7 @@ impl Arenas {
                 self.note_late_retired(&late_pages);
             }
         }
-        if fin.ok && fl.released.is_none() {
+        if fin.ok && fl.released.is_none() && !fl.repoint {
             if let Location::Page(q) = fl.to {
                 if self.holds_at(q, Hold::Live(fl.block)) {
                     let b_fixed = self.is_fixed(fl.block);
@@ -2317,23 +2337,24 @@ impl Arenas {
         // The source and the destination, located before anything changes.
         let (sa, da) = self.end_places(&fl);
         let ghost sk = if !fl.external { extents::place(v0.arenas[sa as int].held, fl.from.offset) } else { 0 };
-        let ghost dk = match fl.to {
-            Location::Page(q) => extents::place(v0.arenas[da as int].held, q.offset),
-            Location::Tier(_) => sk,
+        let ghost dk = if has_moving_dst(fl) {
+            extents::place(v0.arenas[da as int].held, page_in(fl.to).offset)
+        } else {
+            sk
         };
         let ghost src = if !fl.external {
             self.arenas@[sa as int].held@[sk]
         } else {
             Held { offset: 0, bytes: 0, align: 0, hold: Hold::Live(fl.block) }
         };
-        let ghost dst = if is_page(fl.to) { self.arenas@[da as int].held@[dk] } else { src };
+        let ghost dst = if has_moving_dst(fl) { self.arenas@[da as int].held@[dk] } else { src };
         proof {
             if !fl.external {
                 assert(pre.arenas[sa as int].held[sk] == src);
                 assert(pre.arenas[sa as int].held.contains(src));
                 assert(arena_wf(v0.arenas[sa as int].held, v0.arenas[sa as int].bytes));
             }
-            if is_page(fl.to) {
+            if has_moving_dst(fl) {
                 assert(pre.arenas[da as int].held[dk] == dst);
                 assert(pre.arenas[da as int].held.contains(dst));
                 assert(arena_wf(v0.arenas[da as int].held, v0.arenas[da as int].bytes));
@@ -2345,7 +2366,7 @@ impl Arenas {
         let ghost v1 = self.view();
         proof {
             super::lemma_unheld_monotone_trans(pre_self, before_src, after_src);
-            if is_page(fl.to) {
+            if has_moving_dst(fl) {
                 if !fl.external {
                     // The destination is not the source: their holds differ, so it keeps its place.
                     assert(src.hold != dst.hold);
@@ -2632,7 +2653,7 @@ impl Arenas {
                         }
                         assert(!self.flights.dom_spec().contains(fid));
                     }
-                    let fl = Flight { id: fid, block, from: page, to, align, released: None, owner, external: false };
+                    let fl = Flight { id: fid, block, from: page, to, align, released: None, owner, external: false, repoint: false };
                     let _prev = self.flights.insert(fid, fl);
                     let _ = self.all_flight_pages.insert(page_key(page), fid);
                     let after = copy_stamps(&self.writers);
@@ -2644,6 +2665,7 @@ impl Arenas {
                         page,
                         to,
                         after,
+                        repoint: false,
                     }));
                     accepted.push(fid);
                     let ghost c1 = self.view();

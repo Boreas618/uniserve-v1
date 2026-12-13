@@ -70,6 +70,11 @@ pub(crate) struct LedgerSnapshot {
     /// (`crate::buffer_pool::Snapshot::express`).
     #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default, skip_serializing_if = "Option::is_none"))]
     pub pending_migrate: Option<bool>,
+    /// The flight ids in `flights` that are zero-copy page-table repoints (`Flight::repoint`),
+    /// kept out-of-band so positional `Flight` serialization stays compatible with older snapshot
+    /// formats. `None` when no repoint flight is active or in older formats.
+    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default, skip_serializing_if = "Option::is_none"))]
+    pub repoints: Option<Vec<u64>>,
 }
 
 /// A question as a ledger's state compares it: each list by its values.
@@ -95,7 +100,7 @@ pub(crate) ghost struct LedgerState {
     pub completed: Seq<Stamp>,
     pub writers: Seq<Stamp>,
     pub retirements: Seq<(u64, Seq<Stamp>, Option<QueueId>)>,
-    pub flights: Seq<(u64, BlockId, Page, Location, u64, Option<Seq<Stamp>>, QueueId, bool)>,
+    pub flights: Seq<(u64, BlockId, Page, Location, u64, Option<Seq<Stamp>>, QueueId, bool, bool)>,
     pub question: QuestionState,
     pub pending: Seq<Seq<(BlockId, Demand)>>,
     pub pending_publishes: Seq<Seq<(BlockId, Demand)>>,
@@ -129,8 +134,32 @@ pub(crate) open spec fn released_state(r: Option<Vec<Stamp>>) -> Option<Seq<Stam
     }
 }
 
-pub(crate) open spec fn flight_state(f: Flight) -> (u64, BlockId, Page, Location, u64, Option<Seq<Stamp>>, QueueId, bool) {
-    (f.id, f.block, f.from, f.to, f.align, released_state(f.released), f.owner, f.external)
+pub(crate) open spec fn flight_state(f: Flight) -> (u64, BlockId, Page, Location, u64, Option<Seq<Stamp>>, QueueId, bool, bool) {
+    (f.id, f.block, f.from, f.to, f.align, released_state(f.released), f.owner, f.external, f.repoint)
+}
+
+pub(crate) open spec fn snapshot_flight_repoint(f: Flight, repoints: Option<Vec<u64>>) -> bool {
+    f.repoint || match repoints {
+        Some(rs) => rs@.contains(f.id),
+        None => false,
+    }
+}
+
+pub(crate) open spec fn snapshot_flight_state(
+    f: Flight,
+    repoints: Option<Vec<u64>>,
+) -> (u64, BlockId, Page, Location, u64, Option<Seq<Stamp>>, QueueId, bool, bool) {
+    (
+        f.id,
+        f.block,
+        f.from,
+        f.to,
+        f.align,
+        released_state(f.released),
+        f.owner,
+        f.external,
+        snapshot_flight_repoint(f, repoints),
+    )
 }
 
 pub(crate) open spec fn arena_state(a: ArenaView) -> (u32, Medium, u64, Seq<Held>) {
@@ -185,7 +214,7 @@ impl LedgerSnapshot {
             completed: self.completed@,
             writers: self.writers@,
             retirements: self.retirements@.map_values(|r: Retirement| retirement_state(r)),
-            flights: self.flights@.map_values(|f: Flight| flight_state(f)),
+            flights: self.flights@.map_values(|f: Flight| snapshot_flight_state(f, self.repoints)),
             question: question_state(self.question),
             pending: self.pending@.map_values(|d: Vec<(BlockId, Demand)>| demands_state(d)),
             pending_publishes: self.pending_publishes@.map_values(|d: Vec<(BlockId, Demand)>| demands_state(d)),
@@ -279,15 +308,48 @@ fn copy_question(q: &Question) -> (r: Question)
     }
 }
 
-fn copy_flight(f: &Flight) -> (g: Flight)
+fn copy_flight(f: &Flight, repoint: bool) -> (g: Flight)
     ensures
-        flight_state(g) == flight_state(*f),
+        flight_state(g) == (
+            f.id,
+            f.block,
+            f.from,
+            f.to,
+            f.align,
+            released_state(f.released),
+            f.owner,
+            f.external,
+            repoint,
+        ),
 {
     let released = match &f.released {
         Some(readers) => Some(copy_stamps(readers)),
         None => None,
     };
-    Flight { id: f.id, block: f.block, from: f.from, to: f.to, align: f.align, released, owner: f.owner, external: f.external }
+    Flight {
+        id: f.id,
+        block: f.block,
+        from: f.from,
+        to: f.to,
+        align: f.align,
+        released,
+        owner: f.owner,
+        external: f.external,
+        repoint,
+    }
+}
+
+fn is_repoint_id(repoints: &Option<Vec<u64>>, id: u64) -> (yes: bool)
+    ensures
+        yes == match *repoints {
+            Some(rs) => rs@.contains(id),
+            None => false,
+        },
+{
+    match repoints {
+        Some(rs) => contains_id(rs, id),
+        None => false,
+    }
 }
 
 fn location_eq(l: Location, m: Location) -> (yes: bool)
@@ -320,8 +382,9 @@ pub open spec fn hold_known(v: ArenasView, a: int, k: int) -> bool {
         Hold::Retired { retirement } => exists|i: int|
             0 <= i < v.retirements.len() && (#[trigger] v.retirements[i]).id == retirement,
         Hold::Moving { move_id } => exists|j: int|
-            0 <= j < v.flights.len() && (#[trigger] v.flights[j]).id == move_id && v.flights[j].to
-                == Location::Page(page_of(v.arenas[a].index, v.arenas[a].held[k])),
+            0 <= j < v.flights.len() && (#[trigger] v.flights[j]).id == move_id
+                && !v.flights[j].repoint
+                && v.flights[j].to == Location::Page(page_of(v.arenas[a].index, v.arenas[a].held[k])),
         Hold::Live(_) => true,
     }
 }
@@ -400,10 +463,11 @@ impl Arenas {
                 flights.keys_spec().len() == f,
                 flights.vals_spec().len() == f,
                 forall|x: int| 0 <= x < f ==> (#[trigger] flights.keys_spec()[x]) == flights.vals_spec()[x].id,
-                forall|x: int| 0 <= x < f ==> flight_state(#[trigger] flights.vals_spec()[x]) == flight_state(image.flights@[x]),
+                forall|x: int| 0 <= x < f ==> flight_state(#[trigger] flights.vals_spec()[x]) == snapshot_flight_state(image.flights@[x], image.repoints),
             decreases image.flights@.len() - f,
         {
-            let fl = copy_flight(&image.flights[f]);
+            let repoint = image.flights[f].repoint || is_repoint_id(&image.repoints, image.flights[f].id);
+            let fl = copy_flight(&image.flights[f], repoint);
             if flights.contains_key(&fl.id) {
                 return None;
             }
@@ -421,7 +485,7 @@ impl Arenas {
                         assert(flights.vals_spec()[x] == pre_vals[x]);
                     }
                 };
-                assert forall|x: int| 0 <= x < f + 1 implies flight_state(#[trigger] flights.vals_spec()[x]) == flight_state(image.flights@[x]) by {
+                assert forall|x: int| 0 <= x < f + 1 implies flight_state(#[trigger] flights.vals_spec()[x]) == snapshot_flight_state(image.flights@[x], image.repoints) by {
                     if x < f {
                         assert(flights.vals_spec()[x] == pre_vals[x]);
                     }
@@ -994,17 +1058,17 @@ impl Arenas {
                 0 <= j <= self.flights.vals_spec().len(),
                 forall|x: int| 0 <= x < j ==> {
                     &&& (!self.view().flights[x].external ==> holds(self.view(), (#[trigger] self.view().flights[x]).from, Hold::Live(self.view().flights[x].block)))
-                    &&& (self.view().flights[x].external ==> external_arena(self.view(), self.view().flights[x].from.arena))
+                    &&& (self.view().flights[x].external ==> external_arena(self.view(), self.view().flights[x].from.arena) && !self.view().flights[x].repoint)
                     &&& match self.view().flights[x].to {
-                        Location::Page(q) => holds(self.view(), q, Hold::Moving { move_id: self.view().flights[x].id }),
-                        Location::Tier(_) => !self.view().flights[x].external,
+                        Location::Page(q) => self.view().flights[x].repoint || holds(self.view(), q, Hold::Moving { move_id: self.view().flights[x].id }),
+                        Location::Tier(_) => !self.view().flights[x].external && !self.view().flights[x].repoint,
                     }
                 },
             decreases self.flights.vals_spec().len() - j,
         {
             let flight = self.flights.val_at(j);
             if flight.external {
-                if position(&self.arenas, flight.from.arena).is_some() {
+                if flight.repoint || position(&self.arenas, flight.from.arena).is_some() {
                     return false;
                 }
                 proof {
@@ -1018,12 +1082,12 @@ impl Arenas {
             }
             match flight.to {
                 Location::Page(q) => {
-                    if !self.holds_at(q, Hold::Moving { move_id: flight.id }) {
+                    if !flight.repoint && !self.holds_at(q, Hold::Moving { move_id: flight.id }) {
                         return false;
                     }
                 },
                 Location::Tier(_) => {
-                    if flight.external {
+                    if flight.external || flight.repoint {
                         return false;
                     }
                 },
@@ -1055,18 +1119,19 @@ impl Arenas {
         false
     }
 
-    /// Whether a move numbered `id` is in flight to `to` (O(1) via `self.flights.find`).
+    /// Whether a non-repoint move numbered `id` is in flight to `to` (O(1) via `self.flights.find`).
     fn flight_to(&self, id: u64, to: Location) -> (yes: bool)
         requires
             self.flights.wf(),
         ensures
             yes ==> exists|j: int|
-                0 <= j < self.view().flights.len() && (#[trigger] self.view().flights[j]).id == id && self.view().flights[j].to == to,
+                0 <= j < self.view().flights.len() && (#[trigger] self.view().flights[j]).id == id
+                    && !self.view().flights[j].repoint && self.view().flights[j].to == to,
     {
         match self.flights.find(&id) {
             Some(j) => {
                 let fl = self.flights.val_at(j);
-                if fl.id == id && location_eq(fl.to, to) {
+                if fl.id == id && !fl.repoint && location_eq(fl.to, to) {
                     proof {
                         assert(self.view().flights[j as int].id == id);
                     }
@@ -1221,6 +1286,7 @@ impl Arenas {
                     released: flight.released.clone(),
                     owner: flight.owner,
                     external: flight.external,
+                    repoint: flight.repoint,
                 })
                 .collect(),
             question: match &self.question {
@@ -1263,6 +1329,16 @@ impl Arenas {
             next_id: self.next_id,
             refusals: self.refusals,
             pending_migrate: Some(self.pending_migrate),
+            repoints: {
+                let ids: Vec<u64> = self
+                    .flights
+                    .vals()
+                    .iter()
+                    .filter(|flight| flight.repoint)
+                    .map(|flight| flight.id)
+                    .collect();
+                if ids.is_empty() { None } else { Some(ids) }
+            },
         })
     }
 
@@ -1309,6 +1385,7 @@ impl Arenas {
                 page: flight.from,
                 to: flight.to,
                 after: self.writers.clone(),
+                repoint: flight.repoint,
             })
         }));
         outstanding

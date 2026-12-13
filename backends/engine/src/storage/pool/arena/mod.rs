@@ -79,10 +79,12 @@ use storage::runtime::Page;
 
 pub(crate) use extent::Extent;
 pub(super) use extent::{EventWaiters, wait_state_or_cancel};
+#[cfg(test)]
+pub(crate) use split::max_dual_rw_segments;
 pub(super) use split::{CommittedSubregionRelease, PlannedSubregionRelease};
 pub(crate) use split::{
     SplitRelease, SplitRestore, StepChunkState, StepGrowHandle, StepLayout,
-    dual_rw_working_segments, max_dual_rw_segments,
+    dual_rw_working_segments, dual_segment_budget,
 };
 pub(crate) use view::Spare;
 pub use view::View;

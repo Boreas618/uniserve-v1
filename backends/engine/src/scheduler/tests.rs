@@ -718,8 +718,9 @@ fn read_only_half_takes_no_writable_segment_while_a_running_request_waits_for_ro
             places: lacked.to_page_places(),
         });
 
-    assert!(
-        !sched.grow_immutable(1, PAGE, 0),
+    assert_eq!(
+        sched.grow_immutable(1, PAGE, 0),
+        arenas::ImmutableGrowth::Evict,
         "the read-only half evicts its cached blocks while a running request waits for the \
          writable half's room"
     );
@@ -733,8 +734,9 @@ fn read_only_half_takes_no_writable_segment_while_a_running_request_waits_for_ro
     sched
         .control
         .take(hlse_core::serving::ControlInput::ClearLacked { request: waiting });
-    assert!(
+    assert_eq!(
         sched.grow_immutable(1, PAGE, 0),
+        arenas::ImmutableGrowth::Expanding,
         "the read-only half takes the writable half's surplus once no request waits for room"
     );
     assert!(
@@ -747,6 +749,52 @@ fn read_only_half_takes_no_writable_segment_while_a_running_request_waits_for_ro
             }
         )),
         "the writable half gives the read-only half a segment"
+    );
+}
+
+/// Regression for cross-epoch `kv_ro` prefix preservation during `ro_sessions > 1` handover:
+/// while `RwToRo` is temporarily suppressed by `SharedSession` and `kv_rw` still retains surplus
+/// segments above `rw_high`, `grow_immutable` returns `Deferred` (so `refill_immutable` and
+/// `relieve_immutable_publish` keep newly committed blocks parked in `kv_rw` instead of evicting
+/// shared `kv_ro` prefix blocks). Once the peer session closes (`RegionSessions(ro, 1)`),
+/// `apply_region_sessions` immediately fires `Output::ExpandArena(ro, rw)` to flush parked blocks.
+#[test]
+fn shared_ro_defers_lru_eviction_while_rw_has_surplus_and_expands_on_session_close() {
+    // 12-segment dual pool: `rw = 7` segments, `ro = 5` segments (`free == 0`).
+    let (mut sched, mut pool, outputs) = make_dual_scheduler(7, 5);
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+    while outputs.try_recv().is_ok() {}
+
+    // Coexisting epoch opens on shared `kv_ro` (`ro_sessions = 2`, `rw_sessions = 1`).
+    sched.apply(Message::RegionSessions(0, 1, 1));
+    sched.apply(Message::RegionSessions(1, 2, 1));
+
+    // With `kv_rw` almost empty (`rw_mapped = 7 >= rw_high`), `grow_immutable` must defer
+    // eviction rather than returning `Evict` or emitting a forbidden `SharedSession` shift.
+    assert_eq!(
+        sched.grow_immutable(1, PAGE, 0),
+        arenas::ImmutableGrowth::Deferred,
+        "shared kv_ro with surplus kv_rw must defer LRU eviction during epoch handover"
+    );
+    assert!(
+        !std::iter::from_fn(|| outputs.try_recv().ok())
+            .any(|out| matches!(out, Output::ExpandArena { target: 1, .. })),
+        "SharedSession must not emit cross-frontier ExpandArena"
+    );
+
+    // Predecessor closes (`ro_sessions: 2 -> 1`): scheduler immediately emits `ExpandArena(1, 0)`
+    // so blocks parked in `kv_rw` flush into `kv_ro`.
+    sched.apply(Message::RegionSessions(1, 1, 2));
+    assert!(
+        std::iter::from_fn(|| outputs.try_recv().ok()).any(|out| matches!(
+            out,
+            Output::ExpandArena {
+                target: 1,
+                donor: 0,
+                ..
+            }
+        )),
+        "closing peer session must immediately unlock deferred RwToRo expansion"
     );
 }
 
