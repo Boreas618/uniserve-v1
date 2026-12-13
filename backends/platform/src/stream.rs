@@ -8,7 +8,7 @@ use std::sync::{Arc, Condvar, Mutex, Weak};
 use crate::Background;
 use crate::driver::{ContextScope, Handle, driver, in_context};
 use crate::sys::cuda as sys;
-use crate::{DeviceId, Error, Event, Lease, PrimaryContext, Recording, Result, lock};
+use crate::{DeviceId, Error, Event, Lease, Pending, PrimaryContext, Recording, Result, lock};
 
 /// An owned CUDA Green Context (`CUgreenCtx`) carving a small SM partition for pure non-capture
 /// background kernels on one device.
@@ -327,12 +327,12 @@ impl DeviceRegistry {
 
     /// Pins every non-closing stream on this device under a short lock (creating and dropping zero
     /// `Arc`s), runs `record` outside the lock while pins prevent concurrent `cuStreamDestroy`,
-    /// drops the pins immediately, and then runs `wait` outside both the lock and the pins.
-    fn quiesce_with<T>(
+    /// and releases the pins immediately before returning.
+    fn record_with<T>(
         &self,
         record: impl FnOnce(&[(u64, Handle, Handle)]) -> Result<T>,
-        wait: impl FnOnce(T) -> Result<()>,
-    ) -> Result<Quiet> {
+        empty: impl FnOnce() -> T,
+    ) -> Result<T> {
         let pinned: Vec<(u64, Handle, Handle)> = {
             let mut entries = lock(&self.state);
             let mut snapshot = Vec::with_capacity(entries.len());
@@ -345,9 +345,7 @@ impl DeviceRegistry {
             snapshot
         };
         if pinned.is_empty() {
-            return Ok(Quiet {
-                device: self.device,
-            });
+            return Ok(empty());
         }
         let ids: Vec<u64> = pinned.iter().map(|&(id, _, _)| id).collect();
         let pin_guard = PinGuard {
@@ -355,28 +353,45 @@ impl DeviceRegistry {
             ids,
         };
         let recorded = record(&pinned)?;
-        // Release stream pins BEFORE waiting for GPU completion so streams dropped during the
-        // wait phase do not block waiting on device synchronization.
+        // Release stream pins immediately after recording so streams dropped during a subsequent
+        // GPU wait phase never block waiting on device synchronization.
         drop(pin_guard);
+        Ok(recorded)
+    }
+
+    /// Pins every non-closing stream on this device under a short lock (creating and dropping zero
+    /// `Arc`s), runs `record` outside the lock while pins prevent concurrent `cuStreamDestroy`,
+    /// drops the pins immediately, and then runs `wait` outside both the lock and the pins.
+    #[cfg(test)]
+    fn quiesce_with<T>(
+        &self,
+        record: impl FnOnce(&[(u64, Handle, Handle)]) -> Result<T>,
+        wait: impl FnOnce(T) -> Result<()>,
+    ) -> Result<Quiet> {
+        let Some(recorded) = self.record_with(|pinned| record(pinned).map(Some), || None)? else {
+            return Ok(Quiet {
+                device: self.device,
+            });
+        };
         wait(recorded)?;
         Ok(Quiet {
             device: self.device,
         })
     }
 
-    /// Observes that every stream currently registered for this device passed a newly recorded
-    /// blocking point.
+    /// Records one blocking point on every non-capturing stream currently registered for this
+    /// device without waiting for any point to pass.
     ///
     /// The points are recorded on the capture gate's side opposite stream capture
     /// ([`crate::driver_gate::enter_plan`]): no [`crate::Capture`] of this process begins or runs
     /// while a stream's capture state is read and its point recorded, so a point is never
     /// recorded into a capture that began after the stream was found not capturing, and the
     /// wait for it is never a wait on an event last recorded in a capturing stream
-    /// (`CUDA_ERROR_CAPTURED_EVENT`). The gate is left before the waits: a point recorded outside
-    /// any capture stays waitable whatever capture begins on its stream afterwards.
-    fn quiesce(&self) -> Result<Quiet> {
+    /// (`CUDA_ERROR_CAPTURED_EVENT`). The gate and stream pins are released before returning: each
+    /// recorded point stays waitable off-thread whatever capture begins on its stream afterwards.
+    fn record_points(&self) -> Result<Vec<Point>> {
         let device = self.device;
-        self.quiesce_with(
+        self.record_with(
             |pinned| {
                 let _no_capture = crate::driver_gate::enter_plan("quiesce");
 
@@ -403,13 +418,26 @@ impl DeviceRegistry {
                 }
                 Ok(points)
             },
-            |points| {
-                for point in points {
-                    point.wait()?;
-                }
-                Ok(())
-            },
+            Vec::new,
         )
+    }
+
+    /// Records a non-blocking GPU fence covering every non-capturing stream currently registered
+    /// for this device, returning pending work to be awaited off the serving thread.
+    fn fence(&self) -> Result<Event<Pending>> {
+        let points = self.record_points()?;
+        Ok(Event::pending((), Vec::new(), points))
+    }
+
+    /// Observes that every stream currently registered for this device passed a newly recorded
+    /// blocking point.
+    fn quiesce(&self) -> Result<Quiet> {
+        for point in self.record_points()? {
+            point.wait()?;
+        }
+        Ok(Quiet {
+            device: self.device,
+        })
     }
 }
 
@@ -697,6 +725,20 @@ impl StreamScope {
         StreamScopeGuard { previous }
     }
 
+    /// Records a non-blocking GPU fence covering every non-capturing stream of `device` owned by
+    /// this scope, returning pending work that a background thread may await without blocking the
+    /// serving stream issuer on `cuEventSynchronize`.
+    ///
+    /// # Errors
+    ///
+    /// A device fault reported while querying capture state or recording a point.
+    pub fn fence_streams(&self, device: DeviceId) -> Result<Event<Pending>> {
+        let Some(registry) = self.inner.find_device_registry(device) else {
+            return Ok(Event::empty());
+        };
+        registry.fence()
+    }
+
     /// Observes that `device` ran every use issued so far on streams owned by this scope.
     ///
     /// # Errors
@@ -742,6 +784,23 @@ impl Quiet {
     pub fn device(&self) -> DeviceId {
         self.device
     }
+}
+
+/// Records a non-blocking GPU fence across every non-capturing stream of `device` belonging to
+/// the calling thread's active [`StreamScope`] (or the process default scope outside an entered
+/// epoch), returning an [`Event<Pending>`] whose [`Event::wait`] observes completion off-thread
+/// without calling `cuEventSynchronize` on the caller's thread.
+///
+/// Streams belonging to other GPUs or to sibling epochs sharing `device` are never touched.
+///
+/// # Errors
+///
+/// A device fault reported while querying capture state or recording a point.
+pub fn fence_streams(device: DeviceId) -> Result<Event<Pending>> {
+    StreamScope {
+        inner: active_scope(),
+    }
+    .fence_streams(device)
 }
 
 /// Observes that `device` ran every use issued to it so far on streams owned by the calling
@@ -2028,6 +2087,38 @@ mod tests {
         // If `PinGuard` leaked `pin_count`, this call would deadlock permanently.
         reg0.unregister(id);
         assert!(lock(&reg0.state).is_empty());
+    }
+
+    #[test]
+    fn fence_isolates_scopes_and_returns_empty_without_driver_when_no_streams_registered() {
+        let dev0 = DeviceId(0);
+        let epoch_a = StreamScope::new();
+        let epoch_b = StreamScope::new();
+
+        // Register a stream on `epoch_b` only; `epoch_a.fence(dev0)` must not touch `epoch_b` or
+        // call into CUDA.
+        let reg_b = epoch_b.inner.device_registry(dev0);
+        let stream_b = reg_b.register_raw(0x4444 as Handle, 0xDDDD as Handle);
+
+        let fence_a = epoch_a
+            .fence_streams(dev0)
+            .expect("empty scope fence succeeds");
+        assert!(fence_a.holds_nothing());
+
+        {
+            let _guard = epoch_a.enter();
+            let active = fence_streams(dev0).expect("active empty scope fence succeeds");
+            assert!(active.holds_nothing());
+        }
+
+        // `record_with` releases pins immediately before returning so concurrent unregistration
+        // never blocks behind an off-thread wait.
+        let seen = reg_b
+            .record_with(|pinned| Ok(pinned.to_vec()), Vec::new)
+            .unwrap();
+        assert_eq!(seen, vec![(stream_b, 0x4444 as Handle, 0xDDDD as Handle)]);
+        reg_b.unregister(stream_b);
+        assert!(lock(&reg_b.state).is_empty());
     }
 }
 
