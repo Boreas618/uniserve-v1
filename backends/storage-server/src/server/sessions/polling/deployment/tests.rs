@@ -3295,6 +3295,204 @@ fn same_turn_import_start_and_owner_detach_settles_without_start_import_notice()
     assert_eq!(image(&replayed), image(&hosted.pool));
 }
 
+/// Regression for the permanent switchover boundary leak: when a session stalls on a paged
+/// `Request::Import` allocator upcall past its transfer deadline (`Deadline::Passed`) and is then
+/// closed on rollback, `Deployment` must settle the unstarted import cleanly, leave zero copies in
+/// flight or retired blocks, return `is_quiet == true` (with `busy_reason == None`), and replay
+/// bit-identically across a switchover log.
+#[test]
+fn closing_session_with_paged_import_in_placing_and_expired_deadline_stays_quiet_and_replays() {
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::from_millis(5), None);
+    let (client, opened, descriptors) = hosted
+        .open(DEPLOYMENT, &layout(VERSIONS.newest()))
+        .expect("open deployment");
+    let mut descriptors = descriptors.into_iter();
+    let pair = QueuePair::open(QueueDescriptors::take(&mut descriptors).unwrap(), true).unwrap();
+    let mut engine = Engine {
+        pair,
+        completed: opened.registers[0].completed[0] as usize,
+    };
+
+    engine.submit(
+        1,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    engine.submit(
+        2,
+        Request::Attach {
+            owner: OwnerId(2),
+            group: GroupId(1),
+        },
+    );
+    engine.submit(
+        3,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0u8, 1)])],
+        },
+    );
+    settle(&mut hosted, 10);
+    assert!(matches!(
+        engine.completion(),
+        (RequestId(1), Completion::Attached { .. })
+    ));
+    assert!(matches!(
+        engine.completion(),
+        (RequestId(2), Completion::Attached { .. })
+    ));
+    let q_lender = engine.question();
+    engine.submit(
+        4,
+        Request::Reply {
+            question: q_lender,
+            offsets: vec![Some(0)],
+            moves: Vec::new(),
+        },
+    );
+    engine.submit(
+        5,
+        Request::Commit {
+            owner: OwnerId(1),
+            class: 0,
+            at: 0,
+            key: Key([0xCD; 32]),
+            tokens: 1,
+            after: Vec::new(),
+        },
+    );
+    settle(&mut hosted, 20);
+    let _ = drain_completions(&mut engine);
+
+    let snapshot = newest_snapshot(&mut hosted);
+
+    // Submit paged Import on owner 2 and leave its allocator Upcall unanswered.
+    engine.submit(
+        6,
+        Request::Import {
+            owner: OwnerId(2),
+            tables: vec![(0, 0, 1)],
+            lender: storage::runtime::Lender {
+                endpoint: None,
+                session: client,
+                owner: OwnerId(1),
+            },
+            follow: false,
+            transport: storage::runtime::TransportCode(0),
+            trace: 17,
+        },
+    );
+    let (_, notices_pre) = hosted.turn(DEPLOYMENT, 30);
+    assert!(
+        notices_pre.is_empty(),
+        "paged import must wait for Reply before starting"
+    );
+    let _q_unanswered = engine.question();
+
+    // Stall past the transfer deadline so `BufferPool::tick` transitions the pending import to
+    // `Deadline::Passed`, then close the session without answering the allocator upcall.
+    let (_, _) = hosted.turn(DEPLOYMENT, 30 + LIMITS.0 + 100);
+    let (closed, _) = hosted.close(DEPLOYMENT, client);
+    assert!(closed, "open session must close");
+    settle(&mut hosted, 30 + LIMITS.0 + 200);
+
+    assert!(
+        hosted.is_quiet(DEPLOYMENT, &BTreeSet::new()),
+        "deployment must be quiet after closing a session with an unstarted paged import: {:?}",
+        hosted.busy_reason(DEPLOYMENT, &BTreeSet::new())
+    );
+    assert!(
+        hosted.busy_reason(DEPLOYMENT, &BTreeSet::new()).is_none(),
+        "quiet deployment must report no busy_reason"
+    );
+    assert!(
+        hosted.listing(DEPLOYMENT).copies.is_empty(),
+        "closed session must leave zero copies in flight: {:?}",
+        hosted.listing(DEPLOYMENT).copies
+    );
+
+    let records = hosted.close_log(DEPLOYMENT).unwrap();
+    let (mut replayed, mut held) = log::restore(&snapshot, LIMITS).unwrap();
+    log::replay(&mut replayed, &mut held, &records).unwrap();
+    assert_eq!(image(&replayed), image(&hosted.pool));
+}
+
+/// Regression for a closed-session server task still queued in `outbox.started`: if a server task
+/// (`Request::Prefetch` with a deadline) enters `outbox.started` before `Deployment::close` runs
+/// and is then drained by `Deployment::turn`, `Deployment::turn` must settle it inside the pool
+/// rather than dropping it in `Deployment::start` when `pool.epoch(client)` returns `None`.
+#[test]
+fn closed_session_task_in_outbox_started_settles_on_turn_without_leaking() {
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::from_millis(5), None);
+    let (client, opened, descriptors) = hosted
+        .open(DEPLOYMENT, &layout(VERSIONS.newest()))
+        .expect("open deployment");
+    let mut descriptors = descriptors.into_iter();
+    let pair = QueuePair::open(QueueDescriptors::take(&mut descriptors).unwrap(), true).unwrap();
+    let _engine = Engine {
+        pair,
+        completed: opened.registers[0].completed[0] as usize,
+    };
+
+    let snapshot = newest_snapshot(&mut hosted);
+
+    // Queue a deadline-bearing Prefetch task directly into `pool` (leaving it unpopped in
+    // `outbox.started`) and close the session before `Deployment::turn` drains `outbox.started`.
+    let prefetch_id = RequestId(1);
+    let request = Request::Prefetch {
+        group: GroupId(0),
+        class: 0,
+        units: 0,
+        keys: vec![Key([0xEF; 32])],
+        deadline: 500,
+    };
+    let mut record = Vec::new();
+    request.encode(prefetch_id, &mut record);
+    hosted.watch.acted(DEPLOYMENT, || {
+        Input::Request((client, 0), usize::MAX, record)
+    });
+    Machine::take(
+        &mut hosted.pool,
+        PoolInput::Request {
+            queue: (client, 0),
+            id: prefetch_id,
+            request,
+            budget: usize::MAX,
+        },
+    );
+    let (closed, _) = hosted.close(DEPLOYMENT, client);
+    assert!(closed, "open session must close");
+
+    let (_, notices) = hosted.turn(DEPLOYMENT, 50);
+    assert!(
+        !notices.iter().any(|n| matches!(
+            n,
+            Notice::StartTask { .. } | Notice::StartImport { .. } | Notice::StopTask { .. }
+        )),
+        "closed-session unstarted task must settle without emitting StartTask/StopTask"
+    );
+    settle(&mut hosted, 60);
+
+    assert!(
+        hosted.is_quiet(DEPLOYMENT, &BTreeSet::new()),
+        "deployment must be quiet after settling a closed-session task from outbox.started: {:?}",
+        hosted.busy_reason(DEPLOYMENT, &BTreeSet::new())
+    );
+    assert!(
+        hosted.listing(DEPLOYMENT).copies.is_empty(),
+        "settled task must leave zero copies in flight: {:?}",
+        hosted.listing(DEPLOYMENT).copies
+    );
+
+    let records = hosted.close_log(DEPLOYMENT).unwrap();
+    let (mut replayed, mut held) = log::restore(&snapshot, LIMITS).unwrap();
+    log::replay(&mut replayed, &mut held, &records).unwrap();
+    assert_eq!(image(&replayed), image(&hosted.pool));
+}
+
 /// End-to-end segmented maintenance regression under live `Trace` + switchover `Log`:
 /// cold `Evict` with interleaved hot traffic, bounded shrinking `SetTarget` with deferred grow,
 /// bounded `roll_back` sweep, and a mid-drain `close` flushed by `boundary()` all execute on the

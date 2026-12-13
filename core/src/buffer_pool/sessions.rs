@@ -5776,6 +5776,12 @@ impl BufferPool {
         {
             let task = (mine[mi].0, crate::storage::RequestId(mine[mi].1));
             let is_import = self.handoffs.imports_find(task).is_some();
+            // A task still waiting for allocator page placement in `paging.placing` has never
+            // entered `outbox.started`, so no external executor knows about it or will report
+            // `Ended`. Because `close_ledgers` drops all of `client`'s `placing` entries below,
+            // leaving such a task in `workload.copies` would pin its blocks and block quiescence
+            // forever. Settle it immediately alongside worker-run tasks.
+            let unstarted_placing = self.waits_placing(task);
             let run_by_worker = if is_import {
                 false
             } else {
@@ -5805,8 +5811,22 @@ impl BufferPool {
                     None => false,
                 }
             };
-            if run_by_worker {
+            if run_by_worker || unstarted_placing {
+                let ghost pre_fin = *self;
                 let _ = self.finished(task.0, task.1, false);
+                if unstarted_placing {
+                    let ghost after_fin = *self;
+                    let _ = self.imports_remove(task);
+                    let ghost after_imp = *self;
+                    let _ = self.responses_remove(task);
+                    let ghost after_resp = *self;
+                    let _ = self.traces_remove(task);
+                    proof {
+                        super::lemma_keeps_outputs_trans(pre_fin, after_fin, after_imp);
+                        super::lemma_keeps_outputs_trans(pre_fin, after_imp, after_resp);
+                        super::lemma_keeps_outputs_trans(pre_fin, after_resp, *self);
+                    }
+                }
             } else if self.responses_remove(task).is_some() {
                 self.outbox.stopped.push_back(task);
             }

@@ -886,10 +886,11 @@ impl Deployment {
         let mut notices = Vec::new();
         let mut cancelled_before_start = Vec::new();
         for task in started {
-            if self.pool.is_orphaned_import(task) {
-                // The importing owner was detached later in this same turn after the import
-                // entered `outbox.started`: settle the task cleanly inside the pool instead of
-                // emitting a `StartImport` whose owner (and destination memory) no longer exist.
+            if self.pool.epoch(task.0.0).is_none() || self.pool.is_orphaned_import(task) {
+                // Either the session closed or the importing owner was detached after the task
+                // entered `outbox.started`: settle any surviving task inside the pool instead of
+                // dropping it in `start()` without calling `Ended`, which would pin its blocks and
+                // keep `BufferPool::tasks` true forever.
                 self.ended(deployment, task, false);
                 notices.extend(self.deliver(deployment));
                 cancelled_before_start.push(task);
@@ -2938,6 +2939,48 @@ impl Deployment {
             .map(|(_, task)| *task)
             .collect();
         !self.pool.tasks(&beside)
+    }
+
+    /// Concise diagnostic describing why this deployment is not quiet for switchover, or `None`
+    /// when [`Self::is_quiet`] is true. Read-only and called only on convergence timeout.
+    pub(super) fn busy_reason(
+        &self,
+        deployment: &str,
+        quarantined: &BTreeSet<(String, (QueueId, RequestId))>,
+    ) -> Option<String> {
+        let mut reasons = Vec::new();
+        if self.pool.has_pending_maintenance() {
+            reasons.push("pending_maintenance".to_owned());
+        }
+        if self.pool.has_remote_follows() {
+            reasons.push("remote_follows".to_owned());
+        }
+        let deferred = self
+            .queues
+            .iter()
+            .filter(|(id, served)| !served.broken && self.gate.has_deferred(**id))
+            .count();
+        if deferred > 0 {
+            reasons.push(format!("deferred_queues={deferred}"));
+        }
+        let beside: Vec<(QueueId, RequestId)> = quarantined
+            .iter()
+            .filter(|(of, _)| of == deployment)
+            .map(|(_, task)| *task)
+            .collect();
+        if self.pool.tasks(&beside) {
+            let listing = self.pool.listing(deployment);
+            let closed = listing.copies.iter().filter(|c| c.epoch.is_none()).count();
+            reasons.push(format!(
+                "pool_tasks(copies={},closed_session={closed})",
+                listing.copies.len()
+            ));
+        }
+        if reasons.is_empty() {
+            None
+        } else {
+            Some(format!("{deployment}:[{}]", reasons.join(",")))
+        }
     }
 
     /// Places the boundary of a two-process handover on this pool: delivers the completions the
