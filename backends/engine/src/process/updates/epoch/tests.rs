@@ -2513,3 +2513,223 @@ fn peer_quota_defers_growth_but_a_transport_fault_surfaces() {
         drop(server);
     })
 }
+
+/// Regression test: during startup `settle_warm` (`create_fitting(..., limit = None)`), a shared
+/// dual-arena read-only region (`kv_ro` with `sessions > 1` alongside a live predecessor) must not
+/// greedily consume remaining free GPU quota before `ready_promotion` / `PrecopyDemand` grows
+/// `kv_rw`. Once the predecessor closes (`sessions == 1`), `kv_ro` expands normally.
+#[test]
+fn create_fitting_startup_settle_skips_shared_dual_kv_ro() {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    use storage::runtime::{self, Class, GroupId, Medium, Open, Region};
+    use testkit::LONG;
+    use testkit::serving::{DEPLOYMENT, StorageServer};
+
+    use crate::executor::messages::{
+        DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply, ToPeer,
+    };
+    use crate::executor::peers::{Liveness, Remote, accept, register};
+    use crate::process::topology::binding::{Target, WeightBinding};
+    use crate::storage::client::StorageClient;
+    use crate::storage::pool::info::{CacheSegment, CacheTable, SegmentReach};
+
+    const G_REMOTE: GroupId = GroupId(0);
+
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let server = StorageServer::start();
+        let connect = |epoch: u64| {
+            StorageClient::connect_head(
+                &server.socket,
+                DEPLOYMENT,
+                epoch,
+                epoch,
+                server.claim(epoch),
+                crate::storage::client::StorageContext::default(),
+            )
+            .expect("head")
+        };
+        let make_open = |epoch: u64| Open {
+            oldest: runtime::VERSIONS.oldest(),
+            newest: Some(runtime::VERSIONS.newest()),
+            epoch,
+            trial: false,
+            regions: vec![
+                Region {
+                    name: format!("kv_rw_{epoch}"),
+                    tier: Medium::Device,
+                    space: "kv".to_owned(),
+                    unit_bytes: 1024,
+                    part_bytes: 1024,
+                    reserved: 1,
+                    units: 15,
+                    limit: 64,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+                Region {
+                    name: "kv_ro_shared".to_owned(),
+                    tier: Medium::Device,
+                    space: "kv".to_owned(),
+                    unit_bytes: 1024,
+                    part_bytes: 1024,
+                    reserved: 1,
+                    units: 15,
+                    limit: 64,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+            ],
+            classes: vec![Class {
+                units: 1,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: None,
+                pages: Vec::new(),
+            }],
+            trajectory: 0,
+            groups: vec![runtime::Group {
+                id: G_REMOTE,
+                memory: "node-b/0".to_owned(),
+                slots: 1,
+                regions: vec![vec![0, 1]],
+                receives: Vec::new(),
+                parts: Vec::new(),
+            }],
+            schedulers: vec![vec![G_REMOTE]],
+        };
+
+        let pred = connect(1);
+        let pred_pairs = pred.open(make_open(1)).expect("open predecessor session");
+        let target = connect(2);
+        let target_pairs = target.open(make_open(2)).expect("open target session");
+        let (_, opened) = target.session().expect("target session");
+        let rw_num = opened.regions[0].0;
+        let ro_num = opened.regions[1].0;
+
+        let created: Arc<Mutex<Vec<u8>>> = Arc::default();
+        let created_bg = Arc::clone(&created);
+
+        let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = listener.endpoint().to_string();
+        let peer_thread = std::thread::spawn(move || {
+            let mut channel = register(&address, 1, 1, LONG).unwrap();
+            loop {
+                let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                    continue;
+                };
+                match request {
+                    MainProcessRequest::Data { operation } => {
+                        let response = match operation {
+                            DataOperation::SegmentTables { .. } => MainProcessResponse::Operated {
+                                reply: OperatedReply::Tables(vec![Some(CacheTable {
+                                    held: 1,
+                                    mapped: 1,
+                                    segments: vec![CacheSegment {
+                                        epoch: 2,
+                                        ordinal: 0,
+                                        units: 16,
+                                    }],
+                                })]),
+                            },
+                            DataOperation::FittingSegments { region, .. } => {
+                                // Only `kv_ro` has fitting room; `kv_rw` is already at its reach.
+                                let reach = if region == ro_num { 2 } else { 1 };
+                                MainProcessResponse::Operated {
+                                    reply: OperatedReply::Reach(Some(SegmentReach {
+                                        fewest: 1,
+                                        most: 1,
+                                        reach,
+                                    })),
+                                }
+                            }
+                            DataOperation::CreateSegments { region, .. } => {
+                                created_bg.lock().unwrap().push(region);
+                                MainProcessResponse::Operated {
+                                    reply: OperatedReply::Tables(vec![Some(CacheTable {
+                                        held: 2,
+                                        mapped: 2,
+                                        segments: vec![
+                                            CacheSegment {
+                                                epoch: 2,
+                                                ordinal: 0,
+                                                units: 16,
+                                            },
+                                            CacheSegment {
+                                                epoch: 2,
+                                                ordinal: 1,
+                                                units: 16,
+                                            },
+                                        ],
+                                    })]),
+                                }
+                            }
+                            DataOperation::Places { .. } => MainProcessResponse::Operated {
+                                reply: OperatedReply::Places(Vec::new()),
+                            },
+                            DataOperation::DualPoolUnits { .. } => MainProcessResponse::Operated {
+                                reply: OperatedReply::DualPool(None),
+                            },
+                            DataOperation::DualLayout { .. } => MainProcessResponse::Operated {
+                                reply: OperatedReply::DualLayout(None),
+                            },
+                            other => panic!("unexpected peer operation: {other:?}"),
+                        };
+                        channel.deliver(&FromPeer { id, response }).unwrap();
+                    }
+                    MainProcessRequest::Close => return,
+                    other => panic!("unexpected peer request: {other:?}"),
+                }
+            }
+        });
+
+        let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+        let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+        let config = crate::process::updates::program_occupancy_tests::test_engine_config();
+        let binding = WeightBinding::new(
+            Vec::new(),
+            Target::of(&config, BTreeMap::new()),
+            vec![(vec![G_REMOTE], Arc::clone(&remote))],
+        );
+
+        // While predecessor keeps `kv_ro_shared` at `sessions == 2`, startup settle (`limit = None`)
+        // must NOT lock free GPU room into shared `kv_ro`.
+        let progress = super::create_fitting(background, &target, &binding, None, None)
+            .expect("startup settle with shared kv_ro succeeds");
+        assert_eq!(progress, 0);
+        assert!(
+            !created.lock().unwrap().contains(&ro_num),
+            "startup settle must skip shared kv_ro (sessions > 1), created={:?}",
+            *created.lock().unwrap()
+        );
+        assert!(!created.lock().unwrap().contains(&rw_num));
+
+        // Once the predecessor closes (`sessions == 1`), `limit = None` expands `kv_ro`.
+        drop(pred_pairs);
+        pred.close().expect("close predecessor session");
+        drop(pred);
+        assert_eq!(
+            target
+                .server_region_state("kv_ro_shared")
+                .expect("query kv_ro_shared state")
+                .2,
+            Some(1)
+        );
+        let progress_solo = super::create_fitting(background, &target, &binding, None, None)
+            .expect("solo settle expands kv_ro");
+        assert!(progress_solo > 0);
+        assert!(
+            created.lock().unwrap().contains(&ro_num),
+            "solo kv_ro (sessions == 1) must expand normally"
+        );
+
+        drop(binding);
+        remote.close();
+        peer_thread.join().unwrap();
+        drop(target_pairs);
+        drop(target);
+        drop(server);
+    })
+}

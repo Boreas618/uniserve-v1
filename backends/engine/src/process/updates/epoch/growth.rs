@@ -260,11 +260,9 @@ pub(super) fn create_fitting_with_blocked(
             budget,
         });
     }
-    if limit.is_some() {
-        // Fund primary (`kv_rw`) arenas first whenever they still have uncreated budget so active
-        // decodes and cross-layout `Import` destinations never starve behind `kv_ro`.
-        ranked.sort_by_key(|c| (!c.is_primary, c.held));
-    }
+    // Fund primary (`kv_rw`) arenas before `kv_ro` whenever they still have uncreated budget so
+    // active decodes, pre-copy, and switch-instant imports never starve behind `kv_ro`.
+    ranked.sort_by_key(|c| (!c.is_primary, c.held));
 
     let mut grew_groups: BTreeSet<Vec<GroupId>> = BTreeSet::new();
     let mut progress = 0;
@@ -293,6 +291,24 @@ pub(super) fn create_fitting_with_blocked(
             continue;
         }
         let unsegmented = dual_mutable.contains(&index);
+        // During startup settle (`limit.is_none()`), do not lock remaining free GPU quota into
+        // a shared read-only dual arena (`kv_ro` with `sessions > 1` coexisting with a live
+        // serving predecessor): `ExpandSingleSession` forbids migrating those segments back to
+        // `kv_rw` while `sessions > 1`, which would starve the immediately following
+        // `ready_promotion` / `Precopy` `kv_rw` growth. Once the target promotes and the
+        // predecessor retires (`sessions == 1`), incremental `epoch::grow` expands `kv_ro` into
+        // all remaining GPU room.
+        if limit.is_none()
+            && !unsegmented
+            && !is_primary
+            && head
+                .server_region_state(&name)
+                .ok()
+                .and_then(|(_, _, sessions)| sessions)
+                .is_some_and(|sessions| sessions > 1)
+        {
+            continue;
+        }
         // On an unsplit batch (`limit.is_none()`, i.e. startup settle or wake), prime one segment
         // first so every local and peer `TransferServer` retains its CUDA context and settles
         // exact `Item::TransferContext` before `fitting_segments` sizes the remaining segments.

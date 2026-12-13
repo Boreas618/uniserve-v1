@@ -3523,3 +3523,355 @@ fn a_read_only_tail_is_held_by_the_writable_floor_and_released_after_its_hand_ov
     drop(head);
     drop(server);
 }
+
+/// Regression test (`04_to_tep4` same-layout switch): when a dual arena's read-only half (`kv_ro`)
+/// is 100% shared with the incoming epoch, the leaving epoch's release plan must still advertise
+/// and detach its epoch-private writable half's (`kv_rw`) tail segments instead of answering
+/// `objects = 0, complete = true` while holding unshared `kv_rw` memory.
+#[test]
+fn describe_release_and_release_reclaim_private_kv_rw_tail_when_kv_ro_is_fully_shared() {
+    use std::sync::{Arc, Mutex};
+
+    use hlse_core::Machine;
+    use hlse_core::dual_pool::{DualPool, DualPoolInput, DualPoolOutput, SlotHandle, Subregion};
+    use storage::protocol::{ReleaseStep, RequestKey, Segment};
+
+    use super::handover::{self, Parts, Plans};
+    use crate::executor::messages::{
+        DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply, ToPeer,
+    };
+    use crate::executor::peers::{Liveness, Remote, accept, register};
+    use crate::scheduler::{Bounded, DemotedUnheld, SegmentHolders};
+    use crate::storage::pool::info::{CacheSegment, CacheTable, DualLayout};
+
+    let server = StorageServer::start();
+    let head = head(&server, 1);
+    let mut pairs = head.open(two_region_dual_open(1)).unwrap();
+    let mut pair = pairs.remove(0);
+    let (_, opened) = head.session().unwrap();
+    let rw_num = opened.regions[0].0;
+    let ro_num = opened.regions[1].0;
+    let ro_segments: Vec<Segment> = opened.segments[1].iter().map(|&(seg, _, _)| seg).collect();
+    let config = testkit::serving::launch().engine_config;
+    let gpu = [0x94_u8; 16];
+
+    // Four owned `kv_ro` segments (all shared with the incoming epoch) and four owned `kv_rw`
+    // segments (epoch-private).
+    let mut pool = DualPool::new(12);
+    let seed = |pool: &mut DualPool, subregion: Subregion, handle_id: u64| {
+        pool.take(DualPoolInput::SeedMapped {
+            subregion,
+            handle: SlotHandle {
+                handle_id,
+                owner: subregion,
+                column: if subregion == Subregion::Immutable {
+                    0
+                } else {
+                    3
+                },
+            },
+        });
+        while pool.next().is_some() {}
+    };
+    for id in 0..4u64 {
+        seed(&mut pool, Subregion::Immutable, id);
+    }
+    for id in 100..104u64 {
+        seed(&mut pool, Subregion::Mutable, id);
+    }
+
+    let peer_pool = Arc::new(Mutex::new(pool));
+    let peer_pool_bg = Arc::clone(&peer_pool);
+    type StatedPlan = (Vec<ReleaseStep>, bool, Vec<RequestKey>);
+    let stated: Arc<Mutex<Vec<StatedPlan>>> = Arc::default();
+    let stated_bg = Arc::clone(&stated);
+    let done: Arc<Mutex<Vec<u64>>> = Arc::default();
+    let done_bg = Arc::clone(&done);
+    let shared_ro = ro_segments;
+
+    let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = listener.endpoint().to_string();
+    let peer_thread = std::thread::spawn(move || {
+        let mut channel = register(&address, 1, 1, LONG).unwrap();
+        loop {
+            let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                continue;
+            };
+            let operation = match request {
+                MainProcessRequest::Data { operation } => operation,
+                MainProcessRequest::Close => return,
+                other => panic!("unexpected peer request: {other:?}"),
+            };
+            let mut p = peer_pool_bg.lock().unwrap();
+            let subregion = |region: u8| {
+                if region == ro_num {
+                    Subregion::Immutable
+                } else {
+                    Subregion::Mutable
+                }
+            };
+            let units = |p: &DualPool| {
+                Some((
+                    (p.ro_held() as u32) * SEGMENT_UNITS,
+                    (p.rw_held() as u32) * SEGMENT_UNITS,
+                    (p.free_held() as u32) * SEGMENT_UNITS,
+                    SEGMENT_UNITS,
+                ))
+            };
+            let reply = match &operation {
+                DataOperation::DeviceRooms { .. } => OperatedReply::DeviceRooms(vec![(
+                    gpu,
+                    crate::process::topology::binding::Room {
+                        quota: 1 << 30,
+                        free: 1 << 30,
+                        elsewhere: 0,
+                        quota_deficit: 0,
+                    },
+                    UNIT_BYTES,
+                )]),
+                DataOperation::SegmentTables { region, .. } => {
+                    let sub = subregion(*region);
+                    let mapped = match sub {
+                        Subregion::Immutable => p.ro_held() as u32,
+                        Subregion::Mutable => p.rw_held() as u32,
+                    };
+                    let segments = (0..mapped)
+                        .map(|ordinal| CacheSegment {
+                            epoch: 1,
+                            ordinal,
+                            units: SEGMENT_UNITS,
+                        })
+                        .collect();
+                    OperatedReply::Tables(vec![Some(CacheTable {
+                        segments,
+                        held: p.owned_count(sub) as u32,
+                        mapped,
+                    })])
+                }
+                DataOperation::DualPoolUnits { .. } => OperatedReply::DualPool(units(&p)),
+                DataOperation::DualLayout { region, .. } => {
+                    let sub = subregion(*region);
+                    let peer_sub = subregion(if *region == ro_num { rw_num } else { ro_num });
+                    let (mapped, peer_mapped, peer_region) = if sub == Subregion::Immutable {
+                        (p.ro_held(), p.rw_held(), rw_num)
+                    } else {
+                        (p.rw_held(), p.ro_held(), ro_num)
+                    };
+                    let (borrowed_slots, aliases) = p.relocation_plan(peer_sub);
+                    OperatedReply::DualLayout(Some(DualLayout {
+                        peer_region,
+                        mapped: mapped as u32,
+                        peer_mapped: peer_mapped as u32,
+                        peer_borrowed: p.borrowed_by_peer(sub) as u32,
+                        peer_borrowed_floor: p.peer_borrowed_floor(sub) as u32,
+                        peer_borrowed_slots: borrowed_slots.into_iter().map(|s| s as u32).collect(),
+                        peer_relocation_aliases: aliases
+                            .into_iter()
+                            .map(|(s, d)| (s as u32, d as u32))
+                            .collect(),
+                        parked_owned: p.parked_owned(sub) as u32,
+                        peer_parked_owned: p.parked_owned(peer_sub) as u32,
+                        borrowed_tail: p.borrowed_tail_count(sub) as u32,
+                        owned: p.owned_count(sub) as u32,
+                        seg_units: SEGMENT_UNITS,
+                    }))
+                }
+                DataOperation::ReleaseSegments {
+                    region,
+                    from,
+                    bounded_mapped,
+                    ..
+                } => {
+                    p.take(DualPoolInput::Detach {
+                        subregion: subregion(*region),
+                        keep_owned: *from as usize,
+                        bounded_mapped: bounded_mapped.unwrap_or(*from) as usize,
+                        lease_drained: true,
+                        publish_drained: true,
+                    });
+                    let out = p.next().expect("a detach answers");
+                    assert!(
+                        matches!(out, DualPoolOutput::Detached { .. }),
+                        "the dual pool refused the release ({operation:?}): {out:?}"
+                    );
+                    OperatedReply::Devices(vec![0])
+                }
+                DataOperation::Places { .. } => OperatedReply::Places(Vec::new()),
+                DataOperation::ReclaimGpuInfo { .. } => {
+                    // Mark every `kv_ro` segment as shared with the incoming epoch.
+                    OperatedReply::ReclaimGpuInfo(crate::storage::client::ReclaimGpuInfo {
+                        shared_cache_segments: shared_ro.iter().copied().collect(),
+                        ..Default::default()
+                    })
+                }
+                DataOperation::ReportReleasePlan {
+                    steps,
+                    complete,
+                    lends,
+                    ..
+                } => {
+                    stated_bg
+                        .lock()
+                        .unwrap()
+                        .push((steps.clone(), *complete, lends.clone()));
+                    OperatedReply::Unit
+                }
+                DataOperation::ReportCommandDone { command, .. } => {
+                    done_bg.lock().unwrap().push(*command);
+                    OperatedReply::Unit
+                }
+                other => panic!("unexpected peer operation: {other:?}"),
+            };
+            drop(p);
+            channel
+                .deliver(&FromPeer {
+                    id,
+                    response: MainProcessResponse::Operated { reply },
+                })
+                .unwrap();
+        }
+    });
+    let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+    let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+    let binding = WeightBinding::new(
+        Vec::new(),
+        Target::of(&config, BTreeMap::new()),
+        vec![(vec![GROUP], Arc::clone(&remote))],
+    );
+
+    let resize = |pair: &mut storage::QueuePair, number: &mut u64, region: u8, units: u32| {
+        let mut record = Vec::new();
+        runtime::Request::SetTarget {
+            arena: u32::from(region),
+            bytes: u64::from(units) * UNIT_BYTES,
+        }
+        .encode(runtime::RequestId(*number), &mut record);
+        *number += 1;
+        assert!(pair.submit(&record).unwrap());
+        loop {
+            let seen = pair.signals();
+            record.clear();
+            if pair.next_completion(&mut record).unwrap() {
+                let (_, completion) = runtime::Completion::decode(&record).unwrap();
+                if let runtime::Completion::Resized { bytes } = completion {
+                    break u32::try_from(bytes / UNIT_BYTES).unwrap();
+                }
+            } else {
+                assert!(
+                    pair.wait(
+                        storage::Interest::RECORDS,
+                        seen,
+                        Some(Duration::from_secs(5))
+                    )
+                    .unwrap()
+                );
+            }
+        }
+    };
+    let mut number = 1_u64;
+    let _ = resize(&mut pair, &mut number, rw_num, 4 * SEGMENT_UNITS - 1);
+
+    type FenceRanges = Vec<(u64, u64)>;
+    let last_rw_fence: Arc<Mutex<Option<FenceRanges>>> = Arc::default();
+    let last_rw_fence_bg = Arc::clone(&last_rw_fence);
+    let (tx, rx) = crossbeam_channel::unbounded::<Message>();
+    let scheduler = std::thread::spawn(move || {
+        while let Ok(message) = rx.recv() {
+            match message {
+                Message::Fence(region, ranges) if region == rw_num => {
+                    *last_rw_fence_bg.lock().unwrap() = Some(ranges);
+                }
+                Message::TailPages(region, _, reply) => {
+                    let _ = reply.send(storage::protocol::TailPages {
+                        arena: u32::from(region),
+                        groups: vec![GROUP],
+                        offsets: Vec::new(),
+                    });
+                }
+                Message::Holders(_, starts, _, reply) => {
+                    let _ = reply.send(vec![SegmentHolders::default(); starts.len()]);
+                }
+                Message::Lends(reply) => {
+                    let _ = reply.send(Vec::new());
+                }
+                Message::DemoteUnheld(_, _, _, reply) => {
+                    let _ = reply.send(DemotedUnheld::default());
+                }
+                Message::Bound(region, units, _, _, reply) => {
+                    let reached = resize(&mut pair, &mut number, region, units);
+                    let _ = reply.send(Bounded::Reached(reached));
+                }
+                Message::Resize(region, units, reply) => {
+                    let _ = reply.send(resize(&mut pair, &mut number, region, units));
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let switch_host = Mutex::new(super::reclaim::ReclaimState::default());
+    let plans = Mutex::new(Plans::default());
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let parts = Parts {
+            background,
+            schedulers: std::slice::from_ref(&tx),
+            head: &head,
+            binding: &binding,
+            switch_host: &switch_host,
+            config: &config,
+            plans: &plans,
+        };
+
+        // Request 2 segments worth of room: `kv_ro` is 100% shared, so the plan must list `kv_rw`
+        // tail segments 3 and 2 (NOT `objects = 0`) and keep `kv_rw`'s fence standing.
+        let need = 2 * u64::from(SEGMENT_UNITS) * UNIT_BYTES;
+        handover::describe_release(&parts, gpu, need).unwrap();
+        let (steps, complete, _) = stated.lock().unwrap().pop().expect("the plan is stated");
+        assert_eq!(steps.len(), 2, "expected 2 kv_rw tail segments: {steps:?}");
+        assert!(
+            steps.iter().all(|s| s.chain == Some(u64::from(rw_num))),
+            "all planned objects must belong to kv_rw: {steps:?}"
+        );
+        assert!(
+            !complete,
+            "segment 1 of kv_rw still remains below the 2 planned segments"
+        );
+        // Drain scheduler channel briefly via the subsequent release check; verify the final fence
+        // sent for `kv_rw` was NOT cleared by `unplanned` `kv_ro`.
+        let object_ids: Vec<u64> = steps.iter().map(|s| s.object).collect();
+        handover::release(&parts, gpu, 11, &object_ids).unwrap();
+        let rw_fence = last_rw_fence
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("kv_rw must have received a fence");
+        assert!(
+            !rw_fence.is_empty(),
+            "unplanned kv_ro must not clear kv_rw's own tail fence"
+        );
+    });
+
+    {
+        let p = peer_pool.lock().unwrap();
+        assert_eq!(
+            p.owned_count(Subregion::Mutable),
+            2,
+            "two private kv_rw tail segments released"
+        );
+        assert_eq!(p.rw_held(), 2);
+        assert_eq!(
+            p.owned_count(Subregion::Immutable),
+            4,
+            "shared kv_ro segments remain untouched"
+        );
+    }
+    assert_eq!(*done.lock().unwrap(), vec![11]);
+
+    drop(tx);
+    scheduler.join().unwrap();
+    drop(binding);
+    remote.close();
+    peer_thread.join().unwrap();
+    drop(head);
+    drop(server);
+}
