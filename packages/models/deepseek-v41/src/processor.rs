@@ -13,7 +13,7 @@
 use chat::conversation::{Content, ContentPart, Conversation, Message};
 use chat::{Formats, output::THINK as REASONING};
 use hlse::checkpoint::Checkpoint;
-use hlse::processor::{Completion, Messages, Piece, Processor, Prompt, RenderError};
+use hlse::processor::{Completion, Messages, Processor, Prompt, PromptItem, RenderError};
 use serde_json::Value;
 
 const BOS: &str = "<｜begin▁of▁sentence｜>";
@@ -108,7 +108,7 @@ impl Processor for Encoding {
         // The prompt ends opening the reasoning when its last turn opened with `<think>`.
         Ok(Prompt {
             reasoning: prompt.ends_with(THINK),
-            pieces: vec![Piece::Markup(prompt)],
+            pieces: vec![PromptItem::Markup(prompt)],
             inputs: Vec::new(),
         })
     }
@@ -224,7 +224,7 @@ mod tests {
 
     /// The text of a rendered prompt: its one piece, which the base tokenizes as markup.
     fn markup(prompt: &Prompt) -> &str {
-        let [Piece::Markup(text)] = &prompt.pieces[..] else {
+        let [PromptItem::Markup(text)] = &prompt.pieces[..] else {
             panic!("one markup piece, not {:?}", prompt.pieces);
         };
         text

@@ -20,7 +20,7 @@ use platform::{
 };
 use rustix::mm::{MapFlags, ProtFlags};
 
-use super::super::{Access, Agent, Backend, CopyDesc, Region, Segment};
+use super::super::{Access, Agent, Backend, Region, Segment, StridedCopy};
 
 /// The length of the source's and the destination's region.
 const REGION_BYTES: usize = 4 << 20;
@@ -309,7 +309,7 @@ fn read_into_device(
 
 /// READs [`SPANS`] of `source` into `destination` and waits for them.
 fn read_spans(agent: &Agent, peer: &str, source: Region, destination: Region) {
-    let spans = SPANS.map(|(source_offset, destination_offset, len)| CopyDesc {
+    let spans = SPANS.map(|(source_offset, destination_offset, len)| StridedCopy {
         source: Region {
             address: source.address + source_offset as u64,
             len,
@@ -549,7 +549,7 @@ fn device_storage_registered_for_reads_alone_is_read_and_never_written() {
         // SAFETY: the allocation outlives the registration; the host reads it only after the
         // WRITE's end.
         let _local = unsafe { other.register(source, Access::ReadWrite) }.unwrap();
-        let span = CopyDesc {
+        let span = StridedCopy {
             source,
             destination: region,
         };
@@ -607,7 +607,7 @@ fn a_deregistered_region_is_read_no_more() {
         // SAFETY: the allocation outlives the registration; the host reads it only after the READ's
         // end.
         let _local = unsafe { other.register(destination, Access::ReadWrite) }.unwrap();
-        let span = CopyDesc {
+        let span = StridedCopy {
             source: region,
             destination,
         };

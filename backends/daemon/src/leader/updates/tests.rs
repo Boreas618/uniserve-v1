@@ -305,7 +305,7 @@ fn changed(leader: &Leader, change: impl FnOnce(&mut Config)) -> Config {
     config
 }
 
-async fn apply(leader: &Leader, target: Config) -> Result<Convergence, UpdateError> {
+async fn apply(leader: &Leader, target: Config) -> Result<ApplyKind, UpdateError> {
     let stated = ExplicitKeys::from_paths(Vec::new());
     let checkpoints = Checkpoints::default();
     Box::pin(leader.apply(target, stated, &checkpoints, false, 2, 2)).await
@@ -322,7 +322,7 @@ async fn an_unchanged_package_converges_unchanged() {
         "the serving engines run this image's build"
     );
     let applied = apply(&leader, current).await.unwrap();
-    assert_eq!(applied, Convergence::Unchanged);
+    assert_eq!(applied, ApplyKind::Unchanged);
     assert!(leader.updater().in_flight().is_none(), "no update started");
 
     let fewer = changed(&leader, |config| {
@@ -330,7 +330,7 @@ async fn an_unchanged_package_converges_unchanged() {
     });
     let moved = apply(&leader, fewer).await;
     assert!(
-        !matches!(moved, Ok(Convergence::Unchanged)),
+        !matches!(moved, Ok(ApplyKind::Unchanged)),
         "a change of the slot count is an epoch: {moved:?}"
     );
 }
@@ -353,7 +353,7 @@ async fn an_epoch_change_beside_a_busy_operations_thread_keeps_the_serving_engin
         .await
         .expect("the change ends");
     assert!(
-        !matches!(moved, Ok(Convergence::Unchanged)),
+        !matches!(moved, Ok(ApplyKind::Unchanged)),
         "a change of the slot count is an epoch: {moved:?}"
     );
 
@@ -387,7 +387,7 @@ async fn engines_of_another_build_than_the_daemons_image_are_an_epoch() {
     );
     let applied = apply(&leader, current).await;
     assert!(
-        !matches!(applied, Ok(Convergence::Unchanged)),
+        !matches!(applied, Ok(ApplyKind::Unchanged)),
         "engines of another build are an epoch: {applied:?}"
     );
 }
@@ -481,7 +481,7 @@ async fn modules_that_read_other_weights_are_an_epoch() {
     });
     let relaid = apply(&leader, with_package(&leader, "relaid")).await;
     match relaid {
-        Ok(Convergence::Update { report, weights }) => {
+        Ok(ApplyKind::Update { report, weights }) => {
             assert_eq!(report.change, proto::admin::ChangeForm::Epoch);
             assert!(
                 weights,
@@ -496,7 +496,7 @@ async fn modules_that_read_other_weights_are_an_epoch() {
     let (leader, engine) = serving_scripted(&supervision, directory.path(), None);
     let kept = apply(&leader, with_package(&leader, "kept")).await;
     match kept {
-        Ok(Convergence::Update { report, weights }) => {
+        Ok(ApplyKind::Update { report, weights }) => {
             assert_ne!(report.change, proto::admin::ChangeForm::Epoch);
             assert!(!weights);
         }
@@ -521,7 +521,7 @@ async fn modules_whose_engine_cannot_tell_their_weights_are_an_epoch() {
 
     let changed = apply(&leader, with_package(&leader, "untold")).await;
     match changed {
-        Ok(Convergence::Update { report, weights }) => {
+        Ok(ApplyKind::Update { report, weights }) => {
             assert_eq!(report.change, proto::admin::ChangeForm::Epoch);
             assert!(
                 weights,
@@ -633,7 +633,7 @@ async fn every_host_of_the_asked_world_holds_the_target_kernel_sources_first() {
     });
     let applied = apply(&leader, target).await;
     assert!(
-        matches!(applied, Ok(Convergence::Update { weights: false, .. })),
+        matches!(applied, Ok(ApplyKind::Update { weights: false, .. })),
         "modules over the serving weights start the update their options declare: {applied:?}"
     );
 
@@ -1562,7 +1562,7 @@ async fn a_committed_updates_predecessor_answers_its_requests_whose_ends_arrive_
 
 /// A replica whose restart fails (`relaunch_lost`, `recover`, or `recover_with`) transitions
 /// through the single unified restart path and closes its hold with the failure reason instead of
-/// stranding waiting requests indefinitely in `GateTarget::Holding`.
+/// stranding waiting requests indefinitely in `GateTarget::Waiting`.
 #[tokio::test]
 async fn a_failed_replica_restart_closes_the_hold_and_wakes_waiters() {
     let leader = crate::test_support::scripted_leader();
@@ -5358,7 +5358,7 @@ async fn recover_closed_replicas_waits_for_active_loss_recovery_without_stopping
     // Simulate active `recover_after_loss`: replica holds `replacing`, has `client() == None`
     // (`GateTarget::Holding`), and is starting a replacement engine for serving epoch 1.
     let replacing = replica.lock_replacing().await;
-    replica.hold.set_target(GateTarget::Holding);
+    replica.hold.set_target(GateTarget::Waiting);
     assert!(replica.client().is_none());
 
     let apply_task = tokio::spawn({
@@ -5400,7 +5400,7 @@ async fn recover_closed_replicas_waits_for_active_loss_recovery_without_stopping
         .expect("apply completes promptly once loss recovery releases replacing")
         .expect("apply task did not panic")
         .expect("apply converges cleanly on recovered replica");
-    assert_eq!(applied, Convergence::Unchanged);
+    assert_eq!(applied, ApplyKind::Unchanged);
     assert!(
         service::lock(&stops).is_empty(),
         "no engine should have been stopped after loss recovery restored the replica"

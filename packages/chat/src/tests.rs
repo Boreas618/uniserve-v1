@@ -3,7 +3,7 @@
 //! in the model's formats.
 
 use hlse::processor::{
-    ChatOptions, Completion, ContentFormat, Messages, Piece, Prompt, ReasoningParser,
+    ChatOptions, Completion, ContentFormat, Messages, Prompt, PromptItem, ReasoningParser,
 };
 use serde_json::{Value, json};
 
@@ -58,7 +58,7 @@ fn messages(document: Value) -> Messages {
 
 /// The text of a template's prompt: its one piece, which the base tokenizes as markup.
 fn markup(prompt: &Prompt) -> &str {
-    let [Piece::Markup(text)] = &prompt.pieces[..] else {
+    let [PromptItem::Markup(text)] = &prompt.pieces[..] else {
         panic!("one markup piece, not {:?}", prompt.pieces);
     };
     text

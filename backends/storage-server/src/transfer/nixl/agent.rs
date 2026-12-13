@@ -9,7 +9,7 @@ use ::storage::settings::Transports;
 
 use super::capi::{self, Api, Handle};
 use super::check;
-use super::regions::{Access, CopyDesc, Region};
+use super::regions::{Access, Region, StridedCopy};
 use super::{Error, Result};
 
 /// A name no other agent takes, on any host or across restarts: 128 bits from the kernel's
@@ -526,20 +526,20 @@ impl Agent {
     /// Fails for an empty span list, spans of unequal or zero length or of
     /// mixed memory kinds, and spans NIXL does not find within storage this
     /// agent or `peer` registered under the span's key.
-    pub(crate) fn read(&self, peer: &str, spans: &[CopyDesc]) -> Result<Transfer> {
+    pub(crate) fn read(&self, peer: &str, spans: &[StridedCopy]) -> Result<Transfer> {
         self.post(peer, spans, Op::Read)
     }
 
     /// Test-only WRITE helper retained solely for `nixl::tests::read` (which exercises NIXL
     /// C-API symmetry); production data-plane transfers are strictly one-sided RDMA READs.
     #[cfg(test)]
-    pub(crate) fn write(&self, peer: &str, spans: &[CopyDesc]) -> Result<Transfer> {
+    pub(crate) fn write(&self, peer: &str, spans: &[StridedCopy]) -> Result<Transfer> {
         self.post(peer, spans, Op::Write)
     }
 
     /// Posts one transfer of `spans` with `peer`: a READ of its storage into this agent's, or
     /// a WRITE of this agent's into its.
-    fn post(&self, peer: &str, spans: &[CopyDesc], op: Op) -> Result<Transfer> {
+    fn post(&self, peer: &str, spans: &[StridedCopy], op: Op) -> Result<Transfer> {
         let op_name = match op {
             Op::Read => "READ",
             #[cfg(test)]
@@ -573,7 +573,7 @@ impl Agent {
         // before building the NIXL descriptor lists, avoiding an allocation when `spans` is
         // already coalesced.
         let coalesced_buf;
-        let effective_spans: &[CopyDesc] = if has_coalesceable_pair(spans) {
+        let effective_spans: &[StridedCopy] = if has_coalesceable_pair(spans) {
             coalesced_buf = coalesce_copy_descs(spans);
             &coalesced_buf
         } else {
@@ -662,16 +662,16 @@ impl Agent {
     }
 }
 
-fn has_coalesceable_pair(spans: &[CopyDesc]) -> bool {
+fn has_coalesceable_pair(spans: &[StridedCopy]) -> bool {
     spans
         .windows(2)
         .any(|pair| can_coalesce_copy_desc(&pair[0], &pair[1]))
 }
 
-/// Coalesces adjacent contiguous [`CopyDesc`] entries sharing the same registered source and
+/// Coalesces adjacent contiguous [`StridedCopy`] entries sharing the same registered source and
 /// destination keys and memory segments, preserving input order.
-pub(crate) fn coalesce_copy_descs(spans: &[CopyDesc]) -> Vec<CopyDesc> {
-    let mut merged: Vec<CopyDesc> = Vec::with_capacity(spans.len());
+pub(crate) fn coalesce_copy_descs(spans: &[StridedCopy]) -> Vec<StridedCopy> {
+    let mut merged: Vec<StridedCopy> = Vec::with_capacity(spans.len());
     for &span in spans {
         if let Some(last) = merged.last_mut()
             && can_coalesce_copy_desc(last, &span)
@@ -685,7 +685,7 @@ pub(crate) fn coalesce_copy_descs(spans: &[CopyDesc]) -> Vec<CopyDesc> {
     merged
 }
 
-fn can_coalesce_copy_desc(prev: &CopyDesc, next: &CopyDesc) -> bool {
+fn can_coalesce_copy_desc(prev: &StridedCopy, next: &StridedCopy) -> bool {
     if prev.source.len == 0 || next.source.len == 0 {
         return false;
     }
@@ -1350,7 +1350,7 @@ mod tests {
     #[test]
     fn coalesce_copy_descs_merges_contiguous_same_key_and_preserves_boundaries() {
         let desc =
-            |src_addr: u64, dst_addr: u64, len: usize, src_key: u64, dst_key: u64| CopyDesc {
+            |src_addr: u64, dst_addr: u64, len: usize, src_key: u64, dst_key: u64| StridedCopy {
                 source: Region {
                     segment: super::super::Segment::Device,
                     address: src_addr,
@@ -1367,7 +1367,7 @@ mod tests {
 
         // 64 contiguous 4 KiB spans collapse to 1 descriptor; a gap, key change, or destination
         // jump starts a new descriptor.
-        let mut input: Vec<CopyDesc> = (0..64)
+        let mut input: Vec<StridedCopy> = (0..64)
             .map(|i| desc(0x10000 + i * 4096, 0x80000 + i * 4096, 4096, 1, 2))
             .collect();
         // Gap on source.
@@ -1398,7 +1398,7 @@ mod tests {
         assert!(agent.read("peer-1", &bad_zero).is_err());
         let bad_mixed = [
             desc(0x1000, 0x2000, 4096, 1, 2),
-            CopyDesc {
+            StridedCopy {
                 source: Region {
                     segment: super::super::Segment::Host,
                     address: 0x2000,
@@ -1459,7 +1459,7 @@ mod tests {
     fn completed_transfers_release_inside_post_and_poll_so_drop_acquires_no_lock() {
         use std::sync::atomic::Ordering;
 
-        let span = [CopyDesc {
+        let span = [StridedCopy {
             source: Region {
                 segment: super::super::Segment::Host,
                 address: 0x1000,
@@ -1512,7 +1512,7 @@ mod tests {
         use std::sync::atomic::Ordering;
 
         let (agent, counters) = mock_nixl::mock_agent(capi::IN_PROG, capi::IN_PROG);
-        let span = [CopyDesc {
+        let span = [StridedCopy {
             source: Region {
                 segment: super::super::Segment::Device,
                 address: 0x1000,
@@ -1561,7 +1561,7 @@ mod tests {
                 for iter in 0..32usize {
                     let base = ((tid * 64 + iter) * 4096) as u64;
                     let batch = [
-                        CopyDesc {
+                        StridedCopy {
                             source: Region {
                                 segment: super::super::Segment::Device,
                                 address: base,
@@ -1575,7 +1575,7 @@ mod tests {
                                 key: 2,
                             },
                         },
-                        CopyDesc {
+                        StridedCopy {
                             source: Region {
                                 segment: super::super::Segment::Device,
                                 address: base + 4096,

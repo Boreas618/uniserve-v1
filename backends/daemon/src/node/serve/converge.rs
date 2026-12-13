@@ -214,13 +214,13 @@ impl Node {
             ))
             .await;
             let step_result = match applied {
-                Ok(Convergence::Unchanged) => Ok(()),
-                Ok(Convergence::Update { .. }) => {
+                Ok(ApplyKind::Unchanged) => Ok(()),
+                Ok(ApplyKind::Update { .. }) => {
                     Self::follow_update(leader, number, &mut phases, held.as_ref())
                         .await
                         .map(drop)
                 }
-                Ok(Convergence::Daemon { .. }) => Err(ChangeError::new(
+                Ok(ApplyKind::Daemon { .. }) => Err(ChangeError::new(
                     "apply daemon-level changes separately before handing leadership to another host",
                 )),
                 Err(error) => Err(ChangeError::new(format!(

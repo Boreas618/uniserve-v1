@@ -25,7 +25,7 @@ pub(crate) mod processes;
 mod service;
 
 mod supervisor;
-pub use supervisor::{ExitKind, Reaped};
+pub use supervisor::{ExitKind, Termination};
 pub(crate) use supervisor::{PreviousImage, STOP_BOUND};
 
 pub(crate) use service::{

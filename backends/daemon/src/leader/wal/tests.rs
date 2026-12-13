@@ -1294,7 +1294,7 @@ async fn a_lost_engines_request_waits_through_a_slow_relaunch() {
         .submit(Request::Generation(Box::new(request(8))))
         .await
         .unwrap();
-    hold.set_target(GateTarget::Holding);
+    hold.set_target(GateTarget::Waiting);
 
     tokio::time::pause();
     let waiting = tokio::spawn(async move {
@@ -1565,7 +1565,7 @@ async fn a_migration_whose_receive_is_dropped_goes_on_at_the_next_receive() {
         .submit(Request::Generation(Box::new(request(4))), None, None)
         .await
         .unwrap();
-    hold.set_target(GateTarget::Holding);
+    hold.set_target(GateTarget::Waiting);
 
     let mut tokens = Vec::new();
     while let Ok(event) = tokio::time::timeout(Duration::from_millis(300), events.recv()).await {
@@ -2318,8 +2318,8 @@ async fn simultaneous_shared_host_loss_recovers_all_in_flight_requests_losslessl
         .unwrap();
 
     // Simultaneous shared-host crash holds both replicas while the fresh host restarts.
-    hold_a.set_target(GateTarget::Holding);
-    hold_b.set_target(GateTarget::Holding);
+    hold_a.set_target(GateTarget::Waiting);
+    hold_b.set_target(GateTarget::Waiting);
 
     // Drain the tokens emitted before the shared host crashed.
     let (mut tokens_a, mut sched_a) = (0, 0);
@@ -5158,7 +5158,7 @@ async fn wal_termination_aborts_in_flight_migration_without_submitting_to_live_e
     ));
 
     // Park the gate so the `Loss` migration blocks inside `carry_out() -> hold.ready()`.
-    hold.set_target(GateTarget::Holding);
+    hold.set_target(GateTarget::Waiting);
 
     let wal_trigger = Arc::clone(&wal);
     let trigger = tokio::spawn(async move {

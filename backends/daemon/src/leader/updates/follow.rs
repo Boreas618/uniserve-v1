@@ -62,7 +62,7 @@ impl Replica {
         stated: ExplicitKeys,
         checkpoints: &Checkpoints,
         revision: u64,
-    ) -> Result<Convergence, UpdateError> {
+    ) -> Result<ApplyKind, UpdateError> {
         // The target's checkpoints were resolved before the change took the deployment's turn
         // or any lock ([`super::prepare::resolve_checkpoints`]): nothing downloads under this
         // lock.
@@ -77,12 +77,12 @@ impl Replica {
         let changes = proto::reload::changes(Some(&current), &target);
         if changes.is_empty() {
             self.set_config(target);
-            return Ok(Convergence::Unchanged);
+            return Ok(ApplyKind::Unchanged);
         }
         if Effects::of(&changes).daemon {
             let mut next = current;
             next.take(&target, Effect::Daemon);
-            return Ok(Convergence::Daemon {
+            return Ok(ApplyKind::Daemon {
                 config: Box::new(next),
             });
         }
@@ -128,7 +128,7 @@ impl Replica {
         target_engine: EngineConfig,
         served: Option<proto::config::EngineArgs>,
         revision: u64,
-    ) -> Result<Convergence, UpdateError> {
+    ) -> Result<ApplyKind, UpdateError> {
         let unmoved: Vec<_> = changes
             .iter()
             .filter(|change| !matches!(change.effect, Effect::Step | Effect::Order))
@@ -227,7 +227,7 @@ impl Replica {
             }
             serving.1 = target;
         }
-        Ok(Convergence::Unchanged)
+        Ok(ApplyKind::Unchanged)
     }
 
     /// Resolves once update `number` ended, or once the updater states another update or none.

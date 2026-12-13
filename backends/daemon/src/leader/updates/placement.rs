@@ -55,9 +55,9 @@ pub(super) fn states_devices(target: &Config) -> bool {
 /// the GPUs its launches give, so applying it to the configuration moves no rank off its host
 /// and puts no two ranks on one GPU.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(super) struct Placement(BTreeMap<(String, u32), u32>);
+pub(super) struct RankPermutation(BTreeMap<(String, u32), u32>);
 
-impl Placement {
+impl RankPermutation {
     /// Moves each rank of `config` that the placement places to its GPU; every other rank stays.
     pub(super) fn apply(&self, config: &mut EngineConfig) {
         for group in &mut config.parallel.worker_groups {
@@ -84,7 +84,7 @@ impl Placement {
 pub(super) async fn place(
     control: &Arc<EngineControl>,
     launches: &[EngineArgs],
-) -> Result<Placement, UpdateError> {
+) -> Result<RankPermutation, UpdateError> {
     let refused = |error: anyhow::Error| UpdateError::Refused(format!("{error:#}"));
     let mut hosts = Vec::new();
     for args in launches {
@@ -113,7 +113,7 @@ pub(super) async fn place(
         })
         .collect();
 
-    let mut placement = Placement::default();
+    let mut placement = RankPermutation::default();
     for (host, devices, described) in describing {
         let (description, took) = match tokio::time::timeout_at(deadline, described).await {
             Ok(Ok(Ok(described))) => described,

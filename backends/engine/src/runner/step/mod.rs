@@ -194,7 +194,7 @@ use crate::error::{Error, Result};
 use crate::runner::buckets::{Bucket, Buckets};
 use crate::runner::graphs::Graphs;
 use crate::runner::model::{Sampling, Scores};
-use crate::runner::policy::{self, Decision, Policy};
+use crate::runner::policy::{self, Decision, WasmRunner};
 use crate::runner::{Forward, GraphOptions, Measure, Runner};
 use crate::storage::context;
 use crate::storage::pool::{BlockCopy, Blocks, PageTable, View};
@@ -444,7 +444,7 @@ pub struct ModelRunner {
     /// Whether the runner decided to execute the step [`ModelRunner::choose`] chose last
     /// rather than replay its graph.
     eager: Cell<bool>,
-    /// Policy decision cached by [`Runner::missing_buckets`] for `batch.id.0` so
+    /// WasmRunner decision cached by [`Runner::missing_buckets`] for `batch.id.0` so
     /// [`ModelRunner::choose`] never runs the deployment's runner policy twice for one batch.
     cached_decision: RefCell<Option<(u64, Decision)>>,
     /// What the member of the union lends the runner's forwards: the transport's regions, with
@@ -497,7 +497,7 @@ pub(in crate::runner) struct Form {
     layout: Layout,
     slots: Slots,
     buckets: Buckets,
-    policy: Arc<Mutex<Policy>>,
+    policy: Arc<Mutex<WasmRunner>>,
     content: Option<ContentState>,
     /// Whether the writer of each appended context keeps a verification's drafts under the
     /// shape's model's kernels.
@@ -854,7 +854,7 @@ impl ModelRunner {
             .as_ref()
             .map(|stream| Arc::new(Mutex::new(Readback::new(stream.device()))));
         let store = Arc::new(crate::stats::Store::new());
-        let policy = Policy::new(
+        let policy = WasmRunner::new(
             (model.builtins(), model.module().as_ref()),
             buckets.iter(),
             &store,
@@ -993,7 +993,7 @@ impl ModelRunner {
             &member,
             &self.store,
         )?;
-        self.active.policy = Arc::new(Mutex::new(Policy::new(
+        self.active.policy = Arc::new(Mutex::new(WasmRunner::new(
             (
                 self.active.model.builtins(),
                 self.active.model.module().as_ref(),
@@ -1017,7 +1017,7 @@ impl ModelRunner {
     /// capacity-stamped buckets (`capacity > 0`, as supplied by shadow replay) verbatim after
     /// validating against `member.capacity()`, and expands un-stamped serving buckets
     /// (`capacity == 0`) across the deployment's capacity classes through
-    /// [`Policy::plan_expert_buckets`].
+    /// [`WasmRunner::plan_expert_buckets`].
     fn resolve_union_buckets(
         model: &crate::package::PackageModel,
         configured: &Buckets,
@@ -1027,7 +1027,7 @@ impl ModelRunner {
         if let Some(explicit) = plan::explicit_union_buckets(configured, member.capacity())? {
             return Ok(explicit);
         }
-        plan::union_buckets(&Policy::plan_expert_buckets(
+        plan::union_buckets(&WasmRunner::plan_expert_buckets(
             (model.builtins(), model.module().as_ref()),
             configured,
             member.capacity(),
@@ -1175,7 +1175,7 @@ impl ModelRunner {
             None => self.shape_state(background, &config, device, pages)?,
         };
 
-        let policy = Policy::new(
+        let policy = WasmRunner::new(
             (model.builtins(), model.module().as_ref()),
             buckets.iter(),
             &self.store,
@@ -1647,7 +1647,7 @@ impl ModelRunner {
         model: &Arc<crate::package::PackageModel>,
         graphs: Graphs,
     ) -> Result<Box<ModelRunner>> {
-        let policy = Policy::new(
+        let policy = WasmRunner::new(
             (model.builtins(), model.module().as_ref()),
             self.active.buckets.iter(),
             &self.store,

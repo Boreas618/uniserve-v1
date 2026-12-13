@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail};
 use hlse::mesh::Split;
-use ops::family::{ExpertOrder, SequenceSplit, TextSplit};
+use ops::family::{ExpertOrder, Parallelism, SequenceSplit};
 use platform::DeviceId;
 use proto::config::{EngineArgs, WorkerGroupConfig, WorkerGroupRole};
 
@@ -62,7 +62,7 @@ pub(crate) struct ModelRunner {
     /// The blocks the model declares (`hlse::model::Model::blocks`) when it is placed by
     /// blocks of its own, which [`Member::blocks`] places this rank in; `None` for a model that
     /// is one whole block, placed along its group's one axis.
-    pub(super) declared: Option<Arc<Vec<hlse::model::Block>>>,
+    pub(super) declared: Option<Arc<Vec<hlse::model::Submodel>>>,
 }
 
 /// Loads the built-in and optional deployment Wasm modules for runner bucket planning.
@@ -167,7 +167,7 @@ pub(crate) fn graph_buckets_with_modules(
         expert_beside: 0,
     };
     let store = Arc::new(crate::stats::Store::new());
-    let buckets = crate::runner::policy::Policy::plan_buckets(
+    let buckets = crate::runner::policy::WasmRunner::plan_buckets(
         (builtins_mod, package_mod),
         &[],
         (rows_bound, tokens_bound),
@@ -765,7 +765,7 @@ impl ModelRunner {
     /// # Errors
     ///
     /// A split whose rank lies outside its degree.
-    pub(crate) fn text_split(&self) -> Result<TextSplit> {
+    pub(crate) fn text_split(&self) -> Result<Parallelism> {
         self.member
             .text_split(self.engine_config().speculative.num_draft_tokens)
     }
@@ -1165,8 +1165,8 @@ impl Member {
     /// # Errors
     ///
     /// A split whose rank lies outside its degree.
-    pub(super) fn text_split(&self, draft_tokens: u32) -> Result<TextSplit> {
-        Ok(TextSplit {
+    pub(super) fn text_split(&self, draft_tokens: u32) -> Result<Parallelism> {
+        Ok(Parallelism {
             tensor: Split::new(self.tensor_parallel, self.tensor_rank)?,
             pipeline: Split::new(self.pipeline_parallel, self.pipeline_rank)?,
             sequence: self.sequence,

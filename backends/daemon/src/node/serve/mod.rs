@@ -37,7 +37,7 @@ use crate::package::revision::{
 };
 use crate::package::trace::Trace;
 use crate::supervision::{Daemon, IncomingSwitchover, MemberEnded, Starting};
-use crate::updates::change::Convergence;
+use crate::updates::change::ApplyKind;
 use crate::updates::controllers::{self, Proposal};
 use crate::updates::observe::tuned_config;
 use crate::updates::steer;
@@ -1789,7 +1789,7 @@ impl Node {
                     &package.config,
                     proto::reload::Effect::Daemon,
                 );
-                Ok(Convergence::Daemon {
+                Ok(ApplyKind::Daemon {
                     config: Box::new(next),
                 })
             }
@@ -1810,8 +1810,8 @@ impl Node {
         // How the update the change started committed, which the change's end reports.
         let mut followed = None;
         let ended = match applied {
-            Ok(Convergence::Unchanged) => Ok(()),
-            Ok(Convergence::Update { weights, .. }) => {
+            Ok(ApplyKind::Unchanged) => Ok(()),
+            Ok(ApplyKind::Update { weights, .. }) => {
                 match Self::follow_update(leader, id, &mut phases, held.as_ref()).await {
                     Ok(update) => {
                         modules = if update.program {
@@ -1827,7 +1827,7 @@ impl Node {
                     Err(refused) => Err(refused),
                 }
             }
-            Ok(Convergence::Daemon { config }) => {
+            Ok(ApplyKind::Daemon { config }) => {
                 // The storage servers restart with the daemon's own image, which converges the
                 // revision once it goes on with the deployment.
                 let change = Change {

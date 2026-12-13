@@ -42,7 +42,7 @@ use crate::engine::client::{EngineClient, EngineOp, EngineReply, Program};
 use crate::engine::control::{EngineControl, LaunchNumbers, NodeOp, NodeReply};
 use crate::epoch::Epoch;
 use crate::updates::UpdateError;
-use crate::updates::change::{Convergence, Serving, Sides};
+use crate::updates::change::{ApplyKind, Rollout, Serving};
 use crate::updates::interference::{InterferenceBaseline, control as throttle_control};
 use crate::updates::observe::{
     Observer, Trial, TrialBaseline, controller_options, span as observe_span,
@@ -550,7 +550,7 @@ pub(crate) fn predecessor_serving(
     }
 }
 
-/// Each of `replicas` as an epoch change sides it ([`Sides::of`]): the launch its engine serves
+/// Each of `replicas` as an epoch change sides it ([`Rollout::of`]): the launch its engine serves
 /// with and the nodes of that engine ([`serving_nodes_of`]).
 fn serving_of(replicas: &[Arc<Replica>]) -> Result<Vec<Serving>, UpdateError> {
     replicas
@@ -688,7 +688,7 @@ impl Leader {
     /// resolved to `checkpoints`, as operation `number` of revision `revision`. Every engine the
     /// change launches opens the resolved checkpoints: nothing is resolved again.
     ///
-    /// A change that starts an update (`Convergence::Update`) renames the deployment to the
+    /// A change that starts an update (`ApplyKind::Update`) renames the deployment to the
     /// target's served name once that update commits; one that converges in place renames it at
     /// once.
     pub(crate) async fn apply(
@@ -699,11 +699,11 @@ impl Leader {
         force: bool,
         number: u64,
         revision: u64,
-    ) -> Result<Convergence, UpdateError> {
+    ) -> Result<ApplyKind, UpdateError> {
         let name = crate::config::served_model_name(&target).to_owned();
         let applied =
             Box::pin(self.apply_change(target, stated, checkpoints, force, number, revision)).await;
-        if matches!(applied, Ok(Convergence::Update { .. })) && *self.served_model_name() != *name {
+        if matches!(applied, Ok(ApplyKind::Update { .. })) && *self.served_model_name() != *name {
             self.rename_after(number, &name);
         }
         applied
@@ -718,7 +718,7 @@ impl Leader {
         force: bool,
         number: u64,
         revision: u64,
-    ) -> Result<Convergence, UpdateError> {
+    ) -> Result<ApplyKind, UpdateError> {
         // A change waits for a committed update still in flight to end, and is refused while one
         // that has not committed is.
         self.updates.committed_ended().await?;
@@ -736,7 +736,7 @@ impl Leader {
             if Effects::of(&changes).daemon {
                 let mut next = current;
                 next.take(&target, Effect::Daemon);
-                return Ok(Convergence::Daemon {
+                return Ok(ApplyKind::Daemon {
                     config: Box::new(next),
                 });
             }
@@ -749,7 +749,7 @@ impl Leader {
             ))
             .await?
             {
-                return Ok(Convergence::Unchanged);
+                return Ok(ApplyKind::Unchanged);
             }
         }
         let effects = Effects::of(&changes);
@@ -814,13 +814,13 @@ impl Leader {
             ))
             .await?;
             Ok(match started {
-                Convergence::Update { report, .. } => Convergence::Update { report, weights },
+                ApplyKind::Update { report, .. } => ApplyKind::Update { report, weights },
                 other => other,
             })
         } else {
             let mut lighter = target.clone();
             lighter.take(&current, Effect::Generation);
-            if let applied @ Convergence::Daemon { .. } =
+            if let applied @ ApplyKind::Daemon { .. } =
                 Box::pin(self.apply_in_place(lighter, stated, checkpoints, revision)).await?
             {
                 return Ok(applied);
@@ -930,16 +930,16 @@ impl Leader {
         stated: ExplicitKeys,
         checkpoints: &Checkpoints,
         revision: u64,
-    ) -> Result<Convergence, UpdateError> {
+    ) -> Result<ApplyKind, UpdateError> {
         let current = self.replicas()[0].config();
         for replica in self.replicas() {
             match Box::pin(replica.apply(target.clone(), stated.clone(), checkpoints, revision))
                 .await?
             {
-                applied @ (Convergence::Daemon { .. } | Convergence::Update { .. }) => {
+                applied @ (ApplyKind::Daemon { .. } | ApplyKind::Update { .. }) => {
                     return Ok(applied);
                 }
-                Convergence::Unchanged => {}
+                ApplyKind::Unchanged => {}
             }
         }
         if observe_span(&target) != observe_span(&current) {
@@ -952,7 +952,7 @@ impl Leader {
         if target.controls.adapters != current.controls.adapters {
             self.hold_adapters(&target.controls.adapters).await?;
         }
-        Ok(Convergence::Unchanged)
+        Ok(ApplyKind::Unchanged)
     }
 
     /// Recovers the replicas whose engines are gone onto `target` as update `number`, in its
@@ -1102,7 +1102,7 @@ impl Leader {
         // The closed replicas' ranks start on the GPUs holding the weights their hosts retain
         // ([`placement`]), unless the target states their devices.
         let placed = if placement::states_devices(target) {
-            placement::Placement::default()
+            placement::RankPermutation::default()
         } else {
             let closed: Vec<_> = replicas
                 .iter()
@@ -1347,7 +1347,7 @@ impl Leader {
         options: &crate::config::UpdateConfig,
         revision: u64,
         program: bool,
-    ) -> Result<Convergence, UpdateError> {
+    ) -> Result<ApplyKind, UpdateError> {
         let nodes = self.serving_nodes()?;
         if nodes.is_empty() {
             return Err(UpdateError::NoEngine);
@@ -1420,7 +1420,7 @@ impl Leader {
                 built,
             ));
         }
-        Ok(Convergence::Update {
+        Ok(ApplyKind::Update {
             report: Box::new(report),
             weights: false,
         })
@@ -1440,7 +1440,7 @@ impl Leader {
         serving: crate::epoch::EpochId,
         options: &crate::config::UpdateConfig,
         revision: u64,
-    ) -> Result<Convergence, UpdateError> {
+    ) -> Result<ApplyKind, UpdateError> {
         let refused = |error: anyhow::Error| UpdateError::Refused(format!("{error:#}"));
         if let Some(reason) = beside_refusal(options) {
             return Err(UpdateError::Refused(reason));
@@ -1504,12 +1504,12 @@ impl Leader {
         let launches = epoch_launches(&engine, target_epoch, revision).map_err(refused)?;
         let found = serving_of(&replicas)?;
         let target_count = launches.len();
-        let Sides {
+        let Rollout {
             moved,
             draining: nodes,
             bystanders,
             targets: starting,
-        } = Sides::of(found, launches);
+        } = Rollout::of(found, launches);
         // Each target succeeds the engine of the replica it replaces, or the serving epoch where
         // it replaces none, and names the modules that engine serves: the requests it drains to
         // the target name the processor of those modules, which the target opens before it parks.
@@ -1823,7 +1823,7 @@ impl Leader {
         tokio::spawn(async move {
             Box::pin(registry.follow_epoch(&first, &updater, number, &kept, epoch_target)).await;
         });
-        Ok(Convergence::Update {
+        Ok(ApplyKind::Update {
             report: Box::new(report),
             weights: false,
         })

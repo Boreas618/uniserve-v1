@@ -2980,7 +2980,7 @@ fn multi_node_route_stages_cold_graph_and_installs_atomically_across_leader_and_
             "peer must run batch 2 eagerly while capturing: {mid:?}"
         );
 
-        // Release Peer's capture and wait deterministically for `ColdCoordinator` to complete
+        // Release Peer's capture and wait deterministically for `LazyCaptureCoordinator` to complete
         // `ColdReady` + ordered `InstallCold` across both hosts.
         peer_release.send(Ok(())).unwrap();
         route.wait_cold_settled();
@@ -3077,7 +3077,7 @@ fn multi_node_route_partial_cold_failure_discards_leader_stash_and_degrades_to_e
         assert_eq!(leader_entered.recv_timeout(LONG).unwrap(), cold);
         assert_eq!(peer_entered.recv_timeout(LONG).unwrap(), cold);
 
-        // Leader succeeds and stashes; Peer fails. `ColdCoordinator` must broadcast
+        // Leader succeeds and stashes; Peer fails. `LazyCaptureCoordinator` must broadcast
         // `InstallCold { install: false }` so Leader discards its stash and neither host retries.
         leader_release.send(Ok(())).unwrap();
         peer_release
@@ -3266,7 +3266,7 @@ fn single_node_multi_rank_tp_stages_cold_install_prevents_held_split_and_discard
                 "single-node TP must not install rank-0 ahead of rank-1: {mid:?}"
             );
 
-            // Once Rank 1 finishes, `ColdCoordinator` installs atomically on both ranks.
+            // Once Rank 1 finishes, `LazyCaptureCoordinator` installs atomically on both ranks.
             r1_release.send(Ok(())).unwrap();
             route.wait_cold_settled();
             output_of(&route.submit(batch(3, "decode", 6)).unwrap());
@@ -3422,7 +3422,7 @@ fn multi_node_cold_ready_succeeds_when_peer_already_installed_bucket() {
         let cold = Bucket::decode(8, true);
 
         // Batch 1 triggers cold capture ONLY on Leader (Peer already installed `decode/8`).
-        // `ColdCoordinator` sends `ColdReady` to Peer, which must resolve immediately via `is_ready`
+        // `LazyCaptureCoordinator` sends `ColdReady` to Peer, which must resolve immediately via `is_ready`
         // without hanging, then install on Leader cleanly.
         output_of(&route.submit(batch(1, "decode", 6)).unwrap());
         assert_eq!(leader_entered.recv_timeout(LONG).unwrap(), cold);
@@ -3530,7 +3530,7 @@ fn remote_only_multi_node_route_stages_and_installs_cold_graphs_atomically() {
              {mid:?}"
         );
 
-        // Release peer-b and wait for `ColdCoordinator` to install atomically on both peers.
+        // Release peer-b and wait for `LazyCaptureCoordinator` to install atomically on both peers.
         b_release.send(Ok(())).unwrap();
         route.wait_cold_settled();
         output_of(&route.submit(batch(3, "decode", 6)).unwrap());
@@ -4285,7 +4285,7 @@ fn cross_host_stage_cold_drop_aborts_activation_preventing_graph_eager_split() {
         peer_release.send(Ok(())).unwrap();
 
         // 4. Unpark Peer: Peer advances its Graphs to gen 2, rejects `StageCold(gen 1)` with
-        //    `ColdInstallAck::Dropped`, and `ColdCoordinator` MUST broadcast `Discard` to Leader
+        //    `ColdInstallAck::Dropped`, and `LazyCaptureCoordinator` MUST broadcast `Discard` to Leader
         //    rather than activating Leader asymmetrically!
         unpark_peer_tx.send(()).unwrap();
         route.wait_cold_settled();
@@ -4400,7 +4400,7 @@ fn threadless_cold_coordinator_does_not_block_sibling_groups_and_releases_group_
         b0_release.send(Ok(())).unwrap();
         b1_release.send(Ok(())).unwrap();
 
-        // Wait deterministically on `ColdCoordinator`'s condvar for Group B alone while Group A
+        // Wait deterministically on `LazyCaptureCoordinator`'s condvar for Group B alone while Group A
         // Rank 1 stays parked indefinitely.
         route.wait_cold_settled_for(group_b);
         let cold_b = cold.clone();
@@ -4432,7 +4432,7 @@ fn threadless_cold_coordinator_does_not_block_sibling_groups_and_releases_group_
             "Group B must replay activated cold graph while Group A is still parked: {recorded:?}"
         );
 
-        // Drop `Route` WHILE Group A Rank 1 is STILL parked: `ColdCoordinator` holds only `Weak<Group>`
+        // Drop `Route` WHILE Group A Rank 1 is STILL parked: `LazyCaptureCoordinator` holds only `Weak<Group>`
         // so every worker `Arc` refcount must drop back to 1 immediately with zero teardown retention.
         drop(route);
         assert_eq!(

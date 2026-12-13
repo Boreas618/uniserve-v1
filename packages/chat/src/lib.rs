@@ -32,7 +32,7 @@ use std::marker::PhantomData;
 
 use hlse::checkpoint::Checkpoint;
 use hlse::processor::{
-    ChatOptions, Completion, Input, Messages, Piece, Processor, Prompt, ReasoningParser,
+    ChatOptions, Completion, Input, Messages, Processor, Prompt, PromptItem, ReasoningParser,
     RenderError,
 };
 use serde::Deserialize;
@@ -253,7 +253,7 @@ impl Chat {
         })
     }
 
-    /// Lowers `messages` into the model's prompt: the template's text, one [`Piece::Markup`] with
+    /// Lowers `messages` into the model's prompt: the template's text, one [`PromptItem::Markup`] with
     /// the model's image placeholder where each image stands, an [`Input`] for each image, and
     /// whether the prompt opens the model's reasoning.
     ///
@@ -295,7 +295,7 @@ impl Chat {
 
         Ok(Prompt {
             reasoning: self.opens_reasoning(&text),
-            pieces: vec![Piece::Markup(text)],
+            pieces: vec![PromptItem::Markup(text)],
             inputs,
         })
     }

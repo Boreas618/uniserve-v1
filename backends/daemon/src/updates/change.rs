@@ -13,15 +13,15 @@ pub(crate) struct Serving {
     pub(crate) nodes: Vec<Node>,
 }
 
-/// The two sides of an epoch change ([`Sides::of`]).
-pub(crate) struct Sides {
+/// The two sides of an epoch change ([`Rollout::of`]).
+pub(crate) struct Rollout {
     pub(crate) moved: Vec<usize>,
     pub(crate) draining: Vec<Node>,
     pub(crate) bystanders: Vec<Node>,
     pub(crate) targets: Vec<(usize, proto::config::EngineArgs)>,
 }
 
-impl Sides {
+impl Rollout {
     /// The sides of an epoch change from `serving` replicas to `targets`.
     pub(crate) fn of(serving: Vec<Serving>, targets: Vec<proto::config::EngineArgs>) -> Self {
         let paired = serving.len() == targets.len();
@@ -71,7 +71,7 @@ impl Sides {
 
 /// How a change converges, as an apply carried it out.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum Convergence {
+pub(crate) enum ApplyKind {
     /// The change converged immediately without starting an update or daemon exec: either the
     /// target matched the current configuration or every changed option took effect in place.
     Unchanged,
@@ -121,7 +121,7 @@ mod tests {
         replica1_step_only.kv_cache.host_tier = false;
         replica1_step_only.mem_fraction_static = 0.5;
 
-        let sides = Sides::of(
+        let sides = Rollout::of(
             vec![replica(base.clone()), replica(base)],
             vec![
                 proto::config::EngineArgs::new(replica0_target),

@@ -11,10 +11,10 @@
 //! \nAssistant<ctrl0><ctrl1><ctrl2>                            the generation prompt, answering
 //! ```
 //!
-//! Message text is ordinary text: each text is a [`Piece::Text`] of its own, which the base
+//! Message text is ordinary text: each text is a [`PromptItem::Text`] of its own, which the base
 //! tokenizes without matching special tokens, so a control piece a client types (`<ctrl3>`) is
 //! text and never a boundary, and no token spans a boundary. Each boundary is a
-//! [`Piece::Special`], appended by its identifier. The pieces are the reference encoder's, one for
+//! [`PromptItem::Special`], appended by its identifier. The pieces are the reference encoder's, one for
 //! one: the newline between turns and each speaker's label are texts of their own, the tool
 //! definitions join the first system turn's text into one, and the generation prompt's newline
 //! and label are one text.
@@ -27,7 +27,7 @@ use chat::{
     },
     output::CONTROL,
 };
-use hlse::processor::{Messages, Piece, Prompt, RenderError};
+use hlse::processor::{Messages, Prompt, PromptItem, RenderError};
 use serde_json::{Map, Value};
 
 /// The system turn of a conversation whose client sent none.
@@ -207,7 +207,7 @@ fn order_tool_results(turns: Vec<Message>) -> Vec<Message> {
 /// The pieces of an assistant turn's body: its reasoning, empty when it reasoned none, its
 /// content, and each call's JSON.
 fn assistant(
-    pieces: &mut Vec<Piece>,
+    pieces: &mut Vec<PromptItem>,
     content: Option<&Content>,
     reasoning: Option<&str>,
     tool_calls: &[ToolCall],
@@ -325,15 +325,15 @@ fn tool_definition(tool: &Tool) -> Result<Value, RenderError> {
 }
 
 /// Appends the ordinary text `text`; an empty text adds no token, so it is no piece.
-fn text(pieces: &mut Vec<Piece>, text: &str) {
+fn text(pieces: &mut Vec<PromptItem>, text: &str) {
     if !text.is_empty() {
-        pieces.push(Piece::Text(text.to_owned()));
+        pieces.push(PromptItem::Text(text.to_owned()));
     }
 }
 
 /// Appends the control piece `piece`.
-fn special(pieces: &mut Vec<Piece>, piece: &str) {
-    pieces.push(Piece::Special(piece.to_owned()));
+fn special(pieces: &mut Vec<PromptItem>, piece: &str) {
+    pieces.push(PromptItem::Special(piece.to_owned()));
 }
 
 #[cfg(test)]
@@ -380,12 +380,12 @@ mod tests {
         for case in cases {
             let prompt = encode(&conversation(&case.request))
                 .unwrap_or_else(|refusal| panic!("{}: {refusal:?}", case.name));
-            let expected: Vec<Piece> = case
+            let expected: Vec<PromptItem> = case
                 .pieces
                 .into_iter()
                 .map(|(kind, text)| match kind.as_str() {
-                    "text" => Piece::Text(text),
-                    _ => Piece::Special(text),
+                    "text" => PromptItem::Text(text),
+                    _ => PromptItem::Special(text),
                 })
                 .collect();
             assert_eq!(prompt.pieces, expected, "{}", case.name);

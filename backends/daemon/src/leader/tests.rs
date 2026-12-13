@@ -700,8 +700,8 @@ async fn multi_host_peer_loss_wakes_replica_watch_and_terminates_both_hosts() {
 }
 
 /// Once `Replica::shutdown()` closes `hold` permanently, racing `relaunch_lost()` or
-/// `set_target(GateTarget::Holding)` calls can never revert `GateTarget::Closed` back to
-/// `GateTarget::Holding`, and blocked submission waiters wake immediately with `Unavailable`.
+/// `set_target(GateTarget::Waiting)` calls can never revert `GateTarget::Closed` back to
+/// `GateTarget::Waiting`, and blocked submission waiters wake immediately with `Unavailable`.
 #[tokio::test(flavor = "multi_thread")]
 async fn shutdown_hold_closure_is_monotonically_irreversible_against_relaunch_lost() {
     use crate::engine::client::EngineClient;
@@ -732,7 +732,7 @@ async fn shutdown_hold_closure_is_monotonically_irreversible_against_relaunch_lo
 
     // Racing `relaunch_lost()` and direct `set_target(Holding)` must be strict no-ops.
     replica.relaunch_lost();
-    replica.hold.set_target(GateTarget::Holding);
+    replica.hold.set_target(GateTarget::Waiting);
     tokio::task::yield_now().await;
 
     assert!(

@@ -15,7 +15,7 @@ use testkit::process::Refusals;
 use crate::epoch::{Epoch, EpochId, Epochs};
 use crate::supervision::processes::Processes;
 use crate::test_support::{Engines, Seen};
-use crate::updates::change::{Serving, Sides};
+use crate::updates::change::{Rollout, Serving};
 use crate::updates::observe::Observer;
 use crate::updates::observe::{Trial, TrialBaseline};
 use crate::updates::update::{self, ActivePayload};
@@ -316,7 +316,7 @@ impl Deployment {
     }
 
     /// An epoch update numbered `number` from the `serving` replicas to the `targets`, over the
-    /// sides the update's entry gives the change ([`Sides::of`]), whose drains are complete when
+    /// sides the update's entry gives the change ([`Rollout::of`]), whose drains are complete when
     /// `complete` (the target's model files process requests otherwise).
     fn change(
         &self,
@@ -325,7 +325,7 @@ impl Deployment {
         targets: Vec<proto::config::EngineArgs>,
         complete: bool,
     ) -> (UpdateConfig, ActivePayload) {
-        let sides = Sides::of(serving, targets);
+        let sides = Rollout::of(serving, targets);
         let mut switch = self.switch(Vec::new());
         switch.complete = complete;
         switch.launches = sides
