@@ -596,14 +596,14 @@ fn a_host_copy_of_an_e4m3_block_holds_its_pages_and_scales() {
     };
 
     let pages_only = cache
-        .copy(&[(block, unit(10, 32768))], None)
+        .copy(&[(block, unit(10, 32768))], None, None)
         .expect_err("a unit of the block's bytes alone holds no scale");
     assert!(
         matches!(pages_only, crate::error::Error::Invalid(_)),
         "a host unit without the block's scales is refused, got {pages_only:?}"
     );
     let loaded = cache
-        .copy(&[(unit(10, 32768 + 256), block)], None)
+        .copy(&[(unit(10, 32768 + 256), block)], None, None)
         .expect_err("the arena maps no host tier");
     assert!(
         matches!(loaded, crate::error::Error::State(_)),
@@ -616,7 +616,7 @@ fn a_host_copy_of_an_e4m3_block_holds_its_pages_and_scales() {
         bytes: 512,
     };
     let unscaled = cache
-        .copy(&[(state, unit(12, 512))], None)
+        .copy(&[(state, unit(12, 512))], None, None)
         .expect_err("the arena maps no host tier");
     assert!(
         matches!(unscaled, crate::error::Error::State(_)),

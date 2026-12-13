@@ -856,25 +856,16 @@ impl Runner for MediaRunner {
 
     fn copy(&mut self, copies: &[crate::storage::pool::BlockCopy]) -> crate::runner::CopyWork {
         let mut copied = Event::empty();
-        let issued = (|| -> Result<()> {
-            if let Some(copy) = copies.iter().find(|copy| copy.encodings.is_some()) {
-                return Err(Error::Unsupported(format!(
-                    "the copies of request {} read a block of another encoding, which the arena \
-                     does not convert",
-                    copy.request.0
-                )));
-            }
-            let pages: Vec<(storage::runtime::Page, storage::runtime::Page)> = copies
-                .iter()
-                .flat_map(|copy| copy.pages.iter().copied())
-                .collect();
-            for issued in lock(&self.cache).copy(&pages, self.stream.as_ref())? {
-                copied.join(issued);
-            }
-            Ok(())
-        })();
+        let mut deferred = Vec::new();
+        let issued = KvStorage::plan_block_copies(
+            &self.cache,
+            copies,
+            self.stream.as_ref(),
+            &mut copied,
+            &mut deferred,
+        );
         let mut pending = Event::pending(issued, Vec::new(), Vec::new());
         pending.join(copied);
-        crate::runner::CopyWork::immediate(pending)
+        crate::runner::CopyWork { pending, deferred }
     }
 }
