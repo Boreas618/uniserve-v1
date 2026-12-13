@@ -33,10 +33,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::vmm::{HandleType, OwnedAllocationHandle, ShareableHandle};
 use crate::context::DeviceState;
 use crate::driver::{in_context, reserve_addresses};
+use crate::memory::lease::RegionLeaseGuard;
 use crate::regions::{Region, RegionAccess};
 use crate::sys::cuda as sys;
 use crate::{
-    DeviceId, Drained, Error, PinnedBuffer, PrimaryContext, Quiet, Result, Stream, reclaim,
+    DeviceId, Drained, Error, Lender, PinnedBuffer, PrimaryContext, Quiet, Result, Stream, reclaim,
 };
 
 pub(super) const POOLS: usize = 3;
@@ -126,6 +127,7 @@ pub(crate) struct Block {
     bytes: usize,
     handle_type: HandleType,
     context: PrimaryContext,
+    leases: Arc<RegionLeaseGuard>,
 }
 
 impl Block {
@@ -134,13 +136,19 @@ impl Block {
         bytes: usize,
         handle_type: HandleType,
         context: PrimaryContext,
+        leases: Arc<RegionLeaseGuard>,
     ) -> Self {
         Self {
             handle: AtomicU64::new(raw),
             bytes,
             handle_type,
             context,
+            leases,
         }
+    }
+
+    pub(crate) fn bind_lender<T: std::any::Any + Send + Sync>(&self, backing: T) -> Result<Lender> {
+        self.leases.bind_lender(backing)
     }
 
     /// The handle of the storage mapped here now; 0 while the pool released it.
@@ -492,7 +500,7 @@ impl VirtualPool {
             Ok(mapped) => mapped.commit(),
             Err(error) => {
                 // Nothing was mapped there and nothing leased it: the region goes at once.
-                let _ = region.release_owned();
+                let _ = region.retire_and_unmap();
                 return Err(error);
             }
         };
@@ -502,6 +510,7 @@ impl VirtualPool {
             bytes,
             self.handle_type,
             self.context.clone(),
+            region.lease_guard(),
         ));
         self.chunks.push(Chunk {
             offset,
@@ -572,7 +581,7 @@ impl VirtualPool {
                     Ok(mapped) => Ok((region, mapped.commit())),
                     Err(error) => {
                         // Nothing was mapped there and nothing leased it.
-                        let _ = region.release_owned();
+                        let _ = region.retire_and_unmap();
                         Err(error)
                     }
                 }
@@ -581,7 +590,7 @@ impl VirtualPool {
                 Ok(mapped) => mapped,
                 Err(error) => {
                     // The parts mapped before were never exposed to any caller, so no lease can
-                    // exist; release each unexposed chunk directly via `Region::release_owned`.
+                    // exist; release each unexposed chunk via `Region::retire_and_unmap`.
                     for (address, _) in given {
                         let _ = self.release_unexposed(address);
                     }
@@ -594,6 +603,7 @@ impl VirtualPool {
                 bytes,
                 self.handle_type,
                 self.context.clone(),
+                region.lease_guard(),
             ));
             self.chunks.push(Chunk {
                 offset,
@@ -653,7 +663,7 @@ impl VirtualPool {
     /// Releases a newly mapped chunk inside [`Self::allocate_parts`] rollback before any address
     /// or block handle has ever left the pool.
     fn release_unexposed(&mut self, address: u64) -> Result<()> {
-        self.release_with(address, Region::release_owned)
+        self.release_with(address, Region::retire_and_unmap)
     }
 
     fn release_with(
@@ -948,11 +958,13 @@ impl VirtualPool {
                 }
                 None => {
                     let handle = mapped_chunk.commit();
+                    let leases = self.chunks[index].region.lease_guard();
                     self.chunks[index].block = Some(Arc::new(Block::new(
                         handle,
                         bytes,
                         self.handle_type,
                         self.context.clone(),
+                        leases,
                     )));
                 }
             }
@@ -1185,7 +1197,7 @@ impl Drop for VirtualPool {
         let mut kept = 0;
         for chunk in std::mem::take(&mut self.chunks) {
             let block = crate::trace::Range::Address(address + chunk.offset);
-            if let Err((region, _)) = chunk.region.release_owned() {
+            if let Err((region, _)) = chunk.region.retire_and_unmap() {
                 region.leak();
                 kept += 1;
                 continue;

@@ -154,6 +154,7 @@ mod tests {
         shared::<runtime::SlabLease>();
         shared::<runtime::CopyEngine>();
         shared::<runtime::CudaRuntime>();
+        shared::<runtime::HostRuntime>();
         shared::<runtime::MockRuntime>();
         movable::<nccl::Communicator>();
         movable::<runtime::CopyTicket>();

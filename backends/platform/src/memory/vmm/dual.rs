@@ -712,7 +712,7 @@ impl<P> DualSlotTable<P> {
                     Err(error) => {
                         for seg in segments {
                             if let Some(region) = seg.kernel_region {
-                                let _ = region.release_owned();
+                                let _ = region.retire_and_unmap();
                             }
                         }
                         return Err(error);
@@ -1514,7 +1514,7 @@ impl<P> DualSlotTable<P> {
             if outcome.needs_rw[pos] && outcome.rw_unmapped[pos] {
                 seg.rw_mapped = false;
                 if let Some(region) = seg.rw_region.take()
-                    && let Err((region, error)) = region.release_owned()
+                    && let Err((region, error)) = region.retire_and_unmap()
                 {
                     region.leak();
                     result = result.and(Err(error));
@@ -1528,7 +1528,7 @@ impl<P> DualSlotTable<P> {
             if outcome.needs_kernel[pos] && outcome.kernel_unmapped[pos] {
                 seg.kernel_mapped = false;
                 if let Some(region) = seg.kernel_region.take()
-                    && let Err((region, error)) = region.release_owned()
+                    && let Err((region, error)) = region.retire_and_unmap()
                 {
                     region.leak();
                     result = result.and(Err(error));
@@ -1586,7 +1586,7 @@ impl<P> DualSlotTable<P> {
         for seg in &mut self.segments {
             if seg.kind == SegmentKind::Guard {
                 if let Some(region) = seg.kernel_region.take()
-                    && let Err((region, _)) = region.release_owned()
+                    && let Err((region, _)) = region.retire_and_unmap()
                 {
                     region.leak();
                     plan.kernel_leaked = true;
@@ -1603,7 +1603,7 @@ impl<P> DualSlotTable<P> {
             let mut seg_rw_refused = false;
             if seg.rw_mapped {
                 if let Some(region) = seg.rw_region.take()
-                    && let Err((region, _)) = region.release_owned()
+                    && let Err((region, _)) = region.retire_and_unmap()
                 {
                     region.leak();
                     seg_rw_refused = true;
@@ -1621,7 +1621,7 @@ impl<P> DualSlotTable<P> {
             let mut seg_kernel_refused = false;
             if seg.kernel_mapped {
                 if let Some(region) = seg.kernel_region.take()
-                    && let Err((region, _)) = region.release_owned()
+                    && let Err((region, _)) = region.retire_and_unmap()
                 {
                     region.leak();
                     seg_kernel_refused = true;
@@ -2450,7 +2450,7 @@ fn map_targets_in_context<P>(
                 match Region::map(device, rw_addr, bytes, RegionAccess::ReadWrite) {
                     Ok(region) => Some(region),
                     Err(error) => {
-                        let _ = kernel_region.release_owned();
+                        let _ = kernel_region.retire_and_unmap();
                         map_error = Some((error, order, entry));
                         break;
                     }
@@ -2461,9 +2461,9 @@ fn map_targets_in_context<P>(
 
         if let Err(error) = map_contiguous_spans(driver, kernel_addr, &spans) {
             if let Some(region) = rw_region {
-                let _ = region.release_owned();
+                let _ = region.retire_and_unmap();
             }
-            let _ = kernel_region.release_owned();
+            let _ = kernel_region.retire_and_unmap();
             map_error = Some((error, order, entry));
             break;
         }
@@ -2476,9 +2476,9 @@ fn map_targets_in_context<P>(
                 let _ = unsafe { driver.mem_unmap(kernel_addr, bytes) };
             }
             if let Some(region) = rw_region {
-                let _ = region.release_owned();
+                let _ = region.retire_and_unmap();
             }
-            let _ = kernel_region.release_owned();
+            let _ = kernel_region.retire_and_unmap();
             map_error = Some((error, order, entry));
             break;
         }
@@ -2516,9 +2516,9 @@ fn map_targets_in_context<P>(
                 let _ = unsafe { driver.mem_unmap(item.kernel_addr, item.bytes) };
             }
             if let Some(region) = item.rw_region {
-                let _ = region.release_owned();
+                let _ = region.retire_and_unmap();
             }
-            let _ = item.kernel_region.release_owned();
+            let _ = item.kernel_region.retire_and_unmap();
             restored[item.order] = Some(PendingMap {
                 index: item.index,
                 bytes: item.bytes,
@@ -3035,7 +3035,7 @@ impl<P> DualMovePlan<P> {
                 && rw_unmapped[pos]
             {
                 if let Some(region) = src.rw_region.take()
-                    && let Err((region, error)) = region.release_owned()
+                    && let Err((region, error)) = region.retire_and_unmap()
                 {
                     region.leak();
                     unmap_result = unmap_result.and(Err(error));
@@ -3046,7 +3046,7 @@ impl<P> DualMovePlan<P> {
             if kernel_unmapped[pos] {
                 let kernel_addr = self.kernel_address + src.target.kernel_offset as u64;
                 if let Some(region) = src.kernel_region.take()
-                    && let Err((region, error)) = region.release_owned()
+                    && let Err((region, error)) = region.retire_and_unmap()
                 {
                     region.leak();
                     unmap_result = unmap_result.and(Err(error));
@@ -4004,9 +4004,9 @@ mod tests {
         let mut s0 = iter.next().unwrap();
         let s1 = iter.next().unwrap();
         let mut s2 = iter.next().unwrap();
-        s0.rw_region.take().unwrap().release_owned().unwrap();
-        s0.kernel_region.take().unwrap().release_owned().unwrap();
-        s2.rw_region.take().unwrap().release_owned().unwrap();
+        s0.rw_region.take().unwrap().retire_and_unmap().unwrap();
+        s0.kernel_region.take().unwrap().retire_and_unmap().unwrap();
+        s2.rw_region.take().unwrap().retire_and_unmap().unwrap();
         let unmap_fail = table.commit_move_range(DualMoveOutcome {
             kind: DualMoveOutcomeKind::UnmapFailed {
                 cleared_src: vec![s0.target.index],
@@ -4041,8 +4041,12 @@ mod tests {
         let mut items = Vec::new();
         let mut payloads = Vec::new();
         for mut src in plan.sources {
-            src.rw_region.take().unwrap().release_owned().unwrap();
-            src.kernel_region.take().unwrap().release_owned().unwrap();
+            src.rw_region.take().unwrap().retire_and_unmap().unwrap();
+            src.kernel_region
+                .take()
+                .unwrap()
+                .retire_and_unmap()
+                .unwrap();
             if let Some(p) = src.payload {
                 payloads.push(p);
             }
@@ -4438,7 +4442,7 @@ mod tests {
             .rw_region
             .take()
             .unwrap()
-            .release_owned()
+            .retire_and_unmap()
             .unwrap();
         table_rw.segments[0].rw_region = Some(Region::unknown_for_test(DeviceId(1)));
         let mut mock_rw = MockRangeTarget::new("rw_unmap", Arc::clone(&events_rw));
@@ -4476,7 +4480,7 @@ mod tests {
             .kernel_region
             .take()
             .unwrap()
-            .release_owned()
+            .retire_and_unmap()
             .unwrap();
         table_k.segments[0].kernel_region = Some(Region::unknown_for_test(DeviceId(2)));
         let mut mock_rw = MockRangeTarget::new("rw_unmap", Arc::clone(&events_k));

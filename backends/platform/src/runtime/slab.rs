@@ -1,8 +1,8 @@
 //! Resident coarse-grained physical slab pool and per-epoch byte accounting.
 //!
 //! A resident engine process allocates physical VMM slabs once (sized from explicit configuration
-//! or derived from the device's VMM allocation granularity and capacity against the POSIX
-//! `FD_SETSIZE` handle bound via [`align_slab_bytes`], plus exact-size segment buckets) and
+//! or derived from the device's VMM allocation granularity and capacity against the process's
+//! `RLIMIT_NOFILE` descriptor bound via [`align_slab_bytes`], plus exact-size segment buckets) and
 //! recycles them across epochs via [`SlabPool`]:
 //!
 //! - Cross-layout epochs acquire physical slabs from the free list and remap them into their own
@@ -20,14 +20,35 @@ use crate::{DeviceId, Error, Result, lock};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct EpochId(pub u64);
 
+/// Queries the current process's soft file-descriptor limit (`getrlimit(RLIMIT_NOFILE)`).
+pub(super) fn process_fd_limit() -> Result<u128> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid mutable `libc::rlimit` passed to `getrlimit(2)`.
+    let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) };
+    if rc != 0 {
+        return Err(Error::invalid(format!(
+            "getrlimit(RLIMIT_NOFILE) failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let soft = u128::from(limit.rlim_cur);
+    if soft == 0 {
+        return Err(Error::invalid("process RLIMIT_NOFILE soft limit is zero"));
+    }
+    Ok(soft)
+}
+
 /// Resolves the physical slab size from the device's VMM `granularity`, total physical capacity
 /// `total_device_bytes`, and an optional explicit `configured` override:
 /// - When `configured` is `Some(bytes)`, validates that `bytes` is a positive multiple of
 ///   `granularity` and returns it verbatim.
 /// - When `configured` is `None`, derives the smallest power-of-two multiple of `granularity`
-///   (at least `granularity`) such that covering `total_device_bytes` stays within the POSIX
-///   standard per-process descriptor bound [`libc::FD_SETSIZE`] (`1024`), because each exported
-///   VMM physical segment (`cuMemExportToShareableHandle` / `SCM_RIGHTS`) holds one POSIX FD.
+///   (at least `granularity`) such that covering `total_device_bytes` stays within the process's
+///   soft file-descriptor limit (`getrlimit(RLIMIT_NOFILE)`), because each exported VMM physical
+///   segment (`cuMemExportToShareableHandle` / `SCM_RIGHTS`) holds one POSIX FD.
 ///
 /// Uses checked `u128` arithmetic throughout so extreme capacities or granularities never
 /// overflow or wrap silently.
@@ -35,7 +56,8 @@ pub struct EpochId(pub u64);
 /// # Errors
 ///
 /// Returns [`Error::InvalidArgument`] when `granularity == 0`, when `configured` is zero or not a
-/// multiple of `granularity`, or when the derived slab size overflows `usize`.
+/// multiple of `granularity`, when `RLIMIT_NOFILE` cannot be queried or is zero, or when the
+/// derived slab size overflows `usize`.
 pub fn align_slab_bytes(
     granularity: usize,
     total_device_bytes: u64,
@@ -53,14 +75,25 @@ pub fn align_slab_bytes(
              VMM granularity"
         )));
     }
-    let fd_bound = u128::try_from(libc::FD_SETSIZE)
-        .ok()
-        .filter(|&bound| bound > 0)
-        .ok_or_else(|| Error::invalid("invalid POSIX FD_SETSIZE bound"))?;
+    let fd_bound = process_fd_limit()?;
+    align_slab_bytes_for_fd_bound(granularity, total_device_bytes, fd_bound)
+}
+
+pub(super) fn align_slab_bytes_for_fd_bound(
+    granularity: usize,
+    total_device_bytes: u64,
+    fd_bound: u128,
+) -> Result<usize> {
+    if granularity == 0 {
+        return Err(Error::invalid("slab VMM granularity must be positive"));
+    }
+    if fd_bound == 0 {
+        return Err(Error::invalid(
+            "slab file-descriptor bound must be positive",
+        ));
+    }
     let gran = granularity as u128;
-    let gran_capacity = gran
-        .checked_mul(fd_bound)
-        .ok_or_else(|| Error::invalid("slab granularity overflows FD capacity"))?;
+    let gran_capacity = gran.saturating_mul(fd_bound);
     let min_multiple = u128::from(total_device_bytes)
         .div_ceil(gran_capacity)
         .max(1);

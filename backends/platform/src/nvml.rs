@@ -29,9 +29,6 @@ use libloading::Library;
 use crate::sys::nvml as sys;
 use crate::{DeviceId, DeviceUuid, Error, Result, lock};
 
-/// Maximum `NVML_ERROR_INSUFFICIENT_SIZE` resize retries for growing process/sample lists.
-const MAX_RESIZE_ATTEMPTS: usize = 4;
-
 const LIBNVML: &str = "libnvidia-ml.so.1";
 
 /// What a refused NVML is told to install: NVML ships with the driver.
@@ -452,26 +449,35 @@ impl Nvml {
     fn processes(&self, query: ProcessQuery, handle: NvmlDevice) -> Result<Vec<ProcessInfo>> {
         let call = "nvmlDevice*RunningProcesses_v3";
         let mut processes = Vec::new();
-        for attempt in 0..MAX_RESIZE_ATTEMPTS {
+        loop {
             // The process list can grow between the size query and the read;
-            // NVML then reports INSUFFICIENT_SIZE with the new count.
-            let mut count = processes.len() as u32;
+            // NVML then reports INSUFFICIENT_SIZE with the new required count.
+            let prev_len = processes.len();
+            let mut count = u32::try_from(prev_len).map_err(|_| Error::Nvml {
+                call,
+                code: sys::NVML_ERROR_INSUFFICIENT_SIZE as i32,
+                message: "process list exceeded u32 capacity",
+            })?;
             // SAFETY: the buffer holds `count` entries; NVML writes at most
             // that many and stores the number written (or needed) in count.
             let status = unsafe { query(handle, &mut count, processes.as_mut_ptr()) };
-            if status == sys::NVML_ERROR_INSUFFICIENT_SIZE && attempt + 1 < MAX_RESIZE_ATTEMPTS {
-                processes.resize(count as usize + 4, ProcessInfo::default());
+            if status == sys::NVML_ERROR_INSUFFICIENT_SIZE {
+                let needed = count as usize;
+                // Require strict growth against the previous capacity so a non-converging driver
+                // report terminates immediately instead of looping.
+                let next_len = needed
+                    .saturating_add(needed / 4)
+                    .max(needed.saturating_add(1));
+                if needed == 0 || next_len <= prev_len {
+                    self.api.check(status, call)?;
+                }
+                processes.resize(next_len, ProcessInfo::default());
                 continue;
             }
             self.api.check(status, call)?;
             processes.truncate(count as usize);
             return Ok(processes);
         }
-        Err(Error::Nvml {
-            call,
-            code: sys::NVML_ERROR_INSUFFICIENT_SIZE as i32,
-            message: "process list kept growing past retry limit",
-        })
     }
 
     /// Total, reserved, free and used storage of `device`.
@@ -647,8 +653,13 @@ impl Nvml {
         }
         self.api.check(status, call)?;
         let mut samples = vec![sys::nvmlSample_t::default(); count as usize];
-        for attempt in 0..MAX_RESIZE_ATTEMPTS {
-            count = samples.len() as u32;
+        loop {
+            let prev_len = samples.len();
+            count = u32::try_from(prev_len).map_err(|_| Error::Nvml {
+                call,
+                code: sys::NVML_ERROR_INSUFFICIENT_SIZE as i32,
+                message: "utilization sample list exceeded u32 capacity",
+            })?;
             // SAFETY: the buffer holds `count` samples; NVML writes at most that many and stores
             // the number written (or needed) in `count`.
             let status = unsafe {
@@ -664,8 +675,15 @@ impl Nvml {
             if status == sys::NVML_ERROR_NOT_FOUND {
                 return Ok(Vec::new());
             }
-            if status == sys::NVML_ERROR_INSUFFICIENT_SIZE && attempt + 1 < MAX_RESIZE_ATTEMPTS {
-                samples.resize(count as usize + 4, sys::nvmlSample_t::default());
+            if status == sys::NVML_ERROR_INSUFFICIENT_SIZE {
+                let needed = count as usize;
+                let next_len = needed
+                    .saturating_add(needed / 4)
+                    .max(needed.saturating_add(1));
+                if needed == 0 || next_len <= prev_len {
+                    self.api.check(status, call)?;
+                }
+                samples.resize(next_len, sys::nvmlSample_t::default());
                 continue;
             }
             self.api.check(status, call)?;
@@ -848,12 +866,12 @@ mod tests {
     /// writes the file; a file without the line states none.
     #[test]
     fn the_driver_information_states_the_gpus_uuid() {
-        let information = "Model: \t\t NVIDIA GB200\nIRQ:   \t\t 1100\n\
+        let information = "Model: \t\t NVIDIA Test GPU\nIRQ:   \t\t 1100\n\
             GPU UUID: \t GPU-4cebf65e-0ce2-15af-e26a-a8ff4c9d205d\n\
             Bus Location: \t 0008:01:00.0\nDevice Minor: \t 0\n";
         let uuid = stated_uuid(information).unwrap().unwrap();
         assert_eq!(uuid.to_string(), "GPU-4cebf65e-0ce2-15af-e26a-a8ff4c9d205d");
-        assert!(stated_uuid("Model: \t\t NVIDIA GB200\n").is_none());
+        assert!(stated_uuid("Model: \t\t NVIDIA Test GPU\n").is_none());
     }
 
     /// An NVML of a driver older than the bindings is refused by name with the
@@ -924,12 +942,12 @@ mod tests {
         std::fs::create_dir_all(&gpu0).unwrap();
         std::fs::write(
             gpu1.join("information"),
-            "Model: NVIDIA GB200\nGPU UUID: GPU-11111111-1111-1111-1111-111111111111\nDevice Minor: 1\n",
+            "Model: NVIDIA Test GPU\nGPU UUID: GPU-11111111-1111-1111-1111-111111111111\nDevice Minor: 1\n",
         )
         .unwrap();
         std::fs::write(
             gpu0.join("information"),
-            "Model: NVIDIA GB200\nGPU UUID: GPU-00000000-0000-0000-0000-000000000000\nDevice Minor: 0\n",
+            "Model: NVIDIA Test GPU\nGPU UUID: GPU-00000000-0000-0000-0000-000000000000\nDevice Minor: 0\n",
         )
         .unwrap();
 
@@ -966,14 +984,14 @@ mod tests {
         std::fs::create_dir_all(&fallen).unwrap();
         std::fs::write(
             healthy.join("information"),
-            "Model: NVIDIA GB200\nGPU UUID: GPU-00000000-0000-0000-0000-000000000000\nDevice Minor: 0\n",
+            "Model: NVIDIA Test GPU\nGPU UUID: GPU-00000000-0000-0000-0000-000000000000\nDevice Minor: 0\n",
         )
         .unwrap();
         // Linux NVIDIA driver replaces a fallen GPU's UUID with question marks on Xid 79 while
         // keeping its PCI directory and `Device Minor`.
         std::fs::write(
             fallen.join("information"),
-            "Model: NVIDIA GB200\nGPU UUID: GPU-????????-????-????-????-????????????\nDevice Minor: 1\n",
+            "Model: NVIDIA Test GPU\nGPU UUID: GPU-????????-????-????-????-????????????\nDevice Minor: 1\n",
         )
         .unwrap();
 
