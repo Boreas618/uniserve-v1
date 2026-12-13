@@ -1072,16 +1072,58 @@ impl Scheduler {
     }
 
     /// O(1)-fast-path count of named unheld shared blocks belonging to layout class `class` on
-    /// group `index`, excluding blocks held in-place by migrated continuations or protected as
-    /// resident prefixes of active host-tier loads.
+    /// group `index`, excluding blocks held in-place by migrated continuations, blocks currently
+    /// demoting to host, or blocks protected as resident prefixes of active host-tier loads.
     pub(super) fn unheld_named_for_class(&self, index: usize, class: u8) -> usize {
-        self.arenas
+        let catalogue_evictable = self.blocks.catalogue.evictable_len(class);
+        if catalogue_evictable == 0 {
+            return 0;
+        }
+        let sum: usize = self
+            .arenas
             .contexts
             .iter()
             .enumerate()
             .filter(|&(_, &c)| c == class)
             .map(|(ctx, _)| self.evictable_unheld_named_count(index, ctx))
-            .sum()
+            .sum();
+        if self.groups.len() <= 1 {
+            sum.min(catalogue_evictable)
+        } else {
+            sum
+        }
+    }
+
+    /// Marks `key` as an active eviction-triggered host demotion, updating O(1) per-group/class
+    /// counters and excluding the block from `Blocks::evictable` in O(log N).
+    pub(super) fn mark_eviction_demote(&mut self, key: Key) {
+        let owner = self.tier.storing.get(&key).and_then(|storing| {
+            let group = usize::try_from(storing.store.group()).ok()?;
+            let class = self
+                .blocks
+                .catalogue
+                .class_of(storing.store.block())
+                .unwrap_or(storing.bucket.class);
+            Some((group, class))
+        });
+        self.tier.eviction_demotes.insert(key, owner);
+        self.blocks.catalogue.set_demoting_by_key(&key, true);
+    }
+
+    /// Clears `key` from `tier.eviction_demotes`, updating O(1) counters and restoring the block
+    /// to `Blocks::evictable` if no demoting `storing` entry remains for it.
+    pub(super) fn clear_eviction_demote(&mut self, key: &Key) -> bool {
+        let removed = self.tier.eviction_demotes.remove(key);
+        if removed
+            && !self
+                .tier
+                .storing
+                .get(key)
+                .is_some_and(|storing| storing.store.demotes())
+        {
+            self.blocks.catalogue.set_demoting_by_key(key, false);
+        }
+        removed
     }
 
     /// The device arena places returned when one cached block of `class` on group `index` is
@@ -1113,26 +1155,17 @@ impl Scheduler {
         Some(key)
     }
 
-    /// Sums device places covered by in-flight eviction-triggered host demotions on group `index`,
-    /// resolving each block's class to its [`Places`] via `resolve`.
+    /// Sums device places covered by in-flight eviction-triggered host demotions on group `index`
+    /// in O(classes), resolving each class's unit count to its [`Places`] via `resolve`.
     fn sum_in_flight_eviction_demote_places(
         &self,
         index: usize,
         resolve: impl Fn(u8) -> Option<Places>,
     ) -> Places {
         let mut total = Places::default();
-        for key in &self.tier.eviction_demotes {
-            let Some(store) = self.tier.storing.get(key).map(|storing| &storing.store) else {
-                continue;
-            };
-            if usize::try_from(store.group()).ok() != Some(index) {
-                continue;
-            }
-            let Some(class) = self.blocks.catalogue.class_of(store.block()) else {
-                continue;
-            };
+        for (class, count) in self.tier.eviction_demotes.group_class_counts(index) {
             if let Some(places) = resolve(class) {
-                total.add_all(&places, 1);
+                total.add_all(&places, count as u64);
             }
         }
         total
@@ -1172,7 +1205,7 @@ impl Scheduler {
             };
         };
         if self.tier.storing.contains_key(&key) {
-            self.tier.eviction_demotes.insert(key);
+            self.mark_eviction_demote(key);
             return EvictOutcome::Demoting;
         }
         self.tier.offered.insert(key);
@@ -1181,7 +1214,7 @@ impl Scheduler {
         if granted > 0 {
             EvictOutcome::Evicted
         } else if self.tier.storing.contains_key(&key) {
-            self.tier.eviction_demotes.insert(key);
+            self.mark_eviction_demote(key);
             EvictOutcome::Demoting
         } else {
             EvictOutcome::Ignored
@@ -1213,7 +1246,7 @@ impl Scheduler {
         for (block, places) in blocks {
             if let Some(key) = self.can_demote_on_evict(block) {
                 if self.tier.storing.contains_key(&key) {
-                    self.tier.eviction_demotes.insert(key);
+                    self.mark_eviction_demote(key);
                     demoted += 1;
                 } else {
                     self.tier.offered.insert(key);
@@ -1237,7 +1270,7 @@ impl Scheduler {
         }
         for (block, key, places) in demote_offered {
             if self.tier.storing.contains_key(&key) {
-                self.tier.eviction_demotes.insert(key);
+                self.mark_eviction_demote(key);
                 demoted += 1;
             } else if self.blocks.catalogue.key_of(block).is_none()
                 && let (Some(group), Some(places)) = (reserve_group, places)

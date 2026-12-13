@@ -4374,3 +4374,81 @@ fn cancel_expand_after_host_load_shortage_resubmits_stalled_loads() {
         "CancelExpand must immediately re-submit stalled host Request::Load via load_room(), got: {retried:?}"
     );
 }
+
+/// Regression for the `#462` `scheduler-0` 100% CPU `evict_in` livelock: when thousands of
+/// published blocks are held by running requests and every remaining unheld block is already in
+/// flight for host-tier demotion, `Blocks::evictable` and `unheld_named_for_class` must both
+/// report zero in O(1), `EvictionDemotes` must report per-group/class demoting places in O(1),
+/// and `evict_in` must exit immediately without scanning or churning held/demoting blocks.
+#[test]
+fn evict_in_and_unheld_count_skip_held_and_demoting_blocks_in_o1() {
+    let (mut sched, mut pool, _, _) = make_hybrid_scheduler();
+    let _ = drain_requests(&mut pool);
+    let host_class = 0u8;
+    sched.tier.hosted.push(host_class);
+
+    // Populate 4_000 held published blocks and 64 unheld published blocks in `Contexts` +
+    // `Blocks::catalogue`.
+    let key_of = |n: u64| {
+        let mut bytes = [0u8; 32];
+        bytes[..8].copy_from_slice(&n.to_le_bytes());
+        Key(bytes)
+    };
+    let now = sched.clock.now();
+    let mut learned_blocks = Vec::with_capacity(4_064);
+    let mut held_ids = Vec::with_capacity(4_000);
+    let mut unheld_keys = Vec::with_capacity(64);
+    for n in 0u64..4_064 {
+        let k = key_of(n);
+        let id = sched.blocks.catalogue.identity_at(k, host_class, now);
+        learned_blocks.push((
+            id,
+            hlse_core::key::Key(k.0),
+            0usize,
+            hlse_core::contexts::KeyForm::Prefix,
+        ));
+        if n < 4_000 {
+            held_ids.push(id);
+        } else {
+            unheld_keys.push(k);
+        }
+    }
+    sched.take(hlse_core::serving::Catalogue::learned(
+        0,
+        learned_blocks,
+        Vec::new(),
+    ));
+    sched.perform();
+
+    // Mark the 4_000 blocks held in `Blocks::catalogue` (matching active running holders) and mark
+    // all 64 unheld blocks as in-flight eviction demotions.
+    for id in held_ids {
+        sched.blocks.catalogue.set_held(id, true);
+    }
+    assert_eq!(sched.blocks.catalogue.evictable_len(host_class), 64);
+
+    for &k in &unheld_keys {
+        sched.tier.eviction_demotes.insert(k, Some((0, host_class)));
+        sched.blocks.catalogue.set_demoting_by_key(&k, true);
+    }
+
+    assert_eq!(sched.blocks.catalogue.evictable_len(host_class), 0);
+    assert_eq!(sched.unheld_named_for_class(0, host_class), 0);
+    assert_eq!(sched.evictable_unheld_named_count(0, 0), 0);
+    assert!(sched.tier.eviction_demotes.has_group(0));
+    assert!(!sched.tier.eviction_demotes.has_group(1));
+
+    // `evict_in` must observe the in-flight demotion places in O(1) and offer zero new victims
+    // without scanning any of the 4_000 held or 64 demoting blocks.
+    let classes = sched.class_rooms(0);
+    let mut wanted = crate::scheduler::serving::Places::default();
+    wanted.add((0, PAGE, PAGE), 128);
+    let progress = sched.evict_in(0, &wanted, &classes);
+    assert_eq!(progress.offered, 0);
+    assert!(progress.in_flight_demoting);
+
+    // Clearing demoting on one unheld block restores exact O(1) evictable count.
+    assert!(sched.clear_eviction_demote(&unheld_keys[0]));
+    assert_eq!(sched.blocks.catalogue.evictable_len(host_class), 1);
+    assert_eq!(sched.unheld_named_for_class(0, host_class), 1);
+}

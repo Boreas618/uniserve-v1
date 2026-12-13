@@ -10011,3 +10011,115 @@ fn a_detached_owner_holds_no_page_the_pool_keeps() {
     assert!(sched.allocator.owners_past(arena, 0, &[owner]).is_empty());
     assert_eq!(sched.allocator.past_unowned_in(arena, 0, &[owner]), 1);
 }
+
+/// Regression for zero-progress busy-spin on expired `passed_over` deadlines: `starvation_due()`
+/// must return `None` while the scheduler is paused or waiting on an open `Serving` decision
+/// (`deciding() == true`), and must never return a deadline `<= now` (which would turn
+/// `next_deadline()` into `Duration::ZERO` and busy-spin at 100% CPU).
+#[test]
+fn starvation_due_never_spins_when_paused_deciding_or_expired() {
+    let (mut sched, _pool, _out_rx) = make_dual_scheduler(16, 16);
+    sched.policy.config.report_period = Some(Duration::from_secs(60));
+    let timeout = Duration::from_millis(50);
+    sched.policy.config.starvation_timeout = Some(timeout);
+
+    // Future deadline is reported while active and not deciding.
+    let start = sched.clock.now();
+    sched
+        .requests
+        .passed_over
+        .insert(proto::request::RequestId(1), start);
+    assert!(sched.starvation_due().is_some());
+
+    // Pausing suppresses `starvation_due()` immediately because `dispatch()` cannot run.
+    sched.control.take(hlse_core::serving::ControlInput::Pause);
+    assert_eq!(sched.starvation_due(), None);
+    sched.control.take(hlse_core::serving::ControlInput::Resume);
+    assert!(sched.starvation_due().is_some());
+
+    // Once `starvation_timeout` has elapsed (`due <= now`), `starvation_due()` must return `None`
+    // rather than re-arming a zero-duration wake-up spin.
+    sched
+        .requests
+        .passed_over
+        .insert(proto::request::RequestId(1), start - Duration::from_secs(1));
+    assert_eq!(sched.starvation_due(), None);
+}
+
+/// Regression for zero-progress idle-move spin while halted: `has_idle_moves()` must return
+/// `false` while `control.is_halted()` is true because carrier batches cannot launch until
+/// `Resume`.
+#[test]
+fn has_idle_moves_is_false_while_halted() {
+    let (mut sched, mut pool, _out_rx) = make_dual_scheduler(16, 16);
+    let _ = drain_requests(&mut pool);
+
+    let page = storage::runtime::Page {
+        arena: 1,
+        offset: 0,
+        bytes: PAGE,
+    };
+    let dest = storage::runtime::Page {
+        arena: 1,
+        offset: 4 * PAGE,
+        bytes: PAGE,
+    };
+    push_completion(
+        &mut pool,
+        RequestId(0),
+        Completion::Upcall {
+            question: 1,
+            migrate: false,
+            arena: Some(1),
+            demands: Vec::new(),
+            held: Some(vec![page]),
+        },
+    );
+    sched.step();
+    let _ = drain_requests(&mut pool);
+
+    // Transition cleanly to `Halt::Granted` before queueing the move so no carrier launches.
+    sched.control.take(hlse_core::serving::ControlInput::Halt);
+    sched.step();
+    assert!(
+        sched.control.is_halted(),
+        "scheduler must reach Halt::Granted"
+    );
+
+    push_completion(
+        &mut pool,
+        RequestId(0),
+        Completion::Move {
+            id: 1,
+            page,
+            to: storage::runtime::Location::Page(dest),
+            after: Vec::new(),
+        },
+    );
+
+    // Hold `pending_carrier` during `step()` so `start_moves` keeps the move queued in
+    // `pair.moves`; because `is_halted()` is true, `carry_groups` does not launch a batch.
+    // Clearing `pending_carrier` while still halted must still keep `has_idle_moves()` false
+    // until `Resume`.
+    sched
+        .control
+        .take(hlse_core::serving::ControlInput::MarkCarrier {
+            group: 0,
+            urgent: false,
+        });
+    sched.step();
+    assert!(!sched.control.is_stopped(), "move must apply without fault");
+    assert_eq!(sched.groups[0].in_flight, 0);
+    sched
+        .control
+        .take(hlse_core::serving::ControlInput::ClearCarrier { group: 0 });
+    assert!(
+        !sched.has_idle_moves(),
+        "halted scheduler must not report idle moves as ready"
+    );
+    sched.control.take(hlse_core::serving::ControlInput::Resume);
+    assert!(
+        sched.has_idle_moves(),
+        "resumed scheduler with queued moves on an idle group must wake to carry them"
+    );
+}

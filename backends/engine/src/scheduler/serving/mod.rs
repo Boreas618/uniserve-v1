@@ -1330,6 +1330,75 @@ impl Scheduler {
         self.pair.cancel_held_evicts(|k| k == key);
     }
 
+    /// Whether every group that caches `key` currently holds it (`holder_count > 0`), so no group
+    /// may evict it until a holder release drops at least one caching group to zero holders.
+    fn is_key_held_all_caching_groups(&self, key: &Key) -> bool {
+        let contexts = self.serving.contexts();
+        let digest = hlse_core::key::Key(key.0);
+        if self.groups.len() <= 1 {
+            return contexts.holder_count(0, &digest) > 0;
+        }
+        let mut any_holder = false;
+        for group in 0..self.groups.len() {
+            if contexts.holder_count(group, &digest) > 0 {
+                any_holder = true;
+            } else if contexts
+                .shared_entry(group, &digest)
+                .is_some_and(|e| e.id.is_some())
+            {
+                return false;
+            }
+        }
+        any_holder
+    }
+
+    /// Synchronizes block `block`'s held flag in `Blocks::evictable` with `Contexts`.
+    pub(super) fn sync_catalogue_held(&mut self, block: usize) {
+        let Some(key) = self.blocks.catalogue.key_of(block) else {
+            return;
+        };
+        let held = self.is_key_held_all_caching_groups(&key);
+        self.blocks.catalogue.set_held(block, held);
+    }
+
+    /// Synchronizes held state in `Blocks::evictable` for every block ID in `ids`.
+    pub(super) fn sync_catalogue_held_ids(&mut self, ids: &[usize]) {
+        for &block in ids {
+            self.sync_catalogue_held(block);
+        }
+    }
+
+    /// Synchronizes `Blocks::evictable` for any shared block bound to `id` whose holder count in
+    /// `Contexts` has already dropped to zero (for example immediately after `Input::Preempt` or
+    /// `Input::Cancelled`, before `self.perform()` drains `Output::Release` / `Output::Forget`).
+    pub(in crate::scheduler) fn sync_unheld_request_blocks(&mut self, id: RequestId) {
+        let Some(entry) = self.requests.get(&id) else {
+            return;
+        };
+        if entry.binding.shared.is_empty() {
+            return;
+        }
+        let home = self.requests.homes.get(&id).copied();
+        let contexts = self.serving.contexts();
+        let now = Instant::now();
+        for &key in entry.binding.shared.descending_values() {
+            let now_unheld = match home {
+                Some(h) => contexts.holder_count(h, &hlse_core::key::Key(key.0)) == 0,
+                None => true,
+            };
+            if now_unheld {
+                let _ = self.blocks.catalogue.release_by_key(&key, now);
+            }
+        }
+    }
+
+    /// Releases resident-prefix load protection on `keys` in `Blocks::evictable`.
+    pub(super) fn unprotect_loading_keys<'a>(&mut self, keys: impl IntoIterator<Item = &'a Key>) {
+        for key in keys {
+            self.blocks.catalogue.unprotect_for_load(key);
+        }
+    }
+
     /// Ends the load at `position` of [`Scheduler::loading`], every block of which the pool
     /// answered: the machine learns the identities of the blocks loaded, in the load's order up
     /// to the first not loaded (`Load::loaded`), and admits the request, whose map finds those
@@ -1342,6 +1411,7 @@ impl Scheduler {
             return;
         }
         let loading = self.tier.loading.remove(position);
+        self.unprotect_loading_keys(&loading.protected_keys);
         let id = loading.load.request();
         let mut ids = Vec::new();
         let mut filled = Vec::new();
@@ -1430,7 +1500,8 @@ impl Scheduler {
             .take_while(|block| block.3 == Some(true))
             .map(|block| block.2)
             .collect();
-        self.take(loading.load.loaded(ids));
+        self.take(loading.load.loaded(ids.clone()));
+        self.sync_catalogue_held_ids(&ids);
         self.perform();
         self.leave_closed_host(on_device);
         // The loads waiting behind this one may start now that it holds no room unfilled.
@@ -1447,6 +1518,9 @@ impl Scheduler {
     /// admitted once with the whole of what the host holds for it.
     pub(in crate::scheduler::serving) fn withdraw_load(&mut self, position: usize) {
         let loading = self.tier.loading.remove(position);
+        if !loading.yielding {
+            self.unprotect_loading_keys(&loading.protected_keys);
+        }
         let mut evicts = Vec::new();
         for (index, (class, at, key, ok)) in loading.blocks.iter().enumerate() {
             if *ok != Some(true) || loading.unfilled.contains(&index) {
@@ -1513,9 +1587,20 @@ impl Scheduler {
         }
         // A load under way into the owner, or waiting to start, ends with it: the machine
         // forgot the request.
-        self.tier
-            .loading
-            .retain(|loading| loading.load.request() != id);
+        let mut dropped_loading = Vec::new();
+        let mut idx = 0;
+        while idx < self.tier.loading.len() {
+            if self.tier.loading[idx].load.request() == id {
+                dropped_loading.push(self.tier.loading.remove(idx));
+            } else {
+                idx += 1;
+            }
+        }
+        for loading in dropped_loading {
+            if !loading.yielding {
+                self.unprotect_loading_keys(&loading.protected_keys);
+            }
+        }
         self.tier.loads_waiting.retain(|load| load.request() != id);
         // Single reclamation entry point for all active request-owned imports (in-place adoption,
         // cross-replica handoffs, and intra-engine group migrations across Lending, Importing, and

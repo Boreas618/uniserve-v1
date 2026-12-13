@@ -460,11 +460,20 @@ impl Scheduler {
             return;
         };
         let loading = &mut self.tier.loading[position];
+        let was_yielding = loading.yielding;
         loading.yielding = true;
         for index in std::mem::take(&mut loading.short) {
             if let Some(block) = loading.blocks.get_mut(index) {
                 block.3 = Some(false);
             }
+        }
+        if !was_yielding {
+            let keys: Vec<storage::Key> = self.tier.loading[position]
+                .protected_keys
+                .iter()
+                .copied()
+                .collect();
+            self.unprotect_loading_keys(&keys);
         }
         if self.tier.loading[position]
             .blocks
@@ -1856,12 +1865,7 @@ impl Scheduler {
                 .is_some()
             || self.blocks.evicts.pending_evicts_for_group(index)
             || self.blocks.evicts.kept_for_group(index)
-            || self.tier.eviction_demotes.iter().any(|key| {
-                self.tier
-                    .storing
-                    .get(key)
-                    .is_none_or(|storing| storing.bucket.group == group_id)
-            })
+            || self.tier.eviction_demotes.has_group(index)
     }
 
     /// Whether room may still return to any worker group's arenas.
