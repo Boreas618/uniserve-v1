@@ -34,8 +34,11 @@ use super::contexts::{Hold, StagingReservation};
 use super::storage::Mapping;
 use super::transport::RegionHandle;
 
-/// The alignment of a place in its chunk: a page, so that no two places share one.
-const ALIGNMENT: u64 = 4096;
+/// The alignment of a place in its chunk: the host OS virtual memory page size
+/// (`rustix::param::page_size()`), so no two places share a page regardless of host architecture.
+pub(crate) fn alignment() -> u64 {
+    rustix::param::page_size() as u64
+}
 
 /// What a staging's new chunk is made of: the end it lies at, the GPU of device storage with
 /// every GPU that can address it and the hold on it, and how this process makes storage there.
@@ -94,7 +97,7 @@ pub(super) struct Place {
 impl Place {
     /// The registration a peer's operations name the place by: its storage's, from the place's
     /// first byte, as many bytes as the place.
-    pub(super) fn region(&self) -> RegionHandle {
+    pub(super) fn region(&self) -> Result<RegionHandle, String> {
         self.storage.region.slice(self.offset, self.bytes)
     }
 
@@ -142,7 +145,7 @@ impl Drop for Place {
 /// list while holding `Staging::state`.
 fn rollback_allocated(chunks: &mut [Chunk], allocated: Vec<(Arc<Storage>, u64, u64)>) {
     for (storage, offset, prev_bytes) in allocated {
-        let prev_wanted = prev_bytes.next_multiple_of(ALIGNMENT);
+        let prev_wanted = prev_bytes.next_multiple_of(alignment());
         if let Some(chunk) = chunks
             .iter_mut()
             .find(|chunk| Arc::ptr_eq(&chunk.storage, &storage))
@@ -172,7 +175,7 @@ pub(super) fn release_places(mut places: Vec<Place>) {
             if place.released {
                 continue;
             }
-            let wanted = place.bytes.next_multiple_of(ALIGNMENT);
+            let wanted = place.bytes.next_multiple_of(alignment());
             if let Some(chunk) = chunks
                 .iter_mut()
                 .find(|chunk| Arc::ptr_eq(&chunk.storage, &place.storage))
@@ -209,7 +212,7 @@ impl Staging {
         let mut allocated: Vec<(Arc<Storage>, u64, u64)> = Vec::with_capacity(sizes.len());
         let mut chunks = ::service::lock(&self.state);
         for (idx, &bytes) in sizes.iter().enumerate() {
-            let wanted = bytes.next_multiple_of(ALIGNMENT);
+            let wanted = bytes.next_multiple_of(alignment());
             let found = chunks.iter_mut().find_map(|chunk| {
                 let offset = take(&mut chunk.free, wanted)?;
                 Some((Arc::clone(&chunk.storage), offset))
@@ -223,7 +226,7 @@ impl Staging {
                     // registration so other helpers can return or take places on existing chunks.
                     let remaining: u64 = sizes[idx..]
                         .iter()
-                        .map(|b| b.next_multiple_of(ALIGNMENT))
+                        .map(|b| b.next_multiple_of(alignment()))
                         .fold(0u64, u64::saturating_add);
                     drop(chunks);
                     let created = match self.create(remaining.max(wanted), &mut register) {
@@ -273,7 +276,7 @@ impl Staging {
 
     /// Returns a place's bytes to its chunk, merged with the free ranges beside them.
     fn give_back(&self, storage: &Arc<Storage>, offset: u64, bytes: u64) {
-        let wanted = bytes.next_multiple_of(ALIGNMENT);
+        let wanted = bytes.next_multiple_of(alignment());
         let mut chunks = ::service::lock(&self.state);
         if let Some(chunk) = chunks
             .iter_mut()
@@ -547,19 +550,20 @@ mod tests {
         };
 
         // Allocate 64 page-aligned places in a single lock, verify disjointness and contiguity.
-        let sizes = vec![4096_u64; 64];
+        let align = alignment();
+        let sizes = vec![align; 64];
         let places = staging.place_many(&sizes, dummy_reg).unwrap();
         assert_eq!(places.len(), 64);
         for (i, place) in places.iter().enumerate() {
-            assert_eq!(place.offset, i as u64 * ALIGNMENT);
-            assert_eq!(place.bytes, 4096);
+            assert_eq!(place.offset, i as u64 * align);
+            assert_eq!(place.bytes, align);
         }
         let (chunk_bytes, free_after_alloc) = {
             let state = ::service::lock(&staging.state);
             (state[0].storage.mapping.bytes(), state[0].free.clone())
         };
-        let expected_free = if chunk_bytes > 64 * ALIGNMENT {
-            vec![(64 * ALIGNMENT, chunk_bytes - 64 * ALIGNMENT)]
+        let expected_free = if chunk_bytes > 64 * align {
+            vec![(64 * align, chunk_bytes - 64 * align)]
         } else {
             Vec::new()
         };
@@ -575,7 +579,7 @@ mod tests {
             Err("simulated registration failure".to_owned())
         };
         let err = staging
-            .place_many(&[4096, chunk_bytes + 4096], fail_on_new_chunk)
+            .place_many(&[align, chunk_bytes + align], fail_on_new_chunk)
             .err()
             .unwrap();
         assert!(err.contains("simulated registration failure"), "{err}");
@@ -604,7 +608,8 @@ mod tests {
         };
 
         // Pre-populate chunk 0 and hold one place in it.
-        let held_places = staging.place_many(&[4096], dummy_reg).unwrap();
+        let align = alignment();
+        let held_places = staging.place_many(&[align], dummy_reg).unwrap();
         let chunk0_bytes = ::service::lock(&staging.state)[0].storage.mapping.bytes();
 
         // Helper 1 requests a place larger than chunk 0 so it must create a new chunk. It pauses
@@ -613,7 +618,7 @@ mod tests {
         let (unblock_tx, unblock_rx) = std::sync::mpsc::sync_channel(1);
         let staging_bg = Arc::clone(&staging);
         let creator = std::thread::spawn(move || {
-            staging_bg.place_many(&[chunk0_bytes + 4096], move |_, mapping, _| {
+            staging_bg.place_many(&[chunk0_bytes + align], move |_, mapping, _| {
                 in_create_tx.send(()).unwrap();
                 unblock_rx.recv().unwrap();
                 Ok(RegionHandle::Mooncake(mapping.host_address()?))

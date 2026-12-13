@@ -464,12 +464,47 @@ impl MustBeEmpty for Connections {
     }
 }
 
+/// Atomically obtains a pidfd for the peer of `stream` via Linux's `SO_PEERPIDFD` socket option
+/// (eliminating the `SO_PEERCRED` -> `pidfd_open` PID-reuse TOCTOU window), falling back to
+/// `pidfd_open(pid)` only when the kernel reports `ENOPROTOOPT` / `EOPNOTSUPP`.
+fn peer_pidfd(stream: &UnixStream, pid: rustix::process::Pid) -> io::Result<OwnedFd> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+
+    let mut raw_fd: libc::c_int = -1;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `raw_fd` and `len` are valid writable buffers matching `SO_PEERPIDFD`'s `int`
+    // out-parameter contract. On success the kernel installs a fresh `O_CLOEXEC` pidfd in
+    // `raw_fd` owned exclusively by this process.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERPIDFD,
+            (&raw mut raw_fd).cast(),
+            &raw mut len,
+        )
+    };
+    if rc == 0 && raw_fd >= 0 {
+        // SAFETY: `getsockopt(SO_PEERPIDFD)` returned a valid newly opened file descriptor.
+        return Ok(unsafe { OwnedFd::from_raw_fd(raw_fd) });
+    }
+    let err = io::Error::last_os_error();
+    if matches!(
+        err.raw_os_error(),
+        Some(libc::ENOPROTOOPT | libc::EOPNOTSUPP)
+    ) {
+        return rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty())
+            .map_err(io::Error::from);
+    }
+    Err(err)
+}
+
 /// Admits a local Unix connection and pins its peer process via a pidfd so its identity cannot be
 /// reused while the server refers to it.
 pub(super) fn admit_unix(stream: UnixStream) -> io::Result<Client> {
     let credentials = rustix::net::sockopt::socket_peercred(&stream)?;
     let pid = credentials.pid;
-    let pidfd = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty())?;
+    let pidfd = peer_pidfd(&stream, pid)?;
     Ok(Client::new(
         Connection::new(stream)?,
         pid.as_raw_nonzero().get(),

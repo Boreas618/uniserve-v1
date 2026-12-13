@@ -1863,7 +1863,7 @@ fn follow_at(
             // explicitly writes to `stop`. Dropping `Stop` without writing (e.g. predecessor
             // switchover retirement while quarantined) delivers EOF (`read == 0`), so this thread
             // closes its TCP socket WITHOUT sending `Request::Return`, preserving lender-side
-            // A5/R9 revocation safety.
+            // revocation safety while remote reads may still be in flight.
             if lender_ended && !connection_broken {
                 let mut fds = [::service::readable_fd(stop.as_raw_fd())];
                 let _ = ::service::wait_ready(&mut fds, None);

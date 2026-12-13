@@ -10,6 +10,7 @@
 
 use std::fs::File;
 use std::io::{BufWriter, Write as _};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 
 use ::storage::protocol::Role;
@@ -46,6 +47,7 @@ impl Trace {
                 std::fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
+                    .mode(0o600)
                     .open(&path)
             });
             match created {
@@ -116,15 +118,12 @@ pub(crate) fn client(id: ClientId) -> String {
     format!("c{id}")
 }
 
-/// The ledger's image as JSON, each deployment's claim token (`secret`, 128 bits) as its
-/// decimal string: a JSON value holds integers of 64 bits at most, so `serde_json` refuses to
-/// make one of a token past them.
+/// The ledger's image as JSON with each deployment's 128-bit peer claim secret redacted so
+/// plaintext authentication secrets are never written to disk in trace files.
 fn ledger_image(mut image: Image) -> Value {
-    let secrets: Vec<String> = image
-        .deployments
-        .iter_mut()
-        .map(|(_, deployment)| std::mem::take(&mut deployment.secret).to_string())
-        .collect();
+    for (_, deployment) in &mut image.deployments {
+        deployment.secret = 0;
+    }
     let mut value = match serde_json::to_value(&image) {
         Ok(value) => value,
         Err(error) => {
@@ -137,9 +136,9 @@ fn ledger_image(mut image: Image) -> Value {
         .and_then(Value::as_array_mut)
         .into_iter()
         .flatten();
-    for (entry, secret) in deployments.zip(secrets) {
+    for entry in deployments {
         if let Some(deployment) = entry.get_mut(1).and_then(Value::as_object_mut) {
-            deployment.insert("secret".to_owned(), Value::String(secret));
+            deployment.insert("secret".to_owned(), Value::String("[redacted]".to_owned()));
         }
     }
     value
