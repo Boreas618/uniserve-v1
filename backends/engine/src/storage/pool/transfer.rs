@@ -4,8 +4,8 @@
 use std::sync::{Arc, Mutex};
 
 use platform::{
-    Background, CopyBatch, CudaEvent, Event, Lease, Pending, Pitched, PitchedBatch, ReadWrite,
-    SmCopyBatch, Stream,
+    Background, CopyBatch, Event, Lease, Pending, Pitched, PitchedBatch, ReadWrite, SmCopyBatch,
+    Stream,
 };
 use service::lock;
 use storage::runtime::Page;
@@ -16,7 +16,7 @@ use super::layout;
 use super::per_page::push_matching_moves;
 use super::{BlockCopy, KvStorage};
 use crate::error::{Error, Result};
-use crate::profiling::copies::CopyTiming;
+use crate::profiling::copies::{CopyTiming, TimedCopy};
 use crate::storage::client::StorageClient;
 
 impl KvStorage {
@@ -251,7 +251,7 @@ impl KvStorage {
         &mut self,
         copies: &[(Page, Page)],
         stream: Option<&Stream>,
-        mut timing: Option<(&CopyTiming, &mut Vec<(CudaEvent, CudaEvent)>)>,
+        mut timing: Option<(&CopyTiming, &mut Vec<TimedCopy>)>,
     ) -> Result<Vec<Event<Pending>>> {
         if copies.is_empty() {
             return Ok(Vec::new());
@@ -438,24 +438,25 @@ impl KvStorage {
             let result = (|| -> Result<Event<Pending>> {
                 // The host tier's copy stream is timed by events around each issue
                 // (`profiling::copies`): CUPTI records no batch of copies.
-                let timed_pair = if !inside {
-                    timing.as_ref().map(|(timing, _)| timing.take_pair())
+                let started = if !inside {
+                    match &timing {
+                        Some((timing, _)) => Some(timing.start(on)?),
+                        None => None,
+                    }
                 } else {
                     None
                 };
-                if let Some((started, _)) = &timed_pair {
-                    started.record(on)?;
-                }
                 // The destinations are written by these copies alone until they are reported.
                 let mut submitted = batch.submit(on)?;
                 if scaled {
                     submitted.join(scales.submit(on)?)?;
                 }
-                if let Some((_, ended)) = &timed_pair {
-                    ended.record(on)?;
-                }
+                let finished = match started {
+                    Some(started) => Some(started.finish(on)?),
+                    None => None,
+                };
                 let pending = submitted.record()?;
-                if let (Some(pair), Some((_, timed))) = (timed_pair, timing.as_mut()) {
+                if let (Some(pair), Some((_, timed))) = (finished, timing.as_mut()) {
                     timed.push(pair);
                 }
                 Ok(pending)
@@ -757,27 +758,27 @@ pub(crate) struct PreparedHostCopy {
 }
 
 impl PreparedHostCopy {
-    /// Submits the resolved host-tier chunk onto its copy stream, bracketing it with a timing
-    /// event pair from `timing` and appending the pair to `timed` once submission succeeds, and
-    /// returns the recorded completion [`Event<Pending>`] holding all operand leases.
+    /// Submits the resolved host-tier chunk onto its copy stream, bracketing it with a linear
+    /// [`StartedCopy`] -> [`TimedCopy`] pair from `timing` and appending the pair to `timed` once
+    /// submission succeeds, and returns the recorded completion [`Event<Pending>`] holding all
+    /// operand leases.
     pub(crate) fn submit(
         self,
         timing: &CopyTiming,
-        timed: &mut Vec<(CudaEvent, CudaEvent)>,
+        timed: &mut Vec<TimedCopy>,
     ) -> Result<Event<Pending>> {
         for (from, to) in self.traced {
             platform::trace::try_issue(self.stream.raw(), from, (false, false), false, 0)?;
             platform::trace::try_issue(self.stream.raw(), to, (true, true), false, 0)?;
         }
-        let (started, ended) = timing.take_pair();
-        started.record(&self.stream)?;
+        let started = timing.start(&self.stream)?;
         let mut submitted = self.batch.submit(&self.stream)?;
         if !self.scales.is_empty() {
             submitted.join(self.scales.submit(&self.stream)?)?;
         }
-        ended.record(&self.stream)?;
+        let finished = started.finish(&self.stream)?;
         let pending = submitted.record()?;
-        timed.push((started, ended));
+        timed.push(finished);
         Ok(pending)
     }
 }

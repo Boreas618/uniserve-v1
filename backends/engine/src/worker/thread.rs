@@ -99,18 +99,22 @@ impl CopyLanding {
                 }
             }
         }
-        if let Err(error) = self.copied.wait() {
-            tracing::error!(
-                set = self.set,
-                %error,
-                "the block copies that started with a batch did not end on the device; they are \
-                 reported failed"
-            );
-            ok = false;
-        }
         // Fold elapsed device time strictly before publishing completion so any `Job::Copied`
         // stamp awakened by `ends.publish` observes the completed copy time immediately.
-        self.timing.complete(timed, ok);
+        match (ok, self.copied.wait()) {
+            (true, Ok(completed)) => self.timing.complete_after(timed, &completed),
+            (false, Ok(_)) => self.timing.complete_on_error(timed),
+            (_, Err(error)) => {
+                tracing::error!(
+                    set = self.set,
+                    %error,
+                    "the block copies that started with a batch did not end on the device; they \
+                     are reported failed"
+                );
+                ok = false;
+                self.timing.complete_on_error(timed);
+            }
+        }
         for id in self.ends.publish(self.set, ok) {
             self.queue.resume(ParkKey::Copies(id));
         }
