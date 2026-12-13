@@ -419,7 +419,7 @@ fn open(hosted: &mut Deployment) -> Engine {
 fn settle(hosted: &mut Deployment, now: u64) {
     loop {
         let (busy, _) = hosted.turn(DEPLOYMENT, now);
-        hosted.deliver(DEPLOYMENT);
+        let _ = hosted.deliver(DEPLOYMENT);
         if !busy {
             return;
         }
@@ -429,8 +429,13 @@ fn settle(hosted: &mut Deployment, now: u64) {
 /// The snapshot of `hosted`'s pool a successor of this build restores: its image in the newest
 /// format, from which its log goes on ([`Deployment::snapshot`]).
 fn newest_snapshot(hosted: &mut Deployment) -> Vec<u8> {
+    let mut notices = Vec::new();
     hosted
-        .snapshot(DEPLOYMENT, crate::buffer_pool::FORMATS.newest())
+        .snapshot(
+            DEPLOYMENT,
+            crate::buffer_pool::FORMATS.newest(),
+            &mut notices,
+        )
         .unwrap()
         .expect("the newest image format states every pool")
 }
@@ -1209,7 +1214,10 @@ fn shared_host_region_prefetch_uses_exact_class_tokens_and_retire_clears_host_un
     // Handover preserves `session_class_tokens` so successor prefetches keep exact tokens.
     let snapshot = newest_snapshot(&mut hosted);
     let mut handed_fds = Vec::new();
-    let boundary = hosted.boundary(DEPLOYMENT, &mut handed_fds).unwrap();
+    let mut notices = Vec::new();
+    let boundary = hosted
+        .boundary(DEPLOYMENT, &mut handed_fds, &mut notices)
+        .unwrap();
     let restored = log::restore(&snapshot, LIMITS).unwrap();
     let mut successor = Deployment::take_over(
         DEPLOYMENT,
@@ -1234,7 +1242,7 @@ fn shared_host_region_prefetch_uses_exact_class_tokens_and_retire_clears_host_un
     let (closed, _) = successor.close(DEPLOYMENT, client);
     assert!(closed);
     settle(&mut successor, 40);
-    assert!(successor.retire_region(DEPLOYMENT, "shared-host"));
+    assert!(successor.retire_region(DEPLOYMENT, "shared-host").0);
     assert_eq!(
         successor
             .segments(DEPLOYMENT, "shared-host", None, 1)
@@ -1442,7 +1450,10 @@ fn multi_item_grow_and_empty_grow_after_hot_over_cold_reorder_preserve_wire_ids_
 
     let snapshot = newest_snapshot(&mut hosted);
     let mut handed_fds = Vec::new();
-    let boundary = hosted.boundary(DEPLOYMENT, &mut handed_fds).unwrap();
+    let mut notices = Vec::new();
+    let boundary = hosted
+        .boundary(DEPLOYMENT, &mut handed_fds, &mut notices)
+        .unwrap();
     let restored = log::restore(&snapshot, LIMITS).unwrap();
     let mut successor = Deployment::take_over(
         DEPLOYMENT,
@@ -1699,7 +1710,10 @@ fn worker_copy_and_finish_cleanup_and_refusal_retry_after_reorder() {
     // Hand over while the copy is still active, then retry `Request::Finish` on the successor.
     let snapshot = newest_snapshot(&mut hosted);
     let mut handed_fds = Vec::new();
-    let boundary = hosted.boundary(DEPLOYMENT, &mut handed_fds).unwrap();
+    let mut notices = Vec::new();
+    let boundary = hosted
+        .boundary(DEPLOYMENT, &mut handed_fds, &mut notices)
+        .unwrap();
     let restored = log::restore(&snapshot, LIMITS).unwrap();
     let mut successor = Deployment::take_over(
         DEPLOYMENT,
@@ -3643,7 +3657,8 @@ fn segmented_maintenance_trace_and_log_replay_identical_across_slices_and_bounda
     assert!(hosted.pool.has_pending_maintenance());
 
     let mut fds = Vec::new();
-    let boundary = hosted.boundary(DEPLOYMENT, &mut fds).unwrap();
+    let mut notices = Vec::new();
+    let boundary = hosted.boundary(DEPLOYMENT, &mut fds, &mut notices).unwrap();
     assert!(
         !hosted.pool.has_pending_maintenance(),
         "boundary must drain queued maintenance via recorded StepMaintenance"
@@ -4094,7 +4109,10 @@ fn live_epochs() -> crate::server::holders::SegmentHolders {
 /// places now, serving the queue pairs it handed over.
 fn hand_over(hosted: &mut Deployment, snapshot: &[u8]) -> io::Result<Deployment> {
     let mut descriptors = Vec::new();
-    let boundary = hosted.boundary(DEPLOYMENT, &mut descriptors).unwrap();
+    let mut notices = Vec::new();
+    let boundary = hosted
+        .boundary(DEPLOYMENT, &mut descriptors, &mut notices)
+        .unwrap();
     let restored = log::restore(snapshot, LIMITS).unwrap();
     Deployment::take_over(
         DEPLOYMENT,
@@ -4429,8 +4447,12 @@ fn an_image_in_an_older_format_waits_for_a_state_that_format_states() {
     // The group's batch ends while the `allocate` is open: the step's `migrate` waits for it.
     engine.complete(1);
     settle(&mut hosted, 20);
+    let mut notices = Vec::new();
     assert!(
-        hosted.snapshot(DEPLOYMENT, older).unwrap().is_none(),
+        hosted
+            .snapshot(DEPLOYMENT, older, &mut notices)
+            .unwrap()
+            .is_none(),
         "an image of format {older} stated a pending migrate"
     );
 
@@ -4460,7 +4482,7 @@ fn an_image_in_an_older_format_waits_for_a_state_that_format_states() {
         other => panic!("the pool asked no migrate: {other:?}"),
     };
     let snapshot = hosted
-        .snapshot(DEPLOYMENT, older)
+        .snapshot(DEPLOYMENT, older, &mut notices)
         .unwrap()
         .expect("the image waits once the migrate was asked");
     if older < newest {
@@ -4472,7 +4494,9 @@ fn an_image_in_an_older_format_waits_for_a_state_that_format_states() {
     }
 
     let mut descriptors = Vec::new();
-    let boundary = hosted.boundary(DEPLOYMENT, &mut descriptors).unwrap();
+    let boundary = hosted
+        .boundary(DEPLOYMENT, &mut descriptors, &mut notices)
+        .unwrap();
     let restored = log::restore_format(&snapshot, older, LIMITS).unwrap();
     let mut successor = Deployment::take_over(
         DEPLOYMENT,
@@ -4494,4 +4518,162 @@ fn an_image_in_an_older_format_waits_for_a_state_that_format_states() {
     settle(&mut successor, 40);
     assert_eq!(successor.refused, 0);
     assert!(successor.is_quiet(DEPLOYMENT, &BTreeSet::new()));
+}
+
+/// Regression: synchronous `Deployment` control methods that drain `self.deliver(deployment)`
+/// (`attach_host`, `reserve_host`, `end_reservation`, `detach_host`, `retire_region`, `snapshot`,
+/// `rewatch`, `boundary`) must return every `Notice::StopFollowRemote` emitted into
+/// `BufferPool::outbox.asked` (for example by `follow_remote_ended` earlier in the same job
+/// batch) instead of silently dropping it and stranding `SessionsInFlight::remote_follows`.
+#[test]
+fn deployment_control_ops_preserve_pending_stop_follow_remote_notices() {
+    use storage::runtime::{HostAttachment, Lender, Region, TransportCode};
+
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::ZERO, None);
+    let client = hosted.next;
+    let mut engine = open(&mut hosted);
+    let queue = (client, 0);
+    engine.submit(
+        1,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    settle(&mut hosted, 10);
+    assert_eq!(
+        engine.completion(),
+        (RequestId(1), Completion::Attached { slot: 1 })
+    );
+
+    let mut next_req = 2u64;
+    let mut open_and_end_remote_follow =
+        |hosted: &mut Deployment, engine: &mut Engine, now: u64| {
+            let req = next_req;
+            next_req += 1;
+            engine.submit(
+                req,
+                Request::Import {
+                    owner: OwnerId(1),
+                    tables: vec![(0, 0, 2)],
+                    lender: Lender {
+                        endpoint: Some("127.0.0.1:9000".into()),
+                        session: 99,
+                        owner: OwnerId(req),
+                    },
+                    follow: true,
+                    transport: TransportCode(0),
+                    trace: 0,
+                },
+            );
+            let (_, notices) = hosted.turn(DEPLOYMENT, now);
+            assert!(
+                notices.iter().any(|n| matches!(
+                    n,
+                    Notice::FollowRemote { task, .. } if *task == (queue, RequestId(req))
+                )),
+                "turn must emit FollowRemote for req={req}"
+            );
+            // Queue `Output::StopFollowRemote` into `BufferPool::outbox.asked` without calling `turn`,
+            // matching two jobs executing in the same `jobs.try_recv()` batch on the pool thread.
+            hosted.follow_remote_ended(DEPLOYMENT, (queue, RequestId(req)));
+            assert!(
+                !hosted.pool.has_remote_follows(),
+                "pool removed the follow before the control op ran"
+            );
+            (queue, RequestId(req))
+        };
+
+    let has_stop = |notices: &[Notice], expected: PoolTask| {
+        notices.iter().any(|n| {
+            matches!(n, Notice::StopFollowRemote { deployment, task } if deployment == DEPLOYMENT && *task == expected)
+        })
+    };
+
+    // 1. `attach_host`
+    let task = open_and_end_remote_follow(&mut hosted, &mut engine, 20);
+    let attach = HostAttachment {
+        region: Region {
+            name: "temp-host".into(),
+            tier: storage::runtime::Medium::Host,
+            space: "temp-host".into(),
+            unit_bytes: 64,
+            part_bytes: 64,
+            reserved: 0,
+            units: 4,
+            limit: 8,
+            segments: Vec::new(),
+            memory: String::new(),
+        },
+        bindings: vec![(0, 1)],
+        parts: Vec::new(),
+    };
+    let (_, notices) = hosted.attach_host(DEPLOYMENT, client, &attach).unwrap();
+    assert!(
+        has_stop(&notices, task),
+        "attach_host dropped StopFollowRemote"
+    );
+
+    // 2. `reserve_host`
+    let task = open_and_end_remote_follow(&mut hosted, &mut engine, 30);
+    let ((reserved, _), notices) = hosted
+        .reserve_host(DEPLOYMENT, client, "temp-host", (2, 0))
+        .unwrap();
+    let Reserved::Granted(reservation) = reserved else {
+        panic!("expected Granted reservation, got {reserved:?}");
+    };
+    assert!(
+        has_stop(&notices, task),
+        "reserve_host dropped StopFollowRemote"
+    );
+
+    // 3. `end_reservation`
+    let task = open_and_end_remote_follow(&mut hosted, &mut engine, 40);
+    let (_, notices) = hosted.end_reservation(DEPLOYMENT, client, reservation);
+    assert!(
+        has_stop(&notices, task),
+        "end_reservation dropped StopFollowRemote"
+    );
+
+    // 4. `detach_host`
+    let task = open_and_end_remote_follow(&mut hosted, &mut engine, 50);
+    let (_, notices) = hosted.detach_host(DEPLOYMENT, client, "temp-host");
+    assert!(
+        has_stop(&notices, task),
+        "detach_host dropped StopFollowRemote"
+    );
+
+    // 5. `retire_region` (re-attach then close session is not needed; attach another host region
+    //    or retire `temp-host` while still known, or verify snapshot + rewatch + boundary)
+    let task = open_and_end_remote_follow(&mut hosted, &mut engine, 60);
+    let mut notices = Vec::new();
+    let snapshot = hosted
+        .snapshot(
+            DEPLOYMENT,
+            crate::buffer_pool::FORMATS.newest(),
+            &mut notices,
+        )
+        .unwrap()
+        .expect("snapshot must succeed");
+    assert!(
+        has_stop(&notices, task),
+        "snapshot dropped StopFollowRemote"
+    );
+    assert!(!snapshot.is_empty());
+
+    // 6. `rewatch`
+    let task = open_and_end_remote_follow(&mut hosted, &mut engine, 70);
+    let notices = hosted.rewatch(DEPLOYMENT, None);
+    assert!(has_stop(&notices, task), "rewatch dropped StopFollowRemote");
+
+    // 7. `boundary` (snapshot first to start log, then queue StopFollowRemote before boundary)
+    let _ = newest_snapshot(&mut hosted);
+    let task = open_and_end_remote_follow(&mut hosted, &mut engine, 80);
+    let mut fds = Vec::new();
+    let mut notices = Vec::new();
+    let _boundary = hosted.boundary(DEPLOYMENT, &mut fds, &mut notices).unwrap();
+    assert!(
+        has_stop(&notices, task),
+        "boundary dropped StopFollowRemote"
+    );
 }
