@@ -337,6 +337,11 @@ pub enum EngineReport {
     Shrunk {
         host: String,
     },
+    /// The engine finished releasing what a committed generation update kept (`update == 0`
+    /// matches any releasing commit).
+    Committed {
+        update: u64,
+    },
     Fault(Failure),
     /// The daemon's own account of a rolled-back epoch update's target, which the engine does
     /// not report: no request the daemon routed to it is in flight there any more, and every
@@ -742,6 +747,8 @@ pub struct UpdateSnapshot {
     pub switch_began_ns: Option<u64>,
     pub switched_in_ns: Option<u64>,
     pub trial_began_ns: Option<u64>,
+    /// Whether trial observation had begun (`Input::BeginTrial`) for this update.
+    pub trial_observed: bool,
     pub trial_ns: u64,
     pub uncompared: Vec<String>,
     pub claim_failed: Option<String>,
@@ -808,6 +815,13 @@ pub enum Output {
     Program(Program),
     Restart(Restart),
     HoldSanitizer(HoldSanitizer),
+    /// Tell `host` that an abandoned or rolled-back epoch update `update` gave up its target
+    /// `epochs`, emitted once per update per host so Storage Server returns the target's booking.
+    GiveUpEpochs {
+        update: u64,
+        host: String,
+        epochs: Vec<u64>,
+    },
     /// Notify that update `update` entered `stage`.
     StageEntered { update: u64, stage: Stage },
     /// Notify that epoch `epoch`'s record changed to `record` (carrying the reported engine
@@ -888,6 +902,8 @@ pub struct EpochTrial {
     /// could not start again (`Updater.tla` `tstaying`): the rollback neither drains nor stops
     /// them, and retires the target epoch only when none is left.
     pub staying: Vec<u64>,
+    /// Whether [`Output::GiveUpEpochs`] has been emitted for this epoch update's targets.
+    pub gave_up_targets: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1117,6 +1133,9 @@ pub struct Updater {
     pub(super) next_ticket: Ticket,
     /// The retention of the weights of epochs no replica serves, while one is in flight.
     pub(super) retention: Option<Retention>,
+    /// Engines that received a committed generation update's `Commit` and have not yet reported
+    /// `Committed`, exited, or failed command delivery: `(update_number, [(host, launch)])`.
+    pub(super) releasing_commit: Option<(u64, Vec<(String, u64)>)>,
     /// The responses taken that answered nothing the updater asked for.
     pub(super) refused: u64,
     /// Ghost prefix of `outputs` present before the current `take` step began; every output
@@ -1155,6 +1174,7 @@ impl fmt::Debug for Updater {
             .field("asked", &self.asked)
             .field("next_ticket", &self.next_ticket)
             .field("retention", &self.retention)
+            .field("releasing_commit", &self.releasing_commit)
             .field("refused", &self.refused)
             .finish()
     }

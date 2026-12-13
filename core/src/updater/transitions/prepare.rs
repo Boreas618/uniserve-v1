@@ -95,6 +95,7 @@ impl Updater {
                     relaunching: Vec::new(),
                     lost: Vec::new(),
                     staying: Vec::new(),
+                    gave_up_targets: false,
                 }))
             }
         };

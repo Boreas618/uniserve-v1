@@ -1835,6 +1835,7 @@ fn a_generation_updates_report_names_the_replicas_it_left_unserved() {
         switch_began_ns: Some(1),
         switched_in_ns: None,
         trial_began_ns: None,
+        trial_observed: false,
         trial_ns: 0,
         uncompared: Vec::new(),
         claim_failed: None,

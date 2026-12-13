@@ -281,10 +281,10 @@ struct State {
     trial: Option<Trial>,
     transfers: Option<Arc<Mutex<StepTime>>>,
     last: Option<UpdateReport>,
-    /// Final core snapshot and whether trial observation had begun for each ended update, by
-    /// update number, so followers inspecting terminal updates read the state machine's exact
-    /// decisions without duplicating state locally.
-    ended: BTreeMap<u64, (core::UpdateSnapshot, bool)>,
+    /// Final core snapshot for each ended update, by update number, so followers inspecting
+    /// terminal updates read the state machine's exact decisions (`trial_observed`, failure,
+    /// stage, counts) without duplicating state locally.
+    ended: BTreeMap<u64, core::UpdateSnapshot>,
     unavailable: BTreeMap<String, Unavailable>,
     /// The effects whose requests are at the nodes, awaiting their replies.
     awaiting: Vec<effects::Awaiting>,
@@ -306,13 +306,6 @@ struct State {
     /// generation update's engines state them in their `Prepared` reports, an epoch update's
     /// targets in their `Parked` reports.
     calibration: (u64, Option<(u64, u64)>),
-    /// Engines that received a committed generation update's `Commit` and have not yet reported
-    /// `Committed` or exited: `(update_number, {(host, launch)})`.
-    releasing_commit: Option<(u64, std::collections::BTreeSet<(String, u64)>)>,
-    /// The update whose target epoch the nodes were told it gave up
-    /// ([`Updater::give_up_targets`]), and the requests of those tellings awaiting their replies,
-    /// by request id, with the host each went to.
-    giving_up: (u64, BTreeMap<u64, String>),
 }
 
 /// Notifications accumulated while the machine takes inputs.
@@ -407,25 +400,14 @@ impl State {
         }
     }
 
-    /// The update in flight while no update is active in the machine: a committed generation
-    /// update whose engines still release what it kept.
-    fn releasing(&self) -> Option<(u64, Stage)> {
-        self.releasing_commit
-            .as_ref()
-            .filter(|(_, engines)| !engines.is_empty())
-            .map(|(update, _)| (*update, Stage::Committed))
-    }
-
     /// Whether no update, effect, retention, retirement, continuation, or post-commit release is
     /// in flight.
     fn is_quiescent(&self) -> bool {
-        self.core.in_flight().is_none()
-            && self.core.asked().is_empty()
-            && self.core.retention().is_none()
-            && self.core.retirement().is_none()
-            && self.core.continuation().is_none()
-            && self.awaiting.is_empty()
-            && self.releasing().is_none()
+        self.core.is_quiescent()
+            && self
+                .awaiting
+                .iter()
+                .all(|awaiting| matches!(awaiting.effect, effects::Awaited::GiveUp { .. }))
     }
 
     fn build_fallback(&self) -> Option<String> {
@@ -467,8 +449,6 @@ impl Updater {
                 retained: None,
                 opens: (0, 0),
                 calibration: (0, None),
-                releasing_commit: None,
-                giving_up: (0, BTreeMap::new()),
             }),
             phase: tokio::sync::watch::Sender::new(None),
             quiescent: tokio::sync::watch::Sender::new(true),
@@ -560,50 +540,6 @@ impl Updater {
                 (None, None) => {}
             }
         }
-        Self::give_up_targets(state);
-    }
-
-    /// Once an epoch update rolls back (`back`) or is abandoned, tells each node that hosts a
-    /// target that the update gave the target epoch up ([`process::GiveUpEpochs`]), once per
-    /// update: the node's Storage Server returns what it booked to that epoch to the epochs that
-    /// serve, and books to them what the target releases from then on, so the epoch that serves
-    /// again is not held off memory a target the deployment gave up keeps booked until it stops.
-    /// The tellings are not effects of the machine: their replies end nothing it awaits
-    /// ([`Self::settle`] reads them).
-    fn give_up_targets(state: &mut State) {
-        let Some(active) = state.core.active() else {
-            return;
-        };
-        let core::ActiveForm::Epoch(epoch_update) = &active.form else {
-            return;
-        };
-        if !(active.back || active.stage == Stage::Abandoned) || state.giving_up.0 == active.number
-        {
-            return;
-        }
-        let number = active.number;
-        let mut hosts: BTreeMap<String, Vec<u64>> = BTreeMap::new();
-        for target in &epoch_update.targets {
-            let epochs = hosts.entry(target.host.clone()).or_default();
-            if !epochs.contains(&target.epoch) {
-                epochs.push(target.epoch);
-            }
-        }
-        state.giving_up = (number, BTreeMap::new());
-        for (host, epochs) in hosts {
-            match state.processes.send_give_up(&host, &epochs) {
-                Ok(id) => {
-                    state.giving_up.1.insert(id, host);
-                }
-                Err(error) => tracing::warn!(
-                    update = number,
-                    host = %host,
-                    ?epochs,
-                    %error,
-                    "the node could not be told the update gave its target up"
-                ),
-            }
-        }
     }
 
     /// Carries out one output; returns its end when it is known at once.
@@ -683,27 +619,7 @@ impl Updater {
                     .map_or(&[][..], |p| p.replay_batches.as_slice());
                 let kind = command_from_core(command.command().clone(), target, replay_batches);
                 return match state.processes.command(&command, kind) {
-                    Ok(()) => {
-                        // Track engines releasing what a committed generation update kept until
-                        // they report `Committed` or exit.
-                        if let core::EngineCommand::Commit { update } = command.command() {
-                            match &mut state.releasing_commit {
-                                Some((active, engines)) if *active == *update => {
-                                    engines.insert((command.host().to_owned(), command.launch()));
-                                }
-                                slot => {
-                                    *slot = Some((
-                                        *update,
-                                        std::collections::BTreeSet::from([(
-                                            command.host().to_owned(),
-                                            command.launch(),
-                                        )]),
-                                    ));
-                                }
-                            }
-                        }
-                        None
-                    }
+                    Ok(()) => None,
                     Err(reason) => Some(command.undelivered(reason, now_ns)),
                 };
             }
@@ -771,6 +687,18 @@ impl Updater {
                 driven.requests_added = true;
                 return None;
             }
+            core::Output::GiveUpEpochs {
+                update,
+                host,
+                epochs,
+            } => {
+                if let Some(awaiting) =
+                    effects::send_give_up(&mut state.processes, update, host, &epochs, now)
+                {
+                    state.awaiting.push(awaiting);
+                }
+                return None;
+            }
             other => {
                 self.record_output(state, other, driven, now_ns);
                 return None;
@@ -782,6 +710,7 @@ impl Updater {
                 None
             }
             effects::Sent::Ended(ended) => Some(ended),
+            effects::Sent::Logged => None,
         }
     }
 
@@ -829,8 +758,7 @@ impl Updater {
                 // The epochs the update left unretired await retirement, which the leader states
                 // the layout for once nothing is in flight.
                 driven.retirable |= !retire.is_empty();
-                let trial_began = state.trial.is_some();
-                state.ended.insert(number, (*snapshot, trial_began));
+                state.ended.insert(number, *snapshot);
                 state.last = Some(report.clone());
                 state.payload = None;
                 state.trial = None;
@@ -981,10 +909,6 @@ impl Updater {
         let now = Instant::now();
         let mut ended = Vec::new();
         for reply in state.processes.replies() {
-            if let Some(host) = state.giving_up.1.remove(&reply.id) {
-                Self::given_up(state.giving_up.0, &host, &reply);
-                continue;
-            }
             let Some(at) = state
                 .awaiting
                 .iter()
@@ -1013,31 +937,8 @@ impl Updater {
                     let record = update::done_json(&input);
                     self.take(state, input, Some(record), driven);
                 }
+                effects::Sent::Logged => {}
             }
-        }
-    }
-
-    /// Logs how the node `host` took the update `number`'s giving up of its target
-    /// ([`Self::give_up_targets`]).
-    fn given_up(number: u64, host: &str, reply: &process::Reply) {
-        match &reply.kind {
-            _ if !reply.error.is_empty() => tracing::warn!(
-                update = number,
-                host,
-                error = %reply.error,
-                "the node did not give the update's target up"
-            ),
-            Some(process::reply::Kind::EpochsGivenUp(given)) if !given.given_up => tracing::warn!(
-                update = number,
-                host,
-                "the node's Storage Server predates giving an epoch up; the target's booking \
-                 returns when the target stops"
-            ),
-            _ => tracing::info!(
-                update = number,
-                host,
-                "the node gave the update's target up"
-            ),
         }
     }
 
@@ -1093,13 +994,13 @@ impl Updater {
                     lost: None,
                 });
             }
-            self.phase.send_replace(state.releasing());
+            self.phase.send_replace(state.core.releasing_commit());
             return deferred_expire;
         }
         let Some(snap) = state.core.snapshot() else {
             // An update that ended stays in flight while its engines release what it kept, and
             // leaves the flight once the last one did.
-            let releasing = state.releasing();
+            let releasing = state.core.releasing_commit();
             self.phase.send_if_modified(|phase| {
                 let changed = *phase != releasing;
                 *phase = releasing;
@@ -1339,19 +1240,14 @@ impl Updater {
         {
             return Some(snap);
         }
-        state.ended.get(&number).map(|(snap, _)| snap.clone())
+        state.ended.get(&number).cloned()
     }
 
     /// Whether trial observation began for update `number` (either while active or before it
     /// ended).
     pub(crate) fn trial_began(&self, number: u64) -> bool {
-        let state = self.lock();
-        if let Some(snap) = state.core.snapshot()
-            && snap.number == number
-        {
-            return state.core.trial_observing();
-        }
-        state.ended.get(&number).is_some_and(|(_, began)| *began)
+        self.snapshot_of(number)
+            .is_some_and(|snap| snap.trial_observed)
     }
 
     /// Gives the machine the end of `restart`: the replica's engine started at launch `launch`,
@@ -1676,31 +1572,6 @@ impl Updater {
             let events = state.processes.events();
             let module_keys = state.processes.take_module_keys();
             state.take_preparations(&events);
-            if let Some((update, engines)) = &mut state.releasing_commit {
-                for event in &events {
-                    match event {
-                        Event::Report {
-                            host,
-                            generation,
-                            report,
-                        } => {
-                            if let Some(report::Kind::Committed(committed)) = &report.kind
-                                && (committed.update == *update || committed.update == 0)
-                            {
-                                engines.remove(&(host.clone(), *generation));
-                            }
-                        }
-                        Event::Exit(reaped) => {
-                            let exit = reaped.exit();
-                            engines.remove(&(exit.host.clone(), exit.generation));
-                        }
-                        Event::Hello { .. } => {}
-                    }
-                }
-                if engines.is_empty() {
-                    state.releasing_commit = None;
-                }
-            }
             let input_json = (!events.is_empty()).then(|| {
                 json!({
                     "k": "advance",
@@ -1776,8 +1647,7 @@ impl Updater {
     /// reply.
     #[cfg(test)]
     pub(crate) fn awaits_replies(&self) -> bool {
-        let state = self.lock();
-        !state.awaiting.is_empty() || !state.giving_up.1.is_empty()
+        !self.lock().awaiting.is_empty()
     }
 
     /// Commits the update in flight, and returns it as it stands; `None` when no update is there
