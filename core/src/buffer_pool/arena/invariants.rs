@@ -14,8 +14,8 @@ use super::migrate::{is_page, move_ended, page_in};
 #[cfg(verus_keep_ghost)]
 use super::types::{
     Allocate, Answered, ArenaView, ArenasView, Deallocate, ExternalEnded, Finished, Fixed, Flight,
-    Input, Migrate, Migrated, Move, Output, Place, Question, Refused, Repointed, Retirement,
-    Shortage, Unpublished,
+    Input, Migrate, Migrated, Move, Output, PagePin, Place, Question, Refused, Repointed,
+    Retirement, Shortage, Unpublished,
 };
 use super::types::{ArenaState, Demand, Held, Hold, Stamp};
 use super::{BlockId, ClientId, QueueId};
@@ -670,8 +670,15 @@ pub(super) proof fn lemma_page_key_injective(a: Page, b: Page)
     assert(a.arena == b.arena && a.offset == b.offset && a.bytes == b.bytes);
 }
 
+/// Well-formedness of per-page compaction pins: every present entry holds at least one active
+/// publish or copy-write pin.
+#[verifier::opaque]
+pub open spec fn page_pins_wf(m: Map<(u32, u64, u64), PagePin>) -> bool {
+    forall|k: (u32, u64, u64)| #[trigger] m.dom().contains(k) ==> (m[k].publish || m[k].writes > 0)
+}
+
 /// Whether page `p` is individually pinned against compaction while an active cross-ledger publish
-/// copy is queued or in flight.
+/// copy or copy writer targets it.
 pub open spec fn page_pinned(v: ArenasView, p: Page) -> bool {
     v.page_pins.dom().contains(spec_page_key(p))
 }
@@ -1511,18 +1518,51 @@ pub open spec fn pin_named(pre: ArenasView, post: ArenasView, queue: QueueId, bl
 /// pinned, every live page of `block` in `pages` becomes pinned, and no other page is pinned.
 #[verifier::opaque]
 pub open spec fn pin_pages_updated(pre: ArenasView, post: ArenasView, block: BlockId, pages: Seq<Page>) -> bool {
-    forall|p: Page|
+    &&& page_pins_wf(post.page_pins)
+    &&& forall|p: Page|
         #[trigger] page_pinned(post, p) <==> (
             page_pinned(pre, p) || (pages.contains(p) && holds(pre, p, Hold::Live(block)))
         )
 }
 
-/// Per-page publish pins after `UnpinPages { pages }`: every page in `pages` is unpinned, and
-/// every other pinned page stays pinned.
+/// Per-page publish pins after `UnpinPages { pages }`: every page outside `pages` keeps its pin
+/// state unchanged, and every page in `pages` drops its publish bit while retaining any active
+/// copy-write pins.
 #[verifier::opaque]
 pub open spec fn unpin_pages_updated(pre: ArenasView, post: ArenasView, pages: Seq<Page>) -> bool {
-    forall|p: Page|
-        #[trigger] page_pinned(post, p) <==> (page_pinned(pre, p) && !pages.contains(p))
+    &&& page_pins_wf(post.page_pins)
+    &&& forall|p: Page|
+        #[trigger] page_pinned(post, p) <==> (
+            if pages.contains(p) {
+                pre.page_pins.dom().contains(spec_page_key(p)) && pre.page_pins[spec_page_key(p)].writes > 0
+            } else {
+                page_pinned(pre, p)
+            }
+        )
+}
+
+/// Per-page copy-write pins after `PinWrite { block, pages }`: every previously pinned page stays
+/// pinned, every live page of `block` in `pages` becomes pinned, and no other page is pinned.
+#[verifier::opaque]
+pub open spec fn pin_write_updated(pre: ArenasView, post: ArenasView, block: BlockId, pages: Seq<Page>) -> bool {
+    &&& page_pins_wf(post.page_pins)
+    &&& forall|p: Page|
+        #[trigger] page_pinned(post, p) <==> (
+            page_pinned(pre, p) || (pages.contains(p) && holds(pre, p, Hold::Live(block)))
+        )
+}
+
+/// Per-page copy-write pins after `UnpinWrite { pages }`: every page outside `pages` keeps its pin
+/// state unchanged, no unpinned page becomes pinned, and any page in `pages` with an active
+/// publish pin remains pinned.
+#[verifier::opaque]
+pub open spec fn unpin_write_updated(pre: ArenasView, post: ArenasView, pages: Seq<Page>) -> bool {
+    &&& page_pins_wf(post.page_pins)
+    &&& forall|p: Page| #[trigger] page_pinned(post, p) ==> page_pinned(pre, p)
+    &&& forall|p: Page| !pages.contains(p) ==> (#[trigger] page_pinned(post, p) == page_pinned(pre, p))
+    &&& forall|p: Page|
+        pre.page_pins.dom().contains(spec_page_key(p)) && pre.page_pins[spec_page_key(p)].publish
+            ==> #[trigger] page_pinned(post, p)
 }
 
 /// The names after a lease passes from `pre.lessee`: every name is kept, and while the previous
@@ -1562,6 +1602,12 @@ pub open spec fn spec_frame(pre: ArenasView, post: ArenasView, input: Input) -> 
         Input::UnpinPages { pages, .. } => post.lessee == pre.lessee
             && post.lessee_open == pre.lessee_open && post.names == pre.names
             && unpin_pages_updated(pre, post, pages@),
+        Input::PinWrite { block, pages } => post.lessee == pre.lessee
+            && post.lessee_open == pre.lessee_open && post.names == pre.names
+            && pin_write_updated(pre, post, block, pages@),
+        Input::UnpinWrite { pages, .. } => post.lessee == pre.lessee
+            && post.lessee_open == pre.lessee_open && post.names == pre.names
+            && unpin_write_updated(pre, post, pages@),
         Input::Close { client } => post.lessee == pre.lessee && post.lessee_open == (pre.lessee_open && client
             != pre.lessee.0) && close_named(pre, post, client)
             && post.page_pins == pre.page_pins,

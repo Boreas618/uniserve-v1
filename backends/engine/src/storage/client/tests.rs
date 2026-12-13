@@ -2593,6 +2593,219 @@ fn connect_rank_aborts_blocked_allocate_batch_when_cancel_triggers() {
     server_thread.join().unwrap();
 }
 
+/// Regression test for `#867`/`#868`:
+/// 1. `StorageClient::restore_segments` rejects any retained part tagged with a foreign epoch
+///    (`part.segment.epoch != client.epoch`) with `Error::Invariant` before touching CUDA or
+///    issuing `Allocate`/`Put`.
+/// 2. Against a live in-process `StorageServer`, while predecessor epoch 11 still retains an
+///    exclusive tensor for ordinal 457 under epoch 11, attempting to publish a fresh tensor under
+///    epoch 11 reproduces `ExclusivePutExists`, whereas publishing the re-tagged ordinal 457 under
+///    successor epoch 13 succeeds cleanly beside it.
+#[test]
+fn restore_segments_rejects_foreign_epoch_and_own_epoch_coexists_with_predecessor_tensor() {
+    use std::os::fd::OwnedFd;
+
+    use storage::Claimant;
+    use testkit::serving::{DEPLOYMENT, StorageServer};
+
+    use crate::storage::allocation::Storage;
+    use crate::storage::exclusive::{CacheSegment, ExclusiveStorage};
+
+    const PRED_EPOCH: u64 = 11;
+    const OWN_EPOCH: u64 = 13;
+    const ORDINAL: u32 = 457;
+    const PLANE: &str = "kv 0.ro";
+    const SEG_NAME: &str = "kv 0.ro#0/457";
+    const BYTES: u64 = 4096;
+    const GPU: [u8; 16] = [0xA5; 16];
+
+    let server = StorageServer::start();
+    let scope = Scope {
+        deployment: DEPLOYMENT.into(),
+        group: "model-0".into(),
+        rank: 0,
+    };
+
+    // Predecessor epoch 11 retains exclusive segment `(scope, "kv 0.ro#0/457", BYTES, GPU, 11)`.
+    let mut head = Client::connect(
+        &server.socket,
+        Role::Head {
+            deployment: DEPLOYMENT.into(),
+            epoch: PRED_EPOCH,
+            generation: 1,
+            claim: None,
+        },
+    )
+    .unwrap();
+    let pred_claim = head
+        .claim(Claimant::Head, PRED_EPOCH, vec![scope.clone()], Vec::new())
+        .unwrap();
+    let mut pred_worker = Client::connect(
+        &server.socket,
+        Role::Worker {
+            scope: scope.clone(),
+            generation: 1,
+            claim: pred_claim,
+            epoch: PRED_EPOCH,
+        },
+    )
+    .unwrap();
+    let pred_key = storage::key::exclusive(&scope, SEG_NAME, BYTES, &GPU, PRED_EPOCH);
+    let (pred_storage, _, _) = pred_worker
+        .allocate(
+            Location::Host { numa_node: None },
+            BYTES,
+            Some(Segment {
+                epoch: PRED_EPOCH,
+                ordinal: ORDINAL,
+            }),
+        )
+        .unwrap();
+    pred_worker
+        .put(
+            vec![pred_storage],
+            vec![byte_tensor(
+                pred_key,
+                SEG_NAME.into(),
+                0,
+                BYTES,
+                Sharing::Private,
+            )],
+        )
+        .unwrap();
+
+    // Successor epoch 13 connects to the same rank scope while epoch 11 still retains its tensor.
+    let own_claim = head
+        .claim(Claimant::Head, OWN_EPOCH, vec![scope.clone()], Vec::new())
+        .unwrap();
+    let launch = StorageLaunch {
+        socket: server.socket.to_string_lossy().into_owned(),
+        deployment: DEPLOYMENT.into(),
+        claim: own_claim.0,
+        tcp: None,
+        peers: Vec::new(),
+        epoch: OWN_EPOCH,
+        standby: false,
+        standby_storage: StandbyStorage::default(),
+    };
+    let own_client =
+        StorageClient::connect_rank(&launch, "model-0", 0, 2, StorageContext::default()).unwrap();
+
+    // 1. Structural guard in `StorageClient::restore_segments`: a retained part carrying stale
+    //    `epoch = 11` is refused immediately with `Error::Invariant` on pure CPU.
+    let own_client_bg = Arc::clone(&own_client);
+    platform::background::spawn(
+        std::thread::Builder::new(),
+        platform::Admission::Immediate,
+        move |background| {
+            let file = tempfile::tempfile().expect("backing tempfile");
+            file.set_len(BYTES).expect("size backing tempfile");
+            let fd: OwnedFd = file.into();
+            let cpu_storage =
+                Storage::map_host_units(background, fd, (1, 0, BYTES), BYTES, DeviceId(0), true)
+                    .expect("pure-CPU host unit storage");
+
+            let foreign_parts = [SegmentPart {
+                length: BYTES as usize,
+                column: 0,
+                segment: CacheSegment {
+                    epoch: PRED_EPOCH,
+                    ordinal: ORDINAL,
+                    units: 1,
+                },
+                create: true,
+                kind: platform::SegmentKind::DualReadOnly,
+                local: false,
+            }];
+            let foreign_config = SegmentedConfig {
+                name: PLANE,
+                device: DeviceId(0),
+                parts: &foreign_parts,
+                access: &[],
+                spares: &[],
+            };
+            let err = own_client_bg
+                .restore_segments(background, &foreign_config, &cpu_storage, &[0])
+                .expect_err("restore_segments must reject foreign-epoch retained parts");
+            assert!(
+                matches!(&err, Error::Invariant(msg) if msg.contains("foreign epoch 11") && msg.contains("epoch 13")),
+                "unexpected error: {err:?}"
+            );
+        },
+    )
+    .expect("spawn background thread")
+    .join()
+    .expect("foreign-epoch restore guard test thread");
+
+    // 2. Directly at the Storage Server, epoch 13 publishing under stale epoch 11 reproduces
+    //    `ExclusivePutExists`, whereas publishing under re-tagged `OWN_EPOCH = 13` succeeds.
+    let mut own_worker = Client::connect(
+        &server.socket,
+        Role::Worker {
+            scope: scope.clone(),
+            generation: 2,
+            claim: own_claim,
+            epoch: OWN_EPOCH,
+        },
+    )
+    .unwrap();
+    let (collide_storage, _, _) = own_worker
+        .allocate(
+            Location::Host { numa_node: None },
+            BYTES,
+            Some(Segment {
+                epoch: PRED_EPOCH,
+                ordinal: ORDINAL,
+            }),
+        )
+        .unwrap();
+    let collide_err = own_worker
+        .put(
+            vec![collide_storage],
+            vec![byte_tensor(
+                pred_key,
+                SEG_NAME.into(),
+                0,
+                BYTES,
+                Sharing::Private,
+            )],
+        )
+        .expect_err("duplicate exclusive put under predecessor epoch 11 must fail");
+    assert!(
+        error_chain(&collide_err).contains("exclusive tensor is already retained"),
+        "expected ExclusivePutExists refusal, got: {}",
+        error_chain(&collide_err)
+    );
+
+    let own_key = storage::key::exclusive(&scope, SEG_NAME, BYTES, &GPU, OWN_EPOCH);
+    assert_ne!(own_key, pred_key);
+    let (own_storage, _, _) = own_worker
+        .allocate(
+            Location::Host { numa_node: None },
+            BYTES,
+            Some(Segment {
+                epoch: OWN_EPOCH,
+                ordinal: ORDINAL,
+            }),
+        )
+        .unwrap();
+    own_worker
+        .put(
+            vec![own_storage],
+            vec![byte_tensor(
+                own_key,
+                SEG_NAME.into(),
+                0,
+                BYTES,
+                Sharing::Private,
+            )],
+        )
+        .expect("re-tagged own-epoch segment must coexist with predecessor's retained tensor");
+
+    drop(own_worker);
+    drop(pred_worker);
+}
+
 /// Renders `error` followed by every `source()` cause, since [`Error::Transport`] displays only
 /// what the worker was doing and keeps the Storage Server's message in its source.
 fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {

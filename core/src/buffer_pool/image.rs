@@ -1927,6 +1927,150 @@ fn restore_cross_ledger_publish_pins(ledgers: &mut DenseMap<LedgerId, Arenas>)
     }
 }
 
+/// Reconstructs per-page copy-write compaction pins on owning ledgers from every live in-flight
+/// `Copy` in `copies` whose destination block `cp.write` holds placed pages during
+/// [`BufferPool::from_snapshot`]. Preserves [`ledgers_state`] identically so snapshot formats stay
+/// unchanged.
+fn restore_copy_write_pins(
+    ledgers: &mut DenseMap<LedgerId, Arenas>,
+    copies: &DenseMap<(QueueId, RequestId), Vec<Copy>>,
+    blocks: &Vec<Option<Block>>,
+)
+    requires
+        old(ledgers).wf(),
+        copies.wf(),
+        forall|q: LedgerId|
+            #[trigger] old(ledgers).dom_spec().contains(q) ==> {
+                &&& old(ledgers).map_view()[q].wf()
+                &&& old(ledgers).map_view()[q].spec_ledger() == q
+            },
+        forall|q: LedgerId, idx: u32, h: super::arena::Held|
+            old(ledgers).dom_spec().contains(q) ==> !(#[trigger] old(ledgers).map_view()[q].unheld_contains_spec(idx, h)),
+    ensures
+        final(ledgers).wf(),
+        forall|q: LedgerId|
+            #[trigger] final(ledgers).dom_spec().contains(q) ==> {
+                &&& final(ledgers).map_view()[q].wf()
+                &&& final(ledgers).map_view()[q].spec_ledger() == q
+            },
+        forall|q: LedgerId, idx: u32, h: super::arena::Held|
+            final(ledgers).dom_spec().contains(q) ==> !(#[trigger] final(ledgers).map_view()[q].unheld_contains_spec(idx, h)),
+        ledgers_state(final(ledgers).map_view()) == ledgers_state(old(ledgers).map_view()),
+{
+    let ghost orig = old(ledgers).map_view();
+    let mut pins: Vec<Page> = Vec::new();
+    let cn = copies.len();
+    let mut ti: usize = 0;
+    while ti < cn
+        invariant
+            copies.wf(),
+            cn == copies.keys_spec().len(),
+            0 <= ti <= cn,
+        decreases cn - ti,
+    {
+        let list = copies.val_at(ti);
+        let mut ci: usize = 0;
+        while ci < list.len()
+            invariant
+                0 <= ci <= list@.len(),
+            decreases list@.len() - ci,
+        {
+            let bid = list[ci].write;
+            if bid < blocks.len() {
+                if let Some(b) = &blocks[bid] {
+                    if let Some(paged) = &b.paged {
+                        let mut pi: usize = 0;
+                        while pi < paged.pages.len()
+                            invariant
+                                0 <= pi <= paged.pages@.len(),
+                            decreases paged.pages@.len() - pi,
+                        {
+                            if let crate::storage::Location::Page(page) = paged.pages[pi] {
+                                pins.push(page);
+                            }
+                            pi = pi + 1;
+                        }
+                    }
+                }
+            }
+            ci = ci + 1;
+        }
+        ti = ti + 1;
+    }
+    let mut pi: usize = 0;
+    while pi < pins.len()
+        invariant
+            ledgers.wf(),
+            forall|q: LedgerId| #[trigger] ledgers.dom_spec().contains(q) ==> {
+                &&& ledgers.map_view()[q].wf()
+                &&& ledgers.map_view()[q].spec_ledger() == q
+            },
+            forall|q: LedgerId, idx: u32, h: super::arena::Held|
+                ledgers.dom_spec().contains(q) ==> !(#[trigger] ledgers.map_view()[q].unheld_contains_spec(idx, h)),
+            ledgers_state(ledgers.map_view()) == ledgers_state(orig),
+            0 <= pi <= pins@.len(),
+        decreases pins@.len() - pi,
+    {
+        let page = pins[pi];
+        let mut target: Option<usize> = None;
+        let len = ledgers.len();
+        let mut li: usize = 0;
+        while li < len
+            invariant
+                ledgers.wf(),
+                len == ledgers.keys_spec().len(),
+                0 <= li <= len,
+                match target {
+                    Some(t) => t < len,
+                    None => true,
+                },
+            decreases len - li,
+        {
+            if target.is_none() && ledgers.val_at(li).arena_bytes(page.arena).is_some() {
+                target = Some(li);
+            }
+            li = li + 1;
+        }
+        if let Some(idx) = target {
+            proof {
+                ledgers.lemma_map_view_at(idx as int);
+            }
+            let ghost key = ledgers.keys_spec()[idx as int];
+            let ghost pre_map = ledgers.map_view();
+            {
+                let mut ledger = super::arena::Arenas::vacant();
+                ledgers.swap_val(idx, &mut ledger);
+                proof {
+                    assert(pre_map.dom().contains(key));
+                    assert(ledger == pre_map[key]);
+                }
+                ledger.restore_write_pin(page);
+                ledgers.swap_val(idx, &mut ledger);
+                proof {
+                    let post_map = ledgers.map_view();
+                    assert forall|q: LedgerId| #[trigger] ledgers.dom_spec().contains(q)
+                        implies ledgers.map_view()[q].wf()
+                            && ledgers.map_view()[q].spec_ledger() == q by {
+                        if q != key {
+                            assert(pre_map.dom().contains(q));
+                        }
+                    };
+                    assert(ledgers_state(post_map) =~= ledgers_state(pre_map)) by {
+                        assert(post_map.dom() =~= pre_map.dom());
+                        assert forall|q: LedgerId| #[trigger] post_map.dom().contains(q)
+                            implies ledger_state(post_map[q].view()) == ledger_state(pre_map[q].view()) by {
+                            if q != key {
+                                assert(post_map[q] == pre_map[q]);
+                            }
+                        };
+                    };
+                }
+            }
+        }
+        pi = pi + 1;
+    }
+}
+
 /// Validates that every persisted unpublished publish-retry entry names a slot of the restored
 /// block table. The slot may be empty: the pool keeps a retry whose block it reclaimed until the
 /// retry comes up, and drops it then.
@@ -2734,6 +2878,7 @@ impl BufferPool {
         };
         let mut ledgers = ledgers_from_snapshot(&raw_ledgers)?;
         restore_cross_ledger_publish_pins(&mut ledgers);
+        restore_copy_write_pins(&mut ledgers, &copies, &blocks);
         let mut dirty_ledgers: DenseMap<LedgerId, ()> = DenseMap::new();
         let mut dl_i: usize = 0;
         while dl_i < ledgers.len()

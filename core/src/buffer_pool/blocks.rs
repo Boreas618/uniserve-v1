@@ -2780,15 +2780,15 @@ impl BufferPool {
                 self.store.cache.vals_spec(),
                 self.handoffs.imported_by_block.dom_spec(),
             );
-            reveal(read_sets_inv_fields);
-            reveal(unheld_imported_sound);
-            reveal(imported_sources_wf);
-            self.handoffs.imported_sources.lemma_wf_lens();
             assert(unheld_imported_sound(
                 self.store.blocks@,
                 self.handoffs.imported_sources,
                 self.read_sets.unheld_imported,
             )) by {
+                reveal(read_sets_inv_fields);
+                reveal(unheld_imported_sound);
+                reveal(imported_sources_wf);
+                self.handoffs.imported_sources.lemma_wf_lens();
                 assert forall|k2: ImportSourceKey|
                     #[trigger] self.handoffs.imported_sources.dom_spec().contains(k2)
                 implies {

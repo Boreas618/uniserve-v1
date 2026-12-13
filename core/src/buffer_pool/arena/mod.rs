@@ -251,7 +251,7 @@ pub(crate) use snapshot::{LedgerState, ledger_state};
 pub use types::{
     Allocate, Answered, ArenaState, ArenaView, ArenasView, Deallocate, Demand, ExternalEnded,
     Finished, Fixed, Flight, Held, Hold, Input, Location, Migrate, Migrated, Move, Output, Page,
-    Place, Question, Refused, Repointed, Retirement, Shortage, Stamp, Unpublished,
+    PagePin, Place, Question, Refused, Repointed, Retirement, Shortage, Stamp, Unpublished,
 };
 
 verus! {
@@ -285,7 +285,9 @@ pub struct Arenas {
     /// queued or in flight (`#1433` A1). Keyed by exact `(arena, offset, bytes)` so pinning one
     /// block never pins sibling blocks sharing its `Grow` page set. Reconstructed on
     /// `BufferPool::from_snapshot` from `ro_ledger` external publishes (`FORMATS` stays 17).
-    pub(super) page_pins: DenseMap<(u32, u64, u64), u8>,
+    /// Pages individually pinned against compaction while an active cross-ledger publish copy or
+    /// copy writer targets them. O(1) lookup by `(arena, offset, bytes)`.
+    pub(super) page_pins: DenseMap<(u32, u64, u64), PagePin>,
     /// Derived O(1) index of all active flight source pages (`all_flight_pages[fl.from] == fl.id`).
     pub(super) all_flight_pages: DenseMap<(u32, u64, u64), u64>,
     /// Derived O(1) index of active external-publish flight source pages.
@@ -366,6 +368,7 @@ impl Arenas {
     /// Well-formedness of derived O(1) pin, late-tracking, flight, and publish-demand indices.
     pub open(in crate::buffer_pool::arena) spec fn indices_wf(&self) -> bool {
         &&& self.page_pins.wf()
+        &&& page_pins_wf(self.page_pins.map_view())
         &&& self.late.wf()
         &&& self.late_retired.wf()
         &&& self.flights.wf()
@@ -495,6 +498,7 @@ impl Arenas {
             } by {
                 assert(v.arenas[a] == m.arenas@[a].view());
             };
+            reveal(page_pins_wf);
             reveal(spec_flights_map_wf);
             reveal(spec_flight_index_wf);
             reveal(spec_publish_index_wf);
@@ -1315,12 +1319,71 @@ impl Arenas {
             if let Some(e) = self.arenas[a].held.find(page.offset) {
                 if e.bytes == page.bytes {
                     if let Hold::Live(_) = e.hold {
-                        let _ = self.page_pins.insert(page_key(page), 1u8);
+                        let key = page_key(page);
+                        let writes = match self.page_pins.get(&key) {
+                            Some(cur) => cur.writes,
+                            None => 0u64,
+                        };
+                        let _ = self.page_pins.insert(key, PagePin { publish: true, writes });
                     }
                 }
             }
         }
         proof {
+            reveal(page_pins_wf);
+            let post = self.view();
+            assert(post.owner == pre.owner);
+            assert(post.tag == pre.tag);
+            assert(post.lessee == pre.lessee);
+            assert(post.names == pre.names);
+            assert(post.lessee_open == pre.lessee_open);
+            assert(post.arenas == pre.arenas);
+            assert(post.completed == pre.completed);
+            assert(post.writers == pre.writers);
+            assert(post.retirements == pre.retirements);
+            assert(post.flights == pre.flights);
+            assert(post.question == pre.question);
+            assert(post.pending == pre.pending);
+            assert(post.pending_publishes == pre.pending_publishes);
+            assert(post.fresh == pre.fresh);
+            assert(post.next_id == pre.next_id);
+            assert(post.refusals == pre.refusals);
+            assert(ledger_state(post) == ledger_state(pre));
+        }
+    }
+
+    /// Restores a single copy-write pin on `page` during [`BufferPool::from_snapshot`] without
+    /// emitting outputs or changing [`ledger_state`].
+    pub(crate) fn restore_write_pin(&mut self, page: Page)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).spec_ledger() == old(self).spec_ledger(),
+            ledger_state(final(self).view()) == ledger_state(old(self).view()),
+            unheld_monotone(*old(self), *final(self)),
+    {
+        let ghost pre = self.view();
+        if let Some(a) = position(&self.arenas, page.arena) {
+            proof {
+                assert(self.arenas@[a as int].view() == pre.arenas[a as int]);
+                assert(arena_wf(pre.arenas[a as int].held, pre.arenas[a as int].bytes));
+            }
+            if let Some(e) = self.arenas[a].held.find(page.offset) {
+                if e.bytes == page.bytes {
+                    if let Hold::Live(_) = e.hold {
+                        let key = page_key(page);
+                        let (publish, writes) = match self.page_pins.get(&key) {
+                            Some(cur) => (cur.publish, if cur.writes < u64::MAX { cur.writes + 1 } else { u64::MAX }),
+                            None => (false, 1u64),
+                        };
+                        let _ = self.page_pins.insert(key, PagePin { publish, writes });
+                    }
+                }
+            }
+        }
+        proof {
+            reveal(page_pins_wf);
             let post = self.view();
             assert(post.owner == pre.owner);
             assert(post.tag == pre.tag);
@@ -2315,13 +2378,18 @@ impl Arenas {
             let p = pages[i];
             let ghost prev_v = self.view();
             if self.holds_at(p, Hold::Live(block)) {
-                let was_pinned = self.is_page_pinned(p);
-                let _ = self.page_pins.insert(page_key(p), 1u8);
+                let key = page_key(p);
+                let (was_pinned, writes) = match self.page_pins.get(&key) {
+                    Some(cur) => (true, cur.writes),
+                    None => (false, 0u64),
+                };
+                let _ = self.page_pins.insert(key, PagePin { publish: true, writes });
                 if !was_pinned && !block_fixed && self.flight_from(p).is_none() {
                     fixed_pages.push(p);
                 }
             }
             proof {
+                reveal(page_pins_wf);
                 let cur = self.view();
                 assert forall|q: Page| #[trigger] page_pinned(cur, q) <==> (
                     page_pinned(pre, q) || (
@@ -2392,8 +2460,8 @@ impl Arenas {
     }
 
     /// `UnpinPages`: removes per-page publish pins on `pages` in O(pages.len()); any live page of
-    /// `block` that transitioned `pinned -> unpinned` and is neither block-fixed nor moving is
-    /// stated movable again.
+    /// `block` that transitioned `pinned -> unpinned` (no remaining copy-write pin) and is neither
+    /// block-fixed nor moving is stated movable again.
     pub(super) fn unpin_pages(&mut self, block: BlockId, pages: Vec<Page>)
         requires
             old(self).wf(),
@@ -2418,12 +2486,23 @@ impl Arenas {
                 spec_arenas_wf(self.view()),
                 self.view() == (ArenasView { page_pins: self.view().page_pins, ..pre }),
                 block_fixed == fixed(pre, block),
+                forall|p: Page|
+                    #[trigger] self.view().page_pins.dom().contains(spec_page_key(p)) ==> (
+                        pre.page_pins.dom().contains(spec_page_key(p))
+                        && self.view().page_pins[spec_page_key(p)].writes
+                            == pre.page_pins[spec_page_key(p)].writes
+                    ),
                 forall|p: Page| #[trigger] page_pinned(self.view(), p) <==> (
-                    page_pinned(pre, p) && forall|k: int| 0 <= k < i ==> pages@[k] != p
+                    if (exists|k: int| 0 <= k < i && pages@[k] == p) {
+                        pre.page_pins.dom().contains(spec_page_key(p))
+                            && pre.page_pins[spec_page_key(p)].writes > 0
+                    } else {
+                        page_pinned(pre, p)
+                    }
                 ),
+                movable@.len() > 0 ==> !fixed(pre, block),
                 forall|j: int| 0 <= j < movable@.len() ==> {
                     &&& holds(pre, #[trigger] movable@[j], Hold::Live(block))
-                    &&& !fixed(pre, block)
                     &&& !moving_from(pre, movable@[j])
                     &&& !page_pinned(self.view(), movable@[j])
                 },
@@ -2431,23 +2510,99 @@ impl Arenas {
         {
             let p = pages[i];
             let ghost prev_v = self.view();
-            let was_pinned = self.page_pins.remove(&page_key(p)).is_some();
-            if was_pinned && !block_fixed && self.holds_at(p, Hold::Live(block)) && self.flight_from(p).is_none() {
+            let ghost old_movable = movable@;
+            let key = page_key(p);
+            let became_unpinned = match self.page_pins.remove(&key) {
+                Some(cur) => {
+                    if cur.writes > 0 {
+                        let _ = self.page_pins.insert(key, PagePin { publish: false, writes: cur.writes });
+                        false
+                    } else {
+                        true
+                    }
+                }
+                None => false,
+            };
+            if became_unpinned && !block_fixed && self.holds_at(p, Hold::Live(block)) && self.flight_from(p).is_none() {
                 movable.push(p);
             }
             proof {
+                reveal(page_pins_wf);
                 let cur = self.view();
+                assert forall|q: Page|
+                    #[trigger] cur.page_pins.dom().contains(spec_page_key(q)) implies (
+                        pre.page_pins.dom().contains(spec_page_key(q))
+                        && cur.page_pins[spec_page_key(q)].writes
+                            == pre.page_pins[spec_page_key(q)].writes
+                    ) by {
+                    if q == p {
+                        assert(prev_v.page_pins.dom().contains(spec_page_key(p)));
+                    } else {
+                        if spec_page_key(q) == spec_page_key(p) {
+                            lemma_page_key_injective(q, p);
+                        }
+                        assert(cur.page_pins.dom().contains(spec_page_key(q)) == prev_v.page_pins.dom().contains(spec_page_key(q)));
+                        assert(cur.page_pins[spec_page_key(q)] == prev_v.page_pins[spec_page_key(q)]);
+                    }
+                };
                 assert forall|q: Page| #[trigger] page_pinned(cur, q) <==> (
-                    page_pinned(pre, q) && forall|k: int| 0 <= k < i + 1 ==> pages@[k] != q
+                    if (exists|k: int| 0 <= k < i + 1 && pages@[k] == q) {
+                        pre.page_pins.dom().contains(spec_page_key(q))
+                            && pre.page_pins[spec_page_key(q)].writes > 0
+                    } else {
+                        page_pinned(pre, q)
+                    }
                 ) by {
                     if q == p {
                         assert(pages@[i as int] == q);
-                        assert(!page_pinned(cur, q));
+                        if prev_v.page_pins.dom().contains(spec_page_key(p)) {
+                            assert(prev_v.page_pins[spec_page_key(p)].writes == pre.page_pins[spec_page_key(p)].writes);
+                        } else {
+                            if pre.page_pins.dom().contains(spec_page_key(p)) && pre.page_pins[spec_page_key(p)].writes > 0 {
+                                assert(page_pinned(pre, p));
+                                assert(page_pinned(prev_v, p));
+                            }
+                        }
                     } else {
                         if spec_page_key(q) == spec_page_key(p) {
                             lemma_page_key_injective(q, p);
                         }
                         assert(page_pinned(cur, q) == page_pinned(prev_v, q));
+                        if exists|k: int| 0 <= k < i + 1 && pages@[k] == q {
+                            let k = choose|k: int| 0 <= k < i + 1 && pages@[k] == q;
+                            assert(k < i);
+                        }
+                    }
+                };
+                assert(movable@.len() > 0 ==> !fixed(pre, block));
+                assert forall|j: int| 0 <= j < movable@.len() implies {
+                    &&& holds(pre, #[trigger] movable@[j], Hold::Live(block))
+                    &&& !moving_from(pre, movable@[j])
+                    &&& !page_pinned(self.view(), movable@[j])
+                } by {
+                    let m = movable@[j];
+                    if j < old_movable.len() {
+                        assert(m == old_movable[j]);
+                        assert(holds(pre, m, Hold::Live(block)));
+                        assert(!moving_from(pre, m));
+                        assert(!page_pinned(prev_v, m));
+                        if m != p {
+                            if spec_page_key(m) == spec_page_key(p) {
+                                lemma_page_key_injective(m, p);
+                            }
+                            assert(!page_pinned(self.view(), m));
+                        } else {
+                            assert(!prev_v.page_pins.dom().contains(spec_page_key(p)));
+                            assert(!page_pinned(self.view(), m));
+                        }
+                    } else {
+                        assert(m == p);
+                        assert(became_unpinned);
+                        assert(holds(self.view(), p, Hold::Live(block)));
+                        assert(holds(pre, m, Hold::Live(block)));
+                        assert(!moving_from(self.view(), p));
+                        assert(!moving_from(pre, m));
+                        assert(!page_pinned(self.view(), m));
                     }
                 };
             }
@@ -2468,7 +2623,14 @@ impl Arenas {
             reveal(unpin_pages_updated);
             assert(unpin_pages_updated(pre, post, pages@)) by {
                 assert(post.page_pins == s1.page_pins);
-                assert forall|q: Page| #[trigger] page_pinned(post, q) <==> (page_pinned(pre, q) && !pages@.contains(q)) by {
+                assert forall|q: Page| #[trigger] page_pinned(post, q) <==> (
+                    if pages@.contains(q) {
+                        pre.page_pins.dom().contains(spec_page_key(q))
+                            && pre.page_pins[spec_page_key(q)].writes > 0
+                    } else {
+                        page_pinned(pre, q)
+                    }
+                ) by {
                     assert(page_pinned(post, q) == page_pinned(s1, q));
                     if pages@.contains(q) {
                         let k = choose|k: int| 0 <= k < pages@.len() && pages@[k] == q;
@@ -2476,6 +2638,304 @@ impl Arenas {
                     } else {
                         assert forall|k: int| 0 <= k < pages@.len() implies pages@[k] != q by {};
                     }
+                };
+            };
+            assert(fixity_stated(s1, post, s1));
+            lemma_held_unchanged(pre, post, input);
+            lemma_records_same(pre, post, input);
+            lemma_inv_kept(pre, post);
+            lemma_fixity_emitted(s1, post, s1, pre, post, input);
+        }
+    }
+
+    /// `PinWrite`: pins each live page of `block` in `pages` against compaction for an active copy
+    /// writer (`writes += 1`) in O(pages.len()). Emits `Output::Fixed(true)` strictly for pages
+    /// transitioning `unfixed -> fixed`.
+    pub(super) fn pin_write(&mut self, block: BlockId, pages: Vec<Page>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_take(old(self).view(), final(self).view(), Input::PinWrite { block, pages }),
+            unheld_monotone(*old(self), *final(self)),
+    {
+        let ghost pre = self.view();
+        let ghost input = Input::PinWrite { block, pages };
+        let block_fixed = self.is_fixed(block);
+        let mut fixed_pages: Vec<Page> = Vec::new();
+        let mut i: usize = 0;
+        while i < pages.len()
+            invariant
+                0 <= i <= pages@.len(),
+                self.outputs.wf(),
+                self.pending.wf(),
+                self.pending_publishes.wf(),
+                self.names.wf(),
+                self.indices_wf(),
+                spec_arenas_wf(self.view()),
+                self.view() == (ArenasView { page_pins: self.view().page_pins, ..pre }),
+                block_fixed == fixed(pre, block),
+                forall|p: Page| #[trigger] page_pinned(self.view(), p) <==> (
+                    page_pinned(pre, p) || (
+                        exists|k: int| 0 <= k < i && pages@[k] == p && holds(pre, p, Hold::Live(block))
+                    )
+                ),
+                forall|j: int| 0 <= j < fixed_pages@.len() ==> {
+                    &&& holds(pre, #[trigger] fixed_pages@[j], Hold::Live(block))
+                    &&& page_pinned(self.view(), fixed_pages@[j])
+                },
+            decreases pages@.len() - i,
+        {
+            let p = pages[i];
+            let ghost prev_v = self.view();
+            if self.holds_at(p, Hold::Live(block)) {
+                let key = page_key(p);
+                let (was_pinned, publish, writes) = match self.page_pins.get(&key) {
+                    Some(cur) => (
+                        true,
+                        cur.publish,
+                        if cur.writes < u64::MAX { cur.writes + 1 } else { u64::MAX },
+                    ),
+                    None => (false, false, 1u64),
+                };
+                let _ = self.page_pins.insert(key, PagePin { publish, writes });
+                if !was_pinned && !block_fixed && self.flight_from(p).is_none() {
+                    fixed_pages.push(p);
+                }
+            }
+            proof {
+                reveal(page_pins_wf);
+                let cur = self.view();
+                assert forall|q: Page| #[trigger] page_pinned(cur, q) <==> (
+                    page_pinned(pre, q) || (
+                        exists|k: int| 0 <= k < i + 1 && pages@[k] == q && holds(pre, q, Hold::Live(block))
+                    )
+                ) by {
+                    if q == p {
+                        assert(holds(prev_v, p, Hold::Live(block)) == holds(pre, p, Hold::Live(block)));
+                        if holds(pre, p, Hold::Live(block)) {
+                            assert(pages@[i as int] == q);
+                            assert(cur.page_pins.dom().contains(spec_page_key(p)));
+                            assert(page_pinned(cur, q));
+                        } else {
+                            assert(cur.page_pins == prev_v.page_pins);
+                            assert(page_pinned(cur, q) == page_pinned(prev_v, q));
+                            if exists|k: int| 0 <= k < i + 1 && pages@[k] == q && holds(pre, q, Hold::Live(block)) {
+                                assert(false);
+                            }
+                        }
+                    } else {
+                        if spec_page_key(q) == spec_page_key(p) {
+                            lemma_page_key_injective(q, p);
+                        }
+                        assert(page_pinned(cur, q) == page_pinned(prev_v, q));
+                        if exists|k: int| 0 <= k < i + 1 && pages@[k] == q && holds(pre, q, Hold::Live(block)) {
+                            let k = choose|k: int| 0 <= k < i + 1 && pages@[k] == q && holds(pre, q, Hold::Live(block));
+                            assert(k < i);
+                        }
+                    }
+                };
+            }
+            i = i + 1;
+        }
+        let ghost pinned_view = self.view();
+        proof {
+            assert forall|j: int| 0 <= j < fixed_pages@.len() implies stated_fixity(pinned_view, #[trigger] fixed_pages@[j], true) by {
+                assert(holds(pinned_view, fixed_pages@[j], Hold::Live(block)));
+                assert(page_pinned(pinned_view, fixed_pages@[j]));
+            };
+        }
+        self.note_late_retired(&fixed_pages);
+        self.state_fixity(fixed_pages, true, Ghost(pinned_view));
+        proof {
+            let post = self.view();
+            reveal(pin_write_updated);
+            assert(pin_write_updated(pre, post, block, pages@)) by {
+                assert(post.page_pins == pinned_view.page_pins);
+                assert forall|q: Page| #[trigger] page_pinned(post, q) <==> (
+                    page_pinned(pre, q) || (pages@.contains(q) && holds(pre, q, Hold::Live(block)))
+                ) by {
+                    assert(page_pinned(post, q) == page_pinned(pinned_view, q));
+                    if pages@.contains(q) && holds(pre, q, Hold::Live(block)) {
+                        let k = choose|k: int| 0 <= k < pages@.len() && pages@[k] == q;
+                        assert(0 <= k < pages@.len());
+                    }
+                    if exists|k: int| 0 <= k < pages@.len() && pages@[k] == q && holds(pre, q, Hold::Live(block)) {
+                        let k = choose|k: int| 0 <= k < pages@.len() && pages@[k] == q && holds(pre, q, Hold::Live(block));
+                        assert(pages@[k] == q);
+                    }
+                };
+            };
+            assert(fixity_stated(pinned_view, post, pinned_view));
+            lemma_held_unchanged(pre, post, input);
+            lemma_records_same(pre, post, input);
+            lemma_inv_kept(pre, post);
+            lemma_fixity_emitted(pinned_view, post, pinned_view, pre, post, input);
+        }
+    }
+
+    /// `UnpinWrite`: decrements the copy-writer pin count on each page in `pages` in
+    /// O(pages.len()); any live page of `block` whose pins drop to zero (`!publish && writes == 0`)
+    /// and is neither block-fixed nor moving is stated movable again.
+    pub(super) fn unpin_write(&mut self, block: BlockId, pages: Vec<Page>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_take(old(self).view(), final(self).view(), Input::UnpinWrite { block, pages }),
+            unheld_monotone(*old(self), *final(self)),
+    {
+        let ghost pre = self.view();
+        let ghost input = Input::UnpinWrite { block, pages };
+        let block_fixed = self.is_fixed(block);
+        let mut movable: Vec<Page> = Vec::new();
+        let mut i: usize = 0;
+        while i < pages.len()
+            invariant
+                0 <= i <= pages@.len(),
+                self.outputs.wf(),
+                self.pending.wf(),
+                self.pending_publishes.wf(),
+                self.names.wf(),
+                self.indices_wf(),
+                spec_arenas_wf(self.view()),
+                self.view() == (ArenasView { page_pins: self.view().page_pins, ..pre }),
+                block_fixed == fixed(pre, block),
+                forall|p: Page| #[trigger] page_pinned(self.view(), p) ==> page_pinned(pre, p),
+                forall|p: Page|
+                    (forall|k: int| 0 <= k < i ==> pages@[k] != p)
+                        ==> (#[trigger] page_pinned(self.view(), p) == page_pinned(pre, p)),
+                forall|p: Page|
+                    pre.page_pins.dom().contains(spec_page_key(p)) && pre.page_pins[spec_page_key(p)].publish
+                        ==> (#[trigger] self.view().page_pins.dom().contains(spec_page_key(p))
+                            && self.view().page_pins[spec_page_key(p)].publish),
+                movable@.len() > 0 ==> !fixed(pre, block),
+                forall|j: int| 0 <= j < movable@.len() ==> {
+                    &&& holds(pre, #[trigger] movable@[j], Hold::Live(block))
+                    &&& !moving_from(pre, movable@[j])
+                    &&& !page_pinned(self.view(), movable@[j])
+                },
+            decreases pages@.len() - i,
+        {
+            let p = pages[i];
+            let ghost prev_v = self.view();
+            let ghost old_movable = movable@;
+            let key = page_key(p);
+            let became_unpinned = match self.page_pins.remove(&key) {
+                Some(cur) => {
+                    let next_writes = if cur.writes > 0 { cur.writes - 1 } else { 0 };
+                    if cur.publish || next_writes > 0 {
+                        let _ = self.page_pins.insert(
+                            key,
+                            PagePin { publish: cur.publish, writes: next_writes },
+                        );
+                        false
+                    } else {
+                        true
+                    }
+                }
+                None => false,
+            };
+            if became_unpinned && !block_fixed && self.holds_at(p, Hold::Live(block)) && self.flight_from(p).is_none() {
+                movable.push(p);
+            }
+            proof {
+                reveal(page_pins_wf);
+                let cur = self.view();
+                assert forall|q: Page| #[trigger] page_pinned(cur, q) implies page_pinned(pre, q) by {
+                    if q == p {
+                        assert(page_pinned(prev_v, p));
+                    } else {
+                        if spec_page_key(q) == spec_page_key(p) {
+                            lemma_page_key_injective(q, p);
+                        }
+                        assert(page_pinned(cur, q) == page_pinned(prev_v, q));
+                    }
+                };
+                assert forall|q: Page|
+                    (forall|k: int| 0 <= k < i + 1 ==> pages@[k] != q)
+                    implies (#[trigger] page_pinned(cur, q) == page_pinned(pre, q)) by {
+                    assert(pages@[i as int] != q);
+                    if spec_page_key(q) == spec_page_key(p) {
+                        lemma_page_key_injective(q, p);
+                    }
+                    assert(page_pinned(cur, q) == page_pinned(prev_v, q));
+                };
+                assert forall|q: Page|
+                    pre.page_pins.dom().contains(spec_page_key(q)) && pre.page_pins[spec_page_key(q)].publish
+                    implies (#[trigger] cur.page_pins.dom().contains(spec_page_key(q))
+                        && cur.page_pins[spec_page_key(q)].publish) by {
+                    assert(prev_v.page_pins.dom().contains(spec_page_key(q)));
+                    assert(prev_v.page_pins[spec_page_key(q)].publish);
+                    if q != p {
+                        if spec_page_key(q) == spec_page_key(p) {
+                            lemma_page_key_injective(q, p);
+                        }
+                        assert(cur.page_pins.dom().contains(spec_page_key(q)));
+                        assert(cur.page_pins[spec_page_key(q)] == prev_v.page_pins[spec_page_key(q)]);
+                    }
+                };
+                assert(movable@.len() > 0 ==> !fixed(pre, block));
+                assert forall|j: int| 0 <= j < movable@.len() implies {
+                    &&& holds(pre, #[trigger] movable@[j], Hold::Live(block))
+                    &&& !moving_from(pre, movable@[j])
+                    &&& !page_pinned(self.view(), movable@[j])
+                } by {
+                    let m = movable@[j];
+                    if j < old_movable.len() {
+                        assert(m == old_movable[j]);
+                        assert(holds(pre, m, Hold::Live(block)));
+                        assert(!moving_from(pre, m));
+                        assert(!page_pinned(prev_v, m));
+                        if m != p {
+                            if spec_page_key(m) == spec_page_key(p) {
+                                lemma_page_key_injective(m, p);
+                            }
+                            assert(!page_pinned(self.view(), m));
+                        } else {
+                            assert(!prev_v.page_pins.dom().contains(spec_page_key(p)));
+                            assert(!page_pinned(self.view(), m));
+                        }
+                    } else {
+                        assert(m == p);
+                        assert(became_unpinned);
+                        assert(holds(self.view(), p, Hold::Live(block)));
+                        assert(holds(pre, m, Hold::Live(block)));
+                        assert(!moving_from(self.view(), p));
+                        assert(!moving_from(pre, m));
+                        assert(!page_pinned(self.view(), m));
+                    }
+                };
+            }
+            i = i + 1;
+        }
+        let ghost s1 = self.view();
+        proof {
+            assert forall|j: int| 0 <= j < movable@.len() implies stated_fixity(s1, #[trigger] movable@[j], false) by {
+                assert(holds(s1, movable@[j], Hold::Live(block)));
+                assert(!fixed(s1, block));
+                assert(!moving_from(s1, movable@[j]));
+                assert(!page_pinned(s1, movable@[j]));
+            };
+        }
+        self.state_fixity(movable, false, Ghost(s1));
+        proof {
+            let post = self.view();
+            reveal(unpin_write_updated);
+            assert(unpin_write_updated(pre, post, pages@)) by {
+                assert(post.page_pins == s1.page_pins);
+                assert forall|q: Page| #[trigger] page_pinned(post, q) implies page_pinned(pre, q) by {
+                    assert(page_pinned(post, q) == page_pinned(s1, q));
+                };
+                assert forall|q: Page| !pages@.contains(q) implies (#[trigger] page_pinned(post, q) == page_pinned(pre, q)) by {
+                    assert(page_pinned(post, q) == page_pinned(s1, q));
+                    assert forall|k: int| 0 <= k < pages@.len() implies pages@[k] != q by {};
+                };
+                assert forall|q: Page|
+                    pre.page_pins.dom().contains(spec_page_key(q)) && pre.page_pins[spec_page_key(q)].publish
+                    implies #[trigger] page_pinned(post, q) by {
+                    assert(s1.page_pins.dom().contains(spec_page_key(q)));
+                    assert(page_pinned(post, q) == page_pinned(s1, q));
                 };
             };
             assert(fixity_stated(s1, post, s1));
@@ -2756,6 +3216,8 @@ impl Machine for Arenas {
             Input::Pin { queue, block } => self.pin(queue, block),
             Input::PinPages { block, pages } => self.pin_pages(block, pages),
             Input::UnpinPages { block, pages } => self.unpin_pages(block, pages),
+            Input::PinWrite { block, pages } => self.pin_write(block, pages),
+            Input::UnpinWrite { block, pages } => self.unpin_write(block, pages),
             Input::Close { client } => self.close(client),
             Input::Resize { arena, bytes } => self.resize(arena, bytes),
             Input::Publish { demands } => self.publish(demands),
