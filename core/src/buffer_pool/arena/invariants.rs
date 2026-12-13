@@ -1619,7 +1619,7 @@ pub open spec fn turn(pre: ArenasView, post: ArenasView, input: Input, p: Page, 
 /// The holds the end `f` of the move `fl` turns its source and destination into.
 pub open spec fn turn_by(post: ArenasView, f: Finished, fl: Flight, p: Page, from: Hold, to: Hold) -> bool {
     let retired = to == Hold::Retired { retirement: fl.id } && retired_with(post, fl.id, finish_readers(f, fl));
-    ||| (fl.from == p && from == Hold::Live(fl.block) && (f.spec_ok() || fl.released.is_some() || fl.repoint) && retired)
+    ||| (fl.from == p && from == Hold::Live(fl.block) && (f.spec_ok() || fl.released.is_some()) && retired)
     ||| (!fl.repoint && fl.to == Location::Page(p) && from == Hold::Moving { move_id: fl.id } && f.spec_ok()
         && fl.released.is_none() && to == Hold::Live(fl.block))
     ||| (!fl.repoint && fl.to == Location::Page(p) && from == Hold::Moving { move_id: fl.id } && f.spec_ok()
@@ -1798,7 +1798,7 @@ pub open spec fn end_ok(post: ArenasView, f: Finished, fl: Flight) -> bool {
     let mover = finish_mover(f, fl);
     &&& forall|k: int| 0 <= k < post.flights.len() ==> (#[trigger] post.flights[k]).id != fl.id
     &&& if !fl.external {
-        if f.spec_ok() || fl.released.is_some() || fl.repoint {
+        if f.spec_ok() || fl.released.is_some() {
             holds(post, fl.from, Hold::Retired { retirement: fl.id }) && retired_with_mover(post, fl.id, readers, mover)
         } else {
             holds(post, fl.from, Hold::Live(fl.block))
