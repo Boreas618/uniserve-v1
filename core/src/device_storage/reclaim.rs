@@ -2176,6 +2176,60 @@ impl ReclaimQueue {
         None
     }
 
+    /// Whether no GPU window or pending request is active (what a handover boundary requires).
+    pub(crate) closed spec fn spec_boundary_quiescent(&self) -> bool {
+        self.windows@.len() == 0
+            && self.window_waiters@.len() == 0
+            && self.pending@.len() == 0
+    }
+
+    /// Whether no GPU window or pending request is active (overruns and demands may cross).
+    pub(crate) fn is_boundary_quiescent(&self) -> (res: bool)
+        requires
+            self.wf(),
+        ensures
+            res == self.spec_boundary_quiescent(),
+    {
+        self.windows.is_empty() && self.window_waiters.is_empty() && self.pending.is_empty()
+    }
+
+    /// Connected live processes `(proc_id, deployment, epoch)`.
+    pub(crate) fn live_procs(&self) -> &[(ProcId, DeploymentId, EpochId)] {
+        self.live_procs.as_slice()
+    }
+
+    /// Looks up `(deployment, epoch)` for a connected `proc_id`, if registered.
+    pub(crate) fn live_proc_epoch(&self, proc_id: ProcId) -> Option<(DeploymentId, EpochId)>
+        requires
+            self.wf(),
+    {
+        if let Some(li) = self.find_live(proc_id) {
+            let (_, dep, epoch) = self.live_procs[li];
+            Some((dep, epoch))
+        } else {
+            None
+        }
+    }
+
+    /// Number of queued outputs waiting to be popped.
+    pub(crate) closed spec fn spec_output_len(&self) -> nat {
+        self.outputs.view().len()
+    }
+
+    /// Pops one queued output, decreasing [`Self::spec_output_len`] by one when `Some`.
+    pub(crate) fn pop_output(&mut self) -> (res: Option<ReclaimOutput>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            match res {
+                Some(_) => final(self).spec_output_len() < old(self).spec_output_len(),
+                None => final(self).spec_output_len() == 0,
+            },
+    {
+        self.outputs.pop_front()
+    }
+
     fn has_pending_on(&self, gpu: LocationId) -> (res: bool)
         ensures
             res <==> exists|i: int| 0 <= i < self.pending@.len() && self.pending@[i].gpu == gpu,
