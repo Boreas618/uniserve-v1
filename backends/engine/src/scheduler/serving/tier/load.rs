@@ -131,6 +131,7 @@ impl Scheduler {
             if let Some(block_id) = self.blocks.catalogue.id_of(key) {
                 self.blocks.catalogue.reused(block_id);
             }
+            self.blocks.catalogue.protect_for_load(key);
         }
         self.tier.loading.push(Loading {
             load,
@@ -245,8 +246,9 @@ impl Scheduler {
     }
 
     /// Exact count of named unheld shared blocks in `(group, ctx)` eligible for cache eviction or
-    /// host demotion, excluding resident prefix blocks pinned by active non-yielding host-tier
-    /// [`Loading`] operations on `group`.
+    /// host demotion, excluding blocks currently covered by in-flight host-tier demotions
+    /// (`eviction_demotes` / `storing.store.demotes()`) and resident prefix blocks pinned by
+    /// active non-yielding host-tier [`Loading`] operations on `group`.
     pub(in crate::scheduler::serving) fn evictable_unheld_named_count(
         &self,
         group: usize,
@@ -254,8 +256,24 @@ impl Scheduler {
     ) -> usize {
         let contexts = self.serving.contexts();
         let base = contexts.unheld_named_count(group, ctx);
-        if base == 0 || self.tier.loading.is_empty() {
-            return base;
+        if base == 0 {
+            return 0;
+        }
+        let catalogue_evictable = self
+            .arenas
+            .contexts
+            .get(ctx)
+            .map(|&class| self.blocks.catalogue.evictable_len(class));
+        if catalogue_evictable == Some(0) {
+            return 0;
+        }
+        let effective_base = if self.groups.len() <= 1 {
+            catalogue_evictable.map_or(base, |evictable| base.min(evictable))
+        } else {
+            base
+        };
+        if effective_base == 0 || self.tier.loading.is_empty() {
+            return effective_base;
         }
         let active_loads: Vec<&Loading> = self
             .tier
@@ -264,7 +282,7 @@ impl Scheduler {
             .filter(|l| !l.yielding && l.group == group && !l.protected_by_ctx.is_empty())
             .collect();
         if active_loads.is_empty() {
-            return base;
+            return effective_base;
         }
         let mut protected = 0usize;
         if active_loads.len() == 1 {
@@ -299,7 +317,14 @@ impl Scheduler {
                 }
             }
         }
-        base.saturating_sub(protected)
+        let unheld_unprotected = base.saturating_sub(protected);
+        if self.groups.len() <= 1 {
+            catalogue_evictable.map_or(unheld_unprotected, |evictable| {
+                unheld_unprotected.min(evictable)
+            })
+        } else {
+            unheld_unprotected
+        }
     }
 
     /// Whether `(group, ctx)` holds at least one named unheld shared block eligible for eviction

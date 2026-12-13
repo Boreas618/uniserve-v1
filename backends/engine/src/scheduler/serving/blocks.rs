@@ -158,7 +158,8 @@ impl Scheduler {
                 .filter_map(|block| block.4.flatten())
                 .collect();
             self.note_cache_blocks(&ids);
-            self.take(publish.learned(ids));
+            self.take(publish.learned(ids.clone()));
+            self.sync_catalogue_held_ids(&ids);
             return;
         }
         self.blocks.publishes.insert(publish, blocks);
@@ -326,7 +327,8 @@ impl Scheduler {
                     .collect(),
             };
             self.note_cache_blocks(&ids);
-            self.take(waiting.publish.learned(ids));
+            self.take(waiting.publish.learned(ids.clone()));
+            self.sync_catalogue_held_ids(&ids);
             self.perform();
             self.offer(request, offered);
         }
@@ -393,6 +395,7 @@ impl Scheduler {
         for &(context, index, key) in &blocks {
             if let Some(block) = self.blocks.catalogue.id_of(&key) {
                 self.blocks.catalogue.reused(block);
+                self.sync_catalogue_held(block);
             }
             if let Some(app_ctx) = first_appended
                 && self
@@ -1087,7 +1090,7 @@ impl Scheduler {
             return false;
         }
         if let Some(key) = self.blocks.catalogue.forget(reclaim.block()) {
-            self.tier.eviction_demotes.remove(&key);
+            self.clear_eviction_demote(&key);
             if self.block_events_observed() {
                 self.block_event(BlockEvent::Changed {
                     key: key.0,
@@ -2416,7 +2419,7 @@ impl Scheduler {
         for &block in &unheld {
             if let Some(key) = self.can_demote_on_evict(block) {
                 if self.tier.storing.contains_key(&key) {
-                    self.tier.eviction_demotes.insert(key);
+                    self.mark_eviction_demote(key);
                 } else {
                     self.tier.offered.insert(key);
                     self.take(Input::Demote { block });
@@ -2429,7 +2432,7 @@ impl Scheduler {
         self.perform();
         for key in demote_keys {
             if self.tier.storing.contains_key(&key) {
-                self.tier.eviction_demotes.insert(key);
+                self.mark_eviction_demote(key);
             }
         }
         self.flush_evicts();
@@ -2770,7 +2773,8 @@ impl Scheduler {
             entry.handoff.moving = false;
         }
         self.note_cache_blocks(&ids);
-        self.take(migrate.migrated(ids));
+        self.take(migrate.migrated(ids.clone()));
+        self.sync_catalogue_held_ids(&ids);
         self.perform();
         self.release_held(id);
     }

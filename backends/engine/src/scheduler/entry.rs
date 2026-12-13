@@ -291,6 +291,14 @@ impl<T> CellMap<T> {
         })
     }
 
+    /// Iterates every occupied value in descending `(ctx, idx)` order without sorting.
+    pub(super) fn descending_values(&self) -> impl Iterator<Item = &T> {
+        self.rows
+            .iter()
+            .rev()
+            .flat_map(|row| row.iter().rev().flatten())
+    }
+
     /// Consumes every occupied value in descending `(ctx, idx)` order without sorting.
     pub(super) fn into_descending_values(self) -> impl Iterator<Item = T> {
         self.rows
