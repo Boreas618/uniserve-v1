@@ -11,7 +11,7 @@
 //! | the same | that mapping registered with this process's NIXL agent | this host's READs from another host into it and WRITEs from it into another host | the same |
 //! | device storage | its CUDA VMM allocation imported on its GPU, every GPU that can address it granted access | copy engines | while the GPU's context is held ([`super::contexts`]) |
 //! | the same | that mapping registered with the NIXL agent | this host's READs and WRITEs, as above | the same |
-//! | a byte range of either, an exposure to another host names | a place of that range's bytes in the staging of the exposure's peer: storage of the range's end this process created and registered once ([`super::staging`]), which the range is copied into for a READ and out of for a landed WRITE | another host's READs and WRITEs, which reach the place alone | the place until the server ends the exposure ([`super::network::Exposure`]), the staging until the peer's connection ends |
+//! | a byte range of either, an exposure to another host names | a place of that range's bytes in the staging of the exposure's peer: storage of the range's end this process created and registered ([`super::staging`]), which the range is copied into for a READ and out of for a landed WRITE | another host's READs and WRITEs, which reach the place alone | the place and its chunk until the server ends every exposure holding a place in that chunk ([`super::network::Exposure`]) |
 //! | host storage, a host region's part | a mapping of the GPU's own, registered in its context (for reads alone where the device supports it) | the GPU's copy engines | the same |
 //! | another host's device allocation | its fabric handle imported on the GPU that runs the copy | copy engines | the task |
 //!
