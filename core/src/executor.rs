@@ -50,8 +50,8 @@ pub use word::*;
 
 verus! {
 
-/// Position index in a worker group's device block table.
-pub type Position = u32;
+/// TableRow index in a worker group's device block table.
+pub type TableRow = u32;
 
 /// Unit index in the group's buffer pool region.
 pub type Unit = u32;

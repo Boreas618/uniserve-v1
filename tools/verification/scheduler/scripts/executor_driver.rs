@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use hlse_core::replay::{JsonValue, ReplayDriver, StepAction, TraceReplay, TraceStep};
-use hlse_core::executor::{BatchSeq, Position, Rank, Sequencer, Unit, Watermark, merge};
+use hlse_core::executor::{BatchSeq, TableRow, Rank, Sequencer, Unit, Watermark, merge};
 
 /// A stamp job's index in the model's `stamps` sequence (from 1).
 type StampId = u64;
@@ -29,12 +29,12 @@ type StampId = u64;
 /// last batch handed before it (`after`).
 #[derive(Clone, Copy, Debug)]
 enum TableJob {
-    Map { position: Position, unit: Unit },
-    Stamp { id: StampId, position: Position, unit: Unit, after: BatchSeq },
+    Map { position: TableRow, unit: Unit },
+    Stamp { id: StampId, position: TableRow, unit: Unit, after: BatchSeq },
 }
 
 /// The entries one batch reads, ascending by position.
-type Reads = Vec<(Position, Unit)>;
+type Reads = Vec<(TableRow, Unit)>;
 
 /// The executor of one group: its parties, and what the model holds beside them.
 struct Group {
@@ -49,13 +49,13 @@ struct Group {
     /// Per rank, how many table jobs it applied (`applied`).
     applied: Vec<usize>,
     /// Per rank, its device block table (`tbl`).
-    tables: Vec<BTreeMap<Position, Unit>>,
+    tables: Vec<BTreeMap<TableRow, Unit>>,
     /// Per rank, its batches still open with the entries each read at its launch (`running`).
     running: Vec<BTreeMap<BatchSeq, Reads>>,
     /// Per release, the stamp each rank gave it, `None` before the rank applied it (`stamps`).
     stamps: BTreeMap<StampId, Vec<Option<BatchSeq>>>,
     /// Per release every rank stamped, its position, unit and merged stamp.
-    merged: BTreeMap<StampId, (Position, Unit, BatchSeq)>,
+    merged: BTreeMap<StampId, (TableRow, Unit, BatchSeq)>,
     /// Per rank, the number it last reported to the word (`ended`).
     reported: Vec<BatchSeq>,
 }
@@ -139,7 +139,7 @@ fn largest_done(st: &JsonValue, r_name: &str) -> BatchSeq {
 struct Names {
     ranks: Vec<String>,
     positions: Vec<String>,
-    position_ids: BTreeMap<String, Position>,
+    position_ids: BTreeMap<String, TableRow>,
     unit_ids: BTreeMap<String, Unit>,
 }
 
@@ -152,7 +152,7 @@ impl Names {
         let mut units: Vec<String> = init.get("free").as_tla_set().iter().map(|v| v.as_str().to_owned()).collect();
         units.sort();
 
-        let position_ids = positions.iter().enumerate().map(|(i, s)| (s.clone(), i as Position)).collect();
+        let position_ids = positions.iter().enumerate().map(|(i, s)| (s.clone(), i as TableRow)).collect();
         let unit_ids = units.iter().enumerate().map(|(i, s)| (s.clone(), (i + 1) as Unit)).collect();
         Self { ranks, positions, position_ids, unit_ids }
     }
@@ -161,12 +161,12 @@ impl Names {
         self.ranks.iter().position(|r| r == name).unwrap_or_else(|| panic!("unknown rank {name}"))
     }
 
-    fn entry(&self, pair: &JsonValue) -> (Position, Unit) {
+    fn entry(&self, pair: &JsonValue) -> (TableRow, Unit) {
         let arr = pair.as_arr();
         (self.position_ids[arr[0].as_str()], self.unit_ids[arr[1].as_str()])
     }
 
-    fn release(&self, q: &JsonValue) -> (Position, Unit, BatchSeq) {
+    fn release(&self, q: &JsonValue) -> (TableRow, Unit, BatchSeq) {
         (self.position_ids[q.get("p").as_str()], self.unit_ids[q.get("u").as_str()], q.get("s").as_u64())
     }
 }
@@ -193,7 +193,7 @@ fn assert_matches(g: &Group, st: &JsonValue, names: &Names, ctx: &str) {
         assert_eq!(g.reported[r], st.get("ended").tla_fn_get(r_name).as_u64(), "{ctx}: ended[{r_name}]");
 
         let tla_tbl = st.get("tbl").tla_fn_get(r_name);
-        let expected_table: BTreeMap<Position, Unit> = names
+        let expected_table: BTreeMap<TableRow, Unit> = names
             .positions
             .iter()
             .filter(|p| tla_tbl.tla_fn_get(p).as_str() != "none")
