@@ -2540,7 +2540,7 @@ impl DeviceModel {
     ///
     /// Safe to call as soon as the caller will emit no future `Wait(_, p)` or `Observe(p)`.
     /// Any already-queued `Wait(_, p)` retains `(stream, pos)` inline so `Pass` does not need `p`.
-    pub fn forget_point(&mut self, p: usize)
+    fn forget_point(&mut self, p: usize)
         requires
             old(self).inv(),
         ensures
@@ -2584,99 +2584,58 @@ impl DeviceModel {
     }
 
     /// Dynamically registers a fresh rank (with reported batch `0`), preserving `inv()`.
-    pub fn add_rank(&mut self) -> (rank: Option<usize>)
+    fn add_rank(&mut self)
         requires
             old(self).inv(),
         ensures
             final(self).inv(),
-            match rank {
-                Some(r) => r as nat == old(self).spec_reported().len()
-                    && final(self).spec_reported() == old(self).spec_reported().push(0u64),
-                None => *final(self) == *old(self),
-            },
+            Self::spec_add_rank(*old(self), *final(self)),
     {
         if self.reported.len() >= usize::MAX - 1 {
-            return None;
+            self.refuse(Rule::Capacity);
+            return;
         }
         let ghost pre = *self;
-        let r = self.reported.len();
         self.reported.push(0);
         proof {
             reveal(uses_valid);
             reveal(completion);
             assert(self.spec_reported() == pre.spec_reported().push(0u64));
         }
-        Some(r)
     }
 
     /// Dynamically registers a fresh range (`direct` or page), preserving `inv()`.
-    pub fn add_range(&mut self, direct: bool) -> (range: Option<usize>)
+    fn add_range(&mut self, direct: bool)
         requires
             old(self).inv(),
         ensures
             final(self).inv(),
-            match range {
-                Some(x) => x as nat == old(self).spec_ranges().len()
-                    && final(self).spec_ranges() == old(self).spec_ranges().push(RangeRecord {
-                        direct,
-                        read_only: false,
-                        guard: false,
-                        mapping: if direct { Mapping::Free } else { Mapping::Owned },
-                        epoch: 0,
-                        written: None,
-                        remapped: 0,
-                    }),
-                None => *final(self) == *old(self),
-            },
+            Self::spec_add_range(*old(self), *final(self), direct, false, false),
     {
-        self.add_range_with(direct, false, false)
+        self.add_range_with(direct, false, false);
     }
 
     /// Dynamically registers a hardware read-only alias range (`ImmutableArena` `ro`, retained
     /// weights), preserving `inv()`.
-    pub fn add_read_only_range(&mut self, direct: bool) -> (range: Option<usize>)
+    fn add_read_only_range(&mut self, direct: bool)
         requires
             old(self).inv(),
         ensures
             final(self).inv(),
-            match range {
-                Some(x) => x as nat == old(self).spec_ranges().len()
-                    && final(self).spec_ranges() == old(self).spec_ranges().push(RangeRecord {
-                        direct,
-                        read_only: true,
-                        guard: false,
-                        mapping: if direct { Mapping::Free } else { Mapping::Owned },
-                        epoch: 0,
-                        written: None,
-                        remapped: 0,
-                    }),
-                None => *final(self) == *old(self),
-            },
+            Self::spec_add_range(*old(self), *final(self), direct, true, false),
     {
-        self.add_range_with(direct, true, false)
+        self.add_range_with(direct, true, false);
     }
 
     /// Dynamically registers a permanently unmapped `GuardPage` boundary range, preserving `inv()`.
-    pub fn add_guard_range(&mut self) -> (range: Option<usize>)
+    fn add_guard_range(&mut self)
         requires
             old(self).inv(),
         ensures
             final(self).inv(),
-            match range {
-                Some(x) => x as nat == old(self).spec_ranges().len()
-                    && final(self).spec_ranges() == old(self).spec_ranges().push(RangeRecord {
-                        direct: true,
-                        read_only: false,
-                        guard: true,
-                        mapping: Mapping::Free,
-                        epoch: 0,
-                        written: None,
-                        remapped: 0,
-                    }),
-                None => *final(self) == *old(self),
-            },
+            Self::spec_add_range(*old(self), *final(self), true, false, true),
     {
-        self.add_range_with(true, false, true)
+        self.add_range_with(true, false, true);
     }
 
     fn add_range_with(
@@ -2684,31 +2643,19 @@ impl DeviceModel {
         direct: bool,
         read_only: bool,
         guard: bool,
-    ) -> (range: Option<usize>)
+    )
         requires
             old(self).inv(),
             guard ==> direct,
         ensures
             final(self).inv(),
-            match range {
-                Some(x) => x as nat == old(self).spec_ranges().len()
-                    && final(self).spec_ranges() == old(self).spec_ranges().push(RangeRecord {
-                        direct,
-                        read_only,
-                        guard,
-                        mapping: if direct { Mapping::Free } else { Mapping::Owned },
-                        epoch: 0,
-                        written: None,
-                        remapped: 0,
-                    }),
-                None => *final(self) == *old(self),
-            },
+            Self::spec_add_range(*old(self), *final(self), direct, read_only, guard),
     {
         if self.ranges.len() >= usize::MAX - 1 {
-            return None;
+            self.refuse(Rule::Capacity);
+            return;
         }
         let ghost pre = *self;
-        let x = self.ranges.len();
         let rec = RangeRecord {
             direct,
             read_only,
@@ -2863,29 +2810,25 @@ impl DeviceModel {
                 };
             };
         }
-        Some(x)
     }
 
     /// Dynamically registers a fresh held arena unit, preserving `inv()`.
-    pub fn add_unit(&mut self) -> (unit: Option<usize>)
+    fn add_unit(&mut self)
         requires
             old(self).inv(),
         ensures
             final(self).inv(),
-            match unit {
-                Some(u) => u as nat == old(self).spec_units().len()
-                    && final(self).spec_units() == old(self).spec_units().push(UnitRecord { held: true, grown: 0, stamp: 0 }),
-                None => *final(self) == *old(self),
-            },
+            Self::spec_add_unit(*old(self), *final(self)),
     {
         proof {
             lemma_bounds(*self);
         }
         if self.units.len() >= usize::MAX - 1 {
-            return None;
+            self.refuse(Rule::Capacity);
+            return;
         }
         let ghost pre = *self;
-        let u = self.units.len();
+        let ghost u = self.units.len();
         self.units.push(UnitRecord { held: true, grown: 0, stamp: 0 });
         self.tbl_refs.push(0);
         self.dtbl_refs.push(0);
@@ -2957,30 +2900,25 @@ impl DeviceModel {
                 lemma_count_unit_zero(self.dtbl@, u, self.dtbl@.len() as int);
             };
         }
-        Some(u)
     }
 
     /// Dynamically registers a fresh empty device-table entry owned by `stream`, preserving `inv()`.
-    pub fn add_entry(&mut self, stream: usize) -> (entry: Option<usize>)
+    fn add_entry(&mut self, stream: usize)
         requires
             old(self).inv(),
         ensures
             final(self).inv(),
-            match entry {
-                Some(e) => stream < old(self).spec_items().len()
-                    && e as nat == old(self).spec_entry_streams().len()
-                    && final(self).spec_entry_streams() == old(self).spec_entry_streams().push(stream),
-                None => *final(self) == *old(self),
-            },
+            Self::spec_add_entry(*old(self), *final(self), stream),
     {
         proof {
             lemma_bounds(*self);
         }
         if stream >= self.items_len.len() || self.entry_streams.len() >= usize::MAX - 1 {
-            return None;
+            self.refuse(Rule::Capacity);
+            return;
         }
         let ghost pre = *self;
-        let e = self.entry_streams.len();
+        let ghost e = self.entry_streams.len();
         self.entry_streams.push(stream);
         self.stream_has_entries.set(stream, true);
         self.tbl.push(TableSlot { unit: None, grown: 0 });
@@ -3132,21 +3070,16 @@ impl DeviceModel {
                 };
             };
         }
-        Some(e)
     }
 
     /// Dynamically registers a fresh empty stream, extending every horizon row and live point's
     /// cover with `0`, preserving `inv()`.
-    pub fn add_stream(&mut self) -> (stream: Option<usize>)
+    fn add_stream(&mut self)
         requires
             old(self).inv(),
         ensures
             final(self).inv(),
-            match stream {
-                Some(s) => s as nat == old(self).spec_items().len()
-                    && final(self).spec_items() == old(self).spec_items().push(Seq::<Item>::empty()),
-                None => *final(self) == *old(self),
-            },
+            Self::spec_add_stream(*old(self), *final(self)),
     {
         proof {
             lemma_bounds(*self);
@@ -3154,7 +3087,8 @@ impl DeviceModel {
         }
         let old_n = self.items_len.len();
         if old_n >= usize::MAX - 1 {
-            return None;
+            self.refuse(Rule::Capacity);
+            return;
         }
         let ghost pre = *self;
         let new_n = old_n + 1;
@@ -3428,7 +3362,6 @@ impl DeviceModel {
                 };
             };
         }
-        Some(old_n)
     }
 
     /// Whether arena unit `u` is currently held.
@@ -3537,6 +3470,19 @@ impl DeviceModel {
         } else {
             None
         }
+    }
+
+    /// The number of registered streams.
+    pub fn streams_len(&self) -> (len: usize)
+        requires
+            self.inv(),
+        ensures
+            len == self.spec_items().len(),
+    {
+        proof {
+            lemma_bounds(*self);
+        }
+        self.items_len.len()
     }
 
     /// The number of registered ranks.
@@ -3809,6 +3755,14 @@ impl Machine for DeviceModel {
             DeviceInput::SetEntry { entry, unit } => self.set_entry(entry, unit),
             DeviceInput::GiveBack { unit } => self.give_back(unit),
             DeviceInput::Grow { unit } => self.grow(unit),
+            DeviceInput::ForgetPoint { point } => self.forget_point(point),
+            DeviceInput::AddRank => self.add_rank(),
+            DeviceInput::AddRange { direct } => self.add_range(direct),
+            DeviceInput::AddReadOnlyRange { direct } => self.add_read_only_range(direct),
+            DeviceInput::AddGuardRange => self.add_guard_range(),
+            DeviceInput::AddUnit => self.add_unit(),
+            DeviceInput::AddEntry { stream } => self.add_entry(stream),
+            DeviceInput::AddStream => self.add_stream(),
         }
     }
 

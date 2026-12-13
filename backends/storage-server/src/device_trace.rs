@@ -775,7 +775,10 @@ unmap t=11 range=addr:0x1000
                 None
             );
             // Forget `p0` immediately: `Pass(1)` still sees `(stream=0, pos)` inline on the wait.
-            model.forget_point(p0);
+            assert_eq!(
+                step(&mut model, DeviceInput::ForgetPoint { point: p0 }),
+                None
+            );
             assert_eq!(
                 step(&mut model, DeviceInput::Observe { point: p0 }),
                 Some(Rule::Unknown)
@@ -810,7 +813,10 @@ unmap t=11 range=addr:0x1000
                 assert_eq!(step(&mut model, DeviceInput::Pass { stream: 1 }), None);
             }
             assert_eq!(step(&mut model, DeviceInput::Observe { point: p1 }), None);
-            model.forget_point(p1);
+            assert_eq!(
+                step(&mut model, DeviceInput::ForgetPoint { point: p1 }),
+                None
+            );
             assert_eq!(
                 step(
                     &mut model,
