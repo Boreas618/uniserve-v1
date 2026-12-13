@@ -158,7 +158,8 @@ impl Scheduler {
                 .filter_map(|block| block.4.flatten())
                 .collect();
             self.note_cache_blocks(&ids);
-            self.take(publish.learned(ids));
+            self.take(publish.learned(ids.clone()));
+            self.sync_catalogue_held_ids(&ids);
             return;
         }
         self.blocks.publishes.insert(publish, blocks);
@@ -369,7 +370,8 @@ impl Scheduler {
                     .collect(),
             };
             self.note_cache_blocks(&ids);
-            self.take(waiting.publish.learned(ids));
+            self.take(waiting.publish.learned(ids.clone()));
+            self.sync_catalogue_held_ids(&ids);
             self.perform();
             self.offer(request, offered);
         }
@@ -436,6 +438,7 @@ impl Scheduler {
         for &(context, index, key) in &blocks {
             if let Some(block) = self.blocks.catalogue.id_of(&key) {
                 self.blocks.catalogue.reused(block);
+                self.sync_catalogue_held(block);
             }
             if let Some(app_ctx) = first_appended
                 && self
@@ -1130,7 +1133,7 @@ impl Scheduler {
             return false;
         }
         if let Some(key) = self.blocks.catalogue.forget(reclaim.block()) {
-            self.tier.eviction_demotes.remove(&key);
+            self.clear_eviction_demote(&key);
             if self.block_events_observed() {
                 self.block_event(BlockEvent::Changed {
                     key: key.0,
@@ -1905,9 +1908,8 @@ impl Scheduler {
             if let Some((rw, ro)) = self.dual_pair(arena)
                 && arena == rw
             {
-                if self.free_pool_bytes(rw, ro)? == 0
-                    && self.allocator.bytes(ro) <= self.arenas.part_bytes_of(ro)?
-                {
+                let ro_above_floor = self.allocator.bytes(ro) > self.arenas.part_bytes_of(ro)?;
+                if !self.can_grow_dual_mutable(rw, ro, ro_above_floor)? {
                     return Ok(true);
                 }
             } else {
@@ -2497,7 +2499,7 @@ impl Scheduler {
         for &block in &unheld {
             if let Some(key) = self.can_demote_on_evict(block) {
                 if self.tier.storing.contains_key(&key) {
-                    self.tier.eviction_demotes.insert(key);
+                    self.mark_eviction_demote(key);
                 } else {
                     self.tier.offered.insert(key);
                     self.take(Input::Demote { block });
@@ -2510,7 +2512,7 @@ impl Scheduler {
         self.perform();
         for key in demote_keys {
             if self.tier.storing.contains_key(&key) {
-                self.tier.eviction_demotes.insert(key);
+                self.mark_eviction_demote(key);
             }
         }
         self.flush_evicts();
@@ -2539,13 +2541,6 @@ impl Scheduler {
             if let Some((rw, ro)) = self.dual_pair(arena)
                 && arena == rw
             {
-                let free_pool = match self.free_pool_bytes(rw, ro) {
-                    Ok(bytes) => bytes,
-                    Err(error) => {
-                        self.fail(error);
-                        return false;
-                    }
-                };
                 let ro_part = match self.arenas.part_bytes_of(ro) {
                     Ok(part) => part,
                     Err(error) => {
@@ -2553,7 +2548,15 @@ impl Scheduler {
                         return false;
                     }
                 };
-                if free_pool > 0 || self.allocator.bytes(ro) > ro_part {
+                let can_grow =
+                    match self.can_grow_dual_mutable(rw, ro, self.allocator.bytes(ro) > ro_part) {
+                        Ok(v) => v,
+                        Err(error) => {
+                            self.fail(error);
+                            return false;
+                        }
+                    };
+                if can_grow {
                     let entry = deficits.entry(rw).or_default();
                     *entry = (*entry).max(deficit);
                 }
@@ -2860,7 +2863,8 @@ impl Scheduler {
             entry.handoff.moving = false;
         }
         self.note_cache_blocks(&ids);
-        self.take(migrate.migrated(ids));
+        self.take(migrate.migrated(ids.clone()));
+        self.sync_catalogue_held_ids(&ids);
         self.perform();
         self.release_held(id);
     }

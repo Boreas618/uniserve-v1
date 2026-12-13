@@ -69,10 +69,10 @@ fn lock_acquired(ts: &mut ThreadLockState, input: ThreadLockInput) -> bool {
     }
 }
 
-use crate::Background;
 pub use crate::observability::{
     SlowOpSink, SlowOpThresholds, set_slow_op_sink, set_slow_op_thresholds,
 };
+use crate::{Background, Reclaim};
 
 #[derive(Clone, Copy)]
 enum Side {
@@ -617,11 +617,17 @@ pub fn check_enter_launch_barrier() -> Result<(), GateError> {
 
 /// Validates lock rank 1 (`DeviceWindow`) before running `acquire`, then records the held window
 /// in [`ThreadLockState`] until the returned [`GateGuard`] drops. A device's window measures its
-/// memory around driver calls, so only background work enters one ([`Background`]).
+/// memory around driver calls, so only external background work enters one ([`Background`]):
+/// `cuda-reclaim` and per-device park lanes are refused immediately with
+/// [`GateError::LockOrderViolation`] because `MeasuredWindow` holds `DeviceWindow` across
+/// `reclaim::flush()`.
 pub(crate) fn try_enter_device_window<T>(
     _background: &Background,
     acquire: impl FnOnce() -> T,
 ) -> Result<(T, GateGuard), GateError> {
+    if crate::reclaim::on_reclaimer() || crate::reclaim::on_park_reclaimer() {
+        return Err(GateError::LockOrderViolation);
+    }
     let mut ts = LOCK_STATE.get();
     lock_unit(&mut ts, ThreadLockInput::EnterDeviceWindow)?;
     let value = acquire();
@@ -651,7 +657,7 @@ pub(crate) fn enter_device_window<T>(
 /// Validates lock rank 3 (`GraphDriver`) before running `acquire`, then records the held lock in
 /// [`ThreadLockState`] until the returned [`GateGuard`] drops.
 pub(crate) fn try_enter_graph_driver<T>(
-    _background: &Background,
+    _reclaim: &Reclaim,
     acquire: impl FnOnce() -> T,
 ) -> Result<(T, GateGuard), GateError> {
     let mut ts = LOCK_STATE.get();
@@ -673,10 +679,10 @@ pub(crate) fn try_enter_graph_driver<T>(
 /// violation.
 #[track_caller]
 pub(crate) fn enter_graph_driver<T>(
-    background: &Background,
+    reclaim: &Reclaim,
     acquire: impl FnOnce() -> T,
 ) -> (T, GateGuard) {
-    try_enter_graph_driver(background, acquire)
+    try_enter_graph_driver(reclaim, acquire)
         .unwrap_or_else(|err| panic!("graph driver lock entry violated lock order: {err:?}"))
 }
 
@@ -779,23 +785,21 @@ pub fn run_plan_gated<T>(has_scratch: bool, call: impl FnOnce() -> T) -> T {
 /// collective submission). Immediately returns `Err(GateError::DriverOpWhileSubmit)` if this
 /// thread holds a graph-launch guard or participates in any [`GroupHold`].
 ///
-/// Only background work makes such a call ([`Background`]). When the caller's capability yields
-/// to online steps ([`crate::Admission::Slack`]), the outermost entry first waits for the slack
-/// of the online steps in flight, for a time [`crate::step_slack`]'s rule bounds.
+/// Only background or deferred-release work makes such a call ([`Background`] / [`Reclaim`]).
+/// When the caller's capability yields to online steps ([`crate::Admission::Slack`]), the
+/// outermost entry first waits for the slack of the online steps in flight, for a time
+/// [`crate::step_slack`]'s rule bounds.
 #[track_caller]
-pub fn try_enter_driver_op(
-    background: &Background,
-    tag: &'static str,
-) -> Result<GateGuard, GateError> {
+pub fn try_enter_driver_op(reclaim: &Reclaim, tag: &'static str) -> Result<GateGuard, GateError> {
     let caller = Location::caller();
-    let site = await_step_slack_at(background, caller);
+    let site = await_step_slack_at(reclaim, caller);
     try_enter_driver_op_at(tag, caller, site)
 }
 
 /// Enters a driver-syncing CUDA call (re-entrant; yields priority to collective submission).
 #[track_caller]
-pub fn enter_driver_op(background: &Background, tag: &'static str) -> GateGuard {
-    try_enter_driver_op(background, tag)
+pub fn enter_driver_op(reclaim: &Reclaim, tag: &'static str) -> GateGuard {
+    try_enter_driver_op(reclaim, tag)
         .unwrap_or_else(|err| panic!("driver-op `{tag}` violated lock order: {err:?}"))
 }
 
@@ -805,25 +809,25 @@ pub fn enter_driver_op(background: &Background, tag: &'static str) -> GateGuard 
 /// A caller that serializes its driver calls under a lock of its own waits here *before* it
 /// takes that lock, so a thread that waits for slack never keeps another thread's call out.
 #[track_caller]
-pub(crate) fn await_step_slack(background: &Background) -> Option<crate::step_slack::Site> {
-    await_step_slack_at(background, Location::caller())
+pub(crate) fn await_step_slack(reclaim: &Reclaim) -> Option<crate::step_slack::Site> {
+    await_step_slack_at(reclaim, Location::caller())
 }
 
 fn await_step_slack_at(
-    background: &Background,
+    reclaim: &Reclaim,
     caller: &'static Location<'static>,
 ) -> Option<crate::step_slack::Site> {
     // A call nested in another holds the gate already: only the outermost one is admitted.
     if LOCK_STATE.get().driver_op_depth() > 0 {
         return None;
     }
-    crate::step_slack::admit(background.slack(), caller)
+    crate::step_slack::admit(reclaim.slack(), caller)
 }
 
 /// Enters the driver-syncing CUDA call [`await_step_slack`] returned `site` for.
 #[track_caller]
 pub(crate) fn enter_driver_op_admitted(
-    _background: &Background,
+    _reclaim: &Reclaim,
     tag: &'static str,
     site: Option<crate::step_slack::Site>,
 ) -> GateGuard {

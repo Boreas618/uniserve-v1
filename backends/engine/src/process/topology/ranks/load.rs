@@ -223,7 +223,7 @@ impl ModelRunner {
 }
 
 use hlse_core::updater::FIRST_GENERATION;
-use platform::Background;
+use platform::{Background, Reclaim};
 
 /// What the ranks of a start load onto.
 #[derive(Clone, Copy)]
@@ -433,10 +433,11 @@ fn unshared_groups(
 
 /// Aborts `owned`, the communicators of a startup that failed before a worker took them, on the
 /// release thread ([`platform::reclaim::defer`]): every release queued before ran already, and
-/// what an abort defers runs inside it.
-fn abort_groups(background: &Background, owned: Vec<ops::Group>) {
+/// what an abort defers runs inline inside it without re-entering `reclaim::flush` or
+/// `MeasuredWindow`.
+fn abort_groups(reclaim: &Reclaim, owned: Vec<ops::Group>) {
     for group in owned {
-        if let Err(error) = group.abort(background) {
+        if let Err(error) = group.abort_deferred(reclaim) {
             tracing::warn!(
                 %error,
                 "aborting an unspawned rank's communicator during startup unwind failed"

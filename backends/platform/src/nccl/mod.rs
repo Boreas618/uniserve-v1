@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex};
 
 use ffi::{Handle, api};
 
-use crate::Background;
 use crate::sys::nccl as sys;
+use crate::{Background, Reclaim};
 use crate::{DeviceId, Error, Lease, PrimaryContext, Result, Stream, lock};
 
 /// `graphUsageMode` 1: the communicator's collectives are captured into CUDA graphs, at most one
@@ -211,11 +211,18 @@ impl CommLifecycle {
         self.check_status_with(status, raw, |handle| api.check_comm(status, call, handle))
     }
 
-    fn abort(&self, background: &Background) -> Result<()> {
+    /// Executes `ncclCommAbort` on a live communicator without calling `reclaim::flush()` or
+    /// opening `MeasuredWindow`. Returns `Some((device, before_driver))` when `snapshot` was
+    /// requested and a live communicator was aborted so an external caller with `&Background` can
+    /// settle `StorageTag::Process` afterward.
+    fn abort_raw(
+        &self,
+        snapshot: bool,
+    ) -> Result<Option<(DeviceId, Option<crate::private::DriverSnapshot>)>> {
         let (released_context, device_for_settle, before_driver, res) = {
             let mut state = lock(&self.teardown);
             if !matches!(*state, TeardownState::Live(_)) {
-                return Ok(());
+                return Ok(None);
             }
             #[cfg(test)]
             if let Some(hook) = &self.on_abort {
@@ -223,25 +230,28 @@ impl CommLifecycle {
                 self.raw.store(0, Ordering::Release);
                 drop(state);
                 drop(prev);
-                return hook();
+                hook()?;
+                return Ok(None);
             }
             let api = api()?;
             let context = match std::mem::replace(&mut *state, TeardownState::Aborted) {
                 TeardownState::Live(context) => context,
-                _ => return Ok(()),
+                _ => return Ok(None),
             };
             let Some(context) = context else {
                 self.raw.store(0, Ordering::Release);
-                return Ok(());
+                return Ok(None);
             };
             let device = context.device();
             let raw = self.raw.swap(0, Ordering::AcqRel) as Handle;
             if raw.is_null() {
                 drop(state);
                 drop(context);
-                return Ok(());
+                return Ok(None);
             }
-            let before_driver = crate::private::snapshot_driver(device);
+            let before_driver = snapshot
+                .then(|| crate::private::snapshot_driver(device))
+                .flatten();
             let res = match context.enter() {
                 Ok(_guard) => {
                     // SAFETY: `teardown` guarantees `raw` is torn down once and never concurrently
@@ -255,18 +265,27 @@ impl CommLifecycle {
         };
         // Drop the retained primary context outside the `teardown` lock before settling memory.
         drop(released_context);
+        res.map(|()| Some((device_for_settle, before_driver)))
+    }
+
+    fn abort(&self, background: &Background) -> Result<()> {
+        let settled = self.abort_raw(true)?;
         // Settle driver-attributed process memory outside the `teardown` lock so entering
         // `MeasuredWindow` never blocks a concurrent worker thread checking `is_aborted`.
-        let prior = crate::private::process_bytes(device_for_settle);
-        if let Ok(window) = crate::private::MeasuredWindow::enter(
-            background,
-            device_for_settle,
-            crate::private::StorageTag::Process,
-            prior,
-        ) {
-            let _ = window.settle_observed_since(before_driver);
+        // This method requires `&Background`, so `cuda-reclaim` callbacks (`&Reclaim`) cannot call
+        // it at compile time and must use `Communicator::abort_deferred`.
+        if let Some((device_for_settle, before_driver)) = settled {
+            let prior = crate::private::process_bytes(device_for_settle);
+            if let Ok(window) = crate::private::MeasuredWindow::enter(
+                background,
+                device_for_settle,
+                crate::private::StorageTag::Process,
+                prior,
+            ) {
+                let _ = window.settle_observed_since(before_driver);
+            }
         }
-        res
+        Ok(())
     }
 }
 
@@ -906,6 +925,18 @@ impl Communicator {
         let _ = crate::reclaim::flush(background);
         self.lifecycle.abort(background)
     }
+
+    /// Aborts the communicator from a deferred release callback on `cuda-reclaim` (`&Reclaim`).
+    ///
+    /// Drops any attached symmetric heap inline on `cuda-reclaim` and calls `ncclCommAbort`
+    /// without invoking `reclaim::flush()` or opening `MeasuredWindow` (which would violate the
+    /// acyclic `lock_device_window -> park lanes -> cuda-reclaim` hierarchy). External callers
+    /// that need immediate `StorageTag::Process` settlement call [`Self::abort`] with
+    /// `&Background` instead.
+    pub fn abort_deferred(mut self, _reclaim: &Reclaim) -> Result<()> {
+        drop(self.symmetric.take());
+        self.lifecycle.abort_raw(false).map(|_| ())
+    }
 }
 
 /// An element type NCCL moves, as `nccl.h` declares it (`ncclDataType_t`): what a collective's
@@ -1250,6 +1281,44 @@ mod tests {
                 })
                 .unwrap();
             assert_eq!(observed_after_destroy, Some(0));
+        })
+    }
+
+    /// Regression for the AB-BA deadlock between `MeasuredWindow` (holds `lock_device_window`
+    /// while flushing `cuda-reclaim`) and `reclaim::defer(abort_groups)` (runs
+    /// `Communicator::abort_deferred` on `cuda-reclaim`): deferred abort must complete cleanly
+    /// while another thread holds `lock_device_window` and calls `reclaim::flush`.
+    #[test]
+    fn deferred_abort_completes_under_held_device_window_without_abba_deadlock() {
+        crate::background::run(crate::Admission::Immediate, |background| {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::{Arc, Mutex};
+
+            use super::{CommLifecycle, Handle, TeardownState};
+
+            let scope = crate::context::TestDeviceScope::new();
+            let _entered = scope.enter();
+            let device = crate::DeviceId(0);
+            let aborted = Arc::new(AtomicBool::new(false));
+            let aborted_hook = Arc::clone(&aborted);
+            let lifecycle = Arc::new(CommLifecycle {
+                raw: std::sync::atomic::AtomicUsize::new(0x5678_usize as Handle as usize),
+                teardown: Mutex::new(TeardownState::Live(None)),
+                on_abort: Some(Box::new(move || {
+                    aborted_hook.store(true, Ordering::Release);
+                    Ok(())
+                })),
+            });
+
+            let lifecycle_for_reclaim = Arc::clone(&lifecycle);
+            let _window = crate::private::lock_device_window(background, device);
+            crate::reclaim::defer(move |_reclaim| {
+                lifecycle_for_reclaim.abort_raw(false)?;
+                Ok(())
+            });
+            crate::reclaim::flush(background).unwrap();
+            assert!(aborted.load(Ordering::Acquire));
+            assert!(lifecycle.is_aborted());
         })
     }
 }

@@ -1,7 +1,7 @@
 //! Daemon connection transport, front windowing, egress relay, pending handler fetches, and reader
 //! thread lifecycle owned by [`EpochLoop`](super::EpochLoop).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -46,6 +46,10 @@ pub(in crate::process) struct ControlLinks {
     /// Handlers waiting for what they asked the daemon (`wire::Fetch` / `wire::FetchMedia`),
     /// keyed by command id.
     pub(in crate::process) fetches: Arc<Mutex<HashMap<u64, FetchWaiter>>>,
+    /// In-flight `(front, command_id)` engine operations awaiting a `wire::Operated` reply.
+    /// Tracked so shutdown can refuse all pending RPCs immediately before multi-second GPU
+    /// teardown begins.
+    pending_operated: BTreeSet<(usize, u64)>,
 }
 
 impl ControlLinks {
@@ -81,6 +85,7 @@ impl ControlLinks {
             readers,
             announced: None,
             fetches: Arc::default(),
+            pending_operated: BTreeSet::new(),
         })
     }
 
@@ -162,6 +167,11 @@ impl ControlLinks {
         }
     }
 
+    /// Records an in-flight engine operation `(front, id)` that expects a `wire::Operated` reply.
+    pub(in crate::process) fn track_operated(&mut self, front: usize, id: u64) {
+        self.pending_operated.insert((front, id));
+    }
+
     /// Sends an `Operated` response on `front`, turning `InvalidInput` (oversized message) into a
     /// structured refusal frame so the daemon never hangs waiting for a reply.
     pub(in crate::process) fn send_operated(
@@ -170,6 +180,7 @@ impl ControlLinks {
         id: u64,
         operated: wire::Operated,
     ) {
+        self.pending_operated.remove(&(front, id));
         let Some(Some(connection)) = self.fronts.get_mut(front) else {
             return;
         };
@@ -190,8 +201,27 @@ impl ControlLinks {
         self.send(front, from_engine::Kind::Operated(operated), None);
     }
 
+    /// Immediately refuses every in-flight `Operated` RPC still awaiting a worker-pool completion
+    /// once the control loop exits into shutdown, so daemon callers (such as `FormatEvents`,
+    /// `HandleBytes`, or `Route`) fail over to a live engine immediately rather than blocking until
+    /// GPU teardown closes the request sockets.
+    pub(in crate::process) fn fail_pending_operated(&mut self, reason: &str) {
+        let pending: Vec<(usize, u64)> = std::mem::take(&mut self.pending_operated)
+            .into_iter()
+            .collect();
+        for (front, id) in pending {
+            let operated = wire::Operated {
+                id,
+                error: reason.to_owned(),
+                reports: None,
+            };
+            self.send_operated(front, id, operated);
+        }
+    }
+
     /// Closes front `front`'s connection and drops any pending handler fetch waiting on it.
     pub(in crate::process) fn close_front(&mut self, front: usize) {
+        self.pending_operated.retain(|&(f, _)| f != front);
         if let Some(slot) = self.fronts.get_mut(front)
             && let Some(connection) = slot.take()
         {
@@ -243,8 +273,12 @@ impl ControlLinks {
         Ok(front)
     }
 
-    /// Non-blocking fault shutdown: closes only the process link without waiting on reader joins.
+    /// Non-blocking fault shutdown: shuts down every live request front and the process link
+    /// without waiting on reader joins.
     pub(in crate::process) fn shutdown_fault(&self) {
+        for connection in self.fronts.iter().flatten() {
+            connection.shutdown();
+        }
         self.process.shutdown();
     }
 

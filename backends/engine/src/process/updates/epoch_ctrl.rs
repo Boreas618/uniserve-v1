@@ -76,6 +76,15 @@ impl EpochLoop {
                 if let Err(error) = &result
                     && !crate::error::has_partial_unmap(error)
                 {
+                    if crate::process::control::host::epoch_shutting_down() {
+                        tracing::debug!(
+                            gpu = %platform::DeviceUuid(gpu),
+                            bytes,
+                            error = %format!("{error:#}"),
+                            "Storage Server GPU reclaim unwound during epoch shutdown"
+                        );
+                        return Ok(());
+                    }
                     // A failed pass says nothing about what the epoch could still give back, so
                     // it is reported as a failure with its cause, never as an exhausted epoch.
                     let reason = format!("{error:#}");
@@ -1407,24 +1416,49 @@ impl EpochLoop {
         if !self.draining_now(drain_gen) {
             return;
         }
-        if lock(&self.storage.switch_host).has_attached_hosts()
-            && let Ok((schedulers, head, binding)) = self.segment_parts()
-        {
+        if let Ok((schedulers, head, binding)) = self.segment_parts() {
+            let detach_hosts = lock(&self.storage.switch_host).has_attached_hosts();
             let switch_host = Arc::clone(&self.storage.switch_host);
             self.dispatch(FnJob::new(
                 Lane::Serial,
-                move |_| {
-                    operations::reclaim::detach_switch_hosts(
+                move |background| {
+                    let overflow = epoch::release_overflow_dual_rw(
+                        background,
                         &schedulers,
                         &head,
                         &binding,
-                        &switch_host,
-                    )
+                    );
+                    let detached = if detach_hosts {
+                        Some(operations::reclaim::detach_switch_hosts(
+                            &schedulers,
+                            &head,
+                            &binding,
+                            &switch_host,
+                        ))
+                    } else {
+                        None
+                    };
+                    (overflow, detached)
                 },
-                move |detached: Result<()>, proc: &mut EpochLoop, _| {
+                move |(overflow, detached), proc: &mut EpochLoop, _| {
+                    match overflow {
+                        Ok(releases) => {
+                            for (devices, bytes) in releases {
+                                proc.report_shrunk(devices, bytes);
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                epoch,
+                                error = %format!("{error:#}"),
+                                "releasing overflow epoch-private kv_rw segments on drain \
+                                 completion failed"
+                            );
+                        }
+                    }
                     // The session is still open here, so a refusal is a failure of the detach
                     // itself; the regions it left attached retire with the session.
-                    if let Err(error) = detached {
+                    if let Some(Err(error)) = detached {
                         tracing::warn!(
                             epoch,
                             error = %format!("{error:#}"),

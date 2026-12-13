@@ -205,7 +205,7 @@ impl Scheduler {
                 submitted,
             }) = self.tier.storing.remove(&key)
             else {
-                self.tier.eviction_demotes.remove(&key);
+                self.clear_eviction_demote(&key);
                 continue;
             };
             if let Some(bytes) = submitted
@@ -227,7 +227,10 @@ impl Scheduler {
             } else {
                 end
             };
-            let was_eviction_demote = self.tier.eviction_demotes.remove(&key);
+            let was_eviction_demote = self.clear_eviction_demote(&key);
+            if demotes {
+                self.blocks.catalogue.set_demoting_by_key(&key, false);
+            }
             let demote_unheld_targets: Vec<(u8, QueuedDemote)> = self
                 .tier
                 .demoting_unheld
@@ -475,10 +478,17 @@ impl Scheduler {
             .and_then(|index| self.groups.get(index))
             .map(|group| group.id())?;
         if let Some(storing) = self.tier.storing.get_mut(&key) {
+            let block = store.block();
+            let demotes = store.demotes();
             storing.store = store;
+            if demotes {
+                self.blocks.catalogue.set_demoting(block, true);
+            }
             return Some(key);
         }
-        let class = self.blocks.catalogue.class_of(store.block()).unwrap_or(0);
+        let block = store.block();
+        let demotes = store.demotes();
+        let class = self.blocks.catalogue.class_of(block).unwrap_or(0);
         let bucket = Bucket {
             group,
             class,
@@ -495,6 +505,9 @@ impl Scheduler {
                 submitted: None,
             },
         );
+        if demotes {
+            self.blocks.catalogue.set_demoting(block, true);
+        }
         self.tier
             .pending_stores
             .entry(bucket)

@@ -180,8 +180,8 @@ pub struct DualPairState {
     pub quantum_units: u32,
     /// Total physical segments (`ro + rw + free`) backing this dual-arena pool.
     pub pool_units: u32,
-    /// Session numbering ceiling (in segments) up to which epoch-private `kv_rw` may grow from
-    /// GPU quota (`>= pool_units`).
+    /// Per-region VA numbering ceiling (in segments) up to which epoch-private `kv_rw` may grow
+    /// from GPU quota while sibling `kv_ro` is shared (`ro_sessions > 1`).
     pub pool_ceiling_units: u32,
     /// Highest monotonic mirror version applied to `pool_units` (`0` before any update).
     pub pool_version: u64,
@@ -219,7 +219,8 @@ impl DualPairState {
         &&& self.rw_arena != self.ro_arena
         &&& self.quantum_units >= 1
         &&& (self.rw_mapped as int) + (self.ro_mapped as int) <= (self.pool_units as int)
-        &&& self.pool_units <= self.pool_ceiling_units
+        &&& self.rw_mapped <= self.pool_ceiling_units
+        &&& self.ro_mapped <= self.pool_ceiling_units
         &&& match self.in_flight {
             None => true,
             Some(f) => {
@@ -573,7 +574,7 @@ impl DualExpandPolicy {
                     && !p.rw_bounded
                     && !p.ro_bounded
                     && !p.rw_quota_exhausted
-                    && p.pool_units < p.pool_ceiling_units
+                    && p.rw_mapped < p.pool_ceiling_units
             }
             None => false,
         }
@@ -645,8 +646,9 @@ impl DualExpandPolicy {
         if self.find_pair(rw_arena).is_some() || self.find_pair(ro_arena).is_some() {
             return self.refuse(ExpandRule::InvalidPair);
         }
-        let eff_ceiling = if pool_ceiling_units < pool_units {
-            pool_units
+        let max_mapped = if rw_mapped > ro_mapped { rw_mapped } else { ro_mapped };
+        let eff_ceiling = if pool_ceiling_units < max_mapped {
+            max_mapped
         } else {
             pool_ceiling_units
         };
@@ -725,9 +727,6 @@ impl DualExpandPolicy {
         let prev_pool = p.pool_units;
         p.pool_version = version;
         p.pool_units = eff_pool;
-        if eff_pool > p.pool_ceiling_units {
-            p.pool_ceiling_units = eff_pool;
-        }
         if eff_pool > prev_pool {
             p.rw_quota_exhausted = false;
         }
@@ -935,8 +934,11 @@ impl DualExpandPolicy {
                 p.pool_units = u32::MAX;
             }
         }
-        if p.pool_units > p.pool_ceiling_units {
-            p.pool_ceiling_units = p.pool_units;
+        if p.rw_mapped > p.pool_ceiling_units {
+            p.pool_ceiling_units = p.rw_mapped;
+        }
+        if p.ro_mapped > p.pool_ceiling_units {
+            p.pool_ceiling_units = p.ro_mapped;
         }
         if let Some(f) = p.in_flight {
             let matches_target = match f.target {
@@ -1159,7 +1161,7 @@ impl DualExpandPolicy {
                         &&& !p.rw_resizing && !p.ro_resizing
                         &&& !p.rw_bounded && !p.ro_bounded
                         &&& ((!from_free && !private_quota) ==> (p.rw_sessions <= 1 && p.ro_sessions <= 1))
-                        &&& (private_quota ==> (t == p.rw_arena && p.rw_sessions <= 1 && p.ro_sessions > 1 && !p.rw_quota_exhausted && p.pool_units < p.pool_ceiling_units))
+                        &&& (private_quota ==> (t == p.rw_arena && p.rw_sessions <= 1 && p.ro_sessions > 1 && !p.rw_quota_exhausted && p.rw_mapped < p.pool_ceiling_units))
                         &&& (!from_free && !private_quota && t == p.rw_arena ==> !p.ro_donor_pinned)
                         &&& (!from_free && !private_quota && t == p.ro_arena ==> !p.rw_donor_pinned)
                     }
@@ -1201,15 +1203,16 @@ impl DualExpandPolicy {
             if p.rw_sessions > 1 || p.ro_sessions > 1 {
                 // Under shared `kv_ro` (`ro_sessions > 1`), cross-frontier migration is strictly
                 // forbidden by `ExpandSingleSession`, while epoch-private `kv_rw` (`rw_sessions <= 1`)
-                // may allocate unallocated numbering below `pool_ceiling_units` from GPU quota until
-                // `rw_quota_exhausted` (`NoQuotaExhaustedSpin`).
+                // may allocate unallocated numbering up to its per-region VA ceiling
+                // `pool_ceiling_units` from GPU quota until `rw_quota_exhausted`
+                // (`NoQuotaExhaustedSpin`), even when `ro_mapped + rw_mapped >= pool_ceiling_units`.
                 if is_rw && p.rw_sessions <= 1 && p.ro_sessions > 1 {
                     if p.rw_quota_exhausted {
                         return self.refuse(ExpandRule::QuotaExhausted);
                     }
-                    if p.pool_units < p.pool_ceiling_units {
+                    if p.rw_mapped < p.pool_ceiling_units {
                         private_quota = true;
-                        cap = p.pool_ceiling_units - p.pool_units;
+                        cap = p.pool_ceiling_units - p.rw_mapped;
                     } else {
                         return self.refuse(ExpandRule::SharedSession);
                     }
@@ -1327,7 +1330,7 @@ impl Machine for DualExpandPolicy {
                             &&& !p.rw_resizing && !p.ro_resizing
                             &&& !p.rw_bounded && !p.ro_bounded
                             &&& ((!from_free && !private_quota) ==> (p.rw_sessions <= 1 && p.ro_sessions <= 1))
-                            &&& (private_quota ==> (t == p.rw_arena && p.rw_sessions <= 1 && p.ro_sessions > 1 && !p.rw_quota_exhausted && p.pool_units < p.pool_ceiling_units))
+                            &&& (private_quota ==> (t == p.rw_arena && p.rw_sessions <= 1 && p.ro_sessions > 1 && !p.rw_quota_exhausted && p.rw_mapped < p.pool_ceiling_units))
                             &&& (!from_free && !private_quota && t == p.rw_arena ==> !p.ro_donor_pinned)
                             &&& (!from_free && !private_quota && t == p.ro_arena ==> !p.rw_donor_pinned)
                         }
@@ -1660,9 +1663,29 @@ mod tests {
         );
         pol.take(ExpandInput::SetDraining { draining: false });
 
-        // 2. ExpandWhileShared rejected when sessions > 1 on either kv_ro or kv_rw.
+        // 2. Cross-frontier migration while shared (`ExpandWhileShared`) is rejected whenever
+        // `target == ro` under `ro_sessions > 1` or `rw_sessions > 1` (while `target == rw` with
+        // unshared `rw_sessions <= 1` and `rw_mapped < pool_ceiling_units` is tested for
+        // epoch-private quota growth separately).
         pol.take(ExpandInput::SetSessions {
             arena: 1,
+            sessions: 2,
+            version: 1,
+        });
+        pol.take(ExpandInput::RequestExpand {
+            target_arena: 1,
+            missing_units: 4,
+            rw_held_units: 14,
+            rw_reserve_units: 2,
+        });
+        assert_eq!(
+            drain(&mut pol),
+            vec![ExpandOutput::Refused {
+                rule: ExpandRule::SharedSession
+            }]
+        );
+        pol.take(ExpandInput::SetSessions {
+            arena: 0,
             sessions: 2,
             version: 1,
         });
@@ -1678,6 +1701,11 @@ mod tests {
                 rule: ExpandRule::SharedSession
             }]
         );
+        pol.take(ExpandInput::SetSessions {
+            arena: 0,
+            sessions: 1,
+            version: 2,
+        });
         pol.take(ExpandInput::SetSessions {
             arena: 1,
             sessions: 1,
@@ -2261,5 +2289,111 @@ mod tests {
             version: 5,
         });
         assert!(!pol.rw_quota_exhausted(0));
+    }
+
+    /// Regression for `#440`: under shared `kv_ro` (`ro_sessions == 2`), epoch-private `kv_rw`
+    /// may still expand from GPU quota up to its per-region VA ceiling `pool_ceiling_units` even
+    /// when `ro_mapped + rw_mapped == pool_ceiling_units` (`ro=7, rw=5, ceiling=12`), without
+    /// bumping `pool_ceiling_units` when `PoolCapacity` reflects `ro + rw > ceiling` (`14`), and
+    /// stops cleanly once `rw_mapped == pool_ceiling_units`.
+    #[test]
+    fn shared_ro_allows_private_rw_growth_to_region_ceiling_even_when_sum_reaches_ceiling() {
+        let mut pol = DualExpandPolicy::new();
+        pol.take(ExpandInput::RegisterPair {
+            rw_arena: 1,
+            ro_arena: 2,
+            rw_mapped: 5,
+            ro_mapped: 7,
+            pool_units: 12,
+            pool_ceiling_units: 12,
+            quantum_units: 1,
+        });
+        assert!(drain(&mut pol).is_empty());
+        pol.take(ExpandInput::SetSessions {
+            arena: 2,
+            sessions: 2,
+            version: 1,
+        });
+        assert!(drain(&mut pol).is_empty());
+        assert!(pol.can_grow_private_quota(1));
+
+        // Request 2 units for `kv_rw`: emits `private_quota: true` even though `ro + rw == 12`.
+        pol.take(ExpandInput::RequestExpand {
+            target_arena: 1,
+            missing_units: 2,
+            rw_held_units: 5,
+            rw_reserve_units: 1,
+        });
+        assert_eq!(
+            drain(&mut pol),
+            vec![ExpandOutput::Expand {
+                flight_id: 1,
+                target_arena: 1,
+                donor_arena: 2,
+                units: 2,
+                from_free: false,
+                private_quota: true,
+            }]
+        );
+
+        // `kv_rw` grows from 5 -> 7 while `kv_ro` stays 7 (`pool_units = 14`); `pool_ceiling_units`
+        // remains 12 (never inflated by `ro + rw`).
+        pol.take(ExpandInput::SetPoolCapacity {
+            rw_arena: 1,
+            pool_units: 14,
+            version: 2,
+        });
+        pol.take(ExpandInput::Resized {
+            arena: 1,
+            units: 7,
+            given_units: 5,
+        });
+        assert!(drain(&mut pol).is_empty());
+        assert!(pol.can_grow_private_quota(1));
+
+        // Grow all the way to `rw_mapped == 12` (`pool_ceiling_units`): capped at `12 - 7 = 5`.
+        pol.take(ExpandInput::RequestExpand {
+            target_arena: 1,
+            missing_units: 10,
+            rw_held_units: 7,
+            rw_reserve_units: 1,
+        });
+        assert_eq!(
+            drain(&mut pol),
+            vec![ExpandOutput::Expand {
+                flight_id: 2,
+                target_arena: 1,
+                donor_arena: 2,
+                units: 5,
+                from_free: false,
+                private_quota: true,
+            }]
+        );
+        pol.take(ExpandInput::SetPoolCapacity {
+            rw_arena: 1,
+            pool_units: 19,
+            version: 3,
+        });
+        pol.take(ExpandInput::Resized {
+            arena: 1,
+            units: 12,
+            given_units: 7,
+        });
+        assert!(drain(&mut pol).is_empty());
+        assert!(!pol.can_grow_private_quota(1));
+
+        // Past `rw_mapped == pool_ceiling_units`, further growth is refused cleanly.
+        pol.take(ExpandInput::RequestExpand {
+            target_arena: 1,
+            missing_units: 1,
+            rw_held_units: 12,
+            rw_reserve_units: 1,
+        });
+        assert_eq!(
+            drain(&mut pol),
+            vec![ExpandOutput::Refused {
+                rule: ExpandRule::SharedSession,
+            }]
+        );
     }
 }
