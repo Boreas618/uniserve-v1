@@ -23,7 +23,7 @@
 //! file linked once, and is made read-only.
 //!
 //! A tree sealed under a key the reader does not hold (a compile cache root a release ships,
-//! [`crate::Cache`]) is verified by its content alone ([`Trust::Content`]), trusting whoever
+//! [`crate::Cache`]) is verified by its content alone ([`ArtifactVerification::Content`]), trusting whoever
 //! configured the root, as the base never writes such a root.
 
 use std::collections::{BTreeMap, HashMap};
@@ -56,7 +56,7 @@ const FORMAT: &str = "hlse-seal 1";
 
 /// How a reader trusts a sealed tree.
 #[derive(Clone, Copy, Debug)]
-pub enum Trust<'a> {
+pub enum ArtifactVerification<'a> {
     /// The tree was sealed by a base process that holds this key: its record's tag must verify
     /// under it.
     Key(&'a MacKey),
@@ -447,13 +447,13 @@ pub fn seal_tree(directory: &Path, context: &str, key: &MacKey) -> Result<()> {
 
 /// Verifies the sealed tree `directory` as `context` under `trust`: it holds exactly the files
 /// its manifest lists, each of the digest it lists, nothing but directories and regular files
-/// linked once, and, for [`Trust::Key`], a manifest whose tag verifies under that key.
+/// linked once, and, for [`ArtifactVerification::Key`], a manifest whose tag verifies under that key.
 ///
 /// # Errors
 ///
 /// [`Error::Unsealed`] for a tree without a manifest; [`Error::Altered`] for a tree that is
 /// not what its manifest states, or a manifest not tagged under the key it is trusted by.
-pub fn verify_tree(directory: &Path, context: &str, trust: Trust<'_>) -> Result<()> {
+pub fn verify_tree(directory: &Path, context: &str, trust: ArtifactVerification<'_>) -> Result<()> {
     let path = directory.join(MANIFEST);
     let text = match std::fs::read(&path) {
         Ok(text) => text,
@@ -470,7 +470,7 @@ pub fn verify_tree(directory: &Path, context: &str, trust: Trust<'_>) -> Result<
             format!("it is sealed as `{}`, not as `{context}`", manifest.context),
         ));
     }
-    if let Trust::Key(key) = trust
+    if let ArtifactVerification::Key(key) = trust
         && !equal(
             manifest.tag.as_bytes(),
             key.tag(&manifest.body()).as_bytes(),
@@ -744,14 +744,14 @@ mod tests {
         std::fs::write(tree.join("module.so"), b"library").unwrap();
         std::fs::write(tree.join("cubins/a.cubin"), b"cubin").unwrap();
         seal_tree(&tree, "module k", &key).unwrap();
-        verify_tree(&tree, "module k", Trust::Key(&key)).unwrap();
+        verify_tree(&tree, "module k", ArtifactVerification::Key(&key)).unwrap();
         assert!(matches!(
-            verify_tree(&tree, "module j", Trust::Key(&key)),
+            verify_tree(&tree, "module j", ArtifactVerification::Key(&key)),
             Err(Error::Altered { .. })
         ));
         let other = MacKey::in_directory(&directory.path().join("other keys")).unwrap();
         assert!(matches!(
-            verify_tree(&tree, "module k", Trust::Key(&other)),
+            verify_tree(&tree, "module k", ArtifactVerification::Key(&other)),
             Err(Error::Altered { .. })
         ));
 
@@ -763,9 +763,9 @@ mod tests {
         std::fs::set_permissions(&tree, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::remove_file(&manifest).unwrap();
         std::fs::write(&manifest, serde_json::to_vec(&stated).unwrap()).unwrap();
-        verify_tree(&tree, "module k", Trust::Content).unwrap();
+        verify_tree(&tree, "module k", ArtifactVerification::Content).unwrap();
         assert!(matches!(
-            verify_tree(&tree, "module k", Trust::Key(&key)),
+            verify_tree(&tree, "module k", ArtifactVerification::Key(&key)),
             Err(Error::Altered { .. })
         ));
 
@@ -776,7 +776,7 @@ mod tests {
         std::fs::remove_file(&cubin).unwrap();
         std::fs::write(&cubin, b"changed").unwrap();
         assert!(matches!(
-            verify_tree(&tree, "module k", Trust::Content),
+            verify_tree(&tree, "module k", ArtifactVerification::Content),
             Err(Error::Altered { .. })
         ));
         remove_tree(&tree).unwrap();

@@ -1139,7 +1139,10 @@ mod tests {
         let messages = serde_json::json!([{"role": "user", "content": "hi"}]);
 
         let unbounded = body_of(serde_json::json!({"model": "qwen3-test", "messages": messages}));
-        assert_eq!(unbounded.max_tokens, TokenBound::Room { cap: Some(512) });
+        assert_eq!(
+            unbounded.max_tokens,
+            TokenBound::Remaining { cap: Some(512) }
+        );
         assert_eq!(unbounded.temperature, 0.6);
 
         let bounded = body_of(serde_json::json!({

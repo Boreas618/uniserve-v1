@@ -20,7 +20,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use builder::child::{Child, Outcome, Sink};
+use builder::child::{Child, ChildExit, Sink};
 use builder::{Cache, File, Jobs, Key, Request, Target};
 use hlse::compute::{Source, Value};
 use proto::config::{BuilderConfig, PeakMemory};
@@ -436,7 +436,7 @@ fn a_childs_memory_bound_counts_none_of_the_starting_processs_pages_before_its_p
         std::thread::spawn(move || hold_programs_before_execve(starter, &running))
     };
 
-    let outcomes: Vec<Outcome> = (0..CHILDREN)
+    let outcomes: Vec<ChildExit> = (0..CHILDREN)
         .map(|_| {
             Child::new("true", Duration::from_secs(60), LIMIT)
                 .run()
@@ -453,9 +453,9 @@ fn a_childs_memory_bound_counts_none_of_the_starting_processs_pages_before_its_p
         held > 0,
         "no program of {CHILDREN} children was caught before its execve"
     );
-    let ended: Vec<&Outcome> = outcomes
+    let ended: Vec<&ChildExit> = outcomes
         .iter()
-        .filter(|outcome| !matches!(outcome, Outcome::Exited(status) if status.success()))
+        .filter(|outcome| !matches!(outcome, ChildExit::Exited(status) if status.success()))
         .collect();
     assert!(
         ended.is_empty(),
@@ -750,7 +750,7 @@ fn a_child_past_its_deadline_ends_with_every_process_it_started() {
         .run()
         .unwrap();
     assert!(
-        matches!(finished.outcome, Outcome::TimedOut { .. }),
+        matches!(finished.outcome, ChildExit::TimedOut { .. }),
         "{finished:?}"
     );
     assert!(

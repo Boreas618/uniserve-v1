@@ -19,7 +19,7 @@
 
 use std::cell::OnceCell;
 
-use hlse::checkpoint::Selection;
+use hlse::checkpoint::AxisRuns;
 use hlse::compute::Started;
 use hlse::model::Proposal;
 use hlse::progress::{Acceptance, Rule};
@@ -99,7 +99,7 @@ impl DraftAttention {
         let fp8 = weights.with_dtype(DType::Fp8);
         let scales = weights.with_dtype(DType::E8m0);
 
-        let whole: Selection<'_> = &[];
+        let whole: AxisRuns<'_> = &[];
         let wq_kv_weight = Weights::concat(
             &[q_lora_rank + dim, hidden],
             &[

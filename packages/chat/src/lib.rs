@@ -31,7 +31,7 @@ use std::collections::BTreeSet;
 
 use hlse::checkpoint::Checkpoint;
 use hlse::processor::{
-    ChatOptions, Completion, Input, Messages, Piece, Prompt, ReasoningParser, Refusal,
+    ChatOptions, Completion, Input, Messages, Piece, Prompt, ReasoningParser, RenderError,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -229,9 +229,9 @@ impl Chat {
     /// A conversation [`Conversation::read`] refuses, a checkpoint with no template or one that
     /// fails to render it, and tools whose schemas the model's tool-call parser cannot type
     /// values by.
-    pub fn render(&self, messages: &Messages) -> Result<Prompt, Refusal> {
+    pub fn render(&self, messages: &Messages) -> Result<Prompt, RenderError> {
         let conversation = Conversation::read(messages)?;
-        let renderer = self.renderer.as_ref().map_err(Refusal::new)?;
+        let renderer = self.renderer.as_ref().map_err(RenderError::new)?;
         let text = renderer.render(&conversation.render, conversation.mode)?;
 
         // A tag tool call's values are typed by their tool's schema, so a schema the parser
@@ -241,7 +241,7 @@ impl Chat {
             conversation.render.tools.as_deref(),
         ) {
             output::tools::parser(format, tools)
-                .map_err(|error| Refusal::of("tools", error.report()))?;
+                .map_err(|error| RenderError::of("tools", error.report()))?;
         }
 
         let inputs = match self.formats.images {
@@ -276,8 +276,8 @@ impl Chat {
     pub fn render_with(
         &self,
         messages: &Messages,
-        size: impl FnOnce(&mut [Input]) -> Result<(), Refusal>,
-    ) -> Result<Prompt, Refusal> {
+        size: impl FnOnce(&mut [Input]) -> Result<(), RenderError>,
+    ) -> Result<Prompt, RenderError> {
         let mut prompt = self.render(messages)?;
         if !prompt.inputs.is_empty() {
             size(&mut prompt.inputs)?;

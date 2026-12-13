@@ -1,5 +1,5 @@
 //! The weights of a routed block's held experts in the representation their checkpoint stores
-//! them in ([`Stacks`]), and the routed product each representation computes with.
+//! them in ([`StackedExpertWeights`]), and the routed product each representation computes with.
 //!
 //! A block's experts are two stacks over the experts a rank holds, in slot order
 //! ([`crate::ops::moe`]): `up_gate`, each expert's up rows then its gate rows, and `down`. A
@@ -13,7 +13,7 @@
 
 use std::ops::Range;
 
-use hlse::checkpoint::{Layout, Selection, Weights};
+use hlse::checkpoint::{AxisRuns, Layout, Weights};
 use hlse::kernel::call;
 use hlse::tensor::{DType, Tensor};
 use hlse::{Error, Result};
@@ -54,7 +54,7 @@ pub struct Encoded {
 }
 
 /// The held experts' two stacks in the representation the checkpoint stores them in.
-pub enum Stacks {
+pub enum StackedExpertWeights {
     /// BF16 stacks in [`FusedMoe::UP_GATE`] and [`FusedMoe::DOWN`].
     Dense { up_gate: Tensor, down: Tensor },
     /// NVFP4 stacks with encoded activations, and the two products' activation scales (`[1]`
@@ -128,7 +128,7 @@ pub struct Nvfp4Stacks<'a> {
     pub gated_scale: &'a Tensor,
 }
 
-impl Stacks {
+impl StackedExpertWeights {
     /// The NVFP4 stacks when this block holds NVFP4 routed experts.
     pub fn nvfp4(&self) -> Option<Nvfp4Stacks<'_>> {
         match self {
@@ -276,13 +276,13 @@ impl LocalExperts {
     ///
     /// # Errors
     ///
-    /// Stacks the checkpoint lacks, or of other extents.
+    /// StackedExpertWeights the checkpoint lacks, or of other extents.
     pub fn stacked(
         &self,
         experts: &Weights<'_>,
         (hidden, intermediate): (usize, usize),
         columns: &Range<usize>,
-    ) -> Result<Stacks> {
+    ) -> Result<StackedExpertWeights> {
         let width = columns.len();
         let runs = expert_runs(self);
         let halves = [
@@ -300,7 +300,7 @@ impl LocalExperts {
             &[runs.len(), hidden, width],
             &[(0, runs.as_slice()), (2, std::slice::from_ref(columns))],
         )?;
-        Ok(Stacks::Dense { up_gate, down })
+        Ok(StackedExpertWeights::Dense { up_gate, down })
     }
 
     /// The held experts' stacks from a checkpoint that stores one module an expert at
@@ -319,7 +319,7 @@ impl LocalExperts {
         quantization: &Quantization,
         (vocabulary, hidden): (usize, usize),
         columns: &Range<usize>,
-    ) -> Result<Stacks> {
+    ) -> Result<StackedExpertWeights> {
         self.modules_with(
             experts,
             quantization,
@@ -337,7 +337,7 @@ impl LocalExperts {
         (vocabulary, hidden): (usize, usize),
         columns: &Range<usize>,
         product: impl Nvfp4Product + 'static,
-    ) -> Result<Stacks> {
+    ) -> Result<StackedExpertWeights> {
         let first = self.experts.first().copied().unwrap_or(0);
         let scheme = quantization.scheme(&experts.at(first).at(UP_GATE[0]))?;
         let stack = Stack {
@@ -349,7 +349,7 @@ impl LocalExperts {
         let fields = quantization.fields();
 
         match scheme {
-            Scheme::Dense => Ok(Stacks::Dense {
+            Scheme::Dense => Ok(StackedExpertWeights::Dense {
                 up_gate: stack.up_gate("weight", (1, 1), (experts.dtype(), FusedMoe::UP_GATE))?,
                 down: stack.down("weight", (1, 1), (experts.dtype(), FusedMoe::DOWN))?,
             }),
@@ -366,7 +366,7 @@ impl LocalExperts {
                 let all: Vec<usize> = (0..vocabulary).collect();
                 let (up_gate, up_gate_scales) = product.up_gate();
                 let (down, down_scales) = product.down();
-                Ok(Stacks::Nvfp4 {
+                Ok(StackedExpertWeights::Nvfp4 {
                     product: Box::new(product),
                     up_gate: Encoded {
                         values: stack.up_gate(fields.values, (1, 2), (DType::U8, up_gate))?,
@@ -396,7 +396,7 @@ impl LocalExperts {
             }
             Scheme::Nvfp4WeightOnly => {
                 stack.whole(NVFP4_BLOCK)?;
-                Ok(Stacks::Dequant {
+                Ok(StackedExpertWeights::Dequant {
                     up_gate: Encoded {
                         values: stack.up_gate(
                             fields.values,
@@ -428,7 +428,7 @@ impl LocalExperts {
             }
             Scheme::Fp8Blocks { block } => {
                 stack.whole(block)?;
-                Ok(Stacks::Dequant {
+                Ok(StackedExpertWeights::Dequant {
                     up_gate: Encoded {
                         values: stack.up_gate("weight", (1, 1), (DType::Fp8, Layout::ROW_MAJOR))?,
                         scales: stack.up_gate(
@@ -491,7 +491,7 @@ impl LocalExperts {
         (hidden, width): (usize, usize),
         columns: &Range<usize>,
         activation: usize,
-    ) -> Result<Stacks> {
+    ) -> Result<StackedExpertWeights> {
         if !columns.start.is_multiple_of(MX_BLOCK) || !columns.len().is_multiple_of(MX_BLOCK) {
             return Err(Error::new(format!(
                 "the experts at `{}`: columns {columns:?} of each expert are no whole blocks of \
@@ -520,7 +520,7 @@ impl LocalExperts {
             self.stacked_field(&field, (2, std::slice::from_ref(&share)), &shape)
         };
 
-        Ok(Stacks::Mxfp4 {
+        Ok(StackedExpertWeights::Mxfp4 {
             up: Encoded {
                 values: up(names.up.0, 2, Mxfp4FusedMoe::up(activation))?,
                 scales: up(names.up.1, MX_BLOCK, Mxfp4FusedMoe::up_scales(activation))?,
@@ -566,7 +566,7 @@ impl LocalExperts {
             .iter()
             .map(|expert| [(0, std::slice::from_ref(expert)), (axis, runs)])
             .collect();
-        let parts: Vec<(Weights<'_>, Selection<'_>)> = selections
+        let parts: Vec<(Weights<'_>, AxisRuns<'_>)> = selections
             .iter()
             .map(|selection| (field.clone(), &selection[..]))
             .collect();
@@ -607,7 +607,7 @@ impl Stack<'_, '_> {
         // One run of rows per expert projection: the share's columns of the expert's width.
         let rows = self.columns.start / rows_per..self.columns.end.div_ceil(rows_per);
         let selection = [(0, std::slice::from_ref(&rows))];
-        let parts: Vec<(Weights<'_>, Selection<'_>)> = self
+        let parts: Vec<(Weights<'_>, AxisRuns<'_>)> = self
             .held
             .experts
             .iter()
@@ -639,7 +639,7 @@ impl Stack<'_, '_> {
         // One run of columns per expert's down projection: the share of its width.
         let columns = self.columns.start / columns_per..self.columns.end.div_ceil(columns_per);
         let selection = [(1, std::slice::from_ref(&columns))];
-        let parts: Vec<(Weights<'_>, Selection<'_>)> = self
+        let parts: Vec<(Weights<'_>, AxisRuns<'_>)> = self
             .held
             .experts
             .iter()
@@ -670,8 +670,8 @@ impl Stack<'_, '_> {
     /// The tensor scale `leaf` of each of `projections` of each of `experts`, one FP32 number
     /// each: `[projections, experts]`, each projection's table packed.
     fn scales(&self, experts: &[usize], projections: &[&str], leaf: &str) -> Result<Tensor> {
-        let whole: Selection<'_> = &[];
-        let parts: Vec<(Weights<'_>, Selection<'_>)> = projections
+        let whole: AxisRuns<'_> = &[];
+        let parts: Vec<(Weights<'_>, AxisRuns<'_>)> = projections
             .iter()
             .flat_map(|name| {
                 experts.iter().map(move |&expert| {

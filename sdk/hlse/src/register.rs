@@ -86,7 +86,7 @@ impl Interface for dyn Architecture {
             // sampling, following, draft, draft_rows], contexts, requests, workspace) -> the
             // outputs, whose tensors the base holds from here on.
             methods::FORWARD => {
-                type Lent = (
+                type DecodedArgs = (
                     u64,
                     String,
                     u32,
@@ -95,7 +95,7 @@ impl Interface for dyn Architecture {
                     Vec<Request>,
                     Vec<(String, u32)>,
                 );
-                let (model, function, id, inputs, contexts, requests, workspace): Lent =
+                let (model, function, id, inputs, contexts, requests, workspace): DecodedArgs =
                     abi::decode(input)?;
                 let workspace: Vec<(String, Tensor)> = workspace
                     .into_iter()

@@ -11,7 +11,7 @@
 
 use base64::Engine as _;
 use hlse::handler::Failure;
-use hlse::processor::{Reference, ReferenceKind, Served, Video};
+use hlse::processor::{ProcessorLimits, Reference, ReferenceKind, Video};
 use proto::request::{CachePolicy, MediaRequest, RequestId};
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -180,7 +180,7 @@ pub(crate) fn serves(config: &proto::config::EngineConfig) -> bool {
 pub(crate) fn served(
     config: &proto::config::EngineConfig,
     max_model_len: u32,
-) -> Result<Served, String> {
+) -> Result<ProcessorLimits, String> {
     let video = &config.video;
     let sizes = video
         .sizes
@@ -199,7 +199,7 @@ pub(crate) fn served(
         .iter()
         .flat_map(|group| group.blocks.keys())
         .collect();
-    Ok(Served {
+    Ok(ProcessorLimits {
         sizes,
         max_seconds: video.max_seconds,
         text_capacities,
@@ -589,7 +589,7 @@ pub(crate) fn lower(
     processors: &Processors,
     modules: &Modules,
     (video, model, priority): (Video, Option<String>, i32),
-    served: &Served,
+    served: &ProcessorLimits,
     isolation_key: Option<u64>,
 ) -> Result<Lowered, Failure> {
     let media = processors

@@ -3647,7 +3647,7 @@ fn kv_rank(side: u8, rank: u64, ranks: u64, per_page: u64, e4m3: bool) -> Vec<St
                     .collect(),
                 false => Vec::new(),
             };
-            let held = pages::Held {
+            let held = pages::PartEntries {
                 extent: 4096,
                 first: 0,
                 entries: TOKENS,

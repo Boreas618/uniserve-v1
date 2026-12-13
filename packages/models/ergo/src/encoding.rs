@@ -27,7 +27,7 @@ use chat::{
     },
     output::CONTROL,
 };
-use hlse::processor::{Messages, Piece, Prompt, Refusal};
+use hlse::processor::{Messages, Piece, Prompt, RenderError};
 use serde_json::{Map, Value};
 
 /// The system turn of a conversation whose client sent none.
@@ -58,10 +58,10 @@ const ASSISTANT: &str = "Assistant";
 /// A document that is no conversation, a role the encoding has no speaker for, content other
 /// than text, a history tool call whose arguments are no JSON object, and a tool whose
 /// parameters are no object; each naming the request's field at fault.
-pub(crate) fn encode(messages: &Messages) -> Result<Prompt, Refusal> {
+pub(crate) fn encode(messages: &Messages) -> Result<Prompt, RenderError> {
     let conversation = Conversation::read(messages)?;
     if !conversation.images.is_empty() {
-        return Err(Refusal::of(
+        return Err(RenderError::of(
             "messages",
             "Ergo content supports text parts only",
         ));
@@ -211,7 +211,7 @@ fn assistant(
     content: Option<&Content>,
     reasoning: Option<&str>,
     tool_calls: &[ToolCall],
-) -> Result<(), Refusal> {
+) -> Result<(), RenderError> {
     special(pieces, CONTROL.open);
     text(pieces, reasoning.unwrap_or_default());
     special(pieces, CONTROL.close);
@@ -236,8 +236,8 @@ fn assistant(
 }
 
 /// A history call's arguments: the JSON object its text states, or an empty object when absent.
-fn arguments(raw: Option<&str>) -> Result<Value, Refusal> {
-    let refused = |message: &str| Refusal::of("messages", message.to_owned());
+fn arguments(raw: Option<&str>) -> Result<Value, RenderError> {
+    let refused = |message: &str| RenderError::of("messages", message.to_owned());
     let Some(raw) = raw else {
         return Ok(Value::Object(Map::new()));
     };
@@ -252,14 +252,14 @@ fn arguments(raw: Option<&str>) -> Result<Value, Refusal> {
 }
 
 /// Flattens a parsed [`Content`] to one text string, refusing image parts.
-fn text_content(content: &Content) -> Result<String, Refusal> {
+fn text_content(content: &Content) -> Result<String, RenderError> {
     match content {
         Content::Text(text) => Ok(text.clone()),
         Content::Parts(parts) => parts
             .iter()
             .map(|part| match part {
                 ContentPart::Text { text } => Ok(text.as_str()),
-                ContentPart::Image => Err(Refusal::of(
+                ContentPart::Image => Err(RenderError::of(
                     "messages",
                     "Ergo content supports text parts only",
                 )),
@@ -270,7 +270,7 @@ fn text_content(content: &Content) -> Result<String, Refusal> {
 
 /// The tool definitions block the first system turn ends with: each tool's name, description and
 /// complete parameters schema in the client's key order, as compact JSON.
-fn tool_definitions(tools: &[Tool]) -> Result<String, Refusal> {
+fn tool_definitions(tools: &[Tool]) -> Result<String, RenderError> {
     let definitions = tools
         .iter()
         .map(tool_definition)
@@ -284,14 +284,14 @@ fn tool_definitions(tools: &[Tool]) -> Result<String, Refusal> {
 /// One tool's definition: its function's name, its description (empty when it states none) and
 /// its parameters schema, `"type": "object"` first and `"properties": {}` after `type` where the
 /// schema states neither.
-fn tool_definition(tool: &Tool) -> Result<Value, Refusal> {
+fn tool_definition(tool: &Tool) -> Result<Value, RenderError> {
     let Tool::Function { function } = tool;
     let description = function.description.as_deref().unwrap_or("");
     let parameters = match &function.parameters {
         Value::Null => Map::new(),
         Value::Object(parameters) => parameters.clone(),
         _ => {
-            return Err(Refusal::of(
+            return Err(RenderError::of(
                 "tools",
                 format!("tool {}: parameters must be a JSON object", function.name),
             ));

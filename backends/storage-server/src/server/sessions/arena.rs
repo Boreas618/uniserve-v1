@@ -44,7 +44,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use hlse::kv::Transport;
 use storage::Location;
 use storage::key::Digest;
-use storage::manifest::pages::{E4M3_PAGES, Held, Part, Piece};
+use storage::manifest::pages::{E4M3_PAGES, Part, PartEntries, Piece};
 use storage::manifest::{
     Binding, ConversionField, Encoding, Epoch, Field, Gpu, Manifest, Rank as ManifestRank, Request,
     Side as ManifestSide, Storage,
@@ -727,7 +727,7 @@ fn build_probe_epoch(
                     String::new()
                 };
                 if desc.appended() {
-                    let one = Held {
+                    let one = PartEntries {
                         extent: ENTRIES,
                         first: 0,
                         entries: layout.per_page,
@@ -740,7 +740,7 @@ fn build_probe_epoch(
                             .map_err(|error| error.to_string())?,
                     );
                 } else {
-                    let one = Held {
+                    let one = PartEntries {
                         extent: 1,
                         first: 0,
                         entries: 1,
@@ -1512,7 +1512,7 @@ fn epoch(
                         // An overwritten class's block is one state: a storage of one entry,
                         // its logical tensors named apart by the block's position.
                         for (block, position) in held.keys().enumerate() {
-                            let one = Held {
+                            let one = PartEntries {
                                 extent: 1,
                                 first: 0,
                                 entries: 1,
@@ -1566,7 +1566,7 @@ fn appended(
         return Ok(None);
     }
     let pages = entries.div_ceil(layout.per_page) as usize;
-    let one = Held {
+    let one = PartEntries {
         extent: ENTRIES,
         first,
         entries,

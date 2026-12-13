@@ -129,7 +129,7 @@ impl Handler for DynamoHandler {
         let params = SamplingParams {
             max_tokens: stops
                 .max_tokens
-                .map_or(TokenBound::Room { cap: None }, TokenBound::Stated),
+                .map_or(TokenBound::Remaining { cap: None }, TokenBound::Stated),
             min_tokens: stops.min_tokens.unwrap_or(0),
             ignore_eos: stops.ignore_eos.unwrap_or(false),
             temperature: sampling.temperature.unwrap_or(defaults.temperature),
