@@ -28,13 +28,13 @@ pub use crate::hyper::RoutedSum;
 use crate::kernels::{
     Align, AlignArgs, Combine, CombineArgs, ExpertDown, ExpertDownAccum, ExpertDownAccumArgs,
     ExpertDownArgs, ExpertUp, ExpertUpArgs, Grouping, ROUTER_PARTIALS, Route, RouteArgs,
-    RoutedExperts, RoutedExpertsArgs, RouterOverlap, RouterOverlapArgs, SHARED_OVERLAP_MAX_TOKENS,
-    SharedDownCombine, SharedDownCombineArgs, SharedOverlapArgs, SharedOverlapCombine,
-    SharedOverlapCombineArgs, SharedUpSwigluQuant, SharedUpSwigluQuantArgs, SwigluQuant,
-    SwigluQuantArgs, device_sms, expert_down_joins_before, routed_record_len, router_is_overlapped,
-    router_records, router_route_align_is_overlapped, router_scratch, shared_down_is_overlapped,
-    shared_is_overlapped, start_router, start_shared_down, start_shared_expert,
-    supports_down_accum, supports_routed_experts, supports_sm100_moe,
+    RoutedExperts, RoutedExpertsArgs, RouterOverlap, RouterOverlapArgs, RouterPhase,
+    SHARED_OVERLAP_MAX_TOKENS, SharedDownCombine, SharedDownCombineArgs, SharedOverlapArgs,
+    SharedOverlapCombine, SharedOverlapCombineArgs, SharedUpSwigluQuant, SharedUpSwigluQuantArgs,
+    SwigluQuant, SwigluQuantArgs, device_sms, expert_down_joins_before, routed_record_len,
+    router_is_overlapped, router_records, router_route_align_is_overlapped, router_scratch,
+    shared_down_is_overlapped, shared_is_overlapped, start_router, start_shared_down,
+    start_shared_expert, supports_down_accum, supports_routed_experts, supports_sm100_moe,
 };
 use crate::linear::BlockScaled;
 
@@ -554,11 +554,11 @@ impl Experts {
                             held,
                             scale: self.scale,
                             phase: if record_in_router {
-                                7
+                                RouterPhase::RouteRecord
                             } else if routed_chain {
-                                6
+                                RouterPhase::RoutesOnly
                             } else {
-                                2
+                                RouterPhase::GateRouteAlign
                             },
                         })?;
                         drop(logits);
@@ -621,7 +621,7 @@ impl Experts {
                 first: self.held.start,
                 held,
                 scale: self.scale,
-                phase: 0,
+                phase: RouterPhase::OverlapGateRouteAlign,
             })?;
             let mut sh_codes = Tensor::temporary(&[tokens, shared_inter], DType::Fp8);
             let mut sh_scales = alloc_sh_scales();
@@ -667,7 +667,7 @@ impl Experts {
                     first: self.held.start,
                     held,
                     scale: self.scale,
-                    phase: 4,
+                    phase: RouterPhase::SplitKGate,
                 })?;
             } else {
                 call::<Gemm>(GemmArgs::nxk(x, &self.gate, &mut logits))?;
@@ -684,7 +684,11 @@ impl Experts {
                 first: self.held.start,
                 held,
                 scale: self.scale,
-                phase: if split_gate { 5 } else { 3 },
+                phase: if split_gate {
+                    RouterPhase::OverlapSplitKReduce
+                } else {
+                    RouterPhase::OverlapRouteAlign
+                },
             })?;
             let mut sh_codes = Tensor::temporary(&[tokens, shared_inter], DType::Fp8);
             let mut sh_scales = alloc_sh_scales();

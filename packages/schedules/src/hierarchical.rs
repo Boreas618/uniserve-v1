@@ -47,8 +47,8 @@ use hlse::interface;
 use hlse::register;
 use hlse::request::Request;
 use hlse::schedule::{Batch, Block, Budget, Group, Schedule, Shortage, Victim};
-use serde::{Deserialize, Serialize};
 
+use crate::checkpoint::{self, checkpoint_state};
 use crate::roles::{self, Role, RoleSplit};
 
 /// The child path of the prefill groups' schedule in [`Division::role`].
@@ -60,9 +60,9 @@ pub const DECODE: &str = "schedule/decode";
 /// The extra field of a request that names its tenant: the isolation key of its cache.
 pub const ISOLATION_KEY: &str = "isolation_key";
 
-/// The encoding of the soft state [`Hierarchical::save`] writes: a schedule that reads another
-/// starts with soft state of its own.
-const FORMAT: u32 = 1;
+/// Magic tag for [`Hierarchical`] soft-state checkpoint snapshots; wire version is derived
+/// automatically from [`HierarchicalCheckpoint`]'s structural [`checkpoint::Schema::FINGERPRINT`].
+const CHECKPOINT_MAGIC: [u8; 4] = *b"HIER";
 
 /// How a decision is divided between the children.
 #[derive(Clone, Debug)]
@@ -138,12 +138,12 @@ pub struct Hierarchical {
     groups: usize,
 }
 
-/// The soft state the schedule saves: its turn and each child's own, by path.
-#[derive(Serialize, Deserialize)]
-struct State {
-    format: u32,
-    turn: usize,
-    children: Vec<(String, Vec<u8>)>,
+checkpoint_state! {
+    /// The soft state the schedule saves: its turn and each child's own, by path.
+    struct HierarchicalCheckpoint {
+        turn: u64,
+        children: Vec<(String, Vec<u8>)>,
+    }
 }
 
 impl Hierarchical {
@@ -487,22 +487,22 @@ impl hlse::Checkpointable for Hierarchical {
                 (path.to_owned(), saved.unwrap_or_default())
             })
             .collect();
-        let state = State {
-            format: FORMAT,
-            turn: self.turn,
+        let state = HierarchicalCheckpoint {
+            turn: self.turn as u64,
             children,
         };
-        hlse::abi::encode(&state).unwrap_or_default()
+        checkpoint::encode(CHECKPOINT_MAGIC, &state)
     }
 
     fn restore(&mut self, state: Vec<u8>) {
-        let Ok(state) = hlse::abi::decode::<State>(&state) else {
+        let Some(state) = checkpoint::decode::<HierarchicalCheckpoint>(CHECKPOINT_MAGIC, &state)
+        else {
             return;
         };
-        if state.format != FORMAT {
+        let Ok(turn) = usize::try_from(state.turn) else {
             return;
-        }
-        self.turn = state.turn;
+        };
+        self.turn = turn;
         for (path, saved) in state.children {
             if self.division.paths().contains(&path.as_str()) {
                 let _ = interface::mounted::<dyn Schedule, _>(&path, |child| child.restore(saved));

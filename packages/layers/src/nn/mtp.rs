@@ -17,7 +17,7 @@
 
 use hlse::compute::{self, Arg, Grid, Source, Value};
 use hlse::context;
-use hlse::model::Proposal;
+use hlse::model::{Outputs, Proposal};
 use hlse::progress::Rule;
 use serde::Deserialize;
 
@@ -151,6 +151,28 @@ pub fn draft_context((kv_heads, head_dim, dtype): (Slice, usize, DType), drafts:
     draft_cache(attention_context(1, kv_heads, head_dim, dtype), drafts)
 }
 
+/// Borrowed batch inputs for [`MtpChain::finish_step`].
+pub struct MtpStepInputs<'a> {
+    /// Whether this step is a speculative verification (`Batch::function() == VERIFY`).
+    pub is_verify: bool,
+    /// `[tokens]` U32: input token ids (`Batch::ids`).
+    pub ids: &'a Tensor,
+    /// `[tokens]` U32: next staged prompt/verify token (`Batch::following`).
+    pub following: &'a Tensor,
+    /// `[logits]` U32: sampling token indices (`Batch::logits`).
+    pub logits: &'a Tensor,
+    /// `[tokens]` I32: proposal parent indices (`Batch::parents`).
+    pub parents: &'a Tensor,
+    /// `[tokens]` or `[axes, tokens]` I32: token positions (`Batch::positions`).
+    pub positions: &'a Tensor,
+    /// Target `(cos, sin)` rotation factors for `positions`.
+    pub entry_rope: (&'a Tensor, &'a Tensor),
+    /// `[rows + 1]` U32: row token offsets (`Batch::offsets`).
+    pub offsets: &'a Tensor,
+    /// `[stages, tokens]` F32: acceptance draws (`Batch::draws`).
+    pub draws: &'a Tensor,
+}
+
 /// The target step's borrowed tensors that [`MtpChain::propose`] drafts after.
 pub struct DraftStep<'a> {
     /// `[tokens]` U32: the next staged token of a prompt chunk, or the prompt token after it
@@ -252,6 +274,53 @@ impl MtpChain {
             committed: &mut committed,
         })?;
         Ok((commit, committed))
+    }
+
+    /// Completes a target step with this MTP drafter: runs verification acceptance when
+    /// `inputs.is_verify` is true, drafts the next step's proposal over `hidden`, and assembles
+    /// [`Outputs`] carrying the committed/chosen tokens, proposal, `hidden`, and optional
+    /// verification commit flags.
+    pub fn finish_step<C: ?Sized>(
+        &self,
+        drafter: &impl MtpStep<C>,
+        inputs: &MtpStepInputs<'_>,
+        hidden: Tensor,
+        chosen: Tensor,
+        contexts: &mut C,
+    ) -> Result<Outputs> {
+        let (tokens, commit) = match inputs.is_verify {
+            true => {
+                let (commit, committed) = self.accept(
+                    &chosen,
+                    inputs.ids,
+                    inputs.parents,
+                    inputs.offsets,
+                    inputs.draws,
+                )?;
+                drop(chosen);
+                (committed, Some(commit))
+            }
+            false => (chosen, None),
+        };
+        let proposal = self.propose(
+            drafter,
+            &DraftStep {
+                following: inputs.following,
+                logits: inputs.logits,
+                positions: inputs.positions,
+                entry_rope: inputs.entry_rope,
+                offsets: inputs.offsets,
+                hidden: &hidden,
+                chosen: &tokens,
+                commit: commit.as_ref(),
+            },
+            contexts,
+        )?;
+        let outputs = Outputs::tokens(tokens).propose(proposal).hidden(hidden);
+        Ok(match commit {
+            Some(commit) => outputs.commit(commit),
+            None => outputs,
+        })
     }
 
     /// Runs the entry pass over the step's hidden rows followed by `self.drafts - 1` chained

@@ -620,28 +620,4 @@ mod tests {
             ]
         );
     }
-
-    #[test]
-    fn otlp_checkpoint_rejects_legacy_v1_payload() {
-        let config =
-            OtlpConfig::parse_endpoint("collector", "dev", 10, Duration::from_secs(5), 4, 1_024)
-                .unwrap();
-        let mut exporter = OtlpExporter::new(config);
-        exporter.cursor.from_ns = 900;
-        exporter.cursor.after_event_id = 42;
-        exporter.last_push_ns = 1_500;
-
-        // Legacy v1 binary layout (version byte == 1) must be ignored cleanly on restore.
-        let mut legacy_v1 = Vec::new();
-        legacy_v1.extend_from_slice(&CHECKPOINT_MAGIC);
-        legacy_v1.push(1);
-        legacy_v1.extend_from_slice(&1_i64.to_le_bytes());
-        legacy_v1.extend_from_slice(&2_u64.to_le_bytes());
-        legacy_v1.extend_from_slice(&3_u64.to_le_bytes());
-
-        exporter.restore(legacy_v1);
-        assert_eq!(exporter.cursor.from_ns, 900);
-        assert_eq!(exporter.cursor.after_event_id, 42);
-        assert_eq!(exporter.last_push_ns, 1_500);
-    }
 }

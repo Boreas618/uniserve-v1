@@ -3,8 +3,8 @@
 //! deployment's, so it builds a module of its own, whose model an update opens beside the
 //! serving one over the same weights and switches to at a step boundary.
 
-use qwen3::Qwen3;
 use hlse::prelude::*;
+use qwen3::Qwen3;
 
 fn main() {
     register::model::register::<Qwen3>(qwen3::ARCHITECTURE);

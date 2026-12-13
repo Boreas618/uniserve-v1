@@ -177,22 +177,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "chunked-gated-delta"
-version = "2.0.0"
-dependencies = [
- "hlse",
- "layers",
-]
-
-[[package]]
-name = "chunked-rms-norm"
-version = "2.0.0"
-dependencies = [
- "hlse",
- "layers",
-]
-
-[[package]]
 name = "cobs"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -402,15 +386,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "deployment-qwen3-chunked-norm"
-version = "2.0.0"
-dependencies = [
- "chunked-rms-norm",
- "hlse",
- "qwen3",
-]
-
-[[package]]
 name = "deployment-qwen3-echo"
 version = "2.0.0"
 dependencies = [
@@ -449,24 +424,6 @@ dependencies = [
 name = "deployment-qwen36"
 version = "2.0.0"
 dependencies = [
- "hlse",
- "qwen36",
-]
-
-[[package]]
-name = "deployment-qwen36-chunked-delta"
-version = "2.0.0"
-dependencies = [
- "chunked-gated-delta",
- "hlse",
- "qwen36",
-]
-
-[[package]]
-name = "deployment-qwen36-f16"
-version = "2.0.0"
-dependencies = [
- "f16-weights",
  "hlse",
  "qwen36",
 ]
@@ -610,14 +567,6 @@ version = "2.0.0"
 dependencies = [
  "ergo",
  "hlse",
-]
-
-[[package]]
-name = "f16-weights"
-version = "2.0.0"
-dependencies = [
- "hlse",
- "layers",
 ]
 
 [[package]]
