@@ -3885,4 +3885,94 @@ mod tests {
         );
         assert_eq!(after_grow, vec![Some(4 * SLAB)]);
     }
+
+    #[test]
+    fn native_reach_past_and_resize_skip_sparse_trailing_free_cells_accurately() {
+        const CELL: u64 = 64 * 1024;
+        const SPAN2: u64 = 2 * CELL;
+        const TOTAL_CELLS: u64 = 131_072; // 8 GiB / 64 KiB (2048 bitmap words)
+        const TOTAL_BYTES: u64 = TOTAL_CELLS * CELL;
+
+        let arena = Arena {
+            index: 0,
+            medium: Medium::Device,
+            bytes: TOTAL_BYTES,
+            pages: vec![(CELL, CELL), (SPAN2, SPAN2)],
+            granularity: CELL,
+            fenced: Vec::new(),
+        };
+        let mut allocator = Allocator::new(
+            None,
+            Records::default(),
+            (
+                proto::config::DEFAULT_SCHEDULE_FUEL.get(),
+                TEST_INTERVAL,
+                TEST_COPY_BUDGET,
+            ),
+            vec![arena],
+            Vec::new(),
+        )
+        .expect("native allocator");
+
+        // Place 70 single-cell pages near the front (crossing word 0/1 boundary) and a 2-cell
+        // page straddling cell 63..65 via an explicit adopted tail page later.
+        let demands: Vec<_> = (0..70).map(|_| demand(CELL)).collect();
+        let placed = offsets(
+            allocator
+                .answer((1, false), Some(0), &demands, None, |_| None, |_| 0)
+                .expect("place leading pages"),
+        );
+        assert_eq!(placed.len(), 70);
+        let lead_last = placed.last().copied().flatten().expect("last leading page");
+        assert_eq!(allocator.reach(0), (lead_last + CELL, CELL));
+
+        // Adopt the 70 leading pages plus a held 2-cell page near the far end across a
+        // non-aligned word boundary.
+        let tail_offset = (TOTAL_CELLS - 19) * CELL;
+        let tail_page = runtime::Page {
+            arena: 0,
+            offset: tail_offset,
+            bytes: SPAN2,
+        };
+        let mut held: Vec<_> = placed
+            .iter()
+            .flatten()
+            .map(|&offset| runtime::Page {
+                arena: 0,
+                offset,
+                bytes: CELL,
+            })
+            .collect();
+        held.push(tail_page);
+        allocator
+            .answer((2, false), Some(0), &[], Some(held), |_| None, |_| 0)
+            .expect("adopt leading and tail pages");
+        assert_eq!(allocator.reach(0), (tail_offset + SPAN2, SPAN2));
+        assert_eq!(allocator.past_unowned_in(0, lead_last + CELL, &[]), 1);
+        assert_eq!(
+            allocator.tail_pages_past_bound(0, tail_offset + CELL),
+            BTreeMap::from([(SPAN2, 1)])
+        );
+
+        // Free the tail page: ~131K trailing free cells remain; reach(), past_unowned_in(), and
+        // tail_pages_past_bound() must skip trailing empty bitmap words and remain exact.
+        allocator.freed(&[tail_page]).expect("free tail page");
+        assert_eq!(allocator.reach(0), (lead_last + CELL, CELL));
+        assert_eq!(allocator.past_unowned_in(0, lead_last + CELL, &[]), 0);
+        assert_eq!(allocator.past_unowned_in(0, 63 * CELL, &[]), 7);
+        assert_eq!(
+            allocator.tail_pages_past_bound(0, 63 * CELL),
+            BTreeMap::from([(CELL, 7)])
+        );
+
+        // Shrink quota right through the leading run boundary (cell 64) and back up: verify
+        // resize() updates open/live counts cleanly and keeps reach() exact.
+        allocator.resized(0, 64 * CELL).expect("shrink to 64 cells");
+        assert_eq!(allocator.reach(0), (lead_last + CELL, CELL));
+        allocator
+            .resized(0, TOTAL_BYTES)
+            .expect("regrow to full bytes");
+        assert_eq!(allocator.reach(0), (lead_last + CELL, CELL));
+        assert_eq!(allocator.past_unowned_in(0, 63 * CELL, &[]), 7);
+    }
 }
