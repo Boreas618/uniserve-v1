@@ -140,11 +140,9 @@ struct Region {
 }
 
 impl Region {
-    fn new(buffer: Buffer, allocator: &Arc<Mutex<Allocator>>) -> Self {
-        Self {
-            buffer,
-            lender: Lender::keeping(Arc::clone(allocator)),
-        }
+    fn new(buffer: Buffer, allocator: &Arc<Mutex<Allocator>>) -> Result<Self> {
+        let lender = buffer.lender_keeping(Arc::clone(allocator))?;
+        Ok(Self { buffer, lender })
     }
 
     /// A lease of the whole region.
@@ -246,7 +244,7 @@ impl GraphPool {
                 Error::Resource("a runner's region is larger than the address space")
             })?;
             let buffer = lock(&allocator).allocate(PoolKind::Graph, bytes)?;
-            mapped.insert(runner, Region::new(buffer, &allocator));
+            mapped.insert(runner, Region::new(buffer, &allocator)?);
         }
 
         Ok(Self {
@@ -300,7 +298,7 @@ impl GraphPool {
         let bytes = usize::try_from(bytes)
             .map_err(|_| Error::Resource("a runner's region is larger than the address space"))?;
         let buffer = lock(&self.allocator).allocate(PoolKind::Graph, bytes)?;
-        let region = Region::new(buffer, &self.allocator);
+        let region = Region::new(buffer, &self.allocator)?;
         let lease = region.lease();
         self.spare.insert((runner, generation), region);
         Ok(lease)
