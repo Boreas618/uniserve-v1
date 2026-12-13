@@ -605,7 +605,7 @@ impl Arena {
                 "ImmutableArena is only present in write_protection = \"always\" mode",
             ));
         }
-        let held = self.immutable_held_bytes();
+        let held = self.immutable_mapped_bytes();
         let end = offset
             .checked_add(bytes)
             .ok_or_else(|| Error::Invalid("ImmutableArena page range overflows u64".into()))?;
@@ -625,7 +625,7 @@ impl Arena {
                 "MutableArena is only present in write_protection = \"always\" mode",
             ));
         }
-        let held = self.mutable_held_bytes();
+        let held = self.mutable_mapped_bytes();
         let end = offset
             .checked_add(bytes)
             .ok_or_else(|| Error::Invalid("MutableArena page range overflows u64".into()))?;

@@ -1099,12 +1099,12 @@ impl Storage {
     }
 
     /// Executes a verified [`hlse_core::dual_pool::DualPoolOutput`] VMM remap (`MapFree`,
-    /// `MoveRange`, or `ParkRange`) directly outside `Mutex<KvStorage>`.
+    /// `MoveRange`, `ParkRange`, `Relocated`, or `Unaliased`) directly outside `Mutex<KvStorage>`.
     pub(crate) fn apply_dual_pool_output(
         self: &Arc<Self>,
         output: &hlse_core::dual_pool::DualPoolOutput,
     ) -> Result<()> {
-        use hlse_core::dual_pool::DualPoolOutput;
+        use hlse_core::dual_pool::{DualPoolOutput, Subregion};
         match output {
             DualPoolOutput::MapFree {
                 dst_start,
@@ -1123,6 +1123,12 @@ impl Storage {
                 push_front,
                 ..
             } => self.park_range(*src_start, *count, *push_front, true),
+            DualPoolOutput::Relocated {
+                subregion,
+                parked,
+                aliases,
+            } => self.relocate_segments(parked, aliases, matches!(subregion, Subregion::Immutable)),
+            DualPoolOutput::Unaliased { slots, .. } => self.unalias_segments(slots),
             other => Err(Error::Invariant(format!(
                 "DualPoolOutput {other:?} is not a VMM remap operation"
             ))),
@@ -1217,6 +1223,92 @@ impl Storage {
         drop(commit.detached_payloads);
         self.reregister_moved_slots(pending);
         Ok(commit.result?)
+    }
+
+    /// Phase 1 of page relocation (`DualPoolOutput::Relocated`): unmaps and parks every borrowed
+    /// segment in `parked` (ascending) into the free pool (`front` for `Immutable`, back for
+    /// `Mutable`), then maps each moving handle at `src` a second time at hole `dst` for every
+    /// `(src, dst)` in `aliases` with access grants, re-registering each `dst` in
+    /// `DeviceBufferRegistry`.
+    pub(crate) fn relocate_segments(
+        self: &Arc<Self>,
+        parked: &[usize],
+        aliases: &[(usize, usize)],
+        front: bool,
+    ) -> Result<()> {
+        if parked.is_empty() && aliases.is_empty() {
+            return Ok(());
+        }
+        self.prepare_unmap_segments(parked, false)?;
+        let (park_commit, alias_result, pending) = match &self.kind {
+            Kind::Segmented { mapping, .. } => {
+                let mut guard = lock(mapping);
+                // `DualPool::relocate` prepends `parked` (ascending) to the front of `free_slots`
+                // for `Immutable` (`reverse = true` with `push_front` keeps ascending order) and
+                // appends `parked` (ascending) to the back for `Mutable` (`reverse = false`).
+                let commit = guard.park_indices_commit(parked, front, front);
+                if commit.result.is_err() {
+                    let pending = pending_reregister_for(&guard, &commit.intact_indices);
+                    (commit, Ok(()), pending)
+                } else {
+                    let alias_res = guard.alias_segments(aliases);
+                    let pending = if alias_res.is_ok() {
+                        let dsts: Vec<usize> = aliases.iter().map(|&(_, dst)| dst).collect();
+                        pending_reregister_for(&guard, &dsts)
+                    } else {
+                        Vec::new()
+                    };
+                    (commit, alias_res, pending)
+                }
+            }
+            _ => {
+                return Err(Error::Invariant(
+                    "segment relocation requires a dual-segmented storage".into(),
+                ));
+            }
+        };
+        let _ = park_commit.orphaned.release();
+        drop(park_commit.detached_payloads);
+        self.reregister_moved_slots(pending);
+        park_commit.result?;
+        if let Err(cause) = alias_result {
+            if !parked.is_empty() {
+                return Err(platform::Error::PartialUnmap {
+                    detached: parked.len(),
+                    partial: 0,
+                    cause: Box::new(cause),
+                }
+                .into());
+            }
+            return Err(cause.into());
+        }
+        Ok(())
+    }
+
+    /// Phase 3 of page relocation (`DualPoolOutput::Unaliased`): unmaps the old alias VA slots
+    /// `slots` without releasing the physical handles (still mapped and owned at their new hole
+    /// slots).
+    pub(crate) fn unalias_segments(self: &Arc<Self>, slots: &[usize]) -> Result<()> {
+        if slots.is_empty() {
+            return Ok(());
+        }
+        self.prepare_unmap_segments(slots, false)?;
+        let (released, payloads) = match &self.kind {
+            Kind::Segmented { mapping, .. } => {
+                lock(mapping).take_release_segments_with_payloads(slots)?
+            }
+            _ => {
+                return Err(Error::Invariant(
+                    "segment unaliasing requires a dual-segmented storage".into(),
+                ));
+            }
+        };
+        // Every alias source shares its `Arc` physical backing with its live destination slot and
+        // holds no `payload`/`reservation`, so `released.release()` drops the alias `Arc` clones
+        // with zero `cuMemRelease` calls.
+        let _ = released.release()?;
+        drop(payloads);
+        Ok(())
     }
 
     /// Maps parked physical handles at `parked_indices` (pre-operation indices into the

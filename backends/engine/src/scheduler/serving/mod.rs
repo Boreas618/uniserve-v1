@@ -74,7 +74,7 @@ use crate::package::Waiting;
 
 pub(super) use admit::{computation_root, isolation_salt};
 pub(super) use bounds::Bound;
-pub(super) use handover::{HandoverChannels, LentMeta};
+pub(super) use handover::{HandoverChannels, LentMeta, RelocateWait};
 pub(super) use precopy::PrecopyHandle;
 pub(super) use tier::{Listing, TierState};
 
@@ -2439,6 +2439,9 @@ impl Scheduler {
             {
                 freed_arenas.push(page.arena);
                 self.expand_donor_freed(page.arena);
+                if self.allocator.has_queued_relocations(page.arena) {
+                    self.mark_relocation_carriers(page.arena);
+                }
             }
         }
         // The freed places count in the allocator's room from now on, so the page reserve's
@@ -2454,6 +2457,7 @@ impl Scheduler {
             drain.lent_shrunk = false;
         }
         if !pages.is_empty() {
+            self.check_relocate_waits(pages);
             self.evict_kept();
             self.wake_short_imports();
         }

@@ -51,6 +51,16 @@ The interface's rules are the preconditions of its actions:
 | `GrowReissue` | the tables rule left out | maps a unit again while an entry names it; alone it is no violation (the give-back rule already clears the entries), with `GiveBackUncleared` it violates | `NoStaleEntry` |
 | `UnorderedReuse` | the order rule left out | issues a use on one stream unordered against a conflicting use on another (a host-tier load into a page a move still reads) | `NoRace` |
 
+## The dual pool and its page relocation
+
+`model/DualPool.tla` models the rank-local dual-arena pool of `core/src/dual_pool/` (`[ImmutableArena | GuardPage | MutableArena]` plus the parked handles): two-phase retires, owner-exact detach, restore, rehome, the expansion policy, and the page relocation by which a side gives back the peer-owned handles it maps. `Relocate` parks every borrowed handle and maps each side-owned handle above the new top a second time into a hole a borrowed handle left, so the handle's pages keep their bytes and change only their address; `Repoint` is the pool's move of those pages to the new slot (carried out without a copy), `ObserveAliasDrain` the observation that the launches issued against the old addresses returned after every repoint, and `Unalias` unmaps the old addresses. With `Traffic = TRUE` steps place pages (`PlacePage`, `ReleasePage`) and issue launches against the address their tables name (`Launch`, `LaunchEnd`), so the relocation's properties are about pages and launches. `MC_DualPool` and `MC_DualPoolLive` check every action with the expansion policy and no traffic; `MC_DualPoolRelocate` and `MC_DualPoolRelocateLive` check the pool's own actions with traffic over three handles (`PoolSpec`, `PoolLiveSpec`).
+
+| Hazard | What the pool does | Violates |
+| --- | --- | --- |
+| `RelocateUndrained` | relocates while a borrowed slot still holds a page or a launch in flight | `NoPageLost`, `NoRebindUnderLaunch` |
+| `UnaliasBeforeDrain` | unmaps an old address before its pages were repointed and its launches ended | `NoUnaliasUnderLaunch` |
+| `MapOverAlias` | maps a handle into the relocating side while its old addresses are aliases | `NoMapOverAlias` |
+
 The page-move defect is also modelled at the buffer pool's level, where a move's source returns under the carrying batch's stamp (`tools/verification/buffer-pool`, hazard `UnawaitedCopy` of `Arena.tla`, property `ReturnedAfterCopy`).
 
 ## Running the checks

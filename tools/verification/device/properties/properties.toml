@@ -157,3 +157,69 @@ formulas = ["PendingRetireCompletes", "ExpandFlightCompletes"]
 violated_by = []
 status = "verified_in_place_checked"
 configurations = ["MC_DualPoolLive"]
+
+[[property]]
+id = "NoPageLost"
+file = "DualPool.tla"
+name = "A relocation parks no handle that holds a live page"
+kind = "safety"
+statement = """Every live page lies on a mapped slot of its side, and Relocate parks a borrowed handle only once no page lies on it: the pool returned the borrowed slots' pages after their readers' stamps, and the fence placed none there since."""
+formulas = ["NoPageLost"]
+violated_by = ["RelocateUndrained"]
+status = "verified_in_place_checked"
+configurations = ["MC_DualPoolRelocate"]
+
+[[property]]
+id = "NoRebindUnderLaunch"
+file = "DualPool.tla"
+name = "A relocation rebinds no address a launch in flight uses"
+kind = "safety"
+statement = """Relocate unmaps a borrowed slot, or maps a moved handle into it, only while no launch issued against that slot's address is in flight."""
+formulas = ["NoRebindUnderLaunch"]
+violated_by = ["RelocateUndrained"]
+status = "verified_in_place_checked"
+configurations = ["MC_DualPoolRelocate"]
+
+[[property]]
+id = "NoUnaliasUnderLaunch"
+file = "DualPool.tla"
+name = "An old address is unmapped only after its pages moved and its launches ended"
+kind = "safety"
+statement = """Unalias unmaps the old address of a moved handle only once every page on it was repointed to the new slot and no launch issued against the old address is in flight (the drain observed after the repoint)."""
+formulas = ["NoUnaliasUnderLaunch"]
+violated_by = ["UnaliasBeforeDrain"]
+status = "verified_in_place_checked"
+configurations = ["MC_DualPoolRelocate"]
+
+[[property]]
+id = "NoMapOverAlias"
+file = "DualPool.tla"
+name = "Nothing is mapped at an old address while it is an alias"
+kind = "safety"
+statement = """While a relocation keeps the old addresses of its moved handles mapped, the relocating side maps no further handle, so no slot it maps reaches an alias address."""
+formulas = ["NoMapOverAlias", "AliasInsideCapacity"]
+violated_by = ["MapOverAlias"]
+status = "verified_in_place_checked"
+configurations = ["MC_DualPool", "MC_DualPoolRelocate"]
+
+[[property]]
+id = "RelocateKeepsOwned"
+file = "DualPool.tla"
+name = "A relocation keeps every owner's handles and leaves the side borrowing nothing"
+kind = "safety"
+statement = """Relocate keeps the number of handles each side owns, fills each hole a borrowed handle leaves below the new top with one owned handle from above it, maps only owned handles in the relocating side, and while its aliases are mapped the side borrows no handle and the relocation is the one pending operation."""
+formulas = ["RelocateKeepsOwned"]
+violated_by = []
+status = "verified_in_place_checked"
+configurations = ["MC_DualPool", "MC_DualPoolRelocate"]
+
+[[property]]
+id = "RelocationCompletes"
+file = "DualPool.tla"
+name = "Every relocation eventually unmaps its old addresses"
+kind = "liveness"
+statement = """Under weak fairness of the repoint of each moved handle, of the end of each launch, of the drain observation and of Unalias, every relocation that keeps aliases eventually unmaps them."""
+formulas = ["RelocationCompletes"]
+violated_by = []
+status = "verified_in_place_checked"
+configurations = ["MC_DualPoolLive", "MC_DualPoolRelocateLive"]

@@ -1051,12 +1051,18 @@ fn dual_reclaim_info_safe_keep_owned_prevents_unbounded_mapped_slot_across_peer_
             Subregion::Immutable => (pool.ro_held() as u32, pool.rw_held() as u32),
             Subregion::Mutable => (pool.rw_held() as u32, pool.ro_held() as u32),
         };
+        let (borrowed_slots, aliases) = pool.relocation_plan(peer);
         DualLayout {
             peer_region: 1,
             mapped,
             peer_mapped,
             peer_borrowed: pool.borrowed_by_peer(sub) as u32,
             peer_borrowed_floor: pool.peer_borrowed_floor(sub) as u32,
+            peer_borrowed_slots: borrowed_slots.into_iter().map(|s| s as u32).collect(),
+            peer_relocation_aliases: aliases
+                .into_iter()
+                .map(|(s, d)| (s as u32, d as u32))
+                .collect(),
             parked_owned: pool.parked_owned(sub) as u32,
             peer_parked_owned: pool.parked_owned(peer) as u32,
             borrowed_tail: pool.borrowed_tail_count(sub) as u32,
@@ -1186,6 +1192,8 @@ fn dual_reclaim_info_safe_keep_owned_prevents_unbounded_mapped_slot_across_peer_
         peer_mapped: 2,
         peer_borrowed: 0,
         peer_borrowed_floor: 2,
+        peer_borrowed_slots: Vec::new(),
+        peer_relocation_aliases: Vec::new(),
         parked_owned: 3,
         peer_parked_owned: 0,
         borrowed_tail: 5,
@@ -1349,12 +1357,21 @@ fn release_parked_dual_segments_frees_unmapped_free_slots_without_touching_mappe
                                             p.ro_held() as u32,
                                         )
                                     };
+                                let (borrowed_slots, aliases) = p.relocation_plan(peer_sub);
                                 OperatedReply::DualLayout(Some(DualLayout {
                                     peer_region,
                                     mapped,
                                     peer_mapped,
                                     peer_borrowed: p.borrowed_by_peer(sub) as u32,
                                     peer_borrowed_floor: p.peer_borrowed_floor(sub) as u32,
+                                    peer_borrowed_slots: borrowed_slots
+                                        .into_iter()
+                                        .map(|s| s as u32)
+                                        .collect(),
+                                    peer_relocation_aliases: aliases
+                                        .into_iter()
+                                        .map(|(s, d)| (s as u32, d as u32))
+                                        .collect(),
                                     parked_owned: p.parked_owned(sub) as u32,
                                     peer_parked_owned: p.parked_owned(peer_sub) as u32,
                                     borrowed_tail: p.borrowed_tail_count(sub) as u32,
@@ -1566,12 +1583,21 @@ fn ask_resizes_caps_kv_ro_to_granted_segments_and_rw_to_ro_defers_while_pool_gro
                                             p.ro_held() as u32,
                                         )
                                     };
+                                let (borrowed_slots, aliases) = p.relocation_plan(peer_sub);
                                 OperatedReply::DualLayout(Some(DualLayout {
                                     peer_region,
                                     mapped,
                                     peer_mapped,
                                     peer_borrowed: p.borrowed_by_peer(sub) as u32,
                                     peer_borrowed_floor: p.peer_borrowed_floor(sub) as u32,
+                                    peer_borrowed_slots: borrowed_slots
+                                        .into_iter()
+                                        .map(|s| s as u32)
+                                        .collect(),
+                                    peer_relocation_aliases: aliases
+                                        .into_iter()
+                                        .map(|(s, d)| (s as u32, d as u32))
+                                        .collect(),
                                     parked_owned: p.parked_owned(sub) as u32,
                                     peer_parked_owned: p.parked_owned(peer_sub) as u32,
                                     borrowed_tail: p.borrowed_tail_count(sub) as u32,

@@ -15,6 +15,7 @@ default_parts = ["design", "hazards", "witnesses", "verus"]
 parallel = false
 configs = [
   "MC_Ownership", "MC_DualArena", "MC_DualPool", "MC_DualPoolLive",
+  "MC_DualPoolRelocate", { module = "MC_DualPoolRelocate", config = "MC_DualPoolRelocateLive" },
   "MC_Tables", "MC_Lease", "MC_Contents", "MC_Order",
 ]
 
@@ -55,6 +56,10 @@ hazards = [
   { module = "MC_DualPool", hazards = "ExpandDuringDrain", expected = "NoExpandDuringDrain", only = "NoExpandDuringDrain" },
   { module = "MC_DualPool", hazards = "ExpandDuringResizeOrBound", expected = "NoConcurrentExpandOrBound", only = "NoConcurrentExpandOrBound" },
   { module = "MC_DualPool", hazards = "SpinOnPinnedDonor", expected = "NoPinnedDonorSpin", only = "NoPinnedDonorSpin" },
+  { module = "MC_DualPoolRelocate", hazards = "RelocateUndrained", expected = "NoPageLost", only = "NoPageLost" },
+  { module = "MC_DualPoolRelocate", hazards = "RelocateUndrained", expected = "NoRebindUnderLaunch", only = "NoRebindUnderLaunch" },
+  { module = "MC_DualPoolRelocate", hazards = "UnaliasBeforeDrain", expected = "NoUnaliasUnderLaunch", only = "NoUnaliasUnderLaunch" },
+  { module = "MC_DualPoolRelocate", hazards = "MapOverAlias", expected = "NoMapOverAlias", only = "NoMapOverAlias" },
 ]
 
 [suite.parts.witnesses]
@@ -66,6 +71,7 @@ witnesses = [
   { module = "MC_DualArena", names = ["NoReadOnlyRead"] },
   { module = "MC_Ownership", names = ["NoRollbackWitness", "NoParkedDrainWitness", "NoBatchMoveWitness"] },
   { module = "MC_DualPool", names = ["NoMigrateWitness", "NoDetachParkWitness", "NoExpandDonorWitness"] },
+  { module = "MC_DualPoolRelocate", names = ["NoRelocatedPageWitness", "NoUnaliasWitness"] },
 ]
 
 [suite.parts.verus]

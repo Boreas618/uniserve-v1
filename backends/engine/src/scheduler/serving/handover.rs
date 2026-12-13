@@ -43,6 +43,14 @@ use super::super::Scheduler;
 use super::super::catalogue::FastBuildHasher;
 use super::super::types::{Handed, Reservations, SegmentHolders};
 
+/// Event-driven waiter for `Message::WaitRelocateClear`: woken from `handle_freed` as soon as no
+/// held page in its arena satisfies `page_blocks_relocation`.
+pub(in crate::scheduler) struct RelocateWait {
+    borrowed: Vec<(u64, u64)>,
+    movers: Vec<(u64, u64, u64)>,
+    reply: Sender<bool>,
+}
+
 /// Pure I/O reply channels for an active request handover; all protocol phases and terminal-hold
 /// gating live inside [`hlse_core::handoff::RequestHandover`].
 pub(in crate::scheduler) struct HandoverChannels {
@@ -194,46 +202,295 @@ impl Scheduler {
         );
     }
 
-    /// The fence of arena `arena`, if a release plan stands on it (`Message::Fence`).
-    pub(in crate::scheduler) fn fence(&self, arena: u32) -> Option<u64> {
-        self.arenas.fences.get(&arena).copied()
-    }
-
-    /// The bytes an allocator bound of arena `arena` to `bytes` places pages within: no further
-    /// than the arena's fence.
-    pub(in crate::scheduler) fn fenced(&self, arena: u32, bytes: u64) -> u64 {
-        self.fence(arena).map_or(bytes, |fence| fence.min(bytes))
-    }
-
-    /// The allocator bound arena `arena` keeps without a fence: its outstanding bound's, if any.
-    fn bound_bytes(&self, arena: u32) -> Option<u64> {
-        self.arenas
-            .bounds
+    /// Whether a page `[offset, offset + bytes)` in `arena` blocks a relocation: it overlaps any
+    /// `borrowed` byte range, or it overlaps a mover slot `(slot_start, slot_end, shift)` in
+    /// `movers` and is either fixed or not wholly relocatable within
+    /// `[slot_start.max(shift), slot_end)`.
+    fn page_blocks_relocation(
+        &self,
+        arena: u32,
+        offset: u64,
+        bytes: u64,
+        borrowed: &[(u64, u64)],
+        movers: &[(u64, u64, u64)],
+    ) -> bool {
+        let end = offset.saturating_add(bytes);
+        if borrowed
             .iter()
-            .find(|bound| bound.arena == arena)
-            .map(|bound| bound.bytes)
-    }
-
-    /// `Message::Fence`: from now on arena `region` places no page at or past `bytes` and no
-    /// admission maps a cached block of it, so no object of the release plan above the fence
-    /// gains a holder; `None` lifts the arena's fence. A later fence of the arena replaces it.
-    pub(in crate::scheduler) fn set_fence(&mut self, region: u8, bytes: Option<u64>) {
-        let arena = u32::from(region);
-        match bytes {
-            Some(bytes) => {
-                self.arenas.fences.insert(arena, bytes);
-            }
-            None => {
-                self.arenas.fences.remove(&arena);
+            .any(|&(b_start, b_end)| offset < b_end && end > b_start)
+        {
+            return true;
+        }
+        for &(slot_start, slot_end, shift) in movers {
+            if offset < slot_end && end > slot_start {
+                let relocatable = offset >= slot_start
+                    && end <= slot_end
+                    && offset >= shift
+                    && !self.allocator.is_fixed(arena, offset);
+                if !relocatable {
+                    return true;
+                }
             }
         }
-        let bound = self.bound_bytes(arena);
-        let limit = match (bound, bytes) {
-            (Some(bound), Some(fence)) => Some(bound.min(fence)),
-            (bound, fence) => bound.or(fence),
+        false
+    }
+
+    /// Whether any page currently held in `arena` blocks a relocation over `borrowed` and `movers`.
+    fn has_relocate_blocking_pages(
+        &self,
+        arena: u32,
+        borrowed: &[(u64, u64)],
+        movers: &[(u64, u64, u64)],
+    ) -> bool {
+        let Some(first) = borrowed
+            .iter()
+            .map(|&(start, _)| start)
+            .chain(movers.iter().map(|&(start, _, _)| start))
+            .min()
+        else {
+            return false;
         };
-        self.allocator.bound(arena, limit);
-        if bytes.is_none() {
+        self.allocator
+            .held_past(arena, first)
+            .into_iter()
+            .any(|(offset, bytes, _)| {
+                self.page_blocks_relocation(arena, offset, bytes, borrowed, movers)
+            })
+    }
+
+    /// `Message::WaitRelocateClear`: answers `true` once no page in `region` blocks relocation
+    /// over `borrowed` and `movers` (immediately when already clear, otherwise event-driven from
+    /// `handle_freed` as in-flight `DemoteUnheld` evictions complete).
+    pub(in crate::scheduler) fn wait_relocate_clear(
+        &mut self,
+        region: u8,
+        borrowed: Vec<(u64, u64)>,
+        movers: Vec<(u64, u64, u64)>,
+        reply: Sender<bool>,
+    ) {
+        let arena = u32::from(region);
+        if !self.has_relocate_blocking_pages(arena, &borrowed, &movers) {
+            let _ = reply.send(true);
+            return;
+        }
+        self.handoff
+            .relocate_waits
+            .entry(arena)
+            .or_default()
+            .push(RelocateWait {
+                borrowed,
+                movers,
+                reply,
+            });
+    }
+
+    /// Re-checks event-driven `Message::WaitRelocateClear` waiters for every arena touched by
+    /// newly freed pages.
+    pub(in crate::scheduler) fn check_relocate_waits(&mut self, pages: &[runtime::Page]) {
+        if self.handoff.relocate_waits.is_empty() {
+            return;
+        }
+        let mut arenas: Vec<u32> = Vec::new();
+        for page in pages {
+            if self.handoff.relocate_waits.contains_key(&page.arena)
+                && !arenas.contains(&page.arena)
+            {
+                arenas.push(page.arena);
+            }
+        }
+        for arena in arenas {
+            let Some(waiters) = self.handoff.relocate_waits.remove(&arena) else {
+                continue;
+            };
+            let mut still_waiting = Vec::new();
+            for waiter in waiters {
+                if self.has_relocate_blocking_pages(arena, &waiter.borrowed, &waiter.movers) {
+                    still_waiting.push(waiter);
+                } else {
+                    let _ = waiter.reply.send(true);
+                }
+            }
+            if !still_waiting.is_empty() {
+                self.handoff.relocate_waits.insert(arena, still_waiting);
+            }
+        }
+    }
+
+    /// `Message::RelocatePages`: returns the descending byte offsets of pages in `region` that
+    /// block a relocation (overlapping `borrowed` slots, or fixed / boundary-crossing / reserved
+    /// in `movers`).
+    pub(in crate::scheduler) fn relocate_pages(
+        &self,
+        region: u8,
+        borrowed: &[(u64, u64)],
+        movers: &[(u64, u64, u64)],
+        reply: Sender<storage::protocol::TailPages>,
+    ) {
+        let arena = u32::from(region);
+        let floor = borrowed
+            .iter()
+            .map(|&(start, _)| start)
+            .chain(movers.iter().map(|&(start, _, _)| start))
+            .min();
+        let mut offsets: Vec<u64> = match floor {
+            Some(first) => self
+                .allocator
+                .held_past(arena, first)
+                .into_iter()
+                .filter(|&(offset, bytes, _)| {
+                    self.page_blocks_relocation(arena, offset, bytes, borrowed, movers)
+                })
+                .map(|(offset, _, _)| offset)
+                .collect(),
+            None => Vec::new(),
+        };
+        offsets.sort_unstable_by(|a, b| b.cmp(a));
+        let _ = reply.send(storage::protocol::TailPages {
+            arena,
+            groups: self
+                .groups
+                .iter()
+                .map(super::super::WorkerGroup::id)
+                .collect(),
+            offsets,
+        });
+    }
+
+    /// `Message::RelocateHolders`: returns the holders of pages in `region` that block a
+    /// relocation (overlapping `borrowed` slots, or fixed / boundary-crossing / reserved in
+    /// `movers`), resolving unowned pages through `blocks`.
+    pub(in crate::scheduler) fn relocate_holders(
+        &self,
+        region: u8,
+        borrowed: &[(u64, u64)],
+        movers: &[(u64, u64, u64)],
+        blocks: &[CachedBlock],
+        reply: Sender<SegmentHolders>,
+    ) {
+        let mut segment = SegmentHolders::default();
+        let floor = borrowed
+            .iter()
+            .map(|&(start, _)| start)
+            .chain(movers.iter().map(|&(start, _, _)| start))
+            .min();
+        let Some(first) = floor else {
+            let _ = reply.send(segment);
+            return;
+        };
+        let arena = u32::from(region);
+        let running = self.running_owners();
+        let mut mappers: HashMap<Key, Vec<(RequestKey, bool)>, FastBuildHasher> =
+            HashMap::default();
+        for &id in running.values() {
+            let (Some(entry), Some(key)) = (self.requests.get(&id), self.request_key(id)) else {
+                continue;
+            };
+            for (_, &block) in entry.binding.shared.iter() {
+                mappers.entry(block).or_default().push((key, false));
+            }
+        }
+        for lent in self.handoff.lent_requests.values() {
+            for &block in lent.shared.keys() {
+                mappers.entry(block).or_default().push((lent.key, true));
+            }
+        }
+        let cached: HashMap<u64, Key> = blocks
+            .iter()
+            .map(|block| (block.offset, block.key))
+            .collect();
+        let mut foreign: BTreeSet<OwnerId> = BTreeSet::new();
+        for (offset, bytes, owner) in self.allocator.held_past(arena, first) {
+            if !self.page_blocks_relocation(arena, offset, bytes, borrowed, movers) {
+                continue;
+            }
+            match owner {
+                Some(owner) => {
+                    if let Some(key) = running.get(&owner).and_then(|&id| self.request_key(id)) {
+                        segment.holders.push((key, false));
+                    } else if let Some(lent) = self.handoff.lent_requests.get(&owner) {
+                        segment.holders.push((lent.key, true));
+                    } else {
+                        segment.foreign = true;
+                        foreign.insert(owner);
+                    }
+                }
+                None => {
+                    if let Some(block) = cached.get(&offset)
+                        && let Some(found) = mappers.get(block)
+                    {
+                        segment.holders.extend(found.iter().copied());
+                    }
+                }
+            }
+        }
+        segment.holders.sort_unstable();
+        segment.holders.dedup_by_key(|(key, _)| *key);
+        if !foreign.is_empty() {
+            self.log_foreign_owners(region, &foreign);
+        }
+        let _ = reply.send(segment);
+    }
+
+    /// Marks every worker group that uses `arena` as needing an urgent carrier batch so the pool
+    /// advances and asks the scheduler's next `migrate` upcall promptly.
+    pub(in crate::scheduler) fn mark_relocation_carriers(&mut self, arena: u32) {
+        let groups: Vec<runtime::GroupId> = self
+            .groups
+            .iter()
+            .filter(|group| {
+                self.arenas.contexts.iter().any(|&class| {
+                    group
+                        .regions(class)
+                        .iter()
+                        .any(|&region| self.arena(region) == arena)
+                })
+            })
+            .map(super::super::WorkerGroup::id)
+            .collect();
+        for group in groups {
+            self.exec.mark_carrier(group, true);
+        }
+    }
+
+    /// `Message::Relocate`: atomically lowers `region`'s allocator bound to `new_units`, adopts
+    /// every movable page in `windows` (`(src_start, src_end, shift)`) at its alias destination
+    /// `offset - shift`, lifts the hole fence, queues all relocation moves for the next `migrate`
+    /// upcall, and signals `drained` once no held page ends past `new_units`.
+    pub(in crate::scheduler) fn relocate(
+        &mut self,
+        region: u8,
+        new_units: u32,
+        windows: Vec<(u64, u64, u64)>,
+        drained: Sender<()>,
+    ) {
+        let arena = u32::from(region);
+        let new_bytes = u64::from(new_units).saturating_mul(self.part(arena));
+        self.arenas.fences.remove(&arena);
+        match self.allocator.relocate(arena, new_bytes, windows, drained) {
+            Ok(has_moves) => {
+                if has_moves {
+                    self.mark_relocation_carriers(arena);
+                }
+                self.admit();
+            }
+            Err(fault) => self.fail(super::super::types::Error::Schedule(fault)),
+        }
+    }
+
+    /// `Message::Fence`: from now on arena `region` places no page overlapping any byte interval
+    /// in `ranges` and no admission maps a cached block of it, so no object of the release plan
+    /// gains a holder; an empty `ranges` lifts the arena's fence. A later fence replaces it.
+    pub(in crate::scheduler) fn set_fence(&mut self, region: u8, ranges: Vec<(u64, u64)>) {
+        let arena = u32::from(region);
+        let normalized = hlse::allocator::slab::normalize_fenced(&ranges);
+        let lifted = normalized.is_empty();
+        if lifted {
+            self.arenas.fences.remove(&arena);
+        } else {
+            self.arenas.fences.insert(arena, normalized.clone());
+        }
+        self.allocator.set_fences(arena, normalized);
+        if lifted {
             self.admit();
         }
     }
@@ -246,8 +503,7 @@ impl Scheduler {
     pub(in crate::scheduler) fn unfence(&mut self) {
         let fenced: Vec<u32> = self.arenas.fences.drain().map(|(arena, _)| arena).collect();
         for arena in fenced {
-            let bound = self.bound_bytes(arena);
-            self.allocator.bound(arena, bound);
+            self.allocator.set_fences(arena, Vec::new());
         }
         self.admit();
     }
@@ -722,6 +978,11 @@ impl Scheduler {
             None,
             true,
         );
+        for (_, waiters) in std::mem::take(&mut self.handoff.relocate_waits) {
+            for waiter in waiters {
+                let _ = waiter.reply.send(false);
+            }
+        }
     }
 }
 

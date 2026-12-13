@@ -52,7 +52,7 @@ impl SegmentReach {
 /// Authoritative dual-arena [`hlse_core::dual_pool::DualPool`] layout snapshot for one subregion
 /// (`Immutable` or `Mutable`) used by switch reclaim, shrink, and sleep so callers always bound
 /// mapped coordinates and return peer-borrowed handles before detaching.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct DualLayout {
     /// Buffer-pool region number of the opposite dual-arena subregion (`kv_rw` for `kv_ro` and
     /// vice versa).
@@ -64,9 +64,18 @@ pub(crate) struct DualLayout {
     /// Handles owned by this subregion currently borrowed and mapped inside `peer_region`.
     pub peer_borrowed: u32,
     /// Lowest mapped slot index inside `peer_region` holding a handle owned by this subregion, or
-    /// `peer_mapped` when `peer_borrowed == 0`. Parking `peer_region` down to this floor clears
-    /// `peer_borrowed` in one pass even when peer-owned handles sit above borrowed handles.
+    /// `peer_mapped` when `peer_borrowed == 0`.
     pub peer_borrowed_floor: u32,
+    /// Ascending mapped slot indices inside `peer_region` holding handles owned by this subregion,
+    /// read directly from [`hlse_core::dual_pool::DualPool::relocation_plan`]. Empty when
+    /// `peer_borrowed == 0`.
+    #[serde(default)]
+    pub peer_borrowed_slots: Vec<u32>,
+    /// Verified `(src_slot, dst_slot)` alias pairs inside `peer_region` that
+    /// `DualPoolInput::Relocate` establishes, read directly from
+    /// [`hlse_core::dual_pool::DualPool::relocation_plan`].
+    #[serde(default)]
+    pub peer_relocation_aliases: Vec<(u32, u32)>,
     /// Handles owned by this subregion currently parked in `DualPool::free_slots`.
     pub parked_owned: u32,
     /// Handles owned by `peer_region` currently parked in `DualPool::free_slots`.
@@ -83,7 +92,7 @@ impl DualLayout {
     /// Returns the smallest `keep_owned` count at or above `from` that `DualPool::detach` can
     /// accept without shrinking mapped slots below `bounded_mapped` or dropping `peer_borrowed`
     /// handles (`NoUnboundedDetach` + `MutablePeerPreserved`).
-    pub(crate) fn safe_keep_owned(self, from: u32, bounded_mapped: u32) -> u32 {
+    pub(crate) fn safe_keep_owned(&self, from: u32, bounded_mapped: u32) -> u32 {
         let shrink_mapped_budget = self
             .mapped
             .saturating_sub(bounded_mapped)
@@ -91,5 +100,22 @@ impl DualLayout {
         let max_releasable = self.parked_owned.saturating_add(shrink_mapped_budget);
         let safe_keep = self.owned.saturating_sub(max_releasable);
         from.max(safe_keep).max(self.peer_borrowed)
+    }
+
+    /// Borrowed slot indices in `peer_region` (ascending), straight from `DualPool::relocation_plan`.
+    pub(crate) fn borrowed_slots(&self) -> &[u32] {
+        &self.peer_borrowed_slots
+    }
+
+    /// New mapped slot count of `peer_region` after relocating its own handles out of borrowed
+    /// slots (`L' = peer_mapped - peer_borrowed`).
+    pub(crate) fn peer_relocated_slots(&self) -> u32 {
+        self.peer_mapped.saturating_sub(self.peer_borrowed)
+    }
+
+    /// Verified `(src_slot, dst_slot)` alias pairs in `peer_region` straight from
+    /// [`hlse_core::dual_pool::DualPool::relocation_plan`].
+    pub(crate) fn relocation_aliases(&self) -> &[(u32, u32)] {
+        &self.peer_relocation_aliases
     }
 }

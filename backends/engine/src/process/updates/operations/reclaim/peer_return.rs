@@ -115,12 +115,13 @@ pub(super) fn return_peer_borrowed_segments(
         scheduler: candidate.scheduler,
         part_bytes: candidate.part_bytes,
         groups: &candidate.groups,
-        info,
+        info: info.clone(),
     };
     let options = PeerReturnOptions {
         protect_writable: true,
         restore_writable_headroom: true,
         allow_partial_park: true,
+        relocate: false,
         is_cancelled: &is_cancelled,
         wait: TailWait::Bound {
             deadline: None,

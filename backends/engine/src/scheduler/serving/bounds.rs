@@ -363,7 +363,7 @@ impl Scheduler {
     /// their pages are gone. A later `Resize` or `Bound` of the region, or a drain, ends it.
     pub(in crate::scheduler) fn hold_shrink(&mut self, arena: u32, bytes: u64) {
         self.end_bounds(Some(arena));
-        self.allocator.bound(arena, Some(self.fenced(arena, bytes)));
+        self.allocator.bound(arena, Some(bytes));
         // The pool has just refused the shrink: it is asked again once places were freed since.
         self.arenas.bounds.push(Bound {
             arena,
@@ -395,7 +395,7 @@ impl Scheduler {
         mode: BoundMode,
         reply: Sender<Bounded>,
     ) {
-        self.allocator.bound(arena, Some(self.fenced(arena, bytes)));
+        self.allocator.bound(arena, Some(bytes));
         let mapping = self.running_owners().into_values().collect();
         let held_at_start = if !mode.yields() && self.tier.stores_any() {
             self.held_hosted_keys_on_arena(arena)
@@ -868,7 +868,7 @@ impl Scheduler {
         };
         let bound = self.arenas.bounds.remove(position);
         self.sync_expand_bound(arena);
-        self.allocator.bound(arena, self.fence(arena));
+        self.allocator.bound(arena, None);
         self.release_bound_yielding(bound.yielding);
         tracing::info!(
             arena,
@@ -1138,7 +1138,7 @@ impl Scheduler {
         }
         let bound = self.arenas.bounds.remove(position);
         self.sync_expand_bound(arena);
-        self.allocator.bound(arena, self.fence(arena));
+        self.allocator.bound(arena, None);
         self.release_bound_yielding(bound.yielding);
         if let Some(reply) = bound.reply {
             let _ = reply.send(Bounded::Reached(self.units_of(arena, bytes)));
@@ -1170,7 +1170,7 @@ impl Scheduler {
         let Some(reply) = bound.reply else {
             return;
         };
-        self.allocator.bound(bound.arena, self.fence(bound.arena));
+        self.allocator.bound(bound.arena, None);
         let (_, holds) = self.allocator.usage(bound.arena);
         let (reach, _) = self.allocator.reach(bound.arena);
         let requests: BTreeSet<RequestId> = self
@@ -1196,7 +1196,7 @@ impl Scheduler {
         self.arenas.bounds = kept;
         for bound in ended {
             self.sync_expand_bound(bound.arena);
-            self.allocator.bound(bound.arena, self.fence(bound.arena));
+            self.allocator.bound(bound.arena, None);
             self.release_bound_yielding(bound.yielding);
             let (_, holds) = self.allocator.usage(bound.arena);
             if let Some(reply) = bound.reply {

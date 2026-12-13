@@ -60,6 +60,59 @@ impl KvStorage {
         self.arena.begin_park_segments(subregion, count)
     }
 
+    /// Phase 1a of page relocation: prepares `(storage, subregion, DualPoolOutput::Relocated)`
+    /// for out-of-lock `Storage::apply_dual_pool_output`.
+    pub(crate) fn prepare_relocate(
+        &mut self,
+        region: u8,
+    ) -> Result<(Arc<Storage>, Subregion, DualPoolOutput)> {
+        let subregion = self
+            .arena_subregion(region)
+            .ok_or_else(|| Error::Invalid(format!("region {region} is not the arena's")))?
+            .ok_or(Error::State(
+                "relocating dual segments requires write_protection = \"always\" mode",
+            ))?;
+        let (storage, op) = self.arena.prepare_relocate(subregion)?;
+        Ok((storage, subregion, op))
+    }
+
+    /// Phase 1b of page relocation: commits a completed `Relocated` VMM operation into `DualPool`.
+    /// Returns `true` when aliases remain mapped (phase 2 + phase 3 required).
+    pub(crate) fn commit_relocate(
+        &mut self,
+        subregion: Subregion,
+        planned: &DualPoolOutput,
+    ) -> Result<bool> {
+        self.arena.commit_relocate(subregion, planned)
+    }
+
+    /// Phase 3a of page relocation: shrinks `Extent` to `new_extent_units` after phase 2 drained
+    /// all pages above `L'`, so `Extent::is_returned` observes the final lease drain.
+    pub(crate) fn shrink_relocate_extent(&mut self) -> Result<()> {
+        self.arena.shrink_relocate_extent()
+    }
+
+    /// Whether a page move `(from, to)` moves between two active VMM aliases of the same physical
+    /// segment handle at the identical intra-segment offset.
+    pub(crate) fn is_alias_move(
+        &self,
+        from: &storage::runtime::Page,
+        to: &storage::runtime::Page,
+    ) -> bool {
+        let (arena_rw, arena_ro) = self.region_ids();
+        self.arena.is_alias_move(from, to, arena_rw, arena_ro)
+    }
+
+    /// Whether a page move `(from, to)` is an alias move that needs zero device copy (same
+    /// physical bytes and no per-page metadata to copy).
+    pub(crate) fn is_zero_copy_alias_move(
+        &self,
+        from: &storage::runtime::Page,
+        to: &storage::runtime::Page,
+    ) -> bool {
+        self.is_alias_move(from, to) && self.per_page.is_empty()
+    }
+
     /// Plans cold-start / post-grow working-buffer pre-mapping counts `(want_rw, want_ro)` from
     /// the dual-arena free pool without running any CUDA VMM call.
     pub(crate) fn plan_premap_initial_buffers(&self) -> (u32, u32) {

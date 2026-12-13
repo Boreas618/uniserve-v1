@@ -524,6 +524,14 @@ pub(crate) enum DataOperation {
     /// to `region`'s subregion across every rank of `groups` (`DualPoolInput::Rehome`), driving
     /// `peer_borrowed(peer)` to `0` without moving any slot or VMM mapping.
     RehomeDualSegments { groups: Vec<GroupId>, region: u8 },
+    /// Phase 1 of page relocation (`DualPoolInput::Relocate`): unmaps and parks every borrowed
+    /// handle mapped inside `region` and maps each relocating own handle a second time at the
+    /// hole a borrowed handle left, across every rank of `groups`.
+    RelocateDualSegments { groups: Vec<GroupId>, region: u8 },
+    /// Phase 3 of page relocation: shrinks the relocating subregion's extent to `L'`, awaits
+    /// non-blocking lease drain (`Extent::is_returned`), and executes `DualPoolOutput::Unaliased`
+    /// to unmap the old alias VA slots across every rank of `groups`.
+    FinishRelocateDualSegments { groups: Vec<GroupId>, region: u8 },
     /// Updates the live `MutableArena` (`kv_rw`) segment demand floor across every rank of
     /// `groups` so demand-driven `epoch::grow` allocates directly into `kv_rw` before `kv_ro`.
     SetDualRwDemand {
@@ -1585,6 +1593,14 @@ mod link_tests {
                 groups: groups.clone(),
                 region: 6,
             },
+            DataOperation::RelocateDualSegments {
+                groups: groups.clone(),
+                region: 6,
+            },
+            DataOperation::FinishRelocateDualSegments {
+                groups: groups.clone(),
+                region: 6,
+            },
             DataOperation::SetDualRwDemand {
                 groups,
                 region: 6,
@@ -1859,6 +1875,8 @@ mod link_tests {
                     peer_mapped: 2,
                     peer_borrowed: 1,
                     peer_borrowed_floor: 1,
+                    peer_borrowed_slots: vec![1],
+                    peer_relocation_aliases: Vec::new(),
                     parked_owned: 0,
                     peer_parked_owned: 0,
                     borrowed_tail: 0,

@@ -183,12 +183,13 @@ pub(crate) fn release(
                         scheduler: fallback_scheduler,
                         part_bytes,
                         groups: &groups,
-                        info,
+                        info: info.clone(),
                     };
                     let options = PeerReturnOptions {
                         protect_writable: false,
                         restore_writable_headroom: false,
                         allow_partial_park: true,
+                        relocate: false,
                         is_cancelled: &|| false,
                         wait: TailWait::Immediate,
                     };
@@ -264,10 +265,12 @@ pub(crate) fn release(
     // borrowed `Mutable` handles during `Drain`) or `borrowed_tail > 0`, preventing
     // `DualPoolRule::UnboundedMappedSlot` refusals while releasing every unborrowed parked and
     // tail handle above `bounded_mapped`.
-    let keep_owned = dual_info.map_or(from_u32, |info| {
+    let keep_owned = dual_info.as_ref().map_or(from_u32, |info| {
         info.safe_keep_owned(from_u32, bounded_mapped)
     });
-    let dual_has_releasable = dual_info.is_some_and(|info| keep_owned < info.owned);
+    let dual_has_releasable = dual_info
+        .as_ref()
+        .is_some_and(|info| keep_owned < info.owned);
     if dual_info.is_some() && !dual_has_releasable {
         return Ok((Vec::new(), 0));
     }

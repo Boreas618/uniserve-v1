@@ -1368,6 +1368,20 @@ impl Runner for ModelRunner {
         cached.get()
     }
 
+    fn is_alias_move(
+        &mut self,
+        from: storage::runtime::Page,
+        to: storage::runtime::Page,
+    ) -> (bool, bool) {
+        let out = Cell::new((false, false));
+        if let Some(hook) = self.page_work.as_mut()
+            && let Err(error) = hook(PageWork::AliasMove(from, to, &out))
+        {
+            tracing::warn!(%error, "the page-work hook could not check alias move status");
+        }
+        out.get()
+    }
+
     fn copy(&mut self, copies: &[BlockCopy]) -> Event<platform::Pending, Result<()>> {
         let mut copied = Event::empty();
         let issued = match self.page_work.as_mut() {

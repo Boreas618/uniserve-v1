@@ -958,7 +958,7 @@ fn reclaim_claimed_regions(
             }
             PeerReturn::Cancelled => return Ok(None),
         };
-        let dual_peer = dual_info.map(|info| info.peer_region);
+        let dual_peer = dual_info.as_ref().map(|info| info.peer_region);
         if let Some(info) = dual_info {
             let parked_released = release_parked_owned_tail(
                 &release_ctx,

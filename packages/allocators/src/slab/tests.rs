@@ -20,6 +20,7 @@ fn base(slabs: u64) -> Base {
         bytes: slabs * SLAB,
         pages: Vec::new(),
         granularity: SLAB,
+        fenced: Vec::new(),
     });
     base
 }
@@ -369,6 +370,7 @@ fn an_arena_that_grew_is_placed_in_past_its_earlier_end() {
         bytes: 4 * SLAB,
         pages: Vec::new(),
         granularity: SLAB,
+        fenced: Vec::new(),
     });
     let grown =
         base.run(|| slabs.allocate(&[demand(1, 0, 2 * MIB, 64), demand(1, 0, 2 * MIB, 64)]));
@@ -408,6 +410,7 @@ fn an_arena_that_ends_before_held_pages_places_nothing_past_its_end() {
         bytes: 2 * SLAB,
         pages: Vec::new(),
         granularity: SLAB,
+        fenced: Vec::new(),
     });
     let bounded: Vec<Demand> = (0..20).map(|_| demand(2, 0, kv, 64)).collect();
     let offsets = base.run(|| slabs.allocate(&bounded));
@@ -424,6 +427,7 @@ fn an_arena_that_ends_before_held_pages_places_nothing_past_its_end() {
         bytes: 4 * SLAB,
         pages: Vec::new(),
         granularity: SLAB,
+        fenced: Vec::new(),
     });
     let offsets = base.run(|| slabs.allocate(&[demand(3, 0, kv, 64)]));
     assert_eq!(offsets, [Some(3 * SLAB + kv)]);
@@ -508,6 +512,7 @@ fn celled(cells: u64) -> Base {
         bytes: cells * CELL + 30 * SLAB,
         pages: vec![(KV, 256), (CONV, 256), (CHECKPOINT, 256)],
         granularity: SLAB,
+        fenced: Vec::new(),
     });
     base
 }
@@ -926,6 +931,7 @@ fn takeover_rebuilds_runs_at_aligned_slot_size_for_wide_pages() {
         bytes: cells * CELL,
         pages: pages.clone(),
         granularity: SLAB,
+        fenced: Vec::new(),
     };
     let state_demand = |request| Demand {
         align: STATE_ALIGN,
@@ -1050,6 +1056,7 @@ fn takeover_disambiguates_multiple_alignments_for_the_same_page_bytes() {
         // 2 MiB (4 wide slots) and both held pages lie inside cell 0.
         pages: vec![(BYTES, TIGHT), (BYTES, WIDE), (SLAB, TIGHT)],
         granularity: SLAB,
+        fenced: Vec::new(),
     };
     let wide_demand = |request| Demand {
         align: WIDE,
@@ -1113,6 +1120,7 @@ fn evacuate_tail_moves_pages_past_shrunk_bound_below_end() {
         bytes: 4 * CELL,
         pages: pages.clone(),
         granularity: SLAB,
+        fenced: Vec::new(),
     });
     let mut slabs = Slabs::new(64);
 
@@ -1145,6 +1153,7 @@ fn evacuate_tail_moves_pages_past_shrunk_bound_below_end() {
         bytes: limit_bytes,
         pages,
         granularity: SLAB,
+        fenced: Vec::new(),
     });
 
     // Periodic empty `migrate(&[])` evacuates movable pages past `limit_bytes` (highest cells
@@ -1198,6 +1207,7 @@ fn evacuate_tail_past_bound_does_not_inflate_closing_room() {
         bytes: 3 * CELL,
         pages: pages.clone(),
         granularity: SLAB,
+        fenced: Vec::new(),
     });
     let mut slabs = Slabs::new(64);
 
@@ -1224,6 +1234,7 @@ fn evacuate_tail_past_bound_does_not_inflate_closing_room() {
         bytes: 2 * CELL,
         pages: pages.clone(),
         granularity: SLAB,
+        fenced: Vec::new(),
     });
     let moves = base.run(|| slabs.migrate(&[]));
     assert_eq!(moves.len(), 4);
@@ -1252,6 +1263,7 @@ fn evacuate_tail_past_bound_does_not_inflate_closing_room() {
         bytes: 3 * CELL,
         pages,
         granularity: SLAB,
+        fenced: Vec::new(),
     });
     let fits_grown = base.run(|| {
         slabs.room(&[Room {
@@ -1285,6 +1297,7 @@ fn evacuate_tail_breaks_cross_class_deadlock_by_compacting_below_bound() {
         bytes: 3 * CELL,
         pages: pages.clone(),
         granularity: SLAB,
+        fenced: Vec::new(),
     });
     let mut slabs = Slabs::new(64);
 
@@ -1329,6 +1342,7 @@ fn evacuate_tail_breaks_cross_class_deadlock_by_compacting_below_bound() {
         bytes: limit_bytes,
         pages,
         granularity: SLAB,
+        fenced: Vec::new(),
     });
 
     // Step 1: CHECKPOINT cannot place directly (`avail == 0`), so `evacuate_tail` triggers
@@ -1374,6 +1388,7 @@ fn evacuate_tail_streams_partial_waves_out_of_closing_tail_cell() {
         bytes: 2 * CELL,
         pages: pages.clone(),
         granularity: SLAB,
+        fenced: Vec::new(),
     });
     let mut slabs = Slabs::new(64);
 
@@ -1400,6 +1415,7 @@ fn evacuate_tail_streams_partial_waves_out_of_closing_tail_cell() {
         bytes: limit_bytes,
         pages,
         granularity: SLAB,
+        fenced: Vec::new(),
     });
 
     let wave1 = base.run(|| slabs.migrate(&[]));
@@ -1434,6 +1450,7 @@ fn evacuate_tail_drains_multiple_cells_within_byte_budget() {
         bytes: 8 * CELL,
         pages: pages.clone(),
         granularity: SLAB,
+        fenced: Vec::new(),
     });
     let mut slabs = Slabs::with_copy_budget(64, 512 * MIB);
 
@@ -1460,6 +1477,7 @@ fn evacuate_tail_drains_multiple_cells_within_byte_budget() {
         bytes: limit_bytes,
         pages,
         granularity: SLAB,
+        fenced: Vec::new(),
     });
 
     let moves = base.run(|| slabs.migrate(&[]));
@@ -1483,6 +1501,7 @@ fn evacuate_tail_native_respects_mapped_ceiling() {
         bytes: 4 * CELL,
         pages,
         granularity: SLAB,
+        fenced: Vec::new(),
     };
     let mut slabs = Slabs::new_native(64, 0, vec![arena]);
 
@@ -1546,6 +1565,7 @@ fn slabs_honors_dynamic_arena_granularity_and_zero_fallback() {
         bytes: 3 * gran_4m,
         pages: Vec::new(),
         granularity: gran_4m,
+        fenced: Vec::new(),
     });
     let mut slabs = Slabs::new(64);
     let placed =
@@ -1561,6 +1581,7 @@ fn slabs_honors_dynamic_arena_granularity_and_zero_fallback() {
         bytes: 4 * gran_64k,
         pages: Vec::new(),
         granularity: gran_64k,
+        fenced: Vec::new(),
     });
     let mut host_slabs = Slabs::new(64);
     let host_placed = host_base
@@ -1576,6 +1597,7 @@ fn slabs_honors_dynamic_arena_granularity_and_zero_fallback() {
         bytes: 4 * MIB,
         pages: vec![(256 * KIB, 256), (MIB, 256)],
         granularity: 0,
+        fenced: Vec::new(),
     });
     let mut unspec_slabs = Slabs::new(64);
     let unspec_placed =
@@ -1590,6 +1612,7 @@ fn slabs_honors_dynamic_arena_granularity_and_zero_fallback() {
         bytes: 0,
         pages: Vec::new(),
         granularity: 0,
+        fenced: Vec::new(),
     });
     let mut empty_slabs = Slabs::new(64);
     assert_eq!(
@@ -1604,6 +1627,7 @@ fn slabs_honors_dynamic_arena_granularity_and_zero_fallback() {
         bytes: 4 * MIB,
         pages: Vec::new(),
         granularity: 0,
+        fenced: Vec::new(),
     });
     let mut nodata_slabs = Slabs::new(64);
     assert_eq!(
@@ -1643,6 +1667,7 @@ fn cell_of_and_span_of_handle_extreme_and_non_power_of_two_granularities() {
         bytes: huge,
         pages: Vec::new(),
         granularity: huge,
+        fenced: Vec::new(),
     });
     let mut huge_undeclared_slabs = Slabs::new(64);
     assert_eq!(
@@ -1657,6 +1682,7 @@ fn cell_of_and_span_of_handle_extreme_and_non_power_of_two_granularities() {
         bytes: 12 * MIB,
         pages: vec![(3 * MIB, 256)],
         granularity: huge,
+        fenced: Vec::new(),
     });
     let mut huge_declared_slabs = Slabs::new(64);
     assert_eq!(
@@ -1682,6 +1708,7 @@ fn cell_of_and_span_of_handle_extreme_and_non_power_of_two_granularities() {
         bytes: 4 * 100_000,
         pages: vec![(50_000, 1), (100_000, 1)],
         granularity: 100_000,
+        fenced: Vec::new(),
     });
     let mut non_pow2_slabs = Slabs::new(64);
     let non_pow2_placed = non_pow2.run(|| {
@@ -1728,6 +1755,7 @@ fn empty_arena_adopts_late_granularity_and_preserves_explicit_one_byte_granulari
         bytes: 0,
         pages: Vec::new(),
         granularity: 0,
+        fenced: Vec::new(),
     });
     let mut slabs = Slabs::new(64);
     assert_eq!(
@@ -1744,6 +1772,7 @@ fn empty_arena_adopts_late_granularity_and_preserves_explicit_one_byte_granulari
         bytes: 8 * MIB,
         pages: vec![(256 * KIB, 256), (512 * KIB, 256)],
         granularity: 2 * MIB,
+        fenced: Vec::new(),
     });
     let placed =
         base.run(|| slabs.allocate(&[demand(1, 0, 256 * KIB, 64), demand(1, 1, 512 * KIB, 64)]));
@@ -1758,6 +1787,7 @@ fn empty_arena_adopts_late_granularity_and_preserves_explicit_one_byte_granulari
         bytes: 0,
         pages: Vec::new(),
         granularity: 0,
+        fenced: Vec::new(),
     });
     let mut undeclared_slabs = Slabs::new(64);
     assert_eq!(
@@ -1770,6 +1800,7 @@ fn empty_arena_adopts_late_granularity_and_preserves_explicit_one_byte_granulari
         bytes: 8 * MIB,
         pages: Vec::new(),
         granularity: 2 * MIB,
+        fenced: Vec::new(),
     });
     let undeclared_placed = undeclared_base.run(|| {
         undeclared_slabs.allocate(&[demand(1, 0, 256 * KIB, 64), demand(1, 1, 512 * KIB, 64)])
@@ -1785,6 +1816,7 @@ fn empty_arena_adopts_late_granularity_and_preserves_explicit_one_byte_granulari
         bytes: 0,
         pages: Vec::new(),
         granularity: 1,
+        fenced: Vec::new(),
     });
     let mut byte_slabs = Slabs::new(64);
     let one_byte = |context| Demand {
@@ -1806,6 +1838,7 @@ fn empty_arena_adopts_late_granularity_and_preserves_explicit_one_byte_granulari
         bytes: 64,
         pages: Vec::new(),
         granularity: 1,
+        fenced: Vec::new(),
     });
     let byte_placed = byte_base.run(|| byte_slabs.allocate(&[one_byte(0), two_byte(1)]));
     assert_eq!(byte_placed, vec![Some(0), Some(1)]);
@@ -1881,6 +1914,7 @@ fn coarse_vmm_granularity_does_not_inflate_cells_or_starve_large_pages() {
         bytes: 4 * VMM_SLAB,
         pages: tp4_aligned.to_vec(),
         granularity: VMM_SLAB,
+        fenced: Vec::new(),
     });
     let mut coex = Slabs::new(64);
     let placed = coex_base.run(|| {
@@ -1927,6 +1961,7 @@ fn coarse_vmm_granularity_does_not_inflate_cells_or_starve_large_pages() {
         bytes: 151_519_232,
         pages: tp4_aligned.to_vec(),
         granularity: VMM_SLAB,
+        fenced: Vec::new(),
     });
     let mut sub = Slabs::new(64);
     let sub_placed = sub_base.run(|| {
@@ -1964,6 +1999,7 @@ fn room_readonly_native_matches_room_native_on_uninitialized_and_fragmented_aren
         bytes: 2 * large,
         pages: vec![(small, small), (large, small)],
         granularity: large,
+        fenced: Vec::new(),
     };
     let mut slabs = Slabs::new_native(64, u64::MAX, vec![arena]);
     let query = [
@@ -2036,6 +2072,7 @@ fn holds_answers_for_the_empty_arena_by_the_cells_its_runs_take() {
         bytes: 4 * CELL + 30 * SLAB,
         pages: vec![(KV, 256), (CONV, 256), (CHECKPOINT, 256)],
         granularity: SLAB,
+        fenced: Vec::new(),
     };
     let pages = |checkpoints: u64, kv: u64| {
         [(CHECKPOINT, checkpoints), (KV, kv)].map(|(bytes, enough)| Room {
@@ -2064,4 +2101,112 @@ fn holds_answers_for_the_empty_arena_by_the_cells_its_runs_take() {
     assert!(holds(&slabs, 16, 0));
     assert!(holds(&slabs, 12, 99));
     assert_eq!(fit(&mut slabs, &mut base, KV), room);
+}
+
+/// A hole fence excludes only its fenced byte ranges while leaving owned slabs above the holes
+/// open to new allocations and accurately counted by both `room_native` and `room_readonly_native`.
+#[test]
+fn hole_fence_skips_fenced_ranges_while_keeping_owned_ranges_above_usable() {
+    let arena = Arena {
+        index: 0,
+        medium: Medium::Device,
+        bytes: 6 * SLAB,
+        pages: vec![(SLAB, SLAB)],
+        granularity: SLAB,
+        fenced: Vec::new(),
+    };
+    let mut slabs = Slabs::new_native(64, 0, vec![arena]);
+    slabs.set_arena_fenced(0, vec![(2 * SLAB, 3 * SLAB), (4 * SLAB, 5 * SLAB)]);
+
+    let query = [Room {
+        arena: 0,
+        bytes: SLAB,
+        align: SLAB,
+        enough: 6,
+    }];
+    assert_eq!(slabs.room_readonly_native(&query)[0].now, 4);
+    assert_eq!(slabs.room_native(&query)[0].now, 4);
+
+    let demands: Vec<Demand> = (0..5).map(|i| demand(i + 1, 0, SLAB, 64)).collect();
+    let placed = slabs.allocate_native(&demands, |_| 0);
+    assert_eq!(
+        placed,
+        vec![Some(0), Some(SLAB), Some(3 * SLAB), Some(5 * SLAB), None],
+        "owned slabs 0, 1, 3, and 5 must be allocated while fenced holes 2 and 4 stay empty"
+    );
+}
+
+/// `relocate_native` atomically lifts fences, caps the arena at `new_bytes`, adopts every movable
+/// page in `windows` at `offset - shift`, and emits all relocation moves unbatched in one shot
+/// (even when `copy_budget` is smaller than one move), while leaving pages below `new_bytes`
+/// untouched and preventing new allocations from colliding with adopted destinations.
+#[test]
+fn relocate_native_adopts_destinations_and_emits_all_moves_unbatched() {
+    let page_bytes = 512 * KIB;
+    let arena = Arena {
+        index: 0,
+        medium: Medium::Device,
+        bytes: 6 * SLAB,
+        pages: vec![(page_bytes, page_bytes)],
+        granularity: SLAB,
+        fenced: Vec::new(),
+    };
+    let mut slabs = Slabs::new_native(64, page_bytes, vec![arena]);
+    slabs.set_arena_fenced(0, vec![(2 * SLAB, 3 * SLAB), (4 * SLAB, 5 * SLAB)]);
+
+    // Fill owned slabs 0, 1, 3, and 5 (4 pages per 2 MiB slab = 16 pages total).
+    let fill: Vec<Demand> = (0..16).map(|i| demand(i + 1, 0, page_bytes, 64)).collect();
+    let placed = slabs.allocate_native(&fill, |_| 0);
+    assert!(placed.iter().all(Option::is_some));
+    let slab5_pages: Vec<u64> = placed
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|&off| off >= 5 * SLAB)
+        .collect();
+    assert_eq!(slab5_pages.len(), 4);
+
+    // Relocate slab 5 -> slab 2 (`shift = 3 * SLAB`) with `new_bytes = 4 * SLAB`.
+    let moves = slabs.relocate_native(0, 4 * SLAB, &[(5 * SLAB, 6 * SLAB, 3 * SLAB)]);
+    assert_eq!(
+        moves.len(),
+        4,
+        "all 4 pages in slab 5 must be emitted in one batch despite copy_budget = 1 page"
+    );
+    for mv in &moves {
+        assert!(mv.page.offset >= 5 * SLAB && mv.page.end() <= 6 * SLAB);
+        assert_eq!(
+            mv.to,
+            Location::Page(Page {
+                arena: 0,
+                offset: mv.page.offset - 3 * SLAB,
+                bytes: page_bytes,
+            })
+        );
+    }
+
+    // All 4 owned slabs (0, 1, 2 adopted, 3) are now full, so a new allocation must NOT collide
+    // with the pre-adopted destinations in slab 2 or land past `4 * SLAB`.
+    assert_eq!(
+        slabs.allocate_native(&[demand(99, 0, page_bytes, 64)], |_| 0),
+        vec![None]
+    );
+    assert_eq!(slabs.count_pages_past(0, 4 * SLAB), 4);
+
+    // Simulating a rejected destination and requeueing preserves ownership cleanly.
+    let first_src = moves[0].page;
+    let Location::Page(first_dst) = moves[0].to else {
+        panic!("expected arena destination");
+    };
+    slabs.deallocate_native(&[first_dst]);
+    assert!(slabs.requeue_relocation_native(first_src, first_dst));
+    assert_eq!(
+        slabs.allocate_native(&[demand(100, 0, page_bytes, 64)], |_| 0),
+        vec![None]
+    );
+
+    // Freeing all 4 source pages drains everything past `4 * SLAB`.
+    let sources: Vec<Page> = moves.iter().map(|m| m.page).collect();
+    slabs.deallocate_native(&sources);
+    assert_eq!(slabs.count_pages_past(0, 4 * SLAB), 0);
 }

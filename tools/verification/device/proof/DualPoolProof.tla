@@ -9,6 +9,10 @@
 (*              /\ NoBorrowedPeerDetach /\ NoUnboundedDetach               *)
 (*              /\ ExpandSingleSession /\ NoExpandDuringDrain              *)
 (*              /\ NoConcurrentExpandOrBound /\ NoPinnedDonorSpin)         *)
+(* across every action, the page relocation's included (`Relocate`,       *)
+(* `Repoint`, `ObserveAliasDrain`, `Unalias` and the pages and launches of *)
+(* steps); the relocation's own properties are checked by TLC             *)
+(* (`MC_DualPoolRelocate`).                                                *)
 (***************************************************************************)
 EXTENDS DualPool, SequenceTheorems, FiniteSetTheorems, NaturalsInduction, TLAPS
 
@@ -443,6 +447,8 @@ LEMMA IndImpliesSafety == IndInv => Safety
 LEMMA StepMapFree ==
     ASSUME IndInv, NEW t \in Sides, NEW c \in 1..Cap, MapFree(t, c)
     PROVE  IndInv'
+    <1>0. ~pending.active
+        BY Assumptions DEF Design, H, MapFree
     <1>1. Len(roSlots) \in Nat /\ Len(rwSlots) \in Nat /\ Len(freeSlots) \in Nat
           /\ c \in 1..Len(freeSlots) /\ TotalHeld <= Cap
         BY LenProperties DEF IndInv, Safety, TypeOK, DualPoolConservation, MapFree
@@ -457,7 +463,7 @@ LEMMA StepMapFree ==
               /\ rwSlots' = rwSlots
             BY <1>2, <1>3, ConcatProperties DEF IndInv, Safety, TypeOK, MapFree
         <2> QED
-            BY <1>1, <2>1, Assumptions DEF IndInv, Safety, TypeOK, DualPoolConservation,
+            BY <1>0, <1>1, <2>1, Assumptions DEF IndInv, Safety, TypeOK, DualPoolConservation,
                               GuardPageIsolation, SlideGuardAfterObserved, OwnerExactDetach,
                               NoBorrowedPeerDetach, NoUnboundedDetach,
                               ExpandSingleSession, NoExpandDuringDrain, NoConcurrentExpandOrBound,
@@ -469,7 +475,7 @@ LEMMA StepMapFree ==
               /\ roSlots' = roSlots
             BY <1>2, <1>4, ConcatProperties DEF IndInv, Safety, TypeOK, MapFree
         <2> QED
-            BY <1>1, <2>1, Assumptions DEF IndInv, Safety, TypeOK, DualPoolConservation,
+            BY <1>0, <1>1, <2>1, Assumptions DEF IndInv, Safety, TypeOK, DualPoolConservation,
                               GuardPageIsolation, SlideGuardAfterObserved, OwnerExactDetach,
                               NoBorrowedPeerDetach, NoUnboundedDetach,
                               ExpandSingleSession, NoExpandDuringDrain, NoConcurrentExpandOrBound,
@@ -611,7 +617,7 @@ LEMMA StepCompleteRetire ==
                    NoConcurrentExpandOrBound, NoPinnedDonorSpin, PendingValid, TotalHeld, CompleteRetire,
                    NoPending, PendingRec, RetireKinds, policyVars, Sizes, k, c
     <1> QED
-        BY <1>2, <1>4, <1>5, <1>6, <1>7 DEF PendingRec, RetireKinds
+        BY <1>2, <1>4, <1>5, <1>6, <1>7 DEF PendingRec, RetireKinds, CompleteRetire
 
 LEMMA StepCancelRetire ==
     ASSUME IndInv, CancelRetire
@@ -935,6 +941,152 @@ LEMMA StepRequestExpand ==
                           NoPinnedDonorSpin, PendingValid,
                           FlightRec, TotalHeld, poolVars, RequestExpand, Sides, Sizes
 
+(***************************************************************************)
+(* Page relocation.                                                        *)
+(***************************************************************************)
+
+(* The pages and launches of steps, and the repoint of a moved handle's pages, change no
+   variable the slot-level safety states. *)
+LEMMA StepTraffic ==
+    ASSUME IndInv,
+           \/ \E s \in Sides, p \in 1..Cap : PlacePage(s, p) \/ Launch(s, p) \/ ReleasePage(s, p)
+           \/ \E l \in launches : LaunchEnd(l)
+           \/ \E a \in aliases : Repoint(a)
+    PROVE  IndInv'
+    BY DEF IndInv, Safety, TypeOK, DualPoolConservation, GuardPageIsolation,
+           SlideGuardAfterObserved, OwnerExactDetach,
+           NoBorrowedPeerDetach, NoUnboundedDetach, ExpandSingleSession,
+           NoExpandDuringDrain, NoConcurrentExpandOrBound,
+           NoPinnedDonorSpin, PendingValid,
+           TotalHeld, PlacePage, Launch, ReleasePage, LaunchEnd, Repoint,
+           policyVars, witnessVars
+
+LEMMA StepObserveAliasDrain ==
+    ASSUME IndInv, ObserveAliasDrain
+    PROVE  IndInv'
+    BY DEF IndInv, Safety, TypeOK, DualPoolConservation, GuardPageIsolation,
+           SlideGuardAfterObserved, OwnerExactDetach,
+           NoBorrowedPeerDetach, NoUnboundedDetach, ExpandSingleSession,
+           NoExpandDuringDrain, NoConcurrentExpandOrBound,
+           NoPinnedDonorSpin, PendingValid,
+           PendingRec, TotalHeld, ObserveAliasDrain, policyVars, witnessVars
+
+LEMMA StepUnalias ==
+    ASSUME IndInv, Unalias
+    PROVE  IndInv'
+    BY Assumptions DEF IndInv, Safety, TypeOK, DualPoolConservation, GuardPageIsolation,
+           SlideGuardAfterObserved, OwnerExactDetach,
+           NoBorrowedPeerDetach, NoUnboundedDetach, ExpandSingleSession,
+           NoExpandDuringDrain, NoConcurrentExpandOrBound,
+           NoPinnedDonorSpin, PendingValid,
+           NoPending, PendingRec, RetireKinds, Sizes,
+           TotalHeld, Unalias, policyVars
+
+(* `Relocate(s)` leaves `s` with `L` handles, its slot count less the `nb` peer-owned handles it
+   maps, and parks those `nb`: the total stays, and a pending relocation counts its holes, at
+   most `L`. *)
+LEMMA StepRelocate ==
+    ASSUME IndInv, NEW s \in Sides, Relocate(s)
+    PROVE  IndInv'
+    <1> DEFINE S     == SlotsOf(s)
+               peer  == OtherSide(s)
+               B     == {i \in 1..Len(S) : S[i] = peer}
+               nb    == Cardinality(B)
+               L     == Len(S) - nb
+               holes == {i \in 1..L : S[i] = peer}
+    <1>0. /\ UNCHANGED <<slidBeforeObserved, droppedForeign, detachedWhileBorrowed,
+                         detachedBelowBound>>
+          /\ UNCHANGED policyVars
+          /\ UNCHANGED <<everMigrated, everDetachedWithPeer, everExpandedFromDonor>>
+          /\ roSlots' = IF s = "ro" THEN RepeatSide(s, L) ELSE roSlots
+          /\ rwSlots' = IF s = "rw" THEN RepeatSide(s, L) ELSE rwSlots
+          /\ freeSlots' = IF s = "rw" THEN freeSlots \o RepeatSide(peer, nb)
+                          ELSE RepeatSide(peer, nb) \o freeSlots
+          /\ pending' = IF holes = {}
+                        THEN NoPending
+                        ELSE [active |-> TRUE, kind |-> RelocateKind(s), count |-> Cardinality(holes),
+                              leaseDrained |-> FALSE, publishDrained |-> TRUE]
+        BY DEF Relocate
+    <1>1. /\ S \in Seq(Sides) /\ Len(S) \in Nat /\ Len(S) <= Cap
+          /\ Len(roSlots) \in Nat /\ Len(rwSlots) \in Nat /\ Len(freeSlots) \in Nat
+          /\ freeSlots \in Seq(Sides)
+          /\ TotalHeld <= Cap
+        BY LenProperties DEF IndInv, Safety, TypeOK, GuardPageIsolation, DualPoolConservation,
+                             SlotsOf, Sides
+    <1>2. /\ IsFiniteSet(B) /\ nb \in Nat /\ nb <= Len(S)
+        <2>1. B \in SUBSET (1..Len(S))
+            OBVIOUS
+        <2> QED
+            BY <1>1, <2>1, NatSubsetRankProps
+    <1>3. L \in Nat /\ L <= Len(S) /\ L <= Cap
+        <2>1. Len(S) \in Nat /\ nb \in Nat /\ nb <= Len(S) /\ Len(S) <= Cap
+            BY <1>1, <1>2
+        <2> QED
+            BY <2>1, Assumptions DEF L, Sizes
+    <1>4. /\ Cardinality(holes) \in Nat /\ Cardinality(holes) <= L
+          /\ (holes # {} => Cardinality(holes) >= 1)
+        <2>1. holes \in SUBSET (1..L)
+            OBVIOUS
+        <2>2. IsFiniteSet(holes) /\ Cardinality(holes) \in Nat /\ Cardinality(holes) <= L
+            BY <1>3, <2>1, NatSubsetRankProps
+        <2>3. holes # {} => Cardinality(holes) # 0
+            BY <2>2, FS_EmptySet
+        <2> QED
+            BY <2>2, <2>3
+    <1>5. /\ RepeatSide(s, L) \in Seq(Sides) /\ Len(RepeatSide(s, L)) = L
+          /\ peer \in Sides
+          /\ RepeatSide(peer, nb) \in Seq(Sides) /\ Len(RepeatSide(peer, nb)) = nb
+        BY <1>2, <1>3, RepeatSideProps DEF OtherSide, Sides
+    <1>6. /\ freeSlots' \in Seq(Sides)
+          /\ Len(freeSlots') = Len(freeSlots) + nb
+        BY <1>0, <1>1, <1>2, <1>5, ConcatProperties
+    <1>7. /\ pending' \in PendingRec
+          /\ pending'.active => /\ pending'.count \in 1..Cap
+                                /\ pending'.count <= L
+                                /\ RetireSource(pending'.kind) = s
+        <2>1. CASE holes = {}
+            BY <1>0, <2>1, Assumptions DEF NoPending, PendingRec, RetireKinds, Sizes
+        <2>2. CASE holes # {}
+            <3>1. pending' = [active |-> TRUE, kind |-> RelocateKind(s), count |-> Cardinality(holes),
+                              leaseDrained |-> FALSE, publishDrained |-> TRUE]
+                BY <1>0, <2>2
+            <3>2. Cardinality(holes) \in 1..Cap /\ Cardinality(holes) <= L
+                BY <1>3, <1>4, <2>2, Assumptions DEF Sizes
+            <3>3. RelocateKind(s) \in RelocateKinds /\ RetireSource(RelocateKind(s)) = s
+                BY DEF RelocateKind, RelocateKinds, RetireSource, Sides
+            <3> QED
+                BY <3>1, <3>2, <3>3 DEF PendingRec
+        <2> QED
+            BY <2>1, <2>2
+    <1>8. CASE s = "rw"
+        <2>1. /\ rwSlots' \in Seq(Sides) /\ Len(rwSlots') = L
+              /\ roSlots' = roSlots
+              /\ Len(S) = Len(rwSlots)
+            BY <1>0, <1>5, <1>8 DEF SlotsOf
+        <2> QED
+            BY <1>0, <1>1, <1>2, <1>3, <1>6, <1>7, <1>8, <2>1, Assumptions
+               DEF IndInv, Safety, TypeOK, DualPoolConservation,
+                   GuardPageIsolation, SlideGuardAfterObserved, OwnerExactDetach,
+                   NoBorrowedPeerDetach, NoUnboundedDetach,
+                   ExpandSingleSession, NoExpandDuringDrain, NoConcurrentExpandOrBound,
+                   NoPinnedDonorSpin,
+                   PendingValid, TotalHeld, policyVars, Sizes
+    <1>9. CASE s = "ro"
+        <2>1. /\ roSlots' \in Seq(Sides) /\ Len(roSlots') = L
+              /\ rwSlots' = rwSlots
+              /\ Len(S) = Len(roSlots)
+            BY <1>0, <1>5, <1>9 DEF SlotsOf
+        <2> QED
+            BY <1>0, <1>1, <1>2, <1>3, <1>6, <1>7, <1>9, <2>1, Assumptions
+               DEF IndInv, Safety, TypeOK, DualPoolConservation,
+                   GuardPageIsolation, SlideGuardAfterObserved, OwnerExactDetach,
+                   NoBorrowedPeerDetach, NoUnboundedDetach,
+                   ExpandSingleSession, NoExpandDuringDrain, NoConcurrentExpandOrBound,
+                   NoPinnedDonorSpin,
+                   PendingValid, TotalHeld, policyVars, Sizes
+    <1> QED
+        BY <1>8, <1>9 DEF Sides
+
 LEMMA NextPreservesInd == IndInv /\ [Next]_vars => IndInv'
     <1> SUFFICES ASSUME IndInv, [Next]_vars PROVE IndInv'
         OBVIOUS
@@ -960,8 +1112,19 @@ LEMMA NextPreservesInd == IndInv /\ [Next]_vars => IndInv'
             BY <2>7, StepPolicyEnv
         <2>8. CASE \E s \in Sides : RequestExpand(s)
             BY <2>8, StepRequestExpand
+        <2>9. CASE \E s \in Sides : Relocate(s)
+            BY <2>9, StepRelocate
+        <2>10. CASE \/ \E s \in Sides, p \in 1..Cap : PlacePage(s, p) \/ Launch(s, p) \/ ReleasePage(s, p)
+                    \/ \E l \in launches : LaunchEnd(l)
+                    \/ \E a \in aliases : Repoint(a)
+            BY <2>10, StepTraffic
+        <2>11. CASE ObserveAliasDrain
+            BY <2>11, StepObserveAliasDrain
+        <2>12. CASE Unalias
+            BY <2>12, StepUnalias
         <2> QED
-            BY <1>1, <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, <2>7, <2>8 DEF Next
+            BY <1>1, <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, <2>7, <2>8, <2>9, <2>10, <2>11, <2>12
+            DEF Next, PoolNext, PolicyNext
     <1>2. CASE UNCHANGED vars
         BY <1>2 DEF IndInv, Safety, TypeOK, DualPoolConservation, GuardPageIsolation,
                     SlideGuardAfterObserved, OwnerExactDetach,

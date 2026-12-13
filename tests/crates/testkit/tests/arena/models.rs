@@ -56,6 +56,7 @@ fn run(model: &Model, allocator: &mut dyn Allocator) -> Measures {
         bytes: arena,
         pages: Vec::new(),
         granularity: 2 << 20,
+        fenced: Vec::new(),
     });
 
     base.run(|| replay(&trace(), model, arena, allocator))

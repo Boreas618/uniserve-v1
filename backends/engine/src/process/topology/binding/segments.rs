@@ -1923,8 +1923,8 @@ impl WeightBinding {
             let Some(info) = cache.dual_layout(region) else {
                 continue;
             };
-            if let Some(prev) = expected {
-                if prev != info {
+            if let Some(ref prev) = expected {
+                if *prev != info {
                     return Err(Error::Invariant(format!(
                         "ranks disagree on dual-arena reclaim state for region {region}: \
                          {prev:?} vs {info:?}"
@@ -2058,6 +2058,145 @@ impl WeightBinding {
                 client,
                 gauge,
                 &format!("parking {count} segments of region {region}"),
+            )
+        })
+    }
+
+    /// Phase 1 of page relocation (`DualPoolInput::Relocate`): parks every borrowed handle
+    /// currently mapped in `region` and maps each relocating own handle a second time at its
+    /// paired hole across every rank of `groups` (here and on peers).
+    pub(crate) fn relocate_dual_segments(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+    ) -> Result<Option<(u32, u32, u32, u32)>> {
+        if self.mesh.is_empty() {
+            return self.relocate_dual_segments_here(groups, region);
+        }
+        let spans = self.spans_hosts(groups);
+        let undo = |after: &Option<(u32, u32, u32, u32)>| -> Result<()> {
+            match after {
+                Some(_) if spans => Err(no_inverse("a dual-arena page relocation")),
+                _ => Ok(()),
+            }
+        };
+        let (here, peers) = self.mesh.run_with_undo(
+            Some(groups),
+            (
+                || DataOperation::RelocateDualSegments {
+                    groups: groups.to_vec(),
+                    region,
+                },
+                |reply| match reply {
+                    OperatedReply::DualPool(pool) => Ok(pool),
+                    other => Err(other),
+                },
+            ),
+            || self.relocate_dual_segments_here(groups, region),
+            |here, peers| mesh::agree_on("dual-arena pool state", *here, peers.to_vec()).map(drop),
+            (|here| undo(here), |peer| undo(peer).map(|()| Vec::new())),
+        )?;
+        mesh::agree_on("dual-arena pool state", here, peers)
+    }
+
+    fn relocate_dual_segments_here(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+    ) -> Result<Option<(u32, u32, u32, u32)>> {
+        let selected = self.select_dual_ranks(groups)?;
+        self.run_dual_pool_op(selected, |cache, client, gauge| {
+            let relocated = run_two_phase_dual_vmm(
+                cache,
+                |guard| {
+                    if guard.arena_subregion(region).is_none() || guard.dual_pool_units().is_none()
+                    {
+                        return Ok(None);
+                    }
+                    Ok(Some(guard.prepare_relocate(region)?))
+                },
+                |(storage, _, output)| {
+                    platform::reclaim::relaxed(|| storage.apply_dual_pool_output(output))?;
+                    Ok(())
+                },
+                |guard, (_, subregion, output)| {
+                    let has_aliases = guard.commit_relocate(subregion, &output)?;
+                    publish(gauge, guard);
+                    crate::profiling::storage_remapped();
+                    Ok(has_aliases)
+                },
+                |_guard, _error| {},
+            )?;
+            let pool = {
+                let guard = lock(cache);
+                if guard.arena_subregion(region).is_none() {
+                    return Ok(None);
+                }
+                guard.dual_pool_units()
+            };
+            if relocated.is_some() {
+                place_units(client, cache)?;
+            }
+            Ok(pool)
+        })
+    }
+
+    /// Phase 3 of page relocation: shrinks the relocating subregion's extent to `L'` (after phase 2
+    /// drained all pages above `L'`), awaits non-blocking lease drain (`Extent::is_returned`), and
+    /// unmaps the old alias VA slots (`DualPoolOutput::Unaliased`) across every rank of `groups`.
+    pub(crate) fn finish_relocate_dual_segments(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+    ) -> Result<Option<(u32, u32, u32, u32)>> {
+        if self.mesh.is_empty() {
+            return self.finish_relocate_dual_segments_here(groups, region);
+        }
+        let spans = self.spans_hosts(groups);
+        let undo = |after: &Option<(u32, u32, u32, u32)>| -> Result<()> {
+            match after {
+                Some(_) if spans => Err(no_inverse("a dual-arena unalias")),
+                _ => Ok(()),
+            }
+        };
+        let (here, peers) = self.mesh.run_with_undo(
+            Some(groups),
+            (
+                || DataOperation::FinishRelocateDualSegments {
+                    groups: groups.to_vec(),
+                    region,
+                },
+                |reply| match reply {
+                    OperatedReply::DualPool(pool) => Ok(pool),
+                    other => Err(other),
+                },
+            ),
+            || self.finish_relocate_dual_segments_here(groups, region),
+            |here, peers| mesh::agree_on("dual-arena pool state", *here, peers.to_vec()).map(drop),
+            (|here| undo(here), |peer| undo(peer).map(|()| Vec::new())),
+        )?;
+        mesh::agree_on("dual-arena pool state", here, peers)
+    }
+
+    fn finish_relocate_dual_segments_here(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+    ) -> Result<Option<(u32, u32, u32, u32)>> {
+        let selected = self.select_dual_ranks(groups)?;
+        self.run_dual_pool_op(selected, |cache, client, gauge| {
+            {
+                let mut guard = lock(cache);
+                if guard.arena_subregion(region).is_none() || guard.dual_pool_units().is_none() {
+                    return Ok(None);
+                }
+                guard.shrink_relocate_extent()?;
+            }
+            finish_dual_retire(
+                cache,
+                client,
+                gauge,
+                &format!("unaliasing relocated segments of region {region}"),
             )
         })
     }

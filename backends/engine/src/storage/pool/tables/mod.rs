@@ -529,19 +529,44 @@ impl PageTable {
 
     /// Takes the oldest moves the group's table jobs up to `through` queued that are admitted
     /// together under `budget` (a move larger than `budget` starts alone).
+    #[cfg(test)]
     pub(crate) fn start_moves(&mut self, budget: u64, through: u64) -> Vec<PageMove> {
+        self.start_moves_budgeted(budget, through, |_| (false, false))
+            .into_iter()
+            .map(|(page_move, _)| page_move)
+            .collect()
+    }
+
+    /// Like [`Self::start_moves`], classifying each queued move with `classify` returning
+    /// `(is_alias, zero_copy)`: an alias move charges 0 bytes against `budget` (so all alias
+    /// moves start together in one batch), and each returned entry pairs its [`PageMove`] with
+    /// `zero_copy` so the worker skips issuing any device copy when `zero_copy` is true.
+    pub(crate) fn start_moves_budgeted(
+        &mut self,
+        budget: u64,
+        through: u64,
+        mut classify: impl FnMut(&PageMove) -> (bool, bool),
+    ) -> Vec<(PageMove, bool)> {
         let mut started = Vec::new();
         let mut bytes: u64 = 0;
         while let Some((next, position)) = self.moves.front() {
             if *position > through {
                 break;
             }
-            let after = bytes.saturating_add(next.page.bytes);
-            if budget > 0 && !started.is_empty() && after > budget {
+            let (is_alias, zero_copy) = if next.copies {
+                classify(next)
+            } else {
+                (false, false)
+            };
+            let charge = if is_alias { 0 } else { next.page.bytes };
+            let after = bytes.saturating_add(charge);
+            if budget > 0 && charge > 0 && !started.is_empty() && after > budget {
                 break;
             }
             bytes = after;
-            started.extend(self.moves.pop_front().map(|(page_move, _)| page_move));
+            if let Some((page_move, _)) = self.moves.pop_front() {
+                started.push((page_move, zero_copy));
+            }
         }
         started
     }

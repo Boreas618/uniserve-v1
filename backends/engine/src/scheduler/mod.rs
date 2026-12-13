@@ -276,10 +276,50 @@ pub enum Message {
     /// ([`Scheduler::slot_holders`]). A release plan of the leaving epoch lists the chunks with
     /// them.
     SlotHolders(storage::runtime::GroupId, Sender<Vec<ChunkHolders>>),
-    /// A release plan of the leaving epoch stands on device region `u8` (by number) from byte
-    /// `u64` on: no page is placed and no cached block mapped there from now on; `None` lifts the
-    /// region's fence ([`Scheduler::set_fence`]).
-    Fence(u8, Option<u64>),
+    /// A release plan of the leaving epoch fences the byte intervals `[start, end)` of device
+    /// region `u8` (by number): no page is placed overlapping any interval and no admission maps
+    /// a cached block there; an empty list lifts the region's fence ([`Scheduler::set_fence`]).
+    Fence(u8, Vec<(u64, u64)>),
+    /// Atomically completes phase 1 -> phase 2 handoff for a dual-arena relocation on device
+    /// region `region` (by number): lowers the allocator bound to `new_units`, adopts each movable
+    /// page wholly inside `windows` (`(src_start, src_end, shift)`) at its alias destination
+    /// `offset - shift`, lifts the hole fence, queues all relocation moves for the next `migrate`
+    /// upcall (unbatched), and signals `drained` once no held page ends past `new_units`.
+    Relocate {
+        region: u8,
+        new_units: u32,
+        windows: Vec<(u64, u64, u64)>,
+        drained: Sender<()>,
+    },
+    /// Returns the offsets of pages in device region `region` that block a relocation: pages
+    /// overlapping any `borrowed` byte range `[start, end)`, plus pages overlapping a mover slot
+    /// in `movers` (`(slot_start, slot_end, shift)`) that are fixed or not wholly relocatable
+    /// inside `(slot_start.max(shift), slot_end)`.
+    RelocatePages {
+        region: u8,
+        borrowed: Vec<(u64, u64)>,
+        movers: Vec<(u64, u64, u64)>,
+        reply: Sender<storage::protocol::TailPages>,
+    },
+    /// Returns the holders of the non-relocatable pages of device region `region` (pages
+    /// overlapping `borrowed` or non-relocatable/fixed in `movers`), using cached blocks `blocks`
+    /// resolved by address for unowned pages.
+    RelocateHolders {
+        region: u8,
+        borrowed: Vec<(u64, u64)>,
+        movers: Vec<(u64, u64, u64)>,
+        blocks: std::sync::Arc<[storage::protocol::CachedBlock]>,
+        reply: Sender<SegmentHolders>,
+    },
+    /// Answers `true` once no page in device region `region` blocks relocation over `borrowed`
+    /// and `movers`, waking event-driven on `Completion::Freed` (or `false` if the scheduler
+    /// shuts down).
+    WaitRelocateClear {
+        region: u8,
+        borrowed: Vec<(u64, u64)>,
+        movers: Vec<(u64, u64, u64)>,
+        reply: Sender<bool>,
+    },
     /// No release plan currently stands on any GPU of this epoch: every arena fence is lifted,
     /// while the terminals of handed requests stay held until the switch ends
     /// ([`Scheduler::unfence`]).
@@ -413,6 +453,10 @@ impl Message {
             Self::StepChunks(..) => "StepChunks",
             Self::SlotHolders(..) => "SlotHolders",
             Self::Fence(..) => "Fence",
+            Self::Relocate { .. } => "Relocate",
+            Self::RelocatePages { .. } => "RelocatePages",
+            Self::RelocateHolders { .. } => "RelocateHolders",
+            Self::WaitRelocateClear { .. } => "WaitRelocateClear",
             Self::Unfence => "Unfence",
             Self::ReleaseHanded => "ReleaseHanded",
             Self::Hand(..) => "Hand",
@@ -1259,7 +1303,32 @@ impl Scheduler {
             Message::SlotHolders(group, reply) => {
                 let _ = reply.send(self.slot_holders(group));
             }
-            Message::Fence(region, bytes) => self.set_fence(region, bytes),
+            Message::Fence(region, ranges) => self.set_fence(region, ranges),
+            Message::Relocate {
+                region,
+                new_units,
+                windows,
+                drained,
+            } => self.relocate(region, new_units, windows, drained),
+            Message::RelocatePages {
+                region,
+                borrowed,
+                movers,
+                reply,
+            } => self.relocate_pages(region, &borrowed, &movers, reply),
+            Message::RelocateHolders {
+                region,
+                borrowed,
+                movers,
+                blocks,
+                reply,
+            } => self.relocate_holders(region, &borrowed, &movers, &blocks, reply),
+            Message::WaitRelocateClear {
+                region,
+                borrowed,
+                movers,
+                reply,
+            } => self.wait_relocate_clear(region, borrowed, movers, reply),
             Message::Unfence => self.unfence(),
             Message::ReleaseHanded => self.end_handover_switch(),
             Message::Hand(key, reply) => self.hand(key, reply),
@@ -1489,13 +1558,18 @@ impl Scheduler {
 
         self.pair.flush(self.executor.as_ref());
         let pending_carriers = &self.exec.pending_carriers;
+        let allocator = &self.allocator;
         let moving = self.pair.start_moves(
             self.executor.as_ref(),
             self.policy.budget.copy_budget,
             |group| !pending_carriers.contains_key(&group),
+            |completion| match completion {
+                runtime::Completion::Move { page, to, .. } => allocator.is_alias_move(page, to),
+                _ => false,
+            },
         );
-        for group in moving {
-            self.exec.mark_carrier(group, false);
+        for (group, urgent) in moving {
+            self.exec.mark_carrier(group, urgent);
         }
 
         let submitted = self.submitted();
