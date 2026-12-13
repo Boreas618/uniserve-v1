@@ -900,8 +900,8 @@ LEMMA TargetRelaunchedS ==
       BY <1>1, <2>1, NonEmptyDomain
     <2>6. WorldS(SetU(w1, "targets", v))
       BY <1>1, <2>1, <2>4, <2>5, <2>5a, SetUTargetsS
-    <2>7. WorldS(w2) /\ WorldS(SetU(w2, "tleft", u.tleft \ {j}))
-      BY <1>a, <2>6, SetUS
+    <2>7. WorldS(w2) /\ WorldS(Stop(w2, L)) /\ WorldS(SetU(w2, "tleft", u.tleft \ {j}))
+      BY <1>a, <2>6, SetUS, StopS
     <2> HIDE DEF w1, w2, v
     <2> QED
       BY <1>0, <1>2, <2>7, ProgressS, SettleS DEF TargetRelaunched, w1, w2, v, L

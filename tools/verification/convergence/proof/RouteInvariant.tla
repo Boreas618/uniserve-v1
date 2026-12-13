@@ -1239,21 +1239,26 @@ LEMMA ProgressRollbackS ==
   <1>4. WorldS(Settle(Enter(w1, "rolled_back")))
     BY <1>3, EnterS, SettleS
   <1> DEFINE leaving == Filter(u.targets, LAMBDA t : t.launch \notin u.tstaying)
-             w2 == StopAll(SetU(w1, "retire", {}), leaving)
+             toStop == Filter(leaving, LAMBDA t : t.launch \notin u.texited)
+             w2 == StopAll(SetU(w1, "retire", {}), toStop)
              f == [NoFinish EXCEPT !.k = "rollback", !.growHosts = NodeHosts(leaving)]
   <1>4a. IsSeq(leaving)
     <2> HIDE DEF u
     <2> QED
       BY ONLY <1>1, FilterSeq, IsaM("blast")
+  <1>4b. IsSeq(toStop)
+    <2> HIDE DEF leaving, u
+    <2> QED
+      BY ONLY <1>4a, FilterSeq, IsaM("blast")
   <1>5. WorldS(w2)
-    BY <1>3, <1>4a, SetUS, StopAllS DEF UFields, SeqUFields, RouteUFields
+    BY <1>3, <1>4b, SetUS, StopAllS DEF UFields, SeqUFields, RouteUFields
   <1>6. FinishOK(f) /\ f.k \in FinishKinds
     BY NoFinishOK DEF FinishOK, FFields, FinishKinds
   <1>7. \A steps, stopped : WorldS(StartClaims(w2, steps, f, stopped))
     BY <1>5, <1>6, StartClaimsS
-  <1> HIDE DEF w1, w2, f, leaving
+  <1> HIDE DEF w1, w2, f, leaving, toStop
   <1> QED
-    BY <1>2, <1>3, <1>4, <1>7 DEF ProgressRollback, w1, w2, f, leaving
+    BY <1>2, <1>3, <1>4, <1>7 DEF ProgressRollback, w1, w2, f, leaving, toStop
 
 LEMMA MarkSwappedS ==
   ASSUME NEW w, WorldS(w), NEW i, NEW add
@@ -1875,7 +1880,21 @@ LEMMA HelloS ==
 LEMMA ProveExitS ==
   ASSUME NEW w, WorldS(w), NEW launch
   PROVE  WorldS(ProveExit(w, launch))
-  BY SetUS DEF ProveExit, UFields, SeqUFields, RouteUFields
+  <1> DEFINE u == U(w)
+             t == IF u.form = "epoch" THEN FirstIndex(u.targets, LAMBDA x : x.launch = launch) ELSE 0
+             w1 == SetU(w, "texited", u.texited \cup {launch})
+  <1>1. IsSeq(u.nodes)
+    BY WorldFactsS
+  <1>2. WorldS(w1) /\ WorldS(GrowOn(w1, {u.targets[t].host}, u.nodes))
+    <2>1. WorldS(w1)
+      BY SetUS DEF UFields, SeqUFields, RouteUFields
+    <2> QED
+      BY <1>1, <2>1, GrowOnS
+  <1>3. WorldS(SetU(w, "prevExited", u.prevExited \cup {FirstIndex(u.nodes, LAMBDA x : x.launch = launch)}))
+    BY SetUS DEF UFields, SeqUFields, RouteUFields
+  <1> HIDE DEF t, w1
+  <1> QED
+    BY <1>2, <1>3 DEF ProveExit, t, w1
 
 LEMMA RelaunchTargetS ==
   ASSUME NEW w, WorldS(w), NEW j, NEW launch
@@ -1897,8 +1916,15 @@ LEMMA ExitS ==
     BY FailsUntrustedS, ProgramRollBackS, WorldFactsS, IsSeqEmpty
   <1>2. WorldS(SetU(w, "acked", u.acked \cup {i}))
     BY SetUS DEF UFields, SeqUFields, RouteUFields
-  <1>3. WorldS(SetU(SetU(w, "tleft", u.tleft \cup {i}), "texited", u.texited \cup {launch}))
-    BY SetUS DEF UFields, SeqUFields, RouteUFields
+  <1>3. /\ WorldS(SetU(SetU(w, "tleft", u.tleft \cup {i}), "texited", u.texited \cup {launch}))
+        /\ WorldS(GrowOn(SetU(SetU(w, "tleft", u.tleft \cup {i}), "texited", u.texited \cup {launch}),
+                          {u.targets[i].host}, u.nodes))
+    <2>1. IsSeq(u.nodes)
+      BY WorldFactsS
+    <2>2. WorldS(SetU(SetU(w, "tleft", u.tleft \cup {i}), "texited", u.texited \cup {launch}))
+      BY SetUS DEF UFields, SeqUFields, RouteUFields
+    <2> QED
+      BY <2>1, <2>2, GrowOnS
   <1> DEFINE w1 == SetU(w, "prevExited", u.prevExited \cup {i})
              w3 == SetU(w1, "drained", u.drained \ {i})
   <1>4. WorldS(w1) /\ WorldS(SetU(w1, "drained", u.drained \cup {i})) /\ WorldS(w3)
@@ -2587,8 +2613,8 @@ LEMMA TargetRelaunchedS ==
       BY <1>1, <2>1, NonEmptyDomain
     <2>6. WorldS(SetU(w1, "targets", v))
       BY <1>1, <2>1, <2>4, <2>5, <2>5a, SetUTargetsS
-    <2>7. WorldS(w2) /\ WorldS(SetU(w2, "tleft", u.tleft \ {j}))
-      BY <1>a, <2>6, SetUS
+    <2>7. WorldS(w2) /\ WorldS(Stop(w2, L)) /\ WorldS(SetU(w2, "tleft", u.tleft \ {j}))
+      BY <1>a, <2>6, SetUS, StopS
     <2> HIDE DEF w1, w2, v
     <2> QED
       BY <1>0, <1>2, <2>7, ProgressS, SettleS DEF TargetRelaunched, w1, w2, v, L

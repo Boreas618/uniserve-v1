@@ -1469,6 +1469,11 @@ fn epoch_spec(number: u64, target_epoch: u64, share: u32, relaunch: bool) -> Upd
 /// Drives an epoch update on `u` from `Apply` through `HoldSanitizer`, `Spawn`, `Claim`, `Parked`,
 /// `Serving`, and (when `share == WHOLE`) `Drained` until it enters `Stage::Trial`.
 fn epoch_to_trial(u: &mut Updater, spec: UpdateConfig) {
+    let previous_nodes: Vec<(String, u64, u64)> = spec
+        .nodes
+        .iter()
+        .map(|node| (node.host.clone(), node.launch, node.epoch))
+        .collect();
     let (target_epoch, share, target_launches): (u64, u32, Vec<(String, u64)>) = match &spec.form {
         UpdateForm::Epoch(plan) => (
             plan.epoch,
@@ -1548,13 +1553,16 @@ fn epoch_to_trial(u: &mut Updater, spec: UpdateConfig) {
     t += 10;
 
     if share == WHOLE {
-        // Previous engine reports Drained -> Trial.
+        // Every previous engine reports Drained -> Trial.
         u.take(Input::Events {
-            events: vec![EngineEvent::Report {
-                host: "host-0".to_owned(),
-                launch: 4,
-                report: EngineReport::Drained { epoch: 1 },
-            }],
+            events: previous_nodes
+                .iter()
+                .map(|(host, launch, epoch)| EngineEvent::Report {
+                    host: host.clone(),
+                    launch: *launch,
+                    report: EngineReport::Drained { epoch: *epoch },
+                })
+                .collect(),
             now_ns: t,
         });
         let _ = drain(u);
@@ -3133,4 +3141,688 @@ fn epoch_rollback_emits_give_up_epochs_once_per_host() {
             .iter()
             .all(|o| !matches!(o, Output::GiveUpEpochs { .. }))
     );
+}
+
+/// Reproduces the multi-host cross-layout rollback deadlock where one target (`launch 11`,
+/// mirroring an idle prefill replica on `host-0`) reports `HandedBack` before every previous
+/// engine resumes serving (`launch 5` on `host-1` still promoting) while sibling targets on
+/// `host-1` (`launches 12, 13`) hold lent requests waiting for the previous epoch to grow into
+/// `host-0`'s freed quota. Each leaving target must be stopped immediately when siblings remain,
+/// its first proven exit (whether via `Stop::exited` or `EngineEvent::Exit`) must grow the
+/// previous epoch's head once without duplicating `Grow`, and final rollback claims must not
+/// re-stop targets already proven exited.
+#[test]
+fn rollback_stops_early_handed_back_and_drained_targets_and_grows_previous_before_siblings_finish()
+{
+    let mut u = Updater::new();
+    adopt_serving(&mut u);
+    let spec = UpdateConfig {
+        number: 1,
+        digest: "d1".to_owned(),
+        serving_epoch: 1,
+        group: "engine".to_owned(),
+        target_modules: "next".to_owned(),
+        has_package_source: false,
+        nodes: vec![
+            Node::new(
+                "host-0".to_owned(),
+                0,
+                4,
+                4,
+                vec![Scope {
+                    group: "model".to_owned(),
+                    rank: 0,
+                }],
+                "tp8".to_owned(),
+                1,
+            ),
+            Node::new(
+                "host-1".to_owned(),
+                1,
+                5,
+                4,
+                vec![Scope {
+                    group: "model".to_owned(),
+                    rank: 1,
+                }],
+                "tp8".to_owned(),
+                1,
+            ),
+        ],
+        trial_ns: 1_000,
+        form: UpdateForm::Epoch(Box::new(EpochPlan {
+            epoch: 2,
+            modules: "next".to_owned(),
+            launches: vec![
+                Node::new(
+                    "host-0".to_owned(),
+                    0,
+                    10,
+                    10,
+                    vec![Scope {
+                        group: "model-0".to_owned(),
+                        rank: 0,
+                    }],
+                    "dp4tp2".to_owned(),
+                    2,
+                ),
+                Node::new(
+                    "host-0".to_owned(),
+                    0,
+                    11,
+                    11,
+                    vec![Scope {
+                        group: "model-1".to_owned(),
+                        rank: 0,
+                    }],
+                    "dp4tp2".to_owned(),
+                    2,
+                ),
+                Node::new(
+                    "host-1".to_owned(),
+                    0,
+                    12,
+                    12,
+                    vec![Scope {
+                        group: "model-2".to_owned(),
+                        rank: 0,
+                    }],
+                    "dp4tp2".to_owned(),
+                    2,
+                ),
+                Node::new(
+                    "host-1".to_owned(),
+                    0,
+                    13,
+                    13,
+                    vec![Scope {
+                        group: "model-3".to_owned(),
+                        rank: 0,
+                    }],
+                    "dp4tp2".to_owned(),
+                    2,
+                ),
+            ],
+            recompute: false,
+            share: WHOLE,
+            complete: false,
+            relaunch: false,
+            target_layouts: vec!["dp4tp2".to_owned()],
+            bystanders: Vec::new(),
+        })),
+    };
+
+    // Drive through prepare -> switch -> previous draining.
+    u.take(Input::Apply { spec, now_ns: 10 });
+    let mut outputs = drain(&mut u);
+    let mut t = 20u64;
+    loop {
+        let mut stepped = false;
+        for out in outputs.drain(..) {
+            match out {
+                Output::HoldSanitizer(h) => {
+                    u.take(h.done(t));
+                    t += 10;
+                    stepped = true;
+                }
+                Output::Spawn(s) => {
+                    u.take(s.started(t));
+                    t += 10;
+                    stepped = true;
+                }
+                Output::Claim(c) => {
+                    u.take(c.claimed(t));
+                    t += 10;
+                    stepped = true;
+                }
+                _ => {}
+            }
+        }
+        if !stepped {
+            break;
+        }
+        outputs = drain(&mut u);
+    }
+    u.take(Input::Events {
+        events: vec![
+            ("host-0", 10),
+            ("host-0", 11),
+            ("host-1", 12),
+            ("host-1", 13),
+        ]
+        .into_iter()
+        .map(|(host, launch)| EngineEvent::Report {
+            host: host.to_owned(),
+            launch,
+            report: EngineReport::Parked {
+                generation: 2,
+                shares_regions: Some(false),
+            },
+        })
+        .collect(),
+        now_ns: t,
+    });
+    let _ = drain(&mut u);
+    t += 10;
+    u.take(Input::Events {
+        events: vec![
+            ("host-0", 10),
+            ("host-0", 11),
+            ("host-1", 12),
+            ("host-1", 13),
+        ]
+        .into_iter()
+        .map(|(host, launch)| EngineEvent::Report {
+            host: host.to_owned(),
+            launch,
+            report: EngineReport::Serving { generation: 2 },
+        })
+        .collect(),
+        now_ns: t,
+    });
+    let _ = drain(&mut u);
+    t += 10;
+
+    // Rollback while previous engines are draining -> promotes launch 4 and launch 5.
+    u.take(Input::Rollback {
+        failure: Failure::new(FailureKind::Decision, "stall".to_owned()),
+        now_ns: t,
+    });
+    let _ = drain(&mut u);
+    t += 10;
+
+    // Host-0's previous engine (launch 4) resumes serving first; host-1 (launch 5) has not yet.
+    u.take(Input::Events {
+        events: vec![EngineEvent::Report {
+            host: "host-0".to_owned(),
+            launch: 4,
+            report: EngineReport::Serving { generation: 1 },
+        }],
+        now_ns: t,
+    });
+    let _ = drain(&mut u);
+    t += 10;
+
+    // Target 11 reports HandedBack BEFORE launch 5 serves (so DrainTargets has not run yet).
+    // Target 11 must be stopped immediately rather than staying alive holding host-0 GPUs.
+    u.take(Input::Events {
+        events: vec![EngineEvent::Report {
+            host: "host-0".to_owned(),
+            launch: 11,
+            report: EngineReport::HandedBack,
+        }],
+        now_ns: t,
+    });
+    let outputs = drain(&mut u);
+    t += 10;
+    let stop_11 = outputs
+        .into_iter()
+        .find_map(|o| match o {
+            Output::Stop(s) if s.launch() == 11 => Some(s),
+            _ => None,
+        })
+        .expect("early HandedBack target must be stopped immediately");
+
+    // Host-1's previous engine (launch 5) now reports Serving -> Drain goes only to 10, 12, 13.
+    u.take(Input::Events {
+        events: vec![EngineEvent::Report {
+            host: "host-1".to_owned(),
+            launch: 5,
+            report: EngineReport::Serving { generation: 1 },
+        }],
+        now_ns: t,
+    });
+    let outputs = drain(&mut u);
+    t += 10;
+    let drained_launches: BTreeSet<u64> = outputs
+        .iter()
+        .filter_map(|o| match o {
+            Output::Command(c) if matches!(c.command(), EngineCommand::Drain { .. }) => {
+                Some(c.launch())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(drained_launches, BTreeSet::from([10, 12, 13]));
+
+    // Target 11's early Stop completes proven while siblings 10, 12, 13 remain -> Grow must be
+    // emitted immediately to launch 4 (previous head covering host-0).
+    u.take(stop_11.exited(t));
+    let outputs = drain(&mut u);
+    t += 10;
+    let grows: Vec<u64> = outputs
+        .iter()
+        .filter_map(|o| match o {
+            Output::Command(c) if matches!(c.command(), EngineCommand::Grow { .. }) => {
+                Some(c.launch())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        grows,
+        vec![4],
+        "proven early target exit must grow previous head"
+    );
+
+    // Subsequent Exit event for already-proven launch 11 must not emit a duplicate Grow.
+    u.take(Input::Events {
+        events: vec![EngineEvent::Exit {
+            host: "host-0".to_owned(),
+            launch: 11,
+            status: "exit 0".to_owned(),
+            reason: String::new(),
+        }],
+        now_ns: t,
+    });
+    let outputs = drain(&mut u);
+    t += 10;
+    assert!(
+        outputs
+            .iter()
+            .all(|o| !matches!(o, Output::Command(c) if matches!(c.command(), EngineCommand::Grow { .. }))),
+        "duplicate exit notice must not emit a second Grow: {outputs:?}"
+    );
+
+    // Target 10 reports Drained while 12, 13 still hold lends -> stopped immediately.
+    u.take(Input::Events {
+        events: vec![EngineEvent::Report {
+            host: "host-0".to_owned(),
+            launch: 10,
+            report: EngineReport::Drained { epoch: 2 },
+        }],
+        now_ns: t,
+    });
+    let outputs = drain(&mut u);
+    t += 10;
+    let stop_10 = outputs
+        .into_iter()
+        .find_map(|o| match o {
+            Output::Stop(s) if s.launch() == 10 => Some(s),
+            _ => None,
+        })
+        .expect("early Drained target must be stopped immediately");
+
+    // Reverse exit notification order: EngineEvent::Exit arrives before Stop::exited.
+    u.take(Input::Events {
+        events: vec![EngineEvent::Exit {
+            host: "host-0".to_owned(),
+            launch: 10,
+            status: "exit 0".to_owned(),
+            reason: String::new(),
+        }],
+        now_ns: t,
+    });
+    let outputs = drain(&mut u);
+    t += 10;
+    assert!(outputs.iter().any(|o| matches!(
+        o,
+        Output::Command(c) if c.launch() == 4 && matches!(c.command(), EngineCommand::Grow { .. })
+    )));
+    u.take(stop_10.exited(t));
+    let outputs = drain(&mut u);
+    t += 10;
+    assert!(outputs.iter().all(|o| !matches!(
+        o,
+        Output::Command(c) if matches!(c.command(), EngineCommand::Grow { .. })
+    )));
+
+    // Target 12 on host-1 reports HandedBack while 13 remains -> stopped immediately, and its exit
+    // on host-1 grows previous head (launch 4, whose world spans host-1 via launch 5).
+    u.take(Input::Events {
+        events: vec![EngineEvent::Report {
+            host: "host-1".to_owned(),
+            launch: 12,
+            report: EngineReport::HandedBack,
+        }],
+        now_ns: t,
+    });
+    let outputs = drain(&mut u);
+    t += 10;
+    let stop_12 = outputs
+        .into_iter()
+        .find_map(|o| match o {
+            Output::Stop(s) if s.launch() == 12 => Some(s),
+            _ => None,
+        })
+        .expect("host-1 early HandedBack target must be stopped immediately");
+    u.take(stop_12.exited(t));
+    let outputs = drain(&mut u);
+    t += 10;
+    assert!(outputs.iter().any(|o| matches!(
+        o,
+        Output::Command(c) if c.launch() == 4 && matches!(c.command(), EngineCommand::Grow { .. })
+    )));
+
+    // Final target 13 reports HandedBack -> ProgressRollback stops ONLY unproven launch 13
+    // (never re-stopping already-exited 10, 11, 12), runs claims, and settles RolledBack.
+    u.take(Input::Events {
+        events: vec![EngineEvent::Report {
+            host: "host-1".to_owned(),
+            launch: 13,
+            report: EngineReport::HandedBack,
+        }],
+        now_ns: t,
+    });
+    let mut outputs = drain(&mut u);
+    t += 10;
+    let final_stops: Vec<u64> = outputs
+        .iter()
+        .filter_map(|o| match o {
+            Output::Stop(s) => Some(s.launch()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        final_stops,
+        vec![13],
+        "already-exited early-stopped targets must not be stopped again"
+    );
+
+    let mut settled = None;
+    let mut final_grow = false;
+    loop {
+        let mut stepped = false;
+        for out in outputs.drain(..) {
+            match out {
+                Output::Stop(s) => {
+                    u.take(s.exited(t));
+                    t += 10;
+                    stepped = true;
+                }
+                Output::Claim(c) => {
+                    u.take(c.claimed(t));
+                    t += 10;
+                    stepped = true;
+                }
+                Output::HoldSanitizer(h) => {
+                    u.take(h.done(t));
+                    t += 10;
+                    stepped = true;
+                }
+                Output::Command(c)
+                    if c.launch() == 4 && matches!(c.command(), EngineCommand::Grow { .. }) =>
+                {
+                    final_grow = true;
+                }
+                Output::UpdateEnded { snapshot, .. } => settled = Some(*snapshot),
+                _ => {}
+            }
+        }
+        if !stepped {
+            break;
+        }
+        outputs = drain(&mut u);
+    }
+    assert!(final_grow);
+    assert_eq!(settled.map(|s| s.stage), Some(Stage::RolledBack));
+    assert_eq!(u.in_flight(), None);
+    assert!(u.check().is_ok());
+}
+
+/// If an early stop emitted on `HandedBack` ends without proof (`Stop::unknown`) before sibling
+/// targets leave, `ProgressRollback` must still re-stop that unproven target when claims begin so
+/// `ResolveStops` can revoke it and settle without deadlocking or retiring storage prematurely.
+#[test]
+fn rollback_early_stop_unproven_still_stops_and_revokes_at_claims() {
+    let mut u = Updater::new();
+    adopt_serving(&mut u);
+    let mut spec = epoch_spec(1, 2, WHOLE, false);
+    if let UpdateForm::Epoch(ref mut plan) = spec.form {
+        plan.launches.push(Node::new(
+            "host-0".to_owned(),
+            0,
+            11,
+            11,
+            vec![Scope {
+                group: "model-1".to_owned(),
+                rank: 0,
+            }],
+            "L0".to_owned(),
+            2,
+        ));
+    }
+    epoch_to_trial(&mut u, spec);
+
+    u.take(Input::Rollback {
+        failure: Failure::new(FailureKind::Decision, "operator".to_owned()),
+        now_ns: 200,
+    });
+    let _ = drain(&mut u);
+    u.take(Input::Events {
+        events: vec![EngineEvent::Report {
+            host: "host-0".to_owned(),
+            launch: 4,
+            report: EngineReport::Serving { generation: 1 },
+        }],
+        now_ns: 210,
+    });
+    let _ = drain(&mut u);
+
+    // Target 10 leaves first -> stopped immediately, but its early stop ends without proof.
+    u.take(Input::Events {
+        events: vec![EngineEvent::Report {
+            host: "host-0".to_owned(),
+            launch: 10,
+            report: EngineReport::HandedBack,
+        }],
+        now_ns: 220,
+    });
+    let outputs = drain(&mut u);
+    let early_stop_10 = outputs
+        .into_iter()
+        .find_map(|o| match o {
+            Output::Stop(s) if s.launch() == 10 => Some(s),
+            _ => None,
+        })
+        .expect("early HandedBack must stop target 10");
+    u.take(early_stop_10.unknown("timeout".to_owned(), 230));
+    let _ = drain(&mut u);
+
+    // Target 11 leaves -> ProgressRollback must re-stop unproven target 10 alongside 11.
+    u.take(Input::Events {
+        events: vec![EngineEvent::Report {
+            host: "host-0".to_owned(),
+            launch: 11,
+            report: EngineReport::HandedBack,
+        }],
+        now_ns: 240,
+    });
+    let mut outputs = drain(&mut u);
+    let claim_stops: BTreeSet<u64> = outputs
+        .iter()
+        .filter_map(|o| match o {
+            Output::Stop(s) => Some(s.launch()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(claim_stops, BTreeSet::from([10, 11]));
+
+    let mut t = 250u64;
+    let mut revoked_10 = false;
+    let mut settled = None;
+    loop {
+        let mut stepped = false;
+        for out in outputs.drain(..) {
+            match out {
+                Output::Stop(s) if s.launch() == 10 => {
+                    u.take(s.unknown("still unproven".to_owned(), t));
+                    t += 10;
+                    stepped = true;
+                }
+                Output::Stop(s) => {
+                    u.take(s.exited(t));
+                    t += 10;
+                    stepped = true;
+                }
+                Output::Revoke(r) => {
+                    assert_eq!(r.launch(), 10);
+                    revoked_10 = true;
+                    u.take(r.revoked(t));
+                    t += 10;
+                    stepped = true;
+                }
+                Output::Claim(c) => {
+                    u.take(c.claimed(t));
+                    t += 10;
+                    stepped = true;
+                }
+                Output::HoldSanitizer(h) => {
+                    u.take(h.done(t));
+                    t += 10;
+                    stepped = true;
+                }
+                Output::UpdateEnded { snapshot, .. } => settled = Some(*snapshot),
+                _ => {}
+            }
+        }
+        if !stepped {
+            break;
+        }
+        outputs = drain(&mut u);
+    }
+    assert!(revoked_10, "unproven early-stopped target must be revoked");
+    assert_eq!(settled.map(|s| s.stage), Some(Stage::RolledBack));
+    assert!(u.check().is_ok());
+}
+
+/// During a partial rollback where a target stays serving a replica whose previous engine failed
+/// to relaunch (`staying`), `HandedBack` and `Drained` reports for that staying target must be
+/// ignored and must never stop it.
+#[test]
+fn rollback_ignores_handed_back_and_drained_for_staying_target() {
+    let mut u = Updater::new();
+    adopt_serving(&mut u);
+    let spec = UpdateConfig {
+        number: 1,
+        digest: "d1".to_owned(),
+        serving_epoch: 1,
+        group: "engine".to_owned(),
+        target_modules: "next".to_owned(),
+        has_package_source: false,
+        nodes: vec![
+            Node::new(
+                "host-0".to_owned(),
+                0,
+                4,
+                4,
+                vec![Scope {
+                    group: "model-0".to_owned(),
+                    rank: 0,
+                }],
+                "L0".to_owned(),
+                1,
+            ),
+            Node::new(
+                "host-1".to_owned(),
+                0,
+                5,
+                5,
+                vec![Scope {
+                    group: "model-1".to_owned(),
+                    rank: 0,
+                }],
+                "L0".to_owned(),
+                1,
+            ),
+        ],
+        trial_ns: 1_000,
+        form: UpdateForm::Epoch(Box::new(EpochPlan {
+            epoch: 2,
+            modules: "next".to_owned(),
+            launches: vec![
+                Node::new(
+                    "host-0".to_owned(),
+                    0,
+                    10,
+                    10,
+                    vec![Scope {
+                        group: "model-0".to_owned(),
+                        rank: 0,
+                    }],
+                    "L0".to_owned(),
+                    2,
+                ),
+                Node::new(
+                    "host-1".to_owned(),
+                    0,
+                    11,
+                    11,
+                    vec![Scope {
+                        group: "model-1".to_owned(),
+                        rank: 0,
+                    }],
+                    "L0".to_owned(),
+                    2,
+                ),
+            ],
+            recompute: false,
+            share: WHOLE,
+            complete: false,
+            relaunch: false,
+            target_layouts: vec!["L0".to_owned()],
+            bystanders: Vec::new(),
+        })),
+    };
+    epoch_to_trial(&mut u, spec);
+
+    // Previous engine 5 on host-1 exits during trial; rollback asks to relaunch it.
+    u.take(Input::Events {
+        events: vec![EngineEvent::Exit {
+            host: "host-1".to_owned(),
+            launch: 5,
+            status: "exit 1".to_owned(),
+            reason: "crashed".to_owned(),
+        }],
+        now_ns: 200,
+    });
+    let _ = drain(&mut u);
+
+    u.take(Input::Rollback {
+        failure: Failure::new(FailureKind::Decision, "operator".to_owned()),
+        now_ns: 210,
+    });
+    let outputs = drain(&mut u);
+    let relaunch_5 = outputs
+        .into_iter()
+        .find_map(|o| match o {
+            Output::Relaunch(r) if r.launch() == 5 => Some(r),
+            _ => None,
+        })
+        .expect("rollback must relaunch exited previous engine 5");
+
+    // Relaunch of 5 fails while target 11 still serves replica 1 -> target 11 enters `staying`.
+    u.take(relaunch_5.failed_beside("oom".to_owned(), vec![11], 220));
+    let outputs = drain(&mut u);
+    assert!(
+        outputs
+            .iter()
+            .any(|o| matches!(o, Output::TargetServes { targets, .. } if targets == &vec![11])),
+        "target 11 must stay serving: {outputs:?}"
+    );
+
+    // Spurious HandedBack and Drained for staying target 11 must never stop it.
+    u.take(Input::Events {
+        events: vec![
+            EngineEvent::Report {
+                host: "host-1".to_owned(),
+                launch: 11,
+                report: EngineReport::HandedBack,
+            },
+            EngineEvent::Report {
+                host: "host-1".to_owned(),
+                launch: 11,
+                report: EngineReport::Drained { epoch: 2 },
+            },
+        ],
+        now_ns: 230,
+    });
+    let outputs = drain(&mut u);
+    assert!(
+        outputs
+            .iter()
+            .all(|o| !matches!(o, Output::Stop(s) if s.launch() == 11)),
+        "staying target 11 must never be stopped: {outputs:?}"
+    );
+    assert!(u.check().is_ok());
 }
