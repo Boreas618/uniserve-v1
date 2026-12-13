@@ -906,11 +906,10 @@ impl Slots {
 
         if let Some(previous) = device.current.take() {
             let turn = &mut device.turns[previous];
-            let copies = turn
-                .copies
-                .take()
-                .unwrap_or_else(|| Event::recording(&device.stream));
-            turn.passed = Some(copies.record()?);
+            turn.passed = match turn.copies.take() {
+                Some(copies) => Some(copies.record()?),
+                None => None,
+            };
         }
         let mut free = None;
         for (index, turn) in device.turns.iter_mut().enumerate() {
@@ -935,6 +934,29 @@ impl Slots {
 
         device.turns[index].used = 0;
         device.current = Some(index);
+        Ok(())
+    }
+
+    /// Ends the current step's writes into its staging turn, recording an event behind any
+    /// host-to-device copies enqueued from that turn's block so the turn becomes reusable as soon
+    /// as the stream passes those copies (before the step's forward even completes). When the step
+    /// wrote no host bytes into the turn, the turn is returned immediately with no CUDA event.
+    ///
+    /// # Errors
+    ///
+    /// When the driver refuses to record the completion event.
+    pub(crate) fn finish(&mut self) -> Result<()> {
+        let Some(device) = &mut self.device else {
+            return Ok(());
+        };
+        let Some(current) = device.current.take() else {
+            return Ok(());
+        };
+        let turn = &mut device.turns[current];
+        turn.passed = match turn.copies.take() {
+            Some(copies) => Some(copies.record()?),
+            None => None,
+        };
         Ok(())
     }
 
@@ -1149,13 +1171,10 @@ impl Slots {
             return Ok(());
         };
         // The destination is a row of a table, which the caller addresses by a slot the table
-        // holds.
+        // holds. Device fills read no bytes from the host staging turn's block.
         let destination = device.table(table, offset, u64::from(words) * 4)?;
-        let filled = platform::fill_u32(&destination, 0, &device.stream)?;
-        match device.current {
-            Some(index) => device.turns[index].hold(filled),
-            None => Ok(()),
-        }
+        drop(platform::fill_u32(&destination, 0, &device.stream)?);
+        Ok(())
     }
 }
 
@@ -1262,6 +1281,7 @@ mod tests {
             // Each slot's next token, as a step's commit leaves it.
             serving.begin().unwrap();
             serving.write(Table::Future, 0, &[11_u32, 12, 13]).unwrap();
+            serving.finish().unwrap();
             let wider = serving.with_future(background, 4, false).unwrap();
             assert_eq!(wider.future().dims()[1], 4);
             let address = |slots: &Slots, table: Table| {
