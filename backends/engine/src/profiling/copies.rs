@@ -19,7 +19,7 @@
 //!   immediately so driver handle count stays strictly bounded.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use platform::{Completed, CudaEvent, Event, EventFlags, Stream};
 use service::lock;
@@ -28,12 +28,13 @@ use service::lock;
 const MAX_RECYCLED: usize = 32;
 
 /// Nanoseconds per microsecond.
-const NS_PER_US: u64 = 1_000;
+const NS_PER_US: i64 = 1_000;
 
-/// Half-microsecond threshold used so an isolated sub-microsecond transfer (`>= 0.5 us`, the
-/// hardware quantization floor of `cuEventElapsedTime`) rounds up to `1 us` when drained rather
-/// than waiting indefinitely for a subsequent copy.
-const HALF_US_NS: u64 = 500;
+/// Half-microsecond threshold (`0.5 us`, the hardware quantization floor of `cuEventElapsedTime`):
+/// `take_us` rounds to the nearest whole microsecond (ties rounding up) and retains the signed
+/// rounding residual in `[-HALF_US_NS, HALF_US_NS - 1]` so consecutive idle drains always return
+/// `0` while long-run totals conserve nanoseconds with zero cumulative drift.
+const HALF_US_NS: i64 = 500;
 
 /// Non-`Copy`, non-`Clone` linear typestate holding a timing event pair whose `start` event has
 /// already been recorded on a copy stream and whose `end` event is not yet recorded.
@@ -73,8 +74,10 @@ pub(crate) struct TimedCopy {
 /// and its copy lander thread (`worker-{rank}-copies`).
 #[derive(Default)]
 pub(crate) struct CopyTiming {
-    /// Observed device copy time in nanoseconds not yet drained as whole microseconds.
-    accumulated_ns: AtomicU64,
+    /// Observed device copy time in nanoseconds not yet settled into drained whole microseconds,
+    /// including signed sub-microsecond rounding error (`[-HALF_US_NS, HALF_US_NS - 1]` after any
+    /// drain) so long-run totals have zero drift and idle drains never emit a phantom `1 us`.
+    accumulated_ns: AtomicI64,
     /// Completed timing event pairs kept for reuse on this rank's device so frequent host-tier
     /// transfers do not churn `cuEventCreate` / `cuEventDestroy` on the hot copy path.
     recycled: Mutex<Vec<(CudaEvent, CudaEvent)>>,
@@ -167,13 +170,17 @@ impl CopyTiming {
     }
 
     /// Adds observed device copy time in milliseconds to this rank's pending accumulator,
-    /// preserving sub-microsecond remainders across drains.
+    /// preserving exact sub-microsecond residuals across drains.
     pub(crate) fn add_ms(&self, milliseconds: f64) {
         if !milliseconds.is_finite() || milliseconds <= 0.0 {
             return;
         }
-        let ns = (milliseconds * 1_000_000.0).round() as u64;
-        let ns = ns.max(1);
+        let raw_ns = (milliseconds * 1_000_000.0).round();
+        let ns = if raw_ns >= i64::MAX as f64 {
+            i64::MAX
+        } else {
+            (raw_ns as i64).max(1)
+        };
         let _ = self
             .accumulated_ns
             .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
@@ -181,20 +188,30 @@ impl CopyTiming {
             });
     }
 
-    /// Drains whole microseconds completed since the last take, preserving any sub-microsecond
-    /// remainder (`< 1 us`) when draining `>= 1 us`, and rounding an isolated remainder of
-    /// `>= 0.5 us` up to `1 us`. Never blocks or touches the CUDA driver.
+    /// Drains whole microseconds completed since the last take using nearest-microsecond rounding
+    /// (ties rounding up at `HALF_US_NS`), retaining the signed residual in
+    /// `[-HALF_US_NS, HALF_US_NS - 1]` (`[-500, +499]` ns).
+    ///
+    /// Guarantees:
+    /// - an isolated transfer `>= 0.5 us` (CUDA event quantization floor) drains `>= 1 us` at once;
+    /// - any second drain with no intervening `add_ms` always returns `0` (since the stored
+    ///   residual is strictly below `HALF_US_NS`, preventing phantom `1 us` drains on `.5..9 us`
+    ///   elapsed measurements);
+    /// - `sum(drained_us) * 1000 + accumulated_ns == sum(added_ns)` with `|error| <= 500 ns`
+    ///   across arbitrary sequences of drains (zero cumulative drift).
+    ///
+    /// Never blocks or touches the CUDA driver.
     pub(crate) fn take_us(&self) -> u64 {
         let mut drained = 0;
         let _ = self
             .accumulated_ns
             .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                if current >= NS_PER_US {
-                    drained = current / NS_PER_US;
-                    Some(current - drained * NS_PER_US)
-                } else if current >= HALF_US_NS {
-                    drained = 1;
-                    Some(0)
+                if current >= HALF_US_NS {
+                    let us =
+                        ((current as u64).saturating_add(HALF_US_NS as u64)) / (NS_PER_US as u64);
+                    let remainder = i128::from(current) - i128::from(us) * i128::from(NS_PER_US);
+                    drained = us;
+                    Some(remainder as i64)
                 } else {
                     drained = 0;
                     None
@@ -256,28 +273,62 @@ mod tests {
         assert_eq!(rank1.take_us(), 0);
     }
 
-    /// Sub-microsecond remainders accumulate across bursts without losing time, and isolated
-    /// transfers `>= 0.5 us` round up to `1 us` once.
+    /// Sub-microsecond remainders accumulate across bursts with zero cumulative drift, isolated
+    /// transfers `>= 0.5 us` report immediately, and draining a multi-microsecond transfer whose
+    /// fractional part is `>= 0.5 us` (such as CUDA's 0.5 us event quantization step) never emits
+    /// a phantom `1 us` on the next idle `take_us` or `forward_stats` call.
     #[test]
     fn sub_microsecond_remainders_accumulate_and_round_without_drift() {
+        // Isolated sub-microsecond accumulation below then above 0.5 us.
         let timing = CopyTiming::new();
-
         timing.add_ms(0.000_4);
         assert_eq!(timing.take_us(), 0);
         timing.add_ms(0.000_4);
-        // 800 ns >= 500 ns rounds to 1 us and clears.
+        // 800 ns >= 500 ns rounds to 1 us, leaving -200 ns signed residual.
         assert_eq!(timing.take_us(), 1);
         assert_eq!(timing.take_us(), 0);
 
-        // Multi-microsecond drains preserve the exact sub-microsecond remainder.
-        timing.add_ms(0.001_4);
-        assert_eq!(timing.take_us(), 1);
-        timing.add_ms(0.001_7);
-        assert_eq!(timing.take_us(), 2);
-        // 100 ns remainder stays < 500 ns until more time arrives.
-        assert_eq!(timing.take_us(), 0);
-        timing.add_ms(0.000_4);
-        assert_eq!(timing.take_us(), 1);
+        // Multi-microsecond durations with fractional remainder >= 0.5 us (the CUDA event
+        // quantization floor that previously left 500..999 ns and triggered a phantom 1 us on
+        // the second idle drain) must drain once and return 0 on every subsequent idle call.
+        for ms in [0.000_5, 0.001_5, 0.001_6, 1.234_5, 1.234_9] {
+            let single = CopyTiming::new();
+            single.add_ms(ms);
+            assert!(single.take_us() > 0, "duration {ms} ms must drain positive");
+            assert_eq!(
+                single.take_us(),
+                0,
+                "duration {ms} ms must not emit a phantom 1 us on the second idle take_us"
+            );
+            assert!(
+                single.forward_stats().is_none(),
+                "duration {ms} ms must not emit phantom ForwardStats after drain"
+            );
+        }
+
+        // Exact zero-drift conservation across 100 repeated drains for every fractional phase.
+        for (ms, expected_total_us) in [
+            (0.000_5, 50_u64),
+            (0.001_4, 140),
+            (0.001_5, 150),
+            (0.001_6, 160),
+        ] {
+            let repeated = CopyTiming::new();
+            let mut total = 0_u64;
+            for _ in 0..100 {
+                repeated.add_ms(ms);
+                total += repeated.take_us();
+                assert_eq!(
+                    repeated.take_us(),
+                    0,
+                    "consecutive idle take_us must always be 0 for {ms} ms"
+                );
+            }
+            assert_eq!(
+                total, expected_total_us,
+                "100 drains of {ms} ms must conserve total time without drift"
+            );
+        }
     }
 
     /// Recycling never exceeds `MAX_RECYCLED` pairs, reuses cached pairs across threads, and
