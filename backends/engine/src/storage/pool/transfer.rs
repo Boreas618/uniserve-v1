@@ -4,8 +4,8 @@
 use std::sync::{Arc, Mutex};
 
 use platform::{
-    Background, CopyBatch, Event, Lease, Pending, Pitched, PitchedBatch, ReadWrite, SmCopyBatch,
-    Stream,
+    Background, CopyBatch, CudaEvent, Event, EventFlags, Lease, Pending, Pitched, PitchedBatch,
+    ReadWrite, SmCopyBatch, Stream,
 };
 use service::lock;
 use storage::runtime::Page;
@@ -450,6 +450,16 @@ impl KvStorage {
                 }
             }
             let result = (|| -> Result<Event<Pending>> {
+                // `PageTable::moved` repoints queued and carried host-tier copies to pages whose
+                // `move_pages` copy was just enqueued on `stream` (the compute stream). Order
+                // `host.stream()` behind `stream` on the device before starting host-tier DMA so
+                // D2H copies never read a promoted `kv_ro` destination before `move_pages` writes
+                // it.
+                if !inside && self.host.is_some() {
+                    let compute_ready = CudaEvent::new(EventFlags::default());
+                    compute_ready.record(stream)?;
+                    on.wait_event(&compute_ready)?;
+                }
                 // The host tier's copy stream is timed by events around each issue
                 // (`profiling::copies`): CUPTI records no batch of copies.
                 let started = if !inside {
@@ -490,8 +500,8 @@ impl KvStorage {
     }
 
     /// Partitions `copies` into intra-arena device copies (which execute ordered on the batch's
-    /// compute stream) and host-tier copies (which execute on the independent host copy stream
-    /// without ordering against batch forwards).
+    /// compute stream) and host-tier copies (which execute on the host copy stream, ordered on the
+    /// device behind work already enqueued on the compute stream such as `carry_moves` page moves).
     pub(crate) fn split_copy_pages(
         &self,
         copies: &[(Page, Page)],
@@ -555,6 +565,20 @@ impl KvStorage {
                 copied.join(issued);
             }
         }
+        // Record a GPU-side fence on `fallback_stream` (the compute stream) synchronously on the
+        // worker thread before releasing `cache` and deferring host-tier DMA onto `host.stream()`.
+        // `worker/thread.rs` runs `carry_moves` (`move_pages` on `fallback_stream`, followed by
+        // `PageTable::moved` repointing queued/carried copies from `from` to `to`) immediately
+        // ahead of `start_copies`. Without `cuStreamWaitEvent` on `host.stream()`, a D2H copy
+        // (`SwapOut` / `Store`) can race ahead of an in-flight `kv_rw -> kv_ro` promotion copy on
+        // `fallback_stream` and read stale recycled bytes from `to`.
+        let mut compute_ready = if !host_pages.is_empty() && cache.host.is_some() {
+            let ready = CudaEvent::new(EventFlags::default());
+            ready.record(fallback_stream)?;
+            Some(ready)
+        } else {
+            None
+        };
         drop(cache);
 
         if !host_pages.is_empty() {
@@ -581,6 +605,12 @@ impl KvStorage {
                     }) else {
                         continue;
                     };
+                    if let Some(ready) = compute_ready.take()
+                        && let Err(error) = prepared.wait_event(&ready)
+                    {
+                        let _ = all.wait();
+                        return Err(error);
+                    }
                     match prepared.submit(timing, timed) {
                         Ok(event) => all.join(event),
                         Err(error) => {
@@ -772,6 +802,13 @@ pub(crate) struct PreparedHostCopy {
 }
 
 impl PreparedHostCopy {
+    /// Orders this host-tier copy chunk's stream behind `ready` on the device (`cuStreamWaitEvent`)
+    /// without blocking the host thread.
+    pub(crate) fn wait_event(&self, ready: &CudaEvent) -> Result<()> {
+        self.stream.wait_event(ready)?;
+        Ok(())
+    }
+
     /// Submits the resolved host-tier chunk onto its copy stream, bracketing it with a linear
     /// [`StartedCopy`] -> [`TimedCopy`] pair from `timing` and appending the pair to `timed` once
     /// submission succeeds, and returns the recorded completion [`Event<Pending>`] holding all
