@@ -815,6 +815,93 @@ fn dual_shell_table_segments_budgets_working_set_rw_and_expands_on_live_demand()
     assert_eq!(ro_table.len(), capacity - 40);
 }
 
+/// Regression for deferred same-layout `kv_ro` import when `rw_warm_segments` approaches
+/// `capacity` (e.g. 3 GiB explicit arena: `capacity = 12, rw_warm_segments = 11, existing_ro = 5`,
+/// opened with `defer_shared_prefix = Some(1)` and `initial_rw = 7`):
+/// - before import (`ro_owned = 1, rw_owned = 7, room = 4`), `plan_restore_parts(Immutable, 4)`
+///   selects direct slots `[1, 2, 3, 4]` even though `table_segments_for(Immutable)` is capped to
+///   length `1` by `rw_warm_segments = 11`;
+/// - once `import_shared_segments` commits `[1, 2, 3, 4]`, `ro_owned = 5, rw_owned = 7` causes
+///   `table_segments_for` to stabilize at `(ro = 5, rw = 7)` with zero `create_fitting` theft.
+#[test]
+fn dual_shell_deferred_ro_import_restores_all_predecessor_segments_before_table_targets_settle() {
+    use std::collections::HashMap;
+
+    use crate::storage::exclusive::CacheSegment;
+    use hlse_core::Machine;
+    use hlse_core::dual_pool::{DualPool, DualPoolInput, Subregion};
+
+    let capacity = 12usize;
+    let mut shell = DualShell {
+        pool: DualPool::new(capacity),
+        mut_va_start: 1024,
+        meta: HashMap::new(),
+        next_handle_id: 1,
+        rw_warm_segments: 11,
+        rw_demand_segments: 0,
+    };
+    let all_ro: Vec<CacheSegment> = (0..capacity as u32)
+        .map(|ordinal| CacheSegment {
+            epoch: if ordinal < 5 { 1 } else { 2 },
+            ordinal,
+            units: 1,
+        })
+        .collect();
+    let rw_start = shell.pool.rw_start_index();
+
+    let h_ro0 = shell.alloc_handle(Subregion::Immutable, all_ro[0], 0, None);
+    shell.pool.take(DualPoolInput::SeedMapped {
+        subregion: Subregion::Immutable,
+        handle: h_ro0,
+    });
+    let _ = shell.pool.next();
+    for i in 0..7u32 {
+        let seg = CacheSegment {
+            epoch: 2,
+            ordinal: i,
+            units: 1,
+        };
+        let h_rw = shell.alloc_handle(Subregion::Mutable, seg, rw_start + i as usize, None);
+        shell.pool.take(DualPoolInput::SeedMapped {
+            subregion: Subregion::Mutable,
+            handle: h_rw,
+        });
+        let _ = shell.pool.next();
+    }
+
+    // Before deferred import, `table_targets()` caps `ro_target` at `12 - 11 = 1` while `room == 4`.
+    assert_eq!(shell.pool.capacity() - shell.pool.total_held(), 4);
+    assert_eq!(
+        shell
+            .table_segments_for(Subregion::Immutable, &all_ro, 2)
+            .len(),
+        1
+    );
+    assert_eq!(
+        shell.plan_restore_parts(Subregion::Immutable, 4),
+        (vec![1, 2, 3, 4], None)
+    );
+
+    // Zero-copy importing segments `1..5` commits them directly into `ro_slots` without touching
+    // the 7 private `kv_rw` segments.
+    let imported: Vec<_> = (1..5usize)
+        .map(|slot| shell.alloc_handle(Subregion::Immutable, all_ro[slot], slot, None))
+        .collect();
+    shell.pool.take(DualPoolInput::Restore {
+        subregion: Subregion::Immutable,
+        handles: imported,
+    });
+    let _ = shell.pool.next();
+
+    let ro_table = shell.table_segments_for(Subregion::Immutable, &all_ro, 2);
+    let rw_table = shell.table_segments_for(Subregion::Mutable, &all_ro, 2);
+    assert_eq!(shell.mapped_immutable_count(), 5);
+    assert_eq!(ro_table.len(), 5);
+    assert_eq!(rw_table.len(), 7);
+    assert_eq!(ro_table[..5], all_ro[..5]);
+    assert_eq!(shell.pool.total_held(), capacity);
+}
+
 /// `pre_reclaim_created_bytes` counts newly created `column == 0` segments plus ONLY `create: true`
 /// `local: true` `column == 1` step-page chunks, omitting existing shared KV segments and unmapped
 /// deferred step-page tail chunks.

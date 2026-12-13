@@ -384,22 +384,23 @@ fn initial_dual_targets(
     } else {
         // `ImmutableArena` (`ro_table`) is shared across same-layout epochs via
         // `BufferPool::segments`; `MutableArena` (`kv_rw`, `column = 3`) is always epoch-private
-        // and never enters `BufferPool::segments`. Size this epoch's initial `MutableArena` from
-        // its layout-derived working set `warm_rw` (pre-reclaimed before `ro_table` import while
-        // `defer_shared_prefix` maps only segment 0) so cutover starts with full live state and
-        // mutable block headroom even while the predecessor still shares `kv_ro` during `trial`,
-        // without over-allocating idle `kv_rw` when abundant free quota exists.
+        // and never enters `BufferPool::segments`. Preserve every live shared predecessor `kv_ro`
+        // segment that fits alongside `min_rw` (`reserved_ro`) so `settle_warm`'s
+        // `import_shared_segments` always has `DualPool` room to zero-copy import `1..existing_ro`
+        // without aborting zero-copy `Take` or letting predecessor retirement destroy cached
+        // segments; size initial `MutableArena` from `warm_rw` within the remaining capacity.
         if !creates {
             return (existing_ro.min(units), 0);
         }
+        let reserved_ro = existing_ro.min(units.saturating_sub(min_rw));
         let max_rw = if units > per_segment {
-            units.saturating_sub(per_segment)
+            units.saturating_sub(reserved_ro.max(per_segment))
         } else {
             units
         };
         let seed_rw = warm_rw.max(min_rw).min(max_rw);
         let ideal_ro = first.min(units).saturating_sub(seed_rw);
-        let target_ro = ideal_ro.max(existing_ro).min(units.saturating_sub(seed_rw));
+        let target_ro = ideal_ro.max(reserved_ro).min(units.saturating_sub(seed_rw));
         (target_ro, seed_rw)
     }
 }
@@ -1945,11 +1946,30 @@ mod tests {
             initial_dual_targets(533, 1, 9, 17, SLAB_128M, 182, (false, false, true)),
             (182, 17)
         );
-        // When predecessor filled `kv_ro` close to `units`, `target_ro` leaves exact room for
-        // `warm_rw` so `ro + rw <= units` holds after `pre_reclaim` + `settle_warm`.
+        // When predecessor filled `kv_ro` close to `units`, preserve every live shared `kv_ro`
+        // segment that fits alongside `min_rw` so `settle_warm` zero-copy imports the entire
+        // `ro_table` without destroying cached prefix segments on predecessor retirement, sizing
+        // `seed_rw` to the remaining capacity (`533 - 525 = 8`).
         assert_eq!(
             initial_dual_targets(533, 1, 9, 17, SLAB_128M, 525, (false, false, true)),
-            (516, 17)
+            (525, 8)
+        );
+        // Small explicit arena (`3 GiB`, `units = 12`) where `warm_rw` reaches `max_dual_rw = 11`
+        // while predecessor grew `kv_ro` to 5 segments: preserve all 5 shared `kv_ro` segments and
+        // leave 7 segments for `seed_rw` (instead of crushing `target_ro` to `1`).
+        assert_eq!(
+            initial_dual_targets(12, 1, 12, 11, SLAB_128M, 5, (false, false, true)),
+            (5, 7)
+        );
+        // Saturated predecessor `kv_ro` (`existing_ro >= units`) still reserves `min_rw` for
+        // `MutableArena`.
+        assert_eq!(
+            initial_dual_targets(12, 1, 12, 11, SLAB_128M, 12, (false, false, true)),
+            (11, 1)
+        );
+        assert_eq!(
+            initial_dual_targets(12, 4, 12, 11, SLAB_128M, 10, (false, false, true)),
+            (8, 4)
         );
         // Same-layout switch with larger `first` keeps `seed_rw` at layout working set `warm_rw`
         // (`29`) rather than hoarding `first` or 50% of the GPU in idle `kv_rw`, routing excess
