@@ -1164,8 +1164,15 @@ impl Compiler {
             |owned| {
                 let directories =
                     self.directories(device, owned, max_jobs, cancel.as_deref(), &request)?;
+                if cancel.as_deref().is_some_and(CancelSignal::is_cancelled) {
+                    return Err(builder::Error::Cancelled.into());
+                }
                 let pairs: Vec<(&Key, PathBuf)> = owned.iter().zip(directories).collect();
+                let cancel_ref = cancel.as_deref();
                 service::fork_join(&pairs, |(key, directory)| {
+                    if cancel_ref.is_some_and(CancelSignal::is_cancelled) {
+                        return Err(builder::Error::Cancelled.into());
+                    }
                     let module = ops::compute::stage(directory).with_context(|| {
                         format!("reading module {key} from {}", directory.display())
                     })?;
@@ -1193,10 +1200,22 @@ impl Compiler {
         cancel: Option<&CancelSignal>,
         request: impl Fn(&Key) -> Result<builder::Request>,
     ) -> Result<Vec<PathBuf>> {
+        if cancel.is_some_and(CancelSignal::is_cancelled) {
+            return Err(builder::Error::Cancelled.into());
+        }
         let cache = self.jobs.cache();
         // Verify every key against the cache roots once in parallel across host threads rather
-        // than walking and SHA-256 hashing module trees sequentially two or three times.
-        let cached: Vec<Option<PathBuf>> = service::fork_join(keys, |key| cache.find(key));
+        // than walking and SHA-256 hashing module trees sequentially two or three times,
+        // short-circuiting immediately if the epoch's cancel signal fires.
+        let cached: Vec<Option<PathBuf>> = service::fork_join(keys, |key| {
+            if cancel.is_some_and(CancelSignal::is_cancelled) {
+                return None;
+            }
+            cache.find(key)
+        });
+        if cancel.is_some_and(CancelSignal::is_cancelled) {
+            return Err(builder::Error::Cancelled.into());
+        }
 
         let mut directories: Vec<Option<PathBuf>> = vec![None; keys.len()];
         let mut by_record = 0_usize;

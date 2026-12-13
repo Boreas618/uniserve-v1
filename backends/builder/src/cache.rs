@@ -29,10 +29,10 @@
 //! that found it. Every module the root holds stays at its place: a publication of a key that
 //! finds its module keeps it ([`Cache::publish`]).
 
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
-use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -74,19 +74,19 @@ const SELECTIONS: &str = "selections";
 
 /// Exclusive cross-process, cross-host lock guard for compiling one module key ([`Cache::hold`]).
 ///
-/// Dropping the guard unlinks the lock file while still holding the `flock` (using the inode
-/// re-verification protocol on acquisition so concurrent waiters never lock an unlinked inode)
-/// and unlocks it explicitly so `.locks/` never grows unboundedly and native blocking `flock`
-/// waiters (including remote hosts over Lustre/NFS) wake immediately.
+/// The lock file `.locks/<key>` is intentionally persistent (never unlinked while live processes
+/// may acquire or wait on it): unlinking an `flock(2)` file before `unlock()` breaks POSIX and
+/// distributed-filesystem (Lustre/NFS) mutual exclusion by allowing a concurrent opener to create
+/// and lock a second inode while the first holder still owns the unlinked inode, and forces woken
+/// cross-host waiters through retry/re-create/unlink metadata storms. Dropping the guard releases
+/// `LOCK_UN` explicitly so any sibling `fork()` descriptor cannot prolong the lock.
 #[derive(Debug)]
 pub struct KeyLock {
-    path: PathBuf,
     lock_file: File,
 }
 
 impl Drop for KeyLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
         let _ = self.lock_file.unlock();
     }
 }
@@ -377,72 +377,46 @@ impl Cache {
     /// waiting for another process (on this host or a remote host mounting a shared filesystem such
     /// as Lustre or NFS) to release `key`.
     ///
-    /// Uses native blocking `flock(2)` rather than local-only `inotify` so cross-host lock
-    /// releases wake immediately without polling.
+    /// Uses a persistent per-key lock file (never unlinked) with native blocking `flock(2)` so
+    /// every host locks the exact same inode and cross-host releases wake immediately without
+    /// polling or unlink-induced inode churn.
     ///
     /// # Errors
     ///
     /// [`Error::Cancelled`] when `cancel` fires; [`Error::Io`] when the lock file cannot be
     /// created or locked.
     pub fn hold_cancellable(&self, key: &Key, cancel: Option<&Cancellation>) -> Result<KeyLock> {
-        let locks_dir = self.writable.join(LOCKS);
-        let path = locks_dir.join(key.as_str());
-
-        loop {
-            if cancel.is_some_and(Cancellation::is_cancelled) {
-                return Err(Error::Cancelled);
-            }
-
-            let file = match open_lock_readonly(&path) {
-                Ok(file) => file,
-                // Another host/process unlinked the lock file between `create_new` and `open`.
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(Error::io(&path, error)),
-            };
-            let file = match cancel {
-                None => {
-                    file.lock().map_err(|error| Error::io(&path, error))?;
-                    file
-                }
-                Some(cancel_token) => match lock_cancellable(file, cancel_token)
-                    .map_err(|error| Error::io(&path, error))?
-                {
-                    Some(file) => file,
-                    None => return Err(Error::Cancelled),
-                },
-            };
-
-            // Re-verify that the locked fd still refers to the current directory entry so
-            // unlinking on release never lets two holders run on different inodes.
-            let fd_meta = file.metadata().map_err(|error| Error::io(&path, error))?;
-            let same_inode = match std::fs::symlink_metadata(&path) {
-                Ok(path_meta) => {
-                    fd_meta.dev() == path_meta.dev() && fd_meta.ino() == path_meta.ino()
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-                Err(error) => {
-                    let _ = file.unlock();
-                    return Err(Error::io(&path, error));
-                }
-            };
-            if !same_inode {
-                let _ = file.unlock();
-                continue;
-            }
-            sweep_key_staged(&self.writable, key.as_str());
-            return Ok(KeyLock {
-                path,
-                lock_file: file,
-            });
+        if cancel.is_some_and(Cancellation::is_cancelled) {
+            return Err(Error::Cancelled);
         }
+
+        let path = self.writable.join(LOCKS).join(key.as_str());
+        let file = open_lock(&path).map_err(|error| Error::io(&path, error))?;
+        let lock_file = match cancel {
+            None => {
+                file.lock().map_err(|error| Error::io(&path, error))?;
+                file
+            }
+            Some(cancel_token) => match lock_cancellable(file, cancel_token)
+                .map_err(|error| Error::io(&path, error))?
+            {
+                Some(file) => file,
+                None => return Err(Error::Cancelled),
+            },
+        };
+        Ok(KeyLock { lock_file })
     }
 
     /// A new temporary directory for a module of `key`, in the writable root.
+    ///
+    /// Callers hold [`KeyLock`] for `key`; any orphaned `.staged-<key>-*` directory left behind
+    /// by an earlier crashed build of `key` is removed before staging the new build.
     ///
     /// # Errors
     ///
     /// [`Error::Io`] when it cannot be created.
     pub fn stage(&self, key: &Key) -> Result<PathBuf> {
+        sweep_key_staged(&self.writable, key.as_str());
         let tag = seal::unique_tag().map_err(|error| Error::io(&self.writable, error))?;
         let staged = self
             .writable
@@ -577,21 +551,15 @@ fn write_once_hard_link(path: &Path, bytes: &[u8]) -> Result<()> {
     }
 }
 
-/// Opens `path` read-only for non-intrusive `flock` probing, creating it once via `create_new`
-/// only when missing so failed probes close an `O_RDONLY` fd and do not emit `IN_CLOSE_WRITE`.
-fn open_lock_readonly(path: &Path) -> std::io::Result<File> {
-    match File::open(path) {
-        Ok(file) => Ok(file),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            match OpenOptions::new().write(true).create_new(true).open(path) {
-                Ok(_) => {}
-                Err(create_err) if create_err.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(create_err) => return Err(create_err),
-            }
-            File::open(path)
-        }
-        Err(error) => Err(error),
-    }
+/// Opens or atomically creates the persistent lock file `path` in one `open(O_RDWR | O_CREAT)`
+/// syscall so concurrent processes and remote hosts always contend on the same inode.
+fn open_lock(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
 }
 
 /// Shared handoff between a caller polling `cancel` and the worker thread executing blocking
@@ -716,37 +684,47 @@ fn sweep_key_staged(writable: &Path, key_hex: &str) {
     }
 }
 
+/// Extracts the 64-hex module key prefix from a `.staged-<key>-<tag>` entry name, if present.
+fn staged_entry_key(name: &str) -> Option<&str> {
+    let rest = name.strip_prefix(TEMPORARY)?;
+    let (key_hex, _) = rest.split_once('-')?;
+    Key::parse(key_hex).ok()?;
+    Some(key_hex)
+}
+
 /// Removes orphaned `.staged-*` directories and selection temp files whose owning `flock` is no
 /// longer held by any live process (no mtime heuristic, so long-running builds are never touched).
+///
+/// Performs a single pass over `writable` and probes `.locks/<key>` only for keys that actually
+/// have a `.staged-<key>-*` entry, never unlinking `.locks/<key>` so concurrent cross-host
+/// [`Cache::hold_cancellable`] waiters always lock the same stable inode.
 fn sweep_orphaned_staged(writable: &Path) {
-    let locks_dir = writable.join(LOCKS);
-    if let Ok(entries) = std::fs::read_dir(&locks_dir) {
+    let mut staged_by_key: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+    if let Ok(entries) = std::fs::read_dir(writable) {
         for entry in entries.flatten() {
             let name = entry.file_name();
-            let Some(key_hex) = name.to_str() else {
-                continue;
-            };
-            if Key::parse(key_hex).is_err() {
-                continue;
+            if let Some(key_hex) = name.to_str().and_then(staged_entry_key) {
+                staged_by_key
+                    .entry(key_hex.to_owned())
+                    .or_default()
+                    .push(entry.path());
             }
-            let lock_path = entry.path();
-            let Ok(lock_file) = File::open(&lock_path) else {
-                continue;
-            };
-            if lock_file.try_lock().is_err() {
-                continue;
-            }
-            let same_inode = lock_file
-                .metadata()
-                .ok()
-                .zip(std::fs::symlink_metadata(&lock_path).ok())
-                .is_some_and(|(a, b)| a.dev() == b.dev() && a.ino() == b.ino());
-            if same_inode {
-                sweep_key_staged(writable, key_hex);
-                let _ = std::fs::remove_file(&lock_path);
-            }
-            let _ = lock_file.unlock();
         }
+    }
+
+    let locks_dir = writable.join(LOCKS);
+    for (key_hex, paths) in staged_by_key {
+        let lock_path = locks_dir.join(&key_hex);
+        let Ok(lock_file) = open_lock(&lock_path) else {
+            continue;
+        };
+        if lock_file.try_lock().is_err() {
+            continue;
+        }
+        for path in paths {
+            let _ = seal::remove_tree(&path);
+        }
+        let _ = lock_file.unlock();
     }
     sweep_orphaned_selections(&writable.join(SELECTIONS));
 }
@@ -865,7 +843,9 @@ mod tests {
     }
 
     #[test]
-    fn hold_cancellable_unlinks_lock_on_drop_and_respects_cancellation() {
+    fn hold_cancellable_keeps_stable_lock_inode_and_respects_cancellation() {
+        use std::os::unix::fs::MetadataExt as _;
+
         let root = tempfile::tempdir().unwrap();
         let cache = Cache::new(Vec::new(), root.path().to_owned()).unwrap();
         let k = key('e');
@@ -873,6 +853,7 @@ mod tests {
         let guard = cache.hold(&k).unwrap();
         let lock_path = root.path().join(LOCKS).join(k.as_str());
         assert!(lock_path.exists());
+        let first_ino = std::fs::symlink_metadata(&lock_path).unwrap().ino();
 
         // While held, another caller waiting with cancellation stops promptly when cancelled.
         let (cancel, token) = crate::child::Cancel::new().unwrap();
@@ -885,23 +866,35 @@ mod tests {
         let err = waiter.join().unwrap().unwrap_err();
         assert!(matches!(err, Error::Cancelled), "got {err:?}");
 
-        // Dropping the guard unlinks the lock file so `.locks/` does not grow unboundedly.
+        // Dropping the guard releases the flock while preserving the lock inode so concurrent
+        // hosts never race on unlink-before-unlock.
         drop(guard);
-        assert!(!lock_path.exists());
+        assert!(lock_path.exists());
+        assert_eq!(
+            std::fs::symlink_metadata(&lock_path).unwrap().ino(),
+            first_ino
+        );
 
-        // A subsequent caller acquires cleanly on a fresh inode (confirming the cancelled waiter
-        // thread unlocked cleanly without leaking or deadlocking).
+        // A subsequent caller acquires cleanly on the exact same inode (confirming the cancelled
+        // waiter thread unlocked cleanly without leaking or deadlocking).
         let second = cache.hold(&k).unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&lock_path).unwrap().ino(),
+            first_ino
+        );
         drop(second);
-        assert!(!lock_path.exists());
     }
 
     #[test]
     fn hold_cancellable_wakes_and_acquires_via_blocking_flock_when_holder_drops() {
+        use std::os::unix::fs::MetadataExt as _;
+
         let root = tempfile::tempdir().unwrap();
         let cache = Cache::new(Vec::new(), root.path().to_owned()).unwrap();
         let k = key('9');
         let guard = cache.hold(&k).unwrap();
+        let lock_path = root.path().join(LOCKS).join(k.as_str());
+        let lock_ino = std::fs::symlink_metadata(&lock_path).unwrap().ino();
 
         let (_cancel, token) = crate::child::Cancel::new().unwrap();
         let waiter_cache = Cache::new(Vec::new(), root.path().to_owned()).unwrap();
@@ -914,18 +907,87 @@ mod tests {
 
         started_rx.recv().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
+        let staged = cache.stage(&k).unwrap();
+        std::fs::write(staged.join("module.cubin"), b"peer-built").unwrap();
+        let published = cache.publish(&k, &staged, &record()).unwrap();
         drop(guard);
 
         let acquired = waiter
             .join()
             .unwrap()
             .expect("contended hold_cancellable must acquire promptly once holder drops");
+        assert_eq!(cache.find(&k), Some(published));
+        assert_eq!(
+            std::fs::symlink_metadata(&lock_path).unwrap().ino(),
+            lock_ino,
+            "lock inode must remain stable across acquire/release"
+        );
         drop(acquired);
-        assert!(!root.path().join(LOCKS).join(k.as_str()).exists());
+    }
+
+    #[test]
+    fn hold_cancellable_enforces_strict_mutual_exclusion_on_stable_inode_under_contention() {
+        use std::os::unix::fs::MetadataExt as _;
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let root = tempfile::tempdir().unwrap();
+        let cache = Cache::new(Vec::new(), root.path().to_owned()).unwrap();
+        let k = key('7');
+        let lock_path = root.path().join(LOCKS).join(k.as_str());
+
+        // Seed the lock file once and verify its inode never changes across all concurrent cycles.
+        drop(cache.hold(&k).unwrap());
+        let expected_ino = std::fs::symlink_metadata(&lock_path).unwrap().ino();
+
+        const WORKERS: usize = 8;
+        const ROUNDS: usize = 25;
+        let barrier = Arc::new(Barrier::new(WORKERS));
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicUsize::new(0));
+
+        std::thread::scope(|scope| {
+            for _ in 0..WORKERS {
+                let cache = cache.clone();
+                let k = k.clone();
+                let barrier = Arc::clone(&barrier);
+                let active = Arc::clone(&active);
+                let max_active = Arc::clone(&max_active);
+                let completed = Arc::clone(&completed);
+                let lock_path = lock_path.clone();
+                scope.spawn(move || {
+                    let (_cancel, token) = crate::child::Cancel::new().unwrap();
+                    barrier.wait();
+                    for _ in 0..ROUNDS {
+                        let guard = cache.hold_cancellable(&k, Some(&token)).unwrap();
+                        let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_active.fetch_max(now, Ordering::SeqCst);
+                        assert_eq!(
+                            std::fs::symlink_metadata(&lock_path).unwrap().ino(),
+                            expected_ino
+                        );
+                        std::thread::yield_now();
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        completed.fetch_add(1, Ordering::Relaxed);
+                        drop(guard);
+                    }
+                });
+            }
+        });
+
+        assert_eq!(max_active.load(Ordering::SeqCst), 1);
+        assert_eq!(completed.load(Ordering::Relaxed), WORKERS * ROUNDS);
+        assert_eq!(
+            std::fs::symlink_metadata(&lock_path).unwrap().ino(),
+            expected_ino
+        );
     }
 
     #[test]
     fn orphan_sweep_keeps_actively_locked_staged_dirs_and_removes_unlocked_orphans() {
+        use std::os::unix::fs::MetadataExt as _;
+
         let root = tempfile::tempdir().unwrap();
         let cache = Cache::new(Vec::new(), root.path().to_owned()).unwrap();
         let active_key = key('f');
@@ -934,13 +996,17 @@ mod tests {
         // Active build holds its key lock while staging.
         let active_guard = cache.hold(&active_key).unwrap();
         let active_staged = cache.stage(&active_key).unwrap();
+        let active_lock = root.path().join(LOCKS).join(active_key.as_str());
+        let active_ino = std::fs::symlink_metadata(&active_lock).unwrap().ino();
 
-        // Orphaned build left behind an unlocked lock file and staged dir (simulating crash).
+        // Orphaned build left behind a staged dir (with no holder on its lock file).
         let orphan_lock = root.path().join(LOCKS).join(orphan_key.as_str());
         std::fs::write(&orphan_lock, b"").unwrap();
+        let orphan_ino = std::fs::symlink_metadata(&orphan_lock).unwrap().ino();
         let orphan_staged = cache.stage(&orphan_key).unwrap();
 
-        // Opening a fresh Cache instance sweeps only the unlocked orphan, leaving the active build.
+        // Opening a fresh Cache instance sweeps only the unlocked orphan staged dir while leaving
+        // the active build intact and preserving persistent lock inodes.
         let _second = Cache::new(Vec::new(), root.path().to_owned()).unwrap();
         assert!(
             active_staged.exists(),
@@ -950,9 +1016,15 @@ mod tests {
             !orphan_staged.exists(),
             "unlocked orphan staged dir must be swept"
         );
-        assert!(
-            !orphan_lock.exists(),
-            "unlocked orphan lock file must be swept"
+        assert_eq!(
+            std::fs::symlink_metadata(&active_lock).unwrap().ino(),
+            active_ino,
+            "active lock inode must remain untouched"
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&orphan_lock).unwrap().ino(),
+            orphan_ino,
+            "persistent lock inode must not be unlinked during orphan sweep"
         );
 
         drop(active_guard);

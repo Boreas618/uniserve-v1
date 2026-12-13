@@ -525,15 +525,18 @@ impl Child {
 
         let records = read_all(status_read);
         // Every process in the reaper's tree ended before the reaper exited, so stdout/stderr
-        // pipes already hold their final bytes and EOF. Drain until EOF within the child's own
-        // remaining wall-clock budget (plus one final non-blocking sweep if already at deadline).
+        // pipes already hold their final bytes and EOF. Drain non-blocking once; only wait for
+        // remaining pipe bytes when the child was NOT cancelled so cancellation never blocks up
+        // to `self.timeout`.
         streams.pump(&[], Some(Duration::ZERO));
-        while !streams.ended() {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
+        if !matches!(limited, Some(ChildExit::Cancelled)) {
+            while !streams.ended() {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                streams.pump(&[], Some(remaining));
             }
-            streams.pump(&[], Some(remaining));
         }
         let (stdout, stderr) = streams.into_output();
         drop(scratch);
@@ -1907,6 +1910,36 @@ mod tests {
             matches!(stalled.outcome, ChildExit::TimedOut { .. }),
             "expected TimedOut, got {:?}",
             stalled.outcome
+        );
+    }
+
+    #[test]
+    fn cancel_with_terminates_running_child_tree_promptly_without_waiting_for_timeout() {
+        let (cancel, token) = super::Cancel::new().unwrap();
+        let started = Instant::now();
+        let handle = std::thread::spawn(move || {
+            Child::new("sh", Duration::from_secs(60), 0)
+                .args(["-c", "sleep 60 & wait"])
+                .stdout(Sink::Capture)
+                .stderr(Sink::Capture)
+                .cancel_with(token)
+                .run()
+                .unwrap()
+        });
+
+        std::thread::sleep(Duration::from_millis(50));
+        cancel.cancel();
+
+        let finished = handle.join().unwrap();
+        assert!(
+            matches!(finished.outcome, ChildExit::Cancelled),
+            "expected Cancelled, got {:?}",
+            finished.outcome
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "cancelled child took {:?}",
+            started.elapsed()
         );
     }
 }

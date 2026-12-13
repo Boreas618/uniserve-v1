@@ -556,25 +556,38 @@ impl Jobs {
             return Ok(Vec::new());
         }
 
-        // Fast path & deduplication: satisfy cache hits immediately without spawning threads, and
-        // group cache misses by `Key` so duplicate requests in one batch compile once.
+        // Fast path & deduplication: group requests by `Key`, then probe the cache once per
+        // unique key in parallel (short-circuiting immediately if `cancel` fires) so cache hits
+        // satisfy without spawning compile workers and duplicate requests compile at most once.
         let mut results: Vec<Option<PathBuf>> = vec![None; requests.len()];
-        let mut unique_misses: Vec<(usize, Vec<usize>)> = Vec::new();
+        let mut unique: Vec<(usize, Vec<usize>)> = Vec::new();
         let mut by_key: std::collections::HashMap<Key, usize> = std::collections::HashMap::new();
         for (index, request) in requests.iter().enumerate() {
-            if cancel.is_some_and(Cancellation::is_cancelled) {
-                return Err(Error::Cancelled);
-            }
-            if let Some(found) = self.cache.find(&request.key) {
-                results[index] = Some(found);
-                continue;
-            }
             if let Some(&slot) = by_key.get(&request.key) {
-                unique_misses[slot].1.push(index);
+                unique[slot].1.push(index);
             } else {
-                let slot = unique_misses.len();
+                let slot = unique.len();
                 by_key.insert(request.key.clone(), slot);
-                unique_misses.push((index, vec![index]));
+                unique.push((index, vec![index]));
+            }
+        }
+        let found: Vec<Option<PathBuf>> = service::fork_join(&unique, |(rep, _)| {
+            if cancel.is_some_and(Cancellation::is_cancelled) {
+                return None;
+            }
+            self.cache.find(&requests[*rep].key)
+        });
+        if cancel.is_some_and(Cancellation::is_cancelled) {
+            return Err(Error::Cancelled);
+        }
+        let mut unique_misses: Vec<(usize, Vec<usize>)> = Vec::new();
+        for ((rep, indices), hit) in unique.into_iter().zip(found) {
+            if let Some(directory) = hit {
+                for index in indices {
+                    results[index] = Some(directory.clone());
+                }
+            } else {
+                unique_misses.push((rep, indices));
             }
         }
         if unique_misses.is_empty() {
@@ -1743,5 +1756,76 @@ mod tests {
 
         // Configured `max_jobs` lower than cap still dominates.
         assert_eq!(concurrency_budget(2, 14, Some(4)), (2, 2, 1));
+    }
+
+    #[test]
+    fn ensure_bounded_cancellable_cancels_promptly_while_waiting_on_peer_key_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let shipped = root.path().join("shipped");
+        let writable = root.path().join("writable");
+        let shipped_cache = crate::Cache::new(Vec::new(), shipped.clone()).unwrap();
+        shipped_cache
+            .record_toolchain(&crate::Toolchains {
+                all: "t".to_owned(),
+                triton: Some("t-triton".to_owned()),
+                cute_dsl: None,
+                cuda: None,
+            })
+            .unwrap();
+
+        let cache = crate::Cache::new(vec![shipped], writable).unwrap();
+        let files = [SourceFile {
+            path: "k.py",
+            text: "def k(): pass",
+        }];
+        let source = Source::Triton {
+            files: &files[..],
+            module: "k",
+            kernel: "k",
+        };
+        let jobs = super::Jobs::new(
+            cache.clone(),
+            Err(Error::Toolchain {
+                kind: None,
+                message: "no host toolchain needed for lock-wait cancellation test".to_owned(),
+            }),
+            &proto::config::BuilderConfig::default(),
+            root.path().join("slots"),
+            root.path().join("pins"),
+            crate::Target::named("sm_100a").unwrap(),
+            "NVIDIA GB200".to_owned(),
+        )
+        .unwrap();
+        let key = jobs.key(&source, &[]).unwrap();
+        let request = Request::new(key.clone(), &source, &[]);
+
+        // Even before acquiring a toolchain, a cancelled token aborts immediately.
+        let (pre_cancel, pre_token) = crate::child::Cancel::new().unwrap();
+        pre_cancel.cancel();
+        let err = jobs
+            .ensure_bounded_cancellable(std::slice::from_ref(&request), None, Some(&pre_token))
+            .unwrap_err();
+        assert!(matches!(err, Error::Cancelled), "got {err:?}");
+
+        // Hold the key lock from a simulated peer host, then publish and drop to prove
+        // `ensure_bounded_cancellable` hits the published module cleanly once unblocked.
+        let held = cache.hold(&key).unwrap();
+        let staged = cache.stage(&key).unwrap();
+        std::fs::write(staged.join("module.cubin"), b"cubin").unwrap();
+        let record = crate::BuildRecord {
+            source: "triton k.k".to_owned(),
+            constants: serde_json::json!({}),
+            target: "sm_100a".to_owned(),
+            device: "NVIDIA GB200".to_owned(),
+            toolchain: "t-triton".to_owned(),
+        };
+        let published = cache.publish(&key, &staged, &record).unwrap();
+        drop(held);
+
+        let (_live_cancel, live_token) = crate::child::Cancel::new().unwrap();
+        let found = jobs
+            .ensure_bounded_cancellable(&[request], None, Some(&live_token))
+            .unwrap();
+        assert_eq!(found, vec![published]);
     }
 }

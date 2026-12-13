@@ -89,6 +89,7 @@ pub use readiness::{Endpoints, Readiness, ReadyFd, ReadyReader, State};
 pub use runtime::{Instance, RuntimeDirectory};
 pub use versions::Versions;
 
+use std::cell::Cell;
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt as _;
@@ -107,11 +108,35 @@ pub fn fork_join_threads() -> usize {
     std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
 }
 
+thread_local! {
+    /// Whether the current thread is already running inside a [`fork_join`] worker: prevents
+    /// nested calls (for example, parallel cache-key lookups invoking per-tree seal verification)
+    /// from multiplying thread pools (`O(N_outer * N_inner)` threads) and saturating shared
+    /// filesystem RPCs.
+    static IN_FORK_JOIN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Panic-safe RAII guard marking the calling thread as an active [`fork_join`] worker.
+struct ForkJoinGuard(bool);
+
+impl ForkJoinGuard {
+    fn enter() -> Self {
+        Self(IN_FORK_JOIN.replace(true))
+    }
+}
+
+impl Drop for ForkJoinGuard {
+    fn drop(&mut self) {
+        IN_FORK_JOIN.set(self.0);
+    }
+}
+
 /// `work` applied to every item of `items`, on at most [`fork_join_threads`] scoped threads
 /// that each take the next item not yet taken (fork-join), the results in the items' order. A
-/// single item runs on the calling thread. What a caller reads, writes or syncs files with, each
-/// a round trip a network file system serves at its own latency: a sync of a few milliseconds
-/// costs far more than a thread's start, so even two items take a thread each.
+/// single item, or a nested call from inside an outer [`fork_join`] worker, runs on the calling
+/// thread so concurrency never multiplies quadratically. What a caller reads, writes or syncs
+/// files with, each a round trip a network file system serves at its own latency: a sync of a few
+/// milliseconds costs far more than a thread's start, so even two items take a thread each.
 ///
 /// The work is an update's preparation beside serving (reading a package, writing and staging
 /// its copies, instantiating its schedules), never serving itself, so its threads run at the
@@ -119,7 +144,7 @@ pub fn fork_join_threads() -> usize {
 /// preparation's burst of threads delays no step.
 pub fn fork_join<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let threads = fork_join_threads().min(items.len());
-    if threads <= 1 {
+    if threads <= 1 || IN_FORK_JOIN.get() {
         return items.iter().map(work).collect();
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -127,6 +152,7 @@ pub fn fork_join<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -
     std::thread::scope(|scope| {
         for _ in 0..threads {
             scope.spawn(|| {
+                let _nested_guard = ForkJoinGuard::enter();
                 // `None` names the calling thread, whose nice value Linux keeps apart from its
                 // process's other threads; a priority that cannot be lowered leaves it as it is.
                 let _ = rustix::process::setpriority_process(None, 19);
@@ -684,5 +710,33 @@ mod tests {
         drop(guard);
         holder.join().expect("holder joined");
         assert_eq!(*lock(&shared), 11);
+    }
+
+    #[test]
+    fn nested_fork_join_runs_on_outer_worker_thread_without_multiplying_threads() {
+        let outer_items = [0_usize, 1, 2, 3];
+        let inner_items = [10_usize, 20, 30, 40];
+        let nested_results = fork_join(&outer_items, |&outer| {
+            let worker_tid = std::thread::current().id();
+            let inner = fork_join(&inner_items, |&item| {
+                (std::thread::current().id(), outer + item)
+            });
+            for &(inner_tid, _) in &inner {
+                assert_eq!(
+                    inner_tid, worker_tid,
+                    "nested fork_join must run sequentially on the outer worker thread"
+                );
+            }
+            inner.into_iter().map(|(_, sum)| sum).collect::<Vec<_>>()
+        });
+        assert_eq!(
+            nested_results,
+            vec![
+                vec![10, 20, 30, 40],
+                vec![11, 21, 31, 41],
+                vec![12, 22, 32, 42],
+                vec![13, 23, 33, 43],
+            ]
+        );
     }
 }
