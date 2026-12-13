@@ -1591,3 +1591,156 @@ fn hosted_epoch_head_disconnect_quarantines_on_live_sibling_and_follows_dying_pr
         "once the resident host eventually exits, both live and previously-aborted sessions close"
     );
 }
+
+/// Regression: `Request::Segments` (and `Grant`/`Withdraw`) must run asynchronously on the
+/// buffer-pool thread without blocking the server's main loop, so concurrent high-priority
+/// frames (`Request::SetLocalCopy`, `Request::LocalCopyDone`) on the same multiplexed `Head`
+/// still complete immediately while a busy pool turn is in progress, and live-handover
+/// quiescence (`Sessions::prove_empty`) tracks the in-flight query until `Notice::PoolReply`
+/// delivers the response.
+#[test]
+fn segments_rpc_does_not_block_main_loop_while_pool_thread_is_busy() {
+    use std::sync::mpsc;
+
+    use super::ledger::Input;
+    use ::storage::protocol::{ErrorKind, Request, Response, ServerMessage};
+    use ::storage::runtime::Open;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (listener, _lock) = bound(&dir.path().join("storage-async-segments.sock"));
+    let mut server = server_on(listener);
+    let dep = server.store.names.deployment_id("model");
+    let scope = Scope {
+        deployment: "model".into(),
+        group: "model".into(),
+        rank: 0,
+    };
+    let scope_id = server.store.names.scope_id(&scope);
+    let _ = server.take(Input::HeadConnect {
+        head: 1,
+        deployment: dep,
+    });
+    let _ = server.take(Input::Claim {
+        head: 1,
+        claimant: 0,
+        scopes: vec![scope_id],
+        epoch: 1,
+        retire: Vec::new(),
+        secret: 401,
+    });
+    let claim = Claim(401_u128.to_le_bytes());
+    let own_pid = rustix::process::getpid();
+    let pid = own_pid.as_raw_nonzero().get();
+    let pidfd = Arc::new(
+        rustix::process::pidfd_open(own_pid, rustix::process::PidfdFlags::empty()).unwrap(),
+    );
+    let (server_end, client_end) = std::os::unix::net::UnixStream::pair().unwrap();
+    let mut client = super::connections::admit_unix(server_end).unwrap();
+    client.role = Some(Role::Head {
+        deployment: "model".into(),
+        epoch: 1,
+        generation: 1,
+        claim: Some(claim),
+    });
+    client.pid = pid;
+    client.pidfd = Some(Arc::clone(&pidfd));
+    server.connections.clients.insert(2, client);
+    server.connections.peers.insert(2, (pid, pidfd));
+    let mut head_conn = service::Connection::new(client_end).unwrap();
+
+    let _ = server.take(Input::HeadConnect {
+        head: 2,
+        deployment: dep,
+    });
+    let open = Open {
+        oldest: ::storage::runtime::VERSIONS.oldest(),
+        newest: Some(::storage::runtime::VERSIONS.newest()),
+        epoch: 1,
+        trial: false,
+        regions: Vec::new(),
+        classes: Vec::new(),
+        trajectory: 0,
+        groups: Vec::new(),
+        schedulers: Vec::new(),
+    };
+    server
+        .open_session(2, ("model", 1, 1), Some(claim), &open)
+        .expect("session must open cleanly");
+
+    // Deterministically hold the buffer-pool thread mid-turn.
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    server.sessions.send_test_pool_work(move || {
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv();
+    });
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("pool thread must enter test barrier");
+
+    // Queue `Request::Segments` followed by `Request::SetLocalCopy` on the same multiplexed Head.
+    // `Segments` must return `Handling::Held` immediately without waiting for the pool thread,
+    // and `SetLocalCopy` must complete right away on the very same `serve_high_queues()` pass.
+    let client = server.connections.clients.get_mut(&2).unwrap();
+    client.push_request(
+        99,
+        Request::Segments {
+            region: "missing-region".into(),
+            tail: None,
+        },
+        Vec::new(),
+    );
+    client.push_request(100, Request::SetLocalCopy { enabled: true }, Vec::new());
+
+    server.serve_high_queues();
+    server.flush_and_reap();
+    assert!(
+        server
+            .connections
+            .clients
+            .get(&2)
+            .unwrap()
+            .local_copy_enabled,
+        "subsequent high-priority RPC on the same multiplexed Head must not stall behind Segments"
+    );
+    assert!(
+        server.sessions.prove_empty().is_none(),
+        "in-flight async pool RPC must keep Sessions non-quiescent for live handover"
+    );
+    let (first_reply, _) = head_conn.recv_next_with::<ServerMessage>().unwrap();
+    match first_reply {
+        ServerMessage::Response {
+            id: 100,
+            response: Response::LocalCopyNoted,
+        } => {}
+        other => panic!("expected SetLocalCopy response while pool thread is busy, got {other:?}"),
+    }
+
+    // Release the pool thread and verify the deferred `Segments` reply arrives cleanly and
+    // restores `Sessions::prove_empty()`.
+    release_tx.send(()).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while server.sessions.prove_empty().is_none() && std::time::Instant::now() < deadline {
+        server.take_notices();
+        server.flush_and_reap();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(
+        server.sessions.prove_empty().is_some(),
+        "Sessions must return to quiescent once Notice::PoolReply drains"
+    );
+    let (second_reply, _) = head_conn.recv_next_with::<ServerMessage>().unwrap();
+    match second_reply {
+        ServerMessage::Response {
+            id: 99,
+            response:
+                Response::Error {
+                    kind: ErrorKind::Invalid,
+                    ..
+                },
+        } => {}
+        other => {
+            panic!("expected deferred Segments error response for missing-region, got {other:?}")
+        }
+    }
+}

@@ -249,7 +249,7 @@ impl Server {
     /// executing delegated `Event::LocalCopy` transfers on a local engine. Both complete
     /// unconditionally via pool notices or high-priority `Request::LocalCopyDone`, never waiting
     /// on low-priority cleanup/listing RPCs.
-    fn has_active_local_imports(&self) -> bool {
+    pub(super) fn has_active_local_imports(&self) -> bool {
         !self.transfers.in_flight.local_copies.is_empty() || self.sessions.has_active_import_plans()
     }
 
@@ -643,8 +643,13 @@ impl Server {
                 let run = std::iter::once((*segment, *units))
                     .chain(following.iter().copied())
                     .collect();
-                self.sessions
-                    .grant(id, (deployment, epoch), region, (*first, run), holders)
+                self.sessions.grant(
+                    (id, request_id),
+                    (deployment, epoch),
+                    region,
+                    (*first, run),
+                    holders,
+                )
             }
             Request::Withdraw { region, segment } => {
                 // A withdrawal only takes memory out of the session, so its opener makes one
@@ -654,18 +659,21 @@ impl Server {
                     return Err(invalid("a session's memory is stated on its host"));
                 }
                 self.sessions
-                    .withdraw(id, (deployment, epoch), region, *segment)
+                    .withdraw((id, request_id), (deployment, epoch), region, *segment)
             }
             Request::Segments { region, tail } => {
                 if !local {
                     return Err(invalid("a session's memory is stated on its host"));
                 }
                 if let Some(pages) = tail {
-                    return self
-                        .sessions
-                        .cached_blocks(id, (deployment, epoch), pages.clone());
+                    return self.sessions.cached_blocks(
+                        (id, request_id),
+                        (deployment, epoch),
+                        pages.clone(),
+                    );
                 }
-                self.sessions.segments(id, (deployment, epoch), region)
+                self.sessions
+                    .segments((id, request_id), (deployment, epoch), region)
             }
             Request::AttachHost(attach) => {
                 if !local {

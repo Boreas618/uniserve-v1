@@ -168,6 +168,14 @@ pub(in crate::server::sessions) enum Notice {
         elapsed: Duration,
         result: Result<(super::super::imports::Tasks, super::super::imports::Cost), String>,
     },
+    /// The buffer pool's thread finished a non-blocking session RPC (`Request::Segments`,
+    /// `Request::Grant`, `Request::Withdraw`) and returns its wire response for delivery on the
+    /// server's main loop.
+    PoolReply {
+        client: crate::ClientId,
+        request: u64,
+        response: storage::protocol::Response,
+    },
 }
 
 /// A host part as a task names it: the host, as the session's layout names
