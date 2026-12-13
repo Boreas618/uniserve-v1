@@ -1911,6 +1911,7 @@ dependencies = [
  "clap",
  "daemon",
  "engine",
+ "hlse-core",
  "mimalloc",
  "procfs",
  "proto",
