@@ -122,7 +122,9 @@ pub enum ReclaimOutput {
     /// Result of `TakeQueued`: `Some((bytes, start_lift_epoch))` if still active and queued.
     QueuedTaken(Option<(u64, u64)>),
     /// Result of `ClearPending`: monotonic `lift_gen`, regions whose group became fully
-    /// cancelled, whether `active_gpus` is now empty, and waiter IDs to wake immediately.
+    /// cancelled, whether this lift cleared the last active legacy reclaim GPU (false when no
+    /// legacy reclaim was active, so a lift never cancels an unrelated handover release bound),
+    /// and waiter IDs to wake immediately.
     PendingCleared {
         lift_gen: u64,
         cancelled_regions: Vec<u8>,
@@ -628,13 +630,14 @@ impl ReclaimControl {
             final(self).closing == old(self).closing,
             final(self).next_close == old(self).next_close,
     {
+        let had_active = !self.active_gpus.is_empty();
         let lift_gen = self.bump_gpu_gen(gpu);
         let _ = self.bump_lift_epoch(gpu);
         let _ = self.pending_reclaim.remove(&gpu);
         let _ = self.active_gpus.remove(&gpu);
         let _ = self.dispatched_gpus.remove(&gpu);
         let cancelled_regions = self.fully_cancelled_group_regions();
-        let all_clear = self.active_gpus.is_empty();
+        let all_clear = had_active && self.active_gpus.is_empty();
         let wake_waiters = self.collect_and_remove_cancelled_waiters();
         self.emit(ReclaimOutput::PendingCleared {
             lift_gen,
@@ -1561,6 +1564,28 @@ mod tests {
                 interrupted: true,
             }]
         );
+    }
+
+    #[test]
+    fn clear_pending_with_no_active_reclaim_sets_all_clear_false() {
+        let mut ctrl = ReclaimControl::new();
+        let gpu = [7u8; 16];
+        ctrl.take(ReclaimInput::ClearPending { gpu });
+        match drain(&mut ctrl).as_slice() {
+            [
+                ReclaimOutput::PendingCleared {
+                    cancelled_regions,
+                    all_clear,
+                    wake_waiters,
+                    ..
+                },
+            ] => {
+                assert!(cancelled_regions.is_empty());
+                assert!(!all_clear);
+                assert!(wake_waiters.is_empty());
+            }
+            other => panic!("unexpected outputs: {other:?}"),
+        }
     }
 
     #[test]
