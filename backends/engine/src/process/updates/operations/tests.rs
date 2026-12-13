@@ -548,6 +548,7 @@ fn two_pass_reclaim_harvests_empty_sibling_and_bounds_each_pinned_retained_regio
                                 units: KV_UNITS - 1,
                                 reach: KV_UNITS - 1,
                                 requests: 2,
+                                lends: 0,
                             });
                         } else {
                             assert_eq!(region, ro1_num);
@@ -664,6 +665,7 @@ fn two_pass_reclaim_harvests_empty_sibling_and_bounds_each_pinned_retained_regio
                             units: KV_UNITS - 1,
                             reach: KV_UNITS - 1,
                             requests: 2,
+                            lends: 0,
                         });
                     }
                     _ => {}
@@ -1972,6 +1974,7 @@ fn reclaim_defers_without_bounding_writable_peer_when_running_reach_covers_borro
                             units: 6 * SEGMENT_UNITS - 1,
                             reach: 3 * SEGMENT_UNITS - 1,
                             requests: 1,
+                            lends: 0,
                         });
                     }
                     _ => {}

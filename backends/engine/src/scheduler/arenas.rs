@@ -611,6 +611,9 @@ impl Scheduler {
             (lacking > 0).then_some((partner, lacking))
         });
         self.wake_short_imports();
+        if self.serving.shortage_waiting() > 0 {
+            self.take(hlse_core::serving::Input::WakeShortage { group: None });
+        }
         self.submit_roomed_imports();
         self.load_room();
         if let Some((partner, lacking)) = partner_shortage {
@@ -1068,6 +1071,9 @@ impl Scheduler {
         if was_expanding && !self.arenas.is_expanding(arena) {
             self.wake_after_expand_settled(arena);
         }
+        if !still_resizing && self.serving.shortage_waiting() > 0 {
+            self.take(hlse_core::serving::Input::WakeShortage { group: None });
+        }
         if let Some(reply) = pending.reply {
             let _ = reply.send(cur_units);
         }
@@ -1178,6 +1184,9 @@ impl Scheduler {
             self.wake_after_expand_settled(arena);
         } else if bytes > given {
             self.wake_short_imports();
+        }
+        if !still_resizing && self.serving.shortage_waiting() > 0 {
+            self.take(hlse_core::serving::Input::WakeShortage { group: None });
         }
 
         let is_context = self.context_arenas().contains(&arena);
