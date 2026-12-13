@@ -525,7 +525,7 @@ pub(crate) open spec fn blocks_write(s: DeviceStorageSpec, p: ProcId, id: Tensor
     &&& s.tensors.contains_key(id)
     &&& s.tensors[id].access == TensorAccess::Private
     &&& match s.tensors[id].writer {
-        Some(w) => w != p && !(s.procs.contains_key(w) && s.procs[w].shoot == ShootState::Done),
+        Some(w) => w != p && !(s.procs.contains_key(w) && s.procs[w].shoot == RevocationState::Done),
         None => false,
     }
 }
@@ -548,7 +548,7 @@ pub(crate) proof fn lemma_write_victims_member(s: DeviceStorageSpec, p: ProcId, 
         s.tensors.contains_key(id)
         && s.tensors[id].access == TensorAccess::Private
         && match s.tensors[id].writer {
-            Some(w) => w != p && !(s.procs.contains_key(w) && s.procs[w].shoot == ShootState::Done),
+            Some(w) => w != p && !(s.procs.contains_key(w) && s.procs[w].shoot == RevocationState::Done),
             None => false,
         });
     let writer = |id: (TensorKey, LocationId)| match s.tensors[id].writer {
@@ -567,7 +567,7 @@ pub(crate) proof fn lemma_write_victims_member(s: DeviceStorageSpec, p: ProcId, 
 /// of `PromoteVictims(p, ids)` once `ids` holds `id`.
 pub(crate) open spec fn blocks_promote(s: DeviceStorageSpec, p: ProcId, id: TensorId) -> bool {
     match s.tensors[id].writer {
-        Some(w) => w != p && !(s.procs.contains_key(w) && s.procs[w].shoot == ShootState::Done),
+        Some(w) => w != p && !(s.procs.contains_key(w) && s.procs[w].shoot == RevocationState::Done),
         None => false,
     }
 }
@@ -579,7 +579,7 @@ pub(crate) proof fn lemma_promote_victims_member(s: DeviceStorageSpec, p: ProcId
             #[trigger] ids.contains(id) && blocks_promote(s, p, id) && writer_id(s.tensors[id]) == q,
 {
     let blocked = ids.filter(|id: (TensorKey, LocationId)| match s.tensors[id].writer {
-        Some(w) => w != p && !(s.procs.contains_key(w) && s.procs[w].shoot == ShootState::Done),
+        Some(w) => w != p && !(s.procs.contains_key(w) && s.procs[w].shoot == RevocationState::Done),
         None => false,
     });
     let writer = |id: (TensorKey, LocationId)| match s.tensors[id].writer {
@@ -1286,7 +1286,7 @@ impl DeviceStorage {
             let victim = match w {
                 Some(w) if w != p => {
                     let done = match self.find_proc(w) {
-                        Some(idx) => matches!(self.procs[idx].1.shoot, ShootState::Done),
+                        Some(idx) => matches!(self.procs[idx].1.shoot, RevocationState::Done),
                         None => false,
                     };
                     if done { None } else { Some(w) }
@@ -1435,8 +1435,8 @@ impl DeviceStorage {
                     };
                     assert(post.procs =~= Map::new(
                         pre.procs.dom(),
-                        |q: ProcId| if vs.contains(q) && pre.procs[q].shoot == ShootState::None {
-                            SpecProc { shoot: ShootState::Killing, ..pre.procs[q] }
+                        |q: ProcId| if vs.contains(q) && pre.procs[q].shoot == RevocationState::None {
+                            SpecProc { shoot: RevocationState::Killing, ..pre.procs[q] }
                         } else {
                             pre.procs[q]
                         }));
@@ -2034,8 +2034,8 @@ impl DeviceStorage {
                 };
                 assert(post.procs =~= Map::new(
                     pre.procs.dom(),
-                    |q: ProcId| if vs.contains(q) && pre.procs[q].shoot == ShootState::None {
-                        SpecProc { shoot: ShootState::Killing, ..pre.procs[q] }
+                    |q: ProcId| if vs.contains(q) && pre.procs[q].shoot == RevocationState::None {
+                        SpecProc { shoot: RevocationState::Killing, ..pre.procs[q] }
                     } else {
                         pre.procs[q]
                     }));
@@ -2107,7 +2107,7 @@ impl DeviceStorage {
             let victim = match w {
                 Some(w) if w != p => {
                     let done = match self.find_proc(w) {
-                        Some(idx) => matches!(self.procs[idx].1.shoot, ShootState::Done),
+                        Some(idx) => matches!(self.procs[idx].1.shoot, RevocationState::Done),
                         None => false,
                     };
                     if done { None } else { Some(w) }

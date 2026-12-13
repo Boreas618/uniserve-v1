@@ -820,7 +820,7 @@ impl DeviceStorage {
                 assert(s.procs.contains_key(p));
                 assert(s.procs[p] == self.procs@[i as int].1.spec_view());
             }
-            let victim = !matches!(shoot, ShootState::Done) && dep == d && (connected || (
+            let victim = !matches!(shoot, RevocationState::Done) && dep == d && (connected || (
                 (pclaim != claim || claim == 0) && self.refers_any(p)));
             proof {
                 assert(victim == s.claim_victims(d).contains(p));
@@ -856,7 +856,7 @@ impl DeviceStorage {
         ensures
             res <==> exists|i: int| 0 <= i < victims@.len()
                 && #[trigger] self.spec_view().procs.contains_key(victims@[i])
-                && self.spec_view().procs[victims@[i]].shoot == ShootState::Failed,
+                && self.spec_view().procs[victims@[i]].shoot == RevocationState::Failed,
     {
         let mut i: usize = 0;
         while i < victims.len()
@@ -864,12 +864,12 @@ impl DeviceStorage {
                 self.wf_struct(),
                 0 <= i <= victims@.len(),
                 forall|j: int| 0 <= j < i ==> !(#[trigger] self.spec_view().procs.contains_key(victims@[j])
-                    && self.spec_view().procs[victims@[j]].shoot == ShootState::Failed),
+                    && self.spec_view().procs[victims@[j]].shoot == RevocationState::Failed),
             decreases victims@.len() - i,
         {
             match self.find_proc(victims[i]) {
                 Some(idx) => {
-                    if matches!(self.procs[idx].1.shoot, ShootState::Failed) {
+                    if matches!(self.procs[idx].1.shoot, RevocationState::Failed) {
                         return true;
                     }
                 }
@@ -891,8 +891,8 @@ impl DeviceStorage {
             final(self).spec_view() == (DeviceStorageSpec {
                 procs: Map::new(
                     old(self).spec_view().procs.dom(),
-                    |q: ProcId| if victims@.to_set().contains(q) && old(self).spec_view().procs[q].shoot == ShootState::None {
-                        SpecProc { shoot: ShootState::Killing, ..old(self).spec_view().procs[q] }
+                    |q: ProcId| if victims@.to_set().contains(q) && old(self).spec_view().procs[q].shoot == RevocationState::None {
+                        SpecProc { shoot: RevocationState::Killing, ..old(self).spec_view().procs[q] }
                     } else {
                         old(self).spec_view().procs[q]
                     },
@@ -906,8 +906,8 @@ impl DeviceStorage {
         let ghost q0 = old(self).queued();
         let ghost target = Map::new(
             pre.procs.dom(),
-            |q: ProcId| if victims@.to_set().contains(q) && pre.procs[q].shoot == ShootState::None {
-                SpecProc { shoot: ShootState::Killing, ..pre.procs[q] }
+            |q: ProcId| if victims@.to_set().contains(q) && pre.procs[q].shoot == RevocationState::None {
+                SpecProc { shoot: RevocationState::Killing, ..pre.procs[q] }
             } else {
                 pre.procs[q]
             },
@@ -922,8 +922,8 @@ impl DeviceStorage {
                 self.spec_view() == (DeviceStorageSpec { procs: self.spec_view().procs, ..pre }),
                 self.spec_view().procs.dom() == pre.procs.dom(),
                 forall|q: ProcId| #[trigger] self.spec_view().procs.contains_key(q) ==>
-                    self.spec_view().procs[q] == (if (exists|j: int| 0 <= j < i && victims@[j] == q) && pre.procs[q].shoot == ShootState::None {
-                        SpecProc { shoot: ShootState::Killing, ..pre.procs[q] }
+                    self.spec_view().procs[q] == (if (exists|j: int| 0 <= j < i && victims@[j] == q) && pre.procs[q].shoot == RevocationState::None {
+                        SpecProc { shoot: RevocationState::Killing, ..pre.procs[q] }
                     } else {
                         pre.procs[q]
                     }),
@@ -931,11 +931,11 @@ impl DeviceStorage {
                 forall|a: int| 0 <= a < appended(q0, self.queued()).len() ==> {
                     let o = #[trigger] appended(q0, self.queued())[a];
                     exists|j: int| 0 <= j < i && o == Output::Kill(Kill { proc_id: victims@[j] })
-                        && pre.procs.contains_key(victims@[j]) && pre.procs[victims@[j]].shoot == ShootState::None
+                        && pre.procs.contains_key(victims@[j]) && pre.procs[victims@[j]].shoot == RevocationState::None
                 },
                 forall|a: int, b: int| 0 <= a < b < appended(q0, self.queued()).len() ==>
                     #[trigger] appended(q0, self.queued())[a] != #[trigger] appended(q0, self.queued())[b],
-                forall|j: int| 0 <= j < i && pre.procs.contains_key(victims@[j]) && pre.procs[#[trigger] victims@[j]].shoot == ShootState::None
+                forall|j: int| 0 <= j < i && pre.procs.contains_key(victims@[j]) && pre.procs[#[trigger] victims@[j]].shoot == RevocationState::None
                     ==> appended(q0, self.queued()).contains(Output::Kill(Kill { proc_id: victims@[j] })),
             decreases victims@.len() - i,
         {
@@ -944,8 +944,8 @@ impl DeviceStorage {
             let ghost procs_before = self.procs@;
             match self.find_proc(v) {
                 Some(idx) => {
-                    if matches!(self.procs[idx].1.shoot, ShootState::None) {
-                        self.procs[idx].1.shoot = ShootState::Killing;
+                    if matches!(self.procs[idx].1.shoot, RevocationState::None) {
+                        self.procs[idx].1.shoot = RevocationState::Killing;
                         self.outputs.push_back(Output::Kill(Kill { proc_id: v }));
                         proof {
                             lemma_kv_field_update(procs_before, self.procs@, idx as int);
@@ -959,8 +959,8 @@ impl DeviceStorage {
                 lemma_kv_dom_finite(self.procs@);
                 let out = appended(q0, self.queued());
                 assert forall|q: ProcId| #[trigger] self.spec_view().procs.contains_key(q) implies
-                    self.spec_view().procs[q] == (if (exists|j: int| 0 <= j < i + 1 && victims@[j] == q) && pre.procs[q].shoot == ShootState::None {
-                        SpecProc { shoot: ShootState::Killing, ..pre.procs[q] }
+                    self.spec_view().procs[q] == (if (exists|j: int| 0 <= j < i + 1 && victims@[j] == q) && pre.procs[q].shoot == RevocationState::None {
+                        SpecProc { shoot: RevocationState::Killing, ..pre.procs[q] }
                     } else {
                         pre.procs[q]
                     }) by {
@@ -975,14 +975,14 @@ impl DeviceStorage {
                 assert forall|a: int| 0 <= a < out.len() implies {
                     let o = #[trigger] out[a];
                     exists|j: int| 0 <= j < i + 1 && o == Output::Kill(Kill { proc_id: victims@[j] })
-                        && pre.procs.contains_key(victims@[j]) && pre.procs[victims@[j]].shoot == ShootState::None
+                        && pre.procs.contains_key(victims@[j]) && pre.procs[victims@[j]].shoot == RevocationState::None
                 } by {
                     if a < appended(q0, before).len() {
                         assert(out[a] == appended(q0, before)[a]);
                     } else {
                         assert(out[a] == Output::Kill(Kill { proc_id: v }));
                         assert(victims@[i as int] == v);
-                        assert(pre.procs[v].shoot == ShootState::None) by {
+                        assert(pre.procs[v].shoot == RevocationState::None) by {
                             if !(exists|j: int| 0 <= j < i && victims@[j] == v) {
                             } else {
                                 let j = choose|j: int| 0 <= j < i && victims@[j] == v;
@@ -995,7 +995,7 @@ impl DeviceStorage {
                     if b >= appended(q0, before).len() {
                         if a < appended(q0, before).len() {
                             let j = choose|j: int| 0 <= j < i && appended(q0, before)[a] == Output::Kill(Kill { proc_id: victims@[j] })
-                                && pre.procs.contains_key(victims@[j]) && pre.procs[victims@[j]].shoot == ShootState::None;
+                                && pre.procs.contains_key(victims@[j]) && pre.procs[victims@[j]].shoot == RevocationState::None;
                             assert(out[a] == appended(q0, before)[a]);
                             assert(victims@[j] != victims@[i as int]);
                         }
@@ -1004,7 +1004,7 @@ impl DeviceStorage {
                         assert(out[b] == appended(q0, before)[b]);
                     }
                 };
-                assert forall|j: int| 0 <= j < i + 1 && pre.procs.contains_key(victims@[j]) && pre.procs[#[trigger] victims@[j]].shoot == ShootState::None
+                assert forall|j: int| 0 <= j < i + 1 && pre.procs.contains_key(victims@[j]) && pre.procs[#[trigger] victims@[j]].shoot == RevocationState::None
                     implies out.contains(Output::Kill(Kill { proc_id: victims@[j] })) by {
                     if j < i {
                         let a = choose|a: int| 0 <= a < appended(q0, before).len() && appended(q0, before)[a] == Output::Kill(Kill { proc_id: victims@[j] });
@@ -1028,13 +1028,13 @@ impl DeviceStorage {
                 exists|a: int| 0 <= a < out.len() && #[trigger] out[a] == Output::Kill(Kill { proc_id: p }) by {
                 assert(victims@.to_set().contains(p));
                 let j = choose|j: int| 0 <= j < victims@.len() && victims@[j] == p;
-                assert(pre.procs.contains_key(victims@[j]) && pre.procs[victims@[j]].shoot == ShootState::None);
+                assert(pre.procs.contains_key(victims@[j]) && pre.procs[victims@[j]].shoot == RevocationState::None);
                 assert(prev.contains(Output::Kill(Kill { proc_id: victims@[j] })));
                 let a = choose|a: int| 0 <= a < prev.len() && prev[a] == Output::Kill(Kill { proc_id: victims@[j] });
                 assert(out[a] == prev[a]);
             };
             assert forall|a: int| 0 <= a < out.len() implies match #[trigger] out[a] {
-                Output::Kill(k) => newly_killing(pre, post, k.proc_id) && pre.procs[k.proc_id].shoot == ShootState::None,
+                Output::Kill(k) => newly_killing(pre, post, k.proc_id) && pre.procs[k.proc_id].shoot == RevocationState::None,
                 Output::Wait => true,
                 _ => false,
             } by {
@@ -1372,7 +1372,7 @@ impl DeviceStorage {
             victims@.to_set() =~= old(self).spec_view().claim_victims(d),
             forall|p: ProcId| #[trigger] victims@.to_set().contains(p) ==>
                 old(self).spec_view().procs.contains_key(p)
-                && old(self).spec_view().procs[p].shoot != ShootState::Failed,
+                && old(self).spec_view().procs[p].shoot != RevocationState::Failed,
         ensures
             stepped(*old(self), *final(self), input),
     {

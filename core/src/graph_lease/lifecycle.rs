@@ -18,7 +18,7 @@
 use vstd::prelude::*;
 
 use crate::collections::{DenseMap, FifoQueue};
-use crate::graph_lease::capture::{BucketId, GenId};
+use crate::graph_lease::capture::{BucketId, Generation};
 use crate::machine::Machine;
 
 verus! {
@@ -118,16 +118,16 @@ pub enum InstallOutcome {
 pub struct CommitPlan {
     /// `(bucket, generation)` entries removed from the active table (both superseded and
     /// unexamined cold buckets of older generations).
-    pub evict: Vec<(BucketId, GenId)>,
+    pub evict: Vec<(BucketId, Generation)>,
 }
 
 /// Linear rollback plan returned by [`GraphLifecycle::rollback`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RollbackPlan {
     /// The generation serving after rollback (`kept` when rolling back from `Trial`).
-    pub restored_serving: GenId,
+    pub restored_serving: Generation,
     /// `(bucket, generation)` entries of the rolled-back generation removed from the active table.
-    pub evict: Vec<(BucketId, GenId)>,
+    pub evict: Vec<(BucketId, Generation)>,
 }
 
 /// Error returned when a [`GraphLifecycle`] transition violates a contract precondition.
@@ -162,17 +162,17 @@ pub enum LifecycleInput {
     GiveBackRange { range: RangeId },
     ReleaseRange { range: RangeId },
     RemapRange { range: RangeId },
-    Prepare { next: GenId, buckets: Vec<BucketId> },
-    PrepareShape { next: GenId },
+    Prepare { next: Generation, buckets: Vec<BucketId> },
+    PrepareShape { next: Generation },
     InstallBackground {
         bucket: BucketId,
-        generation: GenId,
+        generation: Generation,
         has_graph: bool,
         ranges: Vec<RangeId>,
     },
     InstallOnDemand {
         bucket: BucketId,
-        generation: GenId,
+        generation: Generation,
         ranges: Vec<RangeId>,
     },
     RetargetGraph {
@@ -180,16 +180,16 @@ pub enum LifecycleInput {
     },
     Retarget {
         bucket: BucketId,
-        next: GenId,
+        next: Generation,
     },
     SwitchBuckets {
-        generation: GenId,
+        generation: Generation,
         buckets: Vec<BucketId>,
     },
-    Switch { generation: GenId },
-    Commit { generation: GenId },
-    Rollback { generation: GenId },
-    Launch { bucket: BucketId, stamp: Option<GenId> },
+    Switch { generation: Generation },
+    Commit { generation: Generation },
+    Rollback { generation: Generation },
+    Launch { bucket: BucketId, stamp: Option<Generation> },
     LaunchGraph { graph: GraphId },
     DropGraph { graph: GraphId },
     PassStream,
@@ -213,17 +213,17 @@ pub enum LifecycleOutput {
 #[derive(Debug, PartialEq, Eq)]
 pub struct GraphLifecycle {
     /// Currently serving generation.
-    pub(crate) serving: GenId,
+    pub(crate) serving: Generation,
     /// Current update phase.
     pub(crate) phase: Phase,
     /// Generation being prepared (`Some` iff `phase == Phase::Preparing`).
-    pub(crate) next_gen: Option<GenId>,
+    pub(crate) next_gen: Option<Generation>,
     /// Generation replaced when entering trial (`Some` iff `phase == Phase::Trial`).
-    pub(crate) kept_gen: Option<GenId>,
+    pub(crate) kept_gen: Option<Generation>,
     /// Per-bucket update role table (empty in `Steady`; never contains `Switched` in `Trial`).
     pub(crate) roles: DenseMap<BucketId, BucketRole>,
     /// Active installed graphs: `(bucket, generation) -> GraphId`.
-    pub(crate) active: DenseMap<(BucketId, GenId), GraphId>,
+    pub(crate) active: DenseMap<(BucketId, Generation), GraphId>,
     /// Monotonic counter allocating unique [`GraphId`] values.
     pub(crate) next_graph_id: GraphId,
     /// Direct address ranges tracked for graph leases.
@@ -253,7 +253,7 @@ impl GraphLifecycle {
     }
 
     /// Spec helper: generation `bucket` computes at under optional batch `stamp`.
-    pub closed spec fn spec_computes_at(&self, bucket: BucketId, stamp: Option<GenId>) -> GenId {
+    pub closed spec fn spec_computes_at(&self, bucket: BucketId, stamp: Option<Generation>) -> Generation {
         let base = match self.phase {
             Phase::Preparing => {
                 match self.next_gen {
@@ -371,14 +371,14 @@ impl GraphLifecycle {
     /// Spec inductive invariant for active graph table and generation phase sets.
     pub open(in crate::graph_lease) spec fn spec_update_inv(&self) -> bool {
         // Every active `(bucket, gen)` maps to a `Live` graph ID, injectively.
-        &&& forall|b: BucketId, g: GenId|
+        &&& forall|b: BucketId, g: Generation|
             #![trigger self.active.dom_spec().contains((b, g))]
             self.active.dom_spec().contains((b, g)) ==> {
                 let gid = self.active.map_view()[(b, g)];
                 &&& self.graphs.dom_spec().contains(gid)
                 &&& self.graphs.map_view()[gid].state == GraphState::Live
             }
-        &&& forall|k1: (BucketId, GenId), k2: (BucketId, GenId)|
+        &&& forall|k1: (BucketId, Generation), k2: (BucketId, Generation)|
             #![trigger self.active.dom_spec().contains(k1), self.active.dom_spec().contains(k2)]
             self.active.dom_spec().contains(k1)
                 && self.active.dom_spec().contains(k2)
@@ -483,7 +483,7 @@ impl GraphLifecycle {
     {}
 
     /// Spec predicate: initial steady state for [`Self::new`].
-    pub open(in crate::graph_lease) spec fn spec_is_initial(&self, serving: GenId) -> bool {
+    pub open(in crate::graph_lease) spec fn spec_is_initial(&self, serving: Generation) -> bool {
         &&& self.serving == serving
         &&& self.phase == Phase::Steady
         &&& self.ranges.dom_spec() =~= Set::empty()
@@ -494,7 +494,7 @@ impl GraphLifecycle {
     }
 
     /// Creates a steady [`GraphLifecycle`] starting at serving generation `serving`.
-    pub fn new(serving: GenId) -> (res: Self)
+    pub fn new(serving: Generation) -> (res: Self)
         ensures
             res.inv(),
             res.spec_is_initial(serving),
@@ -519,7 +519,7 @@ impl GraphLifecycle {
     // ---- Range lifecycle (GraphLease.tla: Map / GiveBack / Release / Remap) ----
 
     /// Currently serving generation.
-    pub fn serving(&self) -> GenId {
+    pub fn serving(&self) -> Generation {
         self.serving
     }
 
@@ -529,12 +529,12 @@ impl GraphLifecycle {
     }
 
     /// Generation currently being prepared (`Some` iff `phase == Phase::Preparing`).
-    pub fn next_gen(&self) -> Option<GenId> {
+    pub fn next_gen(&self) -> Option<Generation> {
         self.next_gen
     }
 
     /// Generation replaced when entering trial (`Some` iff `phase == Phase::Trial`).
-    pub fn kept_gen(&self) -> Option<GenId> {
+    pub fn kept_gen(&self) -> Option<Generation> {
         self.kept_gen
     }
 
@@ -544,7 +544,7 @@ impl GraphLifecycle {
     }
 
     /// Read-only view of active installed graphs: `(bucket, generation) -> GraphId`.
-    pub fn active(&self) -> &DenseMap<(BucketId, GenId), GraphId> {
+    pub fn active(&self) -> &DenseMap<(BucketId, Generation), GraphId> {
         &self.active
     }
 
@@ -826,7 +826,7 @@ impl GraphLifecycle {
                     &&& !old(self).graphs.dom_spec().contains(gid)
                     &&& final(self).graphs.dom_spec().contains(gid)
                     &&& final(self).graphs.map_view()[gid].state == GraphState::Live
-                    &&& forall|k: (BucketId, GenId)|
+                    &&& forall|k: (BucketId, Generation)|
                         final(self).active.dom_spec().contains(k)
                             ==> final(self).active.map_view()[k] != gid
                 }
@@ -841,7 +841,7 @@ impl GraphLifecycle {
         }
         let gid = self.next_graph_id;
         proof {
-            assert forall|k: (BucketId, GenId)|
+            assert forall|k: (BucketId, Generation)|
                 self.active.dom_spec().contains(k) implies self.active.map_view()[k] != gid by {
                 let (b, g) = k;
                 assert(self.active.dom_spec().contains((b, g)));
@@ -901,7 +901,7 @@ impl GraphLifecycle {
     fn drop_graph_inner(&mut self, gid: GraphId) -> (res: Result<(), LifecycleError>)
         requires
             old(self).inv(),
-            forall|k: (BucketId, GenId)|
+            forall|k: (BucketId, Generation)|
                 old(self).active.dom_spec().contains(k) ==> old(self).active.map_view()[k] != gid,
         ensures
             final(self).inv(),
@@ -984,7 +984,7 @@ impl GraphLifecycle {
             final(self).ranges == old(self).ranges,
             final(self).outputs == old(self).outputs,
     {
-        let mut rem: Vec<(BucketId, GenId)> = Vec::new();
+        let mut rem: Vec<(BucketId, Generation)> = Vec::new();
         let n = self.active.len();
         let mut i: usize = 0;
         while i < n
@@ -1021,7 +1021,7 @@ impl GraphLifecycle {
                 self.inv(),
                 0 <= ri <= rem@.len(),
                 forall|j: int| 0 <= j < ri ==> !self.active.dom_spec().contains(#[trigger] rem@[j]),
-                forall|k: (BucketId, GenId)|
+                forall|k: (BucketId, Generation)|
                     self.active.dom_spec().contains(k) ==> (
                         old(self).active.dom_spec().contains(k)
                             && self.active.map_view()[k] == old(self).active.map_view()[k]
@@ -1037,7 +1037,7 @@ impl GraphLifecycle {
             ri = ri + 1;
         }
         proof {
-            assert forall|k: (BucketId, GenId)|
+            assert forall|k: (BucketId, Generation)|
                 self.active.dom_spec().contains(k) implies self.active.map_view()[k] != gid by {
                 if self.active.map_view()[k] == gid {
                     let idx = choose|j: int|
@@ -1315,7 +1315,7 @@ impl GraphLifecycle {
             };
             // Because `gid` is `Dropped` and `observed`, neither `active` nor `stream_queue`
             // can reference `gid`, so removing it from `graphs` preserves all invariants.
-            assert forall|b: BucketId, g: GenId|
+            assert forall|b: BucketId, g: Generation|
                 self.active.dom_spec().contains((b, g))
                 implies self.active.map_view()[(b, g)] != gid by {
                 let ag = self.active.map_view()[(b, g)];
@@ -1344,7 +1344,7 @@ impl GraphLifecycle {
     // ---- Dual-generation bucket selection & hot-first / lazy-cold transitions ----
 
     /// Generation a step of `bucket` stamped with optional kernel generation `stamp` computes at.
-    pub fn computes_at(&self, bucket: BucketId, stamp: Option<GenId>) -> (res: GenId)
+    pub fn computes_at(&self, bucket: BucketId, stamp: Option<Generation>) -> (res: Generation)
         requires
             self.inv(),
         ensures
@@ -1381,29 +1381,29 @@ impl GraphLifecycle {
     pub open(in crate::graph_lease) spec fn spec_served_gen_ok(
         &self,
         bucket: BucketId,
-        top: GenId,
-        res: Option<GenId>,
+        top: Generation,
+        res: Option<Generation>,
     ) -> bool {
         match res {
             Some(g) => {
                 &&& g <= top
                 &&& self.active.dom_spec().contains((bucket, g))
-                &&& forall|g2: GenId|
+                &&& forall|g2: Generation|
                     self.active.dom_spec().contains((bucket, g2)) && g2 <= top ==> g2 <= g
             }
-            None => forall|g2: GenId|
+            None => forall|g2: Generation|
                 !(self.active.dom_spec().contains((bucket, g2)) && g2 <= top),
         }
     }
 
     /// Newest active generation at or below `top` holding a graph for `bucket`.
-    pub fn served_gen(&self, bucket: BucketId, top: GenId) -> (res: Option<GenId>)
+    pub fn served_gen(&self, bucket: BucketId, top: Generation) -> (res: Option<Generation>)
         requires
             self.inv(),
         ensures
             self.spec_served_gen_ok(bucket, top, res),
     {
-        let mut best: Option<GenId> = None;
+        let mut best: Option<Generation> = None;
         let n = self.active.len();
         let mut i: usize = 0;
         while i < n
@@ -1445,7 +1445,7 @@ impl GraphLifecycle {
         proof {
             match best {
                 Some(g) => {
-                    assert forall|g2: GenId|
+                    assert forall|g2: Generation|
                         self.active.dom_spec().contains((bucket, g2)) && g2 <= top implies g2 <= g by {
                         let idx = choose|j: int|
                             0 <= j < self.active.keys_spec().len()
@@ -1454,7 +1454,7 @@ impl GraphLifecycle {
                     };
                 }
                 None => {
-                    assert forall|g2: GenId|
+                    assert forall|g2: Generation|
                         !(self.active.dom_spec().contains((bucket, g2)) && g2 <= top) by {
                         if self.active.dom_spec().contains((bucket, g2)) && g2 <= top {
                             let idx = choose|j: int|
@@ -1474,8 +1474,8 @@ impl GraphLifecycle {
     pub open(in crate::graph_lease) spec fn spec_chosen_ok(
         &self,
         bucket: BucketId,
-        stamp: Option<GenId>,
-        res: Option<GenId>,
+        stamp: Option<Generation>,
+        res: Option<Generation>,
     ) -> bool {
         &&& match res {
             Some(g) => g <= self.spec_computes_at(bucket, stamp)
@@ -1496,7 +1496,7 @@ impl GraphLifecycle {
     /// Proves `UnexaminedNeverServedAsTrial`: during `Trial`, when `computes_at == serving` and
     /// `bucket` is in `unexamined`, only a graph freshly captured for `serving` is eligible — the
     /// unexamined `kept` graph is never served as if it belonged to `serving`.
-    pub fn chosen(&self, bucket: BucketId, stamp: Option<GenId>) -> (res: Option<GenId>)
+    pub fn chosen(&self, bucket: BucketId, stamp: Option<Generation>) -> (res: Option<Generation>)
         requires
             self.inv(),
         ensures
@@ -1520,7 +1520,7 @@ impl GraphLifecycle {
 
     /// Returns the generation that must be captured on demand before `bucket` can replay under
     /// `stamp`, or `None` when a valid graph is already installed.
-    pub fn needs_capture(&self, bucket: BucketId, stamp: Option<GenId>) -> (res: Option<GenId>)
+    pub fn needs_capture(&self, bucket: BucketId, stamp: Option<Generation>) -> (res: Option<Generation>)
         requires
             self.inv(),
         ensures
@@ -1540,7 +1540,7 @@ impl GraphLifecycle {
     pub(crate) fn launch_bucket(
         &mut self,
         bucket: BucketId,
-        stamp: Option<GenId>,
+        stamp: Option<Generation>,
     ) -> (res: Result<GraphId, LifecycleError>)
         requires
             old(self).inv(),
@@ -1560,7 +1560,7 @@ impl GraphLifecycle {
     }
 
     /// Begins preparing generation `next` over `buckets`.
-    pub(crate) fn prepare(&mut self, next: GenId, buckets: &[BucketId]) -> (res: Result<(), LifecycleError>)
+    pub(crate) fn prepare(&mut self, next: Generation, buckets: &[BucketId]) -> (res: Result<(), LifecycleError>)
         requires
             old(self).inv(),
         ensures
@@ -1602,7 +1602,7 @@ impl GraphLifecycle {
 
     /// Begins preparing a shape-replacing generation `next` with zero examined buckets on these
     /// graphs.
-    pub(crate) fn prepare_shape(&mut self, next: GenId) -> (res: Result<(), LifecycleError>)
+    pub(crate) fn prepare_shape(&mut self, next: Generation) -> (res: Result<(), LifecycleError>)
         requires
             old(self).inv(),
         ensures
@@ -1624,7 +1624,7 @@ impl GraphLifecycle {
     pub(crate) fn install_background(
         &mut self,
         bucket: BucketId,
-        number: GenId,
+        number: Generation,
         has_graph: bool,
         ranges: &[RangeId],
     ) -> (res: Result<InstallOutcome, LifecycleError>)
@@ -1694,7 +1694,7 @@ impl GraphLifecycle {
     pub(crate) fn install_on_demand(
         &mut self,
         bucket: BucketId,
-        number: GenId,
+        number: Generation,
         ranges: &[RangeId],
     ) -> (res: Result<InstallOutcome, LifecycleError>)
         requires
@@ -1761,7 +1761,7 @@ impl GraphLifecycle {
                     &&& !old(self).graphs.dom_spec().contains(dst_gid)
                     &&& final(self).graphs.dom_spec().contains(dst_gid)
                     &&& final(self).graphs.map_view()[dst_gid].state == GraphState::Live
-                    &&& forall|k: (BucketId, GenId)|
+                    &&& forall|k: (BucketId, Generation)|
                         final(self).active.dom_spec().contains(k)
                             ==> final(self).active.map_view()[k] != dst_gid
                     &&& forall|r: RangeId|
@@ -1854,7 +1854,7 @@ impl GraphLifecycle {
 
         let dst_gid = self.next_graph_id;
         proof {
-            assert forall|k: (BucketId, GenId)|
+            assert forall|k: (BucketId, Generation)|
                 self.active.dom_spec().contains(k) implies self.active.map_view()[k] != dst_gid by {
                 let (b, g) = k;
                 assert(self.active.dom_spec().contains((b, g)));
@@ -1887,7 +1887,7 @@ impl GraphLifecycle {
                 !old(self).graphs.dom_spec().contains(dst_gid),
                 self.graphs.dom_spec().contains(dst_gid),
                 self.graphs.map_view()[dst_gid].state == GraphState::Live,
-                forall|k: (BucketId, GenId)|
+                forall|k: (BucketId, Generation)|
                     self.active.dom_spec().contains(k) ==> self.active.map_view()[k] != dst_gid,
                 0 <= j <= inherited@.len(),
                 forall|m: int|
@@ -1931,7 +1931,7 @@ impl GraphLifecycle {
 
     /// Creates an in-place retargeted graph for `(bucket, next)` inheriting every addressed range
     /// and live range lease of `bucket`'s currently served graph (`RetargetLeaseInherited`).
-    pub(crate) fn retarget(&mut self, bucket: BucketId, next: GenId) -> (res: Result<GraphId, LifecycleError>)
+    pub(crate) fn retarget(&mut self, bucket: BucketId, next: Generation) -> (res: Result<GraphId, LifecycleError>)
         requires
             old(self).inv(),
         ensures
@@ -1976,7 +1976,7 @@ impl GraphLifecycle {
     /// releases them from `Held` (during `Trial`). Refuses if any target bucket is still `Pending`.
     pub(crate) fn switch_buckets(
         &mut self,
-        number: GenId,
+        number: Generation,
         buckets: &[BucketId],
     ) -> (res: Result<(), LifecycleError>)
         requires
@@ -2070,7 +2070,7 @@ impl GraphLifecycle {
 
     /// Switches to the prepared generation `number` whole, entering `Trial` while retaining
     /// `kept` and all `kept` graphs (`ReleaseAtSwitch` protection: no `kept` graph is dropped).
-    pub(crate) fn switch(&mut self, number: GenId) -> (res: Result<(), LifecycleError>)
+    pub(crate) fn switch(&mut self, number: Generation) -> (res: Result<(), LifecycleError>)
         requires
             old(self).inv(),
         ensures
@@ -2241,7 +2241,7 @@ impl GraphLifecycle {
     /// - `UnexaminedEvictedOnCommit`: evicts every `(bucket, g)` where `bucket` has role
     ///   `Unexamined` and `g != number`, as well as every graph superseded by a newer generation
     ///   for the same bucket.
-    pub(crate) fn commit(&mut self, number: GenId) -> (res: Result<CommitPlan, LifecycleError>)
+    pub(crate) fn commit(&mut self, number: Generation) -> (res: Result<CommitPlan, LifecycleError>)
         requires
             old(self).inv(),
         ensures
@@ -2254,7 +2254,7 @@ impl GraphLifecycle {
                     && !old(self).spec_has_pending()
                     && final(self).phase == Phase::Steady
                     && final(self).serving == number
-                    && forall|b: BucketId, g: GenId|
+                    && forall|b: BucketId, g: Generation|
                         old(self).spec_role_is(b, BucketRole::Unexamined) && g != number
                             ==> !final(self).active.dom_spec().contains((b, g))
             ),
@@ -2269,7 +2269,7 @@ impl GraphLifecycle {
 
         // Precompute the highest active generation per bucket in O(|active|) so supersession
         // checks avoid an O(|active|^2) nested scan.
-        let mut max_gen: DenseMap<BucketId, GenId> = DenseMap::new();
+        let mut max_gen: DenseMap<BucketId, Generation> = DenseMap::new();
         let n = self.active.len();
         let mut mi: usize = 0;
         while mi < n
@@ -2292,7 +2292,7 @@ impl GraphLifecycle {
         }
 
         // Collect all keys to evict: superseded older graphs AND unexamined older-gen graphs.
-        let mut evict: Vec<(BucketId, GenId)> = Vec::new();
+        let mut evict: Vec<(BucketId, Generation)> = Vec::new();
         let mut i: usize = 0;
         while i < n
             invariant
@@ -2352,7 +2352,7 @@ impl GraphLifecycle {
                 0 <= ei <= evict@.len(),
                 forall|j: int|
                     0 <= j < ei ==> !self.active.dom_spec().contains(evict@[j]),
-                forall|k: (BucketId, GenId)|
+                forall|k: (BucketId, Generation)|
                     self.active.dom_spec().contains(k) ==> old(self).active.dom_spec().contains(k),
                 forall|j: int|
                     0 <= j < old(self).active.keys_spec().len() ==> {
@@ -2365,7 +2365,7 @@ impl GraphLifecycle {
             let k = evict[ei];
             if let Some(gid) = self.active.remove(&k) {
                 proof {
-                    assert forall|other: (BucketId, GenId)|
+                    assert forall|other: (BucketId, Generation)|
                         self.active.dom_spec().contains(other)
                         implies self.active.map_view()[other] != gid by {
                         assert(other != k);
@@ -2377,7 +2377,7 @@ impl GraphLifecycle {
         }
 
         proof {
-            assert forall|b: BucketId, g: GenId|
+            assert forall|b: BucketId, g: Generation|
                 old(self).spec_role_is(b, BucketRole::Unexamined) && g != number
                 implies !self.active.dom_spec().contains((b, g)) by {
                 if self.active.dom_spec().contains((b, g)) {
@@ -2404,7 +2404,7 @@ impl GraphLifecycle {
     ///
     /// Proves `UnexaminedPreservedOnRollback`: every graph of `kept` (including cold buckets
     /// captured on-demand into `unexamined`) remains intact and `Live` in `active`.
-    pub(crate) fn rollback(&mut self, number: GenId) -> (res: Result<RollbackPlan, LifecycleError>)
+    pub(crate) fn rollback(&mut self, number: Generation) -> (res: Result<RollbackPlan, LifecycleError>)
         requires
             old(self).inv(),
         ensures
@@ -2414,7 +2414,7 @@ impl GraphLifecycle {
             res.is_ok() ==> (
                 final(self).phase == Phase::Steady
                     && (forall|b: BucketId| !final(self).active.dom_spec().contains((b, number)))
-                    && (forall|b: BucketId, g: GenId|
+                    && (forall|b: BucketId, g: Generation|
                         #[trigger] old(self).active.dom_spec().contains((b, g)) && g != number
                             ==> final(self).active.dom_spec().contains((b, g)))
             ),
@@ -2438,7 +2438,7 @@ impl GraphLifecycle {
             Phase::Steady => return Err(LifecycleError::NotInFlight),
         };
 
-        let mut evict: Vec<(BucketId, GenId)> = Vec::new();
+        let mut evict: Vec<(BucketId, Generation)> = Vec::new();
         let n = self.active.len();
         let mut i: usize = 0;
         while i < n
@@ -2480,10 +2480,10 @@ impl GraphLifecycle {
                 0 <= ei <= evict@.len(),
                 forall|j: int| 0 <= j < evict@.len() ==> evict@[j].1 == number,
                 forall|j: int| 0 <= j < ei ==> !self.active.dom_spec().contains(evict@[j]),
-                forall|b: BucketId, g: GenId|
+                forall|b: BucketId, g: Generation|
                     old(self).active.dom_spec().contains((b, g)) && g != number
                         ==> self.active.dom_spec().contains((b, g)),
-                forall|k: (BucketId, GenId)|
+                forall|k: (BucketId, Generation)|
                     self.active.dom_spec().contains(k) ==> old(self).active.dom_spec().contains(k),
                 forall|j: int|
                     0 <= j < old(self).active.keys_spec().len()
@@ -2494,7 +2494,7 @@ impl GraphLifecycle {
             let k = evict[ei];
             if let Some(gid) = self.active.remove(&k) {
                 proof {
-                    assert forall|other: (BucketId, GenId)|
+                    assert forall|other: (BucketId, Generation)|
                         self.active.dom_spec().contains(other)
                         implies self.active.map_view()[other] != gid by {
                         assert(other != k);
@@ -2702,7 +2702,7 @@ impl GraphLifecycle {
                     && !pre.spec_has_pending()
                     && post.phase == Phase::Steady
                     && post.serving == generation
-                    && (forall|b: BucketId, g: GenId|
+                    && (forall|b: BucketId, g: Generation|
                         pre.spec_role_is(b, BucketRole::Unexamined) && g != generation
                             ==> !post.active.dom_spec().contains((b, g))),
                 LifecycleOutput::Refused(_) => true,
@@ -2711,7 +2711,7 @@ impl GraphLifecycle {
             LifecycleInput::Rollback { generation } => post.ranges == pre.ranges && match out {
                 LifecycleOutput::RolledBack(_) => post.phase == Phase::Steady
                     && (forall|b: BucketId| !post.active.dom_spec().contains((b, generation)))
-                    && (forall|b: BucketId, g: GenId|
+                    && (forall|b: BucketId, g: Generation|
                         #[trigger] pre.active.dom_spec().contains((b, g)) && g != generation
                             ==> post.active.dom_spec().contains((b, g))),
                 LifecycleOutput::Refused(_) => true,

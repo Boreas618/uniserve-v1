@@ -1735,7 +1735,7 @@ impl DeviceStorage {
             epoch,
             claim,
             alive: true,
-            shoot: ShootState::None,
+            shoot: RevocationState::None,
             reservations: Vec::new(),
         };
         let ghost pre_procs = self.procs@;
@@ -1755,7 +1755,7 @@ impl DeviceStorage {
                     epoch,
                     claim: claim as nat,
                     alive: true,
-                    shoot: ShootState::None,
+                    shoot: RevocationState::None,
                     reservations: Map::empty(),
                 },
             ));
@@ -2028,17 +2028,17 @@ impl DeviceStorage {
                 return;
             }
         };
-        if !matches!(self.procs[idx].1.shoot, ShootState::Killing) {
+        if !matches!(self.procs[idx].1.shoot, RevocationState::Killing) {
             self.refuse(Refusal::Unanswered);
             return;
         }
         if !f.exited {
-            self.procs[idx].1.shoot = ShootState::Failed;
+            self.procs[idx].1.shoot = RevocationState::Failed;
             proof {
                 lemma_kv_field_update(old(self).procs@, self.procs@, idx as int);
                 let pre = old(self).spec_view();
                 let post = self.spec_view();
-                assert(post.procs =~= pre.procs.insert(p, SpecProc { shoot: ShootState::Failed, ..pre.procs[p] }));
+                assert(post.procs =~= pre.procs.insert(p, SpecProc { shoot: RevocationState::Failed, ..pre.procs[p] }));
                 assert(spec_shoot_failed(pre, post, p));
                 lemma_step_shoot_failed_preserves(pre, post, p);
                 lemma_effects_quiet(pre, post, appended(old(self).queued(), self.queued()));
@@ -2046,7 +2046,7 @@ impl DeviceStorage {
             return;
         }
         self.procs[idx].1.alive = false;
-        self.procs[idx].1.shoot = ShootState::Done;
+        self.procs[idx].1.shoot = RevocationState::Done;
         let ghost mid = DeviceStorageSpec {
             procs: old(self).spec_view().procs.insert(p, SpecProc { alive: false, ..old(self).spec_view().procs[p] }),
             ..old(self).spec_view()
@@ -2054,7 +2054,7 @@ impl DeviceStorage {
         proof {
             lemma_kv_field_update(old(self).procs@, self.procs@, idx as int);
             assert(spec_proc_died(old(self).spec_view(), mid, p));
-            assert(self.spec_view().procs =~= mid.procs.insert(p, SpecProc { shoot: ShootState::Done, ..mid.procs[p] }));
+            assert(self.spec_view().procs =~= mid.procs.insert(p, SpecProc { shoot: RevocationState::Done, ..mid.procs[p] }));
         }
         let ghost after_procs = self.spec_view();
         // Every tensor that names the process stops naming it.
@@ -2192,7 +2192,7 @@ impl DeviceStorage {
                 assert(pre.procs.contains_key(p) && pre.procs[p] == self.procs@[i as int].1.spec_view());
             }
             let closed = matches!(self.procs[i].1.lifecycle, ProcLifecycle::Closed);
-            let killing = matches!(self.procs[i].1.shoot, ShootState::Killing);
+            let killing = matches!(self.procs[i].1.shoot, RevocationState::Killing);
             if closed && !killing && !self.refers_any(p) {
                 proof {
                     forgotten = forgotten.insert(p);

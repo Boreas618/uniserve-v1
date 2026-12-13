@@ -79,7 +79,7 @@ impl Run {
     fn demand(&mut self, request: u64, pending: u32) {
         let request = RequestId(request);
         self.record(
-            |s| s.take(Input::Demand { request, pending }),
+            |s| s.take(Input::PendingPositions { request, pending }),
             |_, _, _| Action::Demand(request, pending),
         );
     }

@@ -31,8 +31,8 @@ broadcast use {
 /// Whether `p` starts being shot down in the step from `pre` to `post`.
 pub(crate) open spec fn newly_killing(pre: DeviceStorageSpec, post: DeviceStorageSpec, p: ProcId) -> bool {
     &&& post.procs.contains_key(p)
-    &&& post.procs[p].shoot == ShootState::Killing
-    &&& !(pre.procs.contains_key(p) && pre.procs[p].shoot == ShootState::Killing)
+    &&& post.procs[p].shoot == RevocationState::Killing
+    &&& !(pre.procs.contains_key(p) && pre.procs[p].shoot == RevocationState::Killing)
 }
 
 /// Whether storage `s` is freed in the step.
@@ -68,7 +68,7 @@ pub(crate) open spec fn batch_contains_storage(entries: Seq<(StorageId, u64)>, s
 pub(crate) open spec fn spec_effects(pre: DeviceStorageSpec, post: DeviceStorageSpec, out: Seq<Output>) -> bool {
     // Fences: each for a process the step starts shooting down, once.
     &&& forall|i: int| 0 <= i < out.len() ==> match #[trigger] out[i] {
-        Output::Kill(k) => newly_killing(pre, post, k.proc_id) && pre.procs[k.proc_id].shoot == ShootState::None,
+        Output::Kill(k) => newly_killing(pre, post, k.proc_id) && pre.procs[k.proc_id].shoot == RevocationState::None,
         _ => true,
     }
     &&& forall|i: int, j: int| 0 <= i < j < out.len() ==> match (#[trigger] out[i], #[trigger] out[j]) {

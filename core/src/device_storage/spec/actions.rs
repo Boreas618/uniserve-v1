@@ -229,11 +229,11 @@ pub open spec fn spec_claim_wait(
         let victims = pre.claim_victims(d);
         &&& pre.dep_of(d).head != Some(head)
         &&& !victims.is_empty()
-        &&& forall|w: ProcId| victims.contains(w) ==> pre.procs[w].shoot != ShootState::Failed
+        &&& forall|w: ProcId| victims.contains(w) ==> pre.procs[w].shoot != RevocationState::Failed
         &&& post.procs == Map::new(
             pre.procs.dom(),
-            |p: ProcId| if victims.contains(p) && pre.procs[p].shoot == ShootState::None {
-                SpecProc { shoot: ShootState::Killing, ..pre.procs[p] }
+            |p: ProcId| if victims.contains(p) && pre.procs[p].shoot == RevocationState::None {
+                SpecProc { shoot: RevocationState::Killing, ..pre.procs[p] }
             } else {
                 pre.procs[p]
             })
@@ -501,7 +501,7 @@ pub open spec fn spec_launch_proc(
             epoch,
             claim,
             alive: true,
-            shoot: ShootState::None,
+            shoot: RevocationState::None,
             reservations: Map::empty(),
         },
     )
@@ -680,11 +680,11 @@ pub open spec fn spec_shoot_done(
     proc_id: ProcId,
 ) -> bool {
     &&& pre.procs.contains_key(proc_id)
-    &&& pre.procs[proc_id].shoot == ShootState::Killing
+    &&& pre.procs[proc_id].shoot == RevocationState::Killing
     &&& !pre.procs[proc_id].alive
     &&& post.procs == pre.procs.insert(
         proc_id,
-        SpecProc { shoot: ShootState::Done, ..pre.procs[proc_id] },
+        SpecProc { shoot: RevocationState::Done, ..pre.procs[proc_id] },
     )
     &&& post.tensors == Map::new(
         pre.tensors.dom(),
@@ -860,11 +860,11 @@ pub open spec fn spec_get_wait(
         &&& !victims.is_empty()
         &&& forall|w: ProcId| victims.contains(w) ==> pre.superseded(w, proc_id)
         &&& forall|w: ProcId| victims.contains(w) ==>
-            !(pre.procs.contains_key(w) && pre.procs[w].shoot == ShootState::Failed)
+            !(pre.procs.contains_key(w) && pre.procs[w].shoot == RevocationState::Failed)
         &&& post.procs == Map::new(
             pre.procs.dom(),
-            |q: ProcId| if victims.contains(q) && pre.procs[q].shoot == ShootState::None {
-                SpecProc { shoot: ShootState::Killing, ..pre.procs[q] }
+            |q: ProcId| if victims.contains(q) && pre.procs[q].shoot == RevocationState::None {
+                SpecProc { shoot: RevocationState::Killing, ..pre.procs[q] }
             } else {
                 pre.procs[q]
             })
@@ -961,7 +961,7 @@ pub open spec fn spec_promotable(pre: DeviceStorageSpec, p: ProcId, ids: Set<(Te
 /// The writers of `ids` that must be out before `p` is promoted (`PromoteVictims(p, I)`).
 pub open spec fn spec_promote_victims(pre: DeviceStorageSpec, p: ProcId, ids: Set<(TensorKey, LocationId)>) -> Set<ProcId> {
     ids.filter(|id: (TensorKey, LocationId)| match pre.tensors[id].writer {
-        Some(w) => w != p && !(pre.procs.contains_key(w) && pre.procs[w].shoot == ShootState::Done),
+        Some(w) => w != p && !(pre.procs.contains_key(w) && pre.procs[w].shoot == RevocationState::Done),
         None => false,
     }).map(|id: (TensorKey, LocationId)| match pre.tensors[id].writer {
         Some(w) => w,
@@ -987,11 +987,11 @@ pub open spec fn spec_promote_wait(
             !(pre.is_held(w) && pre.is_connected(w)
                 && pre.procs[w].identity.scope != pre.procs[proc_id].identity.scope)
         &&& forall|w: ProcId| victims.contains(w) ==>
-            !(pre.procs.contains_key(w) && pre.procs[w].shoot == ShootState::Failed)
+            !(pre.procs.contains_key(w) && pre.procs[w].shoot == RevocationState::Failed)
         &&& post.procs == Map::new(
             pre.procs.dom(),
-            |q: ProcId| if victims.contains(q) && pre.procs[q].shoot == ShootState::None {
-                SpecProc { shoot: ShootState::Killing, ..pre.procs[q] }
+            |q: ProcId| if victims.contains(q) && pre.procs[q].shoot == RevocationState::None {
+                SpecProc { shoot: RevocationState::Killing, ..pre.procs[q] }
             } else {
                 pre.procs[q]
             })
@@ -1517,8 +1517,8 @@ pub open spec fn spec_shoot_failed(
     proc_id: ProcId,
 ) -> bool {
     &&& pre.procs.contains_key(proc_id)
-    &&& pre.procs[proc_id].shoot == ShootState::Killing
-    &&& post.procs == pre.procs.insert(proc_id, SpecProc { shoot: ShootState::Failed, ..pre.procs[proc_id] })
+    &&& pre.procs[proc_id].shoot == RevocationState::Killing
+    &&& post.procs == pre.procs.insert(proc_id, SpecProc { shoot: RevocationState::Failed, ..pre.procs[proc_id] })
     &&& post.heads == pre.heads
     &&& post.deployments == pre.deployments
     &&& post.tensors == pre.tensors
@@ -1860,7 +1860,7 @@ pub open spec fn spec_session_end(
 pub open spec fn spec_forgettable_proc(s: DeviceStorageSpec, p: ProcId) -> bool {
     &&& s.procs.contains_key(p)
     &&& s.procs[p].lifecycle == ProcLifecycle::Closed
-    &&& s.procs[p].shoot != ShootState::Killing
+    &&& s.procs[p].shoot != RevocationState::Killing
     &&& forall|id: (TensorKey, LocationId)| #[trigger] s.tensors.contains_key(id) ==> !s.refers(s.tensors[id], p)
 }
 
