@@ -527,11 +527,47 @@ impl Measured {
     }
 }
 
-/// A control operation: what the worker calls with its runners at a batch boundary, with
-/// nothing in flight on the device. The runners are in the order the worker was given them,
-/// so `RunnerId(index)` names `runners[index]`.
+/// A pure host-state control operation run on the worker thread between two jobs with NO
+/// `&Background` capability and zero GPU synchronization.
+pub(crate) type HostOperation = Box<dyn FnOnce(&mut [Box<dyn Runner>]) -> Result<()> + Send>;
+
+/// A non-blocking fenced control operation run on the worker thread between two jobs with NO
+/// `&Background` capability: receives the combined `Event<Pending>` (covering pending page-table
+/// writes and a non-blocking [`platform::fence_streams`] across this epoch's `StreamScope`) so the caller
+/// can await device completion off-worker while the serving worker immediately resumes batches.
+pub(crate) type FenceOperation = Box<
+    dyn FnOnce(platform::Event<platform::Pending>, &mut [Box<dyn Runner>]) -> Result<()> + Send,
+>;
+
+/// A background-capable control call without GPU quiesce (reads or builds host state beside
+/// in-flight steps).
 pub(crate) type Operation =
     Box<dyn FnOnce(&Background, &mut [Box<dyn Runner>]) -> Result<()> + Send>;
+
+/// An exclusive quiesced control operation run at a batch boundary after the device has passed
+/// everything the runners issued: receives `&Background` and the observed `Option<&platform::Quiet>`
+/// (`Some` on a GPU worker, `None` on a CPU/meta worker) so callers never call `platform::quiesce`
+/// twice.
+pub(crate) type QuiescedOperation = Box<
+    dyn FnOnce(&Background, Option<&platform::Quiet>, &mut [Box<dyn Runner>]) -> Result<()> + Send,
+>;
+
+/// Mode-typed payload of [`Job::Control`].
+///
+/// Separating pure host updates and non-blocking GPU fence handoffs from exclusive quiesced
+/// barriers enforces at compile time that non-blocking worker callbacks receive no `&Background`
+/// capability and never trigger `cuEventSynchronize` on the serving worker thread.
+pub(crate) enum ControlOperation {
+    /// Pure host-state read or install: zero GPU sync, zero table flush, no `&Background`.
+    Host(HostOperation),
+    /// Non-blocking GPU fence handoff: flushes device tables and records [`platform::fence_streams`],
+    /// handing the pending fence to the callback with no `&Background` so GPU waits run off-worker.
+    Fence(FenceOperation),
+    /// Background-capable host call without GPU quiesce ([`Worker::call`]).
+    Call(Operation),
+    /// Exclusive quiesced barrier for in-place VA mutations (weight rebind, graph-pool sleep/wake).
+    Quiesce(QuiescedOperation),
+}
 
 /// Completion gate shared between local workers of a multi-rank group when a job runs on a
 /// subset of local ranks while sibling ranks pass it (for example `encode_image` running on rank
@@ -937,16 +973,12 @@ pub(crate) enum Job {
     /// Hardware-ordered sanitizer replay slot inserted between serving batches when a colocated
     /// in-process sanitizer shares a GPU with live serving epochs.
     SanitizerSlot(SanitizerSlotTicket),
-    /// Call `operation` with the runners between two jobs; when `quiesce` is set, only once the
-    /// device has passed everything they issued.
+    /// Call `operation` with the runners between two jobs under the synchronization and capability
+    /// boundary encoded by [`ControlOperation`].
     Control {
         /// What the operation does, for a stall report and a failure.
         label: String,
-        operation: Operation,
-        /// Whether the device quiesces first: an operation that changes what the device reads
-        /// (the cache's segments, the weights) waits for the runners' work in flight; one that
-        /// only reads or builds host state does not, so the steps in flight keep the device busy.
-        quiesce: bool,
+        operation: ControlOperation,
     },
     /// Settle the failure `error` of a job of the rank, the group's job numbered `sequence` when
     /// it is a numbered one: once the device has passed everything the rank issued, report the
@@ -1975,9 +2007,52 @@ impl Worker {
         self.queue.submit(Job::Rollback(number))
     }
 
-    /// Submits the control operation `operation`, named `label` in a stall report and a failure:
-    /// the worker calls it between the jobs submitted before and after it, once the device
-    /// has passed everything the runners issued.
+    /// Submits a pure host-state control operation `operation`, named `label`: runs on the worker
+    /// thread between two jobs with no `&Background` capability and zero GPU synchronization.
+    ///
+    /// # Errors
+    ///
+    /// Once the queue is closed.
+    pub(crate) fn host(
+        &self,
+        label: impl Into<String>,
+        operation: HostOperation,
+    ) -> Result<Submission> {
+        self.queue.submit(Job::Control {
+            label: label.into(),
+            operation: ControlOperation::Host(operation),
+        })
+    }
+
+    /// Submits a non-blocking fenced control operation `operation`, named `label`: flushes pending
+    /// device page-table writes, records a non-blocking [`platform::fence_streams`] across this epoch's
+    /// `StreamScope` on the worker's device, and hands the combined `Event<Pending>` to
+    /// `operation` with no `&Background` capability so the worker immediately resumes online
+    /// batches while the caller awaits GPU completion off-worker.
+    ///
+    /// # Errors
+    ///
+    /// Once the queue is closed.
+    pub(crate) fn fence(
+        &self,
+        label: impl Into<String>,
+        operation: FenceOperation,
+    ) -> Result<Submission> {
+        self.queue.submit(Job::Control {
+            label: label.into(),
+            operation: ControlOperation::Fence(operation),
+        })
+    }
+
+    /// Submits an exclusive quiesced control operation `operation`, named `label` in a stall
+    /// report and a failure: the worker calls it between the jobs submitted before and after it,
+    /// once the device has passed everything the runners issued, passing the observed
+    /// `Option<&platform::Quiet>` so the callback never calls `platform::quiesce` again.
+    ///
+    /// Reserve this strictly for in-place VA mutations (such as weight rebind or graph-pool
+    /// suspend/restore) where no online batch may launch until the mutation completes; use
+    /// [`Worker::fence`] for two-phase off-worker drains and [`Worker::host`] / [`Worker::call`]
+    /// for host-only operations.
     ///
     /// # Errors
     ///
@@ -1985,12 +2060,11 @@ impl Worker {
     pub(crate) fn control(
         &self,
         label: impl Into<String>,
-        operation: Operation,
+        operation: QuiescedOperation,
     ) -> Result<Submission> {
         self.queue.submit(Job::Control {
             label: label.into(),
-            operation,
-            quiesce: true,
+            operation: ControlOperation::Quiesce(operation),
         })
     }
 
@@ -2044,12 +2118,11 @@ impl Worker {
         let (value, produced) = crossbeam_channel::bounded(1);
         let submission = self.queue.submit(Job::Control {
             label: label.into(),
-            operation: Box::new(move |background, runners| {
+            operation: ControlOperation::Call(Box::new(move |background, runners| {
                 // A caller that stopped waiting has nothing to be told.
                 let _ = value.send(operation(background, runners)?);
                 Ok(())
-            }),
-            quiesce: false,
+            })),
         })?;
 
         returned(&submission, &produced)

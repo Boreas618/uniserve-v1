@@ -560,11 +560,18 @@ impl Queue {
             {
                 state.in_flight = Some(InFlight::from_job(&entry.job));
                 self.sync_oldest(&state);
-                let batch = matches!(
+                let nonblocking = matches!(
                     entry.job,
-                    Job::Execute { .. } | Job::Resume { .. } | Job::Pass { .. }
+                    Job::Execute { .. }
+                        | Job::Resume { .. }
+                        | Job::Pass { .. }
+                        | Job::Control {
+                            operation: super::ControlOperation::Host(_)
+                                | super::ControlOperation::Fence(_),
+                            ..
+                        }
                 );
-                return Some((entry, (!batch).then_some(background)));
+                return Some((entry, (!nonblocking).then_some(background)));
             }
             if state.closed {
                 return None;
@@ -905,6 +912,7 @@ mod tests {
 
     use super::*;
     use crate::batch::{Columns, ScheduleOutput, Shape};
+    use crate::worker::ControlOperation;
 
     fn decode_job() -> Job {
         Job::Execute {
@@ -972,8 +980,7 @@ mod tests {
     fn control_job() -> Job {
         Job::Control {
             label: "control".to_owned(),
-            operation: Box::new(|_, _| Ok(())),
-            quiesce: true,
+            operation: ControlOperation::Host(Box::new(|_| Ok(()))),
         }
     }
 
@@ -1161,6 +1168,47 @@ mod tests {
 
             queue.finish_close();
             assert!(queue.next(background, Progress::default()).is_none());
+        })
+    }
+
+    #[test]
+    fn nonblocking_control_modes_withhold_background_while_quiesced_and_call_receive_it() {
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let queue = Queue::new(vec!["decode".to_owned()]);
+            let host = queue
+                .submit(Job::Control {
+                    label: "host".to_owned(),
+                    operation: ControlOperation::Host(Box::new(|_| Ok(()))),
+                })
+                .unwrap();
+            let fence = queue
+                .submit(Job::Control {
+                    label: "fence".to_owned(),
+                    operation: ControlOperation::Fence(Box::new(|_, _| Ok(()))),
+                })
+                .unwrap();
+            let call = queue
+                .submit(Job::Control {
+                    label: "call".to_owned(),
+                    operation: ControlOperation::Call(Box::new(|_, _| Ok(()))),
+                })
+                .unwrap();
+            let quiesce = queue
+                .submit(Job::Control {
+                    label: "quiesce".to_owned(),
+                    operation: ControlOperation::Quiesce(Box::new(|_, _, _| Ok(()))),
+                })
+                .unwrap();
+
+            for (expected_bg, sub) in [(false, host), (false, fence), (true, call), (true, quiesce)]
+            {
+                let (entry, handed_bg) = queue
+                    .next(background, Progress::default())
+                    .expect("worker takes control job");
+                assert_eq!(handed_bg.is_some(), expected_bg);
+                queue.complete(entry.submission, Ok((BatchOutput::default(), Vec::new())));
+                assert!(matches!(sub.wait(), Status::Success(_)));
+            }
         })
     }
 }
