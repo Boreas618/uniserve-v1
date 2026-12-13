@@ -784,13 +784,12 @@ impl Scheduler {
         // ends where the cache is full, and a prompt is refused for size, rather than wait for
         // room nothing will free.
         if lent.is_empty() && blocks.is_empty() {
-            let free_holds = match self.free_holds(index, top, writes) {
-                Ok(v) => v,
-                Err(error) => {
-                    self.fail(error);
-                    return;
-                }
-            };
+            // `step` is the incremental page set beyond what `id` already holds (`0` for an
+            // unstarted prompt, `computed..top` for an active decode). Checking `room_holds(&step)`
+            // verifies whether each target arena itself can place `step` (without double-counting
+            // `id`'s own held pages and without pooling a dual-arena partner `kv_ro` or unmapped
+            // `free_pool` segments, whose expansion is already tracked by `growing`).
+            let free_holds = self.room_holds(&step);
             if alone && !growing && !self.returning_for_group(index) && !free_holds {
                 if decoding {
                     self.end_at_capacity(id);
@@ -834,7 +833,7 @@ impl Scheduler {
         self.apply_relief_victims(
             index,
             id,
-            (top, decoding, alone),
+            (top, decoding, alone, growing),
             &mut freed,
             ReliefApply {
                 lack: &lack,
@@ -1128,7 +1127,7 @@ impl Scheduler {
         &mut self,
         index: usize,
         id: RequestId,
-        (top, decoding, alone): (usize, bool, bool),
+        (top, decoding, alone, growing): (usize, bool, bool, bool),
         freed: &mut Places,
         apply: ReliefApply<'_>,
         victims: Vec<Result<usize, usize>>,
@@ -1225,7 +1224,12 @@ impl Scheduler {
                 ?arenas,
                 "a shortage found nothing that gives way"
             );
-            if alone && decoding && !self.bounded(index) {
+            if alone
+                && decoding
+                && !growing
+                && !self.returning_for_group(index)
+                && !self.bounded(index)
+            {
                 self.end_at_capacity(id);
                 return;
             }
@@ -1933,6 +1937,7 @@ impl Scheduler {
         group.in_flight > 0
             || !group.queued.is_empty()
             || self.pair.owes_for_group(group_id, key_in_group)
+            || self.pair.has_pending_releases_for_group(group_id)
             || self.pair.evicting_for_group(key_in_group)
             || self.pair.has_moves_for_group(group_id)
             || self
@@ -1952,8 +1957,9 @@ impl Scheduler {
 
     /// Whether the free slots of group `index`'s arenas hold the pages of a `top`-position
     /// context of a request that `writes` the cache or not: checked against both the allocator's
-    /// slot-level room (`Allocator::room_readonly`) and joint arena capacity so fragmented arenas
-    /// never falsely claim free room.
+    /// slot-level room (`Allocator::room_readonly`) and each target arena's free byte capacity so
+    /// fragmented arenas never falsely claim free room.
+    #[cfg(test)]
     pub(in crate::scheduler) fn free_holds(
         &self,
         index: usize,
@@ -1963,83 +1969,44 @@ impl Scheduler {
         let Some(places) = self.needs_places(index, top, writes) else {
             return Ok(false);
         };
-        self.room_holds(&places)
+        Ok(self.room_holds(&places))
     }
 
-    /// Whether the free slots of the scheduler's arenas hold `places` (pages per size): checked
-    /// against the joint capacity of each arena and the allocator's slot-level room
-    /// (`Allocator::room_readonly`, counting the cells its compactions can empty, and, for the
-    /// writable half of a dual arena, the read-only half's room and the shared free pool's
-    /// segments), so a fragmented arena never claims room it cannot place. Read-only: the
-    /// allocator records nothing.
-    pub(in crate::scheduler) fn room_holds(
-        &self,
-        places: &Places,
-    ) -> Result<bool, super::super::Error> {
+    /// Whether each target arena's own currently mapped free memory holds `places` (pages per
+    /// size): checked against `Allocator::usage(arena)` and the allocator's slot-level room
+    /// (`Allocator::room_readonly`, counting the cells its compactions can empty) for each target
+    /// arena alone, without pooling a dual-arena partner (`kv_ro`) or unmapped `free_pool`
+    /// segments. Read-only: the allocator records nothing.
+    ///
+    /// Dual-arena expansion from `kv_ro` or `free_pool` is governed by `expand_arena` /
+    /// `below_reach` (`growing`); once no expansion is active, `kv_ro` and `free_pool` cannot
+    /// place pages in `kv_rw`.
+    pub(in crate::scheduler) fn room_holds(&self, places: &Places) -> bool {
         for (arena, need) in places.bytes() {
-            let (held, bytes) = self.joint_usage(arena)?;
+            let (held, bytes) = self.allocator.usage(arena);
             if need > bytes.saturating_sub(held) {
-                return Ok(false);
+                return false;
             }
         }
         if places.is_empty() {
-            return Ok(true);
+            return true;
         }
-        struct HoldCheck {
-            arena: u32,
-            page_bytes: u64,
-            need: u64,
-            dual_ro: Option<u32>,
-        }
-
-        let mut rooms: Vec<hlse::allocator::Room> = Vec::new();
-        let mut entries: Vec<HoldCheck> = Vec::new();
-        for (&(arena, page_bytes, align), &need) in places.iter() {
-            let dual_ro = self
-                .dual_pair(arena)
-                .filter(|&(rw, _)| rw == arena)
-                .map(|(_, ro)| ro);
-            rooms.push(hlse::allocator::Room {
+        let rooms: Vec<hlse::allocator::Room> = places
+            .iter()
+            .map(|(&(arena, bytes, align), &enough)| hlse::allocator::Room {
                 arena,
-                bytes: page_bytes,
+                bytes,
                 align,
-                enough: need,
-            });
-            if let Some(ro) = dual_ro {
-                rooms.push(hlse::allocator::Room {
-                    arena: ro,
-                    bytes: page_bytes,
-                    align,
-                    enough: need,
-                });
-            }
-            entries.push(HoldCheck {
-                arena,
-                page_bytes,
-                need,
-                dual_ro,
-            });
-        }
+                enough,
+            })
+            .collect();
         let Some(fits) = self.allocator.room_readonly(&rooms) else {
-            return Ok(true);
+            return true;
         };
-        let mut cursor = 0usize;
-        for check in entries {
-            let mut avail = fits[cursor].after_moves;
-            cursor += 1;
-            if let Some(ro) = check.dual_ro {
-                avail = avail
-                    .saturating_add(fits[cursor].after_moves)
-                    .saturating_add(
-                        self.free_pool_bytes(check.arena, ro)? / check.page_bytes.max(1),
-                    );
-                cursor += 1;
-            }
-            if avail < check.need {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        rooms
+            .iter()
+            .zip(&fits)
+            .all(|(room, fit)| fit.after_moves >= room.enough)
     }
 
     /// The pages per size of a `top`-position context of a request that `writes` the cache or
