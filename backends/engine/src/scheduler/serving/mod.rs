@@ -2524,16 +2524,16 @@ impl Scheduler {
                 self.handle_freed(&pages);
                 return;
             }
-            Completion::Move { page, to, .. } => self.allocator.moving(&page, &to).map(|()| {
-                self.note_compact_move(&page, &to);
+            Completion::Move { id, page, to, .. } => self.allocator.moving(&page, &to).map(|()| {
+                self.note_compact_move(id, &page, &to);
                 Vec::new()
             }),
             // Zero-copy duplicate repoint targets an already-resident shared page (no freshly
             // allocated destination range for the allocator to confirm); record intra-arena
             // repoints for active bounds just like `Completion::Move`, while the accompanying
             // `Completion::Fixed` fixes `page` until `Completion::Freed` returns it.
-            Completion::Repoint { page, to, .. } => {
-                self.note_compact_move(&page, &runtime::Location::Page(to));
+            Completion::Repoint { id, page, to, .. } => {
+                self.note_compact_move(id, &page, &runtime::Location::Page(to));
                 Ok(Vec::new())
             }
             // The pool states places fixed before the question that follows them on the same

@@ -96,11 +96,11 @@ use super::super::catalogue::FastBuildHasher;
 use super::super::types::{BoundMode, Bounded, KeepFailure, TailState};
 use super::tier::{PendingTailDemand, next_slice_quantum};
 
-/// Offset-indexed set of in-flight intra-arena compaction moves `(src_offset, dst_offset)`,
-/// providing O(1) insertion and O(1) amortized removal per freed page offset.
+/// Move-id and offset-indexed set of in-flight intra-arena moves `(src_offset, dst_offset)`,
+/// providing O(1) insertion and O(1) amortized removal either when the worker returns
+/// `Request::Moved { id, .. }` or when `Completion::Freed` releases the source/destination.
 #[derive(Default)]
 struct MovingSet {
-    next_id: u64,
     pairs: HashMap<u64, (u64, u64), FastBuildHasher>,
     by_offset: HashMap<u64, Vec<u64>, FastBuildHasher>,
 }
@@ -110,14 +110,31 @@ impl MovingSet {
         self.pairs.is_empty()
     }
 
-    fn insert(&mut self, src: u64, dst: u64) {
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1);
+    fn insert(&mut self, id: u64, src: u64, dst: u64) {
+        self.remove_id(id);
         self.pairs.insert(id, (src, dst));
         self.by_offset.entry(src).or_default().push(id);
         if dst != src {
             self.by_offset.entry(dst).or_default().push(id);
         }
+    }
+
+    fn remove_id(&mut self, id: u64) -> bool {
+        let Some((src, dst)) = self.pairs.remove(&id) else {
+            return false;
+        };
+        for offset in [src, dst] {
+            let empty = if let Some(list) = self.by_offset.get_mut(&offset) {
+                list.retain(|&entry| entry != id);
+                list.is_empty()
+            } else {
+                false
+            };
+            if empty {
+                self.by_offset.remove(&offset);
+            }
+        }
+        true
     }
 
     fn remove_offset(&mut self, offset: u64) {
@@ -219,9 +236,18 @@ pub(in crate::scheduler) struct Bound {
     pub(in crate::scheduler) deferred_until: BTreeMap<runtime::GroupId, u64>,
     /// Event-driven compaction phase for [`BoundMode::Compact`]; `None` for all other modes.
     compact: Option<CompactState>,
-    /// In-flight intra-arena compaction moves `(src_offset, dst_offset)` on `arena`, cleared once
-    /// `Completion::Freed` releases either the moved source or a failed destination.
+    /// In-flight intra-arena compaction moves on `arena`, cleared once the worker reports
+    /// `Request::Moved` (handing any unreturned batch stamps to `deferred_until`) or when
+    /// `Completion::Freed` releases the source/destination.
     moving: MovingSet,
+    /// One-shot snapshot of already-submitted local `Request::Store` keys on `arena` captured
+    /// when `Request::Moved` settles an intra-arena move, so a bound waits for this scheduler's
+    /// own concurrent D2H copies that could transiently hold `BufferPool` `HeldEnd` without
+    /// waiting on later `offer()` stores or external cross-host `Import` copies.
+    move_readers: HashSet<Key>,
+    /// One-shot snapshot of active local `Request::Clone` copy IDs on `arena` captured when
+    /// `Request::Moved` settles an intra-arena move, cleared when each clone's `Finish` completes.
+    move_clones: HashSet<u64>,
 }
 
 /// One live unheld cached tail block eligible for switch-time host offload.
@@ -617,6 +643,8 @@ impl Scheduler {
             deferred_until: BTreeMap::new(),
             compact: None,
             moving: MovingSet::default(),
+            move_readers: HashSet::new(),
+            move_clones: HashSet::new(),
         });
         self.sync_expand_bound(arena);
     }
@@ -657,6 +685,8 @@ impl Scheduler {
             deferred_until: BTreeMap::new(),
             compact: is_compact.then_some(CompactState::Resizing),
             moving: MovingSet::default(),
+            move_readers: HashSet::new(),
+            move_clones: HashSet::new(),
         });
         self.sync_expand_bound(arena);
     }
@@ -931,17 +961,17 @@ impl Scheduler {
     ) -> (bool, Vec<u32>) {
         let mut offload_drained = false;
         let mut again = Vec::new();
-        for bound in &mut self.arenas.bounds {
-            let own = bound
+        for index in 0..self.arenas.bounds.len() {
+            let own = self.arenas.bounds[index]
                 .mode
                 .reservations()
                 .and_then(|reservations| reservations.of(class));
             let store_again = failure.is_some() && own.is_some() && own != under;
-            if let Some((keys, first)) = bound.keeping.as_mut()
+            if let Some((keys, first)) = self.arenas.bounds[index].keeping.as_mut()
                 && keys.contains(key)
             {
                 if store_again {
-                    again.push(bound.arena);
+                    again.push(self.arenas.bounds[index].arena);
                 } else {
                     keys.remove(key);
                     if first.is_none() {
@@ -949,13 +979,30 @@ impl Scheduler {
                     }
                 }
             }
-            if bound.offloading.contains(key) {
+            if self.arenas.bounds[index].offloading.contains(key) {
                 if store_again {
-                    again.push(bound.arena);
-                } else if bound.offloading.remove(key) && bound.offloading.is_empty() {
-                    bound.freed = true;
+                    again.push(self.arenas.bounds[index].arena);
+                } else if self.arenas.bounds[index].offloading.remove(key)
+                    && self.arenas.bounds[index].offloading.is_empty()
+                {
+                    self.arenas.bounds[index].freed = true;
                     offload_drained = true;
                 }
+            }
+            if self.arenas.bounds[index].move_readers.remove(key)
+                && self.arenas.bounds[index].move_readers.is_empty()
+                && self.arenas.bounds[index].move_clones.is_empty()
+                && self.arenas.bounds[index].moving.is_empty()
+                && !self.has_pending_deferred_retires(&self.arenas.bounds[index])
+            {
+                self.arenas.bounds[index].freed = true;
+                if matches!(
+                    self.arenas.bounds[index].compact,
+                    Some(CompactState::Probing { .. })
+                ) {
+                    self.arenas.bounds[index].compact = Some(CompactState::Preparing);
+                }
+                offload_drained = true;
             }
         }
         (offload_drained, again)
@@ -1187,31 +1234,39 @@ impl Scheduler {
         }
     }
 
+    /// Whether `bound` still waits on any unreturned GPU batch stamp in `bound.deferred_until`.
+    fn has_pending_deferred_retires(&self, bound: &Bound) -> bool {
+        bound.deferred_until.iter().any(|(&group, &stamp)| {
+            self.group_index(group)
+                .is_some_and(|index| self.groups[index].returned() < stamp)
+        })
+    }
+
     /// Whether `bound` still has bound-local work in flight whose completion can free pages or
     /// pins past `bound.bytes`, never requiring engine-wide quiescence of unrelated requests:
     /// - `keeping`: host-tier stores issued by this yielding bound before preempting holders;
     /// - `offloading`: host-tier stores issued by this non-yielding bound for newly-unheld keys;
     /// - `yielding`: running requests this bound marked to yield, not yet preempted;
     /// - `yielded_owners`: owners this bound preempted whose `Release`/`Detach` is still in flight;
-    /// - `deferred_until`: batch stamps carried by `Release`/`Detach`/`Finish` of this bound's own
-    ///   preemptions or host stores whose in-flight GPU batch has not yet returned;
+    /// - `deferred_until`: batch stamps carried by `Release`/`Detach`/`Finish`/`Moved` of this
+    ///   bound's own preemptions, host stores, or intra-arena moves whose in-flight GPU batch has
+    ///   not yet returned;
     /// - `moving` / `has_intra_arena_moves_past`: intra-arena moves relocating pages past
-    ///   `bound.bytes`.
+    ///   `bound.bytes` whose worker `Request::Moved` has not yet returned.
     fn bound_work_in_flight(&self, bound: &Bound) -> bool {
         bound.keeping.is_some()
             || !bound.offloading.is_empty()
             || !bound.yielding.is_empty()
             || !bound.moving.is_empty()
+            || !bound.move_readers.is_empty()
+            || !bound.move_clones.is_empty()
             || self
                 .pair
                 .has_intra_arena_moves_past(bound.arena, bound.bytes)
             || self
                 .pair
                 .has_pending_releases_for_owners(&bound.yielded_owners)
-            || bound.deferred_until.iter().any(|(&group, &stamp)| {
-                self.group_index(group)
-                    .is_some_and(|index| self.groups[index].returned() < stamp)
-            })
+            || self.has_pending_deferred_retires(bound)
     }
 
     /// Records deferred `BufferPool::retire` batch stamps from a completed `Release`/`Detach`
@@ -1273,6 +1328,7 @@ impl Scheduler {
         for bound in &mut self.arenas.bounds {
             let relevant = keys.iter().any(|key| {
                 bound.offloading.contains(key)
+                    || bound.move_readers.contains(key)
                     || bound
                         .keeping
                         .as_ref()
@@ -1309,8 +1365,15 @@ impl Scheduler {
                 .is_some_and(|&stamp| returned >= stamp);
             if cleared {
                 bound.deferred_until.remove(&group);
-                if bound.deferred_until.is_empty() {
+                if bound.deferred_until.is_empty()
+                    && bound.moving.is_empty()
+                    && bound.move_readers.is_empty()
+                    && bound.move_clones.is_empty()
+                {
                     bound.freed = true;
+                    if matches!(bound.compact, Some(CompactState::Probing { .. })) {
+                        bound.compact = Some(CompactState::Preparing);
+                    }
                     woke = true;
                 }
             }
@@ -1617,11 +1680,12 @@ impl Scheduler {
         }
     }
 
-    /// Records an intra-arena `Completion::Move` for any active bound on that arena so neither
-    /// [`BoundMode::Compact`] nor [`BoundMode::Reclaim`] submits a premature `SetTarget` or
-    /// declares itself held while an intra-arena move is still in flight.
+    /// Records an intra-arena `Completion::Move` or `Completion::Repoint` for any active bound on
+    /// that arena so neither [`BoundMode::Compact`] nor [`BoundMode::Reclaim`] submits a premature
+    /// `SetTarget` or declares itself held while the worker is still executing the move.
     pub(in crate::scheduler) fn note_compact_move(
         &mut self,
+        id: u64,
         page: &runtime::Page,
         to: &runtime::Location,
     ) {
@@ -1635,11 +1699,161 @@ impl Scheduler {
             if bound.arena == page.arena
                 && (bound.compact.is_some() || page.offset.saturating_add(page.bytes) > bound.bytes)
             {
-                bound.moving.insert(page.offset, dest.offset);
+                bound.moving.insert(id, page.offset, dest.offset);
                 if bound.compact.is_some() {
                     bound.compact = Some(CompactState::Preparing);
                 }
             }
+        }
+    }
+
+    /// Settles intra-arena moves whose workers have returned `Request::Moved { id, after }` (already
+    /// queued on `Lane::Hot` via `Pair::stamped` strictly ahead of any `Request::SetTarget` issued
+    /// here).
+    ///
+    /// Any unreturned GPU batch stamps in `after` are tracked in `bound.deferred_until` so the
+    /// follow-up `SetTarget` still waits for the worker's own batch retirement. Once those local
+    /// stamps return (or when `after` is already satisfied), the bound no longer waits on
+    /// `Completion::Freed`: if the BufferPool parked the move end in `HeldEnd` because an external
+    /// copy or cross-host borrow reads the source page, the follow-up `SetTarget` returns short and
+    /// `BoundMode::Reclaim` immediately answers `Bounded::Held` instead of AB-BA deadlocking with
+    /// cross-host precopy staging reclaim.
+    pub(in crate::scheduler) fn note_compact_moved(
+        &mut self,
+        moved: &[(u64, Vec<(runtime::GroupId, u64)>)],
+    ) {
+        if moved.is_empty() || self.arenas.bounds.is_empty() {
+            return;
+        }
+        let mut touched = vec![false; self.arenas.bounds.len()];
+        for (id, after) in moved {
+            let pending: Vec<(runtime::GroupId, u64)> = after
+                .iter()
+                .copied()
+                .filter(|&(group, stamp)| {
+                    self.group_index(group)
+                        .is_some_and(|index| self.groups[index].returned() < stamp)
+                })
+                .collect();
+            for (index, bound) in self.arenas.bounds.iter_mut().enumerate() {
+                if !bound.moving.remove_id(*id) {
+                    continue;
+                }
+                touched[index] = true;
+                for &(group, stamp) in &pending {
+                    bound
+                        .deferred_until
+                        .entry(group)
+                        .and_modify(|cur| *cur = (*cur).max(stamp))
+                        .or_insert(stamp);
+                }
+            }
+        }
+        let mut woke = false;
+        for (index, &was_touched) in touched.iter().enumerate() {
+            if !was_touched {
+                continue;
+            }
+            // Snapshot any already-submitted local `Store` or active `Clone` copies reading
+            // `arena` at the instant `Request::Moved` settles. Only copies already in flight
+            // before `Request::Moved` can hold `BufferPool` `HeldEnd` on the moved source page,
+            // and because this is a finite one-shot snapshot, later `offer()` stores or external
+            // cross-host `Import` copies can never starve or deadlock the bound.
+            let arena = self.arenas.bounds[index].arena;
+            let local_stores: Vec<Key> = self
+                .tier
+                .storing
+                .iter()
+                .filter_map(|(&key, storing)| {
+                    storing.submitted?;
+                    let uses_arena = self.group_index(storing.bucket.group).is_some_and(|gidx| {
+                        self.groups[gidx]
+                            .regions(storing.bucket.class)
+                            .iter()
+                            .any(|&region| self.arena(region) == arena)
+                    });
+                    uses_arena.then_some(key)
+                })
+                .collect();
+            let local_clones: Vec<u64> = self
+                .blocks
+                .cloning
+                .iter()
+                .filter_map(|(&copy_id, &(_, class, _, _))| {
+                    self.class_placed_on_arena(class, arena).then_some(copy_id)
+                })
+                .collect();
+            self.arenas.bounds[index].move_readers.extend(local_stores);
+            self.arenas.bounds[index].move_clones.extend(local_clones);
+
+            if self.arenas.bounds[index].moving.is_empty()
+                && self.arenas.bounds[index].move_readers.is_empty()
+                && self.arenas.bounds[index].move_clones.is_empty()
+                && !self.has_pending_deferred_retires(&self.arenas.bounds[index])
+            {
+                self.arenas.bounds[index].freed = true;
+                if matches!(
+                    self.arenas.bounds[index].compact,
+                    Some(CompactState::Probing { .. })
+                ) {
+                    self.arenas.bounds[index].compact = Some(CompactState::Preparing);
+                }
+                woke = true;
+            }
+        }
+        if woke {
+            self.approach_bounds(Some(&[]));
+        }
+    }
+
+    /// Clears a finished local `Request::Clone` copy from any bound's `move_clones` snapshot,
+    /// transfers any unreturned `after` batch stamps into `bound.deferred_until`, and wakes the
+    /// bound once its local move work has drained.
+    pub(in crate::scheduler) fn note_bound_clone_finished(
+        &mut self,
+        copy_id: u64,
+        after: &[(runtime::GroupId, u64)],
+    ) {
+        if self.arenas.bounds.is_empty() {
+            return;
+        }
+        let pending: Vec<(runtime::GroupId, u64)> = after
+            .iter()
+            .copied()
+            .filter(|&(group, stamp)| {
+                self.group_index(group)
+                    .is_some_and(|index| self.groups[index].returned() < stamp)
+            })
+            .collect();
+        let mut woke = false;
+        for index in 0..self.arenas.bounds.len() {
+            if !self.arenas.bounds[index].move_clones.remove(&copy_id) {
+                continue;
+            }
+            for &(group, stamp) in &pending {
+                self.arenas.bounds[index]
+                    .deferred_until
+                    .entry(group)
+                    .and_modify(|cur| *cur = (*cur).max(stamp))
+                    .or_insert(stamp);
+            }
+            if self.arenas.bounds[index].move_clones.is_empty()
+                && self.arenas.bounds[index].move_readers.is_empty()
+                && self.arenas.bounds[index].moving.is_empty()
+                && !self.has_pending_deferred_retires(&self.arenas.bounds[index])
+            {
+                self.arenas.bounds[index].freed = true;
+                if matches!(
+                    self.arenas.bounds[index].compact,
+                    Some(CompactState::Probing { .. })
+                ) {
+                    self.arenas.bounds[index].compact = Some(CompactState::Preparing);
+                }
+                woke = true;
+            }
+        }
+        if woke {
+            self.approach_bounds(Some(&[]));
         }
     }
 
@@ -1650,10 +1864,13 @@ impl Scheduler {
         if pages.is_empty() || self.arenas.bounds.is_empty() {
             return;
         }
-        for bound in &mut self.arenas.bounds {
-            let arena = bound.arena;
-            let was_moving = !bound.moving.is_empty();
-            let probing = matches!(bound.compact, Some(CompactState::Probing { .. }));
+        for index in 0..self.arenas.bounds.len() {
+            let arena = self.arenas.bounds[index].arena;
+            let was_moving = !self.arenas.bounds[index].moving.is_empty();
+            let probing = matches!(
+                self.arenas.bounds[index].compact,
+                Some(CompactState::Probing { .. })
+            );
             if !was_moving && !probing {
                 continue;
             }
@@ -1663,17 +1880,22 @@ impl Scheduler {
                     continue;
                 }
                 touched = true;
-                if !bound.moving.is_empty() {
-                    bound.moving.remove_offset(page.offset);
+                if !self.arenas.bounds[index].moving.is_empty() {
+                    self.arenas.bounds[index].moving.remove_offset(page.offset);
                 } else if probing {
                     break;
                 }
             }
-            if was_moving && bound.moving.is_empty() {
-                bound.freed = true;
+            if was_moving
+                && self.arenas.bounds[index].moving.is_empty()
+                && self.arenas.bounds[index].move_readers.is_empty()
+                && self.arenas.bounds[index].move_clones.is_empty()
+                && !self.has_pending_deferred_retires(&self.arenas.bounds[index])
+            {
+                self.arenas.bounds[index].freed = true;
             }
             if touched && probing {
-                bound.compact = Some(CompactState::Preparing);
+                self.arenas.bounds[index].compact = Some(CompactState::Preparing);
             }
         }
     }
@@ -1844,6 +2066,9 @@ impl Scheduler {
                 || !self.arenas.bounds[index].offloading.is_empty()
                 || self.arenas.bounds[index].freed
                 || !self.arenas.bounds[index].moving.is_empty()
+                || !self.arenas.bounds[index].move_readers.is_empty()
+                || !self.arenas.bounds[index].move_clones.is_empty()
+                || self.has_pending_deferred_retires(&self.arenas.bounds[index])
                 || self.allocator.has_unstarted(arena)
                 || self.pair.has_moves()
                 || !self.tier.listing.is_empty()
@@ -3217,6 +3442,8 @@ mod tests {
             deferred_until: std::collections::BTreeMap::new(),
             compact: None,
             moving: MovingSet::default(),
+            move_readers: std::collections::HashSet::new(),
+            move_clones: std::collections::HashSet::new(),
         });
         assert!(sched.is_yielding(req_id));
         assert!(sched.has_yielding());
@@ -3250,6 +3477,8 @@ mod tests {
             deferred_until: std::collections::BTreeMap::new(),
             compact: None,
             moving: MovingSet::default(),
+            move_readers: std::collections::HashSet::new(),
+            move_clones: std::collections::HashSet::new(),
         });
         assert!(sched.is_yielding(req_id));
         sched.end_bounds(Some(0));
@@ -4029,9 +4258,9 @@ mod tests {
         assert!(moving.is_empty());
 
         // Overlapping moves and self-offset edge cases clear cleanly via either endpoint.
-        moving.insert(100, 200);
-        moving.insert(200, 300);
-        moving.insert(400, 400);
+        moving.insert(1, 100, 200);
+        moving.insert(2, 200, 300);
+        moving.insert(3, 400, 400);
         moving.remove_offset(200);
         assert!(!moving.is_empty());
         moving.remove_offset(400);
@@ -4040,7 +4269,7 @@ mod tests {
         // M3-scale compaction wave: 18,343 moves cleared by 50,000 freed pages.
         const MOVES: u64 = 18_343;
         for i in 0..MOVES {
-            moving.insert(1_000_000 + i * 64, i * 64);
+            moving.insert(i, 1_000_000 + i * 64, i * 64);
         }
         assert!(!moving.is_empty());
         for i in 0..50_000u64 {
@@ -4052,5 +4281,291 @@ mod tests {
             moving.remove_offset(offset);
         }
         assert!(moving.is_empty());
+    }
+
+    /// Regression for the two-host `E03 dp8 -> tp8` (`stall-03-tp8`) 40.3s AB-BA deadlock:
+    /// when a cross-host `precopy` `Import` copy reads a source page being moved during
+    /// `BoundMode::Reclaim`, `BufferPool::answered` parks the move end in `HeldEnd` without
+    /// emitting `Completion::Freed`. Once the worker submits `Request::Moved { id, after: [] }`,
+    /// the bound must clear the move, queue a follow-up `Request::SetTarget` strictly behind
+    /// `Request::Moved`, and immediately settle `Bounded::Held` on a short `Completion::Resized`
+    /// instead of waiting forever for `Completion::Freed`.
+    #[test]
+    fn reclaim_bound_settles_held_after_moved_when_pool_holds_end_without_freed() {
+        let (mut sched, mut pool, submitted, _stamped) = make_scheduler();
+        finish_initial_listing(&mut sched, &mut pool);
+
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Bound(
+            0,
+            0,
+            None,
+            BoundMode::Reclaim {
+                tail: [].into(),
+                yields: false,
+                reservations: Reservations::default(),
+            },
+            reply_tx,
+        ));
+        sched.step();
+
+        let first_resize = drain_requests(&mut pool)
+            .into_iter()
+            .find_map(|(req_id, req)| {
+                matches!(req, PoolRequest::SetTarget { arena: 0, bytes: 0 }).then_some(req_id)
+            })
+            .expect("reclaim bound must submit initial SetTarget");
+
+        // Pool starts an intra-arena move out of the tail past bound 0 and answers the initial
+        // SetTarget short while the worker has not yet returned Request::Moved.
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Move {
+                id: 42,
+                page: Page {
+                    arena: 0,
+                    offset: PAGE,
+                    bytes: PAGE,
+                },
+                to: storage::runtime::Location::Page(Page {
+                    arena: 0,
+                    offset: 0,
+                    bytes: PAGE,
+                }),
+                after: Vec::new(),
+            },
+        );
+        push_completion(
+            &mut pool,
+            first_resize,
+            Completion::Resized { bytes: 2 * PAGE },
+        );
+        sched.step();
+
+        // While move 42 is still executing on the worker, the bound must neither answer Held
+        // prematurely nor spam another SetTarget.
+        assert_eq!(
+            reply_rx.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Empty),
+            "reclaim bound must wait while worker executes move 42"
+        );
+        let premature_resizes = drain_requests(&mut pool)
+            .into_iter()
+            .filter(|(_, req)| matches!(req, PoolRequest::SetTarget { .. }))
+            .count();
+        assert_eq!(
+            premature_resizes, 0,
+            "reclaim bound must not re-send SetTarget while move 42 is in flight"
+        );
+
+        // Drain the carrier batch spawned to execute move 42.
+        for batch in std::mem::take(&mut *submitted.lock().unwrap()) {
+            sched.apply(Message::Output(
+                batch,
+                Ok(BatchOutput {
+                    calls: Vec::new(),
+                    timing: TimingCounters::default(),
+                    forward_stats: None,
+                }),
+            ));
+        }
+
+        // Worker completes move 42 with `after: []`. Simulate `BufferPool` parking the move end
+        // in `HeldEnd` because an external precopy Import copy reads the source page (so NO
+        // `Completion::Freed` is emitted).
+        sched.apply(Message::Submit(vec![PoolRequest::Moved {
+            id: 42,
+            ok: true,
+            after: Vec::new(),
+        }]));
+        sched.step();
+
+        let drained = drain_requests(&mut pool);
+        let moved_pos = drained
+            .iter()
+            .position(|(_, req)| {
+                matches!(
+                    req,
+                    PoolRequest::Moved {
+                        id: 42,
+                        ok: true,
+                        ..
+                    }
+                )
+            })
+            .expect("Request::Moved(42) must be forwarded to the pool");
+        let (second_resize_pos, second_resize_id) = drained
+            .iter()
+            .enumerate()
+            .find_map(|(pos, (req_id, req))| {
+                matches!(req, PoolRequest::SetTarget { arena: 0, bytes: 0 })
+                    .then_some((pos, *req_id))
+            })
+            .expect("follow-up SetTarget must be submitted once Request::Moved settles the move");
+        assert!(
+            moved_pos < second_resize_pos,
+            "Request::Moved(42) must be queued strictly ahead of follow-up SetTarget (moved={moved_pos}, resize={second_resize_pos})"
+        );
+
+        // Pool answers short again (page still pinned by HeldEnd, still no Completion::Freed).
+        push_completion(
+            &mut pool,
+            second_resize_id,
+            Completion::Resized { bytes: 2 * PAGE },
+        );
+        sched.step();
+
+        assert!(
+            matches!(reply_rx.try_recv(), Ok(Bounded::Held { .. })),
+            "reclaim bound must settle Bounded::Held immediately on short Resized after Request::Moved even without Completion::Freed"
+        );
+        let extra_resizes = drain_requests(&mut pool)
+            .into_iter()
+            .filter(|(_, req)| matches!(req, PoolRequest::SetTarget { .. }))
+            .count();
+        assert_eq!(
+            extra_resizes, 0,
+            "settled bound must not submit extra SetTarget"
+        );
+    }
+
+    /// Verifies that when a worker's `Request::Moved { id, after }` carries an unreturned GPU
+    /// batch stamp, `BoundMode::Reclaim` defers its follow-up `SetTarget` until that batch stamp
+    /// retires, and then settles `Bounded::Held` on a short `Resized` even if `BufferPool` parks
+    /// the move end in `HeldEnd` without emitting `Completion::Freed`.
+    #[test]
+    fn reclaim_bound_waits_for_deferred_moved_stamp_then_settles_held_on_held_end() {
+        let (mut sched, mut pool, submitted, _stamped) = make_scheduler();
+        finish_initial_listing(&mut sched, &mut pool);
+
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Bound(
+            0,
+            0,
+            None,
+            BoundMode::Reclaim {
+                tail: [].into(),
+                yields: false,
+                reservations: Reservations::default(),
+            },
+            reply_tx,
+        ));
+        sched.step();
+
+        let first_resize = drain_requests(&mut pool)
+            .into_iter()
+            .find_map(|(req_id, req)| {
+                matches!(req, PoolRequest::SetTarget { arena: 0, bytes: 0 }).then_some(req_id)
+            })
+            .expect("reclaim bound must submit initial SetTarget");
+
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Move {
+                id: 43,
+                page: Page {
+                    arena: 0,
+                    offset: PAGE,
+                    bytes: PAGE,
+                },
+                to: storage::runtime::Location::Page(Page {
+                    arena: 0,
+                    offset: 0,
+                    bytes: PAGE,
+                }),
+                after: Vec::new(),
+            },
+        );
+        push_completion(
+            &mut pool,
+            first_resize,
+            Completion::Resized { bytes: 2 * PAGE },
+        );
+        sched.step();
+        let _ = drain_requests(&mut pool);
+
+        // Keep the carrier batch in flight so its stamp is not yet returned.
+        let carriers = std::mem::take(&mut *submitted.lock().unwrap());
+        assert_eq!(carriers.len(), 1, "expected one carrier batch for move 43");
+        let carrier = carriers.into_iter().next().unwrap();
+        let group = carrier.group;
+        let stamp = sched.groups[0].submitted;
+        assert!(
+            sched.groups[0].returned() < stamp,
+            "test setup: carrier batch stamp must be unreturned"
+        );
+
+        // Worker returns `Request::Moved` gated on the still-running carrier batch stamp.
+        sched.apply(Message::Submit(vec![PoolRequest::Moved {
+            id: 43,
+            ok: true,
+            after: vec![(group, stamp)],
+        }]));
+        sched.step();
+
+        let drained = drain_requests(&mut pool);
+        assert!(
+            drained.iter().any(|(_, req)| matches!(
+                req,
+                PoolRequest::Moved {
+                    id: 43,
+                    ok: true,
+                    ..
+                }
+            )),
+            "Request::Moved(43) must be forwarded immediately"
+        );
+        assert!(
+            !drained
+                .iter()
+                .any(|(_, req)| matches!(req, PoolRequest::SetTarget { .. })),
+            "follow-up SetTarget must wait until deferred stamp {stamp} retires"
+        );
+        assert_eq!(
+            reply_rx.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Empty),
+            "bound must not answer Held while deferred move stamp is still unreturned"
+        );
+
+        // Carrier batch completes (advancing returned >= stamp), while BufferPool still emits NO
+        // Completion::Freed (HeldEnd).
+        sched.apply(Message::Output(
+            carrier,
+            Ok(BatchOutput {
+                calls: Vec::new(),
+                timing: TimingCounters::default(),
+                forward_stats: None,
+            }),
+        ));
+        sched.step();
+
+        let second_resize = drain_requests(&mut pool)
+            .into_iter()
+            .find_map(|(req_id, req)| {
+                matches!(req, PoolRequest::SetTarget { arena: 0, bytes: 0 }).then_some(req_id)
+            })
+            .expect("follow-up SetTarget must fire as soon as deferred stamp retires");
+
+        push_completion(
+            &mut pool,
+            second_resize,
+            Completion::Resized { bytes: 2 * PAGE },
+        );
+        sched.step();
+
+        assert!(
+            matches!(reply_rx.try_recv(), Ok(Bounded::Held { .. })),
+            "reclaim bound must settle Bounded::Held after deferred stamp retires even without Completion::Freed"
+        );
+        let extra_resizes = drain_requests(&mut pool)
+            .into_iter()
+            .filter(|(_, req)| matches!(req, PoolRequest::SetTarget { .. }))
+            .count();
+        assert_eq!(
+            extra_resizes, 0,
+            "settled bound must not submit extra SetTarget"
+        );
     }
 }
