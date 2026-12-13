@@ -1655,8 +1655,27 @@ impl Sessions {
         let Some(record) = self.persistent.host_regions.get(&key) else {
             return Err(invalid(&format!("no host region {region} is attached")));
         };
-        // The bytes of one unit on this host: one part of each of its ranks here.
-        let unit_here: u64 = record.parts.values().map(|part| part.bytes).sum();
+        // The bytes of one unit on this host: the greater of realized local parts and the local
+        // share declared by the region's total parts minus remote peers. Checking declared local
+        // parts ensures a first `ReserveHost` issued before ranks finish `Request::HostPart`
+        // still enforces host admission rather than admitting 0 bytes blindly.
+        let realized_here: u64 = record.parts.values().map(|part| part.bytes).sum();
+        let declared_here: u64 = record
+            .unit_bytes
+            .checked_div(record.part_bytes)
+            .and_then(|count| u32::try_from(count).ok())
+            .map(|count| {
+                let remote_count = session
+                    .remote_parts
+                    .iter()
+                    .map(|(part, _)| *part)
+                    .filter(|part| *part < count)
+                    .collect::<BTreeSet<u32>>()
+                    .len() as u32;
+                u64::from(count.saturating_sub(remote_count)).saturating_mul(record.part_bytes)
+            })
+            .unwrap_or(0);
+        let unit_here = realized_here.max(declared_here);
         let (active, range) = (record.promised_units(), record.limit);
         let in_range = range.min(limit).saturating_sub(active);
         let grow = admitted.map_or(0, |units| in_range.min(units));

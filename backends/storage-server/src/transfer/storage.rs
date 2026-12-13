@@ -46,22 +46,161 @@ use super::transport::{RegionHandle, RegisteredRange};
 /// made for it.
 static IDS: AtomicU64 = AtomicU64::new(1);
 
+/// Returns the host OS page size in bytes (`sysconf(_SC_PAGESIZE)`).
+pub(super) fn os_page_size() -> usize {
+    // SAFETY: `sysconf(_SC_PAGESIZE)` is thread-safe and has no preconditions.
+    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    usize::try_from(size)
+        .ok()
+        .filter(|&n| n > 0)
+        .unwrap_or(4096)
+}
+
+/// Greatest common divisor for alignment calculations.
+fn gcd_usize(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let rem = a % b;
+        a = b;
+        b = rem;
+    }
+    a
+}
+
+/// Least common multiple of two positive alignments, saturating cleanly on overflow.
+pub(super) fn lcm_usize(a: usize, b: usize) -> usize {
+    let a = a.max(1);
+    let b = b.max(1);
+    let g = gcd_usize(a, b).max(1);
+    (a / g).saturating_mul(b).max(1)
+}
+
+/// Alignment floor in bytes for registering subranges of `descriptor`: the maximum of the host OS
+/// page size and the backing `memfd` block size (`fstat.st_blksize`, which reflects hugetlb page
+/// size when huge pages back the descriptor).
+fn descriptor_page_size(descriptor: &OwnedFd) -> usize {
+    let os_page = os_page_size();
+    let blk = rustix::fs::fstat(descriptor)
+        .ok()
+        .and_then(|stat| usize::try_from(stat.st_blksize).ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(os_page);
+    os_page.max(blk)
+}
+
+/// Hardware segment granularity in bytes for incremental host RDMA registration when no GPU
+/// context owns the registration: the first visible GPU's CUDA VMM granularity when any GPU is
+/// present, else the kernel's transparent hugepage PMD size if reported, else `page_size`.
+fn rdma_host_granularity(gpus: &Gpus, page_size: usize) -> usize {
+    if let Some(gpu) = gpus.iter().next()
+        && let Ok(gran) = platform::PhysicalAllocation::granularity(gpu.device)
+        && gran > 0
+    {
+        return lcm_usize(gran, page_size);
+    }
+    if let Ok(text) = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size")
+        && let Ok(pmd) = text.trim().parse::<usize>()
+        && pmd > 0
+    {
+        return lcm_usize(pmd, page_size);
+    }
+    page_size
+}
+
+/// Maps a host `memfd` once (`MAP_SHARED`, touching zero sparse pages) and lazily registers only
+/// the fixed-stride segments actually reached by transfers.
+///
+/// Field drop order is load-bearing: `segments` drop (unregistering with CUDA) before `map`
+/// unmaps the virtual address range.
+pub(super) struct SegmentedHostRange<R> {
+    segments: Mutex<HashMap<usize, Arc<TryOnce<R>>>>,
+    segment_bytes: usize,
+    length: usize,
+    map: HostMap,
+}
+
+impl<R> SegmentedHostRange<R> {
+    pub(super) fn new(map: HostMap, length: usize, segment_bytes: usize) -> Result<Self, String> {
+        if length == 0 {
+            return Err("host storage cannot be empty".into());
+        }
+        if segment_bytes == 0 {
+            return Err("host segment granularity must be positive".into());
+        }
+        if map.bytes() < length {
+            return Err(format!(
+                "host mapping of {} bytes cannot cover {length} bytes",
+                map.bytes()
+            ));
+        }
+        Ok(Self {
+            segments: Mutex::new(HashMap::new()),
+            segment_bytes,
+            length,
+            map,
+        })
+    }
+
+    /// Byte bounds `(seg_start, seg_len)` of `seg_idx` within `[0, self.length)`.
+    pub(super) fn segment_bounds(&self, seg_idx: usize) -> Result<(usize, usize), String> {
+        let seg_start = seg_idx
+            .checked_mul(self.segment_bytes)
+            .ok_or_else(|| "a host segment index overflows the address space".to_owned())?;
+        if seg_start >= self.length {
+            return Err(format!(
+                "host segment {seg_idx} starts at {seg_start}, past {} mapped bytes",
+                self.length
+            ));
+        }
+        let seg_len = self.segment_bytes.min(self.length - seg_start);
+        Ok((seg_start, seg_len))
+    }
+
+    /// Ensures segment `seg_idx` is registered via `register(ptr, seg_len)` and extracts `V` from
+    /// the live registration, returning `(value, seg_start)`.
+    ///
+    /// Slow registration runs outside `self.segments`'s lock; transient errors are never cached.
+    pub(super) fn ensure_segment<V>(
+        &self,
+        seg_idx: usize,
+        register: impl FnOnce(*mut u8, usize) -> Result<R, String>,
+        extract: impl FnOnce(&R) -> V,
+    ) -> Result<(V, u64), String> {
+        let (seg_start, seg_len) = self.segment_bounds(seg_idx)?;
+        let slot = {
+            let mut segments = ::service::lock(&self.segments);
+            Arc::clone(segments.entry(seg_idx).or_default())
+        };
+        let ptr = self.map.ptr_at(seg_start, seg_len)?;
+        let registered = slot.get_or_try_init(|| register(ptr, seg_len))?;
+        Ok((extract(registered), seg_start as u64))
+    }
+}
+
+type RemoteSegmentMap = HashMap<(Transport, usize), Arc<TryOnce<RegisteredRange>>>;
+
 /// One allocation the server gave.
 pub(super) struct Mapping {
     id: u64,
     end: LinkEnd,
     bytes: u64,
     writable: bool,
+    /// Backing alignment floor in bytes for host allocations (`max(os_page, st_blksize)`).
+    host_page_size: usize,
+    /// Fixed-stride segment size in bytes for incremental host RDMA registrations.
+    host_rdma_segment_bytes: usize,
     /// For a device allocation: its GPU, as this process numbers it, and
     /// every GPU that can address it; `None` when this process does not
     /// see the GPU.
     device: Option<(DeviceId, Vec<DeviceId>)>,
     /// Drops what live GPU sessions made for this allocation once no copy holds it.
     on_drop: Arc<dyn Fn(u64) + Send + Sync>,
-    /// A host allocation's per-transport RDMA registrations (NIXL and Mooncake), made at first
-    /// transfer or exposure. Declared before `host` so registrations deregister before the host
-    /// mapping is unmapped.
+    /// Whole-buffer RDMA registrations for compact non-sparse allocations (e.g. peer staging
+    /// chunks). Declared before `host` so registrations deregister before unmapping.
     remote: Mutex<HashMap<Transport, Arc<TryOnce<RegisteredRange>>>>,
+    /// Per-segment RDMA registrations for sparse host-region allocations, keyed by
+    /// `(transport, seg_idx)`. Declared before `host` so registrations deregister before
+    /// unmapping.
+    remote_segments: Mutex<RemoteSegmentMap>,
     host: TryOnce<HostMap>,
     /// The host NUMA node a host allocation's first page lies on, found at
     /// its first use.
@@ -147,14 +286,27 @@ impl Mapping {
                 .map(|found| (found.device, found.readers.clone())),
             LinkEnd::Host | LinkEnd::Remote { .. } => None,
         };
+        let host_page_size = if end == LinkEnd::Host {
+            descriptor_page_size(&descriptor)
+        } else {
+            os_page_size()
+        };
+        let host_rdma_segment_bytes = if end == LinkEnd::Host {
+            rdma_host_granularity(gpus, host_page_size)
+        } else {
+            host_page_size
+        };
         Self {
             id: IDS.fetch_add(1, Ordering::Relaxed),
             end,
             bytes,
             writable,
+            host_page_size,
+            host_rdma_segment_bytes,
             device,
             on_drop,
             remote: Mutex::new(HashMap::new()),
+            remote_segments: Mutex::new(HashMap::new()),
             host: TryOnce::new(),
             node: TryOnce::new(),
             descriptor,
@@ -172,19 +324,35 @@ impl Mapping {
         device: Option<(DeviceId, Vec<DeviceId>)>,
         on_drop: Arc<dyn Fn(u64) + Send + Sync>,
     ) -> Self {
+        let host_page_size = if end == LinkEnd::Host {
+            descriptor_page_size(&descriptor)
+        } else {
+            os_page_size()
+        };
         Self {
             id: IDS.fetch_add(1, Ordering::Relaxed),
             end,
             bytes,
             writable: true,
+            host_page_size,
+            host_rdma_segment_bytes: host_page_size,
             device,
             on_drop,
             remote: Mutex::new(HashMap::new()),
+            remote_segments: Mutex::new(HashMap::new()),
             host: TryOnce::new(),
             node: TryOnce::new(),
             descriptor,
             _hold: None,
         }
+    }
+
+    pub(super) fn backing_page_size(&self) -> usize {
+        self.host_page_size
+    }
+
+    pub(super) fn host_rdma_segment_bytes(&self) -> u64 {
+        self.host_rdma_segment_bytes as u64
     }
 
     pub(super) fn id(&self) -> u64 {
@@ -367,6 +535,46 @@ impl Mapping {
         Ok(registration.region())
     }
 
+    /// Registers a single fixed-stride segment `seg_idx` of this host allocation for `transport`
+    /// on first use via `register(address, len, writable)`, returning `(RegionHandle, seg_start)`.
+    ///
+    /// Sparse host-region `memfd`s span hundreds of GiB of virtual address range; registering one
+    /// fixed-stride segment at a time prevents RDMA memory registration (`ibv_reg_mr`) from
+    /// faulting and pinning the unfaulted sparse tail into physical RAM.
+    pub(super) fn host_region_segment(
+        &self,
+        transport: Transport,
+        seg_idx: usize,
+        segment_bytes: usize,
+        register: impl FnOnce(u64, usize, bool) -> Result<RegisteredRange, String>,
+    ) -> Result<(RegionHandle, u64), String> {
+        if self.end != LinkEnd::Host {
+            return Err("a device allocation registers in its GPU's session".into());
+        }
+        if segment_bytes == 0 {
+            return Err("host RDMA segment granularity must be positive".into());
+        }
+        let total = self.length()?;
+        let seg_start = seg_idx
+            .checked_mul(segment_bytes)
+            .ok_or_else(|| "a host RDMA segment index overflows the address space".to_owned())?;
+        if seg_start >= total {
+            return Err(format!(
+                "host RDMA segment {seg_idx} starts at {seg_start}, past {total} mapped bytes"
+            ));
+        }
+        let seg_len = segment_bytes.min(total - seg_start);
+        let slot = {
+            let mut remote = ::service::lock(&self.remote_segments);
+            Arc::clone(remote.entry((transport, seg_idx)).or_default())
+        };
+        let registration = slot.get_or_try_init(|| {
+            let ptr = self.host_map()?.ptr_at(seg_start, seg_len)?;
+            register(ptr as u64, seg_len, self.writable)
+        })?;
+        Ok((registration.region(), seg_start as u64))
+    }
+
     pub(super) fn length(&self) -> Result<usize, String> {
         usize::try_from(self.bytes).map_err(|_| "the allocation exceeds the address space".into())
     }
@@ -467,6 +675,10 @@ impl HostMap {
 
     pub(super) fn address(&self) -> u64 {
         self.address as u64
+    }
+
+    pub(super) fn bytes(&self) -> usize {
+        self.bytes
     }
 
     /// Returns a pointer to `offset` after validating `[offset, offset + bytes)` lies within the
@@ -584,5 +796,152 @@ mod tests {
         });
         assert_eq!(second.unwrap_err(), "second transient failure");
         assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn sparse_two_gib_memfd_segmented_registration_pins_only_touched_segments() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const TWO_GIB: usize = 2 << 30;
+        let (fd, _) =
+            crate::memory::shared_memory("test-sparse-2gib", TWO_GIB as u64, None, false).unwrap();
+        let blocks_bytes = |f: &OwnedFd| -> u64 {
+            let stat = rustix::fs::fstat(f).unwrap();
+            (stat.st_blocks as u64).saturating_mul(512)
+        };
+        assert_eq!(
+            blocks_bytes(&fd),
+            0,
+            "fresh sparse memfd must allocate 0 blocks"
+        );
+
+        let page = descriptor_page_size(&fd);
+        let segment_bytes = lcm_usize(2 << 20, page);
+        assert!(
+            segment_bytes < TWO_GIB / 64,
+            "segment size {segment_bytes} must be far smaller than 2 GiB"
+        );
+
+        let map = HostMap::new(&fd, TWO_GIB, true).unwrap();
+        let base_addr = map.address() as usize;
+        assert_eq!(
+            blocks_bytes(&fd),
+            0,
+            "mmap(MAP_SHARED) over a 2 GiB sparse memfd must fault 0 pages"
+        );
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        struct FakeReg {
+            addr: usize,
+            len: usize,
+            drops: Arc<AtomicUsize>,
+        }
+        impl Drop for FakeReg {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        let range = SegmentedHostRange::<FakeReg>::new(map, TWO_GIB, segment_bytes).unwrap();
+        let mut seen = Vec::new();
+
+        // Transient registration error must not be cached.
+        let err = range
+            .ensure_segment(
+                0,
+                |_ptr, _len| Err("transient cuda register error".to_owned()),
+                |r| (r.addr, r.len),
+            )
+            .unwrap_err();
+        assert_eq!(err, "transient cuda register error");
+
+        // Register segment 0 (offset 0) and a high segment at 1 GiB without touching anything
+        // between them or in the remaining 1 GiB tail.
+        let mid_seg = (1 << 30) / segment_bytes;
+        for &seg in &[0usize, mid_seg] {
+            let drops_clone = Arc::clone(&drops);
+            let ((addr, len), seg_start) = range
+                .ensure_segment(
+                    seg,
+                    |ptr, seg_len| {
+                        seen.push((ptr as usize - base_addr, seg_len));
+                        // Write a single byte inside the registered segment to fault only one page.
+                        // SAFETY: `ptr` is valid and writable for `seg_len` bytes inside `HostMap`.
+                        unsafe { std::ptr::write_volatile(ptr, 0xA5) };
+                        Ok(FakeReg {
+                            addr: ptr as usize,
+                            len: seg_len,
+                            drops: drops_clone,
+                        })
+                    },
+                    |r| (r.addr, r.len),
+                )
+                .unwrap();
+            assert_eq!(seg_start as usize, seg * segment_bytes);
+            assert_eq!(addr, base_addr + seg * segment_bytes);
+            assert_eq!(len, segment_bytes);
+        }
+
+        // Re-fetching an already registered segment hits cache with zero extra registration calls.
+        let ((cached_addr, cached_len), cached_start) = range
+            .ensure_segment(
+                0,
+                |_ptr, _len| panic!("already-registered segment must not re-register"),
+                |r| (r.addr, r.len),
+            )
+            .unwrap();
+        assert_eq!(
+            (cached_addr, cached_len, cached_start),
+            (base_addr, segment_bytes, 0)
+        );
+        assert_eq!(
+            seen,
+            vec![(0, segment_bytes), (mid_seg * segment_bytes, segment_bytes)],
+            "only the two touched segments may be registered, never the full 2 GiB sparse file"
+        );
+        let allocated = blocks_bytes(&fd);
+        assert!(
+            allocated > 0 && allocated <= (2 * segment_bytes) as u64,
+            "sparse 2 GiB memfd allocated {allocated} bytes; expected <= 2 segments ({})",
+            2 * segment_bytes
+        );
+
+        drop(range);
+        assert_eq!(
+            drops.load(Ordering::Acquire),
+            2,
+            "both registered segments must unregister cleanly on drop"
+        );
+
+        // Verify cross-host RDMA segmented registration (`Mapping::host_region_segment`) likewise
+        // passes only `segment_bytes` (never the 2 GiB total) and does not cache transient errors.
+        let gpus = Gpus::of(&[]).unwrap();
+        let mapping = Mapping::new(
+            LinkEnd::Host,
+            TWO_GIB as u64,
+            true,
+            fd,
+            &gpus,
+            Arc::new(|_| {}),
+            None,
+        );
+        let mut rdma_calls = Vec::new();
+        let rdma_err = mapping
+            .host_region_segment(
+                Transport::Nixl,
+                mid_seg,
+                segment_bytes,
+                |addr, len, writable| {
+                    rdma_calls.push((addr, len, writable));
+                    Err("transient rdma register".to_owned())
+                },
+            )
+            .unwrap_err();
+        assert_eq!(rdma_err, "transient rdma register");
+        assert_eq!(rdma_calls.len(), 1);
+        assert_eq!(rdma_calls[0].1, segment_bytes);
+        assert!(rdma_calls[0].2);
+        let expected_addr = mapping.host_address().unwrap() + (mid_seg * segment_bytes) as u64;
+        assert_eq!(rdma_calls[0].0, expected_addr);
     }
 }
