@@ -89,7 +89,7 @@ pub struct Switching {
 /// Decisive outcome recorded by a target node for a switchover revision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
-pub enum SwitchoverOutcome {
+pub enum SwitchoverDecision {
     Taken,
     Refused { reason: String },
 }
@@ -99,7 +99,7 @@ pub enum SwitchoverOutcome {
 pub struct SwitchoverAnswer {
     pub revision: u64,
     #[serde(flatten)]
-    pub outcome: SwitchoverOutcome,
+    pub outcome: SwitchoverDecision,
 }
 
 /// One stored revision serialized for cross-host leader switchover.
@@ -863,7 +863,7 @@ impl Revisions {
         let record = self.record_converged(number, seconds, (None, None))?;
         self.write_switchover_answer(&SwitchoverAnswer {
             revision: number,
-            outcome: SwitchoverOutcome::Taken,
+            outcome: SwitchoverDecision::Taken,
         })?;
         self.make_current(number)?;
         Ok(record)
@@ -1518,7 +1518,7 @@ mod tests {
             new.switchover_answer().unwrap(),
             Some(SwitchoverAnswer {
                 revision: r2,
-                outcome: SwitchoverOutcome::Taken,
+                outcome: SwitchoverDecision::Taken,
             })
         );
         let (loaded, _) = new.load(r2).unwrap();

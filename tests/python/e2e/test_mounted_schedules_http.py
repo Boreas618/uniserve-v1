@@ -228,7 +228,7 @@ def test_two_schedules_composed_by_role_divide_prefill_and_decode_under_load(
 #: The first module: the model package `qwen3` and `schedules::hierarchical`
 #: by role, `schedules::arrival` at both child paths.
 ROLE_MAIN = """
-use schedules::arrival::Arrival;
+use schedules::arrival::Fcfs;
 use schedules::hierarchical::{
     DECODE, Division, PREFILL, register, register_child,
 };
@@ -236,8 +236,8 @@ use schedules::hierarchical::{
 fn main() {
     qwen3::register();
     register(Division::role(0.5));
-    register_child(PREFILL, Arrival::default());
-    register_child(DECODE, Arrival::default());
+    register_child(PREFILL, Fcfs::default());
+    register_child(DECODE, Fcfs::default());
 }
 """
 
@@ -245,7 +245,7 @@ fn main() {
 #: `schedules::shortest_first` at `schedule/prefill`. Its module differs from
 #: the first in host code alone: a program.
 PROGRAM_MAIN = """
-use schedules::arrival::Arrival;
+use schedules::arrival::Fcfs;
 use schedules::hierarchical::{
     DECODE, Division, PREFILL, register, register_child,
 };
@@ -255,14 +255,14 @@ fn main() {
     qwen3::register();
     register(Division::role(0.5));
     register_child(PREFILL, ShortestFirst);
-    register_child(DECODE, Arrival::default());
+    register_child(DECODE, Fcfs::default());
 }
 """
 
 #: A generation: the kernel package `two-pass-rms-norm` added, and the
 #: schedule by role again.
 GENERATION_MAIN = """
-use schedules::arrival::Arrival;
+use schedules::arrival::Fcfs;
 use schedules::hierarchical::{
     DECODE, Division, PREFILL, register, register_child,
 };
@@ -271,8 +271,8 @@ fn main() {
     qwen3::register();
     two_pass_rms_norm::register(256);
     register(Division::role(0.5));
-    register_child(PREFILL, Arrival::default());
-    register_child(DECODE, Arrival::default());
+    register_child(PREFILL, Fcfs::default());
+    register_child(DECODE, Fcfs::default());
 }
 """
 

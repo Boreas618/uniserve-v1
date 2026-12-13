@@ -61,13 +61,20 @@ pub(super) enum Awaited {
     Publish(core::Publish),
     Keep(core::KeepWeights),
     Stop(core::Stop),
+    /// Advisory `GiveUpEpochs` RPC awaiting a node reply for logging only (never blocks
+    /// quiescence or produces a core input).
+    GiveUp {
+        update: u64,
+        host: String,
+    },
 }
 
-/// What carrying out one effect left: its request in flight, or its end at once (the request
-/// could not be sent).
+/// What carrying out one effect left: its request in flight, its end at once (the request
+/// could not be sent), or nothing further to report to the core machine.
 pub(super) enum Sent {
     Awaiting(Awaiting),
     Ended(core::Input),
+    Logged,
 }
 
 /// Sends the request `effect` makes, at `now` (`now_ns` on the updater's clock).
@@ -91,6 +98,7 @@ pub(super) fn send(processes: &mut Processes, effect: Awaited, now: Instant, now
             .map(|id| (id, PUBLISH_BOUND)),
         Awaited::Keep(keep) => processes.send_keep(keep).map(|id| (id, KEEP_BOUND)),
         Awaited::Stop(stop) => processes.send_stop(stop).map(|id| (id, STOP_BOUND)),
+        Awaited::GiveUp { .. } => Err("give-up is sent via send_give_up".to_owned()),
     };
     match sent {
         Ok((id, bound)) => Sent::Awaiting(Awaiting {
@@ -121,6 +129,34 @@ pub(super) fn send_copy(
     }
 }
 
+/// Sends an advisory `GiveUpEpochs` notice to `host` for `epochs`; replies are logged on arrival
+/// and produce no core input.
+pub(super) fn send_give_up(
+    processes: &mut Processes,
+    update: u64,
+    host: String,
+    epochs: &[u64],
+    now: Instant,
+) -> Option<Awaiting> {
+    match processes.send_give_up(&host, epochs) {
+        Ok(id) => Some(Awaiting {
+            id,
+            deadline: now + PUBLISH_BOUND,
+            effect: Awaited::GiveUp { update, host },
+        }),
+        Err(error) => {
+            tracing::warn!(
+                update,
+                host = %host,
+                ?epochs,
+                %error,
+                "the node could not be told the update gave its target up"
+            );
+            None
+        }
+    }
+}
+
 /// The end of `effect` whose request could not be sent, for `reason`: nothing reached a node.
 fn failed(processes: &mut Processes, effect: Awaited, reason: String, now_ns: u64) -> core::Input {
     match effect {
@@ -135,6 +171,7 @@ fn failed(processes: &mut Processes, effect: Awaited, reason: String, now_ns: u6
         Awaited::Publish(publish) => publish.failed(reason, now_ns),
         Awaited::Keep(keep) => keep.failed(reason, now_ns),
         Awaited::Stop(stop) => stop.unknown(reason, now_ns),
+        Awaited::GiveUp { .. } => unreachable!("GiveUp is sent via send_give_up"),
     }
 }
 
@@ -191,6 +228,32 @@ pub(super) fn answer(
             Ok(()) => stop.exited(now_ns),
             Err(reason) => stop.unknown(reason, now_ns),
         },
+        Awaited::GiveUp { update, host } => {
+            if let Some(reply) = reply {
+                match &reply.kind {
+                    _ if !reply.error.is_empty() => tracing::warn!(
+                        update,
+                        host = %host,
+                        error = %reply.error,
+                        "the node did not give the update's target up"
+                    ),
+                    Some(process::reply::Kind::EpochsGivenUp(given)) if !given.given_up => {
+                        tracing::warn!(
+                            update,
+                            host = %host,
+                            "the node's Storage Server predates giving an epoch up; the target's \
+                             booking returns when the target stops"
+                        );
+                    }
+                    _ => tracing::info!(
+                        update,
+                        host = %host,
+                        "the node gave the update's target up"
+                    ),
+                }
+            }
+            return Sent::Logged;
+        }
     };
     Sent::Ended(ended)
 }

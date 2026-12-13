@@ -52,7 +52,7 @@ impl Connections {
         assert(entries_to_map(self.connections@).dom().contains(cid) && fl.len >= 1);
     }
 
-    pub(super) fn fault(&mut self, fault: ConnectionFault)
+    pub(super) fn fault(&mut self, fault: ConnectionError)
         requires
             old(self).inv(),
         ensures
@@ -257,20 +257,20 @@ impl Connections {
                 || Self::spec_accept(*old(self), *final(self), listener, connection),
     {
         if self.execing {
-            self.fault(ConnectionFault::ExecInProgress);
+            self.fault(ConnectionError::ExecInProgress);
             return;
         }
         if listener_search(&self.listeners, listener).is_err() {
-            self.fault(ConnectionFault::UnknownListener(listener));
+            self.fault(ConnectionError::UnknownListener(listener));
             return;
         }
         if !matches!(self.state(connection), ConnState::Unused) {
-            self.fault(ConnectionFault::ConnectionAlreadyUsed(connection));
+            self.fault(ConnectionError::ConnectionAlreadyUsed(connection));
             return;
         }
         // C4: the connection settles the take the backend was granted before it took it.
         if self.taking == 0 {
-            self.fault(ConnectionFault::NotTaken(listener));
+            self.fault(ConnectionError::NotTaken(listener));
             return;
         }
         self.open_conn(connection);
@@ -301,11 +301,11 @@ impl Connections {
     {
         // C4: no dial begins once an exec stopped the intake, so the handover settles them all.
         if self.execing || !self.intake_open {
-            self.fault(ConnectionFault::IntakeStopped);
+            self.fault(ConnectionError::IntakeStopped);
             return;
         }
         if self.dialing == u64::MAX {
-            self.fault(ConnectionFault::TooManyDials);
+            self.fault(ConnectionError::TooManyDials);
             return;
         }
         self.dialing = self.dialing + 1;
@@ -321,16 +321,16 @@ impl Connections {
                 || Self::spec_establish(*old(self), *final(self), connection),
     {
         if self.execing {
-            self.fault(ConnectionFault::ExecInProgress);
+            self.fault(ConnectionError::ExecInProgress);
             return;
         }
         if !matches!(self.state(connection), ConnState::Unused) {
-            self.fault(ConnectionFault::ConnectionAlreadyUsed(connection));
+            self.fault(ConnectionError::ConnectionAlreadyUsed(connection));
             return;
         }
         // C4: the connection settles the dial the backend was asked before it dialed.
         if self.dialing == 0 {
-            self.fault(ConnectionFault::NoDial);
+            self.fault(ConnectionError::NoDial);
             return;
         }
         self.open_conn(connection);
@@ -357,7 +357,7 @@ impl Connections {
                 || Self::spec_dial_failed(*old(self), *final(self)),
     {
         if self.dialing == 0 {
-            self.fault(ConnectionFault::NoDial);
+            self.fault(ConnectionError::NoDial);
             return;
         }
         self.dialing = self.dialing - 1;
@@ -372,11 +372,11 @@ impl Connections {
                 || Self::spec_socket_read(*old(self), *final(self), connection, bytes@),
     {
         if self.execing {
-            self.fault(ConnectionFault::ExecInProgress);
+            self.fault(ConnectionError::ExecInProgress);
             return;
         }
         let Ok(idx) = entries_search(&self.connections, connection) else {
-            self.fault(ConnectionFault::ConnectionNotOpen(connection));
+            self.fault(ConnectionError::ConnectionNotOpen(connection));
             return;
         };
         proof {
@@ -384,7 +384,7 @@ impl Connections {
         }
         let cur_total = self.connections[idx].1.rx_off + self.connections[idx].1.rx_buf.len();
         if bytes.len() > usize::MAX - cur_total {
-            self.fault(ConnectionFault::AcceptExceedsBuffer {
+            self.fault(ConnectionError::AcceptExceedsBuffer {
                 connection,
                 requested: bytes.len(),
                 available: usize::MAX - cur_total,
@@ -449,19 +449,19 @@ impl Connections {
                 || Self::spec_accept_start(*old(self), *final(self), connection, len),
     {
         if self.execing {
-            self.fault(ConnectionFault::ExecInProgress);
+            self.fault(ConnectionError::ExecInProgress);
             return;
         }
         if !self.engine_alive {
-            self.fault(ConnectionFault::EngineNotAlive);
+            self.fault(ConnectionError::EngineNotAlive);
             return;
         }
         if len == 0 {
-            self.fault(ConnectionFault::EmptyAccept(connection));
+            self.fault(ConnectionError::EmptyAccept(connection));
             return;
         }
         let Ok(idx) = entries_search(&self.connections, connection) else {
-            self.fault(ConnectionFault::ConnectionNotOpen(connection));
+            self.fault(ConnectionError::ConnectionNotOpen(connection));
             return;
         };
         // The bytes the handler already peeked: an entry still in flight refuses a second call,
@@ -472,7 +472,7 @@ impl Connections {
             Ok(f_idx) => {
                 let entry = self.accept_flight[f_idx].1;
                 if entry.peek_off < entry.len {
-                    self.fault(ConnectionFault::AcceptAlreadyInFlight(connection));
+                    self.fault(ConnectionError::AcceptAlreadyInFlight(connection));
                     return;
                 }
                 entry.peek_off
@@ -482,13 +482,13 @@ impl Connections {
         // C5: a call hands at least one byte the handler has not peeked; one over the bytes it
         // already answered `NeedMore` for would hand it nothing new.
         if len <= peek_off {
-            self.fault(ConnectionFault::EmptyAccept(connection));
+            self.fault(ConnectionError::EmptyAccept(connection));
             return;
         }
         let rx_off = self.connections[idx].1.rx_off;
         let available = self.connections[idx].1.rx_buf.len();
         if len > available {
-            self.fault(ConnectionFault::AcceptExceedsBuffer {
+            self.fault(ConnectionError::AcceptExceedsBuffer {
                 connection,
                 requested: len,
                 available,
@@ -596,15 +596,15 @@ impl Connections {
                 || Self::spec_accept_need_more(*old(self), *final(self), connection, generation),
     {
         if self.execing {
-            self.fault(ConnectionFault::ExecInProgress);
+            self.fault(ConnectionError::ExecInProgress);
             return;
         }
         if !self.engine_alive {
-            self.fault(ConnectionFault::EngineNotAlive);
+            self.fault(ConnectionError::EngineNotAlive);
             return;
         }
         if generation != self.engine_gen {
-            self.fault(ConnectionFault::StaleGeneration {
+            self.fault(ConnectionError::StaleGeneration {
                 connection,
                 expected: self.engine_gen,
                 found: generation,
@@ -612,13 +612,13 @@ impl Connections {
             return;
         }
         let Ok(f_idx) = entries_search(&self.accept_flight, connection) else {
-            self.fault(ConnectionFault::NoAcceptInFlight(connection));
+            self.fault(ConnectionError::NoAcceptInFlight(connection));
             return;
         };
         let flight = self.accept_flight[f_idx].1;
         // An entry whose handler peeked all its bytes is no call in flight.
         if flight.peek_off >= flight.len {
-            self.fault(ConnectionFault::NoAcceptInFlight(connection));
+            self.fault(ConnectionError::NoAcceptInFlight(connection));
             return;
         }
         // `inv()` guarantees `flight.generation == self.engine_gen`.
@@ -681,15 +681,15 @@ impl Connections {
                 || Self::spec_accept_commit(*old(self), *final(self), connection, generation, consumed),
     {
         if self.execing {
-            self.fault(ConnectionFault::ExecInProgress);
+            self.fault(ConnectionError::ExecInProgress);
             return;
         }
         if !self.engine_alive {
-            self.fault(ConnectionFault::EngineNotAlive);
+            self.fault(ConnectionError::EngineNotAlive);
             return;
         }
         if generation != self.engine_gen {
-            self.fault(ConnectionFault::StaleGeneration {
+            self.fault(ConnectionError::StaleGeneration {
                 connection,
                 expected: self.engine_gen,
                 found: generation,
@@ -697,17 +697,17 @@ impl Connections {
             return;
         }
         let Ok(c_idx) = entries_search(&self.connections, connection) else {
-            self.fault(ConnectionFault::ConnectionNotOpen(connection));
+            self.fault(ConnectionError::ConnectionNotOpen(connection));
             return;
         };
         let Ok(f_idx) = entries_search(&self.accept_flight, connection) else {
-            self.fault(ConnectionFault::NoAcceptInFlight(connection));
+            self.fault(ConnectionError::NoAcceptInFlight(connection));
             return;
         };
         let flight = self.accept_flight[f_idx].1;
         // An entry whose handler peeked all its bytes is no call in flight.
         if flight.peek_off >= flight.len {
-            self.fault(ConnectionFault::NoAcceptInFlight(connection));
+            self.fault(ConnectionError::NoAcceptInFlight(connection));
             return;
         }
         // `inv()` establishes `flight.generation == self.engine_gen`,
@@ -719,11 +719,11 @@ impl Connections {
             self.lemma_inv_flight_at(f_idx as int);
         }
         if consumed == 0 {
-            self.fault(ConnectionFault::EmptyAccept(connection));
+            self.fault(ConnectionError::EmptyAccept(connection));
             return;
         }
         if consumed > flight.len {
-            self.fault(ConnectionFault::AcceptExceedsBuffer {
+            self.fault(ConnectionError::AcceptExceedsBuffer {
                 connection,
                 requested: consumed,
                 available: flight.len,
@@ -822,15 +822,15 @@ impl Connections {
                 || Self::spec_handler_respond(*old(self), *final(self), connection, generation, bytes),
     {
         if self.execing {
-            self.fault(ConnectionFault::ExecInProgress);
+            self.fault(ConnectionError::ExecInProgress);
             return;
         }
         if !self.engine_alive {
-            self.fault(ConnectionFault::EngineNotAlive);
+            self.fault(ConnectionError::EngineNotAlive);
             return;
         }
         if generation != self.engine_gen {
-            self.fault(ConnectionFault::StaleGeneration {
+            self.fault(ConnectionError::StaleGeneration {
                 connection,
                 expected: self.engine_gen,
                 found: generation,
@@ -838,7 +838,7 @@ impl Connections {
             return;
         }
         let Ok(c_idx) = entries_search(&self.connections, connection) else {
-            self.fault(ConnectionFault::ConnectionNotOpen(connection));
+            self.fault(ConnectionError::ConnectionNotOpen(connection));
             return;
         };
         if bytes.len() == 0 {
@@ -852,7 +852,7 @@ impl Connections {
         }
         let offset = self.connections[c_idx].1.tx_off + self.connections[c_idx].1.tx_buf.len();
         if bytes.len() > usize::MAX - offset {
-            self.fault(ConnectionFault::WriteExceedsBuffer {
+            self.fault(ConnectionError::WriteExceedsBuffer {
                 connection,
                 requested: bytes.len(),
                 available: usize::MAX - offset,
@@ -931,18 +931,18 @@ impl Connections {
                 || Self::spec_socket_write(*old(self), *final(self), connection, offset, count),
     {
         if self.execing {
-            self.fault(ConnectionFault::ExecInProgress);
+            self.fault(ConnectionError::ExecInProgress);
             return;
         }
         let Ok(c_idx) = entries_search(&self.connections, connection) else {
-            self.fault(ConnectionFault::ConnectionNotOpen(connection));
+            self.fault(ConnectionError::ConnectionNotOpen(connection));
             return;
         };
         let committed = self.connections[c_idx].1.tx_off;
         // The report answers the write the machine handed at its committed offset: one of an
         // earlier handing, already reported, or of bytes never handed, is refused.
         if offset != committed {
-            self.fault(ConnectionFault::WriteOffsetMismatch {
+            self.fault(ConnectionError::WriteOffsetMismatch {
                 connection,
                 expected: committed,
                 found: offset,
@@ -951,7 +951,7 @@ impl Connections {
         }
         let pending = self.connections[c_idx].1.tx_buf.len();
         if count == 0 || count > pending {
-            self.fault(ConnectionFault::WriteExceedsBuffer {
+            self.fault(ConnectionError::WriteExceedsBuffer {
                 connection,
                 requested: count,
                 available: pending,
@@ -1036,15 +1036,15 @@ impl Connections {
                 || Self::spec_write_error(*old(self), *final(self), connection),
     {
         if self.execing {
-            self.fault(ConnectionFault::ExecInProgress);
+            self.fault(ConnectionError::ExecInProgress);
             return;
         }
         let Ok(c_idx) = entries_search(&self.connections, connection) else {
-            self.fault(ConnectionFault::ConnectionNotOpen(connection));
+            self.fault(ConnectionError::ConnectionNotOpen(connection));
             return;
         };
         if self.connections[c_idx].1.tx_buf.is_empty() {
-            self.fault(ConnectionFault::NothingPendingToWrite(connection));
+            self.fault(ConnectionError::NothingPendingToWrite(connection));
             return;
         }
         proof {
@@ -1063,11 +1063,11 @@ impl Connections {
                 || Self::spec_close_conn(*old(self), *final(self), connection),
     {
         if self.execing {
-            self.fault(ConnectionFault::ExecInProgress);
+            self.fault(ConnectionError::ExecInProgress);
             return;
         }
         let Ok(c_idx) = entries_search(&self.connections, connection) else {
-            self.fault(ConnectionFault::ConnectionNotOpen(connection));
+            self.fault(ConnectionError::ConnectionNotOpen(connection));
             return;
         };
         self.close_open_at(c_idx, connection);
@@ -1082,15 +1082,15 @@ impl Connections {
                 || Self::spec_take(*old(self), *final(self), listener),
     {
         if self.execing || !self.intake_open {
-            self.fault(ConnectionFault::IntakeStopped);
+            self.fault(ConnectionError::IntakeStopped);
             return;
         }
         if listener_search(&self.listeners, listener).is_err() {
-            self.fault(ConnectionFault::UnknownListener(listener));
+            self.fault(ConnectionError::UnknownListener(listener));
             return;
         }
         if self.taking == u64::MAX {
-            self.fault(ConnectionFault::TooManyTakes);
+            self.fault(ConnectionError::TooManyTakes);
             return;
         }
         self.taking = self.taking + 1;
@@ -1106,7 +1106,7 @@ impl Connections {
                 || Self::spec_untake(*old(self), *final(self)),
     {
         if self.taking == 0 {
-            self.fault(ConnectionFault::NoTake);
+            self.fault(ConnectionError::NoTake);
             return;
         }
         self.taking = self.taking - 1;
@@ -1121,7 +1121,7 @@ impl Connections {
                 || Self::spec_stop_intake(*old(self), *final(self)),
     {
         if self.execing {
-            self.fault(ConnectionFault::AlreadyExecing);
+            self.fault(ConnectionError::AlreadyExecing);
             return;
         }
         self.intake_open = false;
@@ -1136,7 +1136,7 @@ impl Connections {
                 || Self::spec_resume_intake(*old(self), *final(self)),
     {
         if self.execing {
-            self.fault(ConnectionFault::AlreadyExecing);
+            self.fault(ConnectionError::AlreadyExecing);
             return;
         }
         self.intake_open = true;
@@ -1189,19 +1189,19 @@ impl Connections {
                 || Self::spec_daemon_exec_start(*old(self), *final(self)),
     {
         if self.execing {
-            self.fault(ConnectionFault::AlreadyExecing);
+            self.fault(ConnectionError::AlreadyExecing);
             return;
         }
         // C4: the handover holds every connection taken or dialed: the intake is stopped, and
         // every take and dial settled.
         if self.intake_open || self.taking != 0 || self.dialing != 0 {
-            self.fault(ConnectionFault::IntakeOpen);
+            self.fault(ConnectionError::IntakeOpen);
             return;
         }
         // C4/C5: refuse exec while any Handler::accept call is still in flight; completed
         // NeedMore peek offsets clear below so snapshot/restore and in-place handover agree.
         if let Some(cid) = self.find_active_accept_flight() {
-            self.fault(ConnectionFault::AcceptAlreadyInFlight(cid));
+            self.fault(ConnectionError::AcceptAlreadyInFlight(cid));
             return;
         }
         // C3: preserve every listener, connection, rx_buf/rx_off, and tx_buf/tx_off verbatim.
@@ -1227,7 +1227,7 @@ impl Connections {
                 || Self::spec_daemon_exec_finish(*old(self), *final(self), exec_count),
     {
         if !self.execing || exec_count != self.exec_count {
-            self.fault(ConnectionFault::NotExecing);
+            self.fault(ConnectionError::NotExecing);
             return;
         }
         self.push_resumed_writes(Output::ExecFinished { exec_count });
@@ -1254,7 +1254,7 @@ impl Connections {
                 || Self::spec_daemon_exec_cancel(*old(self), *final(self), exec_count),
     {
         if !self.execing || exec_count != self.exec_count {
-            self.fault(ConnectionFault::NotExecing);
+            self.fault(ConnectionError::NotExecing);
             return;
         }
         // The intake stays stopped: the exec's stop gives the listeners back (`ResumeIntake`).
@@ -1478,7 +1478,7 @@ impl Connections {
                 || Self::spec_lose_engine(*old(self), *final(self)),
     {
         if !self.engine_alive {
-            self.fault(ConnectionFault::EngineNotAlive);
+            self.fault(ConnectionError::EngineNotAlive);
             return;
         }
         // C3: drop all engine in-flight accept state, preserve every daemon-held buffer and offset.
@@ -1504,7 +1504,7 @@ impl Connections {
                 || Self::spec_restart_engine(*old(self), *final(self)),
     {
         if self.engine_alive {
-            self.fault(ConnectionFault::EngineAlreadyAlive);
+            self.fault(ConnectionError::EngineAlreadyAlive);
             return;
         }
         // Since `!old(self).engine_alive`, `old(self).inv()` guarantees `accept_flight` is empty,

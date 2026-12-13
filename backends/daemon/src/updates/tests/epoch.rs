@@ -1977,7 +1977,7 @@ fn an_epoch_update_with_no_target_is_abandoned_at_preparation() {
 }
 
 /// An epoch update whose target takes half of the new requests at first.
-fn part_share(deployment: &mut Deployment) -> (UpdateSpec, ActivePayload) {
+fn part_share(deployment: &mut Deployment) -> (UpdateConfig, ActivePayload) {
     let nodes = deployment.nodes(1);
     let mut switch = deployment.switch(vec![(target_launch(HOST, 0, SPAWNED), Vec::new())]);
     switch.share = WHOLE / 2;

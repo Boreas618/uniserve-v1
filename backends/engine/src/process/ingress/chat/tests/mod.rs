@@ -1011,7 +1011,7 @@ fn a_typed_generation_lowers_without_a_protocol_schema() {
             &Generate::new(
                 vec![tokens.clone()],
                 Params {
-                    max_tokens: TokenBound::Room { cap: Some(100) },
+                    max_tokens: TokenBound::Remaining { cap: Some(100) },
                     ..params.clone()
                 },
             ),

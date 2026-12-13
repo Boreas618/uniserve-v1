@@ -31,7 +31,7 @@ pub(crate) enum ServiceSnapshot {
         /// The deployment's nodes (`proto::process::Node`, encoded).
         nodes: Vec<Vec<u8>>,
         /// Each pending stop: its asker, request id, and full [`PendingStop`] state.
-        stops: Vec<(Asker, u64, PendingStop)>,
+        stops: Vec<(Requester, u64, PendingStop)>,
         /// The launches of the nodes the leader lost ([`InDoubt`]).
         #[serde(default)]
         in_doubt: Vec<InDoubt>,
@@ -146,7 +146,7 @@ impl LeaderService {
     /// only without ([`Self::can_checkpoint`]).
     pub(super) fn checkpoint(
         mut self,
-    ) -> anyhow::Result<Result<Passed, (Box<Self>, anyhow::Error)>> {
+    ) -> anyhow::Result<Result<StoppedService, (Box<Self>, anyhow::Error)>> {
         let mut fds = FdTable::new();
         match self.local.checkpoint_in_place(&mut fds) {
             Ok(local) => self.checkpoint_connections(local, fds).map(Ok),
@@ -159,7 +159,7 @@ impl LeaderService {
         self,
         local: LocalSnapshot,
         mut fds: FdTable,
-    ) -> anyhow::Result<Passed> {
+    ) -> anyhow::Result<StoppedService> {
         let Self {
             host,
             previous_host,
@@ -257,7 +257,7 @@ impl LeaderService {
             node_lease,
             local: Box::new(local),
         };
-        Ok(Passed {
+        Ok(StoppedService {
             snapshot,
             fds,
             updater: Some(updater),
@@ -270,7 +270,7 @@ pub(crate) enum Ended {
     /// It stopped, ending every process it supervised.
     Stopped,
     /// It stopped for an exec, checkpointing everything it served.
-    Passed(Box<Passed>),
+    Passed(Box<StoppedService>),
     /// Its checkpoint for an exec failed with nothing passed on: it is to go on serving.
     Refused(Refused),
     /// A member daemon received a planned leader switchover payload without stopping its processes.
@@ -298,7 +298,7 @@ pub(crate) type Serving = Box<dyn FnOnce(&mut Stop) -> anyhow::Result<Ended> + S
 
 /// What a service thread produces when it stops for an exec: its [`ServiceSnapshot`], its
 /// [`FdTable`], and, on the leader, the updater's ends it held.
-pub(crate) struct Passed {
+pub(crate) struct StoppedService {
     pub(crate) snapshot: ServiceSnapshot,
     pub(crate) fds: FdTable,
     pub(crate) updater: Option<Updater>,
@@ -403,7 +403,7 @@ pub(crate) fn restore(
                         next_connection,
                         Peer {
                             connection,
-                            role: Role::Greeting,
+                            role: Role::Unidentified,
                             version: 0,
                         },
                     );
@@ -445,7 +445,7 @@ pub(crate) fn restore(
                     node.storage_tcp.clone_from(tcp);
                 }
             }
-            let stops: HashMap<(Asker, u64), PendingStop> = stops
+            let stops: HashMap<(Requester, u64), PendingStop> = stops
                 .into_iter()
                 .map(|(asker, request, pending)| ((asker, request), pending))
                 .collect();

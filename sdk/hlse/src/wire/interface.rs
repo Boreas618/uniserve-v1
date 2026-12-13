@@ -325,7 +325,7 @@ pub trait Answer<'s>: Sized {
     /// The picks a stub turns positions back into, one table per kind of candidate the decision
     /// lends, in the order of the method's parameters: each entry is a candidate's pick until an
     /// answer names it.
-    type Lent;
+    type Candidates;
 
     /// The answer as positions.
     type Wire: Serialize + DeserializeOwned;
@@ -339,7 +339,7 @@ pub trait Answer<'s>: Sized {
     /// # Errors
     ///
     /// A position of no candidate, or of one an earlier position of the answer took.
-    fn decode(wire: Self::Wire, lent: &mut Self::Lent) -> Result<Self>;
+    fn decode(wire: Self::Wire, candidates: &mut Self::Candidates) -> Result<Self>;
 }
 
 /// The position `pick` names in the decision of `brand`, as it crosses the boundary.

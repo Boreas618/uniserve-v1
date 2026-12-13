@@ -44,7 +44,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use hlse::kv::Transport;
 use storage::Location;
 use storage::key::Digest;
-use storage::manifest::pages::{E4M3_PAGES, Held, Part, Piece};
+use storage::manifest::pages::{E4M3_PAGES, Part, PartEntries, Piece};
 use storage::manifest::{
     Binding, ConversionField, Encoding, Epoch, Field, Gpu, Manifest, Rank as ManifestRank, Request,
     Side as ManifestSide, Storage,
@@ -368,10 +368,10 @@ fn plan_uncached(
             .collect();
         source_epoch
             .ranks
-            .extend(epoch(ranks, &lying, Side::Lent, |_| top)?.ranks);
+            .extend(epoch(ranks, &lying, KvTransferRole::Lent, |_| top)?.ranks);
     }
     let ends = lent_ends(source, blocks);
-    let target_epoch = epoch(destination, blocks, Side::Imported, |class| {
+    let target_epoch = epoch(destination, blocks, KvTransferRole::Imported, |class| {
         ends.get(&class).map_or(top, |&end| top.min(end))
     })?;
     let gpus = target_epoch
@@ -679,13 +679,13 @@ fn build_probe_epoch(
     views: &[RankView<'_>],
     descs: &[&ArenaClass],
     side_tag: u8,
-    side: Side,
+    side: KvTransferRole,
 ) -> Result<Epoch, String> {
     let rank_count = views.len();
     let mut ranks = Vec::with_capacity(rank_count);
     for (rank_idx, (view, desc)) in views.iter().zip(descs).enumerate() {
         let binding = match (side, view.endpoint) {
-            (Side::Lent, Some(endpoint)) => Binding::Remote {
+            (KvTransferRole::Lent, Some(endpoint)) => Binding::Remote {
                 endpoint: endpoint.to_owned(),
                 at: Location::Device { gpu: view.gpu },
             },
@@ -709,7 +709,7 @@ fn build_probe_epoch(
                     String::new()
                 };
                 if desc.appended() {
-                    let one = Held {
+                    let one = PartEntries {
                         extent: ENTRIES,
                         first: 0,
                         entries: layout.per_page,
@@ -722,7 +722,7 @@ fn build_probe_epoch(
                             .map_err(|error| error.to_string())?,
                     );
                 } else {
-                    let one = Held {
+                    let one = PartEntries {
                         extent: 1,
                         first: 0,
                         entries: 1,
@@ -762,8 +762,8 @@ fn build_class_template(
     let task_ns = costs.task_ns.unwrap_or_default();
     let source = src.ranks;
     let destination = dst.ranks;
-    let source_epoch = build_probe_epoch(src.views, src.descs, 0, Side::Lent)?;
-    let target_epoch = build_probe_epoch(dst.views, dst.descs, 1, Side::Imported)?;
+    let source_epoch = build_probe_epoch(src.views, src.descs, 0, KvTransferRole::Lent)?;
+    let target_epoch = build_probe_epoch(dst.views, dst.descs, 1, KvTransferRole::Imported)?;
     let gpus: Vec<Gpu> = dst.views.iter().map(|view| view.gpu).collect();
     let links = build_links(
         &[source],
@@ -1313,7 +1313,7 @@ fn stored(region: &Region) -> Option<storage::Key> {
 
 /// Which side of the handoff an epoch states.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Side {
+enum KvTransferRole {
     Lent,
     Imported,
 }
@@ -1325,7 +1325,7 @@ enum Side {
 fn epoch(
     ranks: &BTreeMap<u32, Rank>,
     blocks: &[Blocks<'_>],
-    side: Side,
+    side: KvTransferRole,
     top: impl Fn(u8) -> u32,
 ) -> Result<Epoch, String> {
     let mut stated = Vec::with_capacity(ranks.len());
@@ -1339,8 +1339,8 @@ fn epoch(
         // Only a lender's rank of a host region holds its units on no GPU: the manifest reads it
         // over the host's links into the importing GPUs.
         let host = match side {
-            Side::Lent => rank.host_part.as_deref(),
-            Side::Imported => None,
+            KvTransferRole::Lent => rank.host_part.as_deref(),
+            KvTransferRole::Imported => None,
         };
         if gpu.is_none() && host.is_none() {
             return Err(format!("rank {part} holds its arena on no GPU"));
@@ -1358,8 +1358,8 @@ fn epoch(
             let description = described(rank, class)
                 .ok_or_else(|| format!("rank {part} describes no page of class {class}"))?;
             let held = match side {
-                Side::Lent => &class_blocks.lent,
-                Side::Imported => &class_blocks.imported,
+                KvTransferRole::Lent => &class_blocks.lent,
+                KvTransferRole::Imported => &class_blocks.imported,
             };
             for (index, page) in description.pages.iter().enumerate() {
                 for (number, layout) in page.parts.iter().enumerate() {
@@ -1494,7 +1494,7 @@ fn epoch(
                         // An overwritten class's block is one state: a storage of one entry,
                         // its logical tensors named apart by the block's position.
                         for (block, position) in held.keys().enumerate() {
-                            let one = Held {
+                            let one = PartEntries {
                                 extent: 1,
                                 first: 0,
                                 entries: 1,
@@ -1548,7 +1548,7 @@ fn appended(
         return Ok(None);
     }
     let pages = entries.div_ceil(layout.per_page) as usize;
-    let one = Held {
+    let one = PartEntries {
         extent: ENTRIES,
         first,
         entries,
@@ -1621,7 +1621,7 @@ struct Located<'a> {
     field: &'a str,
     runs: &'a RunIndex<'a>,
     endpoint: Option<&'a str>,
-    side: Side,
+    side: KvTransferRole,
 }
 
 impl Located<'_> {
@@ -1630,7 +1630,7 @@ impl Located<'_> {
     /// named by its server once the copies are placed, [`plan`]).
     fn binding(&self, location: Location) -> Binding {
         match (self.side, self.endpoint) {
-            (Side::Lent, Some(endpoint)) => Binding::Remote {
+            (KvTransferRole::Lent, Some(endpoint)) => Binding::Remote {
                 endpoint: endpoint.to_owned(),
                 at: location,
             },

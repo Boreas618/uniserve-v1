@@ -118,12 +118,12 @@ pub const ADDED_WEIGHTS: u32 = 46;
 ///
 /// # Errors
 ///
-/// [`Disagreement`] when the windows share no version (a hello that states no version at all
+/// [`VersionMismatch`] when the windows share no version (a hello that states no version at all
 /// shares none).
-pub fn agree(oldest: u32, newest: u32, spoken: service::Versions) -> Result<u32, Disagreement> {
+pub fn agree(oldest: u32, newest: u32, spoken: service::Versions) -> Result<u32, VersionMismatch> {
     service::Versions::stated(oldest, newest)
         .and_then(|offered| offered.agree(spoken))
-        .ok_or(Disagreement {
+        .ok_or(VersionMismatch {
             oldest,
             newest,
             spoken,
@@ -133,7 +133,7 @@ pub fn agree(oldest: u32, newest: u32, spoken: service::Versions) -> Result<u32,
 /// A hello whose window shares no version of the engine interface with the window a daemon
 /// speaks: the hello's versions as it stated them, and the daemon's window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Disagreement {
+pub struct VersionMismatch {
     oldest: u32,
     newest: u32,
     spoken: service::Versions,
@@ -171,8 +171,8 @@ impl Version {
     }
 }
 
-impl From<Disagreement> for common::VersionRefusal {
-    fn from(disagreement: Disagreement) -> Self {
+impl From<VersionMismatch> for common::VersionRefusal {
+    fn from(disagreement: VersionMismatch) -> Self {
         Self {
             offered: disagreement.oldest,
             spoken: disagreement.spoken.newest(),
@@ -206,7 +206,7 @@ impl common::VersionRefusal {
 
 impl process::Refusal {
     /// The refusal of a peer whose hello's window shares no version with the daemon's.
-    pub fn of_versions(disagreement: Disagreement) -> Self {
+    pub fn of_versions(disagreement: VersionMismatch) -> Self {
         Self {
             reason: Some(process::refusal::Reason::Version(disagreement.into())),
         }
@@ -276,7 +276,7 @@ impl std::error::Error for process::Refusal {}
 
 impl request::wire::Refusal {
     /// The refusal of an engine whose hello's window shares no version with the daemon's.
-    pub fn of_versions(disagreement: Disagreement) -> Self {
+    pub fn of_versions(disagreement: VersionMismatch) -> Self {
         Self {
             reason: Some(request::wire::refusal::Reason::Version(disagreement.into())),
         }
@@ -386,7 +386,7 @@ pub const LAUNCH_OPTION: &str = "--launch";
 /// epochs inside one `hlse engine` OS process via `SpawnEpoch` and `StopEpoch`.
 pub const HOST_CONTROL_OPTION: &str = "--host-control";
 
-/// The worker group of the Storage Server scope under which an engine's shadow sandbox publishes
+/// The worker group of the Storage Server scope under which an engine's Sanitizer publishes
 /// its baseline on a host, for the epoch that succeeds the engine's: the scope's rank is the
 /// first rank the epoch places on the host. A claim of the epoch names it beside its ranks'
 /// scopes, so the baseline is retained as long as the epoch is on the host. A `.` keeps it apart

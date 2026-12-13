@@ -34,7 +34,7 @@ use builder::package::{Content, INTERFACE, METADATA, Read};
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
 
-use crate::config::{Config, Stated};
+use crate::config::{Config, ExplicitKeys};
 
 /// Where a package was read from and what its module is built from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,7 +76,7 @@ pub struct Package {
     /// default, with the module the engines build (`Config::package`) set by the base.
     pub config: Config,
     /// The option paths the table states.
-    pub stated: Stated,
+    pub stated: ExplicitKeys,
     /// The root package's own files by their path relative to its directory, build products
     /// and nested repositories left out: what a revision stores of the source.
     pub files: BTreeMap<PathBuf, Vec<u8>>,

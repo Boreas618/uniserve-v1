@@ -12,6 +12,6 @@ fn main() {
     );
     schedules::hierarchical::register_child(
         schedules::hierarchical::DECODE,
-        schedules::arrival::Arrival::default(),
+        schedules::arrival::Fcfs::default(),
     );
 }

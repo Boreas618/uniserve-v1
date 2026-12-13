@@ -100,7 +100,7 @@ pub enum ExportPolicy {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct MetricSpec {
+struct MetricConfig {
     instrument: Instrument,
     export: ExportPolicy,
 }
@@ -693,7 +693,7 @@ pub(super) struct Core {
     clock: Arc<dyn Clock>,
     limits: stats::Limits,
     /// Declared metric instruments and export policies, read wait-free on every write and scrape.
-    registry: ArcSwap<HashMap<String, MetricSpec>>,
+    registry: ArcSwap<HashMap<String, MetricConfig>>,
     registry_lock: Mutex<()>,
     /// Atomically published live telemetry partitions (`0` = deployment root, `1..` = engine
     /// targets) plus deployment-owned cumulative retired counter offsets, read wait-free on
@@ -803,7 +803,7 @@ impl Core {
             }
         }
         let mut next = (**current).clone();
-        next.insert(name.to_owned(), MetricSpec { instrument, export });
+        next.insert(name.to_owned(), MetricConfig { instrument, export });
         self.registry.store(Arc::new(next));
         Ok(())
     }
@@ -841,7 +841,7 @@ impl Core {
         let mut next = (**current).clone();
         next.insert(
             name.to_owned(),
-            MetricSpec {
+            MetricConfig {
                 instrument,
                 export: ExportPolicy::Standard,
             },

@@ -50,7 +50,7 @@ impl Files {
     }
 
     /// The files of `checkpoint`: its own directory's, each of its components', and those of
-    /// the adapter fused into it or into one of its stages (`weights::adapter::Fusion::directory`).
+    /// the adapter fused into it or into one of its stages (`weights::adapter::Merge::directory`).
     pub(crate) fn of(checkpoint: &weights::Checkpoint) -> Self {
         let adapter = checkpoint
             .adapter()

@@ -1,6 +1,6 @@
 //! The executor of one worker group as one machine: the ghost composition of its parties.
 //!
-//! [`Group`] holds the parties' states ([`Sequencer`], one [`Rank`] per rank, the [`Word`]) beside
+//! [`Group`] holds the parties' states ([`Sequencer`], one [`Rank`] per rank, the [`Watermark`]) beside
 //! what exists only in the proof: the table jobs every rank applies in one order, the table job
 //! each batch handed reads the tables behind, how far each rank has applied the table jobs, the
 //! stamp each rank gave each release, where each rank stood among the table jobs when it launched
@@ -81,7 +81,7 @@ pub ghost struct Group {
     /// Per rank, the entries each of its open batches read when it launched, by number.
     pub reads: Seq<Map<BatchSeq, Map<Position, Unit>>>,
     /// The group's completed word, with one reporter per rank.
-    pub word: Word,
+    pub word: Watermark,
 }
 
 /// Rank `r`'s device table: the table jobs replayed up to how far the rank applied them.
@@ -322,7 +322,7 @@ pub open spec fn spec_device_end(pre: Group, post: Group, r: int, seq: BatchSeq,
 }
 
 /// `Report(r)`: rank `r` reports `seq`, at most what it stated ended (a report that arrives late,
-/// or a process's word over its ranks, states less), and the word takes it ([`Word::report`]).
+/// or a process's word over its ranks, states less), and the word takes it ([`Watermark::report`]).
 pub open spec fn spec_report(
     pre: Group,
     post: Group,
@@ -332,7 +332,7 @@ pub open spec fn spec_report(
 ) -> bool {
     &&& r < pre.ranks.len()
     &&& seq <= pre.ranks[r as int].ended_view()
-    &&& Word::spec_report(pre.word, post.word, r, seq, res)
+    &&& Watermark::spec_report(pre.word, post.word, r, seq, res)
     &&& post.word.wf()
     &&& post.tables == pre.tables
     &&& post.needs == pre.needs

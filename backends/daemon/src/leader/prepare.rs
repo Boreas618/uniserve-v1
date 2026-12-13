@@ -33,7 +33,7 @@ use proto::checkpoint::{Locks, RootFile};
 use service::Cancellation;
 use service::download::{self, Lookup};
 
-use crate::config::{Config, ModelKind, Stated};
+use crate::config::{Config, ExplicitKeys, ModelKind};
 use crate::engine::client::{Stats, StatsSink};
 use crate::observation::record::{self, Recorder};
 use crate::updates::UpdateError;
@@ -472,7 +472,7 @@ pub(crate) fn installed_media() -> Result<PathBuf, service::program::Missing> {
 /// supplies the lookup; it is asked only for a video deployment, which is refused when it fails.
 pub(crate) fn prepare_engine(
     config: &Config,
-    stated: &Stated,
+    stated: &ExplicitKeys,
     checkpoints: &Checkpoints,
     media: impl FnOnce() -> Result<PathBuf, service::program::Missing>,
 ) -> anyhow::Result<proto::config::EngineConfig> {
@@ -917,7 +917,7 @@ mod tests {
     /// chat model even beside video options it does not state.
     #[test]
     fn a_launch_serves_the_kind_its_checkpoint_format_states() {
-        let stated = Stated::from_paths(Vec::new());
+        let stated = ExplicitKeys::from_paths(Vec::new());
 
         let pipeline = holding(&[("modular_model_index.json", PIPELINE_INDEX)]);
         let config = serving_directory(pipeline.path());
@@ -1019,7 +1019,7 @@ mod tests {
         assert_eq!(resolved.locks(), locks);
         let launch = prepare_engine(
             &config,
-            &Stated::from_paths(Vec::new()),
+            &ExplicitKeys::from_paths(Vec::new()),
             &resolved,
             media_installed,
         )
@@ -1104,7 +1104,7 @@ mod tests {
         assert_eq!(resolved.locks(), locks);
         let launch = prepare_engine(
             &config,
-            &Stated::from_paths(Vec::new()),
+            &ExplicitKeys::from_paths(Vec::new()),
             &resolved,
             media_installed,
         )
@@ -1133,7 +1133,7 @@ mod tests {
         );
         let launch = prepare_engine(
             &config,
-            &Stated::from_paths(Vec::new()),
+            &ExplicitKeys::from_paths(Vec::new()),
             &resolved,
             media_installed,
         )

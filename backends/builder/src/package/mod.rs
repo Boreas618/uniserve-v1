@@ -191,8 +191,8 @@ fn metadata(
         .context("running cargo metadata")
         .map_err(MetadataError::Other)?;
     match resolved.outcome {
-        crate::child::Outcome::Exited(status) if status.success() => Ok(resolved.stdout),
-        crate::child::Outcome::Exited(_) => {
+        crate::child::ChildExit::Exited(status) if status.success() => Ok(resolved.stdout),
+        crate::child::ChildExit::Exited(_) => {
             let stderr = String::from_utf8_lossy(&resolved.stderr).trim().to_owned();
             let message = format!("cargo metadata: {stderr}");
             if locked && is_lockfile_out_of_date(&stderr) {
@@ -201,19 +201,19 @@ fn metadata(
                 Err(MetadataError::Other(anyhow::anyhow!(message)))
             }
         }
-        crate::child::Outcome::TimedOut { limit, .. } => {
+        crate::child::ChildExit::TimedOut { limit, .. } => {
             Err(MetadataError::Other(anyhow::anyhow!(
                 "cargo metadata ran past its {} s limit, and every process of it was killed",
                 limit.as_secs()
             )))
         }
-        crate::child::Outcome::MemoryExceeded { observed, limit } => {
+        crate::child::ChildExit::MemoryExceeded { observed, limit } => {
             Err(MetadataError::Other(anyhow::anyhow!(
                 "cargo metadata held {observed} bytes against its limit of {limit}, and every \
                  process of it was killed"
             )))
         }
-        crate::child::Outcome::Cancelled => Err(MetadataError::Other(anyhow::anyhow!(
+        crate::child::ChildExit::Cancelled => Err(MetadataError::Other(anyhow::anyhow!(
             "cargo metadata was cancelled"
         ))),
     }

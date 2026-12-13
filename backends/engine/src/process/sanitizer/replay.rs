@@ -334,6 +334,49 @@ pub(crate) struct StepOutputs {
     /// Whether this step is scored by `NumericGate` (false for prefix-reconstruction chunks,
     /// true for the captured step and all [`FOLLOWUP_DECODE_STEPS`] follow-up decode steps).
     pub(crate) scored: bool,
+    /// What each logits row predicts, one entry per row in logits row order. Empty in a reference
+    /// published by a build that did not record places, which `NumericGate` then aligns with the
+    /// candidate by scored step order.
+    #[serde(default)]
+    pub(crate) places: Vec<RowPlace>,
+    /// The input token of each logits row (the token fed at `places[row].position - 1`), with
+    /// which a later replay teacher-forced onto these outputs feeds the same token at the same
+    /// position. Empty exactly when `places` is.
+    #[serde(default)]
+    pub(crate) inputs: Vec<u32>,
+}
+
+impl StepOutputs {
+    /// `(slot, position) -> token` for every row this step placed: the token the replay fed at
+    /// that position of that slot. `None` when the step records no places for its rows.
+    fn fed(&self) -> Option<impl Iterator<Item = ((u32, u32), u32)> + '_> {
+        let placed = self.places.len() == self.rows && self.inputs.len() == self.rows;
+        placed.then(|| {
+            self.places
+                .iter()
+                .zip(&self.inputs)
+                .map(|(place, &token)| ((place.slot, place.position.saturating_sub(1)), token))
+        })
+    }
+}
+
+/// What one logits row of a replay step predicts: the token at `position` of `slot`'s sequence,
+/// conditioned on the tokens that `context` digests.
+///
+/// Two rows of equal places computed the same prediction from the same inputs, whatever replay
+/// step structure produced them, so `NumericGate` pairs the rows of replays whose speculative
+/// stride or prefill chunking differ by place instead of by step order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RowPlace {
+    /// 1-based replay slot whose sequence the row continues.
+    pub(crate) slot: u32,
+    /// Absolute position of the token that the row's logits predict: the row's input position
+    /// plus one.
+    pub(crate) position: u32,
+    /// Digest of every input the row is conditioned on: the slot's tokens fed at positions
+    /// `0..position` (in a verification step, the drafts before the row included), together with
+    /// the commit length of every earlier verification step that rejected a draft of the slot.
+    pub(crate) context: u64,
 }
 
 /// Outputs of every executed step in one replay plan on one rank.
@@ -347,6 +390,17 @@ impl SuiteOutputs {
     /// chunks preceded them under a given `chunked_prefill_size`.
     pub(crate) fn scored_steps(&self) -> Vec<&StepOutputs> {
         self.steps.iter().filter(|step| step.scored).collect()
+    }
+
+    /// The token this replay fed at each `(slot, position)` where one of its logits rows takes
+    /// its input, across every step. `None` when a step that emitted rows records no places for
+    /// them (a reference published by a build that recorded none, or a forcing skeleton).
+    pub(crate) fn fed_tokens(&self) -> Option<BTreeMap<(u32, u32), u32>> {
+        let mut tokens = BTreeMap::new();
+        for step in self.steps.iter().filter(|step| step.rows > 0) {
+            tokens.extend(step.fed()?);
+        }
+        (!tokens.is_empty()).then_some(tokens)
     }
 }
 
@@ -375,6 +429,27 @@ impl ReplayStep {
             true => self.columns.rows.calls.len() * (bucket.stride() as usize),
             false => self.columns.rows.rows(),
         }
+    }
+
+    /// The input token of each logits row produced by this step, in logits row order, as `(slot,
+    /// token)` where `token` indexes the step's token columns (`columns.input_ids` and
+    /// `columns.rows.positions`): every token of a decode or verification step, and the last token
+    /// of each prefill row.
+    pub(crate) fn logits_inputs(&self, bucket: &Bucket) -> Vec<(u32, usize)> {
+        let rows = &self.columns.rows;
+        let offset = |row: u32| rows.query_offsets[row as usize] as usize;
+        let decode = bucket.is_decode();
+        rows.calls
+            .iter()
+            .flat_map(|call| {
+                let tokens: Vec<usize> = match decode {
+                    true => (offset(call.rows.start)..offset(call.rows.end)).collect(),
+                    // A prefill row emits its logits on its last token; a plan has no empty row.
+                    false => call.rows.clone().map(|row| offset(row + 1) - 1).collect(),
+                };
+                tokens.into_iter().map(move |token| (call.slot, token))
+            })
+            .collect()
     }
 
     /// The slot owning each logits row produced by this step.
@@ -975,10 +1050,14 @@ impl CalibratedPlan {
         // - per-row captured prefill outputs (for `Prefill` rows)
         // - batched captured decode + `FOLLOWUP_DECODE_STEPS` follow-up decode outputs (by decode
         //   step ordinal).
-        let mut prefill_by_row: Vec<Option<(Vec<f32>, u32)>> = vec![None; self.batch.rows.len()];
+        // Each scored row is kept as `(logits, chosen, place)`, where `place` is the row's place
+        // and input token, `None` for outputs that record no places (the reassembled step then
+        // records none either).
+        type RowOut = (Vec<f32>, u32, Option<(RowPlace, u32)>);
+        let mut prefill_by_row: Vec<Option<RowOut>> = vec![None; self.batch.rows.len()];
         let mut prefill_futures_by_row: Vec<Option<Vec<u32>>> = vec![None; self.batch.rows.len()];
         let mut prefill_lengths_by_row: Vec<Option<u32>> = vec![None; self.batch.rows.len()];
-        let mut decode_steps_by_ordinal: Vec<Vec<(usize, Vec<f32>, u32)>> = Vec::new();
+        let mut decode_steps_by_ordinal: Vec<Vec<(usize, RowOut)>> = Vec::new();
         let mut decode_futures_by_ordinal: Vec<BTreeMap<usize, Vec<u32>>> = Vec::new();
         let mut decode_lengths_by_ordinal: Vec<BTreeMap<usize, u32>> = Vec::new();
 
@@ -1006,7 +1085,13 @@ impl CalibratedPlan {
                         let start = local_row * width;
                         let logits = out.logits[start..start + width].to_vec();
                         let chosen = *out.chosen.get(local_row)?;
-                        decode_steps_by_ordinal[decode_ordinal].push((logical_row, logits, chosen));
+                        let place = out
+                            .places
+                            .get(local_row)
+                            .copied()
+                            .zip(out.inputs.get(local_row).copied());
+                        decode_steps_by_ordinal[decode_ordinal]
+                            .push((logical_row, (logits, chosen, place)));
                     }
                     for (slot_pos, &slot) in step.columns.slots.iter().enumerate() {
                         let full_row = half_plan.slot_full_row(slot)?;
@@ -1024,7 +1109,12 @@ impl CalibratedPlan {
                         let start = local_row * width;
                         let logits = out.logits[start..start + width].to_vec();
                         let chosen = *out.chosen.get(local_row)?;
-                        prefill_by_row[logical_row] = Some((logits, chosen));
+                        let place = out
+                            .places
+                            .get(local_row)
+                            .copied()
+                            .zip(out.inputs.get(local_row).copied());
+                        prefill_by_row[logical_row] = Some((logits, chosen, place));
                     }
                     for (slot_pos, &slot) in step.columns.slots.iter().enumerate() {
                         let full_row = half_plan.slot_full_row(slot)?;
@@ -1089,20 +1179,25 @@ impl CalibratedPlan {
                 decode_ordinal += 1;
                 // Reorder rows to match `step.logical_rows` 1-to-1 (handling stride > 1 where
                 // the same logical row appears `stride` consecutive times).
-                let mut per_row_queues: BTreeMap<usize, VecDeque<(Vec<f32>, u32)>> =
-                    BTreeMap::new();
-                for (logical_row, logits, chosen) in pool {
+                let mut per_row_queues: BTreeMap<usize, VecDeque<&RowOut>> = BTreeMap::new();
+                for (logical_row, row) in pool {
                     per_row_queues
                         .entry(*logical_row)
                         .or_default()
-                        .push_back((logits.clone(), *chosen));
+                        .push_back(row);
                 }
                 let mut logits = Vec::new();
                 let mut chosen = Vec::with_capacity(step.logical_rows.len());
+                let mut places = Some(Vec::with_capacity(step.logical_rows.len()));
                 for &logical_row in &step.logical_rows {
-                    let (row_logits, tok) = per_row_queues.get_mut(&logical_row)?.pop_front()?;
-                    logits.extend_from_slice(&row_logits);
-                    chosen.push(tok);
+                    let (row_logits, tok, place) =
+                        per_row_queues.get_mut(&logical_row)?.pop_front()?;
+                    logits.extend_from_slice(row_logits);
+                    chosen.push(*tok);
+                    places = places.zip(*place).map(|(mut places, place)| {
+                        places.push(place);
+                        places
+                    });
                 }
                 let (futures, lengths) = collect_slot_state(
                     &self.full,
@@ -1117,14 +1212,25 @@ impl CalibratedPlan {
                     futures,
                     lengths,
                     scored: true,
+                    places: places.as_ref().map_or_else(Vec::new, |rows| {
+                        rows.iter().map(|&(place, _)| place).collect()
+                    }),
+                    inputs: places.map_or_else(Vec::new, |rows| {
+                        rows.into_iter().map(|(_, token)| token).collect()
+                    }),
                 });
             } else {
                 let mut logits = Vec::new();
                 let mut chosen = Vec::with_capacity(step.logical_rows.len());
+                let mut places = Some(Vec::with_capacity(step.logical_rows.len()));
                 for &logical_row in &step.logical_rows {
-                    let (row_logits, tok) = prefill_by_row.get(logical_row)?.as_ref()?;
+                    let (row_logits, tok, place) = prefill_by_row.get(logical_row)?.as_ref()?;
                     logits.extend_from_slice(row_logits);
                     chosen.push(*tok);
+                    places = places.zip(*place).map(|(mut places, place)| {
+                        places.push(place);
+                        places
+                    });
                 }
                 let (futures, lengths) = collect_slot_state(
                     &self.full,
@@ -1139,6 +1245,12 @@ impl CalibratedPlan {
                     futures,
                     lengths,
                     scored: true,
+                    places: places.as_ref().map_or_else(Vec::new, |rows| {
+                        rows.iter().map(|&(place, _)| place).collect()
+                    }),
+                    inputs: places.map_or_else(Vec::new, |rows| {
+                        rows.into_iter().map(|(_, token)| token).collect()
+                    }),
                 });
             }
         }

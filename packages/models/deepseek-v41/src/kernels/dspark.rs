@@ -346,7 +346,7 @@ operator! {
     /// Blackwell `sm_100a` `tcgen05` fused DSpark non-causal block attention + inverse partial
     /// RoPE + per-32 MXFP8 quantization (`dspark_attend_inv_quant_sm100`), replacing Triton
     /// `dspark_attend` + `rope_heads_inv_quant` with one 4-warp `tcgen05` FP16-MMA launch.
-    DsparkAttendInvQuant, DsparkAttendInvQuantArgs = "dspark_attend_inv_quant" {
+    DsparkAttentionQuant, DsparkAttentionQuantArgs = "dspark_attend_inv_quant" {
         query: read,
         block_k_codes: read,
         block_k_scales: read,
@@ -365,10 +365,10 @@ operator! {
     }
 }
 
-struct DsparkAttendInvQuantKernel;
+struct DsparkAttentionQuantKernel;
 
-impl Kernel<DsparkAttendInvQuant> for DsparkAttendInvQuantKernel {
-    fn launch(&self, a: DsparkAttendInvQuantArgs<'_>) -> Result<()> {
+impl Kernel<DsparkAttentionQuant> for DsparkAttentionQuantKernel {
+    fn launch(&self, a: DsparkAttentionQuantArgs<'_>) -> Result<()> {
         let shape = a.query.shape();
         let (tokens, heads, dim) = (shape[0], shape[1], shape[2]);
         if tokens == 0 {
@@ -1015,7 +1015,7 @@ pub(super) fn register() {
     register::kernel::<DsparkPrepareEntries>("", DsparkPrepareEntriesKernel);
     register::kernel::<DsparkPackProposal3>("", DsparkPackProposal3Kernel);
     register::kernel::<DsparkAttend>("", DsparkAttendKernel);
-    register::kernel::<DsparkAttendInvQuant>("", DsparkAttendInvQuantKernel);
+    register::kernel::<DsparkAttentionQuant>("", DsparkAttentionQuantKernel);
     register::kernel::<DsparkReduceArgmax>("", DsparkReduceArgmaxKernel);
     register::kernel::<DsparkPackDrafts>("", DsparkPackDraftsKernel);
     register::kernel::<DsparkPopDraft>("", DsparkPopDraftKernel);

@@ -6,7 +6,7 @@
 //! The base seals an artifact when it writes it: it computes the SHA-256 of the artifact's
 //! content itself and records it, bound to what the artifact is (its context: the name a reader
 //! looks it up by, such as a module's key) and authenticated by an HMAC-SHA256 tag under a
-//! sealing key ([`SealKey`]). A reader recomputes the digest of the bytes it is about to use and
+//! sealing key ([`MacKey`]). A reader recomputes the digest of the bytes it is about to use and
 //! checks the record and its tag before it uses them, so a file planted under an artifact's name,
 //! one changed after it was sealed, or one renamed from another artifact's name is refused. A key
 //! is a random 32 bytes in a directory of its own, readable by the user alone: the user's key in
@@ -23,7 +23,7 @@
 //! file linked once, and is made read-only.
 //!
 //! A tree sealed under a key the reader does not hold (a compile cache root a release ships,
-//! [`crate::Cache`]) is verified by its content alone ([`Trust::Content`]), trusting whoever
+//! [`crate::Cache`]) is verified by its content alone ([`ArtifactVerification::Content`]), trusting whoever
 //! configured the root, as the base never writes such a root.
 
 use std::collections::{BTreeMap, HashMap};
@@ -56,10 +56,10 @@ const FORMAT: &str = "hlse-seal 1";
 
 /// How a reader trusts a sealed tree.
 #[derive(Clone, Copy, Debug)]
-pub enum Trust<'a> {
+pub enum ArtifactVerification<'a> {
     /// The tree was sealed by a base process that holds this key: its record's tag must verify
     /// under it.
-    Key(&'a SealKey),
+    Key(&'a MacKey),
     /// The tree was sealed under a key the reader does not hold and is trusted by configuration:
     /// its content must match its record, whatever key tagged it.
     Content,
@@ -78,7 +78,7 @@ pub fn key_directory() -> io::Result<PathBuf> {
 }
 
 /// Every directory that holds a sealing key of this process: the user's ([`key_directory`]),
-/// and each one a key was read from ([`SealKey::in_directory`]). A toolchain child this process
+/// and each one a key was read from ([`MacKey::in_directory`]). A toolchain child this process
 /// starts reads none of them ([`crate::child`]).
 ///
 /// # Errors
@@ -110,15 +110,15 @@ static KEYS_READ: Mutex<Option<HashMap<PathBuf, [u8; 32]>>> = Mutex::new(None);
 /// A sealing key: 32 bytes of the operating system's randomness in the file `seal` of a directory
 /// readable by the user alone. Its bytes never leave the process: [`std::fmt::Debug`] shows none.
 #[derive(Clone)]
-pub struct SealKey([u8; 32]);
+pub struct MacKey([u8; 32]);
 
-impl std::fmt::Debug for SealKey {
+impl std::fmt::Debug for MacKey {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("SealKey(..)")
+        formatter.write_str("MacKey(..)")
     }
 }
 
-impl SealKey {
+impl MacKey {
     /// This user's key, in the user's cache directory ([`key_directory`]): what seals the
     /// artifacts a host's base writes for its own processes.
     ///
@@ -292,7 +292,7 @@ fn file_body(context: &str, digest: &str) -> String {
 pub fn write_file(path: &Path, bytes: &[u8], context: &str) -> Result<()> {
     let digest = hex(&Sha256::digest(bytes));
     let body = file_body(context, &digest);
-    let record = format!("{body}tag {}\n", SealKey::user()?.tag(&body));
+    let record = format!("{body}tag {}\n", MacKey::user()?.tag(&body));
 
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| Error::io(parent, error))?;
@@ -361,7 +361,7 @@ pub fn open_file(path: &Path, context: &str) -> Result<File> {
                 format!("its content or name is not the one sealed as {context}"),
             )
         })?;
-    if !equal(stated.as_bytes(), SealKey::user()?.tag(&body).as_bytes()) {
+    if !equal(stated.as_bytes(), MacKey::user()?.tag(&body).as_bytes()) {
         return Err(Error::altered(
             path,
             "its record was not sealed by this user's base",
@@ -421,7 +421,7 @@ impl Manifest {
 ///
 /// [`Error::Altered`] for a symbolic link, a named pipe, a socket, a device or a hard link;
 /// [`Error::Io`] when a file cannot be read or the manifest written.
-pub fn seal_tree(directory: &Path, context: &str, key: &SealKey) -> Result<()> {
+pub fn seal_tree(directory: &Path, context: &str, key: &MacKey) -> Result<()> {
     let files = digests(directory)?;
     let mut manifest = Manifest {
         format: FORMAT.to_owned(),
@@ -449,13 +449,13 @@ pub fn seal_tree(directory: &Path, context: &str, key: &SealKey) -> Result<()> {
 
 /// Verifies the sealed tree `directory` as `context` under `trust`: it holds exactly the files
 /// its manifest lists, each of the digest it lists, nothing but directories and regular files
-/// linked once, and, for [`Trust::Key`], a manifest whose tag verifies under that key.
+/// linked once, and, for [`ArtifactVerification::Key`], a manifest whose tag verifies under that key.
 ///
 /// # Errors
 ///
 /// [`Error::Unsealed`] for a tree without a manifest; [`Error::Altered`] for a tree that is
 /// not what its manifest states, or a manifest not tagged under the key it is trusted by.
-pub fn verify_tree(directory: &Path, context: &str, trust: Trust<'_>) -> Result<()> {
+pub fn verify_tree(directory: &Path, context: &str, trust: ArtifactVerification<'_>) -> Result<()> {
     let path = directory.join(MANIFEST);
     let text = match std::fs::read(&path) {
         Ok(text) => text,
@@ -472,7 +472,7 @@ pub fn verify_tree(directory: &Path, context: &str, trust: Trust<'_>) -> Result<
             format!("it is sealed as `{}`, not as `{context}`", manifest.context),
         ));
     }
-    if let Trust::Key(key) = trust
+    if let ArtifactVerification::Key(key) = trust
         && !equal(
             manifest.tag.as_bytes(),
             key.tag(&manifest.body()).as_bytes(),
@@ -740,20 +740,20 @@ mod tests {
     #[test]
     fn a_sealed_tree_verifies_its_content_and_its_tag() {
         let directory = tempfile::tempdir().unwrap();
-        let key = SealKey::in_directory(&directory.path().join("keys")).unwrap();
+        let key = MacKey::in_directory(&directory.path().join("keys")).unwrap();
         let tree = directory.path().join("tree");
         std::fs::create_dir_all(tree.join("cubins")).unwrap();
         std::fs::write(tree.join("module.so"), b"library").unwrap();
         std::fs::write(tree.join("cubins/a.cubin"), b"cubin").unwrap();
         seal_tree(&tree, "module k", &key).unwrap();
-        verify_tree(&tree, "module k", Trust::Key(&key)).unwrap();
+        verify_tree(&tree, "module k", ArtifactVerification::Key(&key)).unwrap();
         assert!(matches!(
-            verify_tree(&tree, "module j", Trust::Key(&key)),
+            verify_tree(&tree, "module j", ArtifactVerification::Key(&key)),
             Err(Error::Altered { .. })
         ));
-        let other = SealKey::in_directory(&directory.path().join("other keys")).unwrap();
+        let other = MacKey::in_directory(&directory.path().join("other keys")).unwrap();
         assert!(matches!(
-            verify_tree(&tree, "module k", Trust::Key(&other)),
+            verify_tree(&tree, "module k", ArtifactVerification::Key(&other)),
             Err(Error::Altered { .. })
         ));
 
@@ -765,9 +765,9 @@ mod tests {
         std::fs::set_permissions(&tree, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::remove_file(&manifest).unwrap();
         std::fs::write(&manifest, serde_json::to_vec(&stated).unwrap()).unwrap();
-        verify_tree(&tree, "module k", Trust::Content).unwrap();
+        verify_tree(&tree, "module k", ArtifactVerification::Content).unwrap();
         assert!(matches!(
-            verify_tree(&tree, "module k", Trust::Key(&key)),
+            verify_tree(&tree, "module k", ArtifactVerification::Key(&key)),
             Err(Error::Altered { .. })
         ));
 
@@ -778,7 +778,7 @@ mod tests {
         std::fs::remove_file(&cubin).unwrap();
         std::fs::write(&cubin, b"changed").unwrap();
         assert!(matches!(
-            verify_tree(&tree, "module k", Trust::Content),
+            verify_tree(&tree, "module k", ArtifactVerification::Content),
             Err(Error::Altered { .. })
         ));
         remove_tree(&tree).unwrap();
@@ -789,7 +789,7 @@ mod tests {
     #[test]
     fn a_tree_with_a_pipe_a_link_or_a_hard_link_is_not_sealed() {
         let directory = tempfile::tempdir().unwrap();
-        let key = SealKey::in_directory(&directory.path().join("keys")).unwrap();
+        let key = MacKey::in_directory(&directory.path().join("keys")).unwrap();
         let file = directory.path().join("file");
         std::fs::write(&file, b"bytes").unwrap();
         for (name, make) in [

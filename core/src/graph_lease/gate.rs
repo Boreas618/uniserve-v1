@@ -17,6 +17,8 @@
 
 use vstd::prelude::*;
 
+use crate::machine::Machine;
+
 verus! {
 
 /// Strictly ordered lock hierarchy across the process-wide CUDA driver synchronization surface.
@@ -120,6 +122,36 @@ pub enum GateError {
     Overflow,
 }
 
+/// Inputs to [`BipartiteGate`] as a [`Machine`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GateInput {
+    /// Register a strict-priority deferred side-B caller.
+    BeginDeferB,
+    /// Unregister a strict-priority deferred side-B caller.
+    EndDeferB,
+    /// Register a waiting side-A caller.
+    BeginWaitA,
+    /// Complete entry onto side A (decrementing `waiters_a` when `waited == true`).
+    FinishEnterA { waited: bool },
+    /// Release one side-A holder and compute whether waiters/deferred callers must be woken.
+    ExitA,
+    /// Register a waiting fair-turn side-B caller.
+    BeginWaitB,
+    /// Complete entry onto side B (decrementing `waiters_b` when `waited == true`).
+    FinishEnterB { waited: bool },
+    /// Release one side-B holder and compute whether waiters/deferred callers must be woken.
+    ExitB,
+}
+
+/// Outputs emitted by [`BipartiteGate`] as a [`Machine`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GateOutput {
+    /// Whether the state transition was accepted (`true`) or refused (`false`).
+    Ok(bool),
+    /// Whether releasing the holder must wake waiting or deferred callers.
+    Notify(bool),
+}
+
 /// Phase-alternating bipartite gate state (Tier 1 or Tier 2) with verified strict-priority Side-B
 /// deferral and wake-up decisions.
 ///
@@ -132,27 +164,29 @@ pub enum GateError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BipartiteGate {
     /// Active holders on side A (Capture on Tier 1; CollectiveSubmit / GraphLaunch on Tier 2).
-    pub active_a: usize,
+    pub(crate) active_a: usize,
     /// Active holders on side B (Plan / GroupHold::Eager on Tier 1; DriverOp on Tier 2).
-    pub active_b: usize,
+    pub(crate) active_b: usize,
     /// Waiting callers on side A.
-    pub waiters_a: usize,
+    pub(crate) waiters_a: usize,
     /// Fair-turn waiting callers on side B.
-    pub waiters_b: usize,
+    pub(crate) waiters_b: usize,
     /// Strict-priority side-B callers deferring until `active_a == 0 && waiters_a == 0`.
-    pub deferred_b: usize,
+    pub(crate) deferred_b: usize,
     /// Fairness turn bit used when both sides have waiters: `true` prefers side A.
-    pub prefer_a: bool,
+    pub(crate) prefer_a: bool,
+    /// Single pending output slot for [`Machine::next`] (zero heap allocation on hot path).
+    pub(crate) pending_output: Option<GateOutput>,
 }
 
 impl BipartiteGate {
     /// Inductive invariant: side A and side B never overlap.
-    pub open spec fn inv(&self) -> bool {
+    pub open(in crate::graph_lease) spec fn inv(&self) -> bool {
         !(self.active_a > 0 && self.active_b > 0)
     }
 
     /// Spec constructor for an idle gate.
-    pub open spec fn spec_new() -> Self {
+    pub open(in crate::graph_lease) spec fn spec_new() -> Self {
         Self {
             active_a: 0,
             active_b: 0,
@@ -160,6 +194,7 @@ impl BipartiteGate {
             waiters_b: 0,
             deferred_b: 0,
             prefer_a: true,
+            pending_output: None,
         }
     }
 
@@ -168,12 +203,6 @@ impl BipartiteGate {
         ensures
             res == Self::spec_new(),
             res.inv(),
-            res.active_a == 0,
-            res.active_b == 0,
-            res.waiters_a == 0,
-            res.waiters_b == 0,
-            res.deferred_b == 0,
-            res.prefer_a == true,
     {
         Self {
             active_a: 0,
@@ -182,21 +211,52 @@ impl BipartiteGate {
             waiters_b: 0,
             deferred_b: 0,
             prefer_a: true,
+            pending_output: None,
         }
     }
 
+    /// Active holders on side A.
+    pub const fn active_a(&self) -> usize {
+        self.active_a
+    }
+
+    /// Active holders on side B.
+    pub const fn active_b(&self) -> usize {
+        self.active_b
+    }
+
+    /// Waiting callers on side A.
+    pub const fn waiters_a(&self) -> usize {
+        self.waiters_a
+    }
+
+    /// Fair-turn waiting callers on side B.
+    pub const fn waiters_b(&self) -> usize {
+        self.waiters_b
+    }
+
+    /// Strict-priority deferred side-B callers.
+    pub const fn deferred_b(&self) -> usize {
+        self.deferred_b
+    }
+
+    /// Fairness turn bit (`true` prefers side A).
+    pub const fn prefer_a(&self) -> bool {
+        self.prefer_a
+    }
+
     /// Spec version of [`Self::can_enter_a`].
-    pub open spec fn spec_can_enter_a(&self) -> bool {
+    pub open(in crate::graph_lease) spec fn spec_can_enter_a(&self) -> bool {
         self.active_b == 0 && !(self.waiters_b > 0 && !self.prefer_a)
     }
 
     /// Spec version of [`Self::can_enter_b`].
-    pub open spec fn spec_can_enter_b(&self) -> bool {
+    pub open(in crate::graph_lease) spec fn spec_can_enter_b(&self) -> bool {
         self.active_a == 0 && !(self.waiters_a > 0 && self.prefer_a)
     }
 
     /// Spec version of [`Self::should_defer_b`].
-    pub open spec fn spec_should_defer_b(&self) -> bool {
+    pub open(in crate::graph_lease) spec fn spec_should_defer_b(&self) -> bool {
         self.active_a > 0 || self.waiters_a > 0
     }
 
@@ -227,7 +287,7 @@ impl BipartiteGate {
 
     /// Registers a strict-priority deferred side-B caller without altering `waiters_b` or
     /// `prefer_a`.
-    pub fn begin_defer_b(&mut self) -> (ok: bool)
+    pub(crate) fn begin_defer_b(&mut self) -> (ok: bool)
         requires
             old(self).inv(),
         ensures
@@ -248,7 +308,7 @@ impl BipartiteGate {
     }
 
     /// Unregisters a strict-priority deferred side-B caller after side A drained.
-    pub fn end_defer_b(&mut self) -> (ok: bool)
+    pub(crate) fn end_defer_b(&mut self) -> (ok: bool)
         requires
             old(self).inv(),
         ensures
@@ -270,7 +330,7 @@ impl BipartiteGate {
 
     /// Registers a waiting side-A caller. When side B is currently active, sets `prefer_a = true`
     /// so newly arriving side-B callers wait behind this side-A caller instead of daisy-chaining.
-    pub fn begin_wait_a(&mut self) -> (ok: bool)
+    pub(crate) fn begin_wait_a(&mut self) -> (ok: bool)
         requires
             old(self).inv(),
         ensures
@@ -301,7 +361,7 @@ impl BipartiteGate {
     /// Once the final queued side-A waiter of the current turn enters while side-B waiters are
     /// pending, yields `prefer_a = false` so newly arriving side-A threads cannot daisy-chain a
     /// second wave ahead of waiting side-B callers.
-    pub fn finish_enter_a(&mut self, waited: bool) -> (ok: bool)
+    pub(crate) fn finish_enter_a(&mut self, waited: bool) -> (ok: bool)
         requires
             old(self).inv(),
         ensures
@@ -341,7 +401,7 @@ impl BipartiteGate {
     }
 
     /// Releases one side-A holder and returns whether waiting or deferred threads must be woken.
-    pub fn exit_a(&mut self) -> (notify: bool)
+    pub(crate) fn exit_a(&mut self) -> (notify: bool)
         requires
             old(self).inv(),
         ensures
@@ -351,7 +411,7 @@ impl BipartiteGate {
             old(self).active_a > 0 ==> final(self).waiters_a == old(self).waiters_a,
             old(self).active_a > 0 ==> final(self).waiters_b == old(self).waiters_b,
             old(self).active_a > 0 ==> final(self).deferred_b == old(self).deferred_b,
-            old(self).active_a == 0 ==> *final(self) == *old(self),
+            old(self).active_a == 0 ==> (*final(self) == *old(self) && !notify),
             old(self).active_a == 1 && old(self).waiters_b > 0 ==> (
                 final(self).prefer_a == false && notify == true
             ),
@@ -392,7 +452,7 @@ impl BipartiteGate {
     /// `prefer_a = false` so newly arriving side-A callers (such as concurrent multi-worker
     /// background captures starting their next bucket) yield at the bucket boundary instead of
     /// daisy-chaining ahead of this side-B caller.
-    pub fn begin_wait_b(&mut self) -> (ok: bool)
+    pub(crate) fn begin_wait_b(&mut self) -> (ok: bool)
         requires
             old(self).inv(),
         ensures
@@ -423,7 +483,7 @@ impl BipartiteGate {
     /// Once the final queued side-B waiter of the current turn enters while side-A waiters are
     /// pending, yields `prefer_a = true` so newly arriving side-B threads cannot daisy-chain a
     /// second wave ahead of waiting side-A callers.
-    pub fn finish_enter_b(&mut self, waited: bool) -> (ok: bool)
+    pub(crate) fn finish_enter_b(&mut self, waited: bool) -> (ok: bool)
         requires
             old(self).inv(),
         ensures
@@ -463,7 +523,7 @@ impl BipartiteGate {
     }
 
     /// Releases one side-B holder and returns whether waiting or deferred threads must be woken.
-    pub fn exit_b(&mut self) -> (notify: bool)
+    pub(crate) fn exit_b(&mut self) -> (notify: bool)
         requires
             old(self).inv(),
         ensures
@@ -473,7 +533,7 @@ impl BipartiteGate {
             old(self).active_b > 0 ==> final(self).waiters_a == old(self).waiters_a,
             old(self).active_b > 0 ==> final(self).waiters_b == old(self).waiters_b,
             old(self).active_b > 0 ==> final(self).deferred_b == old(self).deferred_b,
-            old(self).active_b == 0 ==> *final(self) == *old(self),
+            old(self).active_b == 0 ==> (*final(self) == *old(self) && !notify),
             old(self).active_b == 1 && old(self).waiters_a > 0 ==> (
                 final(self).prefer_a == true && notify == true
             ),
@@ -501,6 +561,226 @@ impl BipartiteGate {
         }
         false
     }
+
+    /// Spec equality of all gate counters and turn state (ignoring `pending_output`).
+    pub open(in crate::graph_lease) spec fn spec_same_state(a: Self, b: Self) -> bool {
+        &&& a.active_a == b.active_a
+        &&& a.active_b == b.active_b
+        &&& a.waiters_a == b.waiters_a
+        &&& a.waiters_b == b.waiters_b
+        &&& a.deferred_b == b.deferred_b
+        &&& a.prefer_a == b.prefer_a
+    }
+
+    /// Behavioral step relation for [`Self::step`] covering every [`GateInput`] variant.
+    pub open(in crate::graph_lease) spec fn spec_step_out(
+        pre: Self,
+        post: Self,
+        input: GateInput,
+        out: GateOutput,
+    ) -> bool {
+        match input {
+            GateInput::BeginDeferB => match out {
+                GateOutput::Ok(ok) => {
+                    &&& post.active_a == pre.active_a
+                    &&& post.active_b == pre.active_b
+                    &&& post.waiters_a == pre.waiters_a
+                    &&& post.waiters_b == pre.waiters_b
+                    &&& post.prefer_a == pre.prefer_a
+                    &&& (ok ==> post.deferred_b == pre.deferred_b + 1)
+                    &&& (!ok ==> Self::spec_same_state(pre, post))
+                }
+                _ => false,
+            },
+            GateInput::EndDeferB => match out {
+                GateOutput::Ok(ok) => {
+                    &&& post.active_a == pre.active_a
+                    &&& post.active_b == pre.active_b
+                    &&& post.waiters_a == pre.waiters_a
+                    &&& post.waiters_b == pre.waiters_b
+                    &&& post.prefer_a == pre.prefer_a
+                    &&& (ok ==> pre.deferred_b > 0 && post.deferred_b + 1 == pre.deferred_b)
+                    &&& (!ok ==> Self::spec_same_state(pre, post))
+                }
+                _ => false,
+            },
+            GateInput::BeginWaitA => match out {
+                GateOutput::Ok(ok) => {
+                    &&& post.active_a == pre.active_a
+                    &&& post.active_b == pre.active_b
+                    &&& post.waiters_b == pre.waiters_b
+                    &&& post.deferred_b == pre.deferred_b
+                    &&& (ok ==> post.waiters_a == pre.waiters_a + 1)
+                    &&& (ok && pre.active_b > 0 ==> post.prefer_a == true && !post.spec_can_enter_b())
+                    &&& (ok && pre.active_b == 0 ==> post.prefer_a == pre.prefer_a)
+                    &&& (!ok ==> Self::spec_same_state(pre, post))
+                }
+                _ => false,
+            },
+            GateInput::FinishEnterA { waited } => match out {
+                GateOutput::Ok(ok) => {
+                    &&& (ok ==> pre.spec_can_enter_a() && pre.active_b == 0
+                        && post.active_a == pre.active_a + 1
+                        && post.active_b == 0
+                        && post.waiters_b == pre.waiters_b
+                        && post.deferred_b == pre.deferred_b)
+                    &&& (ok && waited ==> post.waiters_a + 1 == pre.waiters_a)
+                    &&& (ok && !waited ==> post.waiters_a == pre.waiters_a)
+                    &&& (ok && post.waiters_a == 0 && post.waiters_b > 0
+                        ==> post.prefer_a == false && !post.spec_can_enter_a())
+                    &&& (ok && !(post.waiters_a == 0 && post.waiters_b > 0)
+                        ==> post.prefer_a == pre.prefer_a)
+                    &&& (!ok ==> Self::spec_same_state(pre, post))
+                }
+                _ => false,
+            },
+            GateInput::ExitA => match out {
+                GateOutput::Notify(notify) => {
+                    &&& (pre.active_a > 0 ==> post.active_a + 1 == pre.active_a
+                        && post.active_b == pre.active_b
+                        && post.waiters_a == pre.waiters_a
+                        && post.waiters_b == pre.waiters_b
+                        && post.deferred_b == pre.deferred_b)
+                    &&& (pre.active_a == 0 ==> Self::spec_same_state(pre, post) && !notify)
+                    &&& (pre.active_a == 1 && pre.waiters_b > 0
+                        ==> post.prefer_a == false && notify == true)
+                    &&& (pre.active_a == 1 && pre.waiters_b == 0 && pre.waiters_a > 0
+                        ==> post.prefer_a == true && notify == true)
+                    &&& (pre.active_a == 1 && pre.waiters_b == 0 && pre.waiters_a == 0
+                        && pre.deferred_b > 0 ==> notify == true)
+                    &&& (pre.active_a == 1 && pre.waiters_b == 0 && pre.waiters_a == 0
+                        && pre.deferred_b == 0 ==> notify == false)
+                    &&& (pre.active_a > 1 ==> notify == false)
+                }
+                _ => false,
+            },
+            GateInput::BeginWaitB => match out {
+                GateOutput::Ok(ok) => {
+                    &&& post.active_a == pre.active_a
+                    &&& post.active_b == pre.active_b
+                    &&& post.waiters_a == pre.waiters_a
+                    &&& post.deferred_b == pre.deferred_b
+                    &&& (ok ==> post.waiters_b == pre.waiters_b + 1)
+                    &&& (ok && pre.active_a > 0 ==> post.prefer_a == false && !post.spec_can_enter_a())
+                    &&& (ok && pre.active_a == 0 ==> post.prefer_a == pre.prefer_a)
+                    &&& (!ok ==> Self::spec_same_state(pre, post))
+                }
+                _ => false,
+            },
+            GateInput::FinishEnterB { waited } => match out {
+                GateOutput::Ok(ok) => {
+                    &&& (ok ==> pre.spec_can_enter_b() && pre.active_a == 0
+                        && post.active_b == pre.active_b + 1
+                        && post.active_a == 0
+                        && post.waiters_a == pre.waiters_a
+                        && post.deferred_b == pre.deferred_b)
+                    &&& (ok && waited ==> post.waiters_b + 1 == pre.waiters_b)
+                    &&& (ok && !waited ==> post.waiters_b == pre.waiters_b)
+                    &&& (ok && post.waiters_b == 0 && post.waiters_a > 0
+                        ==> post.prefer_a == true && !post.spec_can_enter_b())
+                    &&& (ok && !(post.waiters_b == 0 && post.waiters_a > 0)
+                        ==> post.prefer_a == pre.prefer_a)
+                    &&& (!ok ==> Self::spec_same_state(pre, post))
+                }
+                _ => false,
+            },
+            GateInput::ExitB => match out {
+                GateOutput::Notify(notify) => {
+                    &&& (pre.active_b > 0 ==> post.active_b + 1 == pre.active_b
+                        && post.active_a == pre.active_a
+                        && post.waiters_a == pre.waiters_a
+                        && post.waiters_b == pre.waiters_b
+                        && post.deferred_b == pre.deferred_b)
+                    &&& (pre.active_b == 0 ==> Self::spec_same_state(pre, post) && !notify)
+                    &&& (pre.active_b == 1 && pre.waiters_a > 0
+                        ==> post.prefer_a == true && notify == true)
+                    &&& (pre.active_b == 1 && pre.waiters_a == 0
+                        && (pre.waiters_b > 0 || pre.deferred_b > 0) ==> notify == true)
+                    &&& (pre.active_b == 1 && pre.waiters_a == 0
+                        && pre.waiters_b == 0 && pre.deferred_b == 0 ==> notify == false)
+                    &&& (pre.active_b > 1 ==> notify == false)
+                }
+                _ => false,
+            },
+        }
+    }
+
+    /// Steps one [`GateInput`] synchronously and returns its [`GateOutput`].
+    pub(crate) fn step(&mut self, input: GateInput) -> (out: GateOutput)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            Self::spec_step_out(*old(self), *final(self), input, out),
+    {
+        match input {
+            GateInput::BeginDeferB => GateOutput::Ok(self.begin_defer_b()),
+            GateInput::EndDeferB => GateOutput::Ok(self.end_defer_b()),
+            GateInput::BeginWaitA => GateOutput::Ok(self.begin_wait_a()),
+            GateInput::FinishEnterA { waited } => GateOutput::Ok(self.finish_enter_a(waited)),
+            GateInput::ExitA => GateOutput::Notify(self.exit_a()),
+            GateInput::BeginWaitB => GateOutput::Ok(self.begin_wait_b()),
+            GateInput::FinishEnterB { waited } => GateOutput::Ok(self.finish_enter_b(waited)),
+            GateInput::ExitB => GateOutput::Notify(self.exit_b()),
+        }
+    }
+}
+
+impl Machine for BipartiteGate {
+    type Input = GateInput;
+    type Output = GateOutput;
+
+    closed spec fn inv(&self) -> bool {
+        BipartiteGate::inv(self)
+    }
+
+    closed spec fn spec_step(pre: Self, post: Self, input: Self::Input) -> bool {
+        &&& BipartiteGate::inv(&pre)
+        &&& BipartiteGate::inv(&post)
+        &&& post.pending_output.is_some()
+        &&& Self::spec_step_out(pre, post, input, post.pending_output.unwrap())
+    }
+
+    fn take(&mut self, input: Self::Input) {
+        let out = self.step(input);
+        self.pending_output = Some(out);
+    }
+
+    fn next(&mut self) -> Option<Self::Output> {
+        let out = self.pending_output;
+        self.pending_output = None;
+        out
+    }
+}
+
+/// Inputs to [`ThreadLockState`] as a [`Machine`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreadLockInput {
+    EnterDeviceWindow,
+    ExitDeviceWindow,
+    EnterCapture,
+    ExitCapture,
+    EnterPlan,
+    ExitPlan,
+    EnterGraphDriver,
+    ExitGraphDriver,
+    EnterDriverOp,
+    ExitDriverOp,
+    EnterGraphLaunch,
+    ExitGraphLaunch,
+    JoinGroup(GroupMode),
+    LeaveGroup(GroupMode),
+}
+
+/// Outputs emitted by [`ThreadLockState`] as a [`Machine`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreadLockOutput {
+    /// Result of a non-reentrant enter/exit transition.
+    Unit(Result<(), GateError>),
+    /// Result of a re-entrant enter/exit transition (`Ok(true)` on outermost entry/exit).
+    Flag(Result<bool, GateError>),
+    /// Result of [`ThreadLockInput::EnterGraphLaunch`]: whether Tier 2 Side A must be acquired.
+    Acquired(bool),
 }
 
 /// Per-thread held-lock record enforcing the single acyclic lock order across all five ranks:
@@ -513,29 +793,31 @@ impl BipartiteGate {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ThreadLockState {
     /// Active per-device window lock depth (`0` or `1`, rank 1).
-    pub device_window_depth: usize,
+    pub(crate) device_window_depth: usize,
     /// Active stream-capture re-entrancy depth (Tier 1 Side A, rank 2).
-    pub capture_depth: usize,
+    pub(crate) capture_depth: usize,
     /// Active planning / library-load re-entrancy depth (Tier 1 Side B, rank 2).
-    pub plan_depth: usize,
+    pub(crate) plan_depth: usize,
     /// Active `GRAPH_DRIVER_LOCK` depth (`0` or `1`, rank 3).
-    pub graph_driver_depth: usize,
+    pub(crate) graph_driver_depth: usize,
     /// Active solo `GraphExec::launch` guard depth (Tier 2 Side A, rank 4).
-    pub graph_launch_depth: usize,
+    pub(crate) graph_launch_depth: usize,
     /// Active participation depth in a `GroupHold(GraphSubmit)` (Tier 2 Side A, rank 4).
-    pub group_graph_depth: usize,
+    pub(crate) group_graph_depth: usize,
     /// Active participation depth in a `GroupHold(Eager)` (Tier 1 Side B + Tier 2 Side A,
     /// ranks 2 & 4).
-    pub group_eager_depth: usize,
+    pub(crate) group_eager_depth: usize,
     /// Active driver-op re-entrancy depth (Tier 2 Side B, rank 4).
-    pub driver_op_depth: usize,
+    pub(crate) driver_op_depth: usize,
+    /// Single pending output slot for [`Machine::next`] (zero heap allocation on hot path).
+    pub(crate) pending_output: Option<ThreadLockOutput>,
 }
 
 impl ThreadLockState {
     /// Inductive invariant: non-reentrant ranks stay in `0..=1`, opposite sides on the same tier
     /// never overlap on one thread, and group participation never mixes incompatible modes or
     /// solo guards.
-    pub open spec fn inv(&self) -> bool {
+    pub open(in crate::graph_lease) spec fn inv(&self) -> bool {
         &&& self.device_window_depth <= 1
         &&& self.graph_driver_depth <= 1
         &&& self.graph_launch_depth <= 1
@@ -552,7 +834,7 @@ impl ThreadLockState {
     }
 
     /// Spec constructor for an empty thread lock state.
-    pub open spec fn spec_new() -> Self {
+    pub open(in crate::graph_lease) spec fn spec_new() -> Self {
         Self {
             device_window_depth: 0,
             capture_depth: 0,
@@ -562,6 +844,7 @@ impl ThreadLockState {
             group_graph_depth: 0,
             group_eager_depth: 0,
             driver_op_depth: 0,
+            pending_output: None,
         }
     }
 
@@ -570,14 +853,6 @@ impl ThreadLockState {
         ensures
             res == Self::spec_new(),
             res.inv(),
-            res.device_window_depth == 0,
-            res.capture_depth == 0,
-            res.plan_depth == 0,
-            res.graph_driver_depth == 0,
-            res.graph_launch_depth == 0,
-            res.group_graph_depth == 0,
-            res.group_eager_depth == 0,
-            res.driver_op_depth == 0,
     {
         Self {
             device_window_depth: 0,
@@ -588,11 +863,52 @@ impl ThreadLockState {
             group_graph_depth: 0,
             group_eager_depth: 0,
             driver_op_depth: 0,
+            pending_output: None,
         }
     }
 
+    /// Active per-device window lock depth.
+    pub const fn device_window_depth(&self) -> usize {
+        self.device_window_depth
+    }
+
+    /// Active stream-capture re-entrancy depth.
+    pub const fn capture_depth(&self) -> usize {
+        self.capture_depth
+    }
+
+    /// Active planning / library-load re-entrancy depth.
+    pub const fn plan_depth(&self) -> usize {
+        self.plan_depth
+    }
+
+    /// Active `GRAPH_DRIVER_LOCK` depth.
+    pub const fn graph_driver_depth(&self) -> usize {
+        self.graph_driver_depth
+    }
+
+    /// Active solo `GraphExec::launch` guard depth.
+    pub const fn graph_launch_depth(&self) -> usize {
+        self.graph_launch_depth
+    }
+
+    /// Active participation depth in a `GroupHold(GraphSubmit)`.
+    pub const fn group_graph_depth(&self) -> usize {
+        self.group_graph_depth
+    }
+
+    /// Active participation depth in a `GroupHold(Eager)`.
+    pub const fn group_eager_depth(&self) -> usize {
+        self.group_eager_depth
+    }
+
+    /// Active driver-op re-entrancy depth.
+    pub const fn driver_op_depth(&self) -> usize {
+        self.driver_op_depth
+    }
+
     /// Whether this thread holds any lock at rank `>= target` (directly or via group hold).
-    pub open spec fn spec_holds_at_or_above(&self, target: LockRank) -> bool {
+    pub open(in crate::graph_lease) spec fn spec_holds_at_or_above(&self, target: LockRank) -> bool {
         let holds_r4 = self.driver_op_depth > 0
             || self.graph_launch_depth > 0
             || self.group_graph_depth > 0
@@ -640,21 +956,31 @@ impl ThreadLockState {
         !self.holds_at_or_above(target)
     }
 
+    /// Spec predicate: whether this thread currently holds an active stream-capture guard.
+    pub open(in crate::graph_lease) spec fn spec_in_capture(&self) -> bool {
+        self.capture_depth > 0
+    }
+
     /// Whether this thread currently holds an active stream-capture guard.
     pub const fn in_capture(&self) -> (res: bool)
         ensures
-            res <==> self.capture_depth > 0,
+            res <==> self.spec_in_capture(),
     {
         self.capture_depth > 0
+    }
+
+    /// Spec predicate: whether this thread is participating in a `GroupHold` of `mode`.
+    pub open(in crate::graph_lease) spec fn spec_in_group(&self, mode: GroupMode) -> bool {
+        match mode {
+            GroupMode::GraphSubmit => self.group_graph_depth > 0,
+            GroupMode::Eager => self.group_eager_depth > 0,
+        }
     }
 
     /// Whether this thread is currently participating in a `GroupHold` of `mode`.
     pub const fn in_group(&self, mode: GroupMode) -> (res: bool)
         ensures
-            res <==> match mode {
-                GroupMode::GraphSubmit => self.group_graph_depth > 0,
-                GroupMode::Eager => self.group_eager_depth > 0,
-            },
+            res <==> self.spec_in_group(mode),
     {
         match mode {
             GroupMode::GraphSubmit => self.group_graph_depth > 0,
@@ -662,12 +988,26 @@ impl ThreadLockState {
         }
     }
 
+    /// Spec predicate: whether this thread is participating in any active `GroupHold`.
+    pub open(in crate::graph_lease) spec fn spec_in_any_group(&self) -> bool {
+        self.group_graph_depth > 0 || self.group_eager_depth > 0
+    }
+
     /// Whether this thread is participating in any active `GroupHold`.
     pub const fn in_any_group(&self) -> (res: bool)
         ensures
-            res <==> (self.group_graph_depth > 0 || self.group_eager_depth > 0),
+            res <==> self.spec_in_any_group(),
     {
         self.group_graph_depth > 0 || self.group_eager_depth > 0
+    }
+
+    /// Spec predicate for [`Self::needs_graph_launch_lock`].
+    pub open(in crate::graph_lease) spec fn spec_needs_graph_launch_lock(&self) -> bool {
+        self.driver_op_depth == 0
+            && self.capture_depth == 0
+            && self.group_graph_depth == 0
+            && self.group_eager_depth == 0
+            && self.graph_launch_depth == 0
     }
 
     /// Verified decision for `GraphExec::launch`: whether the thread must acquire Tier 2 Side A,
@@ -675,13 +1015,7 @@ impl ThreadLockState {
     /// it.
     pub const fn needs_graph_launch_lock(&self) -> (res: bool)
         ensures
-            res <==> (
-                self.driver_op_depth == 0
-                && self.capture_depth == 0
-                && self.group_graph_depth == 0
-                && self.group_eager_depth == 0
-                && self.graph_launch_depth == 0
-            ),
+            res <==> self.spec_needs_graph_launch_lock(),
             res ==> !self.spec_holds_at_or_above(LockRank::DriverGate),
     {
         self.driver_op_depth == 0
@@ -691,12 +1025,20 @@ impl ThreadLockState {
             && self.graph_launch_depth == 0
     }
 
+    /// Spec predicate for [`Self::needs_plan_gate_for_run_plan`].
+    pub open(in crate::graph_lease) spec fn spec_needs_plan_gate_for_run_plan(
+        &self,
+        has_scratch: bool,
+    ) -> bool {
+        self.group_eager_depth == 0 && (has_scratch || self.capture_depth == 0)
+    }
+
     /// Verified decision for `run_plan_gated`: whether the caller must acquire Tier 1 Side B and
     /// defer to active Tier 2 Side A, or can execute directly (either under an active eager group
     /// hold or as a scratchless query inside stream capture).
     pub const fn needs_plan_gate_for_run_plan(&self, has_scratch: bool) -> (res: bool)
         ensures
-            res <==> (self.group_eager_depth == 0 && (has_scratch || self.capture_depth == 0)),
+            res <==> self.spec_needs_plan_gate_for_run_plan(has_scratch),
     {
         self.group_eager_depth == 0 && (has_scratch || self.capture_depth == 0)
     }
@@ -731,7 +1073,7 @@ impl ThreadLockState {
     }
 
     /// Validates and records entering `private::lock_device_window` (rank 1, non-reentrant).
-    pub fn try_enter_device_window(&mut self) -> (res: Result<(), GateError>)
+    pub(crate) fn try_enter_device_window(&mut self) -> (res: Result<(), GateError>)
         requires
             old(self).inv(),
         ensures
@@ -760,7 +1102,7 @@ impl ThreadLockState {
     }
 
     /// Exits `private::lock_device_window` (rank 1).
-    pub fn exit_device_window(&mut self) -> (res: Result<(), GateError>)
+    pub(crate) fn exit_device_window(&mut self) -> (res: Result<(), GateError>)
         requires
             old(self).inv(),
         ensures
@@ -792,7 +1134,7 @@ impl ThreadLockState {
     /// Validates and records entering stream capture (Tier 1 Side A, rank 2, re-entrant).
     /// Returns `Ok(true)` when this is the outermost capture guard (`old.capture_depth == 0`) that
     /// must wait on Tier 1 Side A.
-    pub fn try_enter_capture(&mut self) -> (res: Result<bool, GateError>)
+    pub(crate) fn try_enter_capture(&mut self) -> (res: Result<bool, GateError>)
         requires
             old(self).inv(),
         ensures
@@ -831,7 +1173,7 @@ impl ThreadLockState {
 
     /// Exits one stream-capture guard. Returns `Ok(true)` when the outermost guard exits and must
     /// release Tier 1 Side A.
-    pub fn exit_capture(&mut self) -> (res: Result<bool, GateError>)
+    pub(crate) fn exit_capture(&mut self) -> (res: Result<bool, GateError>)
         requires
             old(self).inv(),
         ensures
@@ -863,7 +1205,7 @@ impl ThreadLockState {
 
     /// Validates and records entering planning / library load (Tier 1 Side B, rank 2, re-entrant).
     /// Returns `Ok(true)` when this is the outermost plan guard that must wait on Tier 1 Side B.
-    pub fn try_enter_plan(&mut self) -> (res: Result<bool, GateError>)
+    pub(crate) fn try_enter_plan(&mut self) -> (res: Result<bool, GateError>)
         requires
             old(self).inv(),
         ensures
@@ -902,7 +1244,7 @@ impl ThreadLockState {
 
     /// Exits one planning guard. Returns `Ok(true)` when the outermost guard exits and must
     /// release Tier 1 Side B.
-    pub fn exit_plan(&mut self) -> (res: Result<bool, GateError>)
+    pub(crate) fn exit_plan(&mut self) -> (res: Result<bool, GateError>)
         requires
             old(self).inv(),
         ensures
@@ -933,7 +1275,7 @@ impl ThreadLockState {
     }
 
     /// Validates and records entering `GRAPH_DRIVER_LOCK` (rank 3, non-reentrant).
-    pub fn try_enter_graph_driver(&mut self) -> (res: Result<(), GateError>)
+    pub(crate) fn try_enter_graph_driver(&mut self) -> (res: Result<(), GateError>)
         requires
             old(self).inv(),
         ensures
@@ -962,7 +1304,7 @@ impl ThreadLockState {
     }
 
     /// Exits `GRAPH_DRIVER_LOCK` (rank 3).
-    pub fn exit_graph_driver(&mut self) -> (res: Result<(), GateError>)
+    pub(crate) fn exit_graph_driver(&mut self) -> (res: Result<(), GateError>)
         requires
             old(self).inv(),
         ensures
@@ -994,7 +1336,7 @@ impl ThreadLockState {
     /// Validates and records entering a driver-op guard (Tier 2 Side B, rank 4, re-entrant).
     /// Immediately refuses if this thread holds a solo graph-launch guard or participates in any
     /// `GroupHold`, preventing self- or group-deadlock.
-    pub fn try_enter_driver_op(&mut self) -> (res: Result<bool, GateError>)
+    pub(crate) fn try_enter_driver_op(&mut self) -> (res: Result<bool, GateError>)
         requires
             old(self).inv(),
         ensures
@@ -1040,7 +1382,7 @@ impl ThreadLockState {
 
     /// Exits one driver-op guard. Returns `Ok(true)` when the outermost guard exits and must
     /// release Tier 2 Side B.
-    pub fn exit_driver_op(&mut self) -> (res: Result<bool, GateError>)
+    pub(crate) fn exit_driver_op(&mut self) -> (res: Result<bool, GateError>)
         requires
             old(self).inv(),
         ensures
@@ -1073,7 +1415,7 @@ impl ThreadLockState {
     /// Records entering a CUDA graph launch. Returns `true` when the caller must acquire Tier 2
     /// Side A (solo launch), and `false` when the thread already participates in a `GroupHold` (or
     /// is inside capture / driver_op / an outer launch) so no redundant global lock is taken.
-    pub fn try_enter_graph_launch(&mut self) -> (acquired: bool)
+    pub(crate) fn try_enter_graph_launch(&mut self) -> (acquired: bool)
         requires
             old(self).inv(),
         ensures
@@ -1104,7 +1446,7 @@ impl ThreadLockState {
     }
 
     /// Exits a solo graph-launch guard acquired via [`Self::try_enter_graph_launch`].
-    pub fn exit_graph_launch(&mut self) -> (res: Result<(), GateError>)
+    pub(crate) fn exit_graph_launch(&mut self) -> (res: Result<(), GateError>)
         requires
             old(self).inv(),
         ensures
@@ -1133,19 +1475,28 @@ impl ThreadLockState {
         Ok(())
     }
 
+    /// Spec postcondition for [`Self::check_acquire_group`].
+    pub open(in crate::graph_lease) spec fn spec_check_acquire_group_ok(
+        &self,
+        mode: GroupMode,
+        res: Result<(), GateError>,
+    ) -> bool {
+        &&& (res.is_ok() <==> !self.spec_holds_at_or_above(mode.spec_min_rank()))
+        &&& (mode == GroupMode::GraphSubmit && self.driver_op_depth > 0 ==> (
+            res == Err(GateError::SubmitWhileDriverOp)
+        ))
+        &&& (mode == GroupMode::Eager && self.capture_depth > 0 ==> (
+            res == Err(GateError::PlanWhileCapture)
+        ))
+        &&& (mode == GroupMode::Eager && self.capture_depth == 0 && self.driver_op_depth > 0 ==> (
+            res == Err(GateError::SubmitWhileDriverOp)
+        ))
+    }
+
     /// Validates that the calling thread may acquire a new `GroupHold` in `mode`.
     pub const fn check_acquire_group(&self, mode: GroupMode) -> (res: Result<(), GateError>)
         ensures
-            res.is_ok() <==> !self.spec_holds_at_or_above(mode.spec_min_rank()),
-            mode == GroupMode::GraphSubmit && self.driver_op_depth > 0 ==> (
-                res == Err(GateError::SubmitWhileDriverOp)
-            ),
-            mode == GroupMode::Eager && self.capture_depth > 0 ==> (
-                res == Err(GateError::PlanWhileCapture)
-            ),
-            mode == GroupMode::Eager && self.capture_depth == 0 && self.driver_op_depth > 0 ==> (
-                res == Err(GateError::SubmitWhileDriverOp)
-            ),
+            self.spec_check_acquire_group_ok(mode, res),
     {
         match mode {
             GroupMode::GraphSubmit => {
@@ -1174,7 +1525,7 @@ impl ThreadLockState {
 
     /// Records this thread's participation in an already-acquired `GroupHold(mode)`.
     /// Re-entrant for the same `mode`; returns `Ok(true)` on outermost entry for `mode`.
-    pub fn try_join_group(&mut self, mode: GroupMode) -> (res: Result<bool, GateError>)
+    pub(crate) fn try_join_group(&mut self, mode: GroupMode) -> (res: Result<bool, GateError>)
         requires
             old(self).inv(),
         ensures
@@ -1262,7 +1613,7 @@ impl ThreadLockState {
 
     /// Clears one participation layer of `mode` on this thread. Returns `Ok(true)` when this
     /// thread's depth for `mode` reaches zero.
-    pub fn leave_group(&mut self, mode: GroupMode) -> (res: Result<bool, GateError>)
+    pub(crate) fn leave_group(&mut self, mode: GroupMode) -> (res: Result<bool, GateError>)
         requires
             old(self).inv(),
         ensures
@@ -1320,6 +1671,404 @@ impl ThreadLockState {
                 Ok(self.group_eager_depth == 0)
             }
         }
+    }
+
+    /// Spec equality of all held-lock depth fields (ignoring `pending_output`).
+    pub open(in crate::graph_lease) spec fn spec_same_state(a: Self, b: Self) -> bool {
+        &&& a.device_window_depth == b.device_window_depth
+        &&& a.capture_depth == b.capture_depth
+        &&& a.plan_depth == b.plan_depth
+        &&& a.graph_driver_depth == b.graph_driver_depth
+        &&& a.graph_launch_depth == b.graph_launch_depth
+        &&& a.group_graph_depth == b.group_graph_depth
+        &&& a.group_eager_depth == b.group_eager_depth
+        &&& a.driver_op_depth == b.driver_op_depth
+    }
+
+    /// Behavioral step relation for [`Self::step`] covering every [`ThreadLockInput`] variant.
+    pub open(in crate::graph_lease) spec fn spec_step_out(
+        pre: Self,
+        post: Self,
+        input: ThreadLockInput,
+        out: ThreadLockOutput,
+    ) -> bool {
+        match input {
+            ThreadLockInput::EnterDeviceWindow => match out {
+                ThreadLockOutput::Unit(Ok(())) => {
+                    &&& !pre.spec_holds_at_or_above(LockRank::DeviceWindow)
+                    &&& pre.device_window_depth == 0
+                    &&& post.device_window_depth == 1
+                    &&& post.capture_depth == pre.capture_depth
+                    &&& post.plan_depth == pre.plan_depth
+                    &&& post.graph_driver_depth == pre.graph_driver_depth
+                    &&& post.graph_launch_depth == pre.graph_launch_depth
+                    &&& post.group_graph_depth == pre.group_graph_depth
+                    &&& post.group_eager_depth == pre.group_eager_depth
+                    &&& post.driver_op_depth == pre.driver_op_depth
+                }
+                ThreadLockOutput::Unit(Err(err)) => {
+                    err == GateError::LockOrderViolation && Self::spec_same_state(pre, post)
+                }
+                _ => false,
+            },
+            ThreadLockInput::ExitDeviceWindow => match out {
+                ThreadLockOutput::Unit(Ok(())) => {
+                    &&& pre.device_window_depth == 1
+                    &&& post.device_window_depth == 0
+                    &&& post.capture_depth == pre.capture_depth
+                    &&& post.plan_depth == pre.plan_depth
+                    &&& post.graph_driver_depth == pre.graph_driver_depth
+                    &&& post.graph_launch_depth == pre.graph_launch_depth
+                    &&& post.group_graph_depth == pre.group_graph_depth
+                    &&& post.group_eager_depth == pre.group_eager_depth
+                    &&& post.driver_op_depth == pre.driver_op_depth
+                }
+                ThreadLockOutput::Unit(Err(err)) => {
+                    err == GateError::Underflow
+                        && pre.device_window_depth == 0
+                        && Self::spec_same_state(pre, post)
+                }
+                _ => false,
+            },
+            ThreadLockInput::EnterCapture => match out {
+                ThreadLockOutput::Flag(Ok(outer)) => {
+                    &&& pre.plan_depth == 0
+                    &&& !pre.spec_holds_at_or_above(LockRank::GraphDriver)
+                    &&& (outer <==> pre.capture_depth == 0)
+                    &&& (outer ==> !pre.spec_holds_at_or_above(LockRank::CapturePlan))
+                    &&& post.capture_depth == pre.capture_depth + 1
+                    &&& post.device_window_depth == pre.device_window_depth
+                    &&& post.plan_depth == 0
+                    &&& post.graph_driver_depth == 0
+                    &&& post.graph_launch_depth == 0
+                    &&& post.group_graph_depth == 0
+                    &&& post.group_eager_depth == 0
+                    &&& post.driver_op_depth == 0
+                }
+                ThreadLockOutput::Flag(Err(_)) => Self::spec_same_state(pre, post),
+                _ => false,
+            },
+            ThreadLockInput::ExitCapture => match out {
+                ThreadLockOutput::Flag(Ok(release)) => {
+                    &&& pre.capture_depth > 0
+                    &&& post.capture_depth + 1 == pre.capture_depth
+                    &&& (release <==> post.capture_depth == 0)
+                    &&& post.device_window_depth == pre.device_window_depth
+                    &&& post.plan_depth == pre.plan_depth
+                    &&& post.graph_driver_depth == pre.graph_driver_depth
+                    &&& post.graph_launch_depth == pre.graph_launch_depth
+                    &&& post.group_graph_depth == pre.group_graph_depth
+                    &&& post.group_eager_depth == pre.group_eager_depth
+                    &&& post.driver_op_depth == pre.driver_op_depth
+                }
+                ThreadLockOutput::Flag(Err(err)) => {
+                    err == GateError::Underflow
+                        && pre.capture_depth == 0
+                        && Self::spec_same_state(pre, post)
+                }
+                _ => false,
+            },
+            ThreadLockInput::EnterPlan => match out {
+                ThreadLockOutput::Flag(Ok(outer)) => {
+                    &&& pre.capture_depth == 0
+                    &&& !pre.spec_holds_at_or_above(LockRank::GraphDriver)
+                    &&& (outer <==> pre.plan_depth == 0)
+                    &&& (outer ==> !pre.spec_holds_at_or_above(LockRank::CapturePlan))
+                    &&& post.plan_depth == pre.plan_depth + 1
+                    &&& post.device_window_depth == pre.device_window_depth
+                    &&& post.capture_depth == 0
+                    &&& post.graph_driver_depth == 0
+                    &&& post.graph_launch_depth == 0
+                    &&& post.group_graph_depth == 0
+                    &&& post.group_eager_depth == 0
+                    &&& post.driver_op_depth == 0
+                }
+                ThreadLockOutput::Flag(Err(_)) => Self::spec_same_state(pre, post),
+                _ => false,
+            },
+            ThreadLockInput::ExitPlan => match out {
+                ThreadLockOutput::Flag(Ok(release)) => {
+                    &&& pre.plan_depth > 0
+                    &&& post.plan_depth + 1 == pre.plan_depth
+                    &&& (release <==> post.plan_depth == 0)
+                    &&& post.device_window_depth == pre.device_window_depth
+                    &&& post.capture_depth == pre.capture_depth
+                    &&& post.graph_driver_depth == pre.graph_driver_depth
+                    &&& post.graph_launch_depth == pre.graph_launch_depth
+                    &&& post.group_graph_depth == pre.group_graph_depth
+                    &&& post.group_eager_depth == pre.group_eager_depth
+                    &&& post.driver_op_depth == pre.driver_op_depth
+                }
+                ThreadLockOutput::Flag(Err(err)) => {
+                    err == GateError::Underflow
+                        && pre.plan_depth == 0
+                        && Self::spec_same_state(pre, post)
+                }
+                _ => false,
+            },
+            ThreadLockInput::EnterGraphDriver => match out {
+                ThreadLockOutput::Unit(Ok(())) => {
+                    &&& !pre.spec_holds_at_or_above(LockRank::GraphDriver)
+                    &&& pre.graph_driver_depth == 0
+                    &&& post.graph_driver_depth == 1
+                    &&& post.device_window_depth == pre.device_window_depth
+                    &&& post.capture_depth == pre.capture_depth
+                    &&& post.plan_depth == pre.plan_depth
+                    &&& post.graph_launch_depth == 0
+                    &&& post.group_graph_depth == 0
+                    &&& post.group_eager_depth == 0
+                    &&& post.driver_op_depth == 0
+                }
+                ThreadLockOutput::Unit(Err(err)) => {
+                    err == GateError::LockOrderViolation && Self::spec_same_state(pre, post)
+                }
+                _ => false,
+            },
+            ThreadLockInput::ExitGraphDriver => match out {
+                ThreadLockOutput::Unit(Ok(())) => {
+                    &&& pre.graph_driver_depth == 1
+                    &&& post.graph_driver_depth == 0
+                    &&& post.device_window_depth == pre.device_window_depth
+                    &&& post.capture_depth == pre.capture_depth
+                    &&& post.plan_depth == pre.plan_depth
+                    &&& post.graph_launch_depth == pre.graph_launch_depth
+                    &&& post.group_graph_depth == pre.group_graph_depth
+                    &&& post.group_eager_depth == pre.group_eager_depth
+                    &&& post.driver_op_depth == pre.driver_op_depth
+                }
+                ThreadLockOutput::Unit(Err(err)) => {
+                    err == GateError::Underflow
+                        && pre.graph_driver_depth == 0
+                        && Self::spec_same_state(pre, post)
+                }
+                _ => false,
+            },
+            ThreadLockInput::EnterDriverOp => match out {
+                ThreadLockOutput::Flag(Ok(outer)) => {
+                    &&& pre.graph_launch_depth == 0
+                    &&& pre.group_graph_depth == 0
+                    &&& pre.group_eager_depth == 0
+                    &&& (outer <==> pre.driver_op_depth == 0)
+                    &&& (outer ==> !pre.spec_holds_at_or_above(LockRank::DriverGate))
+                    &&& post.driver_op_depth == pre.driver_op_depth + 1
+                    &&& post.device_window_depth == pre.device_window_depth
+                    &&& post.capture_depth == pre.capture_depth
+                    &&& post.plan_depth == pre.plan_depth
+                    &&& post.graph_driver_depth == pre.graph_driver_depth
+                    &&& post.graph_launch_depth == 0
+                    &&& post.group_graph_depth == 0
+                    &&& post.group_eager_depth == 0
+                }
+                ThreadLockOutput::Flag(Err(err)) => {
+                    &&& Self::spec_same_state(pre, post)
+                    &&& ((pre.graph_launch_depth > 0
+                        || pre.group_graph_depth > 0
+                        || pre.group_eager_depth > 0)
+                        ==> err == GateError::DriverOpWhileSubmit)
+                }
+                _ => false,
+            },
+            ThreadLockInput::ExitDriverOp => match out {
+                ThreadLockOutput::Flag(Ok(release)) => {
+                    &&& pre.driver_op_depth > 0
+                    &&& post.driver_op_depth + 1 == pre.driver_op_depth
+                    &&& (release <==> post.driver_op_depth == 0)
+                    &&& post.device_window_depth == pre.device_window_depth
+                    &&& post.capture_depth == pre.capture_depth
+                    &&& post.plan_depth == pre.plan_depth
+                    &&& post.graph_driver_depth == pre.graph_driver_depth
+                    &&& post.graph_launch_depth == pre.graph_launch_depth
+                    &&& post.group_graph_depth == pre.group_graph_depth
+                    &&& post.group_eager_depth == pre.group_eager_depth
+                }
+                ThreadLockOutput::Flag(Err(err)) => {
+                    err == GateError::Underflow
+                        && pre.driver_op_depth == 0
+                        && Self::spec_same_state(pre, post)
+                }
+                _ => false,
+            },
+            ThreadLockInput::EnterGraphLaunch => match out {
+                ThreadLockOutput::Acquired(acquired) => {
+                    &&& (acquired <==> (
+                        pre.driver_op_depth == 0
+                        && pre.capture_depth == 0
+                        && pre.group_graph_depth == 0
+                        && pre.group_eager_depth == 0
+                        && pre.graph_launch_depth == 0
+                    ))
+                    &&& (acquired ==> !pre.spec_holds_at_or_above(LockRank::DriverGate)
+                        && post.graph_launch_depth == 1
+                        && post.device_window_depth == pre.device_window_depth
+                        && post.capture_depth == pre.capture_depth
+                        && post.plan_depth == pre.plan_depth
+                        && post.graph_driver_depth == pre.graph_driver_depth
+                        && post.group_graph_depth == pre.group_graph_depth
+                        && post.group_eager_depth == pre.group_eager_depth
+                        && post.driver_op_depth == pre.driver_op_depth)
+                    &&& (!acquired ==> Self::spec_same_state(pre, post))
+                }
+                _ => false,
+            },
+            ThreadLockInput::ExitGraphLaunch => match out {
+                ThreadLockOutput::Unit(Ok(())) => {
+                    &&& pre.graph_launch_depth == 1
+                    &&& post.graph_launch_depth == 0
+                    &&& post.device_window_depth == pre.device_window_depth
+                    &&& post.capture_depth == pre.capture_depth
+                    &&& post.plan_depth == pre.plan_depth
+                    &&& post.graph_driver_depth == pre.graph_driver_depth
+                    &&& post.group_graph_depth == pre.group_graph_depth
+                    &&& post.group_eager_depth == pre.group_eager_depth
+                    &&& post.driver_op_depth == pre.driver_op_depth
+                }
+                ThreadLockOutput::Unit(Err(err)) => {
+                    err == GateError::Underflow
+                        && pre.graph_launch_depth == 0
+                        && Self::spec_same_state(pre, post)
+                }
+                _ => false,
+            },
+            ThreadLockInput::JoinGroup(mode) => match out {
+                ThreadLockOutput::Flag(Ok(outer)) => match mode {
+                    GroupMode::GraphSubmit => {
+                        &&& pre.driver_op_depth == 0
+                        &&& pre.group_eager_depth == 0
+                        &&& pre.graph_launch_depth == 0
+                        &&& (outer <==> pre.group_graph_depth == 0)
+                        &&& post.group_graph_depth == pre.group_graph_depth + 1
+                        &&& post.device_window_depth == pre.device_window_depth
+                        &&& post.capture_depth == pre.capture_depth
+                        &&& post.plan_depth == pre.plan_depth
+                        &&& post.graph_driver_depth == pre.graph_driver_depth
+                        &&& post.graph_launch_depth == 0
+                        &&& post.group_eager_depth == 0
+                        &&& post.driver_op_depth == 0
+                    }
+                    GroupMode::Eager => {
+                        &&& pre.capture_depth == 0
+                        &&& pre.plan_depth == 0
+                        &&& pre.graph_driver_depth == 0
+                        &&& pre.graph_launch_depth == 0
+                        &&& pre.group_graph_depth == 0
+                        &&& pre.driver_op_depth == 0
+                        &&& (outer <==> pre.group_eager_depth == 0)
+                        &&& post.group_eager_depth == pre.group_eager_depth + 1
+                        &&& post.device_window_depth == pre.device_window_depth
+                        &&& post.capture_depth == 0
+                        &&& post.plan_depth == 0
+                        &&& post.graph_driver_depth == 0
+                        &&& post.graph_launch_depth == 0
+                        &&& post.group_graph_depth == 0
+                        &&& post.driver_op_depth == 0
+                    }
+                },
+                ThreadLockOutput::Flag(Err(_)) => Self::spec_same_state(pre, post),
+                _ => false,
+            },
+            ThreadLockInput::LeaveGroup(mode) => match out {
+                ThreadLockOutput::Flag(Ok(left_all)) => match mode {
+                    GroupMode::GraphSubmit => {
+                        &&& pre.group_graph_depth > 0
+                        &&& post.group_graph_depth + 1 == pre.group_graph_depth
+                        &&& (left_all <==> post.group_graph_depth == 0)
+                        &&& post.device_window_depth == pre.device_window_depth
+                        &&& post.capture_depth == pre.capture_depth
+                        &&& post.plan_depth == pre.plan_depth
+                        &&& post.graph_driver_depth == pre.graph_driver_depth
+                        &&& post.graph_launch_depth == pre.graph_launch_depth
+                        &&& post.group_eager_depth == pre.group_eager_depth
+                        &&& post.driver_op_depth == pre.driver_op_depth
+                    }
+                    GroupMode::Eager => {
+                        &&& pre.group_eager_depth > 0
+                        &&& post.group_eager_depth + 1 == pre.group_eager_depth
+                        &&& (left_all <==> post.group_eager_depth == 0)
+                        &&& post.device_window_depth == pre.device_window_depth
+                        &&& post.capture_depth == pre.capture_depth
+                        &&& post.plan_depth == pre.plan_depth
+                        &&& post.graph_driver_depth == pre.graph_driver_depth
+                        &&& post.graph_launch_depth == pre.graph_launch_depth
+                        &&& post.group_graph_depth == pre.group_graph_depth
+                        &&& post.driver_op_depth == pre.driver_op_depth
+                    }
+                },
+                ThreadLockOutput::Flag(Err(err)) => {
+                    &&& err == GateError::Underflow
+                    &&& Self::spec_same_state(pre, post)
+                    &&& match mode {
+                        GroupMode::GraphSubmit => pre.group_graph_depth == 0,
+                        GroupMode::Eager => pre.group_eager_depth == 0,
+                    }
+                }
+                _ => false,
+            },
+        }
+    }
+
+    /// Steps one [`ThreadLockInput`] synchronously and returns its [`ThreadLockOutput`].
+    pub(crate) fn step(&mut self, input: ThreadLockInput) -> (out: ThreadLockOutput)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            Self::spec_step_out(*old(self), *final(self), input, out),
+    {
+        match input {
+            ThreadLockInput::EnterDeviceWindow => {
+                ThreadLockOutput::Unit(self.try_enter_device_window())
+            }
+            ThreadLockInput::ExitDeviceWindow => {
+                ThreadLockOutput::Unit(self.exit_device_window())
+            }
+            ThreadLockInput::EnterCapture => ThreadLockOutput::Flag(self.try_enter_capture()),
+            ThreadLockInput::ExitCapture => ThreadLockOutput::Flag(self.exit_capture()),
+            ThreadLockInput::EnterPlan => ThreadLockOutput::Flag(self.try_enter_plan()),
+            ThreadLockInput::ExitPlan => ThreadLockOutput::Flag(self.exit_plan()),
+            ThreadLockInput::EnterGraphDriver => {
+                ThreadLockOutput::Unit(self.try_enter_graph_driver())
+            }
+            ThreadLockInput::ExitGraphDriver => {
+                ThreadLockOutput::Unit(self.exit_graph_driver())
+            }
+            ThreadLockInput::EnterDriverOp => ThreadLockOutput::Flag(self.try_enter_driver_op()),
+            ThreadLockInput::ExitDriverOp => ThreadLockOutput::Flag(self.exit_driver_op()),
+            ThreadLockInput::EnterGraphLaunch => {
+                ThreadLockOutput::Acquired(self.try_enter_graph_launch())
+            }
+            ThreadLockInput::ExitGraphLaunch => {
+                ThreadLockOutput::Unit(self.exit_graph_launch())
+            }
+            ThreadLockInput::JoinGroup(mode) => ThreadLockOutput::Flag(self.try_join_group(mode)),
+            ThreadLockInput::LeaveGroup(mode) => ThreadLockOutput::Flag(self.leave_group(mode)),
+        }
+    }
+}
+
+impl Machine for ThreadLockState {
+    type Input = ThreadLockInput;
+    type Output = ThreadLockOutput;
+
+    closed spec fn inv(&self) -> bool {
+        ThreadLockState::inv(self)
+    }
+
+    closed spec fn spec_step(pre: Self, post: Self, input: Self::Input) -> bool {
+        &&& ThreadLockState::inv(&pre)
+        &&& ThreadLockState::inv(&post)
+        &&& post.pending_output.is_some()
+        &&& Self::spec_step_out(pre, post, input, post.pending_output.unwrap())
+    }
+
+    fn take(&mut self, input: Self::Input) {
+        let out = self.step(input);
+        self.pending_output = Some(out);
+    }
+
+    fn next(&mut self) -> Option<Self::Output> {
+        let out = self.pending_output;
+        self.pending_output = None;
+        out
     }
 }
 
@@ -1444,7 +2193,7 @@ impl GateSystem {
 
     /// Inductive system invariant uniting tier mutual exclusion, group hold accounting, per-thread
     /// invariants, and the strict wait-order property across all five ranks.
-    pub open spec fn inv(self) -> bool {
+    pub open(in crate::graph_lease) spec fn inv(self) -> bool {
         // 1. Both tiers satisfy bipartite mutual exclusion.
         &&& self.tier1.inv()
         &&& self.tier2.inv()
@@ -1508,7 +2257,7 @@ impl GateSystem {
     /// - Waiting on `GraphDriver` (rank 3) blocks on `graph_driver_holder`.
     /// - Waiting on `Tier2A` or `Tier2B` (rank 4) blocks on any thread holding Tier 2 (solo graph
     ///   launch, driver op, or member of an active `GroupHold`).
-    pub open spec fn waits_on(self, waiter: nat, holder: nat) -> bool {
+    pub open(in crate::graph_lease) spec fn waits_on(self, waiter: nat, holder: nat) -> bool {
         &&& self.waiting.contains_key(waiter)
         &&& match self.waiting[waiter] {
             WaitTarget::LaunchBarrier => {
@@ -1566,7 +2315,7 @@ pub proof fn lemma_init_inv()
 /// Theorem 2 (Same-tier mutual exclusion): Under [`GateSystem::inv`], no two threads can
 /// simultaneously hold opposite sides of Tier 1 (`Capture` vs `Plan` / `GroupHold::Eager`) or
 /// opposite sides of Tier 2 (`DriverOp` vs `GraphLaunch` / `GroupHold`).
-pub proof fn lemma_same_tier_mutual_exclusion(s: GateSystem, t1: nat, t2: nat)
+pub(crate) proof fn lemma_same_tier_mutual_exclusion(s: GateSystem, t1: nat, t2: nat)
     requires
         s.inv(),
     ensures
@@ -1860,7 +2609,7 @@ proof fn lemma_frame_thread_basics(pre: GateSystem, post: GateSystem, t: nat)
 
 /// Entering a blocking wait on `target` after verifying `can_wait_for(wait_target_rank(target))`
 /// (and updating the corresponding `BipartiteGate` waiter/defer counter) preserves `inv()`.
-pub proof fn lemma_step_begin_wait(
+pub(crate) proof fn lemma_step_begin_wait(
     pre: GateSystem,
     t: nat,
     target: WaitTarget,
@@ -1905,7 +2654,7 @@ pub proof fn lemma_step_begin_wait(
 
 /// Clearing a thread's wait status (e.g. waking from `LaunchBarrier` or `wait_side_a_idle`)
 /// preserves `inv()`.
-pub proof fn lemma_step_end_wait(
+pub(crate) proof fn lemma_step_end_wait(
     pre: GateSystem,
     t: nat,
     tier1_post: BipartiteGate,
@@ -1937,7 +2686,7 @@ pub proof fn lemma_step_end_wait(
 }
 
 /// Acquiring `DeviceWindow(d)` via [`ThreadLockState::try_enter_device_window`] preserves `inv()`.
-pub proof fn lemma_step_acquire_device_window(
+pub(crate) proof fn lemma_step_acquire_device_window(
     pre: GateSystem,
     t: nat,
     d: int,
@@ -1983,7 +2732,7 @@ pub proof fn lemma_step_acquire_device_window(
 }
 
 /// Releasing `DeviceWindow(d)` via [`ThreadLockState::exit_device_window`] preserves `inv()`.
-pub proof fn lemma_step_release_device_window(
+pub(crate) proof fn lemma_step_release_device_window(
     pre: GateSystem,
     t: nat,
     d: int,
@@ -2031,7 +2780,7 @@ pub proof fn lemma_step_release_device_window(
 
 /// Entering Tier 1 Side A (`Capture`) via [`ThreadLockState::try_enter_capture`] +
 /// [`BipartiteGate::finish_enter_a`] (when `outer`) preserves `inv()`.
-pub proof fn lemma_step_enter_capture(
+pub(crate) proof fn lemma_step_enter_capture(
     pre: GateSystem,
     t: nat,
     outer: bool,
@@ -2086,7 +2835,7 @@ pub proof fn lemma_step_enter_capture(
 
 /// Exiting Tier 1 Side A (`Capture`) via [`ThreadLockState::exit_capture`] +
 /// [`BipartiteGate::exit_a`] (when `release`) preserves `inv()`.
-pub proof fn lemma_step_exit_capture(
+pub(crate) proof fn lemma_step_exit_capture(
     pre: GateSystem,
     t: nat,
     release: bool,
@@ -2142,7 +2891,7 @@ pub proof fn lemma_step_exit_capture(
 
 /// Entering Tier 1 Side B (`Plan`) via [`ThreadLockState::try_enter_plan`] +
 /// [`BipartiteGate::finish_enter_b`] (when `outer`) preserves `inv()`.
-pub proof fn lemma_step_enter_plan(
+pub(crate) proof fn lemma_step_enter_plan(
     pre: GateSystem,
     t: nat,
     outer: bool,
@@ -2197,7 +2946,7 @@ pub proof fn lemma_step_enter_plan(
 
 /// Exiting Tier 1 Side B (`Plan`) via [`ThreadLockState::exit_plan`] + [`BipartiteGate::exit_b`]
 /// (when `release`) preserves `inv()`.
-pub proof fn lemma_step_exit_plan(
+pub(crate) proof fn lemma_step_exit_plan(
     pre: GateSystem,
     t: nat,
     release: bool,
@@ -2253,7 +3002,7 @@ pub proof fn lemma_step_exit_plan(
 
 /// Acquiring `GRAPH_DRIVER_LOCK` (rank 3) via [`ThreadLockState::try_enter_graph_driver`]
 /// preserves `inv()`.
-pub proof fn lemma_step_acquire_graph_driver(
+pub(crate) proof fn lemma_step_acquire_graph_driver(
     pre: GateSystem,
     t: nat,
     ts_post: ThreadLockState,
@@ -2293,7 +3042,7 @@ pub proof fn lemma_step_acquire_graph_driver(
 
 /// Releasing `GRAPH_DRIVER_LOCK` (rank 3) via [`ThreadLockState::exit_graph_driver`] preserves
 /// `inv()`.
-pub proof fn lemma_step_release_graph_driver(
+pub(crate) proof fn lemma_step_release_graph_driver(
     pre: GateSystem,
     t: nat,
     ts_post: ThreadLockState,
@@ -2331,7 +3080,7 @@ pub proof fn lemma_step_release_graph_driver(
 
 /// Entering Tier 2 Side B (`DriverOp`) via [`ThreadLockState::try_enter_driver_op`] +
 /// [`BipartiteGate::finish_enter_b`] (when `outer`) preserves `inv()`.
-pub proof fn lemma_step_enter_driver_op(
+pub(crate) proof fn lemma_step_enter_driver_op(
     pre: GateSystem,
     t: nat,
     outer: bool,
@@ -2387,7 +3136,7 @@ pub proof fn lemma_step_enter_driver_op(
 
 /// Exiting Tier 2 Side B (`DriverOp`) via [`ThreadLockState::exit_driver_op`] +
 /// [`BipartiteGate::exit_b`] (when `release`) preserves `inv()`.
-pub proof fn lemma_step_exit_driver_op(
+pub(crate) proof fn lemma_step_exit_driver_op(
     pre: GateSystem,
     t: nat,
     release: bool,
@@ -2443,7 +3192,7 @@ pub proof fn lemma_step_exit_driver_op(
 
 /// Entering solo Tier 2 Side A (`GraphExec::launch`) via [`ThreadLockState::try_enter_graph_launch`]
 /// + [`BipartiteGate::finish_enter_a`] preserves `inv()`.
-pub proof fn lemma_step_enter_graph_launch(
+pub(crate) proof fn lemma_step_enter_graph_launch(
     pre: GateSystem,
     t: nat,
     ts_post: ThreadLockState,
@@ -2490,7 +3239,7 @@ pub proof fn lemma_step_enter_graph_launch(
 
 /// Exiting solo Tier 2 Side A (`GraphExec::launch`) via [`ThreadLockState::exit_graph_launch`] +
 /// [`BipartiteGate::exit_a`] preserves `inv()`.
-pub proof fn lemma_step_exit_graph_launch(
+pub(crate) proof fn lemma_step_exit_graph_launch(
     pre: GateSystem,
     t: nat,
     ts_post: ThreadLockState,
@@ -2534,7 +3283,7 @@ pub proof fn lemma_step_exit_graph_launch(
 }
 
 /// Acquiring a `GroupHold(GraphSubmit)` (Tier 2 Side A) preserves `inv()`.
-pub proof fn lemma_step_acquire_group_graph(
+pub(crate) proof fn lemma_step_acquire_group_graph(
     pre: GateSystem,
     t: nat,
     group_id: nat,
@@ -2582,7 +3331,7 @@ pub proof fn lemma_step_acquire_group_graph(
 }
 
 /// Phase 1 of acquiring `GroupHold(Eager)`: acquiring Tier 1 Side B (`CAPTURE_PLAN_GATE`).
-pub proof fn lemma_step_acquire_group_eager_tier1(
+pub(crate) proof fn lemma_step_acquire_group_eager_tier1(
     pre: GateSystem,
     t: nat,
     tier1_post: BipartiteGate,
@@ -2623,7 +3372,7 @@ pub proof fn lemma_step_acquire_group_eager_tier1(
 
 /// Phase 2 of acquiring `GroupHold(Eager)`: acquiring Tier 2 Side A (`GATE`) and minting the
 /// `GroupHold(Eager)` token.
-pub proof fn lemma_step_acquire_group_eager_tier2(
+pub(crate) proof fn lemma_step_acquire_group_eager_tier2(
     pre: GateSystem,
     t: nat,
     group_id: nat,
@@ -2684,7 +3433,7 @@ pub proof fn lemma_step_acquire_group_eager_tier2(
 
 /// Participating thread joining an active `GroupHold(GraphSubmit)` via
 /// [`ThreadLockState::try_join_group`] preserves `inv()`.
-pub proof fn lemma_step_join_group_graph(
+pub(crate) proof fn lemma_step_join_group_graph(
     pre: GateSystem,
     t: nat,
     group_id: nat,
@@ -2761,7 +3510,7 @@ pub proof fn lemma_step_join_group_graph(
 
 /// Participating thread leaving `GroupHold(GraphSubmit)` via [`ThreadLockState::leave_group`]
 /// preserves `inv()`.
-pub proof fn lemma_step_leave_group_graph(
+pub(crate) proof fn lemma_step_leave_group_graph(
     pre: GateSystem,
     t: nat,
     group_id: nat,
@@ -2843,7 +3592,7 @@ pub proof fn lemma_step_leave_group_graph(
 
 /// Participating thread joining an active `GroupHold(Eager)` via
 /// [`ThreadLockState::try_join_group`] preserves `inv()`.
-pub proof fn lemma_step_join_group_eager(
+pub(crate) proof fn lemma_step_join_group_eager(
     pre: GateSystem,
     t: nat,
     group_id: nat,
@@ -2923,7 +3672,7 @@ pub proof fn lemma_step_join_group_eager(
 
 /// Participating thread leaving `GroupHold(Eager)` via [`ThreadLockState::leave_group`] preserves
 /// `inv()`.
-pub proof fn lemma_step_leave_group_eager(
+pub(crate) proof fn lemma_step_leave_group_eager(
     pre: GateSystem,
     t: nat,
     group_id: nat,
@@ -3005,7 +3754,7 @@ pub proof fn lemma_step_leave_group_eager(
 
 /// Releasing a `GroupHold(GraphSubmit)` once every participating thread has left (performed by
 /// whichever thread drops the final permit, not necessarily the acquirer) preserves `inv()`.
-pub proof fn lemma_step_release_group_graph(
+pub(crate) proof fn lemma_step_release_group_graph(
     pre: GateSystem,
     group_id: nat,
     tier2_post: BipartiteGate,
@@ -3049,7 +3798,7 @@ pub proof fn lemma_step_release_group_graph(
 /// Releasing a `GroupHold(Eager)` once every participating thread has left (releasing Tier 2
 /// Side A then Tier 1 Side B, performed by whichever thread drops the final permit) preserves
 /// `inv()`.
-pub proof fn lemma_step_release_group_eager(
+pub(crate) proof fn lemma_step_release_group_eager(
     pre: GateSystem,
     group_id: nat,
     tier1_post: BipartiteGate,

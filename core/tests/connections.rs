@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use hlse_core::connections::{
-    ConnId, ConnState, ConnectionFault, Connections, Input, Output, recorded,
+    ConnId, ConnState, ConnectionError, Connections, Input, Output, recorded,
 };
 use hlse_core::machine::{Machine as _, drain, replay};
 
@@ -121,7 +121,7 @@ fn c3_daemon_exec_and_engine_loss_preserve_state_and_reject_stale_generation() {
     machine.take(Input::DaemonExecStart);
     assert_eq!(
         drain(&mut machine),
-        vec![Output::Fault(ConnectionFault::AcceptAlreadyInFlight(9))]
+        vec![Output::Fault(ConnectionError::AcceptAlreadyInFlight(9))]
     );
     machine.take(recorded::need_more(9, 0));
     assert!(drain(&mut machine).is_empty());
@@ -177,12 +177,12 @@ fn c3_daemon_exec_and_engine_loss_preserve_state_and_reject_stale_generation() {
     assert_eq!(
         drain(&mut resumed),
         vec![
-            Output::Fault(ConnectionFault::StaleGeneration {
+            Output::Fault(ConnectionError::StaleGeneration {
                 connection: 9,
                 expected: 1,
                 found: 0,
             }),
-            Output::Fault(ConnectionFault::StaleGeneration {
+            Output::Fault(ConnectionError::StaleGeneration {
                 connection: 9,
                 expected: 1,
                 found: 0,
@@ -363,7 +363,7 @@ fn opening_transferring_and_closing_1000_connections_stays_bounded() {
         let _ = drain(&mut machine);
     }
 
-    // Only the 10 live connections remain in runtime memory and in `HandoffSnapshot`.
+    // Only the 10 live connections remain in runtime memory and in `ConnectionsCheckpoint`.
     assert_eq!(machine.live_count(), 10);
     assert_eq!(machine.open_connections().len(), 10);
     machine.take(Input::StopIntake);

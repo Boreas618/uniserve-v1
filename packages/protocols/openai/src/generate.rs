@@ -223,7 +223,7 @@ impl ChatBody {
                 ));
             }
             (Some(tokens), _) | (None, Some(tokens)) => TokenBound::Stated(tokens),
-            (None, None) => TokenBound::Room {
+            (None, None) => TokenBound::Remaining {
                 cap: self.max_new_tokens.filter(|&tokens| tokens > 0),
             },
         };
@@ -321,7 +321,7 @@ impl CompletionBody {
         // the room the context leaves. 0 only for an echo of the prompt alone, which computes one
         // token and responds with none of it.
         let max_tokens = match self.max_tokens {
-            None => TokenBound::Room { cap: None },
+            None => TokenBound::Remaining { cap: None },
             Some(count) if count < 0 => {
                 return Err(invalid_request(
                     Some("max_tokens"),

@@ -34,7 +34,7 @@ use super::pages::Reply;
 use super::spec::SpecPoolState;
 #[cfg(verus_keep_ghost)]
 use super::spec::{spec_p1_isolation, spec_p5_trial_visibility, spec_p9_host_isolation};
-use super::{BufferPool, ClientId, LentBlocks, NamedPage, QueueId, Revoke, Revoked};
+use super::{BufferPool, ClientId, LentBlocks, NamedPage, QueueId, Reserved, Revoke, Revoked};
 #[cfg(verus_keep_ghost)]
 use super::{completions_of_others, seq_extends};
 
@@ -175,6 +175,31 @@ pub enum Input {
         region: u8,
         budget: usize,
     },
+    /// Reserve `units` free units of host region `region` for open session `client`
+    /// ([`BufferPool::reserve_host`]).
+    ReserveHost {
+        client: ClientId,
+        region: u8,
+        units: u32,
+    },
+    /// Grow host region `region` of open session `client` by `units` units from its address
+    /// range ([`BufferPool::grow_host`]).
+    GrowHost {
+        client: ClientId,
+        region: u8,
+        units: u32,
+    },
+    /// End host reservation `reservation` of session `client` ([`BufferPool::end_reservation`]).
+    EndReservation { client: ClientId, reservation: u64 },
+    /// Add `[offset, offset + bytes)` to memory space `space`'s free quota
+    /// ([`BufferPool::grant`]).
+    Grant { space: u8, offset: u64, bytes: u64 },
+    /// Remove `[offset, offset + bytes)` from memory space `space`'s free quota
+    /// ([`BufferPool::withdraw`]).
+    Withdraw { space: u8, offset: u64, bytes: u64 },
+    /// Bound tasks started from now on by `transfer_ns` and `put_ns` in nanoseconds
+    /// ([`BufferPool::set_deadlines_ns`]).
+    SetDeadlines { transfer_ns: u64, put_ns: u64 },
 }
 
 /// Every output [`BufferPool`] produces through [`Machine::next`].
@@ -198,6 +223,12 @@ pub enum Output {
     HostAttached(Result<(u8, u32), String>),
     /// Result of [`Input::DetachHost`].
     HostDetached { retired: bool, unnamed: bool },
+    /// Result of [`Input::ReserveHost`].
+    HostReserved(Result<Reserved, String>),
+    /// Result of [`Input::GrowHost`].
+    HostGrown(u32),
+    /// Result of [`Input::EndReservation`].
+    ReservationEnded(Option<u32>),
     /// Result of [`Input::GrantSegments`] or [`Input::WithdrawSegment`].
     Segment(Result<(), String>),
     /// Places held by [`Input::Hold`].
@@ -368,12 +399,18 @@ pub open spec fn spec_take(pre: PoolView, post: PoolView, input: Input) -> bool 
         Input::Admit { .. } => spec_responds(pre, post, |o: Output| o is Admitted),
         Input::AttachHost { .. } => spec_responds(pre, post, |o: Output| o is HostAttached),
         Input::DetachHost { .. } => spec_responds(pre, post, |o: Output| o is HostDetached),
+        Input::ReserveHost { .. } => spec_responds(pre, post, |o: Output| o is HostReserved),
+        Input::GrowHost { .. } => spec_responds(pre, post, |o: Output| o is HostGrown),
+        Input::EndReservation { .. } => {
+            spec_responds(pre, post, |o: Output| o is ReservationEnded)
+        }
         Input::Tick(_)
         | Input::ReleaseHolds(_)
         | Input::GiveBack { .. }
         | Input::ReleaseBorrows { .. }
         | Input::Revoked(_)
-        | Input::RetireRegion { .. } => spec_responds(pre, post, |o: Output| o is Changed),
+        | Input::RetireRegion { .. }
+        | Input::Withdraw { .. } => spec_responds(pre, post, |o: Output| o is Changed),
         Input::BorrowerGone { .. } => spec_revokes(pre.responses, post.responses),
         Input::Hold { .. } => spec_responds(pre, post, |o: Output| o is Held),
         Input::GrantSegments { .. } | Input::WithdrawSegment { .. } => spec_responds(
@@ -395,7 +432,9 @@ pub open spec fn spec_take(pre: PoolView, post: PoolView, input: Input) -> bool 
         | Input::RollBack { .. }
         | Input::FollowBatch { .. }
         | Input::FollowEnded { .. }
-        | Input::Reply(_) => post.responses == pre.responses,
+        | Input::Reply(_)
+        | Input::Grant { .. }
+        | Input::SetDeadlines { .. } => post.responses == pre.responses,
     }
     &&& match input {
         Input::Tick(now) => post.kv.now == now && post.regions == pre.regions,
@@ -665,17 +704,7 @@ impl Machine for BufferPool {
             }
             Input::Close { client, budget } => {
                 self.end_budgeted(client, budget);
-                let ghost mid = *self;
-                self.answer_held_ends();
-                proof {
-                    super::invariants::lemma_keeps_outputs_of_others_trans(
-                        pre_pool,
-                        mid,
-                        *self,
-                        client,
-                    );
-                    lemma_other_input_step_frame(pre_pool, *self, orig_input);
-                }
+                proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
             }
             Input::Request {
                 queue,
@@ -684,12 +713,7 @@ impl Machine for BufferPool {
                 budget,
             } => {
                 self.take_budgeted(queue, id, request, budget);
-                let ghost mid = *self;
-                self.answer_held_ends();
-                proof {
-                    super::invariants::lemma_keeps_outputs_trans(pre_pool, mid, *self);
-                    lemma_other_input_step_frame(pre_pool, *self, orig_input);
-                }
+                proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
             }
             Input::StepMaintenance { budget } => {
                 let _ = self.step_maintenance(budget);
@@ -716,21 +740,11 @@ impl Machine for BufferPool {
                 tokens,
             } => {
                 self.done((queue, request), tokens);
-                let ghost mid = *self;
-                self.answer_held_ends();
-                proof {
-                    super::invariants::lemma_keeps_outputs_trans(pre_pool, mid, *self);
-                    lemma_other_input_step_frame(pre_pool, *self, orig_input);
-                }
+                proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
             }
             Input::Ended { queue, request, ok } => {
                 self.ended((queue, request), ok);
-                let ghost mid = *self;
-                self.answer_held_ends();
-                proof {
-                    super::invariants::lemma_keeps_outputs_trans(pre_pool, mid, *self);
-                    lemma_other_input_step_frame(pre_pool, *self, orig_input);
-                }
+                proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
             }
             Input::Lost { queue, request } => {
                 self.lost((queue, request));
@@ -738,21 +752,11 @@ impl Machine for BufferPool {
             }
             Input::CommitUpdate(epoch) => {
                 self.commit_update(epoch);
-                let ghost mid = *self;
-                self.answer_held_ends();
-                proof {
-                    super::invariants::lemma_keeps_outputs_trans(pre_pool, mid, *self);
-                    lemma_other_input_step_frame(pre_pool, *self, orig_input);
-                }
+                proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
             }
             Input::RollBack { epoch, budget } => {
                 self.roll_back_budgeted(epoch, budget);
-                let ghost mid = *self;
-                self.answer_held_ends();
-                proof {
-                    super::invariants::lemma_keeps_outputs_trans(pre_pool, mid, *self);
-                    lemma_other_input_step_frame(pre_pool, *self, orig_input);
-                }
+                proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
             }
             Input::Hold { holder, keys } => {
                 let places = self.hold(holder, keys.as_slice());
@@ -843,12 +847,7 @@ impl Machine for BufferPool {
             }
             Input::Reply(answer) => {
                 self.answered(answer);
-                let ghost mid = *self;
-                self.answer_held_ends();
-                proof {
-                    super::invariants::lemma_keeps_outputs_trans(pre_pool, mid, *self);
-                    lemma_other_input_step_frame(pre_pool, *self, orig_input);
-                }
+                proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
             }
             Input::RetireRegion { region, budget } => {
                 let retired = self.retire_region_budgeted(region, budget);
@@ -867,6 +866,56 @@ impl Machine for BufferPool {
             } => {
                 let (retired, unnamed) = self.detach_host_budgeted(client, region, budget);
                 self.respond(Output::HostDetached { retired, unnamed });
+                proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
+            }
+            Input::ReserveHost {
+                client,
+                region,
+                units,
+            } => {
+                let result = self.reserve_host(client, region, units);
+                self.respond(Output::HostReserved(result));
+                proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
+            }
+            Input::GrowHost {
+                client,
+                region,
+                units,
+            } => {
+                let grown = self.grow_host(client, region, units);
+                self.respond(Output::HostGrown(grown));
+                proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
+            }
+            Input::EndReservation {
+                client,
+                reservation,
+            } => {
+                let left = self.end_reservation(client, reservation);
+                self.respond(Output::ReservationEnded(left));
+                proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
+            }
+            Input::Grant {
+                space,
+                offset,
+                bytes,
+            } => {
+                self.grant(space, offset, bytes);
+                proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
+            }
+            Input::Withdraw {
+                space,
+                offset,
+                bytes,
+            } => {
+                let ok = self.withdraw(space, offset, bytes);
+                self.respond(Output::Changed(ok));
+                proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
+            }
+            Input::SetDeadlines {
+                transfer_ns,
+                put_ns,
+            } => {
+                self.set_deadlines_ns(transfer_ns, put_ns);
                 proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
             }
         }

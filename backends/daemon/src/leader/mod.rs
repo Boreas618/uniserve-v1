@@ -51,8 +51,8 @@ use tracing::{info, warn};
 
 use self::prepare::{Checkpoints, epoch_hosts, epoch_launches, installed_media, prepare_engine};
 use self::replicas::Replicas;
-use self::wal::{Continuity, RequestEvents, Wal};
-use crate::config::{Config, ModelKind, Stated};
+use self::wal::{RequestCheckpoint, RequestEvents, Wal};
+use crate::config::{Config, ExplicitKeys, ModelKind};
 use crate::engine::client::{EngineClient, EngineOp, EngineReply, SubmitError};
 use crate::engine::control::{EngineControl, LaunchNumbers, NodeOp, NodeReply};
 use crate::epoch::Epochs;
@@ -64,7 +64,7 @@ use crate::updates::{Transition, Updater};
 pub(crate) use self::prepare::stats_sink;
 pub use self::replica::AdapterSelection;
 pub(crate) use self::replica::{Adapter, Replica};
-pub(crate) use self::replicas::{Quiescence, StatusChanges};
+pub(crate) use self::replicas::{QuiesceGuard, StatusChanges};
 pub(crate) use crate::updates::UpdateError;
 
 /// One deployment served over its engine processes.
@@ -129,7 +129,7 @@ impl Leader {
             .replicas()
             .iter()
             .filter_map(|replica| match replica.hold.state() {
-                crate::engine::hold::HoldState::Closed(reason) => {
+                crate::engine::hold::GateState::Closed(reason) => {
                     Some(format!("replica {} is closed: {reason}", replica.ordinal()))
                 }
                 _ => None,
@@ -410,7 +410,7 @@ impl Leader {
     }
 
     /// Quiesces updates and replica recovery for an exec handoff.
-    pub(crate) async fn quiesce(&self) -> Quiescence<'_> {
+    pub(crate) async fn quiesce(&self) -> QuiesceGuard<'_> {
         self.replicas.quiesce().await
     }
 
@@ -504,7 +504,7 @@ impl Leader {
     )]
     pub(crate) async fn start(
         config: &Config,
-        stated: &Stated,
+        stated: &ExplicitKeys,
         checkpoints: &Checkpoints,
         daemon: String,
         instance: &std::path::Path,
@@ -925,7 +925,7 @@ impl Leader {
         engine_request: proto::request::RequestId,
         consumed: u64,
         record: Option<Request>,
-        continuity: &Continuity,
+        continuity: &RequestCheckpoint,
     ) -> Result<RequestEvents, SubmitError> {
         let replicas = self.replicas();
         let target = replicas.get(replica).ok_or_else(|| {
@@ -940,7 +940,7 @@ impl Leader {
 
     /// The spans every process of the deployment keeps in its rings within `span_window`.
     pub(crate) async fn spans(&self) -> Vec<crate::observation::Event> {
-        use crate::observation::spans::{Place, event, since};
+        use crate::observation::spans::{SpanOrigin, event, since};
 
         let replicas = self.replicas();
         let Some(first) = replicas.first() else {
@@ -957,7 +957,7 @@ impl Leader {
             };
             match client.operate(EngineOp::ReadSpans { since }).await {
                 Ok(EngineReply::Spans { epoch, spans }) => {
-                    let place = Place {
+                    let place = SpanOrigin {
                         replica: Some(replica.ordinal()),
                         epoch: Some(epoch),
                         host: None,
@@ -983,9 +983,9 @@ impl Leader {
         {
             Ok(Ok(NodeReply::NodeSpans(nodes))) => {
                 for (host, spans) in &nodes {
-                    let place = Place {
+                    let place = SpanOrigin {
                         host: Some(host),
-                        ..Place::default()
+                        ..SpanOrigin::default()
                     };
                     events.extend(spans.iter().map(|span| event(span, place, revision)));
                 }

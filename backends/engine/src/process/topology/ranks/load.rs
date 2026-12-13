@@ -236,19 +236,15 @@ pub(crate) enum Backing<'a> {
     },
     /// The engine's colocated sanitizer (`process::sanitizer`) over the node's Storage Server:
     /// each rank forms its communicators, profiles, resolves its kernels and opens its model as
-    /// a serving rank does, but maps the weights the serving epoch retains read-only
-    /// (`WeightStore::new_readonly_from`), holds no share of the GPU's quota and divides nothing:
-    /// its cache is the `PoisonPool` units the replayed steps take. Each rank profiles its
-    /// buckets as probe steps (`step::ModelRunner::shadow_forward`), whose logits projection the
-    /// generation resolves too.
+    /// a serving rank does, but maps the weights the serving epoch retains on the same device
+    /// read-only (`WeightStore::new_readonly`), holds no share of the GPU's quota and divides
+    /// nothing: its cache is the `PoisonPool` units the replayed steps take. Each rank profiles
+    /// its buckets as probe steps (`step::ModelRunner::shadow_forward`), whose logits projection
+    /// the generation resolves too.
     Sanitizer {
         storage: &'a crate::storage::client::StorageLaunch,
         compiler: Option<&'a crate::modules::kernels::Compiler>,
         engine_id: u64,
-        /// Per-rank serving source GPUs whose retained Storage Server weights are mapped read-only
-        /// (empty when colocated on the serving GPUs; 1:1 with `model_runners` when offloaded onto
-        /// idle GPUs over P2P VMM).
-        weight_sources: &'a [DeviceId],
         /// Makes room for a refused raise of a rank's storage in the serving epoch's own KV
         /// cache, for a session that verifies a generation of that epoch
         /// ([`crate::storage::client::RoomMaker`]).
@@ -822,16 +818,17 @@ pub(crate) fn load_ranks_with_hook(
         for (rank, handle) in handles {
             match handle.join() {
                 Ok(Ok(loaded)) => ranks.push(loaded),
-                Ok(Err(error)) => failures.push(format!("rank {rank}: {error:#}")),
-                Err(_) => failures.push(format!("rank {rank}: its load panicked")),
+                Ok(Err(error)) => failures.push((rank, format!("{error:#}"))),
+                Err(_) => failures.push((rank, "its load panicked".to_owned())),
             }
         }
-        if !failures.is_empty() {
+        if let Some(summary) = super::summarize_rank_failures("the ranks' loads failed", &failures)
+        {
             // Drop every succeeded rank (aborting its unspawned communicators via
             // `LoadedRank::drop`) and flush cross-rank deferred symmetric teardowns before failing.
             drop(ranks);
             let _ = platform::reclaim::flush();
-            anyhow::bail!("the ranks' loads failed: {}", failures.join("; "));
+            anyhow::bail!("{summary}");
         }
         Ok(ranks)
     })?;
@@ -1154,35 +1151,76 @@ pub(super) fn share_selections(host: &HostGroup, own: SelectionRoots) -> Result<
     if shared {
         return Ok(());
     }
-    let members: Vec<String> = stated
-        .iter()
-        .zip(&seen)
-        .enumerate()
-        .map(|(member, (stated, sees))| {
-            let roots = match &stated.roots {
-                Some((read_only, writable)) => format!(
-                    "writable root {}, read-only roots {read_only:?}, {}",
-                    writable.display(),
-                    if sees.as_slice() == [1] {
-                        "sees member 0's mark"
-                    } else {
-                        "does not see member 0's mark"
-                    }
-                ),
-                None => "no selection roots".to_owned(),
-            };
+    bail!("{}", format_selection_root_mismatch(&stated, &seen))
+}
+
+/// Formats an O(1)-bounded summary of a selection-root mismatch across `stated` members, logging
+/// every member's full configuration locally while keeping the error message independent of the
+/// number of members and the length of their read-only root lists.
+pub(super) fn format_selection_root_mismatch(
+    stated: &[SelectionRoots],
+    seen: &[Vec<u8>],
+) -> String {
+    let format_member = |member: usize, entry: &SelectionRoots, sees: &[u8]| {
+        let roots = match &entry.roots {
+            Some((read_only, writable)) => format!(
+                "writable root {} ({} read-only root(s)), {}",
+                writable.display(),
+                read_only.len(),
+                if sees == [1] {
+                    "sees member 0's mark"
+                } else {
+                    "does not see member 0's mark"
+                }
+            ),
+            None => "no selection roots".to_owned(),
+        };
+        format!(
+            "member {member} on {} (process {}): {roots}",
+            entry.host, entry.process
+        )
+    };
+    for (member, (entry, sees)) in stated.iter().zip(seen).enumerate() {
+        tracing::warn!(
+            member,
+            host = %entry.host,
+            process = entry.process,
+            roots = ?entry.roots,
+            sees_mark = (sees.as_slice() == [1]),
+            "selection root mismatch member"
+        );
+    }
+    let Some(first) = stated.first() else {
+        return "the group's ranks have no selection roots".to_owned();
+    };
+    let first_sees = seen.first().map(Vec::as_slice).unwrap_or(&[]);
+    let mut disagreeing = 0usize;
+    let mut first_disagreeing: Option<(usize, &SelectionRoots, &[u8])> = None;
+    for (member, (entry, sees)) in stated.iter().zip(seen).enumerate() {
+        let matches = entry.roots.is_some() && entry.roots == first.roots && sees.as_slice() == [1];
+        if !matches {
+            disagreeing += 1;
+            if first_disagreeing.is_none() {
+                first_disagreeing = Some((member, entry, sees.as_slice()));
+            }
+        }
+    }
+    let member0 = format_member(0, first, first_sees);
+    let detail = match first_disagreeing {
+        Some((member, entry, sees)) if member != 0 => {
             format!(
-                "member {member} on {} (process {}): {roots}",
-                stated.host, stated.process
+                "{member0}; first mismatch is {}",
+                format_member(member, entry, sees)
             )
-        })
-        .collect();
-    bail!(
+        }
+        _ => member0,
+    };
+    format!(
         "the group's ranks are held by several processes, which agree their kernel selections \
          only through one writable selection root every one of them reads at one path; set \
          `builder_config.writable_root` to a directory on storage every host mounts at that \
-         path: {}",
-        members.join("; ")
+         path ({disagreeing} of {} member(s) disagree; {detail})",
+        stated.len()
     )
 }
 
@@ -1878,11 +1916,7 @@ fn load_rank(
             check_slot_alive()?;
             (storage, compiler)
         }
-        Backing::Sanitizer {
-            compiler,
-            weight_sources,
-            ..
-        } => {
+        Backing::Sanitizer { compiler, .. } => {
             let client = client.context("a sanitizer rank holds its Storage Server client")?;
             let module_keys = crate::modules::kernels::module_keys(&keys)?;
             // Compile and stage any missing sanitizer kernels on the host before entering the
@@ -1920,19 +1954,13 @@ fn load_rank(
                 crate::modules::kernels::generation(FIRST_GENERATION).with_modules(modules),
             );
 
-            // The weights the serving epoch retains are mapped read-only (over local HBM when
-            // colocated or P2P VMM when offloaded onto an idle GPU), and any other weight (one
-            // the model writes after its load) lies in this process's own memory.
-            let weight_source = weight_sources.get(host_share.0).copied().unwrap_or(device);
-            let serving = if weight_source == device {
-                crate::process::control::host::serving_weight_stores(device)
-            } else {
-                Vec::new()
-            };
-            let store = Arc::new(WeightStore::new_readonly_from(
+            // The weights the serving epoch retains on `device` are mapped read-only zero-copy
+            // over local HBM, and any other weight (one the model writes after its load) lies in
+            // this process's own memory.
+            let serving = crate::process::control::host::serving_weight_stores(device);
+            let store = Arc::new(WeightStore::new_readonly(
                 Arc::clone(&client),
                 device,
-                weight_source,
                 &serving,
                 platform::current_stream_scope(),
             )?);

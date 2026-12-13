@@ -155,8 +155,8 @@ impl SanitizerSlotAction {
     }
 
     /// Executes the step directly on the calling sanitizer thread under optional host-shared
-    /// `hold` (used for non-overlapping idle GPUs or post-commit mid-switch handoff when no
-    /// serving worker remains on this GPU).
+    /// `hold` (used for non-overlapping GPUs or post-commit mid-switch handoff when no serving
+    /// worker remains on this GPU).
     pub(crate) fn execute_direct_under(self, hold: Option<Arc<StepHold>>) -> Result<()> {
         let result = launch_under(hold.as_deref(), self.gate.as_ref(), self.mode, self.launch);
         drop(hold);

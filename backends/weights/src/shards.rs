@@ -42,7 +42,7 @@ use tensor::nditer::MAX_DIMS;
 use tensor::{DType, Shape};
 
 use crate::error::{Error, Result};
-use crate::reads::{self, Piece, Shard};
+use crate::reads::{self, GatherSegment, Shard};
 
 /// Validates that `relative` is a safe checkpoint-relative path with no empty segments,
 /// parent/current-directory traversal (`.`, `..`), NUL bytes, backslashes, or leading root.
@@ -633,7 +633,7 @@ impl Shards {
         location: &TensorLocation,
         range: Range<usize>,
         into: usize,
-    ) -> Result<Piece> {
+    ) -> Result<GatherSegment> {
         let length = location.bytes.1 - location.bytes.0;
         if range.start > range.end || range.end as u64 > length {
             return Err(Error::weight(
@@ -648,7 +648,7 @@ impl Shards {
         // The header's checks bound every tensor's bytes within its shard's payload
         // (`header_tensors`), so the offset is a byte of the file.
         let file = &self.files[location.file];
-        Ok(Piece {
+        Ok(GatherSegment {
             shard: location.file,
             offset: file.header + location.bytes.0 + range.start as u64,
             length: range.len(),
@@ -661,7 +661,7 @@ impl Shards {
     /// # Errors
     ///
     /// When a read fails or a shard is shorter than its header states.
-    pub(crate) fn read(&self, pieces: &[Piece], into: &mut [u8]) -> Result<()> {
+    pub(crate) fn read(&self, pieces: &[GatherSegment], into: &mut [u8]) -> Result<()> {
         let shards = self
             .files
             .iter()

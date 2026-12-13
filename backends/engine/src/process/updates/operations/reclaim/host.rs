@@ -35,7 +35,7 @@ use storage::runtime::{GroupId, HostAttachment, Medium, Open, Region};
 type GroupHostParts = (GroupId, Vec<(u8, Vec<(String, u32)>)>);
 
 use super::ReleaseContext;
-use super::state::{AttachedSwitchHost, ReclaimState};
+use super::state::{AttachedHost, ReclaimState};
 use crate::process::topology::binding::WeightBinding;
 use crate::process::updates::epoch::{self, ask};
 use crate::scheduler::{Message, Reservations};
@@ -229,7 +229,7 @@ pub(super) fn build_switch_host_plans(
     cache_layout: &CacheLayout,
     open: &Open,
     tail_by_class: &[u32],
-    attached: &[AttachedSwitchHost],
+    attached: &[AttachedHost],
     budget: u64,
 ) -> Vec<SwitchHostPlan> {
     if config.kv_cache.host_tier || !config.kv_cache.prefix_caching {
@@ -296,7 +296,7 @@ pub(super) fn build_switch_host_plans(
 /// holds, in the region's units of `unit_bytes`.
 pub(super) fn budget_limit(
     budget: u64,
-    attached: &[AttachedSwitchHost],
+    attached: &[AttachedHost],
     class: u8,
     unit_bytes: u64,
 ) -> u32 {
@@ -370,7 +370,7 @@ pub(super) fn reserve_switch_host<'a>(
     let mut newly_server_attached: Vec<String> = Vec::new();
     let mut grown_specs: Vec<HostAttachment> = Vec::new();
     let mut mapped_entries: Vec<(u8, String, u64, u8)> = Vec::new();
-    let mut committed_records: Vec<AttachedSwitchHost> = Vec::new();
+    let mut committed_records: Vec<AttachedHost> = Vec::new();
     let mut new_classes: Vec<u8> = Vec::new();
     let mut parts_attached = false;
     let mut scheduler_attempted = false;
@@ -430,7 +430,7 @@ pub(super) fn reserve_switch_host<'a>(
                     attached_units
                 }
             };
-            let record = AttachedSwitchHost {
+            let record = AttachedHost {
                 class,
                 name: name.clone(),
                 region_number,

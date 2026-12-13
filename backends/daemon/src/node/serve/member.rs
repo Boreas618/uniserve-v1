@@ -402,7 +402,7 @@ async fn member_loop(
                         {
                             let _ = revs.write_switchover_answer(&SwitchoverAnswer {
                                 revision,
-                                outcome: SwitchoverOutcome::Refused {
+                                outcome: SwitchoverDecision::Refused {
                                     reason: reason_text.clone(),
                                 },
                             });
@@ -733,7 +733,7 @@ async fn commit_and_promote(
     let max_buffer_bytes =
         proto::config::request_buffer_bytes(&config.service.server, &config.checkpoint.media);
     let connections = ConnectionManager::new(max_buffer_bytes);
-    let stated = Stated::from_paths(payload.stated);
+    let stated = ExplicitKeys::from_paths(payload.stated);
     let brought = Deployment {
         config: config.clone(),
         stated,

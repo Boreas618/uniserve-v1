@@ -3,7 +3,7 @@
 //!
 //! A routed block's weights are the stacks of the experts this rank holds, in the order of the
 //! block's slots ([`crate::ops::moe`]), loaded by the model package from its checkpoint in the
-//! representation it stores them in ([`Stacks`], `Held::modules`) for the experts
+//! representation it stores them in ([`StackedExpertWeights`], `LocalExperts::modules`) for the experts
 //! [`Routing::held`] names.
 
 use hlse::Result;
@@ -13,7 +13,7 @@ use hlse::mesh::{Axis, DeviceMesh};
 use hlse::tensor::{DType, Tensor};
 use serde::Deserialize;
 
-use super::experts::{Held, Nvfp4Stacks, Routes, Stacks};
+use super::experts::{LocalExperts, Nvfp4Stacks, Routes, StackedExpertWeights};
 use super::linear::{Linear, Partial, RowLinear};
 use super::mlp::Mlp;
 use crate::ops::{
@@ -81,11 +81,11 @@ impl Routing {
     ///
     /// The base's refusal of the declaration, or an order that is no permutation of the block's
     /// experts.
-    pub fn held(&self, mesh: &DeviceMesh, width: usize) -> Result<Held> {
+    pub fn held(&self, mesh: &DeviceMesh, width: usize) -> Result<LocalExperts> {
         let order = hlse::base::routed(&self.block, self.experts, self.top, width, self.hidden)?;
         let window = mesh.experts.range(self.experts);
         if order.is_empty() {
-            return Ok(Held {
+            return Ok(LocalExperts {
                 experts: window.clone().collect(),
                 first: window.start,
                 slots: (0..self.experts as u32).collect(),
@@ -112,7 +112,7 @@ impl Routing {
                 self.experts
             )));
         }
-        Ok(Held {
+        Ok(LocalExperts {
             experts: order[window.clone()]
                 .iter()
                 .map(|expert| *expert as usize)
@@ -147,8 +147,8 @@ pub struct Moe {
     /// Each held expert's RMSNorm weight of its routes' outputs (`[held, hidden]` F32) and the
     /// norm's epsilon; unbound for a block whose experts' outputs are summed as they are.
     norm: (Tensor, f32),
-    stacks: Stacks,
-    /// `[experts]` U32 on the device: each expert's slot ([`Held::slots`]).
+    stacks: StackedExpertWeights,
+    /// `[experts]` U32 on the device: each expert's slot ([`LocalExperts::slots`]).
     slots: Tensor,
     /// Whether this rank holds every expert in checkpoint id order (`0..experts`).
     identity_slots: bool,
@@ -163,8 +163,13 @@ pub struct Moe {
 
 impl Moe {
     /// The block over the stacks of the experts `held` names, in the representation their
-    /// checkpoint stores them in ([`Stacks`]), at the rank `mesh` places.
-    pub fn new(stacks: Stacks, routing: Routing, held: &Held, mesh: &DeviceMesh) -> Result<Self> {
+    /// checkpoint stores them in ([`StackedExpertWeights`]), at the rank `mesh` places.
+    pub fn new(
+        stacks: StackedExpertWeights,
+        routing: Routing,
+        held: &LocalExperts,
+        mesh: &DeviceMesh,
+    ) -> Result<Self> {
         let slots = Tensor::host(&held.slots, &[held.slots.len()])?.to_device(stacks.tensor())?;
         let identity_slots = held.identity(routing.experts);
         let exchanges = mesh.exchanges_experts();
@@ -303,7 +308,7 @@ impl Moe {
         publish_axis: Option<Axis>,
     ) -> Result<(Option<Axis>, usize)> {
         if !self.exchanges
-            && let Stacks::Mxfp4 { up, down } = &self.stacks
+            && let StackedExpertWeights::Mxfp4 { up, down } = &self.stacks
             && let Scoring::Sigmoid {
                 bias,
                 scale,
@@ -584,7 +589,7 @@ impl SparseMoe {
                     && matches!(self.experts.scoring, Scoring::Softmax)
                     && self.experts.activation == activation::SILU
                     && !self.experts.norm.0.is_bound()
-                    && let Stacks::Dense {
+                    && let StackedExpertWeights::Dense {
                         up_gate,
                         down: routed_down,
                     } = &self.experts.stacks
@@ -753,7 +758,7 @@ impl SparseMoe {
         local_intermediate: usize,
     ) -> Option<(&'s Tensor, &'s Tensor, &'s Tensor)> {
         let experts = &self.experts;
-        let Stacks::Dense {
+        let StackedExpertWeights::Dense {
             up_gate,
             down: routed_down,
         } = &experts.stacks

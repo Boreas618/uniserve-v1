@@ -122,7 +122,7 @@ fn supervise(
             epochs: vec![Epoch {
                 key: Key {
                     owner: storage::Claimant::Head,
-                    asker: Asker::Connection(connection),
+                    asker: Requester::Connection(connection),
                     group: "engine".to_owned(),
                     rank: 0,
                     generation,
@@ -137,10 +137,10 @@ fn supervise(
 }
 
 /// The exits `supervisor` reports within `within`, driven by `poll_fds()` + `next_look()`.
-fn exits_within(supervisor: &mut Supervisor, within: Duration) -> Vec<(Asker, Exit)> {
+fn exits_within(supervisor: &mut Supervisor, within: Duration) -> Vec<(Requester, Exit)> {
     let deadline = Instant::now() + within;
     loop {
-        let exits: Vec<(Asker, Exit)> = supervisor
+        let exits: Vec<(Requester, Exit)> = supervisor
             .exits()
             .into_iter()
             .map(|(asker, reaped)| (asker, reaped.into_exit()))
@@ -251,7 +251,7 @@ fn a_gpu_is_released_once_its_processes_were_reaped_and_its_epoch_retired() {
     ));
     supervisor.stop(
         storage::Claimant::Head,
-        Asker::Updater,
+        Requester::Updater,
         ("engine", Some(1)),
         11,
     );
@@ -265,7 +265,7 @@ fn a_gpu_is_released_once_its_processes_were_reaped_and_its_epoch_retired() {
     // until a claim retires the epoch.
     supervisor.stop(
         storage::Claimant::Head,
-        Asker::Updater,
+        Requester::Updater,
         ("engine", Some(2)),
         12,
     );
@@ -294,7 +294,7 @@ fn a_process_its_connection_left_is_reported() {
     let exits = exits_within(&mut supervisor, Duration::from_secs(30));
     assert_eq!(exits.len(), 1, "{exits:?}");
     let (asker, exit) = &exits[0];
-    assert_eq!(*asker, Asker::Connection(7));
+    assert_eq!(*asker, Requester::Connection(7));
     assert_eq!(exit.generation, 5);
     assert_eq!(exit.status, "signal: 15 (SIGTERM)");
     assert!(reaped(pid), "the reported process was reaped");
@@ -334,7 +334,7 @@ fn a_stop_returns_at_once_and_is_replied_to_once_its_process_ended() {
     let began = Instant::now();
     supervisor.stop(
         storage::Claimant::Head,
-        Asker::Updater,
+        Requester::Updater,
         ("engine", Some(5)),
         11,
     );
@@ -360,7 +360,7 @@ fn a_stop_returns_at_once_and_is_replied_to_once_its_process_ended() {
     assert_eq!(exits.len(), 1, "{exits:?}");
     assert_eq!(
         exits[0].0,
-        Asker::Updater,
+        Requester::Updater,
         "the exit goes to the stop's asker"
     );
     let replies = supervisor.stopped();
@@ -368,7 +368,7 @@ fn a_stop_returns_at_once_and_is_replied_to_once_its_process_ended() {
     let (asker, reply) = &replies[0];
     assert_eq!(
         (*asker, reply.id, reply.error.as_str()),
-        (Asker::Updater, 11, "")
+        (Requester::Updater, 11, "")
     );
     assert_eq!(
         reply.kind,
@@ -461,7 +461,7 @@ fn a_session_held_only_by_a_zombie_of_another_parent_ends_with_its_process() {
 
     supervisor.stop(
         storage::Claimant::Head,
-        Asker::Updater,
+        Requester::Updater,
         ("engine", Some(5)),
         1,
     );
@@ -485,7 +485,7 @@ fn a_stop_of_no_process_here_names_none_exited() {
     let mut supervisor = supervisor(dir.path());
     supervisor.stop(
         storage::Claimant::Head,
-        Asker::Updater,
+        Requester::Updater,
         ("engine", Some(9)),
         3,
     );
@@ -513,7 +513,7 @@ fn a_stop_ends_every_process_of_the_engines_session() {
 
     supervisor.stop(
         storage::Claimant::Head,
-        Asker::Updater,
+        Requester::Updater,
         ("engine", Some(5)),
         1,
     );
@@ -623,7 +623,7 @@ fn spawning_selects_the_matching_daemon_image_and_refuses_mismatched_builds() {
     assert!(matches!(
         supervisor.spawn_or_defer(
             storage::Claimant::Head,
-            Asker::Updater,
+            Requester::Updater,
             10,
             &build_spawn(10, old_build),
         ),
@@ -646,7 +646,7 @@ fn spawning_selects_the_matching_daemon_image_and_refuses_mismatched_builds() {
     assert!(matches!(
         supervisor.spawn_or_defer(
             storage::Claimant::Head,
-            Asker::Updater,
+            Requester::Updater,
             11,
             &build_spawn(11, &current_build),
         ),
@@ -666,7 +666,7 @@ fn spawning_selects_the_matching_daemon_image_and_refuses_mismatched_builds() {
     let refused = supervisor
         .spawn_or_defer(
             storage::Claimant::Head,
-            Asker::Updater,
+            Requester::Updater,
             12,
             &build_spawn(12, unknown_build),
         )
@@ -678,7 +678,7 @@ fn spawning_selects_the_matching_daemon_image_and_refuses_mismatched_builds() {
     let after_clear = supervisor
         .spawn_or_defer(
             storage::Claimant::Head,
-            Asker::Updater,
+            Requester::Updater,
             13,
             &build_spawn(13, old_build),
         )
@@ -695,7 +695,7 @@ fn spawning_selects_the_matching_daemon_image_and_refuses_mismatched_builds() {
     assert!(matches!(
         supervisor.spawn_or_defer(
             storage::Claimant::Head,
-            Asker::Updater,
+            Requester::Updater,
             14,
             &build_spawn(14, old_build),
         ),
@@ -751,7 +751,7 @@ fn supervise_shared_process_with(
             epochs: vec![Epoch {
                 key: Key {
                     owner: storage::Claimant::Head,
-                    asker: Asker::Updater,
+                    asker: Requester::Updater,
                     group: "engine".to_owned(),
                     rank: 0,
                     generation,
@@ -831,7 +831,7 @@ fn shared_process_checkpoint_and_restore_preserves_channel_and_continues_multipl
     let outcome = restored
         .spawn_or_defer(
             storage::Claimant::Head,
-            Asker::Updater,
+            Requester::Updater,
             42,
             &build_spawn(2, &build),
         )
@@ -875,7 +875,7 @@ fn shared_process_checkpoint_and_restore_preserves_channel_and_continues_multipl
     assert!(restored.exits().is_empty());
     let replies = restored.spawned();
     assert_eq!(replies.len(), 1);
-    assert_eq!(replies[0].0, Asker::Updater);
+    assert_eq!(replies[0].0, Requester::Updater);
     assert_eq!(replies[0].1.id, 42);
     assert_eq!(
         replies[0].1.kind,
@@ -900,7 +900,7 @@ fn stopping_a_queued_spawn_cancels_it_without_starting_a_process() {
     let outcome = supervisor
         .spawn_or_defer(
             storage::Claimant::Head,
-            Asker::Updater,
+            Requester::Updater,
             77,
             &build_spawn(2, &build),
         )
@@ -911,7 +911,7 @@ fn stopping_a_queued_spawn_cancels_it_without_starting_a_process() {
 
     supervisor.stop(
         storage::Claimant::Head,
-        Asker::Updater,
+        Requester::Updater,
         ("engine", Some(2)),
         78,
     );
@@ -969,7 +969,7 @@ fn cross_build_launch_runs_isolated_while_same_build_shared_process_is_ready() {
     let outcome = supervisor
         .spawn_or_defer(
             storage::Claimant::Head,
-            Asker::Updater,
+            Requester::Updater,
             91,
             &build_spawn(2, old_build),
         )
@@ -1023,7 +1023,12 @@ fn standby_launch_runs_isolated_while_same_build_shared_process_is_ready() {
     standby_spawn.launch = serde_json::to_vec(&launch).unwrap();
 
     let outcome = supervisor
-        .spawn_or_defer(storage::Claimant::Head, Asker::Updater, 92, &standby_spawn)
+        .spawn_or_defer(
+            storage::Claimant::Head,
+            Requester::Updater,
+            92,
+            &standby_spawn,
+        )
         .unwrap();
     let SpawnOutcome::Spawned(standby_pid) = outcome else {
         panic!("standby launch must start in an isolated OS process, got {outcome:?}");
@@ -1076,7 +1081,7 @@ fn launch_of_other_counters_starts_its_own_shared_process() {
     spawn.launch = serde_json::to_vec(&launch).unwrap();
 
     let outcome = supervisor
-        .spawn_or_defer(storage::Claimant::Head, Asker::Updater, 93, &spawn)
+        .spawn_or_defer(storage::Claimant::Head, Requester::Updater, 93, &spawn)
         .unwrap();
     let SpawnOutcome::Spawned(pid) = outcome else {
         panic!("a launch of other counters must start its own process, got {outcome:?}");
@@ -1119,7 +1124,7 @@ fn epoch_exited_distinguished_from_process_reaped() {
         .push(Epoch {
             key: Key {
                 owner: storage::Claimant::Head,
-                asker: Asker::Updater,
+                asker: Requester::Updater,
                 group: "engine".to_owned(),
                 rank: 0,
                 generation: 2,
@@ -1183,7 +1188,7 @@ fn control_eof_while_spawn_in_flight_refuses_split_brain_duplicate() {
     let outcome = supervisor
         .spawn_or_defer(
             storage::Claimant::Head,
-            Asker::Updater,
+            Requester::Updater,
             88,
             &build_spawn(2, &build),
         )
@@ -1242,7 +1247,7 @@ fn shared_process_sticky_fault_fans_out_exits_and_releases_all_gpus() {
         .push(Epoch {
             key: Key {
                 owner: storage::Claimant::Head,
-                asker: Asker::Connection(9),
+                asker: Requester::Connection(9),
                 group: "replica-b".to_owned(),
                 rank: 0,
                 generation: 2,
@@ -1330,7 +1335,7 @@ fn host_hello_arriving_after_cuda_init_delay_transitions_to_ready() {
     let outcome = supervisor
         .spawn_or_defer(
             storage::Claimant::Head,
-            Asker::Updater,
+            Requester::Updater,
             55,
             &build_spawn(2, &build),
         )
@@ -1395,7 +1400,7 @@ fn host_control_eof_on_live_process_retains_cancelled_in_flight_spawn_until_os_r
     let outcome = supervisor
         .spawn_or_defer(
             storage::Claimant::Head,
-            Asker::Updater,
+            Requester::Updater,
             71,
             &build_spawn(2, &build),
         )
@@ -1406,7 +1411,7 @@ fn host_control_eof_on_live_process_retains_cancelled_in_flight_spawn_until_os_r
 
     supervisor.stop(
         storage::Claimant::Head,
-        Asker::Updater,
+        Requester::Updater,
         ("engine", Some(2)),
         99,
     );
@@ -1473,7 +1478,7 @@ fn stop_on_multi_epoch_shared_process_with_dead_control_terminates_immediately()
     process.epochs.push(Epoch {
         key: Key {
             owner: storage::Claimant::Head,
-            asker: Asker::Updater,
+            asker: Requester::Updater,
             group: "engine".to_owned(),
             rank: 0,
             generation: 2,
@@ -1500,7 +1505,7 @@ fn stop_on_multi_epoch_shared_process_with_dead_control_terminates_immediately()
     // `StickyGpuFault`).
     supervisor.stop(
         storage::Claimant::Head,
-        Asker::Updater,
+        Requester::Updater,
         ("engine", Some(1)),
         101,
     );
@@ -1560,7 +1565,7 @@ fn dispatch_spawn_epoch_send_failure_settles_concurrent_in_flight_spawn() {
     let first = supervisor
         .spawn_or_defer(
             storage::Claimant::Head,
-            Asker::Updater,
+            Requester::Updater,
             201,
             &build_spawn(2, &build),
         )
@@ -1573,7 +1578,7 @@ fn dispatch_spawn_epoch_send_failure_settles_concurrent_in_flight_spawn() {
     let second = supervisor
         .spawn_or_defer(
             storage::Claimant::Head,
-            Asker::Updater,
+            Requester::Updater,
             202,
             &build_spawn(3, &build),
         )
@@ -1660,7 +1665,7 @@ fn slow_or_wedged_stop_on_shared_process_never_kills_live_sibling_epoch() {
     process.epochs.push(Epoch {
         key: Key {
             owner: storage::Claimant::Head,
-            asker: Asker::Updater,
+            asker: Requester::Updater,
             group: "engine".to_owned(),
             rank: 0,
             generation: 2,
@@ -1674,7 +1679,7 @@ fn slow_or_wedged_stop_on_shared_process_never_kills_live_sibling_epoch() {
     // process while sibling epoch 2 is still serving.
     supervisor.stop(
         storage::Claimant::Head,
-        Asker::Updater,
+        Requester::Updater,
         ("engine", Some(1)),
         301,
     );
@@ -1743,7 +1748,7 @@ fn slow_or_wedged_stop_on_shared_process_never_kills_live_sibling_epoch() {
     let next = supervisor
         .spawn_or_defer(
             storage::Claimant::Head,
-            Asker::Updater,
+            Requester::Updater,
             302,
             &build_spawn(3, &build),
         )
@@ -1798,7 +1803,7 @@ fn slow_or_wedged_stop_on_shared_process_never_kills_live_sibling_epoch() {
     if !reaped(fresh_pid) {
         supervisor.stop(
             storage::Claimant::Head,
-            Asker::Updater,
+            Requester::Updater,
             ("engine", Some(3)),
             305,
         );
@@ -1808,7 +1813,7 @@ fn slow_or_wedged_stop_on_shared_process_never_kills_live_sibling_epoch() {
     let reused = supervisor
         .spawn_or_defer(
             storage::Claimant::Head,
-            Asker::Updater,
+            Requester::Updater,
             306,
             &build_spawn(5, &build),
         )
@@ -1842,7 +1847,7 @@ fn slow_or_wedged_stop_on_shared_process_never_kills_live_sibling_epoch() {
     // finally stops (!has_live_work), the OS process drains and reaps both.
     supervisor.stop(
         storage::Claimant::Head,
-        Asker::Updater,
+        Requester::Updater,
         ("engine", Some(5)),
         303,
     );
@@ -1876,7 +1881,7 @@ fn slow_or_wedged_stop_on_shared_process_never_kills_live_sibling_epoch() {
     // drives the OS process into `Draining` so both epoch 2 and wedged epoch 5 are reaped.
     supervisor.stop(
         storage::Claimant::Head,
-        Asker::Updater,
+        Requester::Updater,
         ("engine", Some(2)),
         304,
     );
@@ -1924,7 +1929,7 @@ fn stopping_and_draining_retire_reason_survive_serde_checkpoint_roundtrip() {
     let _ = supervisor.exits();
     supervisor.stop(
         storage::Claimant::Head,
-        Asker::Updater,
+        Requester::Updater,
         ("engine", Some(1)),
         501,
     );

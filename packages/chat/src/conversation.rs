@@ -8,7 +8,7 @@
 //! in order.
 
 use base64::Engine as _;
-use hlse::processor::{Messages, Refusal};
+use hlse::processor::{Messages, RenderError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -179,9 +179,9 @@ impl Conversation {
     /// message without its call, an image part in an assistant message, an image `detail` other
     /// than `auto`, and an image that is not a base64 `data:` URL of at most 20 MB; each naming
     /// the request's field at fault.
-    pub fn read(messages: &Messages) -> Result<Self, Refusal> {
+    pub fn read(messages: &Messages) -> Result<Self, RenderError> {
         let raw: RawConversation = serde_json::from_slice(messages.json())
-            .map_err(|error| Refusal::new(format!("invalid conversation: {error}")))?;
+            .map_err(|error| RenderError::new(format!("invalid conversation: {error}")))?;
         let mode = mode(raw.add_generation_prompt, raw.continue_final_message)?;
 
         let mut images = Vec::new();
@@ -281,9 +281,9 @@ struct RawFunctionCall {
 /// # Errors
 ///
 /// A document that is no array of tools, or a tool that is no function.
-pub fn read_tools(json: &str) -> Result<Vec<Tool>, Refusal> {
+pub fn read_tools(json: &str) -> Result<Vec<Tool>, RenderError> {
     let raw: Vec<RawTool> = serde_json::from_str(json)
-        .map_err(|error| Refusal::of("tools", format!("invalid tools: {error}")))?;
+        .map_err(|error| RenderError::of("tools", format!("invalid tools: {error}")))?;
     tools(&raw)
 }
 
@@ -291,9 +291,9 @@ pub fn read_tools(json: &str) -> Result<Vec<Tool>, Refusal> {
 fn mode(
     add_generation_prompt: Option<bool>,
     continue_final_message: Option<bool>,
-) -> Result<GenerationPromptMode, Refusal> {
+) -> Result<GenerationPromptMode, RenderError> {
     match (add_generation_prompt, continue_final_message) {
-        (Some(true), Some(true)) => Err(Refusal::of(
+        (Some(true), Some(true)) => Err(RenderError::of(
             "continue_final_message",
             "cannot set both `add_generation_prompt` and `continue_final_message` to true",
         )),
@@ -304,11 +304,11 @@ fn mode(
 }
 
 /// The function tools `raw` declares.
-fn tools(raw: &[RawTool]) -> Result<Vec<Tool>, Refusal> {
+fn tools(raw: &[RawTool]) -> Result<Vec<Tool>, RenderError> {
     raw.iter()
         .map(|tool| {
             if tool.kind != "function" {
-                return Err(Refusal::of(
+                return Err(RenderError::of(
                     "tools",
                     format!(
                         "unsupported tool type {:?}; only `function` is supported",
@@ -334,14 +334,14 @@ fn tools(raw: &[RawTool]) -> Result<Vec<Tool>, Refusal> {
 
 impl RawMessage {
     /// The message, its images appended to `images`.
-    fn read(&self, images: &mut Vec<Image>) -> Result<Message, Refusal> {
+    fn read(&self, images: &mut Vec<Image>) -> Result<Message, RenderError> {
         let content = |allow_images: bool, images: &mut Vec<Image>| {
             self.content
                 .as_ref()
                 .map(|content| content.read(allow_images, images))
                 .transpose()
         };
-        let text = |images: &mut Vec<Image>| -> Result<Content, Refusal> {
+        let text = |images: &mut Vec<Image>| -> Result<Content, RenderError> {
             Ok(content(true, images)?.unwrap_or_else(|| Content::Text(String::new())))
         };
         match self.role.as_str() {
@@ -366,7 +366,7 @@ impl RawMessage {
                     if let Some(kind) = &call.kind
                         && kind != "function"
                     {
-                        return Err(Refusal::of(
+                        return Err(RenderError::of(
                             "messages",
                             "Only function tool calls are supported.",
                         ));
@@ -388,14 +388,14 @@ impl RawMessage {
             "tool" => {
                 let content = text(images)?;
                 let tool_call_id = self.tool_call_id.clone().ok_or_else(|| {
-                    Refusal::of("messages", "tool message must specify `tool_call_id`")
+                    RenderError::of("messages", "tool message must specify `tool_call_id`")
                 })?;
                 Ok(Message::Tool {
                     content,
                     tool_call_id,
                 })
             }
-            other => Err(Refusal::of(
+            other => Err(RenderError::of(
                 "messages",
                 format!("unsupported message role {other:?}"),
             )),
@@ -406,7 +406,7 @@ impl RawMessage {
 impl RawContent {
     /// The content, its images appended to `images`; an image part is refused where
     /// `allow_images` is false (an assistant's content).
-    fn read(&self, allow_images: bool, images: &mut Vec<Image>) -> Result<Content, Refusal> {
+    fn read(&self, allow_images: bool, images: &mut Vec<Image>) -> Result<Content, RenderError> {
         let parts = match self {
             Self::Text(text) => return Ok(Content::Text(text.clone())),
             Self::Parts(parts) => parts,
@@ -419,7 +419,7 @@ impl RawContent {
                 }
                 RawContentPart::ImageUrl { image_url } => {
                     if !allow_images {
-                        return Err(Refusal::of(
+                        return Err(RenderError::of(
                             "messages",
                             "Assistant message content must be text.",
                         ));
@@ -427,7 +427,7 @@ impl RawContent {
                     if let Some(detail) = &image_url.detail
                         && detail != "auto"
                     {
-                        return Err(Refusal::of(
+                        return Err(RenderError::of(
                             "messages",
                             format!(
                                 "unsupported image detail {detail:?}; only `auto` is supported"
@@ -444,8 +444,8 @@ impl RawContent {
 }
 
 /// The image of a `data:<type>;base64,<payload>` URL: its type and its decoded bytes.
-fn data_url(url: &str) -> Result<Image, Refusal> {
-    let refused = |message: String| Refusal::of("messages", message);
+fn data_url(url: &str) -> Result<Image, RenderError> {
+    let refused = |message: String| RenderError::of("messages", message);
     let rest = url
         .get(..5)
         .filter(|scheme| scheme.eq_ignore_ascii_case("data:"))

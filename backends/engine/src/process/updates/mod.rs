@@ -41,6 +41,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use crossbeam_channel::Sender;
+use hlse_core::epoch::{EpochInput, EpochOutput};
 use proto::process::command;
 use proto::request::wire;
 
@@ -115,8 +116,8 @@ impl EpochLoop {
         };
         tracing::info!(
             command = ?kind,
-            lifecycle = ?self.lifecycle,
-            update = ?self.generations.update,
+            lifecycle = ?self.control.lifecycle(),
+            update = ?self.control.update(),
             "a command of the process interface"
         );
         match kind {
@@ -129,43 +130,61 @@ impl EpochLoop {
                 } else {
                     rollback.reason
                 };
-                // A prepare waiting for the commit in flight began nothing: the rollback of its
-                // update drops it.
-                if self
-                    .generations
-                    .waiting_prepare
-                    .as_ref()
-                    .is_some_and(|waiting| waiting.update == rollback.update)
-                {
-                    self.generations.waiting_prepare = None;
-                    let report = lifecycle::tagged(lifecycle::rolled_back(reason), rollback.update);
-                    return self.report(report);
-                }
-                match lifecycle::rollback(self.lifecycle, &mut self.generations.update, &reason) {
-                    Ok((generation, executed)) => {
-                        self.roll_back(generation, executed, rollback.untrusted, reason);
+                for output in self.step_control(EpochInput::Rollback {
+                    update: rollback.update,
+                }) {
+                    match output {
+                        EpochOutput::DropWaitingPrepare { update } => {
+                            self.generations.waiting_prepare_payload = None;
+                            let report =
+                                lifecycle::tagged(lifecycle::rolled_back(reason.clone()), update);
+                            self.report(report);
+                        }
+                        EpochOutput::StartRollback {
+                            generation,
+                            kept,
+                            executed,
+                            update,
+                        } => {
+                            self.roll_back(
+                                generation,
+                                kept,
+                                update,
+                                executed,
+                                rollback.untrusted,
+                                reason.clone(),
+                            );
+                        }
+                        EpochOutput::RollbackRefused {
+                            update,
+                            reason: refusal,
+                        } => {
+                            let report = lifecycle::rollback_refused(refusal, reason.clone());
+                            self.report(lifecycle::tagged(report, update));
+                        }
+                        _ => {}
                     }
-                    // A refusal answers the command's own update.
-                    Err(report) => self.report(lifecycle::tagged(report, rollback.update)),
                 }
             }
             command::Kind::Drain(drain) => self.drain(drain),
             command::Kind::Promote(promote) => {
                 self.requests.recompute = promote.recompute;
-                let serving = lifecycle::serving(self.launch.engine, self.generations.generation);
-                match lifecycle::promote(&mut self.lifecycle, serving) {
-                    // Open admission immediately whether parked or draining (cancelling any
-                    // in-flight drain without waiting for `Drained`); ignore duplicate `Promote`
-                    // while an opening is already in flight on `Lane::Serial`.
-                    Ok(admits) => {
-                        if admits && !self.storage.promoting {
-                            self.open_admission();
+                for output in self.step_control(EpochInput::Promote { grow: promote.grow }) {
+                    match output {
+                        EpochOutput::OpenAdmission {
+                            promote_gen,
+                            readied,
+                        } => {
+                            self.dispatch_open_admission(promote_gen, readied);
                         }
-                        if promote.grow {
-                            self.grow();
+                        EpochOutput::AlreadyServing { generation } => {
+                            self.report(lifecycle::serving(self.launch.engine, generation));
                         }
+                        EpochOutput::PromoteRefused { lifecycle } => {
+                            self.report(lifecycle::promote_refused(lifecycle));
+                        }
+                        _ => {}
                     }
-                    Err(report) => self.report(report),
                 }
             }
             command::Kind::Pause(pause) => {
@@ -193,70 +212,77 @@ impl EpochLoop {
     /// schedulers serve built and registered once. A generation of other graph options prepares every runner's shape
     /// under them, and the bounds they hold the engine to.
     fn prepare(&mut self, prepare: proto::process::Prepare) {
-        // What an earlier update left on this engine, its last command never having reached it,
-        // gives way to the newer update: a stale preparation is discarded as a rollback discards
-        // it, a trial is committed as a commit commits it (`lifecycle::superseded`).
-        match lifecycle::superseded(
-            &mut self.generations.update,
-            self.generations.updating,
-            prepare.update,
-        ) {
-            Some(lifecycle::Stale::Discard(stale)) => {
-                tracing::warn!(
-                    generation = stale,
-                    update = self.generations.updating,
-                    next = prepare.update,
-                    "a newer update's prepare discards the generation an ended update left"
-                );
-                self.discard(stale);
+        let mut started: Option<(u64, u64)> = None;
+        let outputs = self.step_control(EpochInput::Prepare {
+            update: prepare.update,
+            given_generation: prepare.generation,
+        });
+        for output in outputs {
+            match output {
+                EpochOutput::DiscardSuperseded {
+                    generation: stale,
+                    old_update,
+                    next_update,
+                } => {
+                    tracing::warn!(
+                        generation = stale,
+                        update = old_update,
+                        next = next_update,
+                        "a newer update's prepare discards the generation an ended update left"
+                    );
+                    self.discard(stale);
+                }
+                EpochOutput::CommitSupersededTrial {
+                    generation,
+                    kept,
+                    update,
+                    next_update,
+                } => {
+                    tracing::warn!(
+                        generation,
+                        update,
+                        next = next_update,
+                        "a newer update's prepare commits the trial an ended update left"
+                    );
+                    self.dispatch_commit(generation, kept, update);
+                }
+                EpochOutput::DeferPrepare {
+                    committing,
+                    update,
+                    replaced_update,
+                } => {
+                    tracing::info!(
+                        committing,
+                        update,
+                        "a prepare waits for the commit in flight"
+                    );
+                    if let Some(older) = replaced_update {
+                        tracing::warn!(
+                            update = older,
+                            "a newer update's prepare replaces the one that waited for the commit"
+                        );
+                    }
+                    self.generations.waiting_prepare_payload = Some(prepare);
+                    return;
+                }
+                EpochOutput::StartPrepare { generation, update } => {
+                    started = Some((generation, update));
+                }
+                EpochOutput::PrepareRefused { update, reason } => {
+                    return self.report(lifecycle::tagged(
+                        lifecycle::prepare_refused(reason),
+                        update,
+                    ));
+                }
+                _ => {}
             }
-            Some(lifecycle::Stale::Commit) => {
-                tracing::warn!(
-                    generation = self.generations.generation,
-                    update = self.generations.updating,
-                    next = prepare.update,
-                    "a newer update's prepare commits the trial an ended update left"
-                );
-                self.commit(self.generations.updating);
-            }
-            None => {}
         }
-        // The commit in flight still releases the generation its trial kept on every worker: a
-        // preparation now would find that generation's model held, and the committed one not yet
-        // the sandbox's baseline nor its kernels' source. The prepare is taken once the commit
-        // ended ([`Self::end_commit`]); a newer update's prepare takes the place of an older
-        // one's, whose update ended without it.
-        if let Some(committing) = lifecycle::waits_for_commit(self.generations.update) {
-            tracing::info!(
-                committing,
-                update = prepare.update,
-                "a prepare waits for the commit in flight"
-            );
-            if let Some(older) = self.generations.waiting_prepare.replace(prepare) {
-                tracing::warn!(
-                    update = older.update,
-                    "a newer update's prepare replaces the one that waited for the commit"
-                );
-            }
+        let Some((generation, updating)) = started else {
             return;
-        }
-        let generation = match lifecycle::prepare(
-            self.lifecycle,
-            &mut self.generations.update,
-            self.generations.numbered,
-            prepare.generation,
-        ) {
-            Ok(generation) => generation,
-            Err(report) => return self.report(lifecycle::tagged(report, prepare.update)),
         };
         // A generation changes what the devices compute: a program kept for a swap back may no
         // longer compute alike with what serves.
-        self.generations.changes += 1;
         self.generations.kept_program = None;
-        self.generations.numbered = self.generations.numbered.max(generation);
-        // The generation update in flight is the prepare's update's from here on.
-        self.generations.updating = prepare.update;
-        let updating = self.generations.updating;
         let stated_graphs = match prepare
             .graphs
             .clone()
@@ -277,7 +303,11 @@ impl EpochLoop {
                             .cancel_peer_prepare(generation, &reason);
                     }
                 }
-                lifecycle::prepare_ended(&mut self.generations.update, generation);
+                let _ = self.step_control(EpochInput::PrepareFinished {
+                    generation,
+                    update: updating,
+                    ok: false,
+                });
                 return self.report(lifecycle::tagged(
                     lifecycle::prepare_failed(reason),
                     updating,
@@ -285,7 +315,11 @@ impl EpochLoop {
             }
         };
         let Some(engine) = self.engine.as_ref() else {
-            lifecycle::prepare_ended(&mut self.generations.update, generation);
+            let _ = self.step_control(EpochInput::PrepareFinished {
+                generation,
+                update: updating,
+                ok: false,
+            });
             let reason = "the engine has not started".to_owned();
             return self.report(lifecycle::tagged(
                 lifecycle::prepare_failed(reason),
@@ -341,7 +375,11 @@ impl EpochLoop {
                     } else {
                         binding.cancel_peer_prepare(generation, &reason);
                     }
-                    lifecycle::prepare_ended(&mut self.generations.update, generation);
+                    let _ = self.step_control(EpochInput::PrepareFinished {
+                        generation,
+                        update: updating,
+                        ok: false,
+                    });
                     return self.report(lifecycle::tagged(
                         lifecycle::prepare_failed(reason),
                         updating,
@@ -389,11 +427,11 @@ impl EpochLoop {
         job: Box<dyn FnOnce() -> Result<()> + Send>,
         reply: Sender<Result<()>>,
     ) {
-        if let Some(reason) = self.lifecycle.boundary_refusal() {
-            let _ = reply.send(Err(anyhow::anyhow!("{reason}")));
+        if self.control.is_boundary_blocked() {
+            let _ = reply.send(Err(anyhow::anyhow!("{}", lifecycle::BOUNDARY_REFUSAL)));
             return;
         }
-        if self.generations.update != Update::Preparing(generation) {
+        if self.control.update() != Update::Preparing(generation) {
             let _ = reply.send(Err(anyhow::anyhow!(
                 "generation {generation} is no longer being prepared"
             )));
@@ -417,8 +455,12 @@ impl EpochLoop {
     /// Releases [`Update::Program`] back to [`Update::Steady`] and resumes any KV-cache growth
     /// deferred while the host-program update occupied the state machine.
     pub(in crate::process) fn end_program_update(&mut self) {
-        if lifecycle::end_program(&mut self.generations.update) {
-            self.grow_kept();
+        for output in self.step_control(EpochInput::EndProgram) {
+            if let EpochOutput::ProgramEnded { had_pending_grow } = output
+                && had_pending_grow
+            {
+                self.grow_kept();
+            }
         }
     }
 
@@ -431,10 +473,14 @@ impl EpochLoop {
         id: u64,
         program: Box<reports::ProgramReady>,
     ) {
-        debug_assert_eq!(self.generations.update, Update::Program);
-        if let Some(refusal) = self.lifecycle.boundary_refusal() {
+        debug_assert_eq!(self.control.update(), Update::Program);
+        if self.control.is_boundary_blocked() {
             self.end_program_update();
-            return self.operated(front, id, Err(anyhow::anyhow!("{refusal}")));
+            return self.operated(
+                front,
+                id,
+                Err(anyhow::anyhow!("{}", lifecycle::BOUNDARY_REFUSAL)),
+            );
         }
         let Some(engine) = self.engine.as_ref() else {
             self.end_program_update();
@@ -666,37 +712,46 @@ impl EpochLoop {
         update: u64,
         prepared: Result<(Prepared, Vec<String>)>,
     ) {
-        // A preparation of an update the engine no longer prepares for (rolled back, and the
-        // same generation number prepared again for another) answers nothing.
-        if update != self.generations.updating {
-            return self.discard(generation);
-        }
-        match prepared {
-            Ok((prepared, uncompared)) => {
-                if !lifecycle::prepared(&mut self.generations.update, generation) {
-                    // A rollback or a drain discarded the update while it was prepared.
-                    return self.discard(generation);
+        let ok = prepared.is_ok();
+        let outputs = self.step_control(EpochInput::PrepareFinished {
+            generation,
+            update,
+            ok,
+        });
+        for output in outputs {
+            match output {
+                EpochOutput::Prepared { generation, update } => {
+                    if let Ok((prepared, uncompared)) = prepared {
+                        let (opens, calibration) = (prepared.opens, prepared.calibration);
+                        self.generations.prepared = Some(prepared);
+                        self.report(lifecycle::report(proto::process::report::Kind::Prepared(
+                            proto::process::Prepared {
+                                generation,
+                                uncompared,
+                                // The generation's modules are loaded: the daemon adds every key to
+                                // the record of the revision that converges.
+                                module_keys: crate::modules::kernels::loaded_keys(),
+                                update,
+                                opens,
+                                calibration_rows: calibration.map(|sample| sample.rows),
+                                calibration_placements: calibration.map(|sample| sample.placements),
+                            },
+                        )));
+                        return;
+                    }
                 }
-                let (opens, calibration) = (prepared.opens, prepared.calibration);
-                self.generations.prepared = Some(prepared);
-                self.report(lifecycle::report(proto::process::report::Kind::Prepared(
-                    proto::process::Prepared {
-                        generation,
-                        uncompared,
-                        // The generation's modules are loaded: the daemon adds every key to
-                        // the record of the revision that converges.
-                        module_keys: crate::modules::kernels::loaded_keys(),
-                        update,
-                        opens,
-                        calibration_rows: calibration.map(|sample| sample.rows),
-                        calibration_placements: calibration.map(|sample| sample.placements),
-                    },
-                )));
-            }
-            Err(error) => {
-                lifecycle::prepare_ended(&mut self.generations.update, generation);
-                self.discard(generation);
-                self.report(lifecycle::prepare_failed(format!("{error:#}")));
+                EpochOutput::PrepareFailed { generation, .. } => {
+                    self.discard(generation);
+                    if let Err(error) = prepared {
+                        self.report(lifecycle::prepare_failed(format!("{error:#}")));
+                    }
+                    return;
+                }
+                EpochOutput::DiscardStalePrepare { generation } => {
+                    self.discard(generation);
+                    return;
+                }
+                _ => {}
             }
         }
     }
@@ -739,15 +794,18 @@ impl EpochLoop {
     /// whole, the previous generation kept; `Switched` is reported then, which begins the trial,
     /// and the other groups switch during the trial ([`generation::Switching`]).
     fn switch(&mut self, generation: u64, update: u64) {
-        if let Err(report) =
-            lifecycle::switch(self.lifecycle, &mut self.generations.update, generation)
-        {
-            return self.report(lifecycle::tagged(report, update));
+        for output in self.step_control(EpochInput::Switch { generation, update }) {
+            if let EpochOutput::SwitchRefused { update, reason, .. } = output {
+                return self.report(lifecycle::tagged(lifecycle::switch_refused(reason), update));
+            }
         }
         let (Some(engine), Some(prepared)) =
             (self.engine.as_ref(), self.generations.prepared.take())
         else {
-            lifecycle::switch_failed(&mut self.generations.update, generation);
+            let _ = self.step_control(EpochInput::SwitchFinished {
+                generation,
+                ok: false,
+            });
             let reason = format!("generation {generation} holds nothing prepared to switch to");
             return self.report(lifecycle::prepare_failed(reason));
         };
@@ -815,20 +873,34 @@ impl EpochLoop {
         (shaped, numerics): (Option<Shaped>, Numerics),
         switched: Result<Option<generation::Switching>>,
     ) {
+        let ok = switched.is_ok();
+        let outputs = self.step_control(EpochInput::SwitchFinished { generation, ok });
         let switching = match switched {
             Ok(switching) => switching,
             Err(error) => {
-                if lifecycle::switch_failed(&mut self.generations.update, generation) {
-                    let reason = format!("the switch to generation {generation} failed: {error:#}");
-                    self.report(lifecycle::rolled_back(reason));
+                for output in outputs {
+                    if let EpochOutput::SwitchFailed {
+                        generation,
+                        report_rollback: true,
+                    } = output
+                    {
+                        let reason =
+                            format!("the switch to generation {generation} failed: {error:#}");
+                        self.report(lifecycle::rolled_back(reason));
+                    }
                 }
                 return self.discard(generation);
             }
         };
+        let update = outputs
+            .into_iter()
+            .find_map(|out| match out {
+                EpochOutput::Switched { update, .. } => Some(update),
+                _ => None,
+            })
+            .unwrap_or_else(|| self.control.updating());
 
         self.generations.switching = switching;
-        self.generations.kept = Some(self.generations.generation);
-        self.generations.generation = generation;
         // The generation's numerics are the engine's, the kept ones what a rollback serves again.
         if let Some(engine) = self.engine.as_mut() {
             self.generations.kept_numerics =
@@ -863,26 +935,49 @@ impl EpochLoop {
         // graphs.
         self.announce(true);
         self.report(lifecycle::report(proto::process::report::Kind::Switched(
-            proto::process::Switched {
-                generation,
-                update: self.generations.updating,
-            },
+            proto::process::Switched { generation, update },
         )));
     }
 
     /// `Commit`: the generation on trial stays, and the kept one is released after its last
     /// batch; the engine is committing until that job ended ([`Self::committed`]).
     fn commit(&mut self, update: u64) {
-        let generation =
-            match lifecycle::commit(&mut self.generations.update, self.generations.generation) {
-                Ok(Some(generation)) => generation,
-                // The commit of this trial is in flight already, and its end responds.
-                Ok(None) => return,
-                Err(report) => return self.report(lifecycle::tagged(report, update)),
-            };
+        for output in self.step_control(EpochInput::Commit { update }) {
+            match output {
+                EpochOutput::StartCommit {
+                    generation,
+                    kept,
+                    update,
+                } => self.dispatch_commit(generation, kept, update),
+                EpochOutput::CommitAlreadyInFlight => return,
+                EpochOutput::CommitRefused { update, reason } => {
+                    return self
+                        .report(lifecycle::tagged(lifecycle::commit_refused(reason), update));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Dispatches the serial commit job once [`EpochControl`] moved `Trial(generation)` to
+    /// `Committing(generation)` (from either `Command::Commit` or a superseding `Prepare`).
+    fn dispatch_commit(&mut self, generation: u64, kept: u64, updating: u64) {
         let Some(engine) = self.engine.as_ref() else {
             // An engine that has not started keeps no generation to release.
-            return self.end_commit();
+            for output in self.step_control(EpochInput::CommitFinished {
+                generation,
+                ok: true,
+            }) {
+                if let EpochOutput::CommitEnded {
+                    resume_waiting_prepare: Some(_),
+                    ..
+                } = output
+                    && let Some(prepare) = self.generations.waiting_prepare_payload.take()
+                {
+                    self.prepare(prepare);
+                }
+            }
+            return;
         };
         // The engine serves the generation from here on; the sandbox learns it when the job
         // below ends (`committed`, `rolled_back`), and verifies nothing before.
@@ -920,11 +1015,6 @@ impl EpochLoop {
         let numerics = engine.schedulers.numerics;
         let kept_numerics = self.generations.kept_numerics.unwrap_or(numerics);
         let renumbered = (kept_numerics != numerics).then_some(numerics);
-        // The generation the trial kept, which its switch recorded: a switch whose buckets are
-        // still switching took effect, so it is recorded whenever the rollback below runs.
-        // Generation numbers are the daemon's, so it is not the trial's number less one.
-        let kept = self.generations.kept.unwrap_or(self.generations.generation);
-        let updating = self.generations.updating;
         self.dispatch(FnJob::new(
             Lane::Serial,
             move || {
@@ -945,7 +1035,6 @@ impl EpochLoop {
                     );
                     return CommitOutcome::RolledBack {
                         update: updating,
-                        kept,
                         reason,
                         result: rolled,
                     };
@@ -967,11 +1056,10 @@ impl EpochLoop {
                     proc.committed(generation, result)
                 }
                 CommitOutcome::RolledBack {
-                    kept,
                     update,
                     reason,
                     result,
-                } => proc.rolled_back(kept, update, reason, result),
+                } => proc.rolled_back(update, reason, result),
             },
         ));
     }
@@ -979,14 +1067,19 @@ impl EpochLoop {
     /// The switch of generation `generation`'s buckets during its trial failed for `reason`: a
     /// generation still on trial rolls back by itself, as one whose batches fault does.
     pub(super) fn switching_failed(&mut self, generation: u64, reason: String) {
-        if self.generations.update != Update::Trial(generation) {
-            return;
-        }
-        if let Some(generation) =
-            lifecycle::fault_on_trial(self.lifecycle, &mut self.generations.update)
-        {
-            let reason = format!("generation {generation}'s buckets did not switch: {reason}");
-            self.roll_back(generation, true, true, reason);
+        for output in self.step_control(EpochInput::FaultOnTrial {
+            generation: Some(generation),
+        }) {
+            if let EpochOutput::StartRollback {
+                generation,
+                kept,
+                update,
+                ..
+            } = output
+            {
+                let reason = format!("generation {generation}'s buckets did not switch: {reason}");
+                self.roll_back(generation, kept, update, true, true, reason);
+            }
         }
     }
 
@@ -995,8 +1088,23 @@ impl EpochLoop {
     /// tells the daemon so; a failed commit fails the process. Either way the commit ended, and a
     /// prepare that waited for it is taken.
     pub(super) fn committed(&mut self, generation: u64, committed: Result<()>) {
+        let ok = committed.is_ok();
+        let outputs = self.step_control(EpochInput::CommitFinished { generation, ok });
+        let mut resume_waiting = false;
+        let mut commit_update = self.control.updating();
+        for output in outputs {
+            if let EpochOutput::CommitEnded {
+                update,
+                resume_waiting_prepare,
+                ..
+            } = output
+            {
+                commit_update = update;
+                resume_waiting = resume_waiting_prepare.is_some();
+            }
+        }
         match committed {
-            Ok(()) => self.commit_released(generation),
+            Ok(()) => self.commit_released(generation, commit_update, resume_waiting),
             Err(error) => {
                 if let Some(sanitizer) = &self.sanitizer.handle {
                     sanitizer.settled(generation);
@@ -1006,14 +1114,17 @@ impl EpochLoop {
                     reason.clone(),
                     lifecycle::fault(proto::process::FaultKind::Commit, reason, None),
                 );
+                if resume_waiting
+                    && let Some(prepare) = self.generations.waiting_prepare_payload.take()
+                {
+                    self.prepare(prepare);
+                }
             }
         }
-        self.end_commit();
     }
 
     /// What a commit whose job released the kept generation leaves ([`Self::committed`]).
-    pub(super) fn commit_released(&mut self, generation: u64) {
-        self.generations.kept = None;
+    fn commit_released(&mut self, generation: u64, update: u64, resume_waiting: bool) {
         self.generations.kept_options = None;
         self.generations.kept_numerics = None;
         if let Some(markers) = self
@@ -1031,25 +1142,13 @@ impl EpochLoop {
         if let Some(sanitizer) = &self.sanitizer.handle {
             sanitizer.commit(generation);
         }
-        self.grow_after_update();
         self.state_ledger(format!("the commit of generation {generation}"));
-        // No prepare began since the commit: the update in flight is still the commit's.
-        self.report(lifecycle::tagged(
-            lifecycle::committed(),
-            self.generations.updating,
-        ));
-    }
-
-    /// The commit in flight ended, however it ended: the engine is steady again, and the
-    /// prepare that waited for it is taken now, under the engine's state from here on (a failed
-    /// commit refuses it).
-    pub(super) fn end_commit(&mut self) {
-        if lifecycle::commit_ended(&mut self.generations.update).is_none() {
-            return;
-        }
-        if let Some(prepare) = self.generations.waiting_prepare.take() {
+        // Report `Committed` tagged with the committed update before taking any waiting prepare.
+        self.report(lifecycle::tagged(lifecycle::committed(), update));
+        if resume_waiting && let Some(prepare) = self.generations.waiting_prepare_payload.take() {
             self.prepare(prepare);
         }
+        self.grow_after_update();
     }
 
     /// Leaves `generation` for `reason`: switched back at a batch boundary when it `executed`,
@@ -1059,6 +1158,8 @@ impl EpochLoop {
     pub(in crate::process) fn roll_back(
         &mut self,
         generation: u64,
+        kept: u64,
+        updating: u64,
         executed: bool,
         untrusted: bool,
         reason: String,
@@ -1070,16 +1171,11 @@ impl EpochLoop {
         let Some(engine) = self.engine.as_ref() else {
             return;
         };
-        // The trial kept the generation that executed before its switch took effect; until then
-        // that generation still executes. Generation numbers are the daemon's, so the kept one is
-        // not the trial's number less one.
-        let kept = self.generations.kept.unwrap_or(self.generations.generation);
         // A peer's ranks roll back between the scheduler node's batches, on its frame; the
         // regions the generation mapped on its devices are given back at its next preparation,
         // once those ranks no longer address them.
         if engine.peers.upstream.is_some() {
-            let updating = self.generations.updating;
-            return self.rolled_back(kept, updating, reason, Ok(()));
+            return self.rolled_back(updating, reason, Ok(()));
         }
         let schedulers = engine.inboxes();
         let route = engine.execution.groups.clone();
@@ -1106,7 +1202,6 @@ impl EpochLoop {
         if let Some(switching) = &switching {
             switching.stop();
         }
-        let updating = self.generations.updating;
         self.dispatch(FnJob::new(
             Lane::Serial,
             move || {
@@ -1128,7 +1223,7 @@ impl EpochLoop {
                 }
                 rolled
             },
-            move |result, proc: &mut EpochLoop| proc.rolled_back(kept, updating, reason, result),
+            move |result, proc: &mut EpochLoop| proc.rolled_back(updating, reason, result),
         ));
     }
 
@@ -1159,29 +1254,36 @@ impl EpochLoop {
         self.grow();
     }
 
-    /// A switch back to `kept` ended.
-    pub(super) fn rolled_back(
-        &mut self,
-        kept: u64,
-        update: u64,
-        reason: String,
-        rolled: Result<()>,
-    ) {
+    /// A switch back ended.
+    pub(super) fn rolled_back(&mut self, update: u64, reason: String, rolled: Result<()>) {
+        let ok = rolled.is_ok();
+        let outputs = self.step_control(EpochInput::RollbackFinished { update, ok });
+        let (left, kept, resume_waiting) = outputs
+            .into_iter()
+            .find_map(|out| match out {
+                EpochOutput::RollbackEnded {
+                    left,
+                    kept,
+                    resume_waiting_prepare,
+                    ..
+                } => Some((left, kept, resume_waiting_prepare.is_some())),
+                _ => None,
+            })
+            .unwrap_or((self.control.generation(), self.control.generation(), false));
         if let Err(error) = rolled {
             if let Some(sanitizer) = &self.sanitizer.handle {
-                sanitizer.settled(self.generations.generation);
+                sanitizer.settled(left);
             }
             let reason = format!("the rollback to generation {kept} failed: {error:#}");
             self.fail(
                 reason.clone(),
                 lifecycle::fault(proto::process::FaultKind::Rollback, reason, None),
             );
-            return self.end_commit();
-        }
-        // A switch that never took effect kept nothing, and nothing returns.
-        let left = self.generations.generation;
-        if self.generations.kept.take().is_some() {
-            self.generations.generation = kept;
+            if resume_waiting && let Some(prepare) = self.generations.waiting_prepare_payload.take()
+            {
+                self.prepare(prepare);
+            }
+            return;
         }
         // The shadow sandbox keeps the kept generation as its baseline.
         if let Some(sanitizer) = &self.sanitizer.handle {
@@ -1193,13 +1295,14 @@ impl EpochLoop {
             engine.schedulers.numerics = numerics;
         }
         self.generations.trial_sources = None;
-        if let (Some(kept), Some(engine)) =
+        if let (Some(kept_shaped), Some(engine)) =
             (self.generations.kept_options.take(), self.engine.as_mut())
         {
-            let packages_changed = kept.options.builtins != self.generations.options.builtins
-                || kept.options.package != self.generations.options.package;
-            self.generations.options = kept.options;
-            engine.set_bounds(kept.bounds);
+            let packages_changed = kept_shaped.options.builtins
+                != self.generations.options.builtins
+                || kept_shaped.options.package != self.generations.options.package;
+            self.generations.options = kept_shaped.options;
+            engine.set_bounds(kept_shaped.bounds);
             if let Some(probing) = engine.observability.probing.as_ref() {
                 probing.serve(
                     &self.generations.options.builtins,
@@ -1214,11 +1317,12 @@ impl EpochLoop {
         // What the engine serves again, to its daemons: the kept generation's page seeds and
         // bounds.
         self.announce(true);
-        self.grow_after_update();
         self.state_ledger(format!("the rollback of generation {left} to {kept}"));
         self.report(lifecycle::tagged(lifecycle::rolled_back(reason), update));
-        // A commit whose trial's last buckets did not switch ended in this rollback.
-        self.end_commit();
+        if resume_waiting && let Some(prepare) = self.generations.waiting_prepare_payload.take() {
+            self.prepare(prepare);
+        }
+        self.grow_after_update();
     }
 }
 
@@ -1234,7 +1338,6 @@ mod program_occupancy_tests {
     use testkit::LONG;
 
     use super::*;
-    use crate::process::control::lifecycle::Lifecycle;
     use crate::process::topology::binding::{Target as LoadTarget, WeightBinding};
     use crate::process::topology::shapes::Bounds;
     use crate::process::topology::start::{
@@ -1349,7 +1452,7 @@ mod program_occupancy_tests {
             transition: EpochTransition::none(),
             observability: Observability::for_config(config, None),
         });
-        main.lifecycle = Lifecycle::Serving;
+        main.enter_serving_for_test();
         main.requests.warmed = true;
         (
             main,
@@ -1480,7 +1583,7 @@ mod program_occupancy_tests {
         assert!(!second.error.is_empty());
 
         release_tx.send(()).unwrap();
-        while main.generations.update != Update::Steady {
+        while main.control.update() != Update::Steady {
             let finish = done
                 .recv_timeout(LONG)
                 .expect("program_installed completion");
@@ -1500,7 +1603,7 @@ mod program_occupancy_tests {
                 ..Default::default()
             },
         );
-        while main.generations.update != Update::Steady {
+        while main.control.update() != Update::Steady {
             let finish = done
                 .recv_timeout(LONG)
                 .expect("failed apply_program completion");

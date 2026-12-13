@@ -22,7 +22,7 @@
 //!   launched ended. A job of several turns ends after jobs launched behind it, so a rank's jobs
 //!   end in any order; what it reports is the largest number below every job still open.
 //! - [`merge`]: a release's stamp over the ranks, the largest.
-//! - [`Word`]: the group's completed word, the smallest ended number over its reporters, under
+//! - [`Watermark`]: the group's completed word, the smallest ended number over its reporters, under
 //!   the lock its registers are written under.
 //!
 //! What they run together is the ghost composition [`Group`] (`executor/group.rs`): its table

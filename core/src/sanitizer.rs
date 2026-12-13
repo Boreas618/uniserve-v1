@@ -91,7 +91,7 @@ pub enum RuntimeState {
 
 /// Reason a [`SanitizerInput`] was refused by [`SanitizerMachine`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SanitizerRefusal {
+pub enum SanitizerError {
     /// Cold starts must never spawn an early sanitizer.
     ColdStartCannotSpawnEarly,
     /// Early sanitizer cannot spawn before target weights are published.
@@ -221,7 +221,7 @@ pub enum SanitizerOutput {
     /// Handle closed.
     Closed,
     /// Input was refused without mutating invalid state.
-    Refused(SanitizerRefusal),
+    Refused(SanitizerError),
 }
 
 /// Whether `runtime` currently holds a live sanitizer child process.
@@ -567,19 +567,19 @@ impl SanitizerMachine {
         match self.start_kind {
             None => {
                 self.emit(SanitizerOutput::Refused(
-                    SanitizerRefusal::InvalidTransition,
+                    SanitizerError::InvalidTransition,
                 ));
             }
             Some(StartKind::ColdStart) => {
                 self.emit(SanitizerOutput::Refused(
-                    SanitizerRefusal::ColdStartCannotSpawnEarly,
+                    SanitizerError::ColdStartCannotSpawnEarly,
                 ));
             }
             Some(StartKind::EpochTarget {
                 early_eligible: false,
                 ..
             }) => {
-                self.emit(SanitizerOutput::Refused(SanitizerRefusal::EarlyNotEligible));
+                self.emit(SanitizerOutput::Refused(SanitizerError::EarlyNotEligible));
             }
             Some(StartKind::EpochTarget {
                 early_eligible: true,
@@ -587,15 +587,15 @@ impl SanitizerMachine {
             }) => {
                 if matches!(self.startup_phase, StartupPhase::LoadingWeights) {
                     self.emit(SanitizerOutput::Refused(
-                        SanitizerRefusal::WeightsNotPublished,
+                        SanitizerError::WeightsNotPublished,
                     ));
                 } else if !matches!(self.startup_phase, StartupPhase::WeightsPublished) {
                     self.emit(SanitizerOutput::Refused(
-                        SanitizerRefusal::InvalidTransition,
+                        SanitizerError::InvalidTransition,
                     ));
                 } else if !matches!(self.early_status, EarlyStatus::None) {
                     self.emit(SanitizerOutput::Refused(
-                        SanitizerRefusal::EarlyAlreadyStarted,
+                        SanitizerError::EarlyAlreadyStarted,
                     ));
                 } else {
                     match self.runtime {
@@ -609,14 +609,14 @@ impl SanitizerMachine {
                         }
                         RuntimeState::Running { .. } => {
                             self.emit(SanitizerOutput::Refused(
-                                SanitizerRefusal::ConcurrentRunActive,
+                                SanitizerError::ConcurrentRunActive,
                             ));
                         }
                         RuntimeState::Holding { .. } | RuntimeState::Held => {
-                            self.emit(SanitizerOutput::Refused(SanitizerRefusal::SanitizerHeld));
+                            self.emit(SanitizerOutput::Refused(SanitizerError::SanitizerHeld));
                         }
                         RuntimeState::Closed => {
-                            self.emit(SanitizerOutput::Refused(SanitizerRefusal::SanitizerClosed));
+                            self.emit(SanitizerOutput::Refused(SanitizerError::SanitizerClosed));
                         }
                     }
                 }
@@ -637,7 +637,7 @@ impl SanitizerMachine {
     {
         if !matches!(self.early_status, EarlyStatus::Running) {
             self.emit(SanitizerOutput::Refused(
-                SanitizerRefusal::InvalidTransition,
+                SanitizerError::InvalidTransition,
             ));
             return;
         }
@@ -678,11 +678,11 @@ impl SanitizerMachine {
     {
         if !matches!(self.startup_phase, StartupPhase::WeightsPublished) {
             self.emit(SanitizerOutput::Refused(
-                SanitizerRefusal::InvalidTransition,
+                SanitizerError::InvalidTransition,
             ));
         } else if matches!(self.early_status, EarlyStatus::Running) || self.child_live() {
             self.emit(SanitizerOutput::Refused(
-                SanitizerRefusal::EarlyStillRunning,
+                SanitizerError::EarlyStillRunning,
             ));
         } else {
             self.startup_phase = StartupPhase::SettledWarm;
@@ -699,13 +699,13 @@ impl SanitizerMachine {
     {
         if matches!(self.early_status, EarlyStatus::Running) {
             self.emit(SanitizerOutput::Refused(
-                SanitizerRefusal::EarlyStillRunning,
+                SanitizerError::EarlyStillRunning,
             ));
             return;
         }
         if self.child_live() {
             self.emit(SanitizerOutput::Refused(
-                SanitizerRefusal::ConcurrentRunActive,
+                SanitizerError::ConcurrentRunActive,
             ));
             return;
         }
@@ -715,7 +715,7 @@ impl SanitizerMachine {
         );
         if !allowed_phase {
             self.emit(SanitizerOutput::Refused(
-                SanitizerRefusal::InvalidTransition,
+                SanitizerError::InvalidTransition,
             ));
             return;
         }
@@ -728,7 +728,7 @@ impl SanitizerMachine {
         };
         if requires_sanitized && !self.target_sanitized {
             self.emit(SanitizerOutput::Refused(
-                SanitizerRefusal::UnsanitizedTarget,
+                SanitizerError::UnsanitizedTarget,
             ));
             return;
         }
@@ -750,7 +750,7 @@ impl SanitizerMachine {
         let resolving_blocks = matches!(kind, RunKind::Verify) && self.resolving.is_some();
         if resolving_blocks {
             self.emit(SanitizerOutput::Refused(
-                SanitizerRefusal::GenerationResolving,
+                SanitizerError::GenerationResolving,
             ));
             return;
         }
@@ -758,7 +758,7 @@ impl SanitizerMachine {
             && matches!(self.startup_phase, StartupPhase::LoadingWeights)
         {
             self.emit(SanitizerOutput::Refused(
-                SanitizerRefusal::WeightsNotPublished,
+                SanitizerError::WeightsNotPublished,
             ));
             return;
         }
@@ -766,7 +766,7 @@ impl SanitizerMachine {
             && !matches!(self.start_kind, Some(StartKind::EpochTarget { .. }))
         {
             self.emit(SanitizerOutput::Refused(
-                SanitizerRefusal::InvalidTransition,
+                SanitizerError::InvalidTransition,
             ));
             return;
         }
@@ -777,14 +777,14 @@ impl SanitizerMachine {
             }
             RuntimeState::Running { .. } => {
                 self.emit(SanitizerOutput::Refused(
-                    SanitizerRefusal::ConcurrentRunActive,
+                    SanitizerError::ConcurrentRunActive,
                 ));
             }
             RuntimeState::Holding { .. } | RuntimeState::Held => {
-                self.emit(SanitizerOutput::Refused(SanitizerRefusal::SanitizerHeld));
+                self.emit(SanitizerOutput::Refused(SanitizerError::SanitizerHeld));
             }
             RuntimeState::Closed => {
-                self.emit(SanitizerOutput::Refused(SanitizerRefusal::SanitizerClosed));
+                self.emit(SanitizerOutput::Refused(SanitizerError::SanitizerClosed));
             }
         }
     }
@@ -802,7 +802,7 @@ impl SanitizerMachine {
     {
         if matches!(self.early_status, EarlyStatus::Running) {
             self.emit(SanitizerOutput::Refused(
-                SanitizerRefusal::InvalidTransition,
+                SanitizerError::InvalidTransition,
             ));
             return;
         }
@@ -830,7 +830,7 @@ impl SanitizerMachine {
             }
             RuntimeState::Idle | RuntimeState::Held | RuntimeState::Closed => {
                 self.emit(SanitizerOutput::Refused(
-                    SanitizerRefusal::InvalidTransition,
+                    SanitizerError::InvalidTransition,
                 ));
             }
         }
@@ -901,7 +901,7 @@ impl Machine for SanitizerMachine {
                     self.startup_phase = StartupPhase::WeightsPublished;
                 } else {
                     self.emit(SanitizerOutput::Refused(
-                        SanitizerRefusal::InvalidTransition,
+                        SanitizerError::InvalidTransition,
                     ));
                 }
             }
@@ -921,10 +921,10 @@ impl Machine for SanitizerMachine {
             SanitizerInput::ReleaseHold => self.step_release_hold(),
             SanitizerInput::BeginResolve { generation } => {
                 if matches!(self.runtime, RuntimeState::Closed) {
-                    self.emit(SanitizerOutput::Refused(SanitizerRefusal::SanitizerClosed));
+                    self.emit(SanitizerOutput::Refused(SanitizerError::SanitizerClosed));
                 } else if self.resolving.is_some() {
                     self.emit(SanitizerOutput::Refused(
-                        SanitizerRefusal::GenerationResolving,
+                        SanitizerError::GenerationResolving,
                     ));
                 } else {
                     self.resolving = Some(generation);
@@ -967,7 +967,7 @@ mod tests {
         assert_eq!(
             drain(&mut m),
             vec![SanitizerOutput::Refused(
-                SanitizerRefusal::ColdStartCannotSpawnEarly
+                SanitizerError::ColdStartCannotSpawnEarly
             )]
         );
         assert!(!m.child_live());
@@ -989,7 +989,7 @@ mod tests {
         assert_eq!(
             drain(&mut m),
             vec![SanitizerOutput::Refused(
-                SanitizerRefusal::WeightsNotPublished
+                SanitizerError::WeightsNotPublished
             )]
         );
 
@@ -1002,9 +1002,7 @@ mod tests {
         m.take(SanitizerInput::BeginSettleWarm);
         assert_eq!(
             drain(&mut m),
-            vec![SanitizerOutput::Refused(
-                SanitizerRefusal::EarlyStillRunning
-            )]
+            vec![SanitizerOutput::Refused(SanitizerError::EarlyStillRunning)]
         );
 
         // Concurrent run refused while early child is live.
@@ -1015,7 +1013,7 @@ mod tests {
         assert_eq!(
             drain(&mut m),
             vec![SanitizerOutput::Refused(
-                SanitizerRefusal::ConcurrentRunActive
+                SanitizerError::ConcurrentRunActive
             )]
         );
 
@@ -1050,9 +1048,7 @@ mod tests {
         m.take(SanitizerInput::MarkParked);
         assert_eq!(
             drain(&mut m),
-            vec![SanitizerOutput::Refused(
-                SanitizerRefusal::UnsanitizedTarget
-            )]
+            vec![SanitizerOutput::Refused(SanitizerError::UnsanitizedTarget)]
         );
 
         // Serial post-start succeed passes -> now MarkParked succeeds.
@@ -1102,7 +1098,7 @@ mod tests {
         });
         assert_eq!(
             drain(&mut m),
-            vec![SanitizerOutput::Refused(SanitizerRefusal::SanitizerHeld)]
+            vec![SanitizerOutput::Refused(SanitizerError::SanitizerHeld)]
         );
 
         m.take(SanitizerInput::FinishRun {
@@ -1123,7 +1119,7 @@ mod tests {
         });
         assert_eq!(
             drain(&mut m),
-            vec![SanitizerOutput::Refused(SanitizerRefusal::SanitizerHeld)]
+            vec![SanitizerOutput::Refused(SanitizerError::SanitizerHeld)]
         );
 
         m.take(SanitizerInput::ReleaseHold);
@@ -1201,7 +1197,7 @@ mod tests {
         assert_eq!(
             drain(&mut cold),
             vec![SanitizerOutput::Refused(
-                SanitizerRefusal::WeightsNotPublished
+                SanitizerError::WeightsNotPublished
             )]
         );
         cold.take(SanitizerInput::WeightsPublished);
@@ -1211,9 +1207,7 @@ mod tests {
         });
         assert_eq!(
             drain(&mut cold),
-            vec![SanitizerOutput::Refused(
-                SanitizerRefusal::InvalidTransition
-            )]
+            vec![SanitizerOutput::Refused(SanitizerError::InvalidTransition)]
         );
 
         // MarkParked rejects while an on-demand child is live.
@@ -1239,7 +1233,7 @@ mod tests {
         assert_eq!(
             drain(&mut target),
             vec![SanitizerOutput::Refused(
-                SanitizerRefusal::ConcurrentRunActive
+                SanitizerError::ConcurrentRunActive
             )]
         );
         target.take(SanitizerInput::FinishRun {
@@ -1258,9 +1252,7 @@ mod tests {
         serving.take(SanitizerInput::BeginEarlySanitizer);
         assert_eq!(
             drain(&mut serving),
-            vec![SanitizerOutput::Refused(
-                SanitizerRefusal::InvalidTransition
-            )]
+            vec![SanitizerOutput::Refused(SanitizerError::InvalidTransition)]
         );
         serving.take(SanitizerInput::BeginRun {
             kind: RunKind::Succeed,
@@ -1268,9 +1260,7 @@ mod tests {
         });
         assert_eq!(
             drain(&mut serving),
-            vec![SanitizerOutput::Refused(
-                SanitizerRefusal::InvalidTransition
-            )]
+            vec![SanitizerOutput::Refused(SanitizerError::InvalidTransition)]
         );
 
         // BeginResolve rejects re-entry and Closed runtime.
@@ -1280,7 +1270,7 @@ mod tests {
         assert_eq!(
             drain(&mut target),
             vec![SanitizerOutput::Refused(
-                SanitizerRefusal::GenerationResolving
+                SanitizerError::GenerationResolving
             )]
         );
         target.take(SanitizerInput::FinishResolve { generation: 2 });
@@ -1289,7 +1279,7 @@ mod tests {
         target.take(SanitizerInput::BeginResolve { generation: 4 });
         assert_eq!(
             drain(&mut target),
-            vec![SanitizerOutput::Refused(SanitizerRefusal::SanitizerClosed)]
+            vec![SanitizerOutput::Refused(SanitizerError::SanitizerClosed)]
         );
     }
 }

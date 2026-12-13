@@ -253,7 +253,7 @@ impl CudaGraphConfig {
     /// (`crate::buckets::largest_tier`, which both ends read). Absent when the
     /// deployment states no buckets: the worker's own buckets then bound
     /// the batch, and there is no stated figure to hold a policy against.
-    pub fn tiers(&self) -> crate::buckets::Tiers {
+    pub fn tiers(&self) -> crate::buckets::BucketBounds {
         let sizes = |values: &Option<Vec<NonZeroU32>>| -> Vec<u32> {
             values
                 .iter()

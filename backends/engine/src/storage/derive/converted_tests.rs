@@ -1670,3 +1670,119 @@ fn all_twelve_topology_edges_derive_through_engine_manifest_without_overlap() {
     }
     assert_eq!(edges, 12);
 }
+
+/// Missing derivation sources and refused-derivation source listings can span thousands of keys
+/// and retainers. Both errors must remain O(1)-bounded so the daemon receives them in one control
+/// frame rather than failing with a frame-limit error.
+#[test]
+fn missing_sources_and_held_listing_errors_fit_in_one_control_frame() {
+    use std::collections::BTreeSet;
+
+    use proto::request::wire::{EngineState, FromEngine, State, from_engine};
+    use service::Connection;
+    use storage::protocol::{Listing, Retainer, Sharing, TensorListing};
+    use storage::{Key, Location, Scope};
+
+    let mut keys = BTreeSet::new();
+    let mut sources = BTreeSet::new();
+    let mut tensors = Vec::new();
+    let many_retainers: Vec<Retainer> = (0u64..1024)
+        .map(|epoch| Retainer {
+            scope: Scope {
+                deployment: format!("deployment-scope-{epoch:04}"),
+                group: "g0".to_owned(),
+                rank: 0,
+            },
+            epoch,
+        })
+        .collect();
+    for index in 0u32..4096 {
+        let mut bytes = [0u8; 32];
+        bytes[..4].copy_from_slice(&index.to_be_bytes());
+        let key = Key(bytes);
+        let at = Location::Device { gpu: gpu(0) };
+        keys.insert(key);
+        sources.insert((key, at));
+        if index < 2048 {
+            tensors.push(TensorListing {
+                key,
+                name: format!("weight-{index}"),
+                scopes: Vec::new(),
+                retainers: many_retainers.clone(),
+                location: at,
+                storage_bytes: 4096,
+                dtype: "BF16".to_owned(),
+                shape: vec![64, 32],
+                access: Sharing::Shared,
+                writer: None,
+                publisher: 1,
+                private: false,
+            });
+        }
+    }
+
+    let missing_err = crate::storage::derive::local::format_missing_sources(
+        Location::Device { gpu: gpu(0) },
+        &keys,
+        &BTreeSet::new(),
+    )
+    .expect("missing sources must produce an error");
+    assert!(
+        missing_err.contains("4096 of the 4096 sources"),
+        "{missing_err}"
+    );
+    assert!(missing_err.contains("first missing is"), "{missing_err}");
+
+    let held_partial = crate::storage::derive::waves::summarize_held(
+        &sources,
+        Ok(&Listing {
+            tensors: tensors.clone(),
+            ..Listing::default()
+        }),
+    );
+    assert!(
+        held_partial.contains("4096 sources (2048 listed, 2048 not listed; first missing is"),
+        "{held_partial}"
+    );
+
+    let all_listed_sources: BTreeSet<(Key, Location)> =
+        sources.iter().take(2048).copied().collect();
+    let held_listed = crate::storage::derive::waves::summarize_held(
+        &all_listed_sources,
+        Ok(&Listing {
+            tensors,
+            ..Listing::default()
+        }),
+    );
+    assert!(
+        held_listed.contains("2048 sources (2048 listed; first is"),
+        "{held_listed}"
+    );
+    assert!(held_listed.contains("1024 retainer(s)"), "{held_listed}");
+
+    let held_err =
+        crate::storage::derive::waves::summarize_held(&sources, Err("storage disconnected"));
+    assert_eq!(
+        held_err,
+        "4096 sources (listing sources failed: storage disconnected)"
+    );
+
+    let (mut engine, mut daemon) = Connection::pair().unwrap();
+    for message in [missing_err, held_partial, held_listed, held_err] {
+        assert!(message.len() < 1024, "summary must stay O(1): {message}");
+        engine
+            .deliver(&FromEngine {
+                kind: Some(from_engine::Kind::State(State {
+                    state: EngineState::Failed as i32,
+                    error: message.clone(),
+                    ..Default::default()
+                })),
+            })
+            .unwrap();
+        let Some(from_engine::Kind::State(state)) = daemon.recv_next::<FromEngine>().unwrap().kind
+        else {
+            panic!("the daemon must receive the failed state");
+        };
+        assert_eq!(state.error, message);
+    }
+}

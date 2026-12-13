@@ -7,7 +7,7 @@ use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
-use crate::config::{Config, Stated};
+use crate::config::{Config, ExplicitKeys};
 use crate::engine::control::EngineControl;
 use crate::leader::prepare::stats_sink;
 use crate::leader::{Adapter, Leader};
@@ -120,7 +120,7 @@ pub(crate) fn decode_and_validate_switchover(
         "switchover package names leader {}, not this node ({expected_host})",
         crate::config::leader_host(&config)
     );
-    let stated = Stated::from_paths(payload.stated.clone());
+    let stated = ExplicitKeys::from_paths(payload.stated.clone());
     crate::config::validate(&config, &stated).context("invalid target serving configuration")?;
     crate::media::Connector::new(&config.checkpoint.media)
         .context("invalid target media configuration")?;

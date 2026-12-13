@@ -92,10 +92,10 @@ fn subprocess_records_exit_reason_on_bad_startup_arguments() {
 #[test]
 fn subprocess_exits_when_lifeline_write_end_closes() {
     let (_ours, theirs) = UnixStream::pair().unwrap();
-    let service::Lifeline {
+    let service::ParentDeathPipe {
         read: read_end,
         write: write_end,
-    } = service::Lifeline::new().expect("create lifeline");
+    } = service::ParentDeathPipe::new().expect("create lifeline");
 
     let mut command = Command::new(download_bin());
     command

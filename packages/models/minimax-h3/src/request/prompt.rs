@@ -22,7 +22,7 @@ use layers::vision::{IMAGE_PAD, VIDEO_PAD, VISION_END, VISION_START};
 
 /// One piece of the prompt, before tokenization.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Segment<'a> {
+pub enum PromptItem<'a> {
     /// Text, tokenized on its own.
     Text(Cow<'a, str>),
     /// An image block of this many `<|image_pad|>` tokens between the markers.
@@ -41,10 +41,10 @@ pub struct Prompt {
 }
 
 /// Lists the prompt of a generation, the request's own prompt last.
-pub fn segments<'a>(generation: &Generation, prompt: &'a str) -> Vec<Segment<'a>> {
+pub fn segments<'a>(generation: &Generation, prompt: &'a str) -> Vec<PromptItem<'a>> {
     let mut segments = Vec::new();
     let (mut pictures, mut videos, mut audios) = (0, 0, 0);
-    let text = |value: String| Segment::Text(Cow::Owned(value));
+    let text = |value: String| PromptItem::Text(Cow::Owned(value));
     for condition in &generation.conditions {
         match (&condition.preparation, &condition.vision) {
             (Preparation::Audio(_), _) => {
@@ -69,19 +69,19 @@ pub fn segments<'a>(generation: &Generation, prompt: &'a str) -> Vec<Segment<'a>
                     // Like Python's `{:.1f}`, this rounds the exact value half to even: a
                     // 0.25-second mean renders as "0.2".
                     segments.push(text(format!("<{timestamp:.1} seconds>")));
-                    segments.push(Segment::Video(*block_tokens));
+                    segments.push(PromptItem::Video(*block_tokens));
                 }
             }
             (_, Some(Vision::Image { tokens, .. })) => {
                 pictures += 1;
                 segments.push(text(format!("<Picture {pictures}>: ")));
-                segments.push(Segment::Image(*tokens));
+                segments.push(PromptItem::Image(*tokens));
             }
             // Keyframes of a ref2va request are not presented.
             _ => {}
         }
     }
-    segments.push(Segment::Text(Cow::Borrowed(prompt)));
+    segments.push(PromptItem::Text(Cow::Borrowed(prompt)));
     segments
 }
 
@@ -120,9 +120,9 @@ pub fn present(
     let mut vision_spans = Vec::new();
     for (position, segment) in segments.iter().enumerate() {
         let (pad, tokens) = match segment {
-            Segment::Image(tokens) => (image_pad, *tokens),
-            Segment::Video(tokens) => (video_pad, *tokens),
-            Segment::Text(text) => {
+            PromptItem::Image(tokens) => (image_pad, *tokens),
+            PromptItem::Video(tokens) => (video_pad, *tokens),
+            PromptItem::Text(text) => {
                 let ids = tokenizer.encode(text).map_err(|error| {
                     InputError::Internal(format!("tokenizing the prompt failed: {error}"))
                 })?;
@@ -159,7 +159,7 @@ pub(super) mod tests {
     use super::super::rules::tests::Request;
     use super::super::vectors;
     use super::super::{Vocabulary, VocabularyError};
-    use super::{Segment, present, segments};
+    use super::{PromptItem, present, segments};
     use layers::vision::{IMAGE_PAD, VIDEO_PAD, VISION_END, VISION_START};
 
     /// The ids of the vision markers and placeholders in [`CharacterTokenizer`]'s vocabulary.
@@ -247,7 +247,7 @@ pub(super) mod tests {
         }
     }
 
-    fn expected_segments(case: &Value) -> Vec<Segment<'static>> {
+    fn expected_segments(case: &Value) -> Vec<PromptItem<'static>> {
         case["expected"]["segments"]
             .as_array()
             .unwrap()
@@ -256,12 +256,12 @@ pub(super) mod tests {
                 Some(pad) => {
                     let tokens = segment["tokens"].as_u64().unwrap() as u32;
                     if pad == "image" {
-                        Segment::Image(tokens)
+                        PromptItem::Image(tokens)
                     } else {
-                        Segment::Video(tokens)
+                        PromptItem::Video(tokens)
                     }
                 }
-                None => Segment::Text(Cow::Owned(segment["text"].as_str().unwrap().to_owned())),
+                None => PromptItem::Text(Cow::Owned(segment["text"].as_str().unwrap().to_owned())),
             })
             .collect()
     }

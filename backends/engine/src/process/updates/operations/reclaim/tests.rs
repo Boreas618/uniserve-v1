@@ -520,7 +520,7 @@ fn shared_region_group_coalesces_tp_gpus_and_isolates_disjoint_lifts() {
     assert!(!all_clear);
     assert!(state.is_group_cancelled(dis_gid));
     assert!(!state.is_group_cancelled(tp_gid));
-    assert!(state.finish_group(dis_gid).is_empty());
+    assert!(state.finish_group(dis_gid).0.is_empty());
 
     // Lifting GPU 0 alone must NOT cancel `tp_gid` while GPUs 1, 2, 3 remain active.
     let (_, cancelled_regions, all_clear) = state.clear_pending_with_regions(gpu_0);
@@ -529,7 +529,8 @@ fn shared_region_group_coalesces_tp_gpus_and_isolates_disjoint_lifts() {
     assert!(!state.is_group_cancelled(tp_gid));
 
     // Finishing `tp_gid` returns all remaining non-cancelled sibling GPUs (`gpu_1`, `gpu_2`, `gpu_3`).
-    let mut reported = state.finish_group(tp_gid);
+    let (mut reported, interrupted) = state.finish_group(tp_gid);
+    assert!(!interrupted);
     reported.sort();
     assert_eq!(reported, vec![gpu_1, gpu_2, gpu_3]);
 }
@@ -1778,7 +1779,7 @@ fn build_switch_host_plans_sizes_exact_unheld_tail_and_respects_budget_and_host_
     use storage::runtime::{Class, Group, GroupId, Open};
 
     use super::host::{budget_limit, build_switch_host_plans};
-    use super::state::AttachedSwitchHost;
+    use super::state::AttachedHost;
 
     let open = Open {
         oldest: storage::runtime::VERSIONS.oldest(),
@@ -1890,7 +1891,7 @@ fn build_switch_host_plans_sizes_exact_unheld_tail_and_respects_budget_and_host_
     assert_eq!(plan.attachment.region.limit, 5);
 
     // A later wave of the attached region reserves its own tail in the same address range.
-    let existing = vec![AttachedSwitchHost {
+    let existing = vec![AttachedHost {
         class: 0,
         name: plan.attachment.region.name.clone(),
         region_number: 7,

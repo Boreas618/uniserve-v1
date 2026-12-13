@@ -39,18 +39,18 @@ where
     T::deserialize(Lenient(deserializer))
 }
 
-/// A deserializer that hands each visitor a [`Visiting`] wrapper, so the adapter reaches every
+/// A deserializer that hands each visitor a [`SkippingVisitor`] wrapper, so the adapter reaches every
 /// nested value.
 struct Lenient<D>(D);
 
 /// A visitor `inner` that reads a map's keys against `fields`, the names of the struct that asked
 /// for it; `None` for a value that is not a struct.
-struct Visiting<V> {
+struct SkippingVisitor<V> {
     inner: V,
     fields: Option<&'static [&'static str]>,
 }
 
-impl<V> Visiting<V> {
+impl<V> SkippingVisitor<V> {
     fn of(inner: V) -> Self {
         Self {
             inner,
@@ -75,7 +75,7 @@ macro_rules! forward_deserialize {
     ($($method:ident),* $(,)?) => {
         $(
             fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, D::Error> {
-                self.0.$method(Visiting::of(visitor))
+                self.0.$method(SkippingVisitor::of(visitor))
             }
         )*
     };
@@ -117,7 +117,8 @@ impl<'de, D: Deserializer<'de>> Deserializer<'de> for Lenient<D> {
         name: &'static str,
         visitor: V,
     ) -> Result<V::Value, D::Error> {
-        self.0.deserialize_unit_struct(name, Visiting::of(visitor))
+        self.0
+            .deserialize_unit_struct(name, SkippingVisitor::of(visitor))
     }
 
     fn deserialize_newtype_struct<V: Visitor<'de>>(
@@ -126,7 +127,7 @@ impl<'de, D: Deserializer<'de>> Deserializer<'de> for Lenient<D> {
         visitor: V,
     ) -> Result<V::Value, D::Error> {
         self.0
-            .deserialize_newtype_struct(name, Visiting::of(visitor))
+            .deserialize_newtype_struct(name, SkippingVisitor::of(visitor))
     }
 
     fn deserialize_tuple<V: Visitor<'de>>(
@@ -134,7 +135,7 @@ impl<'de, D: Deserializer<'de>> Deserializer<'de> for Lenient<D> {
         len: usize,
         visitor: V,
     ) -> Result<V::Value, D::Error> {
-        self.0.deserialize_tuple(len, Visiting::of(visitor))
+        self.0.deserialize_tuple(len, SkippingVisitor::of(visitor))
     }
 
     fn deserialize_tuple_struct<V: Visitor<'de>>(
@@ -144,7 +145,7 @@ impl<'de, D: Deserializer<'de>> Deserializer<'de> for Lenient<D> {
         visitor: V,
     ) -> Result<V::Value, D::Error> {
         self.0
-            .deserialize_tuple_struct(name, len, Visiting::of(visitor))
+            .deserialize_tuple_struct(name, len, SkippingVisitor::of(visitor))
     }
 
     fn deserialize_struct<V: Visitor<'de>>(
@@ -153,7 +154,7 @@ impl<'de, D: Deserializer<'de>> Deserializer<'de> for Lenient<D> {
         fields: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, D::Error> {
-        let visiting = Visiting {
+        let visiting = SkippingVisitor {
             inner: visitor,
             fields: Some(fields),
         };
@@ -167,7 +168,7 @@ impl<'de, D: Deserializer<'de>> Deserializer<'de> for Lenient<D> {
         visitor: V,
     ) -> Result<V::Value, D::Error> {
         self.0
-            .deserialize_enum(name, variants, Visiting::of(visitor))
+            .deserialize_enum(name, variants, SkippingVisitor::of(visitor))
     }
 
     fn is_human_readable(&self) -> bool {
@@ -185,7 +186,7 @@ macro_rules! forward_visit {
     };
 }
 
-impl<'de, V: Visitor<'de>> Visitor<'de> for Visiting<V> {
+impl<'de, V: Visitor<'de>> Visitor<'de> for SkippingVisitor<V> {
     type Value = V::Value;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -377,7 +378,7 @@ impl<'de, A: VariantAccess<'de>> VariantAccess<'de> for Variant<A> {
     }
 
     fn tuple_variant<V: Visitor<'de>>(self, len: usize, visitor: V) -> Result<V::Value, A::Error> {
-        self.0.tuple_variant(len, Visiting::of(visitor))
+        self.0.tuple_variant(len, SkippingVisitor::of(visitor))
     }
 
     fn struct_variant<V: Visitor<'de>>(
@@ -385,7 +386,7 @@ impl<'de, A: VariantAccess<'de>> VariantAccess<'de> for Variant<A> {
         fields: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, A::Error> {
-        let visiting = Visiting {
+        let visiting = SkippingVisitor {
             inner: visitor,
             fields: Some(fields),
         };
