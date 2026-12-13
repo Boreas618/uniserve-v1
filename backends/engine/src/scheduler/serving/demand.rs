@@ -98,13 +98,25 @@ impl Scheduler {
             let Ok(region) = u8::try_from(arena) else {
                 continue;
             };
+            let baseline = match self.dual_pair(arena) {
+                Some((rw, ro)) => self
+                    .allocator
+                    .bytes(rw)
+                    .saturating_add(self.allocator.bytes(ro)),
+                None => self.allocator.bytes(arena),
+            };
             tracing::info!(
                 region,
                 bytes,
+                baseline,
                 "the taking epoch demands the bytes its region lacks from the leaving epoch"
             );
             self.arenas.demands.insert(arena, bytes);
-            self.emit(Output::Demand { region, bytes });
+            self.emit(Output::Demand {
+                region,
+                bytes,
+                baseline,
+            });
             waiting = true;
         }
         waiting

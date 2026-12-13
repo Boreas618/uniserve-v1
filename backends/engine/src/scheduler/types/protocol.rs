@@ -460,12 +460,17 @@ pub enum Output {
         flight_id: ExpandFlightId,
     },
     /// During an update, the epoch that takes requests over lacks `bytes` of device region
-    /// `region` (by number): what the region's imports or growing steps need past its capacity,
-    /// what it holds and what the imports in flight reserve. Every such byte comes from the
-    /// leaving epoch, so the engine head creates the region's next segments, which the Storage
-    /// Server grants from the leaving epoch's release plan, and answers with
-    /// `Message::Answered`. A region has at most one demand without an answer.
-    Demand { region: u8, bytes: u64 },
+    /// `region` (by number) past the scheduler's backed capacity `baseline` (for a dual arena, the
+    /// combined backed capacity of its writable and read-only halves): what the region's imports or
+    /// growing steps need past its capacity, what it holds and what the imports in flight reserve.
+    /// Every such byte comes from the leaving epoch, so the engine head ensures the region reaches
+    /// `baseline + bytes` — creating only segments not already granted by concurrent growth — and
+    /// answers with `Message::Answered`. A region has at most one demand without an answer.
+    Demand {
+        region: u8,
+        bytes: u64,
+        baseline: u64,
+    },
     /// Step-coalesced device/host cache presence delta emitted while multi-scheduler cache
     /// reporting is enabled (`Message::SetCacheReporting(true)`).
     CacheDelta(proto::request::wire::CacheDelta),
