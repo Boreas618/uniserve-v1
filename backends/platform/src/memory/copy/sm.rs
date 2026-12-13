@@ -21,7 +21,8 @@ use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{Ordering, fence};
 
-use super::{require_batch_stream, require_same_length, trace_copy_raw};
+use super::pitched::Pitched;
+use super::{require_batch_stream, require_same_length, trace_copy_ends, trace_copy_raw};
 use crate::memory::lease::{Access, CopyDst, Event, Lease, Memory, Pending, Recording};
 use crate::{
     CudaEvent, Device, DeviceId, Error, Function, LaunchConfig, Library, PinnedBuffer, Result,
@@ -31,11 +32,17 @@ use crate::{
 /// Embedded PTX implementing `batched_sm_copy`.
 const BATCHED_SM_COPY_PTX: &[u8] = include_bytes!("batched_sm_copy.ptx");
 
-/// Entry name inside [`BATCHED_SM_COPY_PTX`].
+/// Entry name inside [`BATCHED_SM_COPY_PTX`] for contiguous 1D copies.
 const KERNEL_NAME: &str = "batched_sm_copy";
+
+/// Entry name inside [`BATCHED_SM_COPY_PTX`] for 2D/3D pitched copies.
+const PITCHED_KERNEL_NAME: &str = "batched_sm_copy_pitched";
 
 /// Operation name reported when rejecting invalid streams.
 const SM_COPY_CALL: &str = "batched_sm_copy";
+
+/// Operation name reported when rejecting invalid pitched streams.
+const SM_PITCHED_COPY_CALL: &str = "batched_sm_copy_pitched";
 
 /// Threads per thread block for [`KERNEL_NAME`].
 const THREADS_PER_BLOCK: u32 = 256;
@@ -60,10 +67,11 @@ const fn slice_bytes_for_batch(total_bytes: u64, target_ctas: u32) -> u64 {
 }
 
 /// Derives the device-mapped descriptor staging ring size from the device's hardware-resident CTA
-/// count (`target_ctas`) and OS page granularity, sizing for 4 concurrent full-wave launches.
+/// count (`target_ctas`) and OS page granularity, sizing for 4 concurrent full-wave launches of
+/// either 1D ([`SmCopyDesc`]) or 2D/3D pitched ([`SmPitchedCopyDesc`]) descriptors.
 fn default_ring_bytes(target_ctas: u32) -> usize {
     let wave = (target_ctas.max(1) as usize)
-        .saturating_mul(std::mem::size_of::<SmCopyDesc>())
+        .saturating_mul(std::mem::size_of::<SmPitchedCopyDesc>())
         .saturating_mul(4);
     let page = crate::host::page_size();
     wave.max(page).next_multiple_of(page)
@@ -85,6 +93,85 @@ const _: () = {
     assert!(std::mem::size_of::<SmCopyDesc>() == 24);
     assert!(std::mem::align_of::<SmCopyDesc>() == 8);
 };
+
+/// One device-to-device 2D/3D pitched copy descriptor consumed by `batched_sm_copy_pitched`.
+#[repr(C, align(8))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SmPitchedCopyDesc {
+    /// Destination device address.
+    pub(crate) dst: u64,
+    /// Source device address.
+    pub(crate) src: u64,
+    /// Bytes copied per row.
+    pub(crate) width: u64,
+    /// Rows per layer.
+    pub(crate) height: u64,
+    /// Number of layers.
+    pub(crate) depth: u64,
+    /// Byte stride between adjacent source rows (equals `width` when `height == 1`).
+    pub(crate) src_pitch: u64,
+    /// Byte stride between adjacent destination rows (equals `width` when `height == 1`).
+    pub(crate) dst_pitch: u64,
+    /// Byte stride between adjacent source layers (`0` when `depth == 1`).
+    pub(crate) src_layer_stride: u64,
+    /// Byte stride between adjacent destination layers (`0` when `depth == 1`).
+    pub(crate) dst_layer_stride: u64,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<SmPitchedCopyDesc>() == 72);
+    assert!(std::mem::align_of::<SmPitchedCopyDesc>() == 8);
+};
+
+impl SmPitchedCopyDesc {
+    /// Encodes one validated device-to-device [`Pitched`] copy using the exact row/layer stride
+    /// conventions of [`PitchedBatch`](super::PitchedBatch).
+    pub(crate) fn from_pitched<A: Access>(copy: &Pitched<A>) -> Result<Self> {
+        copy.validate()?;
+        if !copy.between_devices() {
+            return Err(Error::invalid(
+                "batched pitched SM copies operate only between device memory leases",
+            ));
+        }
+        let src_pitch = if copy.height > 1 {
+            copy.source_pitch as u64
+        } else {
+            copy.width as u64
+        };
+        let dst_pitch = if copy.height > 1 {
+            copy.destination_pitch as u64
+        } else {
+            copy.width as u64
+        };
+        let src_layer_stride = if copy.depth > 1 {
+            (copy.source_layer as u64)
+                .checked_mul(src_pitch)
+                .ok_or_else(|| Error::invalid("pitched SM copy source layer stride overflows"))?
+        } else {
+            0
+        };
+        let dst_layer_stride = if copy.depth > 1 {
+            (copy.destination_layer as u64)
+                .checked_mul(dst_pitch)
+                .ok_or_else(|| {
+                    Error::invalid("pitched SM copy destination layer stride overflows")
+                })?
+        } else {
+            0
+        };
+        Ok(Self {
+            dst: copy.dst_address(),
+            src: copy.src_address(),
+            width: copy.width as u64,
+            height: copy.height as u64,
+            depth: copy.depth as u64,
+            src_pitch,
+            dst_pitch,
+            src_layer_stride,
+            dst_layer_stride,
+        })
+    }
+}
 
 /// A batch of non-overlapping intra-GPU device-to-device copies submitted in one stream-ordered
 /// `batched_sm_copy` kernel launch.
@@ -240,6 +327,7 @@ const fn target_ctas_from_occupancy(multiprocessors: u32, blocks_per_sm: u32) ->
 pub struct SmCopier {
     device: DeviceId,
     kernel: Function,
+    pitched_kernel: Function,
     target_ctas: u32,
     host_ring: Arc<PinnedBuffer>,
     head: usize,
@@ -275,6 +363,7 @@ impl SmCopier {
         let handle = Device::new(device)?;
         let library = Library::load(background, &handle, BATCHED_SM_COPY_PTX)?;
         let kernel = library.kernel(KERNEL_NAME)?;
+        let pitched_kernel = library.kernel(PITCHED_KERNEL_NAME)?;
         let blocks_per_sm = kernel
             .max_active_blocks_per_multiprocessor(THREADS_PER_BLOCK, 0)
             .unwrap_or(1);
@@ -290,6 +379,7 @@ impl SmCopier {
         Ok(Self {
             device,
             kernel,
+            pitched_kernel,
             target_ctas,
             host_ring,
             head: 0,
@@ -510,6 +600,118 @@ impl SmCopier {
     pub fn submit(&mut self, batch: &SmCopyBatch, stream: &Stream) -> Result<Event<Recording>> {
         self.submit_ordered(batch, stream, None, None)
     }
+
+    /// Submits a batch of non-overlapping 2D/3D pitched device-to-device copies (intra-GPU or
+    /// peer-accessible NVLink P2P) on `stream` via `batched_sm_copy_pitched`, avoiding per-entry
+    /// CUDA driver expansion overhead of `cuMemcpy3DBatchAsync_v2` on large resharding bursts.
+    pub fn submit_pitched<A: Access>(
+        &mut self,
+        copies: &[Pitched<A>],
+        stream: &Stream,
+    ) -> Result<Event<Recording>> {
+        if stream.device() != self.device {
+            return Err(Error::invalid(format!(
+                "SM copier belongs to {} but stream belongs to {}",
+                self.device,
+                stream.device()
+            )));
+        }
+        let mut issued = Event::recording(stream);
+        if copies.is_empty() {
+            return Ok(issued);
+        }
+        require_batch_stream(stream, SM_PITCHED_COPY_CALL)?;
+
+        let mut descs = Vec::with_capacity(copies.len());
+        for copy in copies {
+            let desc = SmPitchedCopyDesc::from_pitched(copy)?;
+            if desc.width == 0 || desc.height == 0 || desc.depth == 0 {
+                continue;
+            }
+            trace_copy_ends(stream, &copy.destination, &copy.source, false)?;
+            issued.hold(copy.destination.clone());
+            issued.hold(copy.source.clone());
+            descs.push(desc);
+        }
+        if descs.is_empty() {
+            return Ok(issued);
+        }
+
+        let max_descs = self.capacity() / std::mem::size_of::<SmPitchedCopyDesc>();
+        if max_descs == 0 {
+            return Err(Error::invalid(format!(
+                "SM copy staging ring ({} bytes) is smaller than one pitched descriptor ({} bytes)",
+                self.capacity(),
+                std::mem::size_of::<SmPitchedCopyDesc>()
+            )));
+        }
+
+        for chunk in descs.chunks(max_descs) {
+            let desc_bytes = std::mem::size_of_val(chunk);
+            let start = self.reserve_ring(desc_bytes)?;
+            let host_lease = self.host_ring.lease();
+
+            if !start.is_multiple_of(std::mem::align_of::<SmPitchedCopyDesc>())
+                || start
+                    .checked_add(desc_bytes)
+                    .is_none_or(|end| end > self.host_ring.len())
+            {
+                return Err(Error::invalid(
+                    "SM pitched copy descriptor ring slice violates alignment or buffer bounds",
+                ));
+            }
+            let max_span = chunk
+                .iter()
+                .map(|d| d.width.saturating_mul(d.height).saturating_mul(d.depth))
+                .max()
+                .unwrap_or(0);
+
+            // SAFETY: alignment and `[start, start + desc_bytes) <= self.host_ring.len()` were
+            // verified directly above, and `reserve_ring` guarantees the slice is unleased.
+            unsafe {
+                let dst = self
+                    .host_ring
+                    .as_ptr()
+                    .add(start)
+                    .cast::<SmPitchedCopyDesc>();
+                std::ptr::copy_nonoverlapping(chunk.as_ptr(), dst, chunk.len());
+            }
+            fence(Ordering::Release);
+
+            let mut staging_issued = Event::recording(stream);
+            staging_issued.hold(host_lease.slice(start as u64, desc_bytes as u64)?);
+
+            let count = u32::try_from(chunk.len())
+                .map_err(|_| Error::invalid("SM pitched copy descriptor count exceeds u32"))?;
+            let (config, mut blocks_per_desc) =
+                sm_copy_launch_config_capped(count, self.target_ctas, Some(max_span))?;
+            let mut descs_ptr = self.host_ring.device_address() + start as u64;
+            let mut n = count;
+            let mut params: [*mut c_void; 3] = [
+                std::ptr::from_mut(&mut descs_ptr).cast(),
+                std::ptr::from_mut(&mut n).cast(),
+                std::ptr::from_mut(&mut blocks_per_desc).cast(),
+            ];
+            // SAFETY: `params` matches `batched_sm_copy_pitched(u64 descs, u32 count, u32 blocks_per_desc)`,
+            // `descs_ptr` points to `count` valid `SmPitchedCopyDesc` entries in device-mapped
+            // pinned host memory (`CU_MEMHOSTALLOC_DEVICEMAP`, held by `staging_issued`), and
+            // every operand lease is held in `issued`. `config.pdl` is false so no cross-alias
+            // rw -> ro PDL overlap can occur.
+            unsafe { self.pitched_kernel.launch_ex(stream, &config, &mut params) }?;
+
+            match staging_issued.record() {
+                Ok(staging_done) => {
+                    self.held
+                        .push_back((start, start + desc_bytes, staging_done));
+                }
+                Err(error) => {
+                    let _ = stream.synchronize();
+                    return Err(error);
+                }
+            }
+        }
+        Ok(issued)
+    }
 }
 
 #[cfg(test)]
@@ -534,8 +736,62 @@ mod tests {
     fn batched_sm_copy_ptx_declares_expected_entry() {
         let ptx = std::str::from_utf8(BATCHED_SM_COPY_PTX).expect("embedded PTX is UTF-8");
         assert!(ptx.contains(".visible .entry batched_sm_copy("));
+        assert!(ptx.contains(".visible .entry batched_sm_copy_pitched("));
         assert!(ptx.contains("ld.global.cs.v4.u32"));
         assert!(ptx.contains("st.global.cs.v4.u32"));
+    }
+
+    #[test]
+    fn sm_pitched_copy_desc_encodes_row_and_layer_strides_and_rejects_host() {
+        let pitched_2d = Pitched {
+            destination: fake_lease(0x1000_0000, 4 * 512, Memory::Device),
+            destination_pitch: 512,
+            destination_layer: 0,
+            source: fake_lease(0x2000_0000, 4 * 1024, Memory::Device),
+            source_pitch: 1024,
+            source_layer: 0,
+            width: 256,
+            height: 4,
+            depth: 1,
+        };
+        let desc = SmPitchedCopyDesc::from_pitched(&pitched_2d).expect("2d pitched desc");
+        assert_eq!(desc.dst, 0x1000_0000);
+        assert_eq!(desc.src, 0x2000_0000);
+        assert_eq!(desc.width, 256);
+        assert_eq!(desc.height, 4);
+        assert_eq!(desc.depth, 1);
+        assert_eq!(desc.src_pitch, 1024);
+        assert_eq!(desc.dst_pitch, 512);
+        assert_eq!(desc.src_layer_stride, 0);
+        assert_eq!(desc.dst_layer_stride, 0);
+
+        let pitched_3d = Pitched {
+            destination: fake_lease(0x3000_0000, 3 * 5 * 512, Memory::Device),
+            destination_pitch: 512,
+            destination_layer: 5,
+            source: fake_lease(0x4000_0000, 3 * 6 * 1024, Memory::Device),
+            source_pitch: 1024,
+            source_layer: 6,
+            width: 128,
+            height: 4,
+            depth: 3,
+        };
+        let desc3 = SmPitchedCopyDesc::from_pitched(&pitched_3d).expect("3d pitched desc");
+        assert_eq!(desc3.src_layer_stride, 6 * 1024);
+        assert_eq!(desc3.dst_layer_stride, 5 * 512);
+
+        let host_pitched = Pitched {
+            destination: fake_lease(0x1000_0000, 256, Memory::PageLocked),
+            destination_pitch: 256,
+            destination_layer: 1,
+            source: fake_lease(0x2000_0000, 256, Memory::Device),
+            source_pitch: 256,
+            source_layer: 1,
+            width: 256,
+            height: 1,
+            depth: 1,
+        };
+        assert!(SmPitchedCopyDesc::from_pitched(&host_pitched).is_err());
     }
 
     #[test]

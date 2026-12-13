@@ -492,8 +492,8 @@ pub(super) fn run_local_copy_pipeline<R, F>(
             .name("head-local-copy-wait".into())
             .spawn_scoped(scope, move || {
                 let _ctx = wait_ctx.enter();
-                for mut entry in wait_rx {
-                    let numbers = std::mem::take(&mut entry.numbers);
+                for entry in wait_rx {
+                    let numbers = entry.numbers.clone();
                     let (ok, fallback) = finish_local_copy(entry);
                     for number in numbers {
                         on_done_ref(number, ok, fallback);
@@ -519,8 +519,8 @@ pub(super) fn run_local_copy_pipeline<R, F>(
                     if let Some(entry) = submitted.in_flight
                         && let Err(send_err) = wait_tx.send(entry)
                     {
-                        let mut entry = send_err.into_inner();
-                        let numbers = std::mem::take(&mut entry.numbers);
+                        let entry = send_err.into_inner();
+                        let numbers = entry.numbers.clone();
                         let (ok, fallback) = finish_local_copy(entry);
                         for number in numbers {
                             on_done_ref(number, ok, fallback);
