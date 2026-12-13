@@ -1361,9 +1361,16 @@ impl Scheduler {
         let mut stalled_resize_arenas: Vec<u32> = Vec::new();
         loop {
             let read = service::span::now();
+            // Sample `signals()` strictly before observing `Ok(None)` so completions already
+            // drained on this step do not trigger a spurious follow-up empty step while any
+            // completion published after this read still forces `pair.arm()` to wake.
+            let before = self.pair.signals();
             let response = match self.pair.next_completion(self.executor.as_ref()) {
                 Ok(Some(response)) => response,
-                Ok(None) => break,
+                Ok(None) => {
+                    self.seen = before;
+                    break;
+                }
                 Err(error) => {
                     self.fail(error);
                     return false;
@@ -1528,17 +1535,26 @@ impl Scheduler {
         self.groups.iter().map(|group| group.submitted).sum()
     }
 
-    /// Earliest instant when any ready request in [`Requests::passed_over`] crosses
-    /// `starvation_timeout` (`None` when `starvation_timeout` is unset or zero, or when no ready
-    /// request is currently passed over).
+    /// Earliest future instant when any ready request in [`Requests::passed_over`] crosses
+    /// `starvation_timeout` (`None` while paused or deciding so `dispatch()` cannot run, when
+    /// `starvation_timeout` is unset or zero, or when every passed-over request has already
+    /// crossed its deadline and been evaluated on this step).
     fn starvation_due(&self) -> Option<Instant> {
+        if self.control.is_paused() || self.serving.deciding() {
+            return None;
+        }
         let timeout = self
             .policy
             .config
             .starvation_timeout
             .filter(|duration| !duration.is_zero())?;
-        let earliest = self.requests.passed_over.values().copied().min()?;
-        Some(earliest + timeout + std::time::Duration::from_nanos(1))
+        let now = self.clock.now();
+        self.requests
+            .passed_over
+            .values()
+            .map(|&since| since + timeout + std::time::Duration::from_nanos(1))
+            .filter(|&due| due > now)
+            .min()
     }
 
     /// Until when the loop may block after a step that formed no batch (`None` sleeps strictly
@@ -1687,9 +1703,16 @@ impl Scheduler {
                 cost::Operation::Import
             }
         };
+        let release_sync = match &input {
+            Input::Preempt { request } | Input::Cancelled { request } => Some(*request),
+            _ => None,
+        };
         let started = Instant::now();
         self.serving.take(input);
         self.ledger.add(operation, 1, started);
+        if let Some(request) = release_sync {
+            self.sync_unheld_request_blocks(request);
+        }
     }
 
     /// Toggles per-step `Output::CacheDelta` reporting; enabling schedules a full snapshot on
@@ -1895,6 +1918,9 @@ impl Scheduler {
 
     /// Whether any idle group has a pool-initiated move waiting for a carrier step.
     pub(super) fn has_idle_moves(&self) -> bool {
+        if self.control.is_halted() {
+            return false;
+        }
         self.pair.moving_groups().any(|group| {
             self.control.pending_carrier(u32::from(group.0)).is_none()
                 && self.group_index(group).is_some_and(|index| {
