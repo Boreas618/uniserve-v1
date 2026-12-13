@@ -209,6 +209,58 @@ impl ReclaimControl {
         self.cancel_waiters.keys_spec().len()
     }
 
+    pub closed spec fn spec_active_dom(&self) -> Set<[u8; 16]> {
+        self.active_gpus.dom_spec()
+    }
+
+    pub closed spec fn spec_pending_map(&self) -> Map<[u8; 16], u64> {
+        self.pending_reclaim.map_view()
+    }
+
+    pub closed spec fn spec_dispatched_dom(&self) -> Set<[u8; 16]> {
+        self.dispatched_gpus.dom_spec()
+    }
+
+    pub closed spec fn spec_groups_dom(&self) -> Set<u64> {
+        self.groups.dom_spec()
+    }
+
+    pub closed spec fn spec_in_flight_regions(&self) -> Map<u8, u64> {
+        self.in_flight_regions.map_view()
+    }
+
+    pub closed spec fn spec_group_peers(&self) -> Map<(u64, [u8; 16]), u64> {
+        self.group_peers.map_view()
+    }
+
+    pub closed spec fn spec_gpu_gen(&self, gpu: [u8; 16]) -> u64 {
+        if self.gpu_gen.dom_spec().contains(gpu) {
+            self.gpu_gen.map_view()[gpu]
+        } else {
+            0
+        }
+    }
+
+    pub closed spec fn spec_lift_epoch(&self, gpu: [u8; 16]) -> u64 {
+        if self.lift_epoch.dom_spec().contains(gpu) {
+            self.lift_epoch.map_view()[gpu]
+        } else {
+            0
+        }
+    }
+
+    pub closed spec fn spec_waiters_dom(&self) -> Set<u64> {
+        self.cancel_waiters.dom_spec()
+    }
+
+    pub closed spec fn spec_attached_map(&self) -> Map<u8, AttachedHost> {
+        self.attached_hosts.map_view()
+    }
+
+    pub closed spec fn spec_outputs(&self) -> Seq<ReclaimOutput> {
+        self.outputs.view()
+    }
+
     /// Creates an empty [`ReclaimControl`] with zero active reclaims and zero attached hosts.
     pub fn new() -> (res: Self)
         ensures
@@ -318,6 +370,9 @@ impl ReclaimControl {
     pub fn is_reclaim_cancelled(&self, gpu: [u8; 16], start_lift_epoch: u64) -> (res: bool)
         requires
             self.inv(),
+        ensures
+            res <==> (!self.spec_active_dom().contains(gpu)
+                || self.spec_lift_epoch(gpu) != start_lift_epoch),
     {
         !self.active_gpus.contains_key(&gpu) || self.lift_epoch_of(gpu) != start_lift_epoch
     }
@@ -385,6 +440,8 @@ impl ReclaimControl {
     fn current_gen(&self, gpu: [u8; 16]) -> (res: u64)
         requires
             self.inv(),
+        ensures
+            res == self.spec_gpu_gen(gpu),
     {
         match self.gpu_gen.get(&gpu) {
             Some(&v) => v,
@@ -395,6 +452,8 @@ impl ReclaimControl {
     fn lift_epoch_of(&self, gpu: [u8; 16]) -> (res: u64)
         requires
             self.inv(),
+        ensures
+            res == self.spec_lift_epoch(gpu),
     {
         match self.lift_epoch.get(&gpu) {
             Some(&v) => v,
@@ -407,6 +466,9 @@ impl ReclaimControl {
             old(self).inv(),
         ensures
             final(self).inv(),
+            res == old(self).spec_gpu_gen(gpu).wrapping_add(1),
+            final(self).spec_gpu_gen(gpu) == res,
+            forall|g: [u8; 16]| g != gpu ==> final(self).spec_gpu_gen(g) == old(self).spec_gpu_gen(g),
             final(self).active_gpus.map_view() == old(self).active_gpus.map_view(),
             final(self).active_gpus.keys_spec() == old(self).active_gpus.keys_spec(),
             final(self).pending_reclaim.map_view() == old(self).pending_reclaim.map_view(),
@@ -421,6 +483,7 @@ impl ReclaimControl {
             final(self).attached_hosts.keys_spec() == old(self).attached_hosts.keys_spec(),
             final(self).closing == old(self).closing,
             final(self).next_close == old(self).next_close,
+            final(self).outputs.view() == old(self).outputs.view(),
     {
         let next = self.current_gen(gpu).wrapping_add(1);
         let _ = self.gpu_gen.insert(gpu, next);
@@ -432,6 +495,10 @@ impl ReclaimControl {
             old(self).inv(),
         ensures
             final(self).inv(),
+            res == old(self).spec_lift_epoch(gpu).wrapping_add(1),
+            final(self).spec_lift_epoch(gpu) == res,
+            forall|g: [u8; 16]|
+                g != gpu ==> final(self).spec_lift_epoch(g) == old(self).spec_lift_epoch(g),
             final(self).active_gpus.map_view() == old(self).active_gpus.map_view(),
             final(self).active_gpus.keys_spec() == old(self).active_gpus.keys_spec(),
             final(self).pending_reclaim.map_view() == old(self).pending_reclaim.map_view(),
@@ -446,6 +513,7 @@ impl ReclaimControl {
             final(self).attached_hosts.keys_spec() == old(self).attached_hosts.keys_spec(),
             final(self).closing == old(self).closing,
             final(self).next_close == old(self).next_close,
+            final(self).outputs.view() == old(self).outputs.view(),
     {
         let next = self.lift_epoch_of(gpu).wrapping_add(1);
         let _ = self.lift_epoch.insert(gpu, next);
@@ -506,11 +574,21 @@ impl ReclaimControl {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).active_gpus.map_view() == old(self).active_gpus.map_view(),
             final(self).active_gpus.keys_spec() == old(self).active_gpus.keys_spec(),
+            final(self).pending_reclaim.map_view() == old(self).pending_reclaim.map_view(),
             final(self).pending_reclaim.keys_spec() == old(self).pending_reclaim.keys_spec(),
+            final(self).dispatched_gpus.map_view() == old(self).dispatched_gpus.map_view(),
+            final(self).groups.map_view() == old(self).groups.map_view(),
+            final(self).in_flight_regions.map_view() == old(self).in_flight_regions.map_view(),
+            final(self).group_peers.map_view() == old(self).group_peers.map_view(),
+            final(self).gpu_gen.map_view() == old(self).gpu_gen.map_view(),
+            final(self).lift_epoch.map_view() == old(self).lift_epoch.map_view(),
+            final(self).attached_hosts.map_view() == old(self).attached_hosts.map_view(),
             final(self).attached_hosts.keys_spec() == old(self).attached_hosts.keys_spec(),
             final(self).closing == old(self).closing,
             final(self).next_close == old(self).next_close,
+            final(self).outputs.view() == old(self).outputs.view(),
     {
         let mut cancelled_ids: Vec<u64> = Vec::new();
         let len = self.cancel_waiters.len();
@@ -538,11 +616,21 @@ impl ReclaimControl {
             invariant
                 self.inv(),
                 0 <= j <= cancelled_ids@.len(),
+                self.active_gpus.map_view() == old(self).active_gpus.map_view(),
                 self.active_gpus.keys_spec() == old(self).active_gpus.keys_spec(),
+                self.pending_reclaim.map_view() == old(self).pending_reclaim.map_view(),
                 self.pending_reclaim.keys_spec() == old(self).pending_reclaim.keys_spec(),
+                self.dispatched_gpus.map_view() == old(self).dispatched_gpus.map_view(),
+                self.groups.map_view() == old(self).groups.map_view(),
+                self.in_flight_regions.map_view() == old(self).in_flight_regions.map_view(),
+                self.group_peers.map_view() == old(self).group_peers.map_view(),
+                self.gpu_gen.map_view() == old(self).gpu_gen.map_view(),
+                self.lift_epoch.map_view() == old(self).lift_epoch.map_view(),
+                self.attached_hosts.map_view() == old(self).attached_hosts.map_view(),
                 self.attached_hosts.keys_spec() == old(self).attached_hosts.keys_spec(),
                 self.closing == old(self).closing,
                 self.next_close == old(self).next_close,
+                self.outputs.view() == old(self).outputs.view(),
             decreases cancelled_ids@.len() - j,
         {
             let id = cancelled_ids[j];
@@ -557,11 +645,22 @@ impl ReclaimControl {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).active_gpus.map_view() == old(self).active_gpus.map_view(),
             final(self).active_gpus.keys_spec() == old(self).active_gpus.keys_spec(),
+            final(self).pending_reclaim.map_view() == old(self).pending_reclaim.map_view(),
             final(self).pending_reclaim.keys_spec() == old(self).pending_reclaim.keys_spec(),
+            final(self).dispatched_gpus.map_view() == old(self).dispatched_gpus.map_view(),
+            final(self).groups.map_view() == old(self).groups.map_view(),
+            final(self).in_flight_regions.map_view() == old(self).in_flight_regions.map_view(),
+            final(self).group_peers.map_view() == old(self).group_peers.map_view(),
+            final(self).gpu_gen.map_view() == old(self).gpu_gen.map_view(),
+            final(self).lift_epoch.map_view() == old(self).lift_epoch.map_view(),
+            final(self).cancel_waiters.map_view() == old(self).cancel_waiters.map_view(),
+            final(self).attached_hosts.map_view() == old(self).attached_hosts.map_view(),
             final(self).attached_hosts.keys_spec() == old(self).attached_hosts.keys_spec(),
             final(self).closing == old(self).closing,
             final(self).next_close == old(self).next_close,
+            final(self).outputs.view() == old(self).outputs.view().push(output),
     {
         self.outputs.push_back(output);
     }
@@ -571,9 +670,17 @@ impl ReclaimControl {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).spec_gpu_gen(gpu) == old(self).spec_gpu_gen(gpu).wrapping_add(1),
+            final(self).spec_active_dom() == old(self).spec_active_dom().insert(gpu),
+            final(self).spec_pending_map() == old(self).spec_pending_map().insert(gpu, bytes),
+            final(self).spec_dispatched_dom() == old(self).spec_dispatched_dom().insert(gpu),
+            final(self).attached_hosts.map_view() == old(self).attached_hosts.map_view(),
             final(self).attached_hosts.keys_spec() == old(self).attached_hosts.keys_spec(),
             final(self).closing == old(self).closing,
             final(self).next_close == old(self).next_close,
+            final(self).outputs.view() == old(self).outputs.view().push(ReclaimOutput::Enqueued {
+                dispatch_worker: !old(self).spec_dispatched_dom().contains(gpu),
+            }),
     {
         let _ = self.bump_gpu_gen(gpu);
         let _ = self.active_gpus.insert(gpu, true);
@@ -587,9 +694,18 @@ impl ReclaimControl {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).spec_active_dom() == old(self).spec_active_dom().insert(gpu),
+            final(self).spec_pending_map() == old(self).spec_pending_map(),
+            final(self).spec_dispatched_dom() == old(self).spec_dispatched_dom(),
+            final(self).attached_hosts.map_view() == old(self).attached_hosts.map_view(),
             final(self).attached_hosts.keys_spec() == old(self).attached_hosts.keys_spec(),
             final(self).closing == old(self).closing,
             final(self).next_close == old(self).next_close,
+            final(self).outputs.view() == old(self).outputs.view().push(
+                ReclaimOutput::DirectEntered {
+                    start_lift_epoch: old(self).spec_lift_epoch(gpu),
+                },
+            ),
     {
         let _ = self.active_gpus.insert(gpu, true);
         let start_lift_epoch = self.lift_epoch_of(gpu);
@@ -601,9 +717,24 @@ impl ReclaimControl {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).spec_active_dom() == old(self).spec_active_dom(),
+            final(self).spec_pending_map() == old(self).spec_pending_map().remove(gpu),
+            final(self).spec_dispatched_dom() == old(self).spec_dispatched_dom().remove(gpu),
+            final(self).attached_hosts.map_view() == old(self).attached_hosts.map_view(),
             final(self).attached_hosts.keys_spec() == old(self).attached_hosts.keys_spec(),
             final(self).closing == old(self).closing,
             final(self).next_close == old(self).next_close,
+            final(self).outputs.view() == old(self).outputs.view().push(
+                ReclaimOutput::QueuedTaken(
+                    if old(self).spec_pending_map().dom().contains(gpu)
+                        && old(self).spec_active_dom().contains(gpu)
+                    {
+                        Some((old(self).spec_pending_map()[gpu], old(self).spec_lift_epoch(gpu)))
+                    } else {
+                        None
+                    },
+                ),
+            ),
     {
         let _ = self.dispatched_gpus.remove(&gpu);
         let taken = match self.pending_reclaim.remove(&gpu) {
@@ -624,9 +755,25 @@ impl ReclaimControl {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).spec_gpu_gen(gpu) == old(self).spec_gpu_gen(gpu).wrapping_add(1),
+            final(self).spec_lift_epoch(gpu) == old(self).spec_lift_epoch(gpu).wrapping_add(1),
+            final(self).spec_pending_map() == old(self).spec_pending_map().remove(gpu),
+            final(self).spec_active_dom() == old(self).spec_active_dom().remove(gpu),
+            final(self).spec_dispatched_dom() == old(self).spec_dispatched_dom().remove(gpu),
+            final(self).attached_hosts.map_view() == old(self).attached_hosts.map_view(),
             final(self).attached_hosts.keys_spec() == old(self).attached_hosts.keys_spec(),
             final(self).closing == old(self).closing,
             final(self).next_close == old(self).next_close,
+            final(self).outputs.view().len() == old(self).outputs.view().len() + 1,
+            match final(self).outputs.view().last() {
+                ReclaimOutput::PendingCleared {
+                    lift_gen,
+                    all_clear,
+                    ..
+                } => lift_gen == final(self).spec_gpu_gen(gpu)
+                    && all_clear == (final(self).spec_active_count() == 0),
+                _ => false,
+            },
     {
         let lift_gen = self.bump_gpu_gen(gpu);
         let _ = self.bump_lift_epoch(gpu);
@@ -651,9 +798,16 @@ impl ReclaimControl {
             final(self).inv(),
             final(self).active_gpus.keys_spec().len() == 0,
             final(self).pending_reclaim.keys_spec().len() == 0,
+            final(self).dispatched_gpus.dom_spec().is_empty(),
+            final(self).attached_hosts.map_view() == old(self).attached_hosts.map_view(),
             final(self).attached_hosts.keys_spec() == old(self).attached_hosts.keys_spec(),
             final(self).closing == old(self).closing,
             final(self).next_close == old(self).next_close,
+            final(self).outputs.view().len() == old(self).outputs.view().len() + 1,
+            match final(self).outputs.view().last() {
+                ReclaimOutput::AllPendingCleared { .. } => true,
+                _ => false,
+            },
     {
         let mut affected: DenseMap<[u8; 16], bool> = DenseMap::new();
         let mut i: usize = 0;
@@ -734,9 +888,11 @@ impl ReclaimControl {
                 affected.wf(),
                 len_aff == affected.keys_spec().len(),
                 0 <= k <= len_aff,
+                self.attached_hosts.map_view() == old(self).attached_hosts.map_view(),
                 self.attached_hosts.keys_spec() == old(self).attached_hosts.keys_spec(),
                 self.closing == old(self).closing,
                 self.next_close == old(self).next_close,
+                self.outputs.view() == old(self).outputs.view(),
             decreases len_aff - k,
         {
             let gpu = *affected.key_at(k);
@@ -767,9 +923,46 @@ impl ReclaimControl {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).attached_hosts.map_view() == old(self).attached_hosts.map_view(),
             final(self).attached_hosts.keys_spec() == old(self).attached_hosts.keys_spec(),
             final(self).closing == old(self).closing,
             final(self).next_close == old(self).next_close,
+            final(self).outputs.view().len() == old(self).outputs.view().len() + 1,
+            match final(self).outputs.view().last() {
+                ReclaimOutput::GroupClaimed(claim) => {
+                    &&& ((!old(self).spec_active_dom().contains(gpu)
+                        || old(self).spec_lift_epoch(gpu) != start_lift_epoch)
+                        ==> (claim == GroupClaim::Cancelled
+                            && final(self).spec_groups_dom() == old(self).spec_groups_dom()))
+                    &&& match claim {
+                        GroupClaim::Owner { gid, demand_bytes } => {
+                            &&& !old(self).spec_groups_dom().contains(gid)
+                            &&& final(self).spec_groups_dom()
+                                == old(self).spec_groups_dom().insert(gid)
+                            &&& demand_bytes >= bytes
+                            &&& final(self).spec_group_peers().dom().contains((gid, gpu))
+                            &&& final(self).spec_group_peers()[(gid, gpu)] == start_lift_epoch
+                            &&& forall|i: int|
+                                0 <= i < regions@.len() ==> {
+                                    let r = #[trigger] regions@[i];
+                                    final(self).spec_in_flight_regions().dom().contains(r)
+                                        && final(self).spec_in_flight_regions()[r] == gid
+                                }
+                        }
+                        GroupClaim::Coalesced => {
+                            &&& final(self).spec_groups_dom() == old(self).spec_groups_dom()
+                            &&& exists|gid: u64|
+                                old(self).spec_groups_dom().contains(gid)
+                                    && final(self).spec_group_peers().dom().contains((gid, gpu))
+                                    && final(self).spec_group_peers()[(gid, gpu)] == start_lift_epoch
+                        }
+                        GroupClaim::Cancelled => {
+                            final(self).spec_groups_dom() == old(self).spec_groups_dom()
+                        }
+                    }
+                }
+                _ => false,
+            },
     {
         if self.is_reclaim_cancelled(gpu, start_lift_epoch) {
             self.emit(ReclaimOutput::GroupClaimed(GroupClaim::Cancelled));
@@ -813,6 +1006,12 @@ impl ReclaimControl {
                     },
                 );
                 let _ = self.group_peers.insert((gid, gpu), start_lift_epoch);
+                proof {
+                    assert(self.groups.dom_spec() =~= old(self).groups.dom_spec());
+                    assert(old(self).spec_groups_dom().contains(gid));
+                    assert(self.group_peers.map_view().dom().contains((gid, gpu)));
+                    assert(self.group_peers.map_view()[(gid, gpu)] == start_lift_epoch);
+                }
                 self.emit(ReclaimOutput::GroupClaimed(GroupClaim::Coalesced));
                 return;
             }
@@ -840,11 +1039,20 @@ impl ReclaimControl {
         while ri < regions.len()
             invariant
                 self.inv(),
-                self.groups.dom_spec().contains(gid),
+                !old(self).groups.dom_spec().contains(gid),
+                self.groups.dom_spec() == old(self).groups.dom_spec().insert(gid),
                 0 <= ri <= regions@.len(),
+                forall|k: int|
+                    0 <= k < ri ==> {
+                        let r = #[trigger] regions@[k];
+                        self.in_flight_regions.dom_spec().contains(r)
+                            && self.in_flight_regions.map_view()[r] == gid
+                    },
+                self.attached_hosts.map_view() == old(self).attached_hosts.map_view(),
                 self.attached_hosts.keys_spec() == old(self).attached_hosts.keys_spec(),
                 self.closing == old(self).closing,
                 self.next_close == old(self).next_close,
+                self.outputs.view() == old(self).outputs.view(),
             decreases regions@.len() - ri,
         {
             let r = regions[ri];
@@ -859,11 +1067,23 @@ impl ReclaimControl {
         while ti < touched_gpus.len()
             invariant
                 self.inv(),
-                self.groups.dom_spec().contains(gid),
+                !old(self).groups.dom_spec().contains(gid),
+                self.groups.dom_spec() == old(self).groups.dom_spec().insert(gid),
+                max_bytes >= bytes,
+                self.group_peers.dom_spec().contains((gid, gpu)),
+                self.group_peers.map_view()[(gid, gpu)] == start_lift_epoch,
+                forall|k: int|
+                    0 <= k < regions@.len() ==> {
+                        let r = #[trigger] regions@[k];
+                        self.in_flight_regions.dom_spec().contains(r)
+                            && self.in_flight_regions.map_view()[r] == gid
+                    },
                 0 <= ti <= touched_gpus@.len(),
+                self.attached_hosts.map_view() == old(self).attached_hosts.map_view(),
                 self.attached_hosts.keys_spec() == old(self).attached_hosts.keys_spec(),
                 self.closing == old(self).closing,
                 self.next_close == old(self).next_close,
+                self.outputs.view() == old(self).outputs.view(),
             decreases touched_gpus@.len() - ti,
         {
             let peer = touched_gpus[ti];
@@ -889,6 +1109,9 @@ impl ReclaimControl {
                 demand_bytes: max_bytes,
             },
         );
+        proof {
+            assert(self.groups.dom_spec() =~= old(self).groups.dom_spec().insert(gid));
+        }
         self.emit(ReclaimOutput::GroupClaimed(GroupClaim::Owner {
             gid,
             demand_bytes: max_bytes,
@@ -900,11 +1123,36 @@ impl ReclaimControl {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).spec_groups_dom() == old(self).spec_groups_dom().remove(gid),
+            forall|r: u8|
+                final(self).spec_in_flight_regions().dom().contains(r)
+                    ==> final(self).spec_in_flight_regions()[r] != gid,
+            forall|p: (u64, [u8; 16])|
+                final(self).spec_group_peers().dom().contains(p) ==> p.0 != gid,
+            final(self).attached_hosts.map_view() == old(self).attached_hosts.map_view(),
             final(self).attached_hosts.keys_spec() == old(self).attached_hosts.keys_spec(),
             final(self).closing == old(self).closing,
             final(self).next_close == old(self).next_close,
+            final(self).outputs.view().len() == old(self).outputs.view().len() + 1,
+            match final(self).outputs.view().last() {
+                ReclaimOutput::GroupFinished { interrupted, .. } => {
+                    !old(self).spec_groups_dom().contains(gid) ==> interrupted
+                }
+                _ => false,
+            },
     {
         if !self.groups.contains_key(&gid) {
+            proof {
+                assert(self.groups.dom_spec() =~= old(self).groups.dom_spec().remove(gid));
+                assert forall|r: u8|
+                    self.in_flight_regions.map_view().dom().contains(r) implies self.in_flight_regions.map_view()[r] != gid by {
+                    assert(self.in_flight_regions.dom_spec().contains(r));
+                };
+                assert forall|p: (u64, [u8; 16])|
+                    self.group_peers.map_view().dom().contains(p) implies p.0 != gid by {
+                    assert(self.group_peers.dom_spec().contains(p));
+                };
+            }
             self.emit(ReclaimOutput::GroupFinished {
                 reported_peers: Vec::new(),
                 interrupted: true,
@@ -973,9 +1221,12 @@ impl ReclaimControl {
             invariant
                 self.inv(),
                 0 <= rj <= owned_regions@.len(),
+                self.groups.dom_spec() == old(self).groups.dom_spec(),
+                self.attached_hosts.map_view() == old(self).attached_hosts.map_view(),
                 self.attached_hosts.keys_spec() == old(self).attached_hosts.keys_spec(),
                 self.closing == old(self).closing,
                 self.next_close == old(self).next_close,
+                self.outputs.view() == old(self).outputs.view(),
                 forall|r: u8|
                     (self.in_flight_regions.dom_spec().contains(r)
                         && self.in_flight_regions.map_view()[r] == gid)
@@ -1047,9 +1298,12 @@ impl ReclaimControl {
             invariant
                 self.inv(),
                 0 <= pj <= peer_keys@.len(),
+                self.groups.dom_spec() == old(self).groups.dom_spec(),
+                self.attached_hosts.map_view() == old(self).attached_hosts.map_view(),
                 self.attached_hosts.keys_spec() == old(self).attached_hosts.keys_spec(),
                 self.closing == old(self).closing,
                 self.next_close == old(self).next_close,
+                self.outputs.view() == old(self).outputs.view(),
                 forall|r: u8| self.in_flight_regions.dom_spec().contains(r)
                     ==> self.in_flight_regions.map_view()[r] != gid,
                 forall|p: (u64, [u8; 16])|
@@ -1065,6 +1319,12 @@ impl ReclaimControl {
         // Now zero entries in `in_flight_regions` or `group_peers` reference `gid`, so removing
         // `gid` from `groups` preserves referential integrity.
         let _ = self.groups.remove(&gid);
+        proof {
+            assert forall|p: (u64, [u8; 16])|
+                self.group_peers.map_view().dom().contains(p) implies p.0 != gid by {
+                assert(self.group_peers.dom_spec().contains(p));
+            };
+        }
         self.emit(ReclaimOutput::GroupFinished {
             reported_peers,
             interrupted,
@@ -1076,9 +1336,19 @@ impl ReclaimControl {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).spec_active_dom() == if old(self).spec_lift_epoch(gpu) == start_lift_epoch
+                && !old(self).spec_pending_map().dom().contains(gpu)
+            {
+                old(self).spec_active_dom().remove(gpu)
+            } else {
+                old(self).spec_active_dom()
+            },
+            final(self).spec_pending_map() == old(self).spec_pending_map(),
+            final(self).attached_hosts.map_view() == old(self).attached_hosts.map_view(),
             final(self).attached_hosts.keys_spec() == old(self).attached_hosts.keys_spec(),
             final(self).closing == old(self).closing,
             final(self).next_close == old(self).next_close,
+            final(self).outputs.view() == old(self).outputs.view().push(ReclaimOutput::Ok),
     {
         if self.lift_epoch_of(gpu) == start_lift_epoch && !self.pending_reclaim.contains_key(&gpu)
         {
@@ -1092,9 +1362,23 @@ impl ReclaimControl {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).spec_active_dom() == old(self).spec_active_dom(),
+            forall|g: [u8; 16]|
+                final(self).spec_pending_map().dom().contains(g) ==> (
+                    old(self).spec_pending_map().dom().contains(g)
+                        && final(self).spec_pending_map()[g] <= old(self).spec_pending_map()[g]
+                ),
+            freed_bytes == 0 ==> (final(self).spec_pending_map() == old(self).spec_pending_map()
+                && final(self).spec_dispatched_dom() == old(self).spec_dispatched_dom()),
+            final(self).attached_hosts.map_view() == old(self).attached_hosts.map_view(),
             final(self).attached_hosts.keys_spec() == old(self).attached_hosts.keys_spec(),
             final(self).closing == old(self).closing,
             final(self).next_close == old(self).next_close,
+            final(self).outputs.view().len() == old(self).outputs.view().len() + 1,
+            match final(self).outputs.view().last() {
+                ReclaimOutput::FreedCredited(_) => true,
+                _ => false,
+            },
     {
         let mut cleared: Vec<[u8; 16]> = Vec::new();
         if freed_bytes == 0 {
@@ -1108,9 +1392,18 @@ impl ReclaimControl {
                 self.inv(),
                 seen.wf(),
                 0 <= i <= pre_release_gens@.len(),
+                self.active_gpus.dom_spec() == old(self).active_gpus.dom_spec(),
+                forall|g: [u8; 16]|
+                    self.pending_reclaim.map_view().dom().contains(g) ==> (
+                        old(self).pending_reclaim.map_view().dom().contains(g)
+                            && self.pending_reclaim.map_view()[g]
+                                <= old(self).pending_reclaim.map_view()[g]
+                    ),
+                self.attached_hosts.map_view() == old(self).attached_hosts.map_view(),
                 self.attached_hosts.keys_spec() == old(self).attached_hosts.keys_spec(),
                 self.closing == old(self).closing,
                 self.next_close == old(self).next_close,
+                self.outputs.view() == old(self).outputs.view(),
             decreases pre_release_gens@.len() - i,
         {
             let (gpu, before_gen) = pre_release_gens[i];
@@ -1138,9 +1431,25 @@ impl ReclaimControl {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).spec_pending_map() == old(self).spec_pending_map(),
+            final(self).attached_hosts.map_view() == old(self).attached_hosts.map_view(),
             final(self).attached_hosts.keys_spec() == old(self).attached_hosts.keys_spec(),
             final(self).closing == old(self).closing,
             final(self).next_close == old(self).next_close,
+            if old(self).spec_gpu_gen(gpu) != lift_gen {
+                final(self).spec_active_dom() == old(self).spec_active_dom()
+                    && final(self).outputs.view() == old(self).outputs.view().push(
+                        ReclaimOutput::LiftChecked { should_grow: false },
+                    )
+            } else {
+                final(self).spec_active_dom() == old(self).spec_active_dom().remove(gpu)
+                    && final(self).outputs.view() == old(self).outputs.view().push(
+                        ReclaimOutput::LiftChecked {
+                            should_grow: final(self).spec_active_count() == 0
+                                && final(self).spec_pending_count() == 0,
+                        },
+                    )
+            },
     {
         if self.current_gen(gpu) != lift_gen {
             self.emit(ReclaimOutput::LiftChecked { should_grow: false });
@@ -1161,9 +1470,20 @@ impl ReclaimControl {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).attached_hosts.map_view() == old(self).attached_hosts.map_view(),
             final(self).attached_hosts.keys_spec() == old(self).attached_hosts.keys_spec(),
             final(self).closing == old(self).closing,
             final(self).next_close == old(self).next_close,
+            final(self).outputs.view().len() == old(self).outputs.view().len() + 1,
+            match final(self).outputs.view().last() {
+                ReclaimOutput::WaiterRegistered(Some(id)) => {
+                    final(self).spec_waiters_dom() == old(self).spec_waiters_dom().insert(id)
+                }
+                ReclaimOutput::WaiterRegistered(None) => {
+                    final(self).spec_waiters_dom() == old(self).spec_waiters_dom()
+                }
+                _ => false,
+            },
     {
         let cancelled = match active_group {
             Some(gid) => self.is_group_cancelled(gid),
@@ -1192,9 +1512,12 @@ impl ReclaimControl {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).spec_waiters_dom() == old(self).spec_waiters_dom().remove(waiter_id),
+            final(self).attached_hosts.map_view() == old(self).attached_hosts.map_view(),
             final(self).attached_hosts.keys_spec() == old(self).attached_hosts.keys_spec(),
             final(self).closing == old(self).closing,
             final(self).next_close == old(self).next_close,
+            final(self).outputs.view() == old(self).outputs.view().push(ReclaimOutput::Ok),
     {
         let _ = self.cancel_waiters.remove(&waiter_id);
         self.emit(ReclaimOutput::Ok);
@@ -1205,8 +1528,10 @@ impl ReclaimControl {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).spec_attached_map() == old(self).spec_attached_map().insert(entry.class, entry),
             final(self).closing == old(self).closing,
             final(self).next_close == old(self).next_close,
+            final(self).outputs.view() == old(self).outputs.view().push(ReclaimOutput::Ok),
     {
         let class = entry.class;
         let _ = self.attached_hosts.insert(class, entry);
@@ -1226,6 +1551,11 @@ impl ReclaimControl {
             final(self).attached_hosts.keys_spec().len() == 0,
             final(self).closing.is_none(),
             final(self).next_close == old(self).next_close,
+            final(self).outputs.view().len() == old(self).outputs.view().len() + 1,
+            match final(self).outputs.view().last() {
+                ReclaimOutput::AttachedHostsTaken(v) => v@.len() == old(self).spec_attached_count(),
+                _ => false,
+            },
     {
         let taken = self.attached_hosts();
         self.attached_hosts.clear();
@@ -1238,7 +1568,24 @@ impl ReclaimControl {
             old(self).inv(),
         ensures
             final(self).inv(),
-            final(self).next_close >= old(self).next_close,
+            final(self).attached_hosts.map_view() == old(self).attached_hosts.map_view(),
+            final(self).attached_hosts.keys_spec() == old(self).attached_hosts.keys_spec(),
+            if old(self).spec_attached_count() == 0
+                || old(self).closing.is_some()
+                || old(self).next_close == u64::MAX
+            {
+                final(self).closing == old(self).closing
+                    && final(self).next_close == old(self).next_close
+                    && final(self).outputs.view() == old(self).outputs.view().push(
+                        ReclaimOutput::CloseBegun(None),
+                    )
+            } else {
+                final(self).closing == Some(old(self).next_close)
+                    && final(self).next_close == old(self).next_close + 1
+                    && final(self).outputs.view() == old(self).outputs.view().push(
+                        ReclaimOutput::CloseBegun(Some(old(self).next_close)),
+                    )
+            },
     {
         if self.attached_hosts.is_empty() || self.closing.is_some() || self.next_close == u64::MAX {
             self.emit(ReclaimOutput::CloseBegun(None));
@@ -1255,7 +1602,15 @@ impl ReclaimControl {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).attached_hosts.map_view() == old(self).attached_hosts.map_view(),
+            final(self).attached_hosts.keys_spec() == old(self).attached_hosts.keys_spec(),
+            final(self).closing == if old(self).closing == Some(number) {
+                None
+            } else {
+                old(self).closing
+            },
             final(self).next_close == old(self).next_close,
+            final(self).outputs.view() == old(self).outputs.view().push(ReclaimOutput::Ok),
     {
         if let Some(cur) = self.closing {
             if cur == number {
@@ -1270,8 +1625,19 @@ impl ReclaimControl {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).attached_hosts.map_view() == old(self).attached_hosts.map_view(),
+            final(self).attached_hosts.keys_spec() == old(self).attached_hosts.keys_spec(),
             final(self).closing.is_none(),
             final(self).next_close == old(self).next_close,
+            final(self).outputs.view().len() == old(self).outputs.view().len() + 1,
+            match final(self).outputs.view().last() {
+                ReclaimOutput::HostsReopened(classes) => {
+                    &&& (old(self).closing.is_none() ==> classes@.len() == 0)
+                    &&& (old(self).closing.is_some()
+                        ==> classes@.len() == old(self).spec_attached_count())
+                }
+                _ => false,
+            },
     {
         if self.closing.is_none() {
             self.emit(ReclaimOutput::HostsReopened(Vec::new()));
@@ -1286,8 +1652,12 @@ impl ReclaimControl {
                 self.inv(),
                 self.closing.is_none(),
                 self.next_close == old(self).next_close,
+                self.attached_hosts.map_view() == old(self).attached_hosts.map_view(),
+                self.attached_hosts.keys_spec() == old(self).attached_hosts.keys_spec(),
+                self.outputs.view() == old(self).outputs.view(),
                 len == self.attached_hosts.keys_spec().len(),
                 0 <= i <= len,
+                classes@.len() == i,
             decreases len - i,
         {
             classes.push(*self.attached_hosts.key_at(i));
@@ -1333,15 +1703,273 @@ impl Machine for ReclaimControl {
     open spec fn spec_step(pre: Self, post: Self, input: Self::Input) -> bool {
         &&& post.inv()
         &&& post.spec_next_close() >= pre.spec_next_close()
+        &&& post.spec_outputs().len() == pre.spec_outputs().len() + 1
         &&& match input {
+            ReclaimInput::EnqueueReclaim { gpu, bytes } => {
+                &&& post.spec_gpu_gen(gpu) == pre.spec_gpu_gen(gpu).wrapping_add(1)
+                &&& post.spec_active_dom() == pre.spec_active_dom().insert(gpu)
+                &&& post.spec_pending_map() == pre.spec_pending_map().insert(gpu, bytes)
+                &&& post.spec_dispatched_dom() == pre.spec_dispatched_dom().insert(gpu)
+                &&& post.spec_attached_map() == pre.spec_attached_map()
+                &&& post.spec_closing() == pre.spec_closing()
+                &&& post.spec_next_close() == pre.spec_next_close()
+                &&& post.spec_outputs() == pre.spec_outputs().push(ReclaimOutput::Enqueued {
+                    dispatch_worker: !pre.spec_dispatched_dom().contains(gpu),
+                })
+            }
+            ReclaimInput::EnterDirectReclaim { gpu } => {
+                &&& post.spec_active_dom() == pre.spec_active_dom().insert(gpu)
+                &&& post.spec_pending_map() == pre.spec_pending_map()
+                &&& post.spec_dispatched_dom() == pre.spec_dispatched_dom()
+                &&& post.spec_attached_map() == pre.spec_attached_map()
+                &&& post.spec_closing() == pre.spec_closing()
+                &&& post.spec_next_close() == pre.spec_next_close()
+                &&& post.spec_outputs() == pre.spec_outputs().push(ReclaimOutput::DirectEntered {
+                    start_lift_epoch: pre.spec_lift_epoch(gpu),
+                })
+            }
+            ReclaimInput::TakeQueued { gpu } => {
+                &&& post.spec_active_dom() == pre.spec_active_dom()
+                &&& post.spec_pending_map() == pre.spec_pending_map().remove(gpu)
+                &&& post.spec_dispatched_dom() == pre.spec_dispatched_dom().remove(gpu)
+                &&& post.spec_attached_map() == pre.spec_attached_map()
+                &&& post.spec_closing() == pre.spec_closing()
+                &&& post.spec_next_close() == pre.spec_next_close()
+                &&& post.spec_outputs() == pre.spec_outputs().push(ReclaimOutput::QueuedTaken(
+                    if pre.spec_pending_map().dom().contains(gpu)
+                        && pre.spec_active_dom().contains(gpu)
+                    {
+                        Some((pre.spec_pending_map()[gpu], pre.spec_lift_epoch(gpu)))
+                    } else {
+                        None
+                    },
+                ))
+            }
+            ReclaimInput::ClearPending { gpu } => {
+                &&& post.spec_gpu_gen(gpu) == pre.spec_gpu_gen(gpu).wrapping_add(1)
+                &&& post.spec_lift_epoch(gpu) == pre.spec_lift_epoch(gpu).wrapping_add(1)
+                &&& post.spec_pending_map() == pre.spec_pending_map().remove(gpu)
+                &&& post.spec_active_dom() == pre.spec_active_dom().remove(gpu)
+                &&& post.spec_dispatched_dom() == pre.spec_dispatched_dom().remove(gpu)
+                &&& post.spec_attached_map() == pre.spec_attached_map()
+                &&& post.spec_closing() == pre.spec_closing()
+                &&& post.spec_next_close() == pre.spec_next_close()
+                &&& match post.spec_outputs().last() {
+                    ReclaimOutput::PendingCleared {
+                        lift_gen,
+                        all_clear,
+                        ..
+                    } => lift_gen == post.spec_gpu_gen(gpu)
+                        && all_clear == (post.spec_active_count() == 0),
+                    _ => false,
+                }
+            }
             ReclaimInput::ClearAllPending => {
-                post.spec_active_count() == 0 && post.spec_pending_count() == 0
+                &&& post.spec_active_count() == 0
+                &&& post.spec_pending_count() == 0
+                &&& post.spec_dispatched_dom().is_empty()
+                &&& post.spec_attached_map() == pre.spec_attached_map()
+                &&& post.spec_closing() == pre.spec_closing()
+                &&& post.spec_next_close() == pre.spec_next_close()
+                &&& match post.spec_outputs().last() {
+                    ReclaimOutput::AllPendingCleared { .. } => true,
+                    _ => false,
+                }
+            }
+            ReclaimInput::ClaimOrCoalesceGroup {
+                gpu,
+                bytes,
+                start_lift_epoch,
+                regions,
+                ..
+            } => {
+                &&& post.spec_attached_map() == pre.spec_attached_map()
+                &&& post.spec_closing() == pre.spec_closing()
+                &&& post.spec_next_close() == pre.spec_next_close()
+                &&& match post.spec_outputs().last() {
+                    ReclaimOutput::GroupClaimed(claim) => {
+                        &&& ((!pre.spec_active_dom().contains(gpu)
+                            || pre.spec_lift_epoch(gpu) != start_lift_epoch)
+                            ==> (claim == GroupClaim::Cancelled
+                                && post.spec_groups_dom() == pre.spec_groups_dom()))
+                        &&& match claim {
+                            GroupClaim::Owner { gid, demand_bytes } => {
+                                &&& !pre.spec_groups_dom().contains(gid)
+                                &&& post.spec_groups_dom() == pre.spec_groups_dom().insert(gid)
+                                &&& demand_bytes >= bytes
+                                &&& post.spec_group_peers().dom().contains((gid, gpu))
+                                &&& post.spec_group_peers()[(gid, gpu)] == start_lift_epoch
+                                &&& forall|i: int|
+                                    0 <= i < regions@.len() ==> {
+                                        let r = #[trigger] regions@[i];
+                                        post.spec_in_flight_regions().dom().contains(r)
+                                            && post.spec_in_flight_regions()[r] == gid
+                                    }
+                            }
+                            GroupClaim::Coalesced => {
+                                &&& post.spec_groups_dom() == pre.spec_groups_dom()
+                                &&& exists|gid: u64|
+                                    pre.spec_groups_dom().contains(gid)
+                                        && post.spec_group_peers().dom().contains((gid, gpu))
+                                        && post.spec_group_peers()[(gid, gpu)] == start_lift_epoch
+                            }
+                            GroupClaim::Cancelled => {
+                                post.spec_groups_dom() == pre.spec_groups_dom()
+                            }
+                        }
+                    }
+                    _ => false,
+                }
+            }
+            ReclaimInput::FinishGroup { gid } => {
+                &&& post.spec_groups_dom() == pre.spec_groups_dom().remove(gid)
+                &&& forall|r: u8|
+                    post.spec_in_flight_regions().dom().contains(r)
+                        ==> post.spec_in_flight_regions()[r] != gid
+                &&& forall|p: (u64, [u8; 16])|
+                    post.spec_group_peers().dom().contains(p) ==> p.0 != gid
+                &&& post.spec_attached_map() == pre.spec_attached_map()
+                &&& post.spec_closing() == pre.spec_closing()
+                &&& post.spec_next_close() == pre.spec_next_close()
+                &&& match post.spec_outputs().last() {
+                    ReclaimOutput::GroupFinished { interrupted, .. } => {
+                        !pre.spec_groups_dom().contains(gid) ==> interrupted
+                    }
+                    _ => false,
+                }
+            }
+            ReclaimInput::ClearForeignGpu {
+                gpu,
+                start_lift_epoch,
+            } => {
+                &&& post.spec_active_dom() == if pre.spec_lift_epoch(gpu) == start_lift_epoch
+                    && !pre.spec_pending_map().dom().contains(gpu)
+                {
+                    pre.spec_active_dom().remove(gpu)
+                } else {
+                    pre.spec_active_dom()
+                }
+                &&& post.spec_pending_map() == pre.spec_pending_map()
+                &&& post.spec_attached_map() == pre.spec_attached_map()
+                &&& post.spec_closing() == pre.spec_closing()
+                &&& post.spec_next_close() == pre.spec_next_close()
+                &&& post.spec_outputs() == pre.spec_outputs().push(ReclaimOutput::Ok)
+            }
+            ReclaimInput::CreditFreed { freed_bytes, .. } => {
+                &&& post.spec_active_dom() == pre.spec_active_dom()
+                &&& forall|g: [u8; 16]|
+                    post.spec_pending_map().dom().contains(g) ==> (
+                        pre.spec_pending_map().dom().contains(g)
+                            && post.spec_pending_map()[g] <= pre.spec_pending_map()[g]
+                    )
+                &&& (freed_bytes == 0 ==> (post.spec_pending_map() == pre.spec_pending_map()
+                    && post.spec_dispatched_dom() == pre.spec_dispatched_dom()))
+                &&& post.spec_attached_map() == pre.spec_attached_map()
+                &&& post.spec_closing() == pre.spec_closing()
+                &&& post.spec_next_close() == pre.spec_next_close()
+                &&& match post.spec_outputs().last() {
+                    ReclaimOutput::FreedCredited(_) => true,
+                    _ => false,
+                }
+            }
+            ReclaimInput::ConfirmLift { gpu, lift_gen } => {
+                &&& post.spec_pending_map() == pre.spec_pending_map()
+                &&& post.spec_attached_map() == pre.spec_attached_map()
+                &&& post.spec_closing() == pre.spec_closing()
+                &&& post.spec_next_close() == pre.spec_next_close()
+                &&& if pre.spec_gpu_gen(gpu) != lift_gen {
+                    post.spec_active_dom() == pre.spec_active_dom()
+                        && post.spec_outputs() == pre.spec_outputs().push(
+                            ReclaimOutput::LiftChecked { should_grow: false },
+                        )
+                } else {
+                    post.spec_active_dom() == pre.spec_active_dom().remove(gpu)
+                        && post.spec_outputs() == pre.spec_outputs().push(
+                            ReclaimOutput::LiftChecked {
+                                should_grow: post.spec_active_count() == 0
+                                    && post.spec_pending_count() == 0,
+                            },
+                        )
+                }
+            }
+            ReclaimInput::RegisterCancelWaiter { .. } => {
+                &&& post.spec_attached_map() == pre.spec_attached_map()
+                &&& post.spec_closing() == pre.spec_closing()
+                &&& post.spec_next_close() == pre.spec_next_close()
+                &&& match post.spec_outputs().last() {
+                    ReclaimOutput::WaiterRegistered(Some(id)) => {
+                        post.spec_waiters_dom() == pre.spec_waiters_dom().insert(id)
+                    }
+                    ReclaimOutput::WaiterRegistered(None) => {
+                        post.spec_waiters_dom() == pre.spec_waiters_dom()
+                    }
+                    _ => false,
+                }
+            }
+            ReclaimInput::UnregisterCancelWaiter { waiter_id } => {
+                &&& post.spec_waiters_dom() == pre.spec_waiters_dom().remove(waiter_id)
+                &&& post.spec_attached_map() == pre.spec_attached_map()
+                &&& post.spec_closing() == pre.spec_closing()
+                &&& post.spec_next_close() == pre.spec_next_close()
+                &&& post.spec_outputs() == pre.spec_outputs().push(ReclaimOutput::Ok)
+            }
+            ReclaimInput::UpsertAttachedHost(entry) => {
+                &&& post.spec_attached_map() == pre.spec_attached_map().insert(entry.class, entry)
+                &&& post.spec_closing() == pre.spec_closing()
+                &&& post.spec_next_close() == pre.spec_next_close()
+                &&& post.spec_outputs() == pre.spec_outputs().push(ReclaimOutput::Ok)
             }
             ReclaimInput::TakeAttachedHosts => {
-                post.spec_attached_count() == 0 && post.spec_closing().is_none()
+                &&& post.spec_attached_count() == 0
+                &&& post.spec_closing().is_none()
+                &&& post.spec_next_close() == pre.spec_next_close()
+                &&& match post.spec_outputs().last() {
+                    ReclaimOutput::AttachedHostsTaken(v) => v@.len() == pre.spec_attached_count(),
+                    _ => false,
+                }
             }
-            ReclaimInput::ReopenHosts => post.spec_closing().is_none(),
-            _ => true,
+            ReclaimInput::BeginClose => {
+                &&& post.spec_attached_map() == pre.spec_attached_map()
+                &&& if pre.spec_attached_count() == 0
+                    || pre.spec_closing().is_some()
+                    || pre.spec_next_close() == u64::MAX
+                {
+                    post.spec_closing() == pre.spec_closing()
+                        && post.spec_next_close() == pre.spec_next_close()
+                        && post.spec_outputs() == pre.spec_outputs().push(
+                            ReclaimOutput::CloseBegun(None),
+                        )
+                } else {
+                    post.spec_closing() == Some(pre.spec_next_close())
+                        && post.spec_next_close() == pre.spec_next_close() + 1
+                        && post.spec_outputs() == pre.spec_outputs().push(
+                            ReclaimOutput::CloseBegun(Some(pre.spec_next_close())),
+                        )
+                }
+            }
+            ReclaimInput::EndClose { number } => {
+                &&& post.spec_attached_map() == pre.spec_attached_map()
+                &&& post.spec_closing() == if pre.spec_closing() == Some(number) {
+                    None
+                } else {
+                    pre.spec_closing()
+                }
+                &&& post.spec_next_close() == pre.spec_next_close()
+                &&& post.spec_outputs() == pre.spec_outputs().push(ReclaimOutput::Ok)
+            }
+            ReclaimInput::ReopenHosts => {
+                &&& post.spec_attached_map() == pre.spec_attached_map()
+                &&& post.spec_closing().is_none()
+                &&& post.spec_next_close() == pre.spec_next_close()
+                &&& match post.spec_outputs().last() {
+                    ReclaimOutput::HostsReopened(classes) => {
+                        &&& (pre.spec_closing().is_none() ==> classes@.len() == 0)
+                        &&& (pre.spec_closing().is_some()
+                            ==> classes@.len() == pre.spec_attached_count())
+                    }
+                    _ => false,
+                }
+            }
         }
     }
 

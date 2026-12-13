@@ -1097,6 +1097,9 @@ impl BufferPool {
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@ == old(self).topology.regions@,
             final(self).workload.groups == old(self).workload.groups,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).paging.placing == old(self).paging.placing,
+            final(self).workload.copies == old(self).workload.copies,
     {
         let _ = self.topology.classes.remove(&client);
     }
@@ -1183,6 +1186,7 @@ impl BufferPool {
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
             final(self).workload.copies == old(self).workload.copies,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).handoffs.imports == old(self).handoffs.imports,
             final(self).topology.trial == old(self).topology.trial,
             final(self).topology.sessions.map_view() =~= old(self).topology.sessions.map_view().remove(client),
