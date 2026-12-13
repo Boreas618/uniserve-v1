@@ -145,6 +145,7 @@ pub(in crate::server::sessions) enum Notice {
     FollowRemoteBatch {
         deployment: String,
         task: PoolTask,
+        ranks: Vec<storage::protocol::LentRank>,
         pages: Vec<(u8, u32, Vec<NamedPage>)>,
     },
     /// Receiver-side helper observed `Event::FollowEnded` or connection drop from the lender host.
