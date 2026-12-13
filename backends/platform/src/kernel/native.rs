@@ -13,11 +13,11 @@
 //! (`Kernel::Native { library, entry }`): this module only opens the object
 //! and resolves the symbol with the type the caller declares.
 //!
-//! The library's handle is held while anything holds it and closed (`dlclose`)
-//! when the last owner drops it so hot-updated generation libraries release
-//! their mappings and resources; the order a generation's release follows
-//! (destroy or rebind the graphs that call it first) is the owner's rule, not
-//! this module's.
+//! The library's handle is held while anything holds it and closed when the
+//! last owner drops it; the order a generation's release follows (destroy or
+//! rebind the graphs that call it first) is the owner's rule, not this
+//! module's. The library's mapping stays resident until the process exits
+//! ([`NativeLibrary::open`]).
 //!
 //! An object's bytes can be asked the soname it states
 //! ([`NativeLibrary::soname`]): a reader of the ELF dynamic table that runs no
@@ -39,18 +39,29 @@ use crate::{Error, Result};
 /// symbols stay out of the process's global namespace: two kernel packages
 /// may export the same entry point without seeing each other's.
 ///
-/// Dropping the last owner calls `dlclose` without `RTLD_NODELETE`, allowing
-/// unloaded hot-updated generation libraries to unmap their code and release
-/// resources. Callers must ensure no live graph, stream, or callback still
-/// references symbols from the library before dropping its last owner.
+/// It is never unmapped (`RTLD_NODELETE`) until the process exits:
+/// - A CUDA shared object compiled with `nvcc --shared -lcudart` registers its
+///   embedded `.nv_fatbin` via `__cudaRegisterFatBinary` -> `cuLibraryLoadData`
+///   with `CU_LIBRARY_BINARY_IS_PRESERVED = 1`, so `libcuda.so.1` stores raw
+///   pointers into the object's `.nv_fatbin` mapping inside its process-wide
+///   `CUlibrary` list for every GPU. `libcudart`'s `__cudaUnregisterFatBinary`
+///   only clears its own tables without calling `cuLibraryUnload`; if `dlclose`
+///   unmaps the object, a later `cuDevicePrimaryCtxRetain` on a new GPU (e.g.
+///   when a subsequent epoch expands across more devices in the same engine
+///   process) walks that list and hands the dangling pointer to CUPTI, causing
+///   `SIGSEGV (SEGV_ACCERR)`.
+/// - Likewise, libraries such as `libcublasLt` or `libcudnn` link a static CUDA
+///   runtime that registers context-destruction callbacks with the driver; if
+///   unmapped before `cuDevicePrimaryCtxReset`, process shutdown jumps into
+///   unmapped memory.
 pub struct NativeLibrary {
     library: Library,
     path: PathBuf,
 }
 
-// SAFETY: the code of a loaded shared object is executable from any thread;
-// `dlclose` runs on the last owner's drop, and a call into the library is an
-// `unsafe` call whose thread-safety rules are the package's.
+// SAFETY: the code of a loaded shared object is executable from any thread and
+// stays mapped until the process exits (`RTLD_NODELETE`); a call into the
+// library is an `unsafe` call whose thread-safety rules are the package's.
 unsafe impl Send for NativeLibrary {}
 // SAFETY: as for `Send`; a shared reference is only used to resolve an entry
 // point, which does not mutate the library.
@@ -58,15 +69,16 @@ unsafe impl Sync for NativeLibrary {}
 
 impl NativeLibrary {
     /// Opens the shared object at `path`, resolving its symbols as they are first called
-    /// (`RTLD_LAZY`) and keeping them local to this process (`RTLD_LOCAL`): dropping the last
-    /// owner closes the handle with `dlclose` so the object can be unloaded.
+    /// (`RTLD_LAZY`), keeping them local to this process (`RTLD_LOCAL`), and keeping the
+    /// mapping resident until the process exits (`RTLD_NODELETE`) so driver-retained
+    /// fatbin pointers and context callbacks never dangle after the last owner drops.
     ///
     /// # Errors
     ///
     /// [`Error::NativeLoad`] when the file cannot be opened.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let flags = unix::RTLD_LAZY | unix::RTLD_LOCAL;
+        let flags = unix::RTLD_LAZY | unix::RTLD_LOCAL | libc::RTLD_NODELETE;
         // SAFETY: `dlopen` runs only the library's own initializers.
         let library = unsafe { unix::Library::open(Some(path), flags) }.map_err(|source| {
             Error::NativeLoad {
@@ -185,12 +197,13 @@ mod tests {
         assert_eq!(NativeLibrary::soname(b"not an object"), None);
     }
 
-    /// Dropping the last owner of a `NativeLibrary` unloads it via `dlclose`
-    /// (without `RTLD_NODELETE`), releasing its virtual memory mappings.
+    /// Dropping the last owner of a `NativeLibrary` closes the handle while
+    /// keeping the object mapped (`RTLD_NODELETE`), so driver-retained fatbin
+    /// pointers and context callbacks outliving the owner never dangle.
     /// `libutil.so.1` is a small system library without `DF_1_NODELETE` that
     /// nothing else in the test process maps.
     #[test]
-    fn a_dropped_library_is_unmapped() {
+    fn a_dropped_library_stays_mapped() {
         let mapped = || {
             std::fs::read_to_string("/proc/self/maps")
                 .unwrap()
@@ -204,8 +217,8 @@ mod tests {
         drop(library);
 
         assert!(
-            !mapped(),
-            "libutil.so.1 stayed mapped after its library dropped"
+            mapped(),
+            "libutil.so.1 was unmapped when its library dropped"
         );
     }
 

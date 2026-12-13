@@ -8,6 +8,7 @@
 //! `FormatJob`, `Notify`, `/metrics`, `/admin/query`) free of per-RPC OS thread creation while
 //! isolating observability scrapes and query statements from token streaming.
 
+use platform::Background;
 use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 
@@ -100,16 +101,18 @@ pub(crate) trait Job: Send + 'static {
     /// Execution lane on which this job runs.
     fn lane(&self) -> Lane;
 
-    /// Runs off the control thread and returns the typed outcome.
-    fn run(self) -> Self::Output;
+    /// Runs off the control thread, on a lane thread whose capability of background work is
+    /// `background`, and returns the typed outcome. No lane serves an online step.
+    fn run(self, background: &Background) -> Self::Output;
 
-    /// Applies the job's outcome on the control thread.
-    fn finish(output: Self::Output, proc: &mut EpochLoop);
+    /// Applies the job's outcome on the control thread, whose capability of background work is
+    /// `background`.
+    fn finish(output: Self::Output, proc: &mut EpochLoop, background: &Background);
 }
 
 /// Type-erased completion applied on the control thread (`EpochLoop::serve`).
 pub(crate) trait Finished: Send {
-    fn apply(self: Box<Self>, proc: &mut EpochLoop);
+    fn apply(self: Box<Self>, proc: &mut EpochLoop, background: &Background);
 
     /// The type of the job or callback the completion comes from, which names the function that
     /// dispatched it: the kind the control thread's account states the completion under
@@ -123,8 +126,8 @@ pub(crate) type Done = Box<dyn Finished>;
 struct FinishedJob<J: Job>(J::Output);
 
 impl<J: Job> Finished for FinishedJob<J> {
-    fn apply(self: Box<Self>, proc: &mut EpochLoop) {
-        J::finish(self.0, proc);
+    fn apply(self: Box<Self>, proc: &mut EpochLoop, background: &Background) {
+        J::finish(self.0, proc, background);
     }
 
     fn kind(&self) -> &'static str {
@@ -134,9 +137,9 @@ impl<J: Job> Finished for FinishedJob<J> {
 
 struct Callback<F>(F);
 
-impl<F: FnOnce(&mut EpochLoop) + Send + 'static> Finished for Callback<F> {
-    fn apply(self: Box<Self>, proc: &mut EpochLoop) {
-        (self.0)(proc);
+impl<F: FnOnce(&mut EpochLoop, &Background) + Send + 'static> Finished for Callback<F> {
+    fn apply(self: Box<Self>, proc: &mut EpochLoop, background: &Background) {
+        (self.0)(proc, background);
     }
 
     fn kind(&self) -> &'static str {
@@ -146,7 +149,7 @@ impl<F: FnOnce(&mut EpochLoop) + Send + 'static> Finished for Callback<F> {
 
 /// Type-erased queued job sent to a persistent worker lane.
 trait Queued: Send {
-    fn execute(self: Box<Self>) -> Option<Done>;
+    fn execute(self: Box<Self>, background: &Background) -> Option<Done>;
 }
 
 type Task = Box<dyn Queued>;
@@ -154,8 +157,8 @@ type Task = Box<dyn Queued>;
 struct QueuedJob<J: Job>(J);
 
 impl<J: Job> Queued for QueuedJob<J> {
-    fn execute(self: Box<Self>) -> Option<Done> {
-        let output = self.0.run();
+    fn execute(self: Box<Self>, background: &Background) -> Option<Done> {
+        let output = self.0.run(background);
         J::NOTIFY.then(|| Box::new(FinishedJob::<J>(output)) as Done)
     }
 }
@@ -169,9 +172,12 @@ pub(crate) struct ControlHandle {
 }
 
 impl ControlHandle {
-    /// Enqueues `apply` to run on the control thread. Returns `false` if the control thread has
-    /// already exited.
-    pub(crate) fn post(&self, apply: impl FnOnce(&mut EpochLoop) + Send + 'static) -> bool {
+    /// Enqueues `apply` to run on the control thread, with the control thread's capability.
+    /// Returns `false` if the control thread has already exited.
+    pub(crate) fn post(
+        &self,
+        apply: impl FnOnce(&mut EpochLoop, &Background) + Send + 'static,
+    ) -> bool {
         self.tx.send(Box::new(Callback(apply))).is_ok()
     }
 }
@@ -340,21 +346,24 @@ impl JobQueue {
     ) -> std::result::Result<std::thread::JoinHandle<()>, (proto::process::FaultKind, String)> {
         let done = self.completed.0.clone();
         let context = self.context.clone();
-        std::thread::Builder::new()
-            .name(name.to_owned())
-            .spawn(move || {
+        let admission = context.admission();
+        platform::background::spawn(
+            std::thread::Builder::new().name(name.to_owned()),
+            admission,
+            move |background| {
                 let _slot_ctx = context.enter();
-                let output = job.run();
+                let output = job.run(background);
                 if J::NOTIFY {
                     let _ = done.send(Box::new(FinishedJob::<J>(output)));
                 }
-            })
-            .map_err(|error| {
-                (
-                    proto::process::FaultKind::Work,
-                    format!("a job beside the batches could not start: {error}"),
-                )
-            })
+            },
+        )
+        .map_err(|error| {
+            (
+                proto::process::FaultKind::Work,
+                format!("a job beside the batches could not start: {error}"),
+            )
+        })
     }
 }
 
@@ -377,18 +386,23 @@ fn spawn_pool(
         } else {
             format!("{name}-{idx}")
         };
-        let handle = std::thread::Builder::new()
-            .name(thread_name)
-            .spawn(move || {
+        // A lane thread holds a capability of background work, admitted as its epoch's background
+        // threads are, and lends it to each job it runs.
+        let admission = context.admission();
+        let handle = platform::background::spawn(
+            std::thread::Builder::new().name(thread_name),
+            admission,
+            move |background| {
                 let _slot_ctx = context.enter();
                 for job in rx {
-                    if let Some(finished) = job.execute()
+                    if let Some(finished) = job.execute(background)
                         && done.send(finished).is_err()
                     {
                         return;
                     }
                 }
-            })?;
+            },
+        )?;
         handles.push(handle);
     }
     Ok((tx, handles))
@@ -405,7 +419,9 @@ pub(crate) struct OperatedJob<F> {
 
 impl<F> OperatedJob<F>
 where
-    F: FnOnce() -> Result<Option<proto::request::wire::operated::Reports>> + Send + 'static,
+    F: FnOnce(&Background) -> Result<Option<proto::request::wire::operated::Reports>>
+        + Send
+        + 'static,
 {
     pub(crate) fn new(lane: Lane, front: usize, id: u64, work: F) -> Self {
         Self {
@@ -419,7 +435,9 @@ where
 
 impl<F> Job for OperatedJob<F>
 where
-    F: FnOnce() -> Result<Option<proto::request::wire::operated::Reports>> + Send + 'static,
+    F: FnOnce(&Background) -> Result<Option<proto::request::wire::operated::Reports>>
+        + Send
+        + 'static,
 {
     type Output = (
         usize,
@@ -431,11 +449,11 @@ where
         self.lane
     }
 
-    fn run(self) -> Self::Output {
-        (self.front, self.id, (self.work)())
+    fn run(self, background: &Background) -> Self::Output {
+        (self.front, self.id, (self.work)(background))
     }
 
-    fn finish((front, id, result): Self::Output, proc: &mut EpochLoop) {
+    fn finish((front, id, result): Self::Output, proc: &mut EpochLoop, _: &Background) {
         proc.operated(front, id, result);
     }
 }
@@ -451,8 +469,8 @@ pub(crate) struct FnJob<W, F, O> {
 
 impl<W, F, O> FnJob<W, F, O>
 where
-    W: FnOnce() -> O + Send + 'static,
-    F: FnOnce(O, &mut EpochLoop) + Send + 'static,
+    W: FnOnce(&Background) -> O + Send + 'static,
+    F: FnOnce(O, &mut EpochLoop, &Background) + Send + 'static,
     O: Send + 'static,
 {
     pub(crate) fn new(lane: Lane, work: W, finish: F) -> Self {
@@ -467,8 +485,8 @@ where
 
 impl<W, F, O> Job for FnJob<W, F, O>
 where
-    W: FnOnce() -> O + Send + 'static,
-    F: FnOnce(O, &mut EpochLoop) + Send + 'static,
+    W: FnOnce(&Background) -> O + Send + 'static,
+    F: FnOnce(O, &mut EpochLoop, &Background) + Send + 'static,
     O: Send + 'static,
 {
     type Output = (O, F);
@@ -477,12 +495,12 @@ where
         self.lane
     }
 
-    fn run(self) -> Self::Output {
-        ((self.work)(), self.finish)
+    fn run(self, background: &Background) -> Self::Output {
+        ((self.work)(background), self.finish)
     }
 
-    fn finish((output, finish): Self::Output, proc: &mut EpochLoop) {
-        finish(output, proc);
+    fn finish((output, finish): Self::Output, proc: &mut EpochLoop, background: &Background) {
+        finish(output, proc, background);
     }
 }
 
@@ -493,7 +511,7 @@ pub(crate) struct SilentJob<F> {
     work: F,
 }
 
-impl<F: FnOnce() + Send + 'static> SilentJob<F> {
+impl<F: FnOnce(&Background) + Send + 'static> SilentJob<F> {
     pub(crate) fn serial(work: F) -> Self {
         Self::on(Lane::Serial, work)
     }
@@ -503,7 +521,7 @@ impl<F: FnOnce() + Send + 'static> SilentJob<F> {
     }
 }
 
-impl<F: FnOnce() + Send + 'static> Job for SilentJob<F> {
+impl<F: FnOnce(&Background) + Send + 'static> Job for SilentJob<F> {
     type Output = ();
     const NOTIFY: bool = false;
 
@@ -511,11 +529,11 @@ impl<F: FnOnce() + Send + 'static> Job for SilentJob<F> {
         self.lane
     }
 
-    fn run(self) {
-        (self.work)();
+    fn run(self, background: &Background) {
+        (self.work)(background);
     }
 
-    fn finish((): (), _proc: &mut EpochLoop) {}
+    fn finish((): (), _proc: &mut EpochLoop, _: &Background) {}
 }
 
 #[cfg(test)]
@@ -538,12 +556,12 @@ mod tests {
             self.lane
         }
 
-        fn run(self) -> usize {
+        fn run(self, _background: &Background) -> usize {
             self.log.lock().unwrap().push(self.value);
             self.value
         }
 
-        fn finish(_output: usize, _proc: &mut EpochLoop) {}
+        fn finish(_output: usize, _proc: &mut EpochLoop, _: &Background) {}
     }
 
     #[test]
@@ -555,7 +573,7 @@ mod tests {
         // Silent job runs first on the serial lane without emitting a completion.
         let silent_log = Arc::clone(&log);
         queue
-            .submit(SilentJob::serial(move || {
+            .submit(SilentJob::serial(move |_| {
                 silent_log.lock().unwrap().push(0);
             }))
             .expect("silent job submits");
@@ -596,7 +614,7 @@ mod tests {
             })
             .expect("detached job submits");
 
-        assert!(queue.control().post(|_proc| {}));
+        assert!(queue.control().post(|_proc, _| {}));
 
         let completions = queue.completions();
         for _ in 0..2 {
@@ -614,7 +632,7 @@ mod tests {
         let sentinel = Arc::new(());
         let carried = Arc::clone(&sentinel);
         queue
-            .submit(SilentJob::serial(move || {
+            .submit(SilentJob::serial(move |_| {
                 let _hold = carried;
             }))
             .expect("serial job submits");

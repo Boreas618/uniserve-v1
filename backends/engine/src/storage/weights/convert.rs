@@ -18,7 +18,7 @@
 use std::sync::Arc;
 
 use ops::{Arguments, Image, LaunchGrid, Operand};
-use platform::{DeviceId, Lease, Stream};
+use platform::{Background, DeviceId, Lease, Stream};
 use tensor::DType;
 
 use crate::error::{Error, Result};
@@ -47,6 +47,7 @@ impl Converter {
     /// When the package holds no gather of runs, a compile job fails, or the device does not
     /// load the module.
     pub(crate) fn new(
+        background: &Background,
         compiler: &crate::modules::kernels::Compiler,
         sources: &ops::compute::Sources,
         device: DeviceId,
@@ -69,7 +70,7 @@ impl Converter {
             .map(|(_, function)| vec![("function".to_owned(), (*function).into())])
             .collect();
         let images = compiler
-            .images(device, &source, &variants)
+            .images(background, device, &source, &variants)
             .map_err(|error| Error::Invalid(format!("compiling the gather of runs: {error:#}")))?;
 
         Ok(Self { images })
@@ -85,6 +86,7 @@ impl Converter {
     /// uploading multiple run tables can join them into a single wait.
     pub(crate) fn upload_async(
         &self,
+        background: &Background,
         runs: &weights::Runs,
         index: &Lease,
         stream: &Stream,
@@ -95,7 +97,7 @@ impl Converter {
             #[cfg(target_endian = "little")]
             {
                 let bytes: &[u8] = bytemuck::cast_slice(&runs.index);
-                Some(platform::copy_from_host(&to, bytes, stream)?)
+                Some(platform::copy_from_host(background, &to, bytes, stream)?)
             }
             #[cfg(not(target_endian = "little"))]
             {
@@ -139,11 +141,12 @@ impl Converter {
     #[cfg(test)]
     pub(crate) fn upload(
         &self,
+        background: &Background,
         runs: &weights::Runs,
         index: &Lease,
         stream: &Stream,
     ) -> Result<DeviceRuns> {
-        let (device_runs, pending) = self.upload_async(runs, index, stream)?;
+        let (device_runs, pending) = self.upload_async(background, runs, index, stream)?;
         if let Some(event) = pending {
             event.wait()?;
         }
@@ -255,78 +258,84 @@ mod tests {
     #[test]
     #[ignore = "[hw:gpu1] requires a GPU and the compile environment"]
     fn the_device_converts_every_layout_as_the_host_does() {
-        let device = DeviceId(0);
-        let mut launch = testkit::serving::launch();
-        launch.engine_config.device.device = proto::config::DeviceKind::Cuda;
-        let source_scope = ops::SourceScope::new();
-        let _source_guard = source_scope.enter();
-        let builder_cfg = launch.engine_config.builder.clone();
-        let compiler =
-            crate::modules::kernels::start_in(&source_scope, &launch, false, move || {
-                crate::modules::kernels::environment(&builder_cfg)
-            })
-            .unwrap()
-            .expect("a start of devices makes a compiler");
-        let sources = crate::modules::sources(&launch.engine_config.builtins, None, None).unwrap();
-        let converter = Converter::new(&compiler, &sources, device).unwrap();
-        let stream = Stream::with_least_priority(device).unwrap();
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let device = DeviceId(0);
+            let mut launch = testkit::serving::launch();
+            launch.engine_config.device.device = proto::config::DeviceKind::Cuda;
+            let source_scope = ops::SourceScope::new();
+            let _source_guard = source_scope.enter();
+            let builder_cfg = launch.engine_config.builder.clone();
+            let compiler =
+                crate::modules::kernels::start_in(&source_scope, &launch, false, move || {
+                    crate::modules::kernels::environment(&builder_cfg)
+                })
+                .unwrap()
+                .expect("a start of devices makes a compiler");
+            let sources =
+                crate::modules::sources(&launch.engine_config.builtins, None, None).unwrap();
+            let converter = Converter::new(background, &compiler, &sources, device).unwrap();
+            let stream = Stream::with_least_priority(device).unwrap();
 
-        let rows = [
-            weights::Rows::Stored,
-            weights::Rows::Shuffled { gated: false },
-            weights::Rows::Shuffled { gated: true },
-        ];
-        let tiles = [
-            weights::Tiles::RowMajor,
-            weights::Tiles::BlockMajorK,
-            weights::Tiles::Swizzled,
-        ];
-        let matrices = 3;
-        // Each layout unpadded and padded to the products' tiles, as tensor-split expert stacks
-        // are held.
-        for layout in rows
-            .iter()
-            .flat_map(|rows| {
-                tiles
-                    .iter()
-                    .map(|tiles| weights::Layout::new(*rows, *tiles))
-            })
-            .flat_map(|layout| [layout, layout.padded(128, 1), layout.padded(1, 64)])
-        {
-            for &(r, c) in &[(32, 64), (160, 6), (128, 192), (96, 384), (256, 2048)] {
-                if weights::check_arrange("", &[r, c], layout).is_err() {
-                    continue;
-                }
-                for element in [1, 2, 4] {
-                    let shape = [matrices, r, c];
-                    let plain: Vec<u8> = (0..matrices * r * c * element)
-                        .map(|byte| (byte * 7 % 251) as u8)
-                        .collect();
-                    let held = weights::arrange(&plain, &shape, element, layout).unwrap();
+            let rows = [
+                weights::Rows::Stored,
+                weights::Rows::Shuffled { gated: false },
+                weights::Rows::Shuffled { gated: true },
+            ];
+            let tiles = [
+                weights::Tiles::RowMajor,
+                weights::Tiles::BlockMajorK,
+                weights::Tiles::Swizzled,
+            ];
+            let matrices = 3;
+            // Each layout unpadded and padded to the products' tiles, as tensor-split expert stacks
+            // are held.
+            for layout in rows
+                .iter()
+                .flat_map(|rows| {
+                    tiles
+                        .iter()
+                        .map(|tiles| weights::Layout::new(*rows, *tiles))
+                })
+                .flat_map(|layout| [layout, layout.padded(128, 1), layout.padded(1, 64)])
+            {
+                for &(r, c) in &[(32, 64), (160, 6), (128, 192), (96, 384), (256, 2048)] {
+                    if weights::check_arrange("", &[r, c], layout).is_err() {
+                        continue;
+                    }
+                    for element in [1, 2, 4] {
+                        let shape = [matrices, r, c];
+                        let plain: Vec<u8> = (0..matrices * r * c * element)
+                            .map(|byte| (byte * 7 % 251) as u8)
+                            .collect();
+                        let held = weights::arrange(&plain, &shape, element, layout).unwrap();
 
-                    let arranged = convert(
-                        &converter,
-                        &stream,
-                        &weights::arrange_runs(r, c, element, layout).unwrap(),
-                        &plain,
-                        matrices,
-                    );
-                    assert!(arranged == held, "{layout} {r}x{c}x{element}: arranged");
-                    let canonical = convert(
-                        &converter,
-                        &stream,
-                        &weights::canonical_runs(r, c, element, layout).unwrap(),
-                        &held,
-                        matrices,
-                    );
-                    assert!(canonical == plain, "{layout} {r}x{c}x{element}: canonical");
+                        let arranged = convert(
+                            background,
+                            &converter,
+                            &stream,
+                            &weights::arrange_runs(r, c, element, layout).unwrap(),
+                            &plain,
+                            matrices,
+                        );
+                        assert!(arranged == held, "{layout} {r}x{c}x{element}: arranged");
+                        let canonical = convert(
+                            background,
+                            &converter,
+                            &stream,
+                            &weights::canonical_runs(r, c, element, layout).unwrap(),
+                            &held,
+                            matrices,
+                        );
+                        assert!(canonical == plain, "{layout} {r}x{c}x{element}: canonical");
+                    }
                 }
             }
-        }
+        });
     }
 
     /// `input`, `matrices` input matrices of `runs`, converted on the device.
     fn convert(
+        background: &Background,
         converter: &Converter,
         stream: &Stream,
         runs: &weights::Runs,
@@ -336,16 +345,18 @@ mod tests {
         let device = DeviceId(0);
         let output = runs.output() * matrices;
         let index = Arc::new(
-            DeviceAllocation::linear(device, Converter::index_bytes(runs) as usize).unwrap(),
+            DeviceAllocation::linear(background, device, Converter::index_bytes(runs) as usize)
+                .unwrap(),
         );
         let index = index.lease();
-        let runs = converter.upload(runs, &index, stream).unwrap();
-        let source = Arc::new(DeviceAllocation::linear(device, input.len().max(4)).unwrap());
-        let target = Arc::new(DeviceAllocation::linear(device, output.max(4)).unwrap());
+        let runs = converter.upload(background, runs, &index, stream).unwrap();
+        let source =
+            Arc::new(DeviceAllocation::linear(background, device, input.len().max(4)).unwrap());
+        let target = Arc::new(DeviceAllocation::linear(background, device, output.max(4)).unwrap());
         let mut read = vec![0xAA_u8; output];
         if !input.is_empty() {
             let to = source.lease().slice(0, input.len() as u64).unwrap();
-            platform::copy_from_host(&to, input, stream)
+            platform::copy_from_host(background, &to, input, stream)
                 .unwrap()
                 .wait()
                 .unwrap();
@@ -362,7 +373,7 @@ mod tests {
             .unwrap();
         if output > 0 {
             let from = target.lease().slice(0, output as u64).unwrap();
-            platform::copy_to_host(&mut read, &from, stream).unwrap();
+            platform::copy_to_host(background, &mut read, &from, stream).unwrap();
         }
         stream.synchronize().unwrap();
         read

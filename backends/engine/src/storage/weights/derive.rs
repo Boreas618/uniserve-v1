@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use platform::Protection;
+use platform::{Background, Protection};
 use service::lock;
 use storage::protocol::Sharing;
 use storage::{Key, Location, TensorRecord};
@@ -142,6 +142,7 @@ impl WeightStore {
     /// mapped read-only.
     pub(crate) fn derive_replacing(
         &self,
+        background: &Background,
         outputs: &[(&WeightKey, &Shape)],
         replaced: &[Option<&WeightKey>],
         write: &mut dyn FnMut(&[Tensor]) -> weights::Result<()>,
@@ -187,7 +188,7 @@ impl WeightStore {
         let mut all_hit = true;
         for (index, &storage_key) in storage_keys.iter().enumerate() {
             let mapping = self
-                .resolve_mapping(storage_key)
+                .resolve_mapping(background, storage_key)
                 .map_err(|error| refusal(outputs[index].0, error))?;
             if mapping.is_none() {
                 all_hit = false;
@@ -204,13 +205,19 @@ impl WeightStore {
             return Ok(tensors);
         }
 
-        let targets =
-            self.build_derive_targets(outputs, replaced, &storage_keys, &lengths, existing)?;
+        let targets = self.build_derive_targets(
+            background,
+            outputs,
+            replaced,
+            &storage_keys,
+            &lengths,
+            existing,
+        )?;
         if let Err(error) = self.execute_derive_write(outputs, &lengths, &targets, write) {
-            self.release_unpublished_targets(targets);
+            self.release_unpublished_targets(background, targets);
             return Err(error);
         }
-        let resolved = self.finalize_derive_targets(outputs, targets)?;
+        let resolved = self.finalize_derive_targets(background, outputs, targets)?;
         let tensors = self.tensors_from_mappings(outputs, resolved)?;
 
         let mut state = lock(&self.state);
@@ -241,7 +248,7 @@ impl WeightStore {
         Ok(tensors)
     }
 
-    fn release_unpublished_targets(&self, targets: Vec<DeriveTarget>) {
+    fn release_unpublished_targets(&self, background: &Background, targets: Vec<DeriveTarget>) {
         let mut freed = Vec::new();
         for target in targets {
             if let DeriveTarget::Own { alloc, .. } = target {
@@ -250,13 +257,14 @@ impl WeightStore {
             }
         }
         if !freed.is_empty() {
-            let _ = platform::reclaim::flush();
+            let _ = platform::reclaim::flush(background);
             let _ = self.free_storages(freed);
         }
     }
 
     fn build_derive_targets(
         &self,
+        background: &Background,
         outputs: &[(&WeightKey, &Shape)],
         replaced: &[Option<&WeightKey>],
         storage_keys: &[Key],
@@ -290,11 +298,11 @@ impl WeightStore {
             let length = lengths[index];
             let storage_key = storage_keys[index];
             let built: weights::Result<DeriveTarget> = if let Some(mapping) = existing_mapping {
-                Storage::linear(self.device, length)
+                Storage::linear(background, self.device, length)
                     .map(|scratch| DeriveTarget::Existing { mapping, scratch })
                     .map_err(|error| refusal(key, error))
             } else if self.packs(length as u64) {
-                self.reserve_pack_slot(length, pack_offsets[index])
+                self.reserve_pack_slot(background, length, pack_offsets[index])
                     .map(|slot| DeriveTarget::Packed {
                         slot,
                         storage_key,
@@ -302,7 +310,7 @@ impl WeightStore {
                     })
                     .map_err(|error| refusal(key, error))
             } else {
-                self.allocate_writable_storage(own_what, length)
+                self.allocate_writable_storage(background, own_what, length)
                     .map(|alloc| DeriveTarget::Own {
                         alloc,
                         storage_key,
@@ -313,7 +321,7 @@ impl WeightStore {
             match built {
                 Ok(target) => targets.push(target),
                 Err(error) => {
-                    self.release_unpublished_targets(targets);
+                    self.release_unpublished_targets(background, targets);
                     return Err(error);
                 }
             }
@@ -383,6 +391,7 @@ impl WeightStore {
 
     fn finalize_derive_targets(
         &self,
+        background: &Background,
         outputs: &[(&WeightKey, &Shape)],
         targets: Vec<DeriveTarget>,
     ) -> weights::Result<Vec<Option<Mapping>>> {
@@ -409,7 +418,7 @@ impl WeightStore {
                     }
                 }
                 if !freed.is_empty() {
-                    let _ = platform::reclaim::flush();
+                    let _ = platform::reclaim::flush(background);
                     let _ = self.free_storages(freed);
                 }
             };
@@ -426,7 +435,7 @@ impl WeightStore {
                     slot,
                     storage_key,
                     length,
-                } => match self.commit_packed_mapping(slot, storage_key, length) {
+                } => match self.commit_packed_mapping(background, slot, storage_key, length) {
                     Ok(mapping) => resolved[index] = Some(mapping),
                     Err(error) => {
                         cleanup_own(None, newly_mapped_own, &mut iter);
@@ -442,6 +451,7 @@ impl WeightStore {
                     if self.readonly.is_some() {
                         drop(alloc.written);
                         let ro = match Storage::map_device(
+                            background,
                             &alloc.descriptor,
                             alloc.bytes,
                             self.device,
@@ -477,7 +487,7 @@ impl WeightStore {
                         }
                         self.client.record_retained([storage_key]);
                         drop(alloc.written);
-                        let fetched = match self.fetch(storage_key) {
+                        let fetched = match self.fetch(background, storage_key) {
                             Ok(Some(fetched)) => fetched,
                             Ok(None) => {
                                 cleanup_own(None, newly_mapped_own, &mut iter);

@@ -43,13 +43,14 @@ pub(super) mod fault_probe {
 ";
 
     fn launch_two(
+        background: &platform::Background,
         device: DeviceId,
         stream: &Stream,
         entry: &str,
         mut params: [*mut c_void; 2],
     ) -> platform::Result<()> {
         let handle = Device::new(device)?;
-        let lib = Library::load(&handle, PROBE_PTX)?;
+        let lib = Library::load(background, &handle, PROBE_PTX)?;
         let kernel = lib.kernel(entry)?;
         // SAFETY: callers supply exact two-parameter tuples matching `PROBE_PTX`.
         unsafe {
@@ -63,6 +64,7 @@ pub(super) mod fault_probe {
     }
 
     pub(crate) fn write_u8(
+        background: &platform::Background,
         device: DeviceId,
         stream: &Stream,
         mut addr: u64,
@@ -72,10 +74,11 @@ pub(super) mod fault_probe {
             std::ptr::from_mut(&mut addr).cast(),
             std::ptr::from_mut(&mut val).cast(),
         ];
-        launch_two(device, stream, "write_u8", params)
+        launch_two(background, device, stream, "write_u8", params)
     }
 
     pub(crate) fn write_u32(
+        background: &platform::Background,
         device: DeviceId,
         stream: &Stream,
         mut addr: u64,
@@ -85,10 +88,11 @@ pub(super) mod fault_probe {
             std::ptr::from_mut(&mut addr).cast(),
             std::ptr::from_mut(&mut val).cast(),
         ];
-        launch_two(device, stream, "write_u32", params)
+        launch_two(background, device, stream, "write_u32", params)
     }
 
     pub(crate) fn read_u32(
+        background: &platform::Background,
         device: DeviceId,
         stream: &Stream,
         mut src: u64,
@@ -98,7 +102,7 @@ pub(super) mod fault_probe {
             std::ptr::from_mut(&mut src).cast(),
             std::ptr::from_mut(&mut dst).cast(),
         ];
-        launch_two(device, stream, "read_u32", params)
+        launch_two(background, device, stream, "read_u32", params)
     }
 
     pub(crate) fn assert_illegal_address(err: platform::Error, label: &str) {
@@ -127,6 +131,7 @@ pub(super) mod fault_probe {
     }
 }
 
+use platform::Background;
 use tensor::DType;
 
 use storage::runtime::Page;
@@ -228,54 +233,56 @@ fn per_page_state_spans_the_region_whatever_step_pages_follow_it() {
 /// the arena's own step pages keep the counts it was laid out for.
 #[test]
 fn a_shape_s_own_step_pages_lie_past_the_arena_in_the_view_it_addresses() {
-    let cache = arena(4);
-    let tokens = 16;
-    let pages = cache
-        .shape_pages(StepCounts { pages: tokens }, false, None)
-        .unwrap();
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let cache = arena(4);
+        let tokens = 16;
+        let pages = cache
+            .shape_pages(background, StepCounts { pages: tokens }, false, None)
+            .unwrap();
 
-    let fields: Vec<u64> = cache
-        .layout()
-        .fields
-        .iter()
-        .map(|page| page.bytes)
-        .collect();
-    assert_eq!(fields.len(), 2);
-    let arena_end = cache.view().bytes();
-    let view = pages.view();
-    assert!(view.bytes() > arena_end);
-    assert!(pages.bytes() > 0);
+        let fields: Vec<u64> = cache
+            .layout()
+            .fields
+            .iter()
+            .map(|page| page.bytes)
+            .collect();
+        assert_eq!(fields.len(), 2);
+        let arena_end = cache.view().bytes();
+        let view = pages.view();
+        assert!(view.bytes() > arena_end);
+        assert!(pages.bytes() > 0);
 
-    // Every spare page as `(first byte, bytes)` of the arena, field by field.
-    let spares = pages.spares(tokens).unwrap();
-    assert_eq!(spares.len(), fields.len() * tokens as usize);
-    let mut held: Vec<(u64, u64)> = Vec::new();
-    for (field, bytes) in fields.iter().enumerate() {
-        let at = field * tokens as usize;
-        for offset in &spares[at..at + tokens as usize] {
-            held.push((*offset as u64, *bytes));
+        // Every spare page as `(first byte, bytes)` of the arena, field by field.
+        let spares = pages.spares(tokens).unwrap();
+        assert_eq!(spares.len(), fields.len() * tokens as usize);
+        let mut held: Vec<(u64, u64)> = Vec::new();
+        for (field, bytes) in fields.iter().enumerate() {
+            let at = field * tokens as usize;
+            for offset in &spares[at..at + tokens as usize] {
+                held.push((*offset as u64, *bytes));
+            }
         }
-    }
-    held.sort_unstable();
-    for (first, bytes) in &held {
-        assert!(
-            *first >= arena_end,
-            "a page at {first} within the arena's bytes"
-        );
-        assert!(
-            first + bytes <= view.bytes(),
-            "a page at {first} past the view"
-        );
-    }
-    for pair in held.windows(2) {
-        assert!(pair[0].0 + pair[0].1 <= pair[1].0, "{pair:?} overlap");
-    }
+        held.sort_unstable();
+        for (first, bytes) in &held {
+            assert!(
+                *first >= arena_end,
+                "a page at {first} within the arena's bytes"
+            );
+            assert!(
+                first + bytes <= view.bytes(),
+                "a page at {first} past the view"
+            );
+        }
+        for pair in held.windows(2) {
+            assert!(pair[0].0 + pair[0].1 <= pair[1].0, "{pair:?} overlap");
+        }
 
-    // The shape's pages hold its counts and no more; the arena's hold what it laid out.
-    assert!(pages.spares(tokens + 1).is_none());
-    assert!(cache.spares(4).is_some());
-    assert!(cache.spares(tokens).is_none());
-    assert_eq!(cache.step_counts().pages, 4);
+        // The shape's pages hold its counts and no more; the arena's hold what it laid out.
+        assert!(pages.spares(tokens + 1).is_none());
+        assert!(cache.spares(4).is_some());
+        assert!(cache.spares(tokens).is_none());
+        assert_eq!(cache.step_counts().pages, 4);
+    });
 }
 
 /// The tables never name a page past the arena's held extent: a change whose block reaches
@@ -332,114 +339,121 @@ fn a_change_of_a_page_past_the_held_extent_is_refused_and_writes_nothing() {
 #[test]
 #[ignore = "[hw:gpu1] requires a CUDA device"]
 fn kv_storage_open_runs_protected_tables_and_per_page_end_to_end_on_gpu() {
-    let device = platform::DeviceId(0);
-    let stream = platform::Stream::with_least_priority(device).unwrap();
-    let g = platform::DualMapping::granularity(device).unwrap();
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let device = platform::DeviceId(0);
+        let stream = platform::Stream::with_least_priority(device).unwrap();
+        let g = platform::DualMapping::granularity(background, device).unwrap();
 
-    let field = |name: &str| StateField {
-        name: name.to_owned(),
-        dtype: DType::BF16,
-        dims: vec![2, 256],
-    };
-    let keys =
-        ContextLayout::appended_planes("kv", (0, 0), 2, vec![field("keys"), field("values")]);
-    let layout = std::sync::Arc::new(super::CacheLayout::new(&[keys], 64, DType::BF16).unwrap());
-    let config = super::KvCacheConfig {
-        layout: std::sync::Arc::clone(&layout),
-        units: 4,
-        unit_bytes: g as u64,
-        slots: 2,
-        width: 4,
-        segments: None,
-        step: StepCounts::default(),
-        queue_depth: 2,
-        write_protection: proto::config::WriteProtection::Always,
-    };
-    let mut cache = KvStorage::open(
-        config,
-        (device, &[], 1),
-        &crate::storage::exclusive::LocalStorage::default(),
-        &stream,
-    )
-    .unwrap();
-    cache
-        .set_regions(super::CacheRegions {
+        let field = |name: &str| StateField {
+            name: name.to_owned(),
+            dtype: DType::BF16,
+            dims: vec![2, 256],
+        };
+        let keys =
+            ContextLayout::appended_planes("kv", (0, 0), 2, vec![field("keys"), field("values")]);
+        let layout =
+            std::sync::Arc::new(super::CacheLayout::new(&[keys], 64, DType::BF16).unwrap());
+        let config = super::KvCacheConfig {
+            layout: std::sync::Arc::clone(&layout),
+            units: 4,
+            unit_bytes: g as u64,
+            slots: 2,
+            width: 4,
+            segments: None,
+            step: StepCounts::default(),
+            queue_depth: 2,
+            write_protection: proto::config::WriteProtection::Always,
+        };
+        let mut cache = KvStorage::open(
+            background,
+            config,
+            (device, &[], 1),
+            &crate::storage::exclusive::LocalStorage::default(),
+            &stream,
+        )
+        .unwrap();
+        cache
+            .set_regions(super::CacheRegions {
+                arena: 0,
+                arena_ro: Some(1),
+                host: vec![None],
+            })
+            .unwrap();
+
+        assert!(cache.is_table_dual_protected());
+        assert_eq!(cache.tables().mapped_bytes(), g);
+        assert_eq!(cache.per_page_mapped_bytes(), g);
+        assert!(cache.per_page_layout(0).unwrap().indices() > 0);
+
+        let blocks = cache.blocks(0).unwrap();
+        let (_, written, _) = blocks.field(0, "values").unwrap();
+        let w_op = ops::operand(&written).unwrap();
+        let w_lease = w_op.lease().unwrap();
+
+        let appended = layout.appended().next().unwrap().1;
+        let base_idx = (cache.arena.mut_va_start() / appended.align) as usize;
+        // Mark mutable pages base_idx..base_idx+8 written, then apply a placement at page 1 (2
+        // layers -> pages base_idx+1 and base_idx+2).
+        drop(cache.mark_pages_written(0, base_idx, 8, &stream).unwrap());
+        let block = |first: u64| Page {
             arena: 0,
-            arena_ro: Some(1),
-            host: vec![None],
-        })
+            offset: first * appended.align,
+            bytes: appended.block_bytes(),
+        };
+        let placed_pages = [block(1)];
+        let placed = PendingEntry {
+            slot: 1,
+            class: 0,
+            position: 0,
+            pages: &placed_pages,
+            reset: true,
+            imported: false,
+            writable: true,
+        };
+        cache.sync_entries([placed], Some(&stream)).unwrap();
+        stream.synchronize().unwrap();
+
+        let mut flags = [0_u8; 8];
+        platform::copy_to_host(
+            background,
+            &mut flags,
+            &w_lease.slice(base_idx as u64, 8).unwrap(),
+            &stream,
+        )
         .unwrap();
+        assert_eq!(flags, [1, 0, 0, 1, 1, 1, 1, 1]);
 
-    assert!(cache.is_table_dual_protected());
-    assert_eq!(cache.tables().mapped_bytes(), g);
-    assert_eq!(cache.per_page_mapped_bytes(), g);
-    assert!(cache.per_page_layout(0).unwrap().indices() > 0);
-
-    let blocks = cache.blocks(0).unwrap();
-    let (_, written, _) = blocks.field(0, "values").unwrap();
-    let w_op = ops::operand(&written).unwrap();
-    let w_lease = w_op.lease().unwrap();
-
-    let appended = layout.appended().next().unwrap().1;
-    let base_idx = (cache.arena.mut_va_start() / appended.align) as usize;
-    // Mark mutable pages base_idx..base_idx+8 written, then apply a placement at page 1 (2
-    // layers -> pages base_idx+1 and base_idx+2).
-    drop(cache.mark_pages_written(0, base_idx, 8, &stream).unwrap());
-    let block = |first: u64| Page {
-        arena: 0,
-        offset: first * appended.align,
-        bytes: appended.block_bytes(),
-    };
-    let placed_pages = [block(1)];
-    let placed = PendingEntry {
-        slot: 1,
-        class: 0,
-        position: 0,
-        pages: &placed_pages,
-        reset: true,
-        imported: false,
-        writable: true,
-    };
-    cache.sync_entries([placed], Some(&stream)).unwrap();
-    stream.synchronize().unwrap();
-
-    let mut flags = [0_u8; 8];
-    platform::copy_to_host(
-        &mut flags,
-        &w_lease.slice(base_idx as u64, 8).unwrap(),
-        &stream,
-    )
-    .unwrap();
-    assert_eq!(flags, [1, 0, 0, 1, 1, 1, 1, 1]);
-
-    // Move block from page 4 (flags [1, 1]) to page 1 (flags [0, 0]): metadata follows move.
-    cache
-        .move_pages(&[(block(4), block(1))], Some(&stream))
-        .unwrap()
-        .unwrap()
-        .wait()
+        // Move block from page 4 (flags [1, 1]) to page 1 (flags [0, 0]): metadata follows move.
+        cache
+            .move_pages(&[(block(4), block(1))], Some(&stream))
+            .unwrap()
+            .unwrap()
+            .wait()
+            .unwrap();
+        platform::copy_to_host(
+            background,
+            &mut flags,
+            &w_lease.slice(base_idx as u64, 8).unwrap(),
+            &stream,
+        )
         .unwrap();
-    platform::copy_to_host(
-        &mut flags,
-        &w_lease.slice(base_idx as u64, 8).unwrap(),
-        &stream,
-    )
-    .unwrap();
-    assert_eq!(flags, [1, 1, 1, 1, 1, 1, 1, 1]);
+        assert_eq!(flags, [1, 1, 1, 1, 1, 1, 1, 1]);
 
-    cache.poison_arena(&stream, 0x7FC0_0000, &[]).unwrap();
-    stream.synchronize().unwrap();
-    assert_eq!(
-        read_arena_bytes(&cache, cache.arena.mut_va_start(), 4, &stream),
-        0x7FC0_0000_u32.to_le_bytes()
-    );
-    platform::copy_to_host(
-        &mut flags,
-        &w_lease.slice(base_idx as u64, 8).unwrap(),
-        &stream,
-    )
-    .unwrap();
-    assert_eq!(flags, [0_u8; 8]);
+        cache.poison_arena(&stream, 0x7FC0_0000, &[]).unwrap();
+        stream.synchronize().unwrap();
+        assert_eq!(
+            read_arena_bytes(background, &cache, cache.arena.mut_va_start(), 4, &stream),
+            0x7FC0_0000_u32.to_le_bytes()
+        );
+        platform::copy_to_host(
+            background,
+            &mut flags,
+            &w_lease.slice(base_idx as u64, 8).unwrap(),
+            &stream,
+        )
+        .unwrap();
+        assert_eq!(flags, [0_u8; 8]);
+    });
 }
 
 /// Dual-arena (`write_protection = "always"`) partitions one contiguous `VA_ARENA_BASE` into
@@ -783,6 +797,7 @@ fn hybrid_gpu_layout() -> std::sync::Arc<super::CacheLayout> {
 }
 
 fn read_arena_bytes(
+    background: &Background,
     cache: &KvStorage,
     unified_offset: u64,
     len: usize,
@@ -790,11 +805,12 @@ fn read_arena_bytes(
 ) -> Vec<u8> {
     let mut out = vec![0_u8; len];
     let lease = cache.arena.range(unified_offset, len as u64).unwrap();
-    platform::copy_to_host(&mut out, &lease, stream).unwrap();
+    platform::copy_to_host(background, &mut out, &lease, stream).unwrap();
     out
 }
 
 fn write_arena_bytes(
+    background: &Background,
     cache: &KvStorage,
     unified_offset: u64,
     bytes: &[u8],
@@ -804,7 +820,7 @@ fn write_arena_bytes(
         .arena
         .range(unified_offset, bytes.len() as u64)
         .unwrap();
-    platform::copy_from_host(&lease, bytes, stream)
+    platform::copy_from_host(background, &lease, bytes, stream)
         .unwrap()
         .wait()
         .unwrap();
@@ -823,251 +839,312 @@ fn write_arena_bytes(
 #[test]
 #[ignore = "[hw:gpu1] requires a CUDA device"]
 fn dual_arena_always_mode_publishes_via_sm_copier_and_migrates_2mib_on_gpu() {
-    use proto::config::WriteProtection;
+    platform::background::run(platform::Admission::Immediate, |background| {
+        use proto::config::WriteProtection;
 
-    let device = platform::DeviceId(0);
-    let stream = platform::Stream::with_least_priority(device).unwrap();
-    let granularity = platform::DualMapping::granularity(device).unwrap() as u64;
-    let layout = hybrid_gpu_layout();
-    let units = 8_u32;
+        let device = platform::DeviceId(0);
+        let stream = platform::Stream::with_least_priority(device).unwrap();
+        let granularity = platform::DualMapping::granularity(background, device).unwrap() as u64;
+        let layout = hybrid_gpu_layout();
+        let units = 8_u32;
 
-    let config = super::KvCacheConfig {
-        layout: std::sync::Arc::clone(&layout),
-        units,
-        unit_bytes: granularity,
-        slots: 2,
-        width: 8,
-        segments: None,
-        step: StepCounts { pages: 4 },
-        queue_depth: 2,
-        write_protection: WriteProtection::Always,
-    };
-    let storage = crate::storage::exclusive::LocalStorage::default();
-    // With `initial_rw_segments = None` and no explicit segment table, `KvStorage::open` reserves
-    // only 1 initial `MutableArena` segment and maps the remaining `units - 1` into
-    // `ImmutableArena` (no hardcoded 50% split cap).
-    {
-        let default_cache =
-            KvStorage::open(config.clone(), (device, &[], 1), &storage, &stream).unwrap();
-        assert!(default_cache.is_table_dual_protected());
-        assert_eq!(default_cache.dual_held_segments(), Some((7, 1)));
-    }
+        let config = super::KvCacheConfig {
+            layout: std::sync::Arc::clone(&layout),
+            units,
+            unit_bytes: granularity,
+            slots: 2,
+            width: 8,
+            segments: None,
+            step: StepCounts { pages: 4 },
+            queue_depth: 2,
+            write_protection: WriteProtection::Always,
+        };
+        let storage = crate::storage::exclusive::LocalStorage::default();
+        // With `initial_rw_segments = None` and no explicit segment table, `KvStorage::open` reserves
+        // only 1 initial `MutableArena` segment and maps the remaining `units - 1` into
+        // `ImmutableArena` (no hardcoded 50% split cap).
+        {
+            let default_cache = KvStorage::open(
+                background,
+                config.clone(),
+                (device, &[], 1),
+                &storage,
+                &stream,
+            )
+            .unwrap();
+            assert!(default_cache.is_table_dual_protected());
+            assert_eq!(default_cache.dual_held_segments(), Some((7, 1)));
+        }
 
-    // Open with 4 owned `MutableArena` segments (`(4, 4)`) so multi-segment RW writes,
-    // `RoToRw`/`RwToRo` migrations, and owned-RW `prepare_releases`/`prepare_wake` all operate on
-    // owned segments 0..4.
-    let mut cache = KvStorage::open_with_rw(
-        config,
-        Some(4),
-        None,
-        None,
-        (device, &[], 1),
-        &storage,
-        &stream,
-    )
-    .unwrap();
-    cache
-        .set_regions(super::CacheRegions {
-            arena: 0,
-            arena_ro: Some(1),
-            host: vec![None, None],
-        })
-        .unwrap();
-
-    assert!(cache.is_table_dual_protected());
-    assert_eq!(cache.dual_held_segments(), Some((4, 4)));
-    assert_eq!(cache.guard_bytes(), granularity);
-    let mut_base = cache.mutable_base_offset();
-    assert_eq!(mut_base, u64::from(units) * granularity + granularity);
-
-    let app = layout.appended().next().unwrap().1;
-    let ovw = layout.overwritten().next().unwrap().1;
-    let kv_bytes = app.block_bytes();
-    let kv_align = app.align;
-    let gdn_bytes = ovw.bytes;
-
-    let kv_src = Page {
-        arena: 0,
-        offset: kv_align,
-        bytes: kv_bytes,
-    };
-    let kv_dst = Page {
-        arena: 1,
-        offset: kv_align,
-        bytes: kv_bytes,
-    };
-    let gdn_src = Page {
-        arena: 0,
-        offset: granularity,
-        bytes: gdn_bytes,
-    };
-    let gdn_dst = Page {
-        arena: 1,
-        offset: granularity,
-        bytes: gdn_bytes,
-    };
-
-    let kv_pat1 = vec![0x5Au8; kv_bytes as usize];
-    let gdn_pat = vec![0xA5u8; gdn_bytes as usize];
-    write_arena_bytes(&cache, mut_base + kv_src.offset, &kv_pat1, &stream);
-    write_arena_bytes(&cache, mut_base + gdn_src.offset, &gdn_pat, &stream);
-
-    // Mark written flags on `kv_src`'s pages in MutableArena via PerPage write path.
-    let src_first_page = (mut_base + kv_src.offset) / kv_align;
-    let dst_first_page = kv_dst.offset / kv_align;
-    cache
-        .mark_pages_written(0, src_first_page as usize, 2, &stream)
-        .unwrap()
-        .wait()
-        .unwrap();
-
-    // Publish both KV block and gated-delta checkpoint into ImmutableArena via SmCopier.
-    cache
-        .move_pages(&[(kv_src, kv_dst), (gdn_src, gdn_dst)], Some(&stream))
-        .unwrap()
-        .unwrap()
-        .wait()
-        .unwrap();
-
-    // Bit-exact readback via ImmutableArena kernel-RO VA + PerPage written flag propagated.
-    assert_eq!(
-        read_arena_bytes(&cache, kv_dst.offset, kv_bytes as usize, &stream),
-        kv_pat1
-    );
-    assert_eq!(
-        read_arena_bytes(&cache, gdn_dst.offset, gdn_bytes as usize, &stream),
-        gdn_pat
-    );
-    let mut dst_flags = [0_u8; 2];
-    let blocks = cache.blocks(0).unwrap();
-    let (_, written, _) = blocks.field(0, "values").unwrap();
-    let w_op = ops::operand(&written).unwrap();
-    let w_ro = w_op.lease().unwrap();
-    platform::copy_to_host(
-        &mut dst_flags,
-        &w_ro.slice(dst_first_page, 2).unwrap(),
-        &stream,
-    )
-    .unwrap();
-    assert_eq!(dst_flags, [1, 1]);
-
-    // Second overwrite publish to the same ImmutableArena destination on the compute stream.
-    let kv_pat2 = vec![0x3Cu8; kv_bytes as usize];
-    write_arena_bytes(&cache, mut_base + kv_src.offset, &kv_pat2, &stream);
-    cache
-        .move_pages(&[(kv_src, kv_dst)], Some(&stream))
-        .unwrap()
-        .unwrap()
-        .wait()
-        .unwrap();
-    assert_eq!(
-        read_arena_bytes(&cache, kv_dst.offset, kv_bytes as usize, &stream),
-        kv_pat2
-    );
-
-    // Soft-fault checkpoint restore: copy ImmutableArena gated-delta checkpoint -> MutableArena live.
-    let gdn_align = layout.fields[0].align;
-    let gdn_live = Page {
-        arena: 0,
-        offset: granularity + gdn_bytes.next_multiple_of(gdn_align),
-        bytes: gdn_bytes,
-    };
-    cache
-        .copy_states(&[(vec![gdn_dst], vec![gdn_live])], Some(&stream))
-        .unwrap();
-    stream.synchronize().unwrap();
-    assert_eq!(
-        read_arena_bytes(
-            &cache,
-            mut_base + gdn_live.offset,
-            gdn_bytes as usize,
-            &stream
-        ),
-        gdn_pat
-    );
-
-    // Dynamic 2 MiB physical segment migration RoToRw (4,4 -> 3,5) then RwToRo (3,5 -> 4,4)
-    // via the production two-phase retire path.
-    cache
-        .begin_migrate_segments(hlse_core::dual_pool::MigrateDir::RoToRw, 1)
-        .unwrap();
-    cache.wait_dual_retire_drained().unwrap();
-    let (ro, rw) = cache.complete_dual_retire().unwrap();
-    assert_eq!((ro, rw), (3, 5));
-    let mig_rw_off = mut_base + 4 * granularity;
-    let mig_pat = vec![0x77u8; 4096];
-    write_arena_bytes(&cache, mig_rw_off, &mig_pat, &stream);
-    assert_eq!(read_arena_bytes(&cache, mig_rw_off, 4096, &stream), mig_pat);
-
-    cache
-        .begin_migrate_segments(hlse_core::dual_pool::MigrateDir::RwToRo, 1)
-        .unwrap();
-    cache.wait_dual_retire_drained().unwrap();
-    let (ro, rw) = cache.complete_dual_retire().unwrap();
-    assert_eq!((ro, rw), (4, 4));
-    let mig_ro_dst = Page {
-        arena: 1,
-        offset: 3 * granularity,
-        bytes: gdn_bytes,
-    };
-    cache
-        .move_pages(&[(gdn_src, mig_ro_dst)], Some(&stream))
-        .unwrap()
-        .unwrap()
-        .wait()
-        .unwrap();
-    assert_eq!(
-        read_arena_bytes(&cache, mig_ro_dst.offset, gdn_bytes as usize, &stream),
-        gdn_pat
-    );
-
-    // Sub-region prepare_releases + SplitRelease::run + prepare_wake/commit_wake on MutableArena (arena 0).
-    let cache_cell = std::sync::Arc::new(std::sync::Mutex::new(cache));
-    let rel = super::KvStorage::prepare_releases(&cache_cell, &[0], 3, 1)
-        .unwrap()
-        .unwrap();
-    // `DualPoolInput::Detach` must NOT commit until `SplitRelease::run` observes drain.
-    assert_eq!(
-        cache_cell.lock().unwrap().dual_held_segments(),
-        Some((4, 4))
-    );
-    rel.run(&cache_cell, &storage).unwrap();
-    drop(rel);
-    let Ok(cache_mutex) = std::sync::Arc::try_unwrap(cache_cell) else {
-        panic!("expected unique cache Arc after SplitRelease drop");
-    };
-    let mut cache = cache_mutex.into_inner().unwrap();
-    assert_eq!(cache.dual_held_segments(), Some((4, 3)));
-    let wake = cache.prepare_wake(0, Some(4)).unwrap().unwrap();
-    let parked = wake.parked();
-    let part_indices = wake.part_indices().to_vec();
-    wake.run(&storage, &stream).unwrap();
-    cache
-        .commit_wake(0, wake.count(), parked, Some(&part_indices))
-        .unwrap();
-    assert_eq!(cache.dual_held_segments(), Some((4, 4)));
-    assert!(
-        read_arena_bytes(&cache, mut_base + 3 * granularity, 4096, &stream)
-            .iter()
-            .all(|&b| b == 0)
-    );
-
-    // `poison_arena` handles both hardware-RO `ImmutableArena` (via `write_lease_at`) and
-    // `MutableArena` (past `GuardPage`) without crossing `GuardPage`, zeroing only the active
-    // runs in each sub-arena while leaving bystander words poisoned.
-    cache
-        .poison_arena(&stream, 0x7FC0_0000, &[(0, 64), (mut_base, 64)])
-        .unwrap();
-    let sampled = cache
-        .read_arena_ranges(
-            &[(0, 64), (64, 4), (mut_base, 64), (mut_base + 64, 4)],
+        // Open with 4 owned `MutableArena` segments (`(4, 4)`) so multi-segment RW writes,
+        // `RoToRw`/`RwToRo` migrations, and owned-RW `prepare_releases`/`prepare_wake` all operate on
+        // owned segments 0..4.
+        let mut cache = KvStorage::open_with_rw(
+            background,
+            config,
+            (Some(4), None, None),
+            (device, &[], 1),
+            &storage,
             &stream,
         )
         .unwrap();
-    assert!(sampled[0].iter().all(|&b| b == 0));
-    assert_eq!(sampled[1], 0x7FC0_0000_u32.to_le_bytes());
-    assert!(sampled[2].iter().all(|&b| b == 0));
-    assert_eq!(sampled[3], 0x7FC0_0000_u32.to_le_bytes());
+        cache
+            .set_regions(super::CacheRegions {
+                arena: 0,
+                arena_ro: Some(1),
+                host: vec![None, None],
+            })
+            .unwrap();
+
+        assert!(cache.is_table_dual_protected());
+        assert_eq!(cache.dual_held_segments(), Some((4, 4)));
+        assert_eq!(cache.guard_bytes(), granularity);
+        let mut_base = cache.mutable_base_offset();
+        assert_eq!(mut_base, u64::from(units) * granularity + granularity);
+
+        let app = layout.appended().next().unwrap().1;
+        let ovw = layout.overwritten().next().unwrap().1;
+        let kv_bytes = app.block_bytes();
+        let kv_align = app.align;
+        let gdn_bytes = ovw.bytes;
+
+        let kv_src = Page {
+            arena: 0,
+            offset: kv_align,
+            bytes: kv_bytes,
+        };
+        let kv_dst = Page {
+            arena: 1,
+            offset: kv_align,
+            bytes: kv_bytes,
+        };
+        let gdn_src = Page {
+            arena: 0,
+            offset: granularity,
+            bytes: gdn_bytes,
+        };
+        let gdn_dst = Page {
+            arena: 1,
+            offset: granularity,
+            bytes: gdn_bytes,
+        };
+
+        let kv_pat1 = vec![0x5Au8; kv_bytes as usize];
+        let gdn_pat = vec![0xA5u8; gdn_bytes as usize];
+        write_arena_bytes(
+            background,
+            &cache,
+            mut_base + kv_src.offset,
+            &kv_pat1,
+            &stream,
+        );
+        write_arena_bytes(
+            background,
+            &cache,
+            mut_base + gdn_src.offset,
+            &gdn_pat,
+            &stream,
+        );
+
+        // Mark written flags on `kv_src`'s pages in MutableArena via PerPage write path.
+        let src_first_page = (mut_base + kv_src.offset) / kv_align;
+        let dst_first_page = kv_dst.offset / kv_align;
+        cache
+            .mark_pages_written(0, src_first_page as usize, 2, &stream)
+            .unwrap()
+            .wait()
+            .unwrap();
+
+        // Publish both KV block and gated-delta checkpoint into ImmutableArena via SmCopier.
+        cache
+            .move_pages(&[(kv_src, kv_dst), (gdn_src, gdn_dst)], Some(&stream))
+            .unwrap()
+            .unwrap()
+            .wait()
+            .unwrap();
+
+        // Bit-exact readback via ImmutableArena kernel-RO VA + PerPage written flag propagated.
+        assert_eq!(
+            read_arena_bytes(
+                background,
+                &cache,
+                kv_dst.offset,
+                kv_bytes as usize,
+                &stream
+            ),
+            kv_pat1
+        );
+        assert_eq!(
+            read_arena_bytes(
+                background,
+                &cache,
+                gdn_dst.offset,
+                gdn_bytes as usize,
+                &stream
+            ),
+            gdn_pat
+        );
+        let mut dst_flags = [0_u8; 2];
+        let blocks = cache.blocks(0).unwrap();
+        let (_, written, _) = blocks.field(0, "values").unwrap();
+        let w_op = ops::operand(&written).unwrap();
+        let w_ro = w_op.lease().unwrap();
+        platform::copy_to_host(
+            background,
+            &mut dst_flags,
+            &w_ro.slice(dst_first_page, 2).unwrap(),
+            &stream,
+        )
+        .unwrap();
+        assert_eq!(dst_flags, [1, 1]);
+
+        // Second overwrite publish to the same ImmutableArena destination on the compute stream.
+        let kv_pat2 = vec![0x3Cu8; kv_bytes as usize];
+        write_arena_bytes(
+            background,
+            &cache,
+            mut_base + kv_src.offset,
+            &kv_pat2,
+            &stream,
+        );
+        cache
+            .move_pages(&[(kv_src, kv_dst)], Some(&stream))
+            .unwrap()
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert_eq!(
+            read_arena_bytes(
+                background,
+                &cache,
+                kv_dst.offset,
+                kv_bytes as usize,
+                &stream
+            ),
+            kv_pat2
+        );
+
+        // Soft-fault checkpoint restore: copy ImmutableArena gated-delta checkpoint -> MutableArena live.
+        let gdn_align = layout.fields[0].align;
+        let gdn_live = Page {
+            arena: 0,
+            offset: granularity + gdn_bytes.next_multiple_of(gdn_align),
+            bytes: gdn_bytes,
+        };
+        cache
+            .copy_states(&[(vec![gdn_dst], vec![gdn_live])], Some(&stream))
+            .unwrap();
+        stream.synchronize().unwrap();
+        assert_eq!(
+            read_arena_bytes(
+                background,
+                &cache,
+                mut_base + gdn_live.offset,
+                gdn_bytes as usize,
+                &stream
+            ),
+            gdn_pat
+        );
+
+        // Dynamic 2 MiB physical segment migration RoToRw (4,4 -> 3,5) then RwToRo (3,5 -> 4,4)
+        // via the production two-phase retire path.
+        cache
+            .begin_migrate_segments(hlse_core::dual_pool::MigrateDir::RoToRw, 1)
+            .unwrap();
+        cache.wait_dual_retire_drained().unwrap();
+        let (ro, rw) = cache.complete_dual_retire(background).unwrap();
+        assert_eq!((ro, rw), (3, 5));
+        let mig_rw_off = mut_base + 4 * granularity;
+        let mig_pat = vec![0x77u8; 4096];
+        write_arena_bytes(background, &cache, mig_rw_off, &mig_pat, &stream);
+        assert_eq!(
+            read_arena_bytes(background, &cache, mig_rw_off, 4096, &stream),
+            mig_pat
+        );
+
+        cache
+            .begin_migrate_segments(hlse_core::dual_pool::MigrateDir::RwToRo, 1)
+            .unwrap();
+        cache.wait_dual_retire_drained().unwrap();
+        let (ro, rw) = cache.complete_dual_retire(background).unwrap();
+        assert_eq!((ro, rw), (4, 4));
+        let mig_ro_dst = Page {
+            arena: 1,
+            offset: 3 * granularity,
+            bytes: gdn_bytes,
+        };
+        cache
+            .move_pages(&[(gdn_src, mig_ro_dst)], Some(&stream))
+            .unwrap()
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert_eq!(
+            read_arena_bytes(
+                background,
+                &cache,
+                mig_ro_dst.offset,
+                gdn_bytes as usize,
+                &stream
+            ),
+            gdn_pat
+        );
+
+        // Sub-region prepare_releases + SplitRelease::run + prepare_wake/commit_wake on MutableArena (arena 0).
+        let cache_cell = std::sync::Arc::new(std::sync::Mutex::new(cache));
+        let rel = super::KvStorage::prepare_releases(&cache_cell, &[0], 3, 1)
+            .unwrap()
+            .unwrap();
+        // `DualPoolInput::Detach` must NOT commit until `SplitRelease::run` observes drain.
+        assert_eq!(
+            cache_cell.lock().unwrap().dual_held_segments(),
+            Some((4, 4))
+        );
+        rel.run(background, &cache_cell, &storage).unwrap();
+        drop(rel);
+        let Ok(cache_mutex) = std::sync::Arc::try_unwrap(cache_cell) else {
+            panic!("expected unique cache Arc after SplitRelease drop");
+        };
+        let mut cache = cache_mutex.into_inner().unwrap();
+        assert_eq!(cache.dual_held_segments(), Some((4, 3)));
+        let wake = cache.prepare_wake(0, Some(4)).unwrap().unwrap();
+        let parked = wake.parked();
+        let part_indices = wake.part_indices().to_vec();
+        wake.run(background, &storage, &stream).unwrap();
+        cache
+            .commit_wake(0, wake.count(), parked, Some(&part_indices))
+            .unwrap();
+        assert_eq!(cache.dual_held_segments(), Some((4, 4)));
+        assert!(
+            read_arena_bytes(
+                background,
+                &cache,
+                mut_base + 3 * granularity,
+                4096,
+                &stream
+            )
+            .iter()
+            .all(|&b| b == 0)
+        );
+
+        // `poison_arena` handles both hardware-RO `ImmutableArena` (via `write_lease_at`) and
+        // `MutableArena` (past `GuardPage`) without crossing `GuardPage`, zeroing only the active
+        // runs in each sub-arena while leaving bystander words poisoned.
+        cache
+            .poison_arena(&stream, 0x7FC0_0000, &[(0, 64), (mut_base, 64)])
+            .unwrap();
+        let sampled = cache
+            .read_arena_ranges(
+                background,
+                &[(0, 64), (64, 4), (mut_base, 64), (mut_base + 64, 4)],
+                &stream,
+            )
+            .unwrap();
+        assert!(sampled[0].iter().all(|&b| b == 0));
+        assert_eq!(sampled[1], 0x7FC0_0000_u32.to_le_bytes());
+        assert!(sampled[2].iter().all(|&b| b == 0));
+        assert_eq!(sampled[3], 0x7FC0_0000_u32.to_le_bytes());
+    });
 }
 
 /// Hardware write-protection fault proofs (subprocess-isolated so CUDA context poisoning never
@@ -1077,47 +1154,57 @@ fn dual_arena_always_mode_publishes_via_sm_copier_and_migrates_2mib_on_gpu() {
 #[test]
 #[ignore = "[hw:gpu1] requires a CUDA device"]
 fn dual_arena_immutable_and_guard_page_fault_on_stray_kernel_write_on_gpu() {
-    use proto::config::WriteProtection;
+    platform::background::run(platform::Admission::Immediate, |background| {
+        use proto::config::WriteProtection;
 
-    const ENV: &str = "HLSE_DUAL_ARENA_FAULT_MODE";
-    const TEST_NAME: &str = "storage::pool::tests::dual_arena_immutable_and_guard_page_fault_on_stray_kernel_write_on_gpu";
+        const ENV: &str = "HLSE_DUAL_ARENA_FAULT_MODE";
+        const TEST_NAME: &str = "storage::pool::tests::dual_arena_immutable_and_guard_page_fault_on_stray_kernel_write_on_gpu";
 
-    if let Ok(mode) = std::env::var(ENV) {
-        let device = platform::DeviceId(0);
-        let stream = platform::Stream::with_least_priority(device).unwrap();
-        let granularity = platform::DualMapping::granularity(device).unwrap() as u64;
-        let layout = hybrid_gpu_layout();
-        let cache = KvStorage::open(
-            super::KvCacheConfig {
-                layout,
-                units: 4,
-                unit_bytes: granularity,
-                slots: 2,
-                width: 4,
-                segments: None,
-                step: StepCounts { pages: 4 },
-                queue_depth: 2,
-                write_protection: WriteProtection::Always,
-            },
-            (device, &[], 1),
-            &crate::storage::exclusive::LocalStorage::default(),
-            &stream,
-        )
-        .unwrap();
-        let target_addr = match mode.as_str() {
-            "immutable" => cache.arena.address(0),
-            "guard_page" => cache.arena.address(4 * granularity),
-            other => panic!("unknown fault mode {other}"),
-        };
-        let err = super::fault_probe::write_u32(device, &stream, target_addr, 0xDEAD_BEEF)
+        if let Ok(mode) = std::env::var(ENV) {
+            let device = platform::DeviceId(0);
+            let stream = platform::Stream::with_least_priority(device).unwrap();
+            let granularity =
+                platform::DualMapping::granularity(background, device).unwrap() as u64;
+            let layout = hybrid_gpu_layout();
+            let cache = KvStorage::open(
+                background,
+                super::KvCacheConfig {
+                    layout,
+                    units: 4,
+                    unit_bytes: granularity,
+                    slots: 2,
+                    width: 4,
+                    segments: None,
+                    step: StepCounts { pages: 4 },
+                    queue_depth: 2,
+                    write_protection: WriteProtection::Always,
+                },
+                (device, &[], 1),
+                &crate::storage::exclusive::LocalStorage::default(),
+                &stream,
+            )
+            .unwrap();
+            let target_addr = match mode.as_str() {
+                "immutable" => cache.arena.address(0),
+                "guard_page" => cache.arena.address(4 * granularity),
+                other => panic!("unknown fault mode {other}"),
+            };
+            let err = super::fault_probe::write_u32(
+                background,
+                device,
+                &stream,
+                target_addr,
+                0xDEAD_BEEF,
+            )
             .expect_err("stray kernel write must fault");
-        super::fault_probe::assert_illegal_address(err, &mode);
-        return;
-    }
+            super::fault_probe::assert_illegal_address(err, &mode);
+            return;
+        }
 
-    for mode in ["immutable", "guard_page"] {
-        super::fault_probe::run_child(TEST_NAME, ENV, mode);
-    }
+        for mode in ["immutable", "guard_page"] {
+            super::fault_probe::run_child(TEST_NAME, ENV, mode);
+        }
+    });
 }
 
 /// `write_protection = "off"` disables both KV dual-arena mapping and hardware-RO `TableRing`
@@ -1125,90 +1212,106 @@ fn dual_arena_immutable_and_guard_page_fault_on_stray_kernel_write_on_gpu() {
 #[test]
 #[ignore = "[hw:gpu1] requires a CUDA device"]
 fn off_mode_disables_kv_and_table_dual_mapping_on_gpu() {
-    use proto::config::WriteProtection;
+    platform::background::run(platform::Admission::Immediate, |background| {
+        use proto::config::WriteProtection;
 
-    let device = platform::DeviceId(0);
-    let stream = platform::Stream::with_least_priority(device).unwrap();
-    let granularity = platform::DeviceAllocation::granularity(device).unwrap() as u64;
-    let layout = hybrid_gpu_layout();
+        let device = platform::DeviceId(0);
+        let stream = platform::Stream::with_least_priority(device).unwrap();
+        let granularity =
+            platform::DeviceAllocation::granularity(background, device).unwrap() as u64;
+        let layout = hybrid_gpu_layout();
 
-    let mut cache = KvStorage::open(
-        super::KvCacheConfig {
-            layout: std::sync::Arc::clone(&layout),
-            units: 4,
-            unit_bytes: granularity,
-            slots: 2,
-            width: 4,
-            segments: None,
-            step: StepCounts { pages: 4 },
-            queue_depth: 2,
-            write_protection: WriteProtection::Off,
-        },
-        (device, &[], 1),
-        &crate::storage::exclusive::LocalStorage::default(),
-        &stream,
-    )
-    .unwrap();
-    cache
-        .set_regions(super::CacheRegions {
+        let mut cache = KvStorage::open(
+            background,
+            super::KvCacheConfig {
+                layout: std::sync::Arc::clone(&layout),
+                units: 4,
+                unit_bytes: granularity,
+                slots: 2,
+                width: 4,
+                segments: None,
+                step: StepCounts { pages: 4 },
+                queue_depth: 2,
+                write_protection: WriteProtection::Off,
+            },
+            (device, &[], 1),
+            &crate::storage::exclusive::LocalStorage::default(),
+            &stream,
+        )
+        .unwrap();
+        cache
+            .set_regions(super::CacheRegions {
+                arena: 0,
+                arena_ro: None,
+                host: vec![None, None],
+            })
+            .unwrap();
+
+        assert!(!cache.is_table_dual_protected());
+        assert_eq!(cache.dual_held_segments(), None);
+        assert_eq!(cache.guard_bytes(), 0);
+        assert_eq!(cache.mutable_base_offset(), 0);
+
+        let app = layout.appended().next().unwrap().1;
+        let ovw = layout.overwritten().next().unwrap().1;
+        let src_kv = Page {
             arena: 0,
-            arena_ro: None,
-            host: vec![None, None],
-        })
-        .unwrap();
+            offset: 0,
+            bytes: app.block_bytes(),
+        };
+        let dst_kv = Page {
+            arena: 0,
+            offset: 2 * app.align,
+            bytes: app.block_bytes(),
+        };
+        let gdn_align = layout.fields[0].align;
+        let src_state = Page {
+            arena: 0,
+            offset: granularity,
+            bytes: ovw.bytes,
+        };
+        let dst_state = Page {
+            arena: 0,
+            offset: granularity + ovw.bytes.next_multiple_of(gdn_align),
+            bytes: ovw.bytes,
+        };
+        let pat_kv = vec![0x99u8; src_kv.bytes as usize];
+        let pat_st = vec![0x42u8; src_state.bytes as usize];
+        write_arena_bytes(background, &cache, src_kv.offset, &pat_kv, &stream);
+        write_arena_bytes(background, &cache, src_state.offset, &pat_st, &stream);
 
-    assert!(!cache.is_table_dual_protected());
-    assert_eq!(cache.dual_held_segments(), None);
-    assert_eq!(cache.guard_bytes(), 0);
-    assert_eq!(cache.mutable_base_offset(), 0);
+        cache
+            .move_pages(&[(src_kv, dst_kv)], Some(&stream))
+            .unwrap()
+            .unwrap()
+            .wait()
+            .unwrap();
+        cache
+            .copy_states(&[(vec![src_state], vec![dst_state])], Some(&stream))
+            .unwrap();
+        stream.synchronize().unwrap();
 
-    let app = layout.appended().next().unwrap().1;
-    let ovw = layout.overwritten().next().unwrap().1;
-    let src_kv = Page {
-        arena: 0,
-        offset: 0,
-        bytes: app.block_bytes(),
-    };
-    let dst_kv = Page {
-        arena: 0,
-        offset: 2 * app.align,
-        bytes: app.block_bytes(),
-    };
-    let gdn_align = layout.fields[0].align;
-    let src_state = Page {
-        arena: 0,
-        offset: granularity,
-        bytes: ovw.bytes,
-    };
-    let dst_state = Page {
-        arena: 0,
-        offset: granularity + ovw.bytes.next_multiple_of(gdn_align),
-        bytes: ovw.bytes,
-    };
-    let pat_kv = vec![0x99u8; src_kv.bytes as usize];
-    let pat_st = vec![0x42u8; src_state.bytes as usize];
-    write_arena_bytes(&cache, src_kv.offset, &pat_kv, &stream);
-    write_arena_bytes(&cache, src_state.offset, &pat_st, &stream);
-
-    cache
-        .move_pages(&[(src_kv, dst_kv)], Some(&stream))
-        .unwrap()
-        .unwrap()
-        .wait()
-        .unwrap();
-    cache
-        .copy_states(&[(vec![src_state], vec![dst_state])], Some(&stream))
-        .unwrap();
-    stream.synchronize().unwrap();
-
-    assert_eq!(
-        read_arena_bytes(&cache, dst_kv.offset, dst_kv.bytes as usize, &stream),
-        pat_kv
-    );
-    assert_eq!(
-        read_arena_bytes(&cache, dst_state.offset, dst_state.bytes as usize, &stream),
-        pat_st
-    );
+        assert_eq!(
+            read_arena_bytes(
+                background,
+                &cache,
+                dst_kv.offset,
+                dst_kv.bytes as usize,
+                &stream
+            ),
+            pat_kv
+        );
+        assert_eq!(
+            read_arena_bytes(
+                background,
+                &cache,
+                dst_state.offset,
+                dst_state.bytes as usize,
+                &stream
+            ),
+            pat_st
+        );
+    });
 }
 
 /// `KvStorage::sync_entries` NEVER performs on-demand step-page VMM mapping on the inference
@@ -1219,215 +1322,217 @@ fn off_mode_disables_kv_and_table_dual_mapping_on_gpu() {
 /// off the hot path via `StepGrowHandle::map_to`.
 #[test]
 fn sync_entries_refuses_unmapped_step_slots_without_mapping_and_accepts_premapped_slots() {
-    use proto::config::WriteProtection;
+    platform::background::run(platform::Admission::Immediate, |background| {
+        use proto::config::WriteProtection;
 
-    let layout = hybrid_gpu_layout();
-    let unit = super::layout::MAX_ALIGN;
-    let slots = 20u32;
-    let spares_per_slot = 3u32;
-    let config = super::KvCacheConfig {
-        layout: std::sync::Arc::clone(&layout),
-        units: 4,
-        unit_bytes: unit,
-        slots,
-        width: 4,
-        segments: None,
-        step: StepCounts {
-            pages: slots * spares_per_slot,
-        },
-        queue_depth: 2,
-        write_protection: WriteProtection::Always,
-    };
+        let layout = hybrid_gpu_layout();
+        let unit = super::layout::MAX_ALIGN;
+        let slots = 20u32;
+        let spares_per_slot = 3u32;
+        let config = super::KvCacheConfig {
+            layout: std::sync::Arc::clone(&layout),
+            units: 4,
+            unit_bytes: unit,
+            slots,
+            width: 4,
+            segments: None,
+            step: StepCounts {
+                pages: slots * spares_per_slot,
+            },
+            queue_depth: 2,
+            write_protection: WriteProtection::Always,
+        };
 
-    let full_step_bytes = config.step_pages().bytes();
-    assert!(config.fixed_bytes() >= full_step_bytes);
+        let full_step_bytes = config.step_pages().bytes();
+        assert!(config.fixed_bytes() >= full_step_bytes);
 
-    let mut cache = KvStorage::meta_with_step_chunks(config, Some(1)).unwrap();
-    let handle = cache.step_grow_handle().unwrap();
-    let chunk_lengths = handle.chunk_lengths().to_vec();
-    assert_eq!(chunk_lengths.len(), 3, "20 slots -> 3 chunks (8, 8, 4)");
-    assert_eq!(handle.mapped_chunks(), 1);
-    assert_eq!(cache.mapped_step_slots(), 8);
-    let (step_start, step_end) = cache.steps();
-    assert_eq!(cache.extent().step_end(), step_start + chunk_lengths[0]);
+        let mut cache = KvStorage::meta_with_step_chunks(config, Some(1)).unwrap();
+        let handle = cache.step_grow_handle().unwrap();
+        let chunk_lengths = handle.chunk_lengths().to_vec();
+        assert_eq!(chunk_lengths.len(), 3, "20 slots -> 3 chunks (8, 8, 4)");
+        assert_eq!(handle.mapped_chunks(), 1);
+        assert_eq!(cache.mapped_step_slots(), 8);
+        let (step_start, step_end) = cache.steps();
+        assert_eq!(cache.extent().step_end(), step_start + chunk_lengths[0]);
 
-    let (app_class, app) = layout.appended().next().unwrap();
-    let (ovw_class, ovw) = layout.overwritten().next().unwrap();
-    let kv_page = [Page {
-        arena: 0,
-        offset: 0,
-        bytes: app.block_bytes(),
-    }];
-    let state_page = [Page {
-        arena: 0,
-        offset: 0,
-        bytes: ovw.bytes,
-    }];
+        let (app_class, app) = layout.appended().next().unwrap();
+        let (ovw_class, ovw) = layout.overwritten().next().unwrap();
+        let kv_page = [Page {
+            arena: 0,
+            offset: 0,
+            bytes: app.block_bytes(),
+        }];
+        let state_page = [Page {
+            arena: 0,
+            offset: 0,
+            bytes: ovw.bytes,
+        }];
 
-    // Pre-copy / appended KV writes for slot 18 MUST NOT touch or map step chunks.
-    cache
-        .sync_entries(
-            [PendingEntry {
-                imported: true,
-                slot: 18,
-                class: app_class,
-                position: 0,
-                pages: &kv_page,
-                reset: false,
-                writable: false,
-            }],
-            None,
-        )
-        .unwrap();
-    assert_eq!(handle.mapped_chunks(), 1);
+        // Pre-copy / appended KV writes for slot 18 MUST NOT touch or map step chunks.
+        cache
+            .sync_entries(
+                [PendingEntry {
+                    imported: true,
+                    slot: 18,
+                    class: app_class,
+                    position: 0,
+                    pages: &kv_page,
+                    reset: false,
+                    writable: false,
+                }],
+                None,
+            )
+            .unwrap();
+        assert_eq!(handle.mapped_chunks(), 1);
 
-    // Clearing an overwritten slot (`pages: &[]`) MUST NOT require mapped step chunks.
-    cache
-        .sync_entries(
-            [PendingEntry {
-                imported: false,
-                slot: 18,
-                class: ovw_class,
-                position: 0,
-                pages: &[],
-                reset: false,
-                writable: true,
-            }],
-            None,
-        )
-        .unwrap();
-    assert_eq!(handle.mapped_chunks(), 1);
+        // Clearing an overwritten slot (`pages: &[]`) MUST NOT require mapped step chunks.
+        cache
+            .sync_entries(
+                [PendingEntry {
+                    imported: false,
+                    slot: 18,
+                    class: ovw_class,
+                    position: 0,
+                    pages: &[],
+                    reset: false,
+                    writable: true,
+                }],
+                None,
+            )
+            .unwrap();
+        assert_eq!(handle.mapped_chunks(), 1);
 
-    // Overwritten placement in pre-mapped slot 5 (chunk 0: slots 1..=8) succeeds with 0 mapping.
-    cache
-        .sync_entries(
-            [PendingEntry {
-                imported: false,
-                slot: 5,
-                class: ovw_class,
-                position: 0,
-                pages: &state_page,
-                reset: false,
-                writable: true,
-            }],
-            None,
-        )
-        .unwrap();
-    assert_eq!(handle.mapped_chunks(), 1);
+        // Overwritten placement in pre-mapped slot 5 (chunk 0: slots 1..=8) succeeds with 0 mapping.
+        cache
+            .sync_entries(
+                [PendingEntry {
+                    imported: false,
+                    slot: 5,
+                    class: ovw_class,
+                    position: 0,
+                    pages: &state_page,
+                    reset: false,
+                    writable: true,
+                }],
+                None,
+            )
+            .unwrap();
+        assert_eq!(handle.mapped_chunks(), 1);
 
-    // Overwritten placement in unmapped slot 10 (chunk 1: slots 9..=16) MUST be refused cleanly
-    // with `Error::Invalid` and ZERO stealth mapping on the hot path.
-    let err = cache
-        .sync_entries(
-            [PendingEntry {
-                imported: false,
-                slot: 10,
-                class: ovw_class,
-                position: 0,
-                pages: &state_page,
-                reset: false,
-                writable: true,
-            }],
-            None,
-        )
-        .expect_err("hot path must refuse unmapped overwritten slot without demand-mapping");
-    assert!(
-        matches!(err, crate::error::Error::Invalid(_)),
-        "expected Error::Invalid for unmapped step slot, got {err:?}"
-    );
-    assert_eq!(handle.mapped_chunks(), 1);
-    assert_eq!(cache.extent().step_end(), step_start + chunk_lengths[0]);
+        // Overwritten placement in unmapped slot 10 (chunk 1: slots 9..=16) MUST be refused cleanly
+        // with `Error::Invalid` and ZERO stealth mapping on the hot path.
+        let err = cache
+            .sync_entries(
+                [PendingEntry {
+                    imported: false,
+                    slot: 10,
+                    class: ovw_class,
+                    position: 0,
+                    pages: &state_page,
+                    reset: false,
+                    writable: true,
+                }],
+                None,
+            )
+            .expect_err("hot path must refuse unmapped overwritten slot without demand-mapping");
+        assert!(
+            matches!(err, crate::error::Error::Invalid(_)),
+            "expected Error::Invalid for unmapped step slot, got {err:?}"
+        );
+        assert_eq!(handle.mapped_chunks(), 1);
+        assert_eq!(cache.extent().step_end(), step_start + chunk_lengths[0]);
 
-    // Pre-map chunk 1 off the hot path (`16` slots covered): slot 10 now succeeds with zero
-    // hot-path mapping while slot 19 (`> 16`) is still refused.
-    assert_eq!(handle.map_to(2, None).unwrap(), 1);
-    assert_eq!(handle.mapped_chunks(), 2);
-    assert_eq!(cache.mapped_step_slots(), 16);
-    assert_eq!(
-        cache.extent().step_end(),
-        step_start + chunk_lengths[0] + chunk_lengths[1]
-    );
+        // Pre-map chunk 1 off the hot path (`16` slots covered): slot 10 now succeeds with zero
+        // hot-path mapping while slot 19 (`> 16`) is still refused.
+        assert_eq!(handle.map_to(background, 2, None).unwrap(), 1);
+        assert_eq!(handle.mapped_chunks(), 2);
+        assert_eq!(cache.mapped_step_slots(), 16);
+        assert_eq!(
+            cache.extent().step_end(),
+            step_start + chunk_lengths[0] + chunk_lengths[1]
+        );
 
-    cache
-        .sync_entries(
-            [PendingEntry {
-                imported: false,
-                slot: 10,
-                class: ovw_class,
-                position: 0,
-                pages: &state_page,
-                reset: false,
-                writable: true,
-            }],
-            None,
-        )
-        .unwrap();
-    assert_eq!(handle.mapped_chunks(), 2);
+        cache
+            .sync_entries(
+                [PendingEntry {
+                    imported: false,
+                    slot: 10,
+                    class: ovw_class,
+                    position: 0,
+                    pages: &state_page,
+                    reset: false,
+                    writable: true,
+                }],
+                None,
+            )
+            .unwrap();
+        assert_eq!(handle.mapped_chunks(), 2);
 
-    assert!(matches!(
-        cache.sync_entries(
-            [PendingEntry {
-                imported: false,
-                slot: 19,
-                class: ovw_class,
-                position: 0,
-                pages: &state_page,
-                reset: false,
-                writable: true,
-            }],
-            None,
-        ),
-        Err(crate::error::Error::Invalid(_))
-    ));
-    assert_eq!(handle.mapped_chunks(), 2);
+        assert!(matches!(
+            cache.sync_entries(
+                [PendingEntry {
+                    imported: false,
+                    slot: 19,
+                    class: ovw_class,
+                    position: 0,
+                    pages: &state_page,
+                    reset: false,
+                    writable: true,
+                }],
+                None,
+            ),
+            Err(crate::error::Error::Invalid(_))
+        ));
+        assert_eq!(handle.mapped_chunks(), 2);
 
-    // Pre-mapping chunk 2 covers all 20 slots; releasing idle step pages drops `mapped_step_slots`
-    // to 0 so even slot 1 is refused until off-hotpath pre-mapping restores chunks before resume.
-    assert_eq!(handle.map_to(3, None).unwrap(), 1);
-    assert_eq!(cache.mapped_step_slots(), 20);
-    assert_eq!(cache.extent().step_end(), step_end);
+        // Pre-mapping chunk 2 covers all 20 slots; releasing idle step pages drops `mapped_step_slots`
+        // to 0 so even slot 1 is refused until off-hotpath pre-mapping restores chunks before resume.
+        assert_eq!(handle.map_to(background, 3, None).unwrap(), 1);
+        assert_eq!(cache.mapped_step_slots(), 20);
+        assert_eq!(cache.extent().step_end(), step_end);
 
-    let (released_chunks, released_bytes) = handle.release_all().unwrap();
-    assert_eq!(released_chunks, 3);
-    assert_eq!(released_bytes, full_step_bytes);
-    assert_eq!(handle.mapped_chunks(), 0);
-    assert_eq!(cache.mapped_step_slots(), 0);
-    assert_eq!(cache.extent().step_end(), step_start);
+        let (released_chunks, released_bytes) = handle.release_all(background).unwrap();
+        assert_eq!(released_chunks, 3);
+        assert_eq!(released_bytes, full_step_bytes);
+        assert_eq!(handle.mapped_chunks(), 0);
+        assert_eq!(cache.mapped_step_slots(), 0);
+        assert_eq!(cache.extent().step_end(), step_start);
 
-    assert!(matches!(
-        cache.sync_entries(
-            [PendingEntry {
-                imported: false,
-                slot: 1,
-                class: ovw_class,
-                position: 0,
-                pages: &state_page,
-                reset: false,
-                writable: true,
-            }],
-            None,
-        ),
-        Err(crate::error::Error::Invalid(_))
-    ));
-    assert_eq!(handle.mapped_chunks(), 0);
+        assert!(matches!(
+            cache.sync_entries(
+                [PendingEntry {
+                    imported: false,
+                    slot: 1,
+                    class: ovw_class,
+                    position: 0,
+                    pages: &state_page,
+                    reset: false,
+                    writable: true,
+                }],
+                None,
+            ),
+            Err(crate::error::Error::Invalid(_))
+        ));
+        assert_eq!(handle.mapped_chunks(), 0);
 
-    assert_eq!(handle.map_to(2, None).unwrap(), 2);
-    assert_eq!(cache.mapped_step_slots(), 16);
-    cache
-        .sync_entries(
-            [PendingEntry {
-                imported: false,
-                slot: 10,
-                class: ovw_class,
-                position: 0,
-                pages: &state_page,
-                reset: false,
-                writable: true,
-            }],
-            None,
-        )
-        .unwrap();
-    assert_eq!(handle.mapped_chunks(), 2);
+        assert_eq!(handle.map_to(background, 2, None).unwrap(), 2);
+        assert_eq!(cache.mapped_step_slots(), 16);
+        cache
+            .sync_entries(
+                [PendingEntry {
+                    imported: false,
+                    slot: 10,
+                    class: ovw_class,
+                    position: 0,
+                    pages: &state_page,
+                    reset: false,
+                    writable: true,
+                }],
+                None,
+            )
+            .unwrap();
+        assert_eq!(handle.mapped_chunks(), 2);
+    });
 }
 
 #[test]

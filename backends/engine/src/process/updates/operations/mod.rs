@@ -46,6 +46,7 @@ use crate::scheduler::{BoundMode, Bounded, Message};
 use crate::storage::capacity::{Bound, Room};
 use crate::storage::client::StorageClient;
 use crate::worker::Worker;
+use platform::Background;
 
 /// Puts the engine to sleep (`asleep = true`, `docs/admin.md`, Operations): every scheduler drains
 /// at once with its device memory given back, as a drain to another layout does (token requests
@@ -59,6 +60,7 @@ use crate::worker::Worker;
 /// A scheduler that stopped, the Storage Server's refusal of a withdrawal, or a rank's failure;
 /// [`wake`] undoes what was done.
 pub(crate) fn sleep(
+    background: &Background,
     schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
@@ -80,7 +82,7 @@ pub(crate) fn sleep(
         let (_, withdrawn) = epoch::withdraw_from(head, index, 0);
         withdrawn.context("withdrawing the KV cache's segments for the sleep")?;
     }
-    binding.sleep()?;
+    binding.sleep(background)?;
     binding.place_peers(head, None)?;
     Ok(())
 }
@@ -95,6 +97,7 @@ pub(crate) fn sleep(
 ///
 /// A rank's failure, the Storage Server's refusal of a grant, or a scheduler that stopped.
 pub(crate) fn wake(
+    background: &Background,
     schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
@@ -103,10 +106,10 @@ pub(crate) fn wake(
         .restore_graphs()
         .context("restoring the graph pools")?;
     let held = binding.restructuring();
-    epoch::create_fitting(head, binding, None, None)?;
+    epoch::create_fitting(background, head, binding, None, None)?;
 
     // The regions are grown first, so the first request admitted finds its units.
-    let reached = epoch::grow_regions(schedulers, head, binding)?;
+    let reached = epoch::grow_regions(background, schedulers, head, binding)?;
     drop(held);
     resume(schedulers);
     Ok(reached)
@@ -133,6 +136,7 @@ pub(crate) fn wake(
 /// the additional host bytes the smallest releasable tail's blocks need when the host cannot keep
 /// them; a failed release.
 pub(crate) fn make_own_room(
+    background: &Background,
     schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
@@ -152,6 +156,7 @@ pub(crate) fn make_own_room(
             continue;
         }
         let reclaimed = reclaim::reclaim_own(
+            background,
             schedulers,
             head,
             binding,
@@ -215,6 +220,7 @@ fn room_on(head: &StorageClient, binding: &WeightBinding, gpu: [u8; 16]) -> Resu
 /// the host tier cannot keep; a scheduler that stopped, the Storage Server's refusal, or a rank's
 /// failure.
 pub(crate) fn shrink_for_limits(
+    background: &Background,
     schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
@@ -390,7 +396,7 @@ pub(crate) fn shrink_for_limits(
                 },
             };
             match epoch::return_peer_borrowed_tail(
-                schedulers, head, binding, &mut held, &target, options,
+                background, schedulers, head, binding, &mut held, &target, options,
             )? {
                 epoch::PeerTailReturn::Ready { layout, .. }
                 | epoch::PeerTailReturn::Rehomed { layout, .. } => {
@@ -516,6 +522,7 @@ pub(crate) fn shrink_for_limits(
         };
         // What the head withdrew is released whatever stopped the withdrawals.
         binding.release_segments_bounded(
+            background,
             &groups,
             number,
             u32::try_from(from).unwrap_or(u32::MAX),
@@ -549,6 +556,7 @@ pub(crate) fn shrink_for_limits(
 /// As [`shrink_for_limits`], with nothing changed, when the cache cannot give back enough; the
 /// quota's refusal of the new limit.
 pub(crate) fn set_shares(
+    background: &Background,
     schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
@@ -558,7 +566,9 @@ pub(crate) fn set_shares(
 ) -> Result<()> {
     let lowered = binding.lowered_limits(fractions)?;
     if !lowered.is_empty() {
-        shrink_for_limits(schedulers, head, binding, &lowered, demote, wait)?;
+        shrink_for_limits(
+            background, schedulers, head, binding, &lowered, demote, wait,
+        )?;
     }
     binding
         .set_fractions(fractions)
@@ -583,13 +593,14 @@ pub(crate) fn flush(schedulers: &[Sender<Message>]) -> Result<()> {
 ///
 /// As [`WeightBinding::commit_experts`], or a scheduler that stopped.
 pub(crate) fn commit_experts(
+    background: &Background,
     schedulers: &[Sender<Message>],
     binding: &WeightBinding,
     order: &BTreeMap<String, Vec<u32>>,
 ) -> Result<Vec<WeightsUpdated>> {
     at_boundary(schedulers, || {
         binding
-            .commit_experts(order)
+            .commit_experts(background, order)
             .context("putting the experts' new order in place")
     })
 }
@@ -604,6 +615,7 @@ pub(crate) fn commit_experts(
 ///
 /// The operation's failure on a rank of this process or of a peer.
 pub(crate) fn on_ranks(
+    background: &Background,
     binding: &Arc<WeightBinding>,
     operation: &RankOperation,
 ) -> Result<RankReports> {
@@ -613,7 +625,7 @@ pub(crate) fn on_ranks(
     let slot_ctx = crate::process::control::host::EpochContext::current();
     let (here, peers) = std::thread::scope(|scope| {
         let peers = slot_ctx.spawn_scoped(scope, || binding.on_peers(operation));
-        (here(binding, operation), peers.join())
+        (here(background, binding, operation), peers.join())
     });
     let mut reports = here?;
     let peers = peers.map_err(|_| anyhow!("relaying a rank operation to the peers panicked"))??;
@@ -628,24 +640,28 @@ pub(crate) fn on_ranks(
 /// # Errors
 ///
 /// The operation's failure.
-fn here(binding: &Arc<WeightBinding>, operation: &RankOperation) -> Result<RankReports> {
+fn here(
+    background: &Background,
+    binding: &Arc<WeightBinding>,
+    operation: &RankOperation,
+) -> Result<RankReports> {
     Ok(match operation {
         RankOperation::PrepareExperts { orders } => {
-            RankReports::ExpertAllocations(binding.prepare_experts(orders)?)
+            RankReports::ExpertAllocations(binding.prepare_experts(background, orders)?)
         }
         RankOperation::StartExperts => {
-            binding.start_experts()?;
+            binding.start_experts(background)?;
             RankReports::None
         }
         RankOperation::AbortExperts => {
-            binding.abort_experts()?;
+            binding.abort_experts(background)?;
             RankReports::None
         }
         RankOperation::LoadAdapter { slot, path } => {
-            RankReports::Adapters(binding.load_adapter(*slot, path)?)
+            RankReports::Adapters(binding.load_adapter(background, *slot, path)?)
         }
         RankOperation::UnloadAdapter { slot } => {
-            RankReports::Adapters(binding.unload_adapter(*slot))
+            RankReports::Adapters(binding.unload_adapter(background, *slot))
         }
         // The step values and host probes are no rank's: each process takes them directly
         // ([`operate`]).
@@ -678,8 +694,9 @@ pub(crate) fn operator(
         Option<Arc<crate::probes::Probing>>,
     ),
 ) -> Operate {
-    Box::new(move |operation| {
+    Box::new(move |background, operation| {
         operate(
+            background,
             (&binding, &workers),
             (&peer_modules, &sanitizer, &hosts, &*tuning),
             (&nvtx_ranges, &kernel_records, probing.as_deref()),
@@ -707,6 +724,7 @@ pub(crate) fn operator(
 ///
 /// What the operation fails with.
 fn operate(
+    background: &Background,
     (binding, workers): (&Arc<WeightBinding>, &[std::sync::Weak<Worker>]),
     (peer_modules, sanitizer, hosts, tuning): (
         &Arc<PeerModules>,
@@ -723,7 +741,7 @@ fn operate(
 ) -> Result<OperatedReply> {
     use DataOperation as Operation;
 
-    let operation = match binding.run_data_operation(operation)? {
+    let operation = match binding.run_data_operation(background, operation)? {
         Ok(reply) => return Ok(reply),
         Err(remaining) => remaining,
     };
@@ -732,7 +750,7 @@ fn operate(
             OperatedReply::Bool(peer_modules.await_staged(generation)?)
         }
         Operation::LoadModules { generation } => {
-            peer_modules.run_load(generation)?;
+            peer_modules.run_load(background, generation)?;
             OperatedReply::Unit
         }
         Operation::AwaitRoom { generation } => {
@@ -746,7 +764,7 @@ fn operate(
             OperatedReply::Bool(peer_modules.await_prepare(generation)?)
         }
         Operation::PrepareWorkers { generation } => {
-            peer_modules.run_prepare(generation)?;
+            peer_modules.run_prepare(background, generation)?;
             OperatedReply::Unit
         }
         Operation::Reclaim => {
@@ -758,7 +776,7 @@ fn operate(
                         .ok_or_else(|| anyhow::anyhow!("peer worker closed before reclaim"))
                 })
                 .collect::<Result<_>>()?;
-            super::generation::reclaim_local(&live_workers, binding)?;
+            super::generation::reclaim_local(background, &live_workers, binding)?;
             OperatedReply::Unit
         }
         Operation::StartSanitizerMember(start) => {
@@ -807,7 +825,18 @@ fn operate(
                     bindings: attach.bindings.clone(),
                     parts: Vec::new(),
                 };
-                if let Err(error) = hosts.attach_host_with_limit(peer_attach) {
+                // This peer's parts register the units the grow makes active before its Storage
+                // Server grows the region.
+                let attached = binding
+                    .register_host_ahead(
+                        background,
+                        Some(hosts.deployment()),
+                        &attach.region.name,
+                        attach.region.units,
+                    )
+                    .map_err(anyhow::Error::from)
+                    .and_then(|_| hosts.attach_host_with_limit(peer_attach).map(drop));
+                if let Err(error) = attached {
                     for name in peer_attached {
                         if rollback_names.contains(&name) {
                             let _ = hosts.detach_host(name);
@@ -817,8 +846,12 @@ fn operate(
                 }
                 peer_attached.push(attach.region.name.clone());
             }
-            match binding.attach_temporary_host_parts_here(&attachments, &entries, &rollback_names)
-            {
+            match binding.attach_temporary_host_parts_here(
+                background,
+                &attachments,
+                &entries,
+                &rollback_names,
+            ) {
                 Ok(places) => OperatedReply::Places(places),
                 Err(error) => {
                     for name in &rollback_names {
@@ -846,7 +879,7 @@ fn operate(
             hosts.reclaim_failed(gpu, &reason)?;
             OperatedReply::Unit
         }
-        Operation::Rank(operation) => OperatedReply::Rank(here(binding, &operation)?),
+        Operation::Rank(operation) => OperatedReply::Rank(here(background, binding, &operation)?),
         _ => unreachable!("handled by WeightBinding::run_data_operation"),
     };
     Ok(reply)

@@ -71,8 +71,9 @@ impl EpochLoop {
         let config = self.launch.engine_config.clone();
         self.dispatch(FnJob::new(
             Lane::Detached("reclaim"),
-            move || {
+            move |background| {
                 let result = operations::reclaim::reclaim_queued_gpu(
+                    background,
                     &schedulers,
                     &head,
                     &binding,
@@ -104,7 +105,7 @@ impl EpochLoop {
                 }
                 result
             },
-            move |result, proc: &mut EpochLoop| {
+            move |result, proc: &mut EpochLoop, _| {
                 if let Err(error) = result
                     && crate::error::has_partial_unmap(&error)
                 {
@@ -137,10 +138,10 @@ impl EpochLoop {
 
         self.dispatch(FnJob::new(
             Lane::Detached("close-host"),
-            move || {
+            move |_| {
                 operations::reclaim::close_switch_hosts(&schedulers, &head, &binding, &switch_host)
             },
-            |result, _proc: &mut EpochLoop| {
+            |result, _proc: &mut EpochLoop, _| {
                 if let Err(error) = result {
                     tracing::warn!(
                         %error,
@@ -201,7 +202,8 @@ impl EpochLoop {
         let switch_host = Arc::clone(&self.storage.switch_host);
         self.dispatch(FnJob::new(
             Lane::Serial,
-            move || match operations::reclaim::lift_reclaim(
+            move |background| match operations::reclaim::lift_reclaim(
+                background,
                 &schedulers,
                 &head,
                 &binding,
@@ -219,7 +221,7 @@ impl EpochLoop {
                     false
                 }
             },
-            |should_grow, proc| {
+            |should_grow, proc, _| {
                 if should_grow {
                     proc.close_switch_hosts();
                     proc.request_grow(GrowTrigger::ReclaimLifted);
@@ -253,8 +255,8 @@ impl EpochLoop {
         let relist_predecessor = engine.transition.relist_predecessor.take();
         if let Some(head) = engine.execution.head.as_ref() {
             let control = self.jobs.control();
-            match operations::reclaim::ReclaimWatch::start(head, move |signal| {
-                let _ = control.post(move |proc| match signal {
+            match operations::reclaim::ReclaimWatch::start(head, move |_, signal| {
+                let _ = control.post(move |proc, _| match signal {
                     operations::reclaim::ReclaimSignal::Reclaim { gpu, bytes } => {
                         proc.on_reclaim(gpu, bytes);
                     }
@@ -282,13 +284,13 @@ impl EpochLoop {
                         if let Some(binding) = binding.upgrade() {
                             binding.record_peer_gpu(remote_rank, gpu);
                         }
-                        let _ = control.post(move |proc| proc.on_reclaim(gpu, bytes));
+                        let _ = control.post(move |proc, _| proc.on_reclaim(gpu, bytes));
                     }
                     crate::executor::messages::PeerReclaim::LiftReclaim { gpu } => {
                         if let Some(binding) = binding.upgrade() {
                             binding.record_peer_gpu(remote_rank, gpu);
                         }
-                        let _ = control.post(move |proc| proc.on_lift_reclaim(gpu));
+                        let _ = control.post(move |proc, _| proc.on_lift_reclaim(gpu));
                     }
                 });
                 // The member a peer holds of this epoch's sanitizer books storage outside every
@@ -300,7 +302,7 @@ impl EpochLoop {
                 // dropped, which refuses it.
                 let control = self.jobs.control();
                 remote.on_room_ask(move |ask| {
-                    let _ = control.post(move |proc| {
+                    let _ = control.post(move |proc, _| {
                         let needed = ask.needed.clone();
                         proc.own_room(
                             (needed, crate::storage::capacity::Bound::Device),
@@ -321,12 +323,12 @@ impl EpochLoop {
             let notify = upstream.reclaim_notifier();
             let peer_binding = Arc::downgrade(&engine.execution.binding);
             let peer_head = peer_hosts.clone();
-            match operations::reclaim::ReclaimWatch::start(peer_hosts, move |signal| {
+            match operations::reclaim::ReclaimWatch::start(peer_hosts, move |background, signal| {
                 let peer_signal = match signal {
                     operations::reclaim::ReclaimSignal::Reclaim { gpu, bytes } => {
-                        let freed = peer_binding
-                            .upgrade()
-                            .map_or(0, |binding| binding.release_free_slabs_for_gpu(gpu, bytes));
+                        let freed = peer_binding.upgrade().map_or(0, |binding| {
+                            binding.release_free_slabs_for_gpu(background, gpu, bytes)
+                        });
                         if bytes > 0 && freed >= bytes {
                             if let Err(error) = peer_head.reclaimed(gpu, false) {
                                 tracing::warn!(
@@ -435,8 +437,8 @@ impl EpochLoop {
         if let (Some(predecessor), Some(sanitizer)) = (predecessor, self.sanitizer.handle.clone()) {
             return self.dispatch(FnJob::new(
                 Lane::Serial,
-                move || sanitizer.succeed(predecessor).map(Some),
-                |sanitized, proc: &mut EpochLoop| proc.sanitized(sanitized),
+                move |_| sanitizer.succeed(predecessor).map(Some),
+                |sanitized, proc: &mut EpochLoop, _| proc.sanitized(sanitized),
             ));
         }
         if let Some(predecessor) = predecessor
@@ -608,8 +610,8 @@ impl EpochLoop {
             let binding = Arc::clone(&engine.execution.binding);
             return self.dispatch(FnJob::new(
                 Lane::Serial,
-                move || binding.suspend_graphs(),
-                |suspended, proc: &mut EpochLoop| match suspended {
+                move |_| binding.suspend_graphs(),
+                |suspended, proc: &mut EpochLoop, _| match suspended {
                     Ok(()) => proc.park(),
                     Err(error) => {
                         let reason = format!("suspending the graph storage: {error}");
@@ -634,8 +636,10 @@ impl EpochLoop {
             let epoch = self.launch.epoch;
             return self.dispatch(FnJob::new(
                 Lane::Serial,
-                move || epoch::ready_promotion(&schedulers, &head, &binding, epoch),
-                |readied, proc: &mut EpochLoop| proc.readied(readied),
+                move |background| {
+                    epoch::ready_promotion(background, &schedulers, &head, &binding, epoch)
+                },
+                |readied, proc: &mut EpochLoop, _| proc.readied(readied),
             ));
         }
         self.park();
@@ -712,10 +716,11 @@ impl EpochLoop {
         self.storage.promoted = Some(promoted);
         self.dispatch(FnJob::new(
             Lane::Serial,
-            move || {
+            move |background| {
                 // The operations thread takes the opening after the jobs queued before it.
                 let queued_ms = promoted.elapsed().as_secs_f64() * 1e3;
-                let opened = epoch::promote(&schedulers, head.as_ref(), &binding, readied);
+                let opened =
+                    epoch::promote(background, &schedulers, head.as_ref(), &binding, readied);
                 if let Ok(opening) = &opened {
                     tracing::info!(
                         queued_ms,
@@ -730,7 +735,7 @@ impl EpochLoop {
                 }
                 opened
             },
-            move |opened, proc: &mut EpochLoop| proc.opened(promote_gen, opened),
+            move |opened, proc: &mut EpochLoop, _| proc.opened(promote_gen, opened),
         ));
     }
 
@@ -808,8 +813,10 @@ impl EpochLoop {
         {
             self.dispatch(FnJob::new(
                 Lane::Serial,
-                move || settle_retired_predecessor(&schedulers, &binding, predecessor),
-                move |retired, proc| {
+                move |background| {
+                    settle_retired_predecessor(background, &schedulers, &binding, predecessor)
+                },
+                move |retired, proc, _| {
                     if retired {
                         let _ = proc.step_control(EpochInput::PredecessorRetired { predecessor });
                     }
@@ -908,9 +915,10 @@ impl EpochLoop {
         let switch_host = Arc::clone(&self.storage.switch_host);
         self.dispatch(FnJob::new(
             Lane::Serial,
-            move || {
+            move |background| {
                 let reclaim_active = lock(&switch_host).has_active_reclaim();
                 epoch::expand_arena(
+                    background,
                     &inbox,
                     &head,
                     &binding,
@@ -923,7 +931,7 @@ impl EpochLoop {
                     },
                 )
             },
-            move |result, proc: &mut EpochLoop| {
+            move |result, proc: &mut EpochLoop, _| {
                 if let Err(error) = result {
                     if crate::error::has_partial_unmap(&error) {
                         let reason = format!(
@@ -1030,7 +1038,7 @@ impl EpochLoop {
         let (epoch, shrink) = (drain.epoch, drain.shrink);
         self.dispatch(FnJob::new(
             Lane::Serial,
-            move || {
+            move |background| {
                 let replies = epoch::drain(&schedulers, deadline, shrink, lend);
                 let idle_replies = if replies.is_ok() {
                     let mut waiters = Vec::with_capacity(schedulers.len());
@@ -1051,13 +1059,13 @@ impl EpochLoop {
                     None
                 };
                 let parked_result = if shrink && let Some(head) = head.as_ref() {
-                    epoch::release_parked_dual_segments(head, &binding)
+                    epoch::release_parked_dual_segments(background, head, &binding)
                 } else {
                     Ok(Vec::new())
                 };
                 (replies, idle_replies, parked_result)
             },
-            move |(replies, idle_replies, parked_result), proc: &mut EpochLoop| {
+            move |(replies, idle_replies, parked_result), proc: &mut EpochLoop, _| {
                 match parked_result {
                     Ok(parked_freed) => {
                         for (devices, bytes) in parked_freed {
@@ -1158,8 +1166,8 @@ impl EpochLoop {
             Lane::Detached("work"),
             // A resume drops the senders without acknowledging. A stopped scheduler
             // reports its failure through its outputs. Neither event confirms idle.
-            move || replies.into_iter().all(|reply| matches!(epoch::receive(reply), Ok(Some(())))),
-            move |confirmed, proc: &mut EpochLoop| {
+            move |_| replies.into_iter().all(|reply| matches!(epoch::receive(reply), Ok(Some(())))),
+            move |confirmed, proc: &mut EpochLoop, _| {
                 if !proc.draining_now(drain_gen) {
                     return;
                 }
@@ -1182,8 +1190,8 @@ impl EpochLoop {
                 // already dispatched finishes before the first resumed step.
                 proc.dispatch(FnJob::new(
                     Lane::Serial,
-                    move || (!cancel.is_cancelled()).then(|| binding.release_step_pages()),
-                    move |released, proc: &mut EpochLoop| {
+                    move |background| (!cancel.is_cancelled()).then(|| binding.release_step_pages(background)),
+                    move |released, proc: &mut EpochLoop, _| {
                         match released {
                             Some(Ok((devices, bytes))) if bytes > 0 && proc.draining_now(drain_gen) => {
                                 tracing::info!(
@@ -1244,7 +1252,7 @@ impl EpochLoop {
             let switch_host = Arc::clone(&self.storage.switch_host);
             self.dispatch(FnJob::new(
                 Lane::Serial,
-                move || {
+                move |_| {
                     operations::reclaim::detach_switch_hosts(
                         &schedulers,
                         &head,
@@ -1252,7 +1260,7 @@ impl EpochLoop {
                         &switch_host,
                     )
                 },
-                move |detached: Result<()>, proc: &mut EpochLoop| {
+                move |detached: Result<()>, proc: &mut EpochLoop, _| {
                     // The session is still open here, so a refusal is a failure of the detach
                     // itself; the regions it left attached retire with the session.
                     if let Err(error) = detached {
@@ -1304,8 +1312,10 @@ impl EpochLoop {
         let binding = Arc::clone(&engine.execution.binding);
         self.dispatch(FnJob::new(
             Lane::Serial,
-            move || epoch::release(&schedulers, &head, &binding, region, units),
-            move |released, proc: &mut EpochLoop| match released {
+            move |background| {
+                epoch::release(background, &schedulers, &head, &binding, region, units)
+            },
+            move |released, proc: &mut EpochLoop, _| match released {
                 // One report per host whose quotas the release freed memory in: the daemon has the
                 // target engines with ranks there grow into it.
                 Ok((devices, bytes)) => {
@@ -1500,8 +1510,9 @@ impl EpochLoop {
         };
         let switch_host = Arc::clone(&self.storage.switch_host);
         let config = self.launch.engine_config.clone();
-        self.dispatch(SilentJob::serial(move || {
+        self.dispatch(SilentJob::serial(move |background| {
             let made = operations::make_own_room(
+                background,
                 &schedulers,
                 &head,
                 &binding,
@@ -1530,8 +1541,9 @@ impl EpochLoop {
             let wait = self.launch.engine_config.worker.join_timeout;
             self.dispatch(FnJob::new(
                 Lane::Serial,
-                move || {
+                move |background| {
                     operations::shrink_for_limits(
+                        background,
                         &schedulers,
                         &head,
                         &binding,
@@ -1540,7 +1552,7 @@ impl EpochLoop {
                         wait,
                     )
                 },
-                move |result, proc: &mut EpochLoop| match result {
+                move |result, proc: &mut EpochLoop, _| match result {
                     Ok(()) => proc.on_ranks(front, id, Ok(RankOperation::StartExperts)),
                     Err(error) => proc.operated(front, id, Err(error)),
                 },
@@ -1696,7 +1708,7 @@ mod tests {
             let finish = done
                 .recv_timeout(LONG)
                 .expect("immediate Promote completion");
-            finish.apply(&mut main);
+            platform::background::run(platform::Admission::Immediate, |bg| finish.apply(&mut main, bg));
         }
         assert_eq!(
             release_calls.load(Ordering::Acquire),
@@ -1719,7 +1731,7 @@ mod tests {
         drain1_tx.send(()).unwrap();
         for _ in 0..2 {
             let stale_finish = done.recv_timeout(LONG).expect("stale Drain #1 completion");
-            stale_finish.apply(&mut main);
+            platform::background::run(platform::Admission::Immediate, |bg| stale_finish.apply(&mut main, bg));
         }
 
         // Flush `Lane::Serial` with a deterministic barrier job so any wrongly enqueued
@@ -1727,14 +1739,14 @@ mod tests {
         let (flushed_tx, flushed_rx) = crossbeam_channel::bounded(1);
         main.dispatch(FnJob::new(
             Lane::Serial,
-            || (),
-            move |(), _| {
+            |_| (),
+            move |(), _, _| {
                 let _ = flushed_tx.send(());
             },
         ));
         while flushed_rx.try_recv().is_err() {
             let finish = done.recv_timeout(LONG).expect("serial flush completion");
-            finish.apply(&mut main);
+            platform::background::run(platform::Admission::Immediate, |bg| finish.apply(&mut main, bg));
         }
         assert_eq!(
             release_calls.load(Ordering::Acquire),
@@ -1748,7 +1760,7 @@ mod tests {
         idle2_tx.send(()).unwrap();
         while release_calls.load(Ordering::Acquire) < 1 {
             let finish = done.recv_timeout(LONG).expect("Drain #2 idle completion");
-            finish.apply(&mut main);
+            platform::background::run(platform::Admission::Immediate, |bg| finish.apply(&mut main, bg));
         }
         assert_eq!(release_calls.load(Ordering::Acquire), 1);
 
@@ -1757,7 +1769,7 @@ mod tests {
         drain2_tx.send(()).unwrap();
         while main.control.lifecycle() != Lifecycle::Parked {
             let finish = done.recv_timeout(LONG).expect("Drain #2 finish");
-            finish.apply(&mut main);
+            platform::background::run(platform::Admission::Immediate, |bg| finish.apply(&mut main, bg));
         }
         main.command(proto::process::Command {
             kind: Some(proto::process::command::Kind::Promote(
@@ -1766,7 +1778,7 @@ mod tests {
         });
         while main.control.lifecycle() != Lifecycle::Serving {
             let finish = done.recv_timeout(LONG).expect("Promote before Drain #3");
-            finish.apply(&mut main);
+            platform::background::run(platform::Admission::Immediate, |bg| finish.apply(&mut main, bg));
         }
         let gen_before_3 = main.control.drain_gen();
         main.drain(proto::process::Drain {
@@ -1782,7 +1794,7 @@ mod tests {
         );
         while main.control.lifecycle() != Lifecycle::Parked {
             let finish = done.recv_timeout(LONG).expect("Drain #3 finish");
-            finish.apply(&mut main);
+            platform::background::run(platform::Admission::Immediate, |bg| finish.apply(&mut main, bg));
         }
 
         drop(main);
@@ -1900,21 +1912,21 @@ mod tests {
         });
         while main.control.lifecycle() != Lifecycle::Parked {
             let finish = done.recv_timeout(LONG).expect("peer drain completion");
-            finish.apply(&mut main);
+            platform::background::run(platform::Admission::Immediate, |bg| finish.apply(&mut main, bg));
         }
 
         // Flush `Lane::Serial` to guarantee no delayed `release_step_pages` job was queued.
         let (flushed_tx, flushed_rx) = crossbeam_channel::bounded(1);
         main.dispatch(FnJob::new(
             Lane::Serial,
-            || (),
-            move |(), _| {
+            |_| (),
+            move |(), _, _| {
                 let _ = flushed_tx.send(());
             },
         ));
         while flushed_rx.try_recv().is_err() {
             let finish = done.recv_timeout(LONG).expect("serial flush completion");
-            finish.apply(&mut main);
+            platform::background::run(platform::Admission::Immediate, |bg| finish.apply(&mut main, bg));
         }
         assert_eq!(
             release_calls.load(Ordering::Acquire),
@@ -2253,8 +2265,8 @@ mod tests {
         let (flushed, flush) = crossbeam_channel::bounded(1);
         main.dispatch(FnJob::new(
             Lane::Serial,
-            || (),
-            move |(), _| {
+            |_| (),
+            move |(), _, _| {
                 let _ = flushed.send(());
             },
         ));
@@ -2262,7 +2274,7 @@ mod tests {
             let finish = done
                 .recv_timeout(LONG)
                 .expect("the operations thread is free");
-            finish.apply(&mut main);
+            platform::background::run(platform::Admission::Immediate, |bg| finish.apply(&mut main, bg));
         }
 
         assert_eq!(
@@ -2338,20 +2350,20 @@ mod tests {
             });
             while released.load(Ordering::Acquire) == 0 {
                 let finish = done.recv_timeout(LONG).expect("the idle drain's release");
-                finish.apply(&mut main);
+                platform::background::run(platform::Admission::Immediate, |bg| finish.apply(&mut main, bg));
             }
             // The release's report follows its answer on the control thread.
             let (flushed, flush) = crossbeam_channel::bounded(1);
             main.dispatch(FnJob::new(
                 Lane::Serial,
-                || (),
-                move |(), _| {
+                |_| (),
+                move |(), _, _| {
                     let _ = flushed.send(());
                 },
             ));
             while flush.try_recv().is_err() {
                 let finish = done.recv_timeout(LONG).expect("the release's report");
-                finish.apply(&mut main);
+                platform::background::run(platform::Admission::Immediate, |bg| finish.apply(&mut main, bg));
             }
 
             assert_eq!(
@@ -2380,7 +2392,7 @@ mod tests {
             reply.send(()).unwrap();
             while main.control.lifecycle() != Lifecycle::Parked {
                 let finish = done.recv_timeout(LONG).expect("the drain's end");
-                finish.apply(&mut main);
+                platform::background::run(platform::Admission::Immediate, |bg| finish.apply(&mut main, bg));
             }
             assert!(
                 reports(&mut daemon)
@@ -2500,7 +2512,7 @@ mod tests {
             let finish = done
                 .recv_timeout(LONG)
                 .expect("fatal partial-unmap failure");
-            finish.apply(&mut main);
+            platform::background::run(platform::Admission::Immediate, |bg| finish.apply(&mut main, bg));
         }
         assert_eq!(main.control.lifecycle(), Lifecycle::Failed);
 
@@ -2733,7 +2745,7 @@ mod tests {
             let finish = done
                 .recv_timeout(LONG)
                 .expect("fatal partial-unmap failure from drain parked release");
-            finish.apply(&mut main);
+            platform::background::run(platform::Admission::Immediate, |bg| finish.apply(&mut main, bg));
         }
         assert_eq!(main.control.lifecycle(), Lifecycle::Failed);
 
@@ -2828,7 +2840,7 @@ mod tests {
             let finish = done
                 .recv_timeout(LONG)
                 .expect("overtaking drain completion");
-            finish.apply(&mut main);
+            platform::background::run(platform::Admission::Immediate, |bg| finish.apply(&mut main, bg));
         }
         assert_eq!(main.control.lifecycle(), Lifecycle::Parked);
     }
@@ -2927,7 +2939,7 @@ mod tests {
             let finish = done
                 .recv_timeout(LONG)
                 .expect("overtaking drain completion from Parked");
-            finish.apply(&mut main);
+            platform::background::run(platform::Admission::Immediate, |bg| finish.apply(&mut main, bg));
         }
         assert_eq!(main.control.lifecycle(), Lifecycle::Parked);
 

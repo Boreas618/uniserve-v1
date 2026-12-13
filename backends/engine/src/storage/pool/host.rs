@@ -13,7 +13,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use platform::{DeviceId, Stream};
+use platform::{Background, DeviceId, Stream};
 use storage::runtime::Page;
 
 use super::host_pages::{self, HostPart, HostParts};
@@ -181,6 +181,7 @@ impl HostCache {
     /// The server's refusal of a part, a part of no unit, or a part the process mapped with
     /// other bytes of a unit.
     pub(crate) fn map(
+        background: &Background,
         (mapped, client): (&HostParts, &StorageClient),
         device: DeviceId,
         (regions, part): (&[Option<HostRegionSpec<'_>>], u32),
@@ -196,11 +197,11 @@ impl HostCache {
                 continue;
             }
             let held = mapped.map(
+                background,
                 client,
                 device,
                 (spec.name, part),
-                spec.part_bytes,
-                Some(spec.active_units),
+                (spec.part_bytes, Some(spec.active_units)),
                 numa_node,
             )?;
             parts.insert(spec.name.to_owned(), held);
@@ -230,25 +231,27 @@ impl HostCache {
     /// Maps and incrementally registers temporary switch-time host parts `entries` (`(class,
     /// region_name, part_bytes, region_number, active_units)` each) for `part` on `device`
     /// outside `KvStorage`'s mutex.
+    ///
+    /// Registering a part's host segments with the device excludes the process's graph launches
+    /// while each registration runs, so it enters the driver's gate as the caller's `background`
+    /// admits it: a caller beside online steps holds one that yields to them
+    /// ([`platform::Admission::Slack`]).
     pub(crate) fn map_temporary(
+        background: &Background,
         (mapped, client): (&HostParts, &StorageClient),
         device: DeviceId,
         entries: &[(u8, String, u64, u8, Option<u32>)],
         part: u32,
     ) -> Result<Vec<MappedTemporaryHost>> {
         let numa_node = host_pages::numa_node(device);
-        // Registering a part's host segments with the device excludes the process's graph
-        // launches while each registration runs: it enters in the slack of the online steps in
-        // flight.
-        let _slack = platform::step_slack::StepSlack::new().enter();
         let mut ready = Vec::with_capacity(entries.len());
         for (class, name, bytes, region, active_units) in entries {
             let held = mapped.map(
+                background,
                 client,
                 device,
                 (name, part),
-                *bytes,
-                *active_units,
+                (*bytes, *active_units),
                 numa_node,
             )?;
             ready.push(MappedTemporaryHost {

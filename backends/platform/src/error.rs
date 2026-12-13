@@ -155,6 +155,19 @@ pub enum Error {
     #[error("the cuda-reclaim background thread exited unexpectedly")]
     ReclaimThreadExited,
 
+    /// A carve from a device's reserved page-locked staging found no room
+    /// ([`crate::PinnedBuffer::carve`]): its owner reserved less than it carves.
+    #[error(
+        "the page-locked staging reserved for device {} holds {reserved} bytes and no free span \
+         of {bytes} bytes",
+        device.0
+    )]
+    PinnedReserve {
+        device: crate::DeviceId,
+        bytes: usize,
+        reserved: usize,
+    },
+
     /// A device operation violated a rule of the verified device interface
     /// (`hlse_core::device::DeviceModel`, `crate::ledger`).
     #[error("device ledger refused {0}")]

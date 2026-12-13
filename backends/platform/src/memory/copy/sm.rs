@@ -15,6 +15,7 @@
 //! launch so a write through a dual-mapped `rw` alias can never overlap a subsequent kernel read
 //! through its `ro` alias on the same stream.
 
+use crate::Background;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -253,18 +254,26 @@ impl SmCopier {
     ///
     /// Fails if the driver cannot query device attributes, load [`BATCHED_SM_COPY_PTX`], or
     /// allocate the pinned host staging ring.
-    pub fn new(device: DeviceId) -> Result<Self> {
-        Self::create(device, None)
+    pub fn new(background: &Background, device: DeviceId) -> Result<Self> {
+        Self::create(background, device, None)
     }
 
     /// Creates a copier on `device` with an explicit `ring_bytes` descriptor staging ring.
-    pub fn with_host_ring(device: DeviceId, ring_bytes: usize) -> Result<Self> {
-        Self::create(device, Some(ring_bytes))
+    pub fn with_host_ring(
+        background: &Background,
+        device: DeviceId,
+        ring_bytes: usize,
+    ) -> Result<Self> {
+        Self::create(background, device, Some(ring_bytes))
     }
 
-    fn create(device: DeviceId, ring_bytes: Option<usize>) -> Result<Self> {
+    fn create(
+        background: &Background,
+        device: DeviceId,
+        ring_bytes: Option<usize>,
+    ) -> Result<Self> {
         let handle = Device::new(device)?;
-        let library = Library::load(&handle, BATCHED_SM_COPY_PTX)?;
+        let library = Library::load(background, &handle, BATCHED_SM_COPY_PTX)?;
         let kernel = library.kernel(KERNEL_NAME)?;
         let blocks_per_sm = kernel
             .max_active_blocks_per_multiprocessor(THREADS_PER_BLOCK, 0)
@@ -277,7 +286,7 @@ impl SmCopier {
                 std::mem::size_of::<SmCopyDesc>()
             )));
         }
-        let host_ring = Arc::new(PinnedBuffer::new(device, ring_bytes)?);
+        let host_ring = Arc::new(PinnedBuffer::new(background, device, ring_bytes)?);
         Ok(Self {
             device,
             kernel,

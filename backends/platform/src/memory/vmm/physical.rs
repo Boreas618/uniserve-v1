@@ -4,6 +4,7 @@ use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
 use super::handle::{HandleType, ShareableHandle, allocation_granularity};
+use crate::Background;
 use crate::context::DeviceState;
 use crate::driver::driver;
 use crate::sys::cuda as sys;
@@ -56,9 +57,9 @@ impl PhysicalAllocation {
     /// # Errors
     ///
     /// Fails when the driver reports no granularity.
-    pub fn granularity(device: DeviceId) -> Result<usize> {
+    pub fn granularity(background: &Background, device: DeviceId) -> Result<usize> {
         let descriptor = HandleType::Descriptor.granularity(device)?;
-        let probed = HandleType::probe(device)?.granularity(device)?;
+        let probed = HandleType::probe(background, device)?.granularity(device)?;
         // Both are powers of two, so the larger is a multiple of the other.
         Ok(descriptor.max(probed))
     }
@@ -75,9 +76,13 @@ impl PhysicalAllocation {
     ///
     /// Fails when `bytes` is not a positive multiple of the descriptor
     /// granularity, or the driver refuses.
-    pub fn create(device: DeviceId, bytes: usize) -> Result<(Self, OwnedFd)> {
-        let local = crate::memory::private::lock_device_window(device);
-        Self::create_with_lock(device, bytes, &local)
+    pub fn create(
+        background: &Background,
+        device: DeviceId,
+        bytes: usize,
+    ) -> Result<(Self, OwnedFd)> {
+        let local = crate::memory::private::lock_device_window(background, device);
+        Self::create_with_lock(background, device, bytes, &local)
     }
 
     /// Creates `bytes` of process-local unexported physical storage on `device`
@@ -86,7 +91,11 @@ impl PhysicalAllocation {
     /// Used by in-process slab pools that map handles exclusively into this process's
     /// [`crate::DualMapping`] reservations. Counted in [`created_bytes`] while held so NVML
     /// window accounting stays aligned.
-    pub(crate) fn create_private(device: DeviceId, bytes: usize) -> Result<Self> {
+    pub(crate) fn create_private(
+        background: &Background,
+        device: DeviceId,
+        bytes: usize,
+    ) -> Result<Self> {
         let granularity =
             allocation_granularity(device, sys::CU_MEM_HANDLE_TYPE_NONE, "private allocations")?;
         if bytes == 0 || !bytes.is_multiple_of(granularity) {
@@ -97,13 +106,13 @@ impl PhysicalAllocation {
         }
         let properties =
             sys::CUmemAllocationProp::device(device.handle()?, sys::CU_MEM_HANDLE_TYPE_NONE);
-        let _local = crate::memory::private::lock_device_window(device);
+        let _local = crate::memory::private::lock_device_window(background, device);
         let context = PrimaryContext::retain(device)?;
         let _guard = context.enter()?;
         let driver = driver()?;
         let mut handle = 0;
         {
-            let _op = crate::driver_gate::enter_driver_op("cuMemCreate");
+            let _op = crate::driver_gate::enter_driver_op(background, "cuMemCreate");
             driver.check(
                 // SAFETY: the driver reads the borrowed properties and writes one fresh handle.
                 unsafe { driver.mem_create(&mut handle, bytes, &properties, 0) },
@@ -124,6 +133,7 @@ impl PhysicalAllocation {
     /// `device`'s process-local window lock (`lock_device_window`), avoiding re-entrant locking
     /// on paths like [`crate::DualMapping::create_segment`].
     pub(crate) fn create_with_lock(
+        background: &Background,
         device: DeviceId,
         bytes: usize,
         _window: &crate::memory::private::DeviceWindow,
@@ -135,7 +145,7 @@ impl PhysicalAllocation {
                  {granularity}-byte granularity"
             )));
         }
-        let fabric = HandleType::probe(device)? == HandleType::Fabric
+        let fabric = HandleType::probe(background, device)? == HandleType::Fabric
             && bytes.is_multiple_of(HandleType::Fabric.granularity(device)?);
         let mut handle_types = sys::CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
         if fabric {
@@ -151,7 +161,7 @@ impl PhysicalAllocation {
         // in-process NVML window sampling so `nvml - created_bytes` never observes an uncounted
         // handle.
         {
-            let _op = crate::driver_gate::enter_driver_op("cuMemCreate");
+            let _op = crate::driver_gate::enter_driver_op(background, "cuMemCreate");
             driver.check(
                 // SAFETY: the driver reads the borrowed properties and writes one
                 // handle to the local `handle`.
@@ -171,7 +181,7 @@ impl PhysicalAllocation {
         };
 
         let ShareableHandle::Descriptor(descriptor) =
-            ShareableHandle::export(handle, HandleType::Descriptor)?
+            ShareableHandle::export(background, handle, HandleType::Descriptor)?
         else {
             return Err(Error::invalid(
                 "a descriptor export returned a fabric handle",
@@ -179,7 +189,7 @@ impl PhysicalAllocation {
         };
         if fabric
             && let ShareableHandle::Fabric(exported) =
-                ShareableHandle::export(handle, HandleType::Fabric)?
+                ShareableHandle::export(background, handle, HandleType::Fabric)?
         {
             created.fabric = Some(exported);
         }
@@ -202,11 +212,11 @@ impl PhysicalAllocation {
 
     /// Exports a POSIX file descriptor referencing this physical allocation while its creating
     /// handle is still held.
-    pub fn export_descriptor(&self) -> Result<OwnedFd> {
+    pub fn export_descriptor(&self, background: &Background) -> Result<OwnedFd> {
         let handle = self
             .handle
             .ok_or_else(|| Error::invalid("physical allocation handle was already released"))?;
-        match ShareableHandle::export(handle, HandleType::Descriptor)? {
+        match ShareableHandle::export(background, handle, HandleType::Descriptor)? {
             ShareableHandle::Descriptor(descriptor) => Ok(descriptor),
             ShareableHandle::Fabric(_) => Err(Error::invalid(
                 "a descriptor export returned a fabric handle",
@@ -232,7 +242,7 @@ impl PhysicalAllocation {
     ///
     /// Fails when the driver refuses the release; the handle is given up
     /// either way.
-    pub fn release(mut self) -> Result<()> {
+    pub fn release(mut self, background: &Background) -> Result<()> {
         let (handle, bytes, state) = self.take_created();
         let Some(handle) = handle else {
             return Ok(());
@@ -241,9 +251,9 @@ impl PhysicalAllocation {
         // Serialize `cuMemRelease` + `sub_created_bytes` against in-process NVML window sampling
         // on the exact originating `DeviceEntry` so `nvml.process_storage(device) -
         // created_bytes(device)` never skews mid-release even if called cross-thread.
-        let _local = crate::memory::private::lock_device_window_entry(state.private());
+        let _local = crate::memory::private::lock_device_window_entry(background, state.private());
         let released = {
-            let _op = crate::driver_gate::enter_driver_op("cuMemRelease");
+            let _op = crate::driver_gate::enter_driver_op(background, "cuMemRelease");
             // SAFETY: the creating handle is this value's own reference, taken out
             // above so that the drop releases nothing more; `cuMemRelease` needs no
             // current context.
@@ -294,13 +304,13 @@ impl Drop for PhysicalAllocation {
         }
         let state = Arc::clone(&self.state);
         let bytes = self.bytes;
-        reclaim::defer(move || {
+        reclaim::defer(move |background| {
             if reclaim::discarding() {
                 return Ok(());
             }
             let driver = driver()?;
             let released = {
-                let _op = crate::driver_gate::enter_driver_op("cuMemRelease");
+                let _op = crate::driver_gate::enter_driver_op(background, "cuMemRelease");
                 // SAFETY: the creating handle is this value's own reference,
                 // released once; `cuMemRelease` needs no current context.
                 driver.check(unsafe { driver.mem_release(handle) }, "cuMemRelease")
@@ -320,55 +330,57 @@ mod tests {
 
     #[test]
     fn create_with_lock_and_reclaim_flush_never_self_deadlock_under_device_window() {
-        use std::sync::mpsc;
-        use std::time::Duration;
+        crate::background::run(crate::Admission::Immediate, |background| {
+            use std::sync::mpsc;
+            use std::time::Duration;
 
-        let scope = TestDeviceScope::new();
-        let _entered = scope.enter();
-        let device = DeviceId(0);
-        let guard = crate::memory::private::lock_device_window(device);
+            let scope = TestDeviceScope::new();
+            let _entered = scope.enter();
+            let device = DeviceId(0);
+            let guard = crate::memory::private::lock_device_window(background, device);
 
-        // Mirrors `DualMapping::create_segment`: calling `create_with_lock` while already holding
-        // `lock_device_window` must reach validation/driver check without re-acquiring the
-        // non-reentrant window mutex.
-        let err = PhysicalAllocation::create_with_lock(device, 0, &guard);
-        assert!(err.is_err());
+            // Mirrors `DualMapping::create_segment`: calling `create_with_lock` while already holding
+            // `lock_device_window` must reach validation/driver check without re-acquiring the
+            // non-reentrant window mutex.
+            let err = PhysicalAllocation::create_with_lock(background, device, 0, &guard);
+            assert!(err.is_err());
 
-        // Mirrors `TransferContext::retain`: flushing deferred drops while holding
-        // `lock_device_window` must complete without deadlocking against the reclaim worker.
-        crate::reclaim::flush().unwrap();
+            // Mirrors `TransferContext::retain`: flushing deferred drops while holding
+            // `lock_device_window` must complete without deadlocking against the reclaim worker.
+            crate::reclaim::flush(background).unwrap();
 
-        // Another thread attempting to lock the same device window must not enter until `guard`
-        // drops. Verify mutual exclusion via a shared atomic flag checked inside the critical
-        // section rather than a negative timed sleep.
-        let held = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let (started_tx, started_rx) = mpsc::channel();
-        let (entered_tx, entered_rx) = mpsc::channel();
-        let waiter_scope = scope.clone();
-        let waiter_held = std::sync::Arc::clone(&held);
-        let waiter = std::thread::spawn(move || {
-            let _waiter_entered = waiter_scope.enter();
-            let _ = started_tx.send(());
-            let _other = crate::memory::private::lock_device_window(device);
-            let saw_held = waiter_held.load(std::sync::atomic::Ordering::Acquire);
-            let _ = entered_tx.send(saw_held);
-        });
-        started_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("waiter thread did not start");
-        assert!(
-            entered_rx.try_recv().is_err(),
-            "second thread entered device window while first guard was still held"
-        );
-        held.store(false, std::sync::atomic::Ordering::Release);
-        drop(guard);
-        let saw_held = entered_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("second thread did not acquire device window after guard dropped");
-        assert!(
-            !saw_held,
-            "second thread observed first guard still held inside device window"
-        );
-        waiter.join().unwrap();
+            // Another thread attempting to lock the same device window must not enter until `guard`
+            // drops. Verify mutual exclusion via a shared atomic flag checked inside the critical
+            // section rather than a negative timed sleep.
+            let held = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let (started_tx, started_rx) = mpsc::channel();
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let waiter_scope = scope.clone();
+            let waiter_held = std::sync::Arc::clone(&held);
+            let waiter = crate::background::spawn_immediate(move |background| {
+                let _waiter_entered = waiter_scope.enter();
+                let _ = started_tx.send(());
+                let _other = crate::memory::private::lock_device_window(background, device);
+                let saw_held = waiter_held.load(std::sync::atomic::Ordering::Acquire);
+                let _ = entered_tx.send(saw_held);
+            });
+            started_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("waiter thread did not start");
+            assert!(
+                entered_rx.try_recv().is_err(),
+                "second thread entered device window while first guard was still held"
+            );
+            held.store(false, std::sync::atomic::Ordering::Release);
+            drop(guard);
+            let saw_held = entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("second thread did not acquire device window after guard dropped");
+            assert!(
+                !saw_held,
+                "second thread observed first guard still held inside device window"
+            );
+            waiter.join().unwrap();
+        })
     }
 }

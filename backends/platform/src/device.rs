@@ -1,5 +1,6 @@
 //! Devices, their ordinals, attributes, identity and storage information.
 
+use crate::Background;
 use crate::driver::driver;
 use crate::sys::cuda as sys;
 use crate::{Error, Result};
@@ -339,10 +340,10 @@ impl DeviceId {
 
     /// Releases unused device memory held by the CUDA graphs allocator on this
     /// device back to the OS/driver (`cuDeviceGraphMemTrim`).
-    pub fn trim_graph_memory(self) -> Result<()> {
+    pub fn trim_graph_memory(self, background: &Background) -> Result<()> {
         let driver = driver()?;
         let device = self.handle()?;
-        let _gate = crate::driver_gate::enter_driver_op("cuDeviceGraphMemTrim");
+        let _gate = crate::driver_gate::enter_driver_op(background, "cuDeviceGraphMemTrim");
         driver.check(
             // SAFETY: `device` is a valid CUdevice handle obtained above.
             unsafe { driver.device_graph_mem_trim(device) },

@@ -38,7 +38,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use platform::DeviceId;
+use platform::{Background, DeviceId};
 use storage::protocol::Sharing;
 use storage::{Key, Location, Mode};
 use weights::{Shape, Tensor, WeightKey};
@@ -400,10 +400,16 @@ impl HostLayers {
     ///
     /// The device's refusal of the slots, the server's of a lookup or of the host storage (the
     /// host cannot hold it), or a retained copy of another length than the plan's.
-    pub(crate) fn new(plan: Plan, client: Arc<StorageClient>, device: DeviceId) -> Result<Self> {
-        let slots = Self::slots(&plan, device, &client)?;
+    pub(crate) fn new(
+        background: &Background,
+        plan: Plan,
+        client: Arc<StorageClient>,
+        device: DeviceId,
+    ) -> Result<Self> {
+        let slots = Self::slots(background, &plan, device, &client)?;
         let keys: Vec<&WeightKey> = plan.order.iter().collect();
-        let (mut storages, mut held) = Self::map_retained(&plan, &client, device, &keys)?;
+        let (mut storages, mut held) =
+            Self::map_retained(background, &plan, &client, device, &keys)?;
 
         let missing: HashSet<&WeightKey> = plan
             .order
@@ -418,7 +424,8 @@ impl HostLayers {
                 bytes,
                 None,
             )?;
-            let mapping = Storage::map_host(descriptor, record.bytes as usize, device, true)?;
+            let mapping =
+                Storage::map_host(background, descriptor, record.bytes as usize, device, true)?;
             let index = storages.len();
             storages.push(Arc::clone(&mapping));
             for (key, offset) in &offsets {
@@ -462,10 +469,16 @@ impl HostLayers {
     /// The layers' address ranges on `device`, each mapping its slot: the slots this process
     /// creates, zeroed: a plan entry's run reads a call's weights where they lie
     /// (`ops::plan`), which may be a slot no copy filled yet, and reads zeros there.
-    fn slots(plan: &Plan, device: DeviceId, client: &StorageClient) -> Result<Arc<Storage>> {
+    fn slots(
+        background: &Background,
+        plan: &Plan,
+        device: DeviceId,
+        client: &StorageClient,
+    ) -> Result<Arc<Storage>> {
         let extent = usize::try_from(plan.extent)
             .map_err(|_| Error::Invalid("a layer's range overflows an address".into()))?;
         let slots = Storage::segmented(
+            background,
             device,
             &vec![(extent, platform::SegmentKind::ReadWrite); plan.layers.len()],
             &[],
@@ -475,12 +488,12 @@ impl HostLayers {
 
         let slot_count = plan.slots;
         let created = (0..slot_count)
-            .map(|slot| slots.create_segment(slot))
+            .map(|slot| slots.create_segment(background, slot))
             .collect::<Result<Vec<_>>>()?;
         let imports: Vec<(usize, &std::os::fd::OwnedFd)> = (slot_count..plan.layers.len())
             .map(|layer| (layer, &created[layer % slot_count]))
             .collect();
-        slots.import_segments(&imports)?;
+        slots.import_segments(background, &imports)?;
 
         let stream = platform::Stream::with_transfer_priority(device)?;
         // Each slot's range is mapped above and written by nothing else yet.
@@ -497,6 +510,7 @@ impl HostLayers {
     /// [`HostLayers`] lock; returns the mapped host storages and each retained weight's `(index,
     /// offset)`.
     fn map_retained(
+        background: &Background,
         plan: &Plan,
         client: &StorageClient,
         device: DeviceId,
@@ -543,8 +557,13 @@ impl HostLayers {
                                 "an offloaded weight's storage has no descriptor".into(),
                             )
                         })?;
-                    let storage =
-                        Storage::map_host(descriptor, record.bytes as usize, device, false)?;
+                    let storage = Storage::map_host(
+                        background,
+                        descriptor,
+                        record.bytes as usize,
+                        device,
+                        false,
+                    )?;
                     storages.push(storage);
                     let index = storages.len() - 1;
                     mapped.insert(tensor.storage, index);
@@ -740,7 +759,7 @@ impl HostLayers {
     ///
     /// A weight of the plan the load did not write, or the server's refusal of the put or the
     /// lookup.
-    pub(crate) fn finish(&self) -> Result<()> {
+    pub(crate) fn finish(&self, background: &Background) -> Result<()> {
         let region = {
             let mut state = lock(&self.state);
             let Some(region) = state.region.take() else {
@@ -787,7 +806,7 @@ impl HostLayers {
         // put first, which this rank's launches copy from from here on.
         let keys: Vec<&WeightKey> = self.plan.order.iter().collect();
         let (new_storages, new_held) =
-            Self::map_retained(&self.plan, &self.client, self.device, &keys)?;
+            Self::map_retained(background, &self.plan, &self.client, self.device, &keys)?;
         if let Some(key) = self
             .plan
             .order

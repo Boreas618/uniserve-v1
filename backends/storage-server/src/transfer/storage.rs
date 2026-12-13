@@ -36,7 +36,7 @@ use std::sync::{Arc, Mutex};
 
 use ::storage::protocol::LinkEnd;
 use hlse::kv::Transport;
-use platform::{DeviceId, PeerMapping, Protection, ShareableHandle};
+use platform::{Background, DeviceId, PeerMapping, Protection, ShareableHandle};
 
 use super::TryOnce;
 use super::devices::Gpus;
@@ -208,13 +208,18 @@ impl Mapping {
     }
 
     /// Imports this device allocation onto `device` with access for every reader GPU.
-    pub(super) fn import_device(&self, device: DeviceId) -> Result<PeerMapping, String> {
+    pub(super) fn import_device(
+        &self,
+        background: &Background,
+        device: DeviceId,
+    ) -> Result<PeerMapping, String> {
         let protection = if self.writable {
             Protection::ReadWrite
         } else {
             Protection::ReadOnly
         };
         PeerMapping::import_retained(
+            background,
             device,
             &self.descriptor,
             self.length()?,
@@ -401,12 +406,17 @@ impl Fabric {
     }
 
     /// The allocation's range on the importing GPU, as its import states it.
-    pub(super) fn range(&self) -> Result<platform::DeviceRange, String> {
+    pub(super) fn range(&self, background: &Background) -> Result<platform::DeviceRange, String> {
         let mapping = self.mapping.get_or_try_init(|| {
             let bytes = usize::try_from(self.bytes)
                 .map_err(|_| "the allocation exceeds the address space".to_owned())?;
-            PeerMapping::import(self.device, &ShareableHandle::Fabric(self.handle), bytes)
-                .map_err(|error| format!("importing a fabric handle: {error}"))
+            PeerMapping::import(
+                background,
+                self.device,
+                &ShareableHandle::Fabric(self.handle),
+                bytes,
+            )
+            .map_err(|error| format!("importing a fabric handle: {error}"))
         })?;
         Ok(platform::DeviceRange::from(mapping))
     }

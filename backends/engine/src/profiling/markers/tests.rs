@@ -121,91 +121,102 @@ fn next_cell_reuses_released_slots_before_falling_back_to_shared_cell() {
 /// when no active generation attaches to device functions.
 #[test]
 fn retiring_superseded_generations_disables_recording_when_active_has_no_points() {
-    let markers = Markers::with_calibration_interval(Vec::new(), Arc::new(collect), None)
-        .expect("empty owned markers");
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let markers =
+            Markers::with_calibration_interval(background, Vec::new(), Arc::new(collect), None)
+                .expect("empty owned markers");
 
-    markers.place(
-        1,
-        Arc::new(BTreeSet::from(["toy::Layer::forward".to_owned()])),
-    );
-    assert!(markers.recording.load(Ordering::Acquire));
+        markers.place(
+            1,
+            Arc::new(BTreeSet::from(["toy::Layer::forward".to_owned()])),
+        );
+        assert!(markers.recording.load(Ordering::Acquire));
 
-    markers.place(2, Arc::default());
-    // Generation 1 may still be draining, so recording stays on until gen 1 is retired.
-    assert!(markers.recording.load(Ordering::Acquire));
+        markers.place(2, Arc::default());
+        // Generation 1 may still be draining, so recording stays on until gen 1 is retired.
+        assert!(markers.recording.load(Ordering::Acquire));
 
-    markers.retire_before(2);
-    assert!(
-        !markers.recording.load(Ordering::Acquire),
-        "recording must drop back to false once active generations place no points"
-    );
-    assert!(markers.points(2).is_empty());
+        markers.retire_before(2);
+        assert!(
+            !markers.recording.load(Ordering::Acquire),
+            "recording must drop back to false once active generations place no points"
+        );
+        assert!(markers.points(2).is_empty());
+    });
 }
 
 /// Owned [`Markers::new`] instances keep independent probe points and sinks without interfering
 /// with sibling slots.
 #[test]
 fn owned_markers_isolate_points_and_unregister_stream_clears_abandoned_state() {
-    let a = Markers::with_calibration_interval(Vec::new(), Arc::new(|_| {}), None).unwrap();
-    let b = Markers::with_calibration_interval(Vec::new(), Arc::new(|_| {}), None).unwrap();
-    a.place(1, Arc::new(BTreeSet::from(["op::a".to_owned()])));
-    assert!(a.recording.load(Ordering::Acquire));
-    assert!(!b.recording.load(Ordering::Acquire));
-    assert!(b.points(1).is_empty());
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let a = Markers::with_calibration_interval(background, Vec::new(), Arc::new(|_| {}), None)
+            .unwrap();
+        let b = Markers::with_calibration_interval(background, Vec::new(), Arc::new(|_| {}), None)
+            .unwrap();
+        a.place(1, Arc::new(BTreeSet::from(["op::a".to_owned()])));
+        assert!(a.recording.load(Ordering::Acquire));
+        assert!(!b.recording.load(Ordering::Acquire));
+        assert!(b.points(1).is_empty());
 
-    // Stream teardown releases the dedicated cell and purges only that stream's unclosed steps.
-    let mut cells = HashMap::from([(0x100usize, 1usize), (0x200usize, 2usize)]);
-    let mut launched = VecDeque::from([
-        Launched {
-            stream: 0x100,
-            step: 11,
-            batch: 7,
-        },
-        Launched {
-            stream: 0x200,
-            step: 12,
-            batch: 7,
-        },
-    ]);
-    let mut open_steps = BTreeMap::from([
-        (
-            11u32,
-            vec![Stamp {
-                time: 1,
-                marker: STEP_BEGIN,
+        // Stream teardown releases the dedicated cell and purges only that stream's unclosed steps.
+        let mut cells = HashMap::from([(0x100usize, 1usize), (0x200usize, 2usize)]);
+        let mut launched = VecDeque::from([
+            Launched {
+                stream: 0x100,
                 step: 11,
-            }],
-        ),
-        (
-            12u32,
-            vec![Stamp {
-                time: 2,
-                marker: STEP_BEGIN,
+                batch: 7,
+            },
+            Launched {
+                stream: 0x200,
                 step: 12,
-            }],
-        ),
-    ]);
+                batch: 7,
+            },
+        ]);
+        let mut open_steps = BTreeMap::from([
+            (
+                11u32,
+                vec![Stamp {
+                    time: 1,
+                    marker: STEP_BEGIN,
+                    step: 11,
+                }],
+            ),
+            (
+                12u32,
+                vec![Stamp {
+                    time: 2,
+                    marker: STEP_BEGIN,
+                    step: 12,
+                }],
+            ),
+        ]);
 
-    unregister_stream_state(&mut cells, &mut launched, &mut open_steps, 0x100);
-    assert!(!cells.contains_key(&0x100));
-    assert_eq!(cells.get(&0x200), Some(&2));
-    assert_eq!(next_cell(&cells), 1, "freed cell 1 must be reusable");
-    assert_eq!(launched.len(), 1);
-    assert_eq!(launched[0].step, 12);
-    assert!(!open_steps.contains_key(&11));
-    assert!(open_steps.contains_key(&12));
+        unregister_stream_state(&mut cells, &mut launched, &mut open_steps, 0x100);
+        assert!(!cells.contains_key(&0x100));
+        assert_eq!(cells.get(&0x200), Some(&2));
+        assert_eq!(next_cell(&cells), 1, "freed cell 1 must be reusable");
+        assert_eq!(launched.len(), 1);
+        assert_eq!(launched[0].step, 12);
+        assert!(!open_steps.contains_key(&11));
+        assert!(open_steps.contains_key(&12));
+    });
 }
 
 /// Calling [`Markers::unregister_stream`] on a device without markers is a safe no-op, while
 /// distinct owned [`Markers::new`] instances remain completely independent.
 #[test]
 fn owned_markers_unregister_stream_is_isolated_and_safe_without_device() {
-    let first = Markers::with_calibration_interval(Vec::new(), Arc::new(collect), None)
-        .expect("first markers succeeds");
-    let second = Markers::with_calibration_interval(Vec::new(), Arc::new(collect), None)
-        .expect("second markers succeeds");
-    assert!(!Arc::ptr_eq(&first, &second));
-    first.unregister_stream(DeviceId(0), 0x100);
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let first =
+            Markers::with_calibration_interval(background, Vec::new(), Arc::new(collect), None)
+                .expect("first markers succeeds");
+        let second =
+            Markers::with_calibration_interval(background, Vec::new(), Arc::new(collect), None)
+                .expect("second markers succeeds");
+        assert!(!Arc::ptr_eq(&first, &second));
+        first.unregister_stream(DeviceId(0), 0x100);
+    });
 }
 
 /// Periodic recalibration is disabled when `calibration_interval` is `None` or `Duration::ZERO`
@@ -215,41 +226,49 @@ fn owned_markers_unregister_stream_is_isolated_and_safe_without_device() {
 fn with_calibration_interval_normalizes_zero_and_enforces_recalibration_policy() {
     use std::time::{Duration, Instant};
 
-    let sample = Clock {
-        gpu: 1_000,
-        realtime: 2_000,
-        uncertainty: 50,
-    };
-    let now = Instant::now();
-    let old = now
-        .checked_sub(Duration::from_secs(61))
-        .expect("monotonic instant supports 61s subtraction");
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let sample = Clock {
+            gpu: 1_000,
+            realtime: 2_000,
+            uncertainty: 50,
+        };
+        let now = Instant::now();
+        let old = now
+            .checked_sub(Duration::from_secs(61))
+            .expect("monotonic instant supports 61s subtraction");
 
-    let disabled = Markers::with_calibration_interval(Vec::new(), Arc::new(|_| {}), None)
-        .expect("None calibration interval constructs");
-    assert_eq!(disabled.calibration_interval, None);
-    assert!(disabled.should_recalibrate(None));
-    assert!(!disabled.should_recalibrate(Some((sample, now))));
-    assert!(!disabled.should_recalibrate(Some((sample, old))));
+        let disabled =
+            Markers::with_calibration_interval(background, Vec::new(), Arc::new(|_| {}), None)
+                .expect("None calibration interval constructs");
+        assert_eq!(disabled.calibration_interval, None);
+        assert!(disabled.should_recalibrate(None));
+        assert!(!disabled.should_recalibrate(Some((sample, now))));
+        assert!(!disabled.should_recalibrate(Some((sample, old))));
 
-    let zero =
-        Markers::with_calibration_interval(Vec::new(), Arc::new(|_| {}), Some(Duration::ZERO))
-            .expect("zero calibration interval normalizes cleanly");
-    assert_eq!(zero.calibration_interval, None);
-    assert!(zero.should_recalibrate(None));
-    assert!(!zero.should_recalibrate(Some((sample, now))));
-    assert!(!zero.should_recalibrate(Some((sample, old))));
+        let zero = Markers::with_calibration_interval(
+            background,
+            Vec::new(),
+            Arc::new(|_| {}),
+            Some(Duration::ZERO),
+        )
+        .expect("zero calibration interval normalizes cleanly");
+        assert_eq!(zero.calibration_interval, None);
+        assert!(zero.should_recalibrate(None));
+        assert!(!zero.should_recalibrate(Some((sample, now))));
+        assert!(!zero.should_recalibrate(Some((sample, old))));
 
-    let periodic = Markers::with_calibration_interval(
-        Vec::new(),
-        Arc::new(|_| {}),
-        Some(Duration::from_secs(60)),
-    )
-    .expect("positive calibration interval constructs");
-    assert_eq!(periodic.calibration_interval, Some(Duration::from_secs(60)));
-    assert!(periodic.should_recalibrate(None));
-    assert!(!periodic.should_recalibrate(Some((sample, now))));
-    assert!(periodic.should_recalibrate(Some((sample, old))));
+        let periodic = Markers::with_calibration_interval(
+            background,
+            Vec::new(),
+            Arc::new(|_| {}),
+            Some(Duration::from_secs(60)),
+        )
+        .expect("positive calibration interval constructs");
+        assert_eq!(periodic.calibration_interval, Some(Duration::from_secs(60)));
+        assert!(periodic.should_recalibrate(None));
+        assert!(!periodic.should_recalibrate(Some((sample, now))));
+        assert!(periodic.should_recalibrate(Some((sample, old))));
+    });
 }
 
 /// Multi-slot device installation reuses existing per-device resources across same-layout and
@@ -408,7 +427,7 @@ fn jobs(device: DeviceId) -> builder::Jobs {
 
 /// The range markers' stamp and clock modules on `device`, compiled as the start compiles
 /// them.
-fn kernels(device: DeviceId) -> Kernels {
+fn kernels(background: &Background, device: DeviceId) -> Kernels {
     let jobs = jobs(device);
     let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../packages/kernels/builtin-kernels/kernels/sequence/range_marker");
@@ -433,7 +452,7 @@ fn kernels(device: DeviceId) -> Kernels {
             builder::Request::new(jobs.key(&source, &constants).unwrap(), &source, &constants);
         let directory = jobs.ensure(&[request]).unwrap().remove(0);
         let device = platform::Device::new(device).unwrap();
-        Arc::new(ops::compute::load(&device, &directory).unwrap())
+        Arc::new(ops::compute::load(background, &device, &directory).unwrap())
     };
     Kernels {
         stamp: load("stamp"),
@@ -443,7 +462,11 @@ fn kernels(device: DeviceId) -> Kernels {
 
 /// The modules a recorded launch table's calls reached, compiled and loaded on `device`: the
 /// generation a capture of the recorded forward launches from.
-fn installed(device: DeviceId, table: &[ops::LaunchRecord]) -> ops::Generation {
+fn installed(
+    background: &Background,
+    device: DeviceId,
+    table: &[ops::LaunchRecord],
+) -> ops::Generation {
     let jobs = jobs(device);
     let keys: std::collections::BTreeSet<builder::Key> = table
         .iter()
@@ -459,7 +482,7 @@ fn installed(device: DeviceId, table: &[ops::LaunchRecord]) -> ops::Generation {
         .into_iter()
         .zip(directories)
         .map(|(key, directory)| {
-            let image = ops::compute::load(&platform_device, &directory).unwrap();
+            let image = ops::compute::load(background, &platform_device, &directory).unwrap();
             (key, Arc::new(image))
         })
         .collect();
@@ -479,125 +502,131 @@ fn a_capture_stamps_the_attached_kernels_and_functions_at_every_replay() {
 
     const ROWS: usize = 4;
     const HIDDEN: usize = 64;
-    let device = DeviceId(0);
-    let markers = Markers::with_calibration_interval(
-        vec![(device, kernels(device))],
-        Arc::new(collect),
-        None,
-    )
-    .unwrap();
-    let points: BTreeSet<String> = [
-        "kernel::elementwise_binary".to_owned(),
-        "toy::Layer::forward".to_owned(),
-    ]
-    .into();
-    markers.place(1, Arc::new(points));
-    markers.place(2, Arc::default());
-
-    // The layer: two scalings, entered as a probed function of a module reports itself, each an
-    // `elementwise_binary` of the tree's built-in packages.
-    let forward = |x: &tensor::Tensor, gain: &tensor::Tensor| -> ops::Result<()> {
-        let _packages = ops::packages::enter(crate::runner::graphs::tests::packages());
-        let entered = ops::profiler::enter("toy::Layer::forward").unwrap();
-        let normed = crate::runner::graphs::tests::scaled(x, gain)?;
-        crate::runner::graphs::tests::scaled(&normed, gain)?;
-        if let Some(entered) = entered {
-            entered.exit().unwrap();
-        }
-        Ok(())
-    };
-
-    // The profile run, over the built-in kernels: its launch table.
-    crate::modules::kernels::ensure_base();
-    let meta = ops::Context::meta(None);
-    meta.set_kernels(Arc::new(crate::modules::kernels::meta_generation(0)));
-    meta.record_launches();
-    {
-        let _guard = meta.enter();
-        let weight = |address, dims: &[usize]| ops::meta_at(address, dims, DType::F32).unwrap();
-        forward(
-            &weight(1 << 40, &[ROWS, HIDDEN]),
-            &weight(2 << 40, &[HIDDEN]),
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let device = DeviceId(0);
+        let markers = Markers::with_calibration_interval(
+            background,
+            vec![(device, kernels(background, device))],
+            Arc::new(collect),
+            None,
         )
         .unwrap();
-    }
-    let table = meta.take_launches();
-    let generation = Arc::new(installed(device, &table));
-
-    // A forward run once carries no stamp, and a generation that places none neither.
-    let stream = Stream::with_least_priority(device).unwrap();
-    assert!(markers.profiler(&stream, &stream, 1).is_none());
-
-    // The capture, on a stream of its own beside the one the graph replays on.
-    let beside = Stream::with_least_priority(device).unwrap();
-    let region = Arc::new(DeviceAllocation::linear(device, 1 << 20).unwrap());
-    let x = Arc::new(DeviceAllocation::linear(device, 4 * ROWS * HIDDEN).unwrap());
-    let gain = Arc::new(DeviceAllocation::linear(device, 4 * HIDDEN).unwrap());
-    let on_device = |allocation: &Arc<DeviceAllocation>, dims: &[usize]| {
-        ops::retained(&allocation.lease(), dims, DType::F32, &ops::cuda(0)).unwrap()
-    };
-    let context = ops::Context::new(0, beside.clone(), generation, region.lease());
-    context.record_launches();
-    let capture = platform::Capture::begin(&beside, platform::CaptureMode::Relaxed).unwrap();
-    assert!(markers.profiler(&beside, &stream, 2).is_none());
-    context.set_profiler(markers.profiler(&beside, &stream, 1));
-    {
-        let _guard = context.enter();
-        forward(
-            &on_device(&x, &[ROWS, HIDDEN]),
-            &on_device(&gain, &[HIDDEN]),
-        )
-        .unwrap();
-    }
-    context.set_profiler(None);
-    let executable = capture.end().unwrap().instantiate().unwrap();
-
-    SPANS.lock().unwrap().clear();
-    for batch in [0x5_0000_0007_u64, 0x5_0000_0008] {
-        markers
-            .bracket(&stream, batch, || executable.launch(&stream))
-            .unwrap()
-            .unwrap();
-    }
-    stream.synchronize().unwrap();
-    markers.read_device(device);
-
-    let spans = std::mem::take(&mut *SPANS.lock().unwrap());
-    let named: Vec<(String, u64, bool)> = spans
-        .iter()
-        .map(|span| {
-            (
-                span.function.name().to_owned(),
-                span.step,
-                span.function.is_kernel(),
-            )
-        })
-        .collect();
-    let each = |batch| {
-        [
-            ("toy::Layer::forward".to_owned(), batch, true),
-            ("kernel::elementwise_binary".to_owned(), batch, true),
-            ("kernel::elementwise_binary".to_owned(), batch, true),
+        let points: BTreeSet<String> = [
+            "kernel::elementwise_binary".to_owned(),
+            "toy::Layer::forward".to_owned(),
         ]
-    };
-    let expected: Vec<(String, u64, bool)> = each(0x5_0000_0007)
-        .into_iter()
-        .chain(each(0x5_0000_0008))
-        .collect();
-    assert_eq!(named, expected);
+        .into();
+        markers.place(1, Arc::new(points));
+        markers.place(2, Arc::default());
 
-    // The function's span holds both kernels' spans of its step, on the host's clock.
-    for step in spans.chunks(3) {
-        let (function, kernels) = (&step[0], &step[1..]);
-        assert!(function.start <= function.end && function.end - function.start < 1_000_000_000);
-        for kernel in kernels {
-            assert!(function.start <= kernel.start && kernel.end <= function.end);
+        // The layer: two scalings, entered as a probed function of a module reports itself, each an
+        // `elementwise_binary` of the tree's built-in packages.
+        let forward = |x: &tensor::Tensor, gain: &tensor::Tensor| -> ops::Result<()> {
+            let _packages = ops::packages::enter(crate::runner::graphs::tests::packages());
+            let entered = ops::profiler::enter("toy::Layer::forward").unwrap();
+            let normed = crate::runner::graphs::tests::scaled(x, gain)?;
+            crate::runner::graphs::tests::scaled(&normed, gain)?;
+            if let Some(entered) = entered {
+                entered.exit().unwrap();
+            }
+            Ok(())
+        };
+
+        // The profile run, over the built-in kernels: its launch table.
+        crate::modules::kernels::ensure_base();
+        let meta = ops::Context::meta(None);
+        meta.set_kernels(Arc::new(crate::modules::kernels::meta_generation(0)));
+        meta.record_launches();
+        {
+            let _guard = meta.enter();
+            let weight = |address, dims: &[usize]| ops::meta_at(address, dims, DType::F32).unwrap();
+            forward(
+                &weight(1 << 40, &[ROWS, HIDDEN]),
+                &weight(2 << 40, &[HIDDEN]),
+            )
+            .unwrap();
         }
-        assert!(function.start.abs_diff(registry::clock::now()) < 60_000_000_000);
-    }
-    let calibration = markers
-        .device(device)
-        .ok()
-        .and_then(|markers_of| markers_of.clock());
-    assert!(calibration.is_some_and(|clock| clock.gpu > 0));
+        let table = meta.take_launches();
+        let generation = Arc::new(installed(background, device, &table));
+
+        // A forward run once carries no stamp, and a generation that places none neither.
+        let stream = Stream::with_least_priority(device).unwrap();
+        assert!(markers.profiler(&stream, &stream, 1).is_none());
+
+        // The capture, on a stream of its own beside the one the graph replays on.
+        let beside = Stream::with_least_priority(device).unwrap();
+        let region = Arc::new(DeviceAllocation::linear(background, device, 1 << 20).unwrap());
+        let x = Arc::new(DeviceAllocation::linear(background, device, 4 * ROWS * HIDDEN).unwrap());
+        let gain = Arc::new(DeviceAllocation::linear(background, device, 4 * HIDDEN).unwrap());
+        let on_device = |allocation: &Arc<DeviceAllocation>, dims: &[usize]| {
+            ops::retained(&allocation.lease(), dims, DType::F32, &ops::cuda(0)).unwrap()
+        };
+        let context = ops::Context::new(0, beside.clone(), generation, region.lease());
+        context.record_launches();
+        let capture =
+            platform::Capture::begin(background, &beside, platform::CaptureMode::Relaxed).unwrap();
+        assert!(markers.profiler(&beside, &stream, 2).is_none());
+        context.set_profiler(markers.profiler(&beside, &stream, 1));
+        {
+            let _guard = context.enter();
+            forward(
+                &on_device(&x, &[ROWS, HIDDEN]),
+                &on_device(&gain, &[HIDDEN]),
+            )
+            .unwrap();
+        }
+        context.set_profiler(None);
+        let executable = capture.end().unwrap().instantiate(background).unwrap();
+
+        SPANS.lock().unwrap().clear();
+        for batch in [0x5_0000_0007_u64, 0x5_0000_0008] {
+            markers
+                .bracket(&stream, batch, || executable.launch(&stream))
+                .unwrap()
+                .unwrap();
+        }
+        stream.synchronize().unwrap();
+        markers.read_device(device);
+
+        let spans = std::mem::take(&mut *SPANS.lock().unwrap());
+        let named: Vec<(String, u64, bool)> = spans
+            .iter()
+            .map(|span| {
+                (
+                    span.function.name().to_owned(),
+                    span.step,
+                    span.function.is_kernel(),
+                )
+            })
+            .collect();
+        let each = |batch| {
+            [
+                ("toy::Layer::forward".to_owned(), batch, true),
+                ("kernel::elementwise_binary".to_owned(), batch, true),
+                ("kernel::elementwise_binary".to_owned(), batch, true),
+            ]
+        };
+        let expected: Vec<(String, u64, bool)> = each(0x5_0000_0007)
+            .into_iter()
+            .chain(each(0x5_0000_0008))
+            .collect();
+        assert_eq!(named, expected);
+
+        // The function's span holds both kernels' spans of its step, on the host's clock.
+        for step in spans.chunks(3) {
+            let (function, kernels) = (&step[0], &step[1..]);
+            assert!(
+                function.start <= function.end && function.end - function.start < 1_000_000_000
+            );
+            for kernel in kernels {
+                assert!(function.start <= kernel.start && kernel.end <= function.end);
+            }
+            assert!(function.start.abs_diff(registry::clock::now()) < 60_000_000_000);
+        }
+        let calibration = markers
+            .device(device)
+            .ok()
+            .and_then(|markers_of| markers_of.clock());
+        assert!(calibration.is_some_and(|clock| clock.gpu > 0));
+    });
 }

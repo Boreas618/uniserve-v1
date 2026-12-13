@@ -27,6 +27,7 @@ use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
+use hlse_core::Machine as _;
 use proto::request::wire::PrecopySource;
 use storage::Key;
 use storage::runtime::{self, Completion, OwnerId, TransportCode};
@@ -325,7 +326,11 @@ impl Scheduler {
         if abandon && let Some(key) = entry.follow_key() {
             self.handoff.abandoned_follows.insert(key);
         }
-        self.exec.detaching.insert(entry.owner, entry.home);
+        self.control
+            .take(hlse_core::serving::ControlInput::StartDetach {
+                owner: entry.owner.0,
+                home: entry.home,
+            });
         self.pair.submit(runtime::Request::Detach {
             owner: entry.owner,
             after: Vec::new(),

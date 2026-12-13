@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 
 use super::*;
+use platform::Background;
 use weights::WeightLoader as _;
 
 impl WeightBinding {
@@ -14,7 +15,7 @@ impl WeightBinding {
     /// # Errors
     ///
     /// When the target cannot be the served model: the sentence names its first difference.
-    fn pair_here(&self, target: Target) -> Result<Replacement> {
+    fn pair_here(&self, background: &Background, target: Target) -> Result<Replacement> {
         let mut ranks = Vec::with_capacity(self.ranks.len());
         for rank in &self.ranks {
             let (model, weights, serving) = (
@@ -24,7 +25,9 @@ impl WeightBinding {
             );
 
             let meta = MetaWeights::new();
-            model.load(&target, &meta).map_err(Error::Invalid)?;
+            model
+                .load(background, &target, &meta)
+                .map_err(Error::Invalid)?;
             let order = meta.into_order();
 
             let pairs = paired(&serving, &order).map_err(|difference| {
@@ -38,7 +41,7 @@ impl WeightBinding {
             // a packed weight its share of an allocation.
             let mut bytes: u64 = 0;
             for (serving, _) in &pairs {
-                bytes = bytes.saturating_add(weights.replacement_bytes(serving)?);
+                bytes = bytes.saturating_add(weights.replacement_bytes(background, serving)?);
             }
             ranks.push(Share {
                 pairs,
@@ -61,7 +64,11 @@ impl WeightBinding {
     ///
     /// When a rank's load fails: everything this load published is released, and the ranks serve
     /// on as they did.
-    fn load_here(&self, mut replacement: Replacement) -> Result<Replacement> {
+    fn load_here(
+        &self,
+        background: &Background,
+        mut replacement: Replacement,
+    ) -> Result<Replacement> {
         let target = replacement.target.clone();
 
         // One rank's share of the load, copied out so no serving lock is held while the loads run.
@@ -91,9 +98,16 @@ impl WeightBinding {
                 .map(|(member, ((model, weights, serving), share))| {
                     let target = &target;
                     let slot_ctx = slot_ctx.clone();
-                    scope.spawn(move || {
+                    background.spawn_in(scope, move |background| {
                         let _ctx = slot_ctx.enter();
-                        reload(model.as_ref(), weights, serving, target, (member, share))
+                        reload(
+                            background,
+                            model.as_ref(),
+                            weights,
+                            serving,
+                            target,
+                            (member, share),
+                        )
                     })
                 })
                 .collect();
@@ -129,7 +143,7 @@ impl WeightBinding {
         }
 
         if let Some(failure) = failure {
-            self.discard_here(replacement);
+            self.discard_here(background, replacement);
             return Err(Error::Invalid(format!(
                 "the weights of {} did not load: {failure}",
                 target.checkpoint.display()
@@ -140,7 +154,7 @@ impl WeightBinding {
 
     /// Ends a replacement of this process's ranks that will not serve: what its load published
     /// goes back, and the ranks serve on.
-    fn discard_here(&self, replacement: Replacement) {
+    fn discard_here(&self, background: &Background, replacement: Replacement) {
         if !replacement.loaded {
             return;
         }
@@ -150,7 +164,7 @@ impl WeightBinding {
             let published: Vec<WeightKey> =
                 share.pairs.iter().map(|(_, new)| new.clone()).collect();
 
-            if let Err(error) = weights.forget(&published) {
+            if let Err(error) = weights.forget(background, &published) {
                 tracing::warn!(%error, "an abandoned weight load's storage was not released");
             }
         }
@@ -201,22 +215,24 @@ impl WeightBinding {
                 .map(|share| share.pairs.clone())
                 .unwrap_or_default();
 
-            Box::new(move |runners: &mut [Box<dyn Runner>]| {
-                // The worker runs this between two jobs; the observation states that the device
-                // ran every use the rank gave it, which the region permission map asks of each
-                // weight mapping it replaces.
-                let quiet = platform::quiesce(weights.device())?;
-                let moved = weights.rebind(&pairs, &quiet)?;
-                // The graphs read the weights at the addresses that were mapped again.
-                crate::profiling::storage_remapped();
+            Box::new(
+                move |background: &Background, runners: &mut [Box<dyn Runner>]| {
+                    // The worker runs this between two jobs; the observation states that the device
+                    // ran every use the rank gave it, which the region permission map asks of each
+                    // weight mapping it replaces.
+                    let quiet = platform::quiesce(background, weights.device())?;
+                    let moved = weights.rebind(background, &pairs, &quiet)?;
+                    // The graphs read the weights at the addresses that were mapped again.
+                    crate::profiling::storage_remapped();
 
-                if !suspended {
-                    for runner in runners.iter_mut() {
-                        runner.weights_changed()?;
+                    if !suspended {
+                        for runner in runners.iter_mut() {
+                            runner.weights_changed()?;
+                        }
                     }
-                }
-                Ok(moved)
-            })
+                    Ok(moved)
+                },
+            )
         });
         let moved = match moved {
             Ok(moved) => moved,
@@ -252,6 +268,7 @@ impl WeightBinding {
     /// changed.
     pub(crate) fn prepare_experts(
         &self,
+        background: &Background,
         orders: &BTreeMap<String, Vec<u32>>,
     ) -> Result<Vec<ExpertAllocation>> {
         let mut experts = lock(&self.models.experts);
@@ -285,7 +302,7 @@ impl WeightBinding {
 
         let mut target = self.target();
         target.experts.extend(orders.clone());
-        let replacement = self.pair_here(target)?;
+        let replacement = self.pair_here(background, target)?;
 
         let mut reports = Vec::with_capacity(self.ranks.len());
         for (rank, share) in self.ranks.iter().zip(&replacement.ranks) {
@@ -309,7 +326,7 @@ impl WeightBinding {
     /// When no redistribution is prepared or it started already; when a rank's copies failed,
     /// or an abort came while they ran: the redistribution is over, its storage released, and the
     /// routing did not change.
-    pub(crate) fn start_experts(&self) -> Result<()> {
+    pub(crate) fn start_experts(&self, background: &Background) -> Result<()> {
         let replacement = {
             let mut experts = lock(&self.models.experts);
             match experts.take() {
@@ -324,13 +341,13 @@ impl WeightBinding {
             }
         };
 
-        let copied = self.load_here(replacement);
+        let copied = self.load_here(background, replacement);
 
         let mut experts = lock(&self.models.experts);
         let aborted = matches!(*experts, Some(Experts::Copying { aborted: true }));
         let started = match copied {
             Ok(replacement) if aborted => {
-                self.discard_here(replacement);
+                self.discard_here(background, replacement);
                 *experts = None;
                 Err(Error::State("the expert redistribution was aborted"))
             }
@@ -355,12 +372,12 @@ impl WeightBinding {
     /// # Errors
     ///
     /// When the copies' thread panicked while it held the redistribution's state.
-    pub(crate) fn abort_experts(&self) -> Result<()> {
+    pub(crate) fn abort_experts(&self, background: &Background) -> Result<()> {
         let mut experts = lock(&self.models.experts);
         match experts.take() {
             Some(Experts::Paired(replacement) | Experts::Ready(replacement)) => {
                 drop(experts);
-                self.discard_here(replacement);
+                self.discard_here(background, replacement);
             }
             Some(Experts::Copying { .. }) => {
                 *experts = Some(Experts::Copying { aborted: true });
@@ -387,12 +404,13 @@ impl WeightBinding {
     /// As [`Self::commit_experts_here`], on any rank.
     pub(crate) fn commit_experts(
         &self,
+        background: &Background,
         order: &BTreeMap<String, Vec<u32>>,
     ) -> Result<Vec<WeightsUpdated>> {
         let responses = self.ask_peers(None, || DataOperation::CommitExperts {
             order: order.clone(),
         })?;
-        let here = self.commit_experts_here(order);
+        let here = self.commit_experts_here(background, order);
         self.reported(here, responses)
     }
 
@@ -405,6 +423,7 @@ impl WeightBinding {
     /// rank's mappings change part of the way, which poisons the epoch.
     pub(super) fn commit_experts_here(
         &self,
+        background: &Background,
         order: &BTreeMap<String, Vec<u32>>,
     ) -> Result<Vec<WeightsUpdated>> {
         let state = lock(&self.models.experts).take();
@@ -417,7 +436,7 @@ impl WeightBinding {
         };
 
         if replacement.target.experts != *order {
-            self.discard_here(replacement);
+            self.discard_here(background, replacement);
             return Err(Error::Interface(
                 "the committed order is not the one the copies were made for".into(),
             ));
@@ -438,6 +457,7 @@ impl WeightBinding {
     /// stays loaded.
     pub(crate) fn load_adapter(
         &self,
+        background: &Background,
         slot: u32,
         path: &std::path::Path,
     ) -> Result<Vec<AdapterReport>> {
@@ -460,7 +480,7 @@ impl WeightBinding {
             let (client, device) = (Arc::clone(&rank.client), rank.device);
 
             let loaded = WeightStore::new(client, device)
-                .and_then(|store| Self::load_adapter_on(&checkpoint, &names, store));
+                .and_then(|store| Self::load_adapter_on(background, &checkpoint, &names, store));
             match loaded {
                 Ok(adapter) => {
                     responses.push(AdapterReport {
@@ -470,7 +490,7 @@ impl WeightBinding {
                     adapters.push(adapter);
                 }
                 Err(error) => {
-                    Self::unload(slot, adapters);
+                    Self::unload(background, slot, adapters);
                     return Err(error);
                 }
             }
@@ -483,7 +503,7 @@ impl WeightBinding {
             "loaded an adapter's tensors"
         );
         if let Some(replaced) = lock(&self.models.adapters).insert(slot, adapters) {
-            Self::unload(slot, replaced);
+            Self::unload(background, slot, replaced);
         }
         Ok(responses)
     }
@@ -491,13 +511,15 @@ impl WeightBinding {
     /// Loads the tensors `names` of the adapter `checkpoint` through `store`, one rank's. A load
     /// that fails releases what it published.
     fn load_adapter_on(
+        background: &Background,
         checkpoint: &weights::Checkpoint,
         names: &[String],
         store: WeightStore,
     ) -> Result<Adapter> {
         let mut tensors = BTreeMap::new();
         let loaded = (|| -> Result<()> {
-            let loader = weights::CheckpointLoader::new(checkpoint, &store, None);
+            let bound = store.bound(background);
+            let loader = weights::CheckpointLoader::new(checkpoint, &bound, None);
             for name in names {
                 let shape = checkpoint
                     .tensor(name)
@@ -525,7 +547,7 @@ impl WeightBinding {
 
         // A load that failed publishes none of the allocations it packed: its weights are
         // forgotten.
-        let finished = loaded.and_then(|()| store.finish());
+        let finished = loaded.and_then(|()| store.finish(background));
         match finished {
             Ok(order) => Ok(Adapter {
                 keys: order.into_iter().map(|(key, _)| key).collect(),
@@ -536,7 +558,7 @@ impl WeightBinding {
                 drop(tensors);
                 let keys: Vec<WeightKey> =
                     store.abandon().into_iter().map(|(key, _)| key).collect();
-                if let Err(cleanup) = store.forget(&keys) {
+                if let Err(cleanup) = store.forget(background, &keys) {
                     tracing::warn!(%cleanup, "a partial adapter load's storage was not released");
                 }
                 Err(error)
@@ -545,7 +567,7 @@ impl WeightBinding {
     }
 
     /// Releases every rank's tensors of the adapter in `slot`.
-    fn unload(slot: u32, adapters: Vec<Adapter>) {
+    fn unload(background: &Background, slot: u32, adapters: Vec<Adapter>) {
         for adapter in adapters {
             let Adapter {
                 store,
@@ -556,19 +578,19 @@ impl WeightBinding {
             // Nothing reads the tensors once they are dropped, and the mappings they lie over go
             // with the store.
             drop(tensors);
-            if let Err(error) = store.forget(&keys) {
+            if let Err(error) = store.forget(background, &keys) {
                 tracing::warn!(%error, slot, "an adapter's storage was not released");
             }
         }
     }
 
     /// Releases the adapter of `slot`, on every rank.
-    pub(crate) fn unload_adapter(&self, slot: u32) -> Vec<AdapterReport> {
+    pub(crate) fn unload_adapter(&self, background: &Background, slot: u32) -> Vec<AdapterReport> {
         // A slot with no adapter is a load that failed part of the way, which the daemon cleans
         // up after: nothing is held, and nothing is owed.
         let adapters = lock(&self.models.adapters).remove(&slot);
         if let Some(adapters) = adapters {
-            Self::unload(slot, adapters);
+            Self::unload(background, slot, adapters);
         }
 
         self.ranks

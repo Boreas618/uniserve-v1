@@ -125,8 +125,13 @@ impl Scheduler {
                 conditions.len()
             )),
         };
-        let refusal = if let Some(drain) = &self.lifecycle.draining {
-            Some(super::types::migratable(drain.cause))
+        let refusal = if self.control.is_draining() {
+            let cause = self
+                .lifecycle
+                .drain
+                .as_ref()
+                .map_or(proto::request::MigrationCause::Drain, |drain| drain.cause);
+            Some(super::types::migratable(cause))
         } else if let Err(message) = &planned {
             Some(refusal(message.clone()))
         } else if self

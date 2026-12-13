@@ -1564,7 +1564,7 @@ impl Group {
     /// [`Error::Unsupported`] while a group beside this one ([`Group::beside`]) is still held,
     /// which leaves the communicator to it; the side stream's or NCCL's failure, after which the
     /// communicator's remaining resources are leaked.
-    pub fn destroy(self) -> Result<()> {
+    pub fn destroy(self, background: &platform::Background) -> Result<()> {
         if !self.is_aborted() {
             self.side.synchronize()?;
         }
@@ -1577,7 +1577,7 @@ impl Group {
         let mut communicator = communicator
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner);
-        Ok(communicator.try_destroy()?)
+        Ok(communicator.try_destroy(background)?)
     }
 
     /// Aborts the group's communicator locally without waiting on peers
@@ -1591,7 +1591,7 @@ impl Group {
     ///
     /// [`Error::Unsupported`] while a group beside this one ([`Group::beside`]) is still held,
     /// or NCCL's abort failure.
-    pub fn abort(self) -> Result<()> {
+    pub fn abort(self, background: &platform::Background) -> Result<()> {
         let communicator =
             Arc::into_inner(self.communicator).ok_or_else(|| Error::Unsupported {
                 operation: "aborting a group's communicator",
@@ -1600,7 +1600,7 @@ impl Group {
         let communicator = communicator
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner);
-        Ok(communicator.abort()?)
+        Ok(communicator.abort(background)?)
     }
 
     /// Runs `issue` on the side stream, ordered after everything `stream` issued so far, and

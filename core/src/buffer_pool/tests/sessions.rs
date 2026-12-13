@@ -3419,6 +3419,27 @@ fn active_writer_peer_caps_shared_resize_and_drained_lender_uncaps_immediately()
         pool.next_completion(),
         Some((q2, RequestId(7), Completion::Done))
     );
+    // Epoch 1 must NOT be able to `Request::Take` Epoch 2's lent block at `5 * PAGE` either
+    // (`usable_block` / `private_usable` enforce `block_within_client_mapped`), so rollback
+    // continuations copy unmapped tail blocks via `Request::Import` instead of faulting past
+    // `held extent`.
+    pool.take(
+        q1,
+        RequestId(8),
+        Request::Take {
+            owner: OwnerId(3),
+            session: 2,
+            lent: OwnerId(2),
+            class: KV,
+            at: 0,
+            count: 1,
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q1, RequestId(8), Completion::Taken { blocks: Vec::new() })),
+        "session must not zero-copy Take a lent block past its mapped virtual range"
+    );
     assert_eq!(
         pool.active_peer_cap(1, units_reg),
         Some(8),

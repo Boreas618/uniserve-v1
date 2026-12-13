@@ -56,20 +56,22 @@ impl RankModel {
 impl crate::process::topology::binding::ModelLoad for RankModel {
     fn load(
         &self,
+        background: &Background,
         target: &crate::process::topology::binding::Target,
         weights: &dyn weights::RetainedWeights,
     ) -> std::result::Result<(), String> {
-        self.model(target, weights).map(drop)
+        self.model(background, target, weights).map(drop)
     }
 
     fn model(
         &self,
+        background: &Background,
         target: &crate::process::topology::binding::Target,
         weights: &dyn weights::RetainedWeights,
     ) -> std::result::Result<crate::runner::model::Model, String> {
         let model_runner = self.aimed(target).map_err(|error| format!("{error:#}"))?;
         model_runner
-            .load_text(weights, &target.experts)
+            .load_text(background, weights, &target.experts)
             .map(crate::runner::model::Model::from_text)
             .map_err(|error| format!("{error:#}"))
     }
@@ -221,6 +223,7 @@ impl ModelRunner {
 }
 
 use hlse_core::updater::FIRST_GENERATION;
+use platform::Background;
 
 /// What the ranks of a start load onto.
 #[derive(Clone, Copy)]
@@ -343,7 +346,7 @@ impl LoadedRank {
     /// # Errors
     ///
     /// A rank of no device, or what a bucket's sizing walk fails with.
-    pub(crate) fn size_replay_workspaces(&mut self) -> Result<()> {
+    pub(crate) fn size_replay_workspaces(&mut self, background: &Background) -> Result<()> {
         let device = self
             .model_runner
             .device()
@@ -356,6 +359,7 @@ impl LoadedRank {
         let inputs = step::ModelRunner::input_bytes(&text.config, text.model.as_ref())?;
         let partitionings = self.model_runner.partitionings(&text.block_axes);
         let (reached, state) = size_sanitizer_workspaces(
+            background,
             &self.model_runner,
             (&text.model, &text.config, &text.cache),
             (device, &self.kernels),
@@ -387,47 +391,58 @@ impl Drop for LoadedRank {
             .drain(..)
             .map(|(_, _, group)| group)
             .collect();
-        abort_unshared_groups(group, block_axes);
+        let owned = unshared_groups(group, block_axes);
 
         // Release weights and retained primary context before dropping `private`
         // (`AccountingGuard`) so weight/communicator releases settle while this slot's
         // accounting hook is still live, and detach `private` before `client` disconnects.
-        drop(self.store.take());
-        drop(self._context.take());
-        drop(self.private.take());
+        let store = self.store.take();
+        let context = self._context.take();
+        let private = self.private.take();
+        if owned.is_empty() {
+            drop((store, context, private));
+            return;
+        }
+        // A startup that failed before a worker took its communicators aborts them: an abort
+        // releases device storage, which only a thread with a capability may do, so the release
+        // thread does it, and drops what must follow it in the same order.
+        let client = self.client.take();
+        platform::reclaim::defer(move |background| {
+            abort_groups(background, owned);
+            drop((store, context, private, client));
+            Ok(())
+        });
     }
 }
 
-/// Aborts every `ops::Group` in `group` and `block_axes` whose sole remaining owner is the caller
+/// Every `ops::Group` in `group` and `block_axes` whose sole remaining owner is the caller
 /// (meaning startup failed or cancelled before a worker thread took ownership).
 ///
 /// On the normal success path, spawned workers already hold their own `Arc<ops::Group>` references
-/// so `Arc::into_inner` returns `None` and this function performs zero CUDA or reclaim calls.
-fn abort_unshared_groups(group: Option<Arc<ops::Group>>, block_axes: Vec<Arc<ops::Group>>) {
-    let mut owned = Vec::new();
-    if let Some(group) = group
-        && let Ok(group) = Arc::try_unwrap(group)
-    {
-        owned.push(group);
-    }
-    for group in block_axes {
-        if let Ok(group) = Arc::try_unwrap(group) {
-            owned.push(group);
-        }
-    }
-    if owned.is_empty() {
-        return;
-    }
-    let _ = platform::reclaim::flush();
+/// so `Arc::try_unwrap` fails and none is returned.
+fn unshared_groups(
+    group: Option<Arc<ops::Group>>,
+    block_axes: Vec<Arc<ops::Group>>,
+) -> Vec<ops::Group> {
+    group
+        .into_iter()
+        .chain(block_axes)
+        .filter_map(|group| Arc::try_unwrap(group).ok())
+        .collect()
+}
+
+/// Aborts `owned`, the communicators of a startup that failed before a worker took them, on the
+/// release thread ([`platform::reclaim::defer`]): every release queued before ran already, and
+/// what an abort defers runs inside it.
+fn abort_groups(background: &Background, owned: Vec<ops::Group>) {
     for group in owned {
-        if let Err(error) = group.abort() {
+        if let Err(error) = group.abort(background) {
             tracing::warn!(
                 %error,
                 "aborting an unspawned rank's communicator during startup unwind failed"
             );
         }
     }
-    let _ = platform::reclaim::flush();
 }
 
 /// Per-block axis communicators formed for a rank placed by blocks.
@@ -466,7 +481,14 @@ impl Drop for RankGroupsGuard {
             .drain(..)
             .map(|(_, _, group)| group)
             .collect();
-        abort_unshared_groups(group, block_axes);
+        let owned = unshared_groups(group, block_axes);
+        if !owned.is_empty() {
+            // An abort releases device storage, which only a thread with a capability may do.
+            platform::reclaim::defer(move |background| {
+                abort_groups(background, owned);
+                Ok(())
+            });
+        }
     }
 }
 
@@ -677,12 +699,13 @@ impl WeightsLoadedHook {
 }
 
 pub(crate) fn load_ranks(
+    background: &Background,
     model_runners: Vec<ModelRunner>,
     backing: Backing<'_>,
     launch: &EngineArgs,
     meeting: Meeting,
 ) -> Result<Vec<LoadedRank>> {
-    load_ranks_with_hook(model_runners, backing, launch, meeting, None)
+    load_ranks_with_hook(background, model_runners, backing, launch, meeting, None)
 }
 
 /// [`load_ranks`] with an optional one-shot `on_weights_loaded` hook invoked once every local
@@ -690,6 +713,7 @@ pub(crate) fn load_ranks(
 /// before `plan_load` begins, allowing single-host epoch updates to overlap on-demand sanitizer
 /// verification with `plan_load + open_ranks + warm_up`.
 pub(crate) fn load_ranks_with_hook(
+    background: &Background,
     model_runners: Vec<ModelRunner>,
     backing: Backing<'_>,
     launch: &EngineArgs,
@@ -791,20 +815,22 @@ pub(crate) fn load_ranks_with_hook(
             let weights_loaded = weights_loaded.clone();
             let rank = model_runner.rank();
             let slot_ctx = crate::process::control::host::EpochContext::current();
-            let handle = std::thread::Builder::new()
-                .name(format!("rank-load-{index}"))
-                .spawn_scoped(scope, move || {
-                    let _ctx = slot_ctx.enter();
-                    load_rank(
-                        model_runner,
-                        host,
-                        union,
-                        meets,
-                        (backing, profilers, profile_role),
-                        (index, host_share),
-                        weights_loaded,
-                    )
-                })
+            let handle = background
+                .spawn_scoped(
+                    std::thread::Builder::new().name(format!("rank-load-{index}")),
+                    scope,
+                    move |background| {
+                        let _ctx = slot_ctx.enter();
+                        load_rank(
+                            background,
+                            model_runner,
+                            Memberships { host, union, meets },
+                            (backing, profilers, profile_role),
+                            (index, host_share),
+                            weights_loaded,
+                        )
+                    },
+                )
                 .context("starting a rank's load")?;
             handles.push((rank, handle));
         }
@@ -827,7 +853,7 @@ pub(crate) fn load_ranks_with_hook(
             // Drop every succeeded rank (aborting its unspawned communicators via
             // `LoadedRank::drop`) and flush cross-rank deferred symmetric teardowns before failing.
             drop(ranks);
-            let _ = platform::reclaim::flush();
+            let _ = platform::reclaim::flush(background);
             anyhow::bail!("{summary}");
         }
         Ok(ranks)
@@ -1292,20 +1318,30 @@ fn check_slot_alive() -> Result<()> {
     Ok(())
 }
 
-/// Loads one rank onto `backing` to its division over `host`, its member of the deployment's host
-/// group, and in an expert union `union`, its member of the union's host group with the union's
-/// join targets. `meets` holds the meeting of each of the rank's collective groups with the
-/// group's other ranks in this process ([`meetings`]). The rank's profile pass runs over
-/// `profilers` instances of its runner at once.
-fn load_rank(
-    model_runner: ModelRunner,
+/// The groups through which one rank of this process meets the deployment's other ranks, which
+/// [`load_ranks_with_hook`] hands each rank's load together.
+struct Memberships {
+    /// The rank's member of the deployment's host group.
     host: HostGroup,
+    /// In an expert union, the rank's member of the union's host group with the union's join
+    /// targets; `None` outside a union.
     union: Option<(HostGroup, Members)>,
+    /// The meeting of each of the rank's collective groups with the group's other ranks in this
+    /// process ([`meetings`]), in the order of [`collective_groups`].
     meets: Vec<Option<Arc<ops::collective::Meeting>>>,
+}
+
+/// Loads one rank onto `backing` to its division over the groups of `memberships`. The rank's
+/// profile pass runs over `profilers` instances of its runner at once.
+fn load_rank(
+    background: &Background,
+    model_runner: ModelRunner,
+    memberships: Memberships,
     (backing, profilers, profile_role): (Backing<'_>, usize, ProfileRole<SharedProfile>),
     host_share: (usize, crate::storage::derive::host::HostShare),
     weights_loaded: Option<Arc<WeightsLoadedHook>>,
 ) -> Result<LoadedRank> {
+    let Memberships { host, union, meets } = memberships;
     let device = model_runner
         .device()
         .context("this rank serves no device")?;
@@ -1350,10 +1386,15 @@ fn load_rank(
                     .state_quota(device, fraction)
                     .context("stating this rank's quota of its device")?;
                 let private = client
-                    .register_private_device(device, ::storage::StorageTag::Private)
+                    .register_private_device(background, device, ::storage::StorageTag::Private)
                     .context("registering the serving rank's private VMM and window hooks")?
                     .map(Arc::new);
+                // The epoch's thread retires the guard once the epoch ended, whichever way.
+                if let Some(guard) = &private {
+                    crate::process::control::host::EpochContext::keep_accounting(guard);
+                }
                 let initial = platform::private::settle_initial_driver_bytes(
+                    background,
                     device,
                     platform::private::StorageTag::Process,
                 )
@@ -1361,7 +1402,7 @@ fn load_rank(
                 // If startup context preload did not retain the primary context yet, retain it
                 // inside an exclusive measured window before NCCL or weights.
                 let context = if initial == 0 {
-                    let (ctx, _) = platform::private::measure_process(device, || {
+                    let (ctx, _) = platform::private::measure_process(background, device, || {
                         platform::PrimaryContext::retain(device)
                     })
                     .context("retaining CUDA primary context inside measured window")?;
@@ -1433,16 +1474,20 @@ fn load_rank(
             let model_runner_ref = &model_runner;
             let experts_ref = &experts;
             let meta_ctx = crate::process::control::host::EpochContext::current();
-            let meta_thread = std::thread::Builder::new()
-                .name(format!("rank-meta-{}", model_runner_ref.rank()))
-                .spawn_scoped(scope, move || {
-                    let _ctx = meta_ctx.enter();
-                    let planned = MetaWeights::new();
-                    let meta = model_runner_ref
-                        .load_text(&planned, experts_ref)
-                        .context("loading the epoch's model from its checkpoint's headers")?;
-                    Ok::<_, anyhow::Error>((planned, meta))
-                })
+            let meta_thread = background
+                .spawn_scoped(
+                    std::thread::Builder::new()
+                        .name(format!("rank-meta-{}", model_runner_ref.rank())),
+                    scope,
+                    move |background| {
+                        let _ctx = meta_ctx.enter();
+                        let planned = MetaWeights::new();
+                        let meta = model_runner_ref
+                            .load_text(background, &planned, experts_ref)
+                            .context("loading the epoch's model from its checkpoint's headers")?;
+                        Ok::<_, anyhow::Error>((planned, meta))
+                    },
+                )
                 .context("starting the rank's meta load")?;
             let least_priority = matches!(backing, Backing::Sanitizer { .. });
             let runtime = client
@@ -1454,13 +1499,13 @@ fn load_rank(
                     let idx = collective.member.map(|(index, _)| index);
                     let members = idx.and_then(|i| collective.groups.get(i).cloned());
                     groups_guard.group = group_over(
+                        background,
                         &host,
                         device,
                         runtime,
                         &collective,
                         client.is_some(),
-                        meet,
-                        least_priority,
+                        (meet, least_priority),
                     )
                     .context("forming the worker group's communicator")?;
                     (idx, members)
@@ -1482,13 +1527,13 @@ fn load_rank(
                 let idx = kind.collective.member.map(|(index, _)| index);
                 let members = idx.and_then(|i| kind.collective.groups.get(i).cloned());
                 let formed = group_over(
+                    background,
                     &host,
                     device,
                     runtime,
                     &kind.collective,
                     client.is_some(),
-                    meets.next().flatten(),
-                    least_priority,
+                    (meets.next().flatten(), least_priority),
                 )
                 .with_context(|| {
                     format!(
@@ -1607,6 +1652,7 @@ fn load_rank(
             .context("lowering the deployment's largest requests for the rank's profile run")?;
         let partitionings = model_runner.partitionings(&groups_guard.block_axes);
         let (mut keys, measured, deferred) = profile_media(
+            background,
             &model_runner,
             (meta.as_ref(), &experts),
             &functions,
@@ -1660,6 +1706,7 @@ fn load_rank(
         crate::modules::kernels::ensure_base();
         let unserved = Arc::new(crate::modules::kernels::generation(0));
         let mut profiled = model_runner.runner(
+            background,
             Arc::clone(&meta),
             meta_config.clone(),
             Graphs::meta(Arc::clone(&unserved), inputs),
@@ -1674,7 +1721,7 @@ fn load_rank(
         // records its content-encoding kernel keys on the meta device.
         let has_content = model_runner.encodes_images(meta.as_ref())?;
         if has_content {
-            profiled.set_content()?;
+            profiled.set_content(background)?;
         }
         let (profiles, mut deferred) = match backing {
             // A shadow rank's buckets are probe steps, each of which projects its logits rows'
@@ -1688,7 +1735,6 @@ fn load_rank(
                     .into_iter()
                     .chain(crate::runner::Forward::eager_buckets(&profiled))
                     .collect();
-                graphs.set_defer_profile_symmetric(true);
                 let profiled_result = buckets.iter().try_for_each(|bucket| {
                     graphs
                         .profile_with(bucket, crate::runner::Forward::packages(&profiled), || {
@@ -1696,7 +1742,6 @@ fn load_rank(
                         })
                         .map(|_| ())
                 });
-                graphs.set_defer_profile_symmetric(false);
                 let deferred = graphs.take_deferred_profile_symmetric();
                 profiled_result?;
                 (graphs.profiles(), deferred)
@@ -1708,6 +1753,7 @@ fn load_rank(
                 let beside = match &union {
                     Some(_) => Vec::new(),
                     None => profile_instances(
+                        background,
                         &model_runner,
                         profilers.saturating_sub(1),
                         (&layout, &experts),
@@ -1743,6 +1789,7 @@ fn load_rank(
         let widest = match backing {
             Backing::Sanitizer { .. } => None,
             Backing::Serving { .. } | Backing::Meta { .. } => widest_peaks(
+                background,
                 &model_runner,
                 (&meta, &layout),
                 &unserved,
@@ -1838,7 +1885,7 @@ fn load_rank(
                         .map_err(|err| platform::Error::InvalidArgument(err.to_string()))?;
                     Ok(records)
                 };
-                heap.materialize_fabric(&exchange, arena_bytes)
+                heap.materialize_fabric(background, &exchange, arena_bytes)
                     .with_context(|| {
                         format!(
                             "materializing fabric multicast arena for {label} \
@@ -1860,7 +1907,7 @@ fn load_rank(
             .map(|(_, _, g)| g);
         materialize_pending(&check.label, axis_group, check.members.as_deref())?;
     }
-    ops::collective::commit_symmetric(deferred_symmetric)
+    ops::collective::commit_symmetric(background, deferred_symmetric)
         .context("reserving the rank's symmetric buffers in canonical order")?;
     if let Some(guard) = symmetric_commit_guard {
         guard.complete(());
@@ -1872,13 +1919,8 @@ fn load_rank(
     }
 
     if matches!(backing, Backing::Serving { .. }) {
-        if peaks.inputs > 0 {
-            let warm_bytes = usize::try_from(peaks.inputs)
-                .unwrap_or(usize::MAX)
-                .saturating_mul(2);
-            platform::warm_pinned(device, warm_bytes)
-                .context("warming page-locked host staging slab for rank inputs")?;
-        }
+        // The page-locked staging a rank's steps carve is reserved by its worker once the runners
+        // captured their graphs, which state what a step carves ([`crate::runner::Runner::host_staging`]).
         let group_digest = groups_guard
             .group
             .as_ref()
@@ -1932,13 +1974,14 @@ fn load_rank(
             let modules = match (compiler, prepared) {
                 (Some(compiler), Some(prepared)) if prepared.needs_load() => {
                     let window = platform::private::MeasuredWindow::enter(
+                        background,
                         device,
                         platform::private::StorageTag::Sanitizer,
                         0,
                     )
                     .context("entering measurement window for sanitizer rank kernel load")?;
                     let modules = compiler
-                        .finish_load(&prepared)
+                        .finish_load(background, &prepared)
                         .context("loading the sanitizer rank's kernels")?;
                     let _ = window
                         .settle()
@@ -1946,7 +1989,7 @@ fn load_rank(
                     modules
                 }
                 (Some(compiler), Some(prepared)) => compiler
-                    .finish_load(&prepared)
+                    .finish_load(background, &prepared)
                     .context("reusing the sanitizer rank's cached kernels")?,
                 _ => Vec::new(),
             };
@@ -1964,12 +2007,17 @@ fn load_rank(
                 &serving,
                 platform::current_stream_scope(),
             )?);
-            let (model, _) =
-                load_model_weights(&model_runner, store.as_ref(), &experts, (device, &kernels))?;
+            let (model, _) = load_model_weights(
+                background,
+                &model_runner,
+                &store.bound(background),
+                &experts,
+                (device, &kernels),
+            )?;
             // The order is what the sanitizer gives back once a candidate of another model replaces
             // this one (`process::sanitizer`).
             let weights = store
-                .finish()
+                .finish(background)
                 .context("recording the sanitizer rank's own weights")?;
 
             // The arena is sized when the rank opens, from the replay plan it computes
@@ -2011,7 +2059,7 @@ fn load_rank(
             // replay workspaces here; a rank loaded with no compiler is given its modules by its
             // caller, which sizes them once it has (`LoadedRank::size_replay_workspaces`).
             if compiler.is_some() {
-                rank.size_replay_workspaces()?;
+                rank.size_replay_workspaces(background)?;
             }
             return Ok(rank);
         }
@@ -2066,28 +2114,29 @@ fn load_rank(
     //    calls, coalesced across local ranks by `StageCache`) on a scoped thread concurrently with
     //    `WeightStore` setup, `offload`, and `derive::derive`.
     // 3. Load the newly staged CUDA images on `device` inside `measure_process`
-    //    (`finish_load_ref`) right before `load_model_weights`.
+    //    (`finish_load`) right before `load_model_weights`.
     let built = &model_runner.launch.engine_config;
     let sources = crate::modules::sources(&built.builtins, built.package.as_deref(), None)
         .context("reading the kernel sources of the weights' conversions")?;
     let converter = if let Some(global_compiler) = crate::modules::kernels::compiler() {
         let mut converter_error: Option<anyhow::Error> = None;
-        let (converter, _converter_bytes) = platform::private::measure_process(device, || {
-            match Converter::new(global_compiler, &sources, device).map(Arc::new) {
-                Ok(converter) => Ok(converter),
-                Err(error) => {
-                    converter_error = Some(anyhow::Error::from(error));
-                    Err(platform::Error::InvalidArgument(
-                        "converter kernel load failure".to_owned(),
-                    ))
+        let (converter, _converter_bytes) =
+            platform::private::measure_process(background, device, || {
+                match Converter::new(background, global_compiler, &sources, device).map(Arc::new) {
+                    Ok(converter) => Ok(converter),
+                    Err(error) => {
+                        converter_error = Some(anyhow::Error::from(error));
+                        Err(platform::Error::InvalidArgument(
+                            "converter kernel load failure".to_owned(),
+                        ))
+                    }
                 }
-            }
-        })
-        .map_err(|error| {
-            converter_error
-                .unwrap_or_else(|| anyhow::Error::new(error))
-                .context("loading the gather of runs of the weights' conversions")
-        })?;
+            })
+            .map_err(|error| {
+                converter_error
+                    .unwrap_or_else(|| anyhow::Error::new(error))
+                    .context("loading the gather of runs of the weights' conversions")
+            })?;
         Some(converter)
     } else {
         None
@@ -2116,7 +2165,7 @@ fn load_rank(
         let loads = planned.into_loads();
         if let Some(scope) = model_runner.offloaded()? {
             store
-                .offload(&loads, &scope)
+                .offload(background, &loads, &scope)
                 .context("placing the layer stack's weights in host storage")?;
         }
         // The device's and the ledger's statement of the GPU before derivation: what the load
@@ -2127,6 +2176,7 @@ fn load_rank(
         // manifest the host's ranks compute together, before the load maps them; the rest it
         // reads.
         let derived = crate::storage::derive::derive(
+            background,
             store.as_ref(),
             &loads,
             &model_runner.launch.weight_peers,
@@ -2225,26 +2275,27 @@ fn load_rank(
     let modules = match (compiler, prepared_modules) {
         (Some(compiler), Some(prepared)) if prepared.needs_load() => {
             let mut load_error: Option<anyhow::Error> = None;
-            let (modules, _modules_bytes) = platform::private::measure_process(device, || {
-                match compiler.finish_load(&prepared) {
-                    Ok(modules) => Ok(modules),
-                    Err(error) => {
-                        load_error = Some(error);
-                        Err(platform::Error::InvalidArgument(
-                            "kernel load failure".to_owned(),
-                        ))
+            let (modules, _modules_bytes) =
+                platform::private::measure_process(background, device, || {
+                    match compiler.finish_load(background, &prepared) {
+                        Ok(modules) => Ok(modules),
+                        Err(error) => {
+                            load_error = Some(error);
+                            Err(platform::Error::InvalidArgument(
+                                "kernel load failure".to_owned(),
+                            ))
+                        }
                     }
-                }
-            })
-            .map_err(|error| {
-                load_error
-                    .unwrap_or_else(|| anyhow::Error::new(error))
-                    .context("loading the rank's kernels")
-            })?;
+                })
+                .map_err(|error| {
+                    load_error
+                        .unwrap_or_else(|| anyhow::Error::new(error))
+                        .context("loading the rank's kernels")
+                })?;
             modules
         }
         (Some(compiler), Some(prepared)) => compiler
-            .finish_load(&prepared)
+            .finish_load(background, &prepared)
             .context("reusing the rank's cached kernels")?,
         _ => Vec::new(),
     };
@@ -2262,8 +2313,13 @@ fn load_rank(
         Arc::new(crate::modules::kernels::generation(FIRST_GENERATION).with_modules(modules));
     check_slot_alive()?;
 
-    let (model, _) =
-        load_model_weights(&model_runner, store.as_ref(), &experts, (device, &kernels))?;
+    let (model, _) = load_model_weights(
+        background,
+        &model_runner,
+        &store.bound(background),
+        &experts,
+        (device, &kernels),
+    )?;
     let (free, ledger, outside) = device_memory(&client, device)?;
     tracing::info!(
         rank = model_runner.rank(),
@@ -2274,7 +2330,7 @@ fn load_rank(
         outside,
         "the rank's load published the weights it read from the checkpoint"
     );
-    let weights = store.finish().context(
+    let weights = store.finish(background).context(
         "publishing the multiples of the allocation granularity of the epoch's packed weights",
     )?;
     // Publish this serving rank's `WeightStore` (as a weak reference in `ActiveEpochs`) so
@@ -2303,6 +2359,7 @@ fn load_rank(
     let planning = if computes_tokens {
         let profiled = peaks.graph;
         let pass = plan_load(
+            background,
             &model_runner,
             (&model, &meta_config, &meta_cache),
             (device, &kernels),
@@ -2328,10 +2385,10 @@ fn load_rank(
             .max();
         if let Some(captured_peak) = captured_peak {
             let standing = pass.inputs.next_multiple_of(ops::allocator::ALIGNMENT) + captured_peak;
-            pass.plan.region.grow_to(standing)?;
+            pass.plan.region.grow_to(background, standing)?;
         }
         pass.plan.region.settle();
-        platform::reclaim::flush()?;
+        platform::reclaim::flush(background)?;
         tracing::info!(
             rank = model_runner.rank(),
             device = %device,
@@ -2369,6 +2426,7 @@ fn load_rank(
         let stream = Stream::with_least_priority(device)
             .with_context(|| format!("creating device {}'s stream", device.0))?;
         let plan = MediaRunner::plan_load(
+            background,
             &model,
             (&computes, &captures),
             &partitionings,
@@ -2417,8 +2475,14 @@ fn load_rank(
     };
     regions.push(("expert transport", transport));
     check_slot_alive()?;
-    let (slots, (units, first)) =
-        model_runner.divide(&client, device, &host, model.as_ref(), &layout, &regions)?;
+    let (slots, (units, first)) = model_runner.divide(
+        background,
+        (&client, device),
+        &host,
+        model.as_ref(),
+        &layout,
+        &regions,
+    )?;
     let replaces = host
         .all_reduce_min(&[i64::from(!replaces_local)])
         .context("agreeing whether the ranks replace processes of their epoch")?[0]
@@ -2441,6 +2505,7 @@ fn load_rank(
     let planning = match planning {
         Some(held) if reslotted => {
             let pass = plan_load(
+                background,
                 &model_runner,
                 (&model, &meta_config, &meta_cache),
                 (device, &kernels),
@@ -2466,7 +2531,11 @@ fn load_rank(
         storage = %storage.socket,
         "the rank loaded its model and divided its device's quota"
     );
-    let unit = model_runner.segment_granularity(device, client.runtime().map(|r| r.as_ref()))?;
+    let unit = model_runner.segment_granularity(
+        background,
+        device,
+        client.runtime().map(|r| r.as_ref()),
+    )?;
     let (group, block_axes) = groups_guard.take();
     Ok(LoadedRank {
         model_runner,
@@ -2528,6 +2597,7 @@ struct LoadPass {
 ///
 /// What the runner, a walk or a plan entry fails with; a settled region a walk reaches past.
 fn plan_load(
+    background: &Background,
     model_runner: &ModelRunner,
     (model, config, cache): (
         &Arc<crate::package::PackageModel>,
@@ -2550,7 +2620,14 @@ fn plan_load(
     let stream = Stream::with_least_priority(device)
         .with_context(|| format!("creating device {}'s stream", device.0))?;
     let growing_region = region.is_none();
-    let graphs = Graphs::load_planning(stream, Arc::clone(kernels), inputs, profiles, region)?;
+    let graphs = Graphs::load_planning(
+        background,
+        stream,
+        Arc::clone(kernels),
+        inputs,
+        profiles,
+        region,
+    )?;
 
     let member = match union {
         Some((group, targets, place, multiprocessors)) => model_runner.union_member(
@@ -2562,6 +2639,7 @@ fn plan_load(
         None => None,
     };
     let mut runner = model_runner.runner(
+        background,
         Arc::clone(model),
         config.clone(),
         graphs,
@@ -2572,7 +2650,7 @@ fn plan_load(
         kernels,
     )?;
     if content {
-        runner.set_content()?;
+        runner.set_content(background)?;
     }
     runner.set_partitionings(partitionings.clone());
 
@@ -2622,7 +2700,7 @@ fn plan_load(
         check_slot_alive()?;
         let first = graphs.first_uses(bucket, None, kernels, &used)?;
         let cost = graphs
-            .plan(&runner, bucket, kernels)
+            .plan(background, &runner, bucket, kernels)
             .with_context(|| format!("planning bucket {bucket} at the rank's load"))?;
         // The walk's time holds the plan entries' host work and their runs; the runs' own
         // share is `run_ms`.
@@ -2657,7 +2735,7 @@ fn plan_load(
         let full_peak = graphs.planning_peak(&all_buckets);
         if full_peak > region.bytes() {
             region
-                .grow_to(full_peak)
+                .grow_to(background, full_peak)
                 .context("sizing the planning region to the full profiled peak")?;
         }
     }
@@ -2665,7 +2743,7 @@ fn plan_load(
     // pre-growth planning allocations replaced during the walks are freed before the division
     // measures this process's device memory.
     drop(runner);
-    platform::reclaim::flush()
+    platform::reclaim::flush(background)
         .context("reclaiming superseded planning allocations before division")?;
 
     Ok(LoadPass {
@@ -2687,6 +2765,7 @@ fn plan_load(
 /// launching kernels, and the device state the calls keep (`Profiles::state`), which the
 /// sanitizer runner's region holds at its start.
 fn size_sanitizer_workspaces(
+    background: &Background,
     model_runner: &ModelRunner,
     (model, config, cache): (
         &Arc<crate::package::PackageModel>,
@@ -2717,6 +2796,7 @@ fn size_sanitizer_workspaces(
         None => None,
     };
     let mut runner = model_runner.runner(
+        background,
         Arc::clone(model),
         config.clone(),
         graphs,
@@ -2727,7 +2807,7 @@ fn size_sanitizer_workspaces(
         kernels,
     )?;
     if content {
-        runner.set_content()?;
+        runner.set_content(background)?;
     }
     runner.set_partitionings(partitionings.clone());
 
@@ -2736,7 +2816,6 @@ fn size_sanitizer_workspaces(
         .into_iter()
         .chain(crate::runner::Forward::eager_buckets(&runner))
         .collect();
-    graphs.set_defer_profile_symmetric(true);
     let result = buckets.iter().try_for_each(|bucket| {
         graphs
             .profile_with(bucket, crate::runner::Forward::packages(&runner), || {
@@ -2744,7 +2823,6 @@ fn size_sanitizer_workspaces(
             })
             .map(|_| ())
     });
-    graphs.set_defer_profile_symmetric(false);
     let _ = graphs.take_deferred_profile_symmetric();
     result.context("sizing sanitizer replay workspaces")?;
     let profiles = graphs.profiles();
@@ -2765,6 +2843,7 @@ fn size_sanitizer_workspaces(
 ///
 /// What the load, a kernel it launches or the stream's synchronization fails with.
 pub(crate) fn load_model_weights(
+    background: &Background,
     model_runner: &ModelRunner,
     weights: &dyn weights::RetainedWeights,
     experts: &ExpertOrder,
@@ -2789,7 +2868,7 @@ pub(crate) fn load_model_weights(
     let loaded = {
         let _guard = context.enter();
         model_runner
-            .load_text(weights, experts)
+            .load_text(background, weights, experts)
             .context("loading the epoch's model")?
     };
     let launched = context
@@ -2824,6 +2903,7 @@ pub(crate) fn load_model_weights(
 ///
 /// A model instance that does not load, a call the model refuses, or a thread that panicked.
 fn profile_media(
+    background: &Background,
     model_runner: &ModelRunner,
     (meta, experts): (&crate::package::PackageModel, &ExpertOrder),
     functions: &[String],
@@ -2857,12 +2937,13 @@ fn profile_media(
         for index in 1..count {
             let share = share(index);
             let ctx = media_ctx.clone();
-            let thread = std::thread::Builder::new()
-                .name(format!("rank-media-profile-{index}"))
-                .spawn_scoped(scope, move || -> Result<_> {
+            let thread = background.spawn_scoped(
+                std::thread::Builder::new().name(format!("rank-media-profile-{index}")),
+                scope,
+                move |background| -> Result<_> {
                     let _ctx = ctx.enter();
                     let instance = model_runner
-                        .load_text(&weights::MetaWeights::new(), experts)
+                        .load_text(background, &weights::MetaWeights::new(), experts)
                         .context("loading an instance of the epoch's model from its checkpoint's headers")?;
                     Ok(MediaRunner::profile(
                         instance.as_ref(),
@@ -2934,6 +3015,7 @@ pub(super) fn widest_runner(model_runner: &ModelRunner) -> Option<ModelRunner> {
 ///
 /// What the runner or a forward refuses.
 fn widest_peaks(
+    background: &Background,
     model_runner: &ModelRunner,
     (meta, layout): (&Arc<crate::package::PackageModel>, &Arc<CacheLayout>),
     unserved: &Arc<Generation>,
@@ -2957,6 +3039,7 @@ fn widest_peaks(
     let (config, cache) = meta_owners(&widest, meta.as_ref(), layout)?;
     let inputs = step::ModelRunner::input_bytes(&config, meta.as_ref())?;
     let mut runner = widest.runner(
+        background,
         Arc::clone(meta),
         config,
         Graphs::meta(Arc::clone(unserved), inputs),
@@ -2967,7 +3050,7 @@ fn widest_peaks(
         unserved,
     )?;
     if content {
-        runner.set_content()?;
+        runner.set_content(background)?;
     }
 
     let graphs = crate::runner::Forward::graphs(&runner);
@@ -2975,9 +3058,7 @@ fn widest_peaks(
         .into_iter()
         .chain(crate::runner::Forward::eager_buckets(&runner))
         .collect();
-    graphs.set_defer_profile_symmetric(true);
     let profiled = graphs.profile_buckets(&runner, &buckets);
-    graphs.set_defer_profile_symmetric(false);
     let deferred = graphs.take_deferred_profile_symmetric();
     profiled?;
     Ok(Some((
@@ -2993,6 +3074,7 @@ fn widest_peaks(
 }
 
 fn profile_instances(
+    background: &Background,
     model_runner: &ModelRunner,
     count: usize,
     (layout, experts): (&Arc<CacheLayout>, &ExpertOrder),
@@ -3000,12 +3082,13 @@ fn profile_instances(
     group: Option<&Arc<ops::Group>>,
     content: bool,
 ) -> Result<Vec<step::ModelRunner>> {
-    let instance = || -> Result<step::ModelRunner> {
+    let instance = |background: &Background| -> Result<step::ModelRunner> {
         let model = model_runner
-            .load_text(&weights::MetaWeights::new(), experts)
+            .load_text(background, &weights::MetaWeights::new(), experts)
             .context("loading an instance of the epoch's model from its checkpoint's headers")?;
         let (config, cache) = meta_owners(model_runner, model.as_ref(), layout)?;
         let mut runner = model_runner.runner(
+            background,
             model,
             config,
             Graphs::meta(Arc::clone(unserved), inputs),
@@ -3016,7 +3099,7 @@ fn profile_instances(
             unserved,
         )?;
         if content {
-            runner.set_content()?;
+            runner.set_content(background)?;
         }
         Ok(runner)
     };
@@ -3026,12 +3109,15 @@ fn profile_instances(
         let mut threads = Vec::with_capacity(count);
         for index in 0..count {
             let ctx = instance_ctx.clone();
-            let thread = std::thread::Builder::new()
-                .name(format!("rank-instance-{}", index + 1))
-                .spawn_scoped(scope, move || {
-                    let _ctx = ctx.enter();
-                    instance()
-                })
+            let thread = background
+                .spawn_scoped(
+                    std::thread::Builder::new().name(format!("rank-instance-{}", index + 1)),
+                    scope,
+                    move |background| {
+                        let _ctx = ctx.enter();
+                        instance(background)
+                    },
+                )
                 .context("starting a thread of the rank's profile instances")?;
             threads.push(thread);
         }
@@ -3104,18 +3190,22 @@ pub(super) fn join_hook(group: Arc<HostGroup>, targets: Members, place: usize) -
 /// for a group of one and for a start that `communicates` none. One that does not communicate
 /// states the split alone, which the runner's graphs take ([`Graphs::set_group`]).
 ///
-/// `meet` is where the group's ranks in this process meet before each collective launch outside
-/// a capture (`ops::Group::with_meet`, [`meetings`]); `None` for a group with no other rank here.
+/// `(meet, least_priority)` states how the group launches once its communicator forms. `meet` is
+/// where the group's ranks in this process meet before each collective launch outside a capture
+/// (`ops::Group::with_meet`, [`meetings`]); `None` for a group with no other rank here.
+/// `least_priority` runs the group's started-collective side stream at the least priority, so a
+/// shadow rank's collectives never preempt the serving streams (`ops::Group::with_least_priority`).
 pub(crate) fn group_over(
+    background: &Background,
     host: &HostGroup,
     device: DeviceId,
     runtime: Option<&dyn platform::runtime::DeviceRuntime>,
     collective: &Collective,
     communicates: bool,
-    meet: Option<Arc<ops::collective::Meeting>>,
-    least_priority: bool,
+    (meet, least_priority): (Option<Arc<ops::collective::Meeting>>, bool),
 ) -> Result<Option<Arc<ops::Group>>> {
-    let communicator = communicator_over(host, device, runtime, collective, communicates)?;
+    let communicator =
+        communicator_over(background, host, device, runtime, collective, communicates)?;
 
     communicator
         .map(|communicator| {
@@ -3219,16 +3309,17 @@ fn collective_groups(model_runner: &ModelRunner) -> Result<Vec<Option<usize>>> {
 /// without reporting the failed allocation size: the resident runtime's physical slab size when
 /// installed, else the device's hardware VMM allocation granularity (never a hardcoded byte guess).
 fn nccl_reclaim_quantum(
+    background: &Background,
     device: DeviceId,
     runtime: Option<&dyn platform::runtime::DeviceRuntime>,
 ) -> u64 {
     if let Some(runtime) = runtime
-        && let Ok(bytes) = runtime.slab_pool().slab_bytes(device)
+        && let Ok(bytes) = runtime.slab_pool().slab_bytes(background, device)
         && bytes > 0
     {
         return bytes as u64;
     }
-    platform::DeviceAllocation::granularity(device)
+    platform::DeviceAllocation::granularity(background, device)
         .ok()
         .and_then(|bytes| u64::try_from(bytes).ok())
         .filter(|&bytes| bytes > 0)
@@ -3236,6 +3327,7 @@ fn nccl_reclaim_quantum(
 }
 
 fn communicator_over(
+    background: &Background,
     host: &HostGroup,
     device: DeviceId,
     runtime: Option<&dyn platform::runtime::DeviceRuntime>,
@@ -3256,7 +3348,7 @@ fn communicator_over(
                 let member = i32::try_from(rank)
                     .map_err(|_| platform::Error::InvalidArgument("rank past i32".into()))?;
                 if all_local {
-                    platform::Communicator::init_local(device, size, member, id)
+                    platform::Communicator::init_local(background, device, size, member, id)
                 } else {
                     let exchange = |send: &[u8]| -> platform::Result<Vec<u8>> {
                         let total = send.len().checked_mul(group.len()).ok_or_else(|| {
@@ -3270,15 +3362,15 @@ fn communicator_over(
                         Ok(records)
                     };
                     platform::Communicator::init_with_exchange(
-                        device, size, member, &exchange, None, id,
+                        background, device, size, member, &exchange, None, id,
                     )
                 }
             },
             abort_comm: &|comm: platform::Communicator| {
-                let _ = comm.abort();
+                let _ = comm.abort(background);
             },
             request_reclaim: &|attempt| {
-                let quantum = nccl_reclaim_quantum(device, runtime);
+                let quantum = nccl_reclaim_quantum(background, device, runtime);
                 tracing::warn!(
                     device = device.0,
                     attempt,
@@ -3288,11 +3380,11 @@ fn communicator_over(
                 );
                 let freed = platform::private::request_reclaim(device, quantum)
                     .context("requesting GPU reclaim after NCCL communicator OOM")?;
-                let _ = platform::reclaim::flush();
+                let _ = platform::reclaim::flush(background);
                 Ok(freed)
             },
             flush_reclaim: &|| {
-                let _ = platform::reclaim::flush();
+                let _ = platform::reclaim::flush(background);
             },
         },
     )?;

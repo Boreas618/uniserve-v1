@@ -1362,51 +1362,53 @@ mod tests {
     /// them: a window of 64 events never holds the 40 the predecessor took.
     #[test]
     fn a_takeover_counts_its_position_as_consumed_whichever_front_reports_first() {
-        for report_first in [false, true] {
-            let (engine_front, _predecessor) = UnixStream::pair().unwrap();
-            let (engine_process, _daemon_process) = UnixStream::pair().unwrap();
-            let (mut main, mailbox, _outputs) = serving(engine_front, engine_process);
-            main.requests
-                .streams
-                .insert(ENGINE, RequestStream::new(0, PREDECESSOR, 0));
-            main.requests.named.insert((0, PREDECESSOR), ENGINE);
+        platform::background::run(platform::Admission::Immediate, |_| {
+            for report_first in [false, true] {
+                let (engine_front, _predecessor) = UnixStream::pair().unwrap();
+                let (engine_process, _daemon_process) = UnixStream::pair().unwrap();
+                let (mut main, mailbox, _outputs) = serving(engine_front, engine_process);
+                main.requests
+                    .streams
+                    .insert(ENGINE, RequestStream::new(0, PREDECESSOR, 0));
+                main.requests.named.insert((0, PREDECESSOR), ENGINE);
 
-            // The predecessor's consumer takes 40 events and reports 32 of them.
-            generate(&mut main, 40);
-            main.input(consumed(0, PREDECESSOR, 32));
-            assert_eq!(credit(&mailbox), 32);
+                // The predecessor's consumer takes 40 events and reports 32 of them.
+                generate(&mut main, 40);
+                main.input(consumed(0, PREDECESSOR, 32));
+                assert_eq!(credit(&mailbox), 32);
 
-            // The successor attaches and takes the stream over at 40; the predecessor's report
-            // of 40 arrives before or after its takeover; then the predecessor's front closes.
-            let _successor = attach_successor(&mut main);
-            let takeover = command::Kind::Takeover(wire::Takeover {
-                events: 40,
-                engine_request: ENGINE.0,
-            });
-            if report_first {
-                main.input(consumed(0, PREDECESSOR, 40));
+                // The successor attaches and takes the stream over at 40; the predecessor's report
+                // of 40 arrives before or after its takeover; then the predecessor's front closes.
+                let _successor = attach_successor(&mut main);
+                let takeover = command::Kind::Takeover(wire::Takeover {
+                    events: 40,
+                    engine_request: ENGINE.0,
+                });
+                if report_first {
+                    main.input(consumed(0, PREDECESSOR, 40));
+                }
+                main.input(frame(1, SUCCESSOR, takeover));
+                if !report_first {
+                    main.input(consumed(0, PREDECESSOR, 40));
+                }
+                main.input(Input::FrontClosed(0));
+                assert_eq!(
+                    credit(&mailbox),
+                    8,
+                    "the predecessor reported first: {report_first}"
+                );
+
+                // The request goes on streaming to the successor, whose reports count from 40.
+                generate(&mut main, 32);
+                main.input(consumed(1, SUCCESSOR, 72));
+                assert_eq!(
+                    credit(&mailbox),
+                    32,
+                    "the predecessor reported first: {report_first}"
+                );
+                assert_eq!(main.requests.streams[&ENGINE].front(), 1);
             }
-            main.input(frame(1, SUCCESSOR, takeover));
-            if !report_first {
-                main.input(consumed(0, PREDECESSOR, 40));
-            }
-            main.input(Input::FrontClosed(0));
-            assert_eq!(
-                credit(&mailbox),
-                8,
-                "the predecessor reported first: {report_first}"
-            );
-
-            // The request goes on streaming to the successor, whose reports count from 40.
-            generate(&mut main, 32);
-            main.input(consumed(1, SUCCESSOR, 72));
-            assert_eq!(
-                credit(&mailbox),
-                32,
-                "the predecessor reported first: {report_first}"
-            );
-            assert_eq!(main.requests.streams[&ENGINE].front(), 1);
-        }
+        })
     }
 
     /// An engine its daemon ends with `SIGTERM` tells its front that it drains before its
@@ -1416,75 +1418,77 @@ mod tests {
     /// once it closed, after the requests left.
     #[test]
     fn a_terminated_engine_drains_before_its_requests_leave_as_lost() {
-        let (engine_front, daemon_front) = UnixStream::pair().unwrap();
-        let (engine_process, _daemon_process) = UnixStream::pair().unwrap();
-        let (mut main, mailbox, outputs) = serving(engine_front, engine_process);
-        main.requests
-            .streams
-            .insert(ENGINE, RequestStream::new(0, ENGINE, 0));
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let (engine_front, daemon_front) = UnixStream::pair().unwrap();
+            let (engine_process, _daemon_process) = UnixStream::pair().unwrap();
+            let (mut main, mailbox, outputs) = serving(engine_front, engine_process);
+            main.requests
+                .streams
+                .insert(ENGINE, RequestStream::new(0, ENGINE, 0));
 
-        // The scheduler ends its request as the drain states, and stops at the shutdown.
-        let scheduler = std::thread::spawn(move || {
-            for message in mailbox {
-                match message {
-                    Message::Drain(cause, _, _, _, reply) => {
-                        let lost = Event::Migratable {
-                            cause,
-                            denoised_steps: 0,
-                            stored_layout: Vec::new(),
-                            lend: None,
-                        };
-                        outputs
-                            .send(crate::scheduler::Output::Events(vec![(ENGINE, lost)]))
-                            .unwrap();
-                        reply.send(()).unwrap();
+            // The scheduler ends its request as the drain states, and stops at the shutdown.
+            let scheduler = std::thread::spawn(move || {
+                for message in mailbox {
+                    match message {
+                        Message::Drain(cause, _, _, _, reply) => {
+                            let lost = Event::Migratable {
+                                cause,
+                                denoised_steps: 0,
+                                stored_layout: Vec::new(),
+                                lend: None,
+                            };
+                            outputs
+                                .send(crate::scheduler::Output::Events(vec![(ENGINE, lost)]))
+                                .unwrap();
+                            reply.send(()).unwrap();
+                        }
+                        Message::Shutdown => return,
+                        _ => {}
                     }
-                    Message::Shutdown => return,
-                    _ => {}
                 }
-            }
-        });
-
-        main.input(Input::Terminate);
-        let ending = main.take_ending().expect("SIGTERM ends the control thread");
-        assert!(main.end(ending).is_ok());
-        scheduler.join().unwrap();
-
-        // The engine closed its front once it stopped: every frame it wrote is read before the
-        // close.
-        let mut daemon = Connection::new(daemon_front).unwrap();
-        let mut frames = Vec::new();
-        while let Ok(Some(frame)) =
-            daemon.recv::<wire::FromEngine>(std::time::Duration::from_secs(1))
-        {
-            frames.push(match frame.kind {
-                Some(from_engine::Kind::State(state))
-                    if state.state == wire::EngineState::Draining as i32 =>
-                {
-                    "draining"
-                }
-                Some(from_engine::Kind::State(state))
-                    if state.state == wire::EngineState::Stopped as i32 =>
-                {
-                    "stopped"
-                }
-                // The request's unit: its loss alone.
-                Some(from_engine::Kind::Events(wire::Events { events }))
-                    if matches!(
-                        events.as_slice(),
-                        [wire::Event {
-                            kind: Some(wire::event::Kind::Migratable(lost)),
-                            ..
-                        }] if lost.cause == proto::request::wire::MigrationCause::Loss as i32
-                    ) =>
-                {
-                    "lost"
-                }
-                // What else the engine states as it ends (its metrics) orders nothing here.
-                _ => continue,
             });
-        }
-        assert_eq!(frames, ["draining", "lost", "stopped"]);
+
+            main.input(Input::Terminate);
+            let ending = main.take_ending().expect("SIGTERM ends the control thread");
+            assert!(main.end(background, ending).is_ok());
+            scheduler.join().unwrap();
+
+            // The engine closed its front once it stopped: every frame it wrote is read before the
+            // close.
+            let mut daemon = Connection::new(daemon_front).unwrap();
+            let mut frames = Vec::new();
+            while let Ok(Some(frame)) =
+                daemon.recv::<wire::FromEngine>(std::time::Duration::from_secs(1))
+            {
+                frames.push(match frame.kind {
+                    Some(from_engine::Kind::State(state))
+                        if state.state == wire::EngineState::Draining as i32 =>
+                    {
+                        "draining"
+                    }
+                    Some(from_engine::Kind::State(state))
+                        if state.state == wire::EngineState::Stopped as i32 =>
+                    {
+                        "stopped"
+                    }
+                    // The request's unit: its loss alone.
+                    Some(from_engine::Kind::Events(wire::Events { events }))
+                        if matches!(
+                            events.as_slice(),
+                            [wire::Event {
+                                kind: Some(wire::event::Kind::Migratable(lost)),
+                                ..
+                            }] if lost.cause == proto::request::wire::MigrationCause::Loss as i32
+                        ) =>
+                    {
+                        "lost"
+                    }
+                    // What else the engine states as it ends (its metrics) orders nothing here.
+                    _ => continue,
+                });
+            }
+            assert_eq!(frames, ["draining", "lost", "stopped"]);
+        })
     }
 
     /// A request the daemon routed here before it read that the engine drains reaches the engine
@@ -1496,82 +1500,84 @@ mod tests {
     /// neither, and gives neither to a scheduler.
     #[test]
     fn requests_that_reach_a_draining_engine_go_back_to_the_daemon_unadmitted() {
-        let (engine_front, daemon_front) = UnixStream::pair().unwrap();
-        let (engine_process, _daemon_process) = UnixStream::pair().unwrap();
-        let (mut main, mailbox, _outputs) = serving(engine_front, engine_process);
-        main.enter_serving_for_test();
-        // The operator paused admissions: the first request waits at the gate.
-        main.requests.paused = true;
+        platform::background::run(platform::Admission::Immediate, |_| {
+            let (engine_front, daemon_front) = UnixStream::pair().unwrap();
+            let (engine_process, _daemon_process) = UnixStream::pair().unwrap();
+            let (mut main, mailbox, _outputs) = serving(engine_front, engine_process);
+            main.enter_serving_for_test();
+            // The operator paused admissions: the first request waits at the gate.
+            main.requests.paused = true;
 
-        let submit = |id: u64| {
-            let submit = wire::Submit {
-                requests: vec![wire::Request {
-                    id,
-                    ..Default::default()
-                }],
+            let submit = |id: u64| {
+                let submit = wire::Submit {
+                    requests: vec![wire::Request {
+                        id,
+                        ..Default::default()
+                    }],
+                };
+                let frame = wire::ToEngine {
+                    kind: Some(to_engine::Kind::Submit(submit)),
+                };
+                Input::Frame(0, Box::new(frame), Vec::new())
             };
-            let frame = wire::ToEngine {
-                kind: Some(to_engine::Kind::Submit(submit)),
+            let drain = proto::process::Command {
+                kind: Some(proto::process::command::Kind::Drain(
+                    proto::process::Drain {
+                        epoch: 1,
+                        shrink: false,
+                        complete: false,
+                        lend: false,
+                    },
+                )),
             };
-            Input::Frame(0, Box::new(frame), Vec::new())
-        };
-        let drain = proto::process::Command {
-            kind: Some(proto::process::command::Kind::Drain(
-                proto::process::Drain {
-                    epoch: 1,
-                    shrink: false,
-                    complete: false,
-                    lend: false,
-                },
-            )),
-        };
-        main.input(submit(7));
-        let link = main.links.process_link;
-        main.input(Input::Command(link, Some(Box::new(drain))));
-        main.input(submit(8));
+            main.input(submit(7));
+            let link = main.links.process_link;
+            main.input(Input::Command(link, Some(Box::new(drain))));
+            main.input(submit(8));
 
-        let mut daemon = Connection::new(daemon_front).unwrap();
-        let mut seen = Vec::new();
-        while seen.len() < 3 {
-            let frame = daemon
-                .recv::<wire::FromEngine>(std::time::Duration::from_secs(5))
-                .unwrap()
-                .expect("the engine answers both requests");
-            let events = match frame.kind {
-                Some(from_engine::Kind::State(state)) => {
-                    if state.state == wire::EngineState::Draining as i32 {
-                        seen.push("draining".to_owned());
+            let mut daemon = Connection::new(daemon_front).unwrap();
+            let mut seen = Vec::new();
+            while seen.len() < 3 {
+                let frame = daemon
+                    .recv::<wire::FromEngine>(std::time::Duration::from_secs(5))
+                    .unwrap()
+                    .expect("the engine answers both requests");
+                let events = match frame.kind {
+                    Some(from_engine::Kind::State(state)) => {
+                        if state.state == wire::EngineState::Draining as i32 {
+                            seen.push("draining".to_owned());
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                Some(from_engine::Kind::Accepted(accepted)) => {
-                    seen.push(format!("accepted {}", accepted.request));
-                    continue;
-                }
-                Some(from_engine::Kind::Event(event)) => vec![event],
-                Some(from_engine::Kind::Events(wire::Events { events })) => events,
-                // What else the engine states (its metrics) orders nothing here.
-                _ => continue,
-            };
-            for event in events {
-                seen.push(match event.kind {
-                    Some(wire::event::Kind::Migratable(returned))
-                        if returned.cause == wire::MigrationCause::Drain as i32
-                            && returned.lend.is_none() =>
-                    {
-                        format!("handed back {}", event.request)
+                    Some(from_engine::Kind::Accepted(accepted)) => {
+                        seen.push(format!("accepted {}", accepted.request));
+                        continue;
                     }
-                    other => format!("request {} ended with {other:?}", event.request),
-                });
+                    Some(from_engine::Kind::Event(event)) => vec![event],
+                    Some(from_engine::Kind::Events(wire::Events { events })) => events,
+                    // What else the engine states (its metrics) orders nothing here.
+                    _ => continue,
+                };
+                for event in events {
+                    seen.push(match event.kind {
+                        Some(wire::event::Kind::Migratable(returned))
+                            if returned.cause == wire::MigrationCause::Drain as i32
+                                && returned.lend.is_none() =>
+                        {
+                            format!("handed back {}", event.request)
+                        }
+                        other => format!("request {} ended with {other:?}", event.request),
+                    });
+                }
             }
-        }
-        assert_eq!(seen, ["draining", "handed back 7", "handed back 8"]);
-        assert!(
-            !mailbox
-                .try_iter()
-                .any(|message| matches!(message, Message::AddRequest(..))),
-            "a scheduler was given a request the engine handed back"
-        );
+            assert_eq!(seen, ["draining", "handed back 7", "handed back 8"]);
+            assert!(
+                !mailbox
+                    .try_iter()
+                    .any(|message| matches!(message, Message::AddRequest(..))),
+                "a scheduler was given a request the engine handed back"
+            );
+        })
     }
 
     /// A request that names a scheduler of the engine goes to it, whatever the load.
@@ -1594,33 +1600,35 @@ mod tests {
 
     #[test]
     fn finished_stream_reclaims_immediately_when_consumed_reaches_terminal() {
-        let (engine_front, _daemon_front) = UnixStream::pair().unwrap();
-        let (engine_process, _daemon_process) = UnixStream::pair().unwrap();
-        let (mut main, _mailbox, _outputs) = serving(engine_front, engine_process);
-        main.requests.insert_admitted(ENGINE, 0, PREDECESSOR, 0);
+        platform::background::run(platform::Admission::Immediate, |_| {
+            let (engine_front, _daemon_front) = UnixStream::pair().unwrap();
+            let (engine_process, _daemon_process) = UnixStream::pair().unwrap();
+            let (mut main, _mailbox, _outputs) = serving(engine_front, engine_process);
+            main.requests.insert_admitted(ENGINE, 0, PREDECESSOR, 0);
 
-        // Emit two tokens then a terminal Finished event (3 events total).
-        generate(&mut main, 2);
-        main.events(vec![(
-            ENGINE,
-            Event::Finished {
-                reason: FinishReason::Stop,
-                stop_reason: None,
-                prompt_tokens: 4,
-                completion_tokens: 2,
-            },
-        )]);
-        assert!(!main.requests.streams.contains_key(&ENGINE));
-        assert!(main.requests.finished.contains_key(&ENGINE));
+            // Emit two tokens then a terminal Finished event (3 events total).
+            generate(&mut main, 2);
+            main.events(vec![(
+                ENGINE,
+                Event::Finished {
+                    reason: FinishReason::Stop,
+                    stop_reason: None,
+                    prompt_tokens: 4,
+                    completion_tokens: 2,
+                },
+            )]);
+            assert!(!main.requests.streams.contains_key(&ENGINE));
+            assert!(main.requests.finished.contains_key(&ENGINE));
 
-        // Partial Consumed keeps the unconsumed terminal event journaled.
-        main.input(consumed(0, PREDECESSOR, 2));
-        assert!(main.requests.finished.contains_key(&ENGINE));
+            // Partial Consumed keeps the unconsumed terminal event journaled.
+            main.input(consumed(0, PREDECESSOR, 2));
+            assert!(main.requests.finished.contains_key(&ENGINE));
 
-        // Consumed reaching the terminal event immediately reclaims the finished journal and name.
-        main.input(consumed(0, PREDECESSOR, 3));
-        assert!(!main.requests.finished.contains_key(&ENGINE));
-        assert!(!main.requests.named.contains_key(&(0, PREDECESSOR)));
+            // Consumed reaching the terminal event immediately reclaims the finished journal and name.
+            main.input(consumed(0, PREDECESSOR, 3));
+            assert!(!main.requests.finished.contains_key(&ENGINE));
+            assert!(!main.requests.named.contains_key(&(0, PREDECESSOR)));
+        })
     }
 
     /// A finished request whose terminal event its consumer had not reported survives the
@@ -1628,42 +1636,44 @@ mod tests {
     /// reclaimed once the successor's consumer reports the terminal event.
     #[test]
     fn finished_stream_survives_front_close_and_reclaims_after_takeover_consumed() {
-        let (engine_front, _predecessor) = UnixStream::pair().unwrap();
-        let (engine_process, _daemon_process) = UnixStream::pair().unwrap();
-        let (mut main, _mailbox, _outputs) = serving(engine_front, engine_process);
-        main.requests.insert_admitted(ENGINE, 0, PREDECESSOR, 0);
+        platform::background::run(platform::Admission::Immediate, |_| {
+            let (engine_front, _predecessor) = UnixStream::pair().unwrap();
+            let (engine_process, _daemon_process) = UnixStream::pair().unwrap();
+            let (mut main, _mailbox, _outputs) = serving(engine_front, engine_process);
+            main.requests.insert_admitted(ENGINE, 0, PREDECESSOR, 0);
 
-        generate(&mut main, 2);
-        main.events(vec![(
-            ENGINE,
-            Event::Finished {
-                reason: FinishReason::Stop,
-                stop_reason: None,
-                prompt_tokens: 4,
-                completion_tokens: 2,
-            },
-        )]);
-        let _successor = attach_successor(&mut main);
-        main.input(Input::FrontClosed(0));
-        assert!(
-            main.requests.finished.contains_key(&ENGINE),
-            "finished journal must survive predecessor front close during execve"
-        );
+            generate(&mut main, 2);
+            main.events(vec![(
+                ENGINE,
+                Event::Finished {
+                    reason: FinishReason::Stop,
+                    stop_reason: None,
+                    prompt_tokens: 4,
+                    completion_tokens: 2,
+                },
+            )]);
+            let _successor = attach_successor(&mut main);
+            main.input(Input::FrontClosed(0));
+            assert!(
+                main.requests.finished.contains_key(&ENGINE),
+                "finished journal must survive predecessor front close during execve"
+            );
 
-        // Takeover from position 1 replays events 2..=3 and rebinds to the successor front.
-        let takeover = command::Kind::Takeover(wire::Takeover {
-            events: 1,
-            engine_request: ENGINE.0,
-        });
-        main.input(frame(1, SUCCESSOR, takeover));
-        assert!(main.requests.finished.contains_key(&ENGINE));
-        assert_eq!(main.requests.named.get(&(1, SUCCESSOR)), Some(&ENGINE));
-        assert!(!main.requests.named.contains_key(&(0, PREDECESSOR)));
+            // Takeover from position 1 replays events 2..=3 and rebinds to the successor front.
+            let takeover = command::Kind::Takeover(wire::Takeover {
+                events: 1,
+                engine_request: ENGINE.0,
+            });
+            main.input(frame(1, SUCCESSOR, takeover));
+            assert!(main.requests.finished.contains_key(&ENGINE));
+            assert_eq!(main.requests.named.get(&(1, SUCCESSOR)), Some(&ENGINE));
+            assert!(!main.requests.named.contains_key(&(0, PREDECESSOR)));
 
-        // Successor Consumed(3) immediately reclaims the finished journal.
-        main.input(consumed(1, SUCCESSOR, 3));
-        assert!(!main.requests.finished.contains_key(&ENGINE));
-        assert!(!main.requests.named.contains_key(&(1, SUCCESSOR)));
+            // Successor Consumed(3) immediately reclaims the finished journal.
+            main.input(consumed(1, SUCCESSOR, 3));
+            assert!(!main.requests.finished.contains_key(&ENGINE));
+            assert!(!main.requests.named.contains_key(&(1, SUCCESSOR)));
+        })
     }
 
     /// A front reusing a local request identity reclaims the unconsumed journal it superseded,
@@ -1671,43 +1681,45 @@ mod tests {
     /// journals over: they are reclaimed at its close.
     #[test]
     fn local_id_reuse_and_unattached_closed_front_reclaim_finished_journals() {
-        let (engine_front, _daemon_front) = UnixStream::pair().unwrap();
-        let (engine_process, _daemon_process) = UnixStream::pair().unwrap();
-        let (mut main, _mailbox, _outputs) = serving(engine_front, engine_process);
+        platform::background::run(platform::Admission::Immediate, |_| {
+            let (engine_front, _daemon_front) = UnixStream::pair().unwrap();
+            let (engine_process, _daemon_process) = UnixStream::pair().unwrap();
+            let (mut main, _mailbox, _outputs) = serving(engine_front, engine_process);
 
-        let first = RequestId(10);
-        let second = RequestId(11);
-        main.requests.insert_admitted(first, 0, PREDECESSOR, 0);
-        main.events(vec![(
-            first,
-            Event::Finished {
-                reason: FinishReason::Stop,
-                stop_reason: None,
-                prompt_tokens: 2,
-                completion_tokens: 1,
-            },
-        )]);
-        assert!(main.requests.finished.contains_key(&first));
-        main.requests.insert_admitted(second, 0, PREDECESSOR, 0);
-        assert!(
-            !main.requests.finished.contains_key(&first),
-            "reusing (front, local) must reclaim the superseded unconsumed finished journal"
-        );
-        assert_eq!(main.requests.named.get(&(0, PREDECESSOR)), Some(&second));
+            let first = RequestId(10);
+            let second = RequestId(11);
+            main.requests.insert_admitted(first, 0, PREDECESSOR, 0);
+            main.events(vec![(
+                first,
+                Event::Finished {
+                    reason: FinishReason::Stop,
+                    stop_reason: None,
+                    prompt_tokens: 2,
+                    completion_tokens: 1,
+                },
+            )]);
+            assert!(main.requests.finished.contains_key(&first));
+            main.requests.insert_admitted(second, 0, PREDECESSOR, 0);
+            assert!(
+                !main.requests.finished.contains_key(&first),
+                "reusing (front, local) must reclaim the superseded unconsumed finished journal"
+            );
+            assert_eq!(main.requests.named.get(&(0, PREDECESSOR)), Some(&second));
 
-        main.events(vec![(
-            second,
-            Event::Finished {
-                reason: FinishReason::Stop,
-                stop_reason: None,
-                prompt_tokens: 2,
-                completion_tokens: 1,
-            },
-        )]);
-        assert!(main.requests.finished.contains_key(&second));
-        main.input(Input::FrontClosed(0));
-        assert!(!main.requests.finished.contains_key(&second));
-        assert!(!main.requests.named.contains_key(&(0, PREDECESSOR)));
+            main.events(vec![(
+                second,
+                Event::Finished {
+                    reason: FinishReason::Stop,
+                    stop_reason: None,
+                    prompt_tokens: 2,
+                    completion_tokens: 1,
+                },
+            )]);
+            assert!(main.requests.finished.contains_key(&second));
+            main.input(Input::FrontClosed(0));
+            assert!(!main.requests.finished.contains_key(&second));
+            assert!(!main.requests.named.contains_key(&(0, PREDECESSOR)));
+        })
     }
 
     /// A daemon that fails without having asked for a successor leaves its requests without a
@@ -1716,51 +1728,55 @@ mod tests {
     /// the requests it was handed over and they go on.
     #[test]
     fn a_front_closing_without_a_successor_cancels_its_requests() {
-        for attached in [false, true] {
-            let (engine_front, _daemon_front) = UnixStream::pair().unwrap();
-            let (engine_process, _daemon_process) = UnixStream::pair().unwrap();
-            let (mut main, mailbox, _outputs) = serving(engine_front, engine_process);
+        platform::background::run(platform::Admission::Immediate, |_| {
+            for attached in [false, true] {
+                let (engine_front, _daemon_front) = UnixStream::pair().unwrap();
+                let (engine_process, _daemon_process) = UnixStream::pair().unwrap();
+                let (mut main, mailbox, _outputs) = serving(engine_front, engine_process);
 
-            let streamed = RequestId(20);
-            let streamed_local = RequestId(100);
-            main.requests
-                .insert_admitted(streamed, 0, streamed_local, 0);
-            main.requests.held.push_back((
-                0,
-                wire::Request {
-                    id: 102,
-                    ..Default::default()
-                },
-                Vec::new(),
-            ));
-
-            let _successor = attached.then(|| attach_successor(&mut main));
-            if attached {
-                main.input(frame(
-                    1,
-                    SUCCESSOR,
-                    command::Kind::Takeover(wire::Takeover {
-                        events: 0,
-                        engine_request: streamed.0,
-                    }),
+                let streamed = RequestId(20);
+                let streamed_local = RequestId(100);
+                main.requests
+                    .insert_admitted(streamed, 0, streamed_local, 0);
+                main.requests.held.push_back((
+                    0,
+                    wire::Request {
+                        id: 102,
+                        ..Default::default()
+                    },
+                    Vec::new(),
                 ));
-            }
-            main.input(Input::FrontClosed(0));
 
-            if attached {
-                assert!(mailbox.try_recv().is_err());
-                assert_eq!(main.requests.named.get(&(1, SUCCESSOR)), Some(&streamed));
-            } else {
-                assert!(matches!(
-                    mailbox.try_recv(),
-                    Ok(Message::Cancel(id, FinishReason::Cancelled)) if id == streamed
-                ));
-                assert!(mailbox.try_recv().is_err());
-                assert!(!main.requests.streams.contains_key(&streamed));
-                assert!(!main.requests.named.contains_key(&(0, streamed_local)));
-                assert!(main.requests.held.is_empty());
+                let _successor = attached.then(|| attach_successor(&mut main));
+                if attached {
+                    main.input(
+                        frame(
+                            1,
+                            SUCCESSOR,
+                            command::Kind::Takeover(wire::Takeover {
+                                events: 0,
+                                engine_request: streamed.0,
+                            }),
+                        ),
+                    );
+                }
+                main.input(Input::FrontClosed(0));
+
+                if attached {
+                    assert!(mailbox.try_recv().is_err());
+                    assert_eq!(main.requests.named.get(&(1, SUCCESSOR)), Some(&streamed));
+                } else {
+                    assert!(matches!(
+                        mailbox.try_recv(),
+                        Ok(Message::Cancel(id, FinishReason::Cancelled)) if id == streamed
+                    ));
+                    assert!(mailbox.try_recv().is_err());
+                    assert!(!main.requests.streams.contains_key(&streamed));
+                    assert!(!main.requests.named.contains_key(&(0, streamed_local)));
+                    assert!(main.requests.held.is_empty());
+                }
             }
-        }
+        })
     }
 
     /// A successor whose connection closes before it took the predecessor's requests over (a
@@ -1769,28 +1785,30 @@ mod tests {
     /// it may take its requests back itself, and nothing is cancelled.
     #[test]
     fn a_successor_closing_before_its_takeovers_leaves_no_request_running() {
-        for predecessor_closes in [true, false] {
-            let (engine_front, _daemon_front) = UnixStream::pair().unwrap();
-            let (engine_process, _daemon_process) = UnixStream::pair().unwrap();
-            let (mut main, mailbox, _outputs) = serving(engine_front, engine_process);
-            main.requests.insert_admitted(ENGINE, 0, PREDECESSOR, 0);
+        platform::background::run(platform::Admission::Immediate, |_| {
+            for predecessor_closes in [true, false] {
+                let (engine_front, _daemon_front) = UnixStream::pair().unwrap();
+                let (engine_process, _daemon_process) = UnixStream::pair().unwrap();
+                let (mut main, mailbox, _outputs) = serving(engine_front, engine_process);
+                main.requests.insert_admitted(ENGINE, 0, PREDECESSOR, 0);
 
-            let _successor = attach_successor(&mut main);
-            if predecessor_closes {
-                main.input(Input::FrontClosed(0));
-            }
-            assert!(mailbox.try_recv().is_err());
-
-            main.input(Input::FrontClosed(1));
-            if predecessor_closes {
-                assert!(matches!(
-                    mailbox.try_recv(),
-                    Ok(Message::Cancel(id, FinishReason::Cancelled)) if id == ENGINE
-                ));
-            } else {
+                let _successor = attach_successor(&mut main);
+                if predecessor_closes {
+                    main.input(Input::FrontClosed(0));
+                }
                 assert!(mailbox.try_recv().is_err());
-                assert!(main.requests.streams.contains_key(&ENGINE));
+
+                main.input(Input::FrontClosed(1));
+                if predecessor_closes {
+                    assert!(matches!(
+                        mailbox.try_recv(),
+                        Ok(Message::Cancel(id, FinishReason::Cancelled)) if id == ENGINE
+                    ));
+                } else {
+                    assert!(mailbox.try_recv().is_err());
+                    assert!(main.requests.streams.contains_key(&ENGINE));
+                }
             }
-        }
+        })
     }
 }

@@ -145,27 +145,29 @@ fn epochs_past_a_byte_of_spaces_replay_with_their_spaces_apart() {
 #[test]
 #[ignore = "[hw:gpu4] requires three CUDA devices whose copy engines address each other"]
 fn a_handoff_s_lend_ends_after_the_pool_took_its_import_s_end() {
-    let directory = tempfile::tempdir().unwrap();
-    let trace = directory.path().to_owned();
-    {
-        let recorded = trace.clone();
-        let server = serving_configured(Gpus::Visible, move |server| {
-            server.watch_pools(Some(recorded));
-        });
-        import_on_one_host(&server);
-    }
-    let (inputs, _) = files(&node_directory(&trace, crate::server::NODE), "model");
-    let mut states = Vec::new();
-    replay(&inputs, Some(&mut states)).unwrap();
-    let states = String::from_utf8(states).unwrap();
-    let steps: Vec<&str> = states
-        .lines()
-        .filter(|line| line.starts_with("step "))
-        .collect();
-    let ended = steps.iter().position(|line| line.contains(" ended ok=1"));
-    let given = steps.iter().position(|line| line.contains(" give-back "));
-    assert!(
-        matches!((ended, given), (Some(ended), Some(given)) if ended < given),
-        "{steps:#?}"
-    );
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let directory = tempfile::tempdir().unwrap();
+        let trace = directory.path().to_owned();
+        {
+            let recorded = trace.clone();
+            let server = serving_configured(Gpus::Visible, move |server| {
+                server.watch_pools(Some(recorded));
+            });
+            import_on_one_host(background, &server);
+        }
+        let (inputs, _) = files(&node_directory(&trace, crate::server::NODE), "model");
+        let mut states = Vec::new();
+        replay(&inputs, Some(&mut states)).unwrap();
+        let states = String::from_utf8(states).unwrap();
+        let steps: Vec<&str> = states
+            .lines()
+            .filter(|line| line.starts_with("step "))
+            .collect();
+        let ended = steps.iter().position(|line| line.contains(" ended ok=1"));
+        let given = steps.iter().position(|line| line.contains(" give-back "));
+        assert!(
+            matches!((ended, given), (Some(ended), Some(given)) if ended < given),
+            "{steps:#?}"
+        );
+    });
 }

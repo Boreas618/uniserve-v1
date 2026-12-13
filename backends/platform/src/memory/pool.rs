@@ -31,6 +31,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::vmm::{HandleType, OwnedAllocationHandle, ShareableHandle};
+use crate::Background;
 use crate::context::DeviceState;
 use crate::driver::{in_context, reserve_addresses};
 use crate::memory::lease::RegionLeaseGuard;
@@ -189,14 +190,14 @@ impl Block {
 
     /// Exports one reference to the block as a POSIX file descriptor, which a
     /// Unix socket passes to the Storage Server or to another process.
-    pub(crate) fn export(&self) -> Result<OwnedFd> {
+    pub(crate) fn export(&self, background: &Background) -> Result<OwnedFd> {
         if !self.is_mapped() {
             return Err(Error::invalid(format!(
                 "the block of {} has no storage to export while its pool is suspended",
                 self.context.device()
             )));
         }
-        match ShareableHandle::export(self.raw(), self.handle_type)? {
+        match ShareableHandle::export(background, self.raw(), self.handle_type)? {
             ShareableHandle::Descriptor(descriptor) => Ok(descriptor),
             ShareableHandle::Fabric(_) => Err(Error::invalid(format!(
                 "{}'s allocator maps POSIX descriptor handles, not fabric handles",
@@ -345,6 +346,7 @@ impl VirtualPool {
     /// reserved against `budget` as `kind` before its storage is created, and is
     /// addressed by `device` and each of `peers`.
     pub(crate) fn with_budget(
+        background: &Background,
         device: DeviceId,
         bytes: usize,
         handle_type: HandleType,
@@ -353,7 +355,7 @@ impl VirtualPool {
         budget: Arc<dyn Budget>,
     ) -> Result<Self> {
         let quota = Some(Quota { kind, budget });
-        Self::with_handle_type(device, bytes, handle_type, peers, quota)
+        Self::with_handle_type(background, device, bytes, handle_type, peers, quota)
     }
 
     /// The extent in which a pool of `handle_type` blocks on `device` maps each block: the
@@ -383,6 +385,7 @@ impl VirtualPool {
     /// Reserves the range of a pool whose blocks `device` and each of `peers`
     /// address.
     fn with_handle_type(
+        background: &Background,
         device: DeviceId,
         bytes: usize,
         handle_type: HandleType,
@@ -398,7 +401,7 @@ impl VirtualPool {
         let granularity = Self::granularity(device, handle_type)?;
         let (address, reserved) = in_context(context.raw(), |driver| {
             let reserved = bytes.max(1).next_multiple_of(granularity);
-            let address = reserve_addresses(driver, reserved, granularity)?;
+            let address = reserve_addresses(background, driver, reserved, granularity)?;
             Ok((address, reserved))
         })?;
         Ok(Self {
@@ -462,7 +465,11 @@ impl VirtualPool {
 
     /// [`Self::allocate`], also returning the block it gave out, so that a
     /// buffer can export it.
-    pub(crate) fn allocate_block(&mut self, bytes: usize) -> Result<(u64, Arc<Block>)> {
+    pub(crate) fn allocate_block(
+        &mut self,
+        background: &Background,
+        bytes: usize,
+    ) -> Result<(u64, Arc<Block>)> {
         if self.is_suspended() {
             return Err(Error::invalid("a suspended pool gives out no storage"));
         }
@@ -496,7 +503,7 @@ impl VirtualPool {
             bytes,
             RegionAccess::ReadWrite,
         )?;
-        let handle = match self.map_chunk(offset, bytes) {
+        let handle = match self.map_chunk(background, offset, bytes) {
             Ok(mapped) => mapped.commit(),
             Err(error) => {
                 // Nothing was mapped there and nothing leased it: the region goes at once.
@@ -550,6 +557,7 @@ impl VirtualPool {
     /// mapped before the failure are released again, so nothing of the range stays.
     pub(crate) fn allocate_parts(
         &mut self,
+        background: &Background,
         bytes: usize,
         parts: usize,
     ) -> Result<Vec<(u64, Arc<Block>)>> {
@@ -577,7 +585,7 @@ impl VirtualPool {
                 RegionAccess::ReadWrite,
             )
             .and_then(|region| {
-                match self.map_chunk(offset, bytes) {
+                match self.map_chunk(background, offset, bytes) {
                     Ok(mapped) => Ok((region, mapped.commit())),
                     Err(error) => {
                         // Nothing was mapped there and nothing leased it.
@@ -592,7 +600,7 @@ impl VirtualPool {
                     // The parts mapped before were never exposed to any caller, so no lease can
                     // exist; release each unexposed chunk via `Region::retire_and_unmap`.
                     for (address, _) in given {
-                        let _ = self.release_unexposed(address);
+                        let _ = self.release_unexposed(background, address);
                     }
                     return Err(error);
                 }
@@ -651,23 +659,29 @@ impl VirtualPool {
     /// retired), and when the driver refuses the unmap; the block is then as it was, mapped. A
     /// refused release of the driver's handle or a refused restatement of the budget is
     /// returned once the block was unmapped.
-    pub(crate) fn release(&mut self, address: u64, drained: Drained) -> Result<()> {
+    pub(crate) fn release(
+        &mut self,
+        background: &Background,
+        address: u64,
+        drained: Drained,
+    ) -> Result<()> {
         if self.is_suspended() {
             return Err(Error::invalid(
                 "a suspended pool's blocks are released with the pool",
             ));
         }
-        self.release_with(address, |region| region.unmap(drained))
+        self.release_with(background, address, |region| region.unmap(drained))
     }
 
     /// Releases a newly mapped chunk inside [`Self::allocate_parts`] rollback before any address
     /// or block handle has ever left the pool.
-    fn release_unexposed(&mut self, address: u64) -> Result<()> {
-        self.release_with(address, Region::retire_and_unmap)
+    fn release_unexposed(&mut self, background: &Background, address: u64) -> Result<()> {
+        self.release_with(background, address, Region::retire_and_unmap)
     }
 
     fn release_with(
         &mut self,
+        background: &Background,
         address: u64,
         unmap_region: impl FnOnce(Region) -> std::result::Result<(), (Region, Error)>,
     ) -> Result<()> {
@@ -685,7 +699,7 @@ impl VirtualPool {
             return Err(error);
         }
         let unmapped = match &chunk.block {
-            Some(block) => self.unmap_block(chunk.offset, chunk.bytes, block),
+            Some(block) => self.unmap_block(background, chunk.offset, chunk.bytes, block),
             None => Ok(Ok(())),
         };
         let released = match unmapped {
@@ -722,13 +736,19 @@ impl VirtualPool {
     /// Returns a [`MappedChunk`] guard that automatically unmaps the virtual range,
     /// releases the physical handle, and restores the quota reservation if dropped
     /// before [`MappedChunk::commit`].
-    fn map_chunk(&self, offset: u64, bytes: usize) -> Result<MappedChunk<'_>> {
+    fn map_chunk<'a>(
+        &'a self,
+        background: &'a Background,
+        offset: u64,
+        bytes: usize,
+    ) -> Result<MappedChunk<'a>> {
         if let Some(quota) = &self.quota {
             let total = self.mapped_bytes() as u64 + bytes as u64;
             // The reservation comes first: a refusal must leave nothing mapped.
             quota.budget.reserve(self.device, quota.kind, total)?;
         }
         let mut chunk = MappedChunk {
+            background,
             pool: self,
             offset,
             bytes,
@@ -750,21 +770,22 @@ impl VirtualPool {
             // and `cuMemSetAccess`. Serialize `cuMemCreate` + `add_created_bytes` under the
             // device window lock so NVML window sampling never attributes pool VMM chunks to
             // driver-owned process or sanitizer bytes.
-            let raw = create_pool_handle_accounted(self.context.state(), bytes, || {
-                let mut raw = 0;
-                let _gate = crate::driver_gate::enter_driver_op("cuMemCreate");
-                driver.check(
-                    // SAFETY: the driver reads the local properties and writes one handle.
-                    unsafe { driver.mem_create(&mut raw, bytes, &properties, 0) },
-                    "cuMemCreate",
-                )?;
-                Ok(raw)
-            })?;
+            let raw =
+                create_pool_handle_accounted(background, self.context.state(), bytes, || {
+                    let mut raw = 0;
+                    let _gate = crate::driver_gate::enter_driver_op(background, "cuMemCreate");
+                    driver.check(
+                        // SAFETY: the driver reads the local properties and writes one handle.
+                        unsafe { driver.mem_create(&mut raw, bytes, &properties, 0) },
+                        "cuMemCreate",
+                    )?;
+                    Ok(raw)
+                })?;
             // SAFETY: `cuMemCreate` returned a fresh handle owned exclusively by `chunk`.
             chunk.handle = Some(unsafe { OwnedAllocationHandle::from_raw(raw) });
 
             {
-                let _gate = crate::driver_gate::enter_driver_op("cuMemMap");
+                let _gate = crate::driver_gate::enter_driver_op(background, "cuMemMap");
                 driver.check(
                     // SAFETY: the target lies inside the reservation and is unmapped.
                     unsafe { driver.mem_map(address, bytes, 0, raw, 0) },
@@ -778,7 +799,7 @@ impl VirtualPool {
             // `cuMemCreate`/`cuMemMap` allocations without splitting a single mapping. On error,
             // dropping `chunk` unmaps the whole range, releases the handle, and restores quota.
             {
-                let _gate = crate::driver_gate::enter_driver_op("cuMemSetAccess");
+                let _gate = crate::driver_gate::enter_driver_op(background, "cuMemSetAccess");
                 driver.check(
                     // SAFETY: `[address, address + bytes)` is the exact range mapped by `cuMemMap`
                     // above and `access` stays live for the duration of the call.
@@ -811,7 +832,7 @@ impl VirtualPool {
     /// returning the error. If rolling back any chunk also fails, every chunk that remains
     /// unmapped stays marked suspended (`self.is_suspended() == true`), refusing new allocations
     /// until [`Self::restore`] recovers those chunks.
-    pub(crate) fn suspend(&mut self, quiet: &Quiet) -> Result<()> {
+    pub(crate) fn suspend(&mut self, background: &Background, quiet: &Quiet) -> Result<()> {
         if self.suspended {
             return Ok(());
         }
@@ -820,8 +841,8 @@ impl VirtualPool {
         let outcome = run_suspend_with_rollback(
             self,
             count,
-            |pool, index| pool.suspend_one_chunk(index, quiet, &stream),
-            VirtualPool::restore_indices,
+            |pool, index| pool.suspend_one_chunk(background, index, quiet, &stream),
+            |pool, indices| pool.restore_indices(background, indices),
         );
         if outcome.is_ok() {
             self.suspended = true;
@@ -829,7 +850,13 @@ impl VirtualPool {
         outcome
     }
 
-    fn suspend_one_chunk(&mut self, index: usize, quiet: &Quiet, stream: &Stream) -> SuspendStep {
+    fn suspend_one_chunk(
+        &mut self,
+        background: &Background,
+        index: usize,
+        quiet: &Quiet,
+        stream: &Stream,
+    ) -> SuspendStep {
         let Some(block) = self.chunks[index].block.clone() else {
             return SuspendStep::Skipped;
         };
@@ -841,7 +868,7 @@ impl VirtualPool {
         }
         let bytes = self.chunks[index].bytes;
         let address = self.address + self.chunks[index].offset;
-        let saved = match PinnedBuffer::new(self.device, bytes) {
+        let saved = match PinnedBuffer::new(background, self.device, bytes) {
             Ok(saved) => saved,
             Err(error) => return SuspendStep::FailedStillMapped(error),
         };
@@ -869,7 +896,7 @@ impl VirtualPool {
         // handle goes. Retain `saved` and mark the chunk suspended whenever unmapping
         // succeeded so rollback or a subsequent restore can recover its contents even if
         // `cuMemRelease` reported an error.
-        let released = self.release_chunk(index);
+        let released = self.release_chunk(background, index);
         if block.is_mapped() {
             // The driver kept the storage mapped: the region is mapped again, as it is.
             let restored_region = self.chunks[index].region.restore();
@@ -899,7 +926,7 @@ impl VirtualPool {
     /// nothing: the chunks this call had already mapped are released again
     /// before the error is returned, so the pool ends exactly as suspended as
     /// it began and every chunk keeps its saved contents.
-    pub(crate) fn restore(&mut self) -> Result<()> {
+    pub(crate) fn restore(&mut self, background: &Background) -> Result<()> {
         if !self.is_suspended() {
             return Ok(());
         }
@@ -912,7 +939,7 @@ impl VirtualPool {
                         .is_some_and(|block| block.is_mapped())
             })
             .collect();
-        self.restore_indices(&indices)?;
+        self.restore_indices(background, &indices)?;
         self.suspended = false;
         Ok(())
     }
@@ -920,7 +947,7 @@ impl VirtualPool {
     /// Maps new physical storage at each chunk in `indices`, restores its saved host contents,
     /// clears its per-chunk suspended flag, and restores its region permission entry. On any
     /// error, releases every chunk mapped during this call so no half-restored chunks remain.
-    fn restore_indices(&mut self, indices: &[usize]) -> Result<()> {
+    fn restore_indices(&mut self, background: &Background, indices: &[usize]) -> Result<()> {
         if indices.is_empty() {
             return Ok(());
         }
@@ -938,7 +965,7 @@ impl VirtualPool {
             }
             let (offset, bytes) = (self.chunks[index].offset, self.chunks[index].bytes);
             let existing = self.chunks[index].block.clone();
-            let mapped_chunk = match self.map_chunk(offset, bytes) {
+            let mapped_chunk = match self.map_chunk(background, offset, bytes) {
                 Ok(chunk) => chunk,
                 Err(error) => {
                     failure = Some(error);
@@ -1008,7 +1035,7 @@ impl VirtualPool {
                 // A half-restored pool would reserve part of its storage, which a
                 // standby's accounting must not have to reason about.
                 for index in mapped {
-                    let _ = self.release_chunk(index);
+                    let _ = self.release_chunk(background, index);
                 }
                 Err(error)
             }
@@ -1018,12 +1045,12 @@ impl VirtualPool {
     /// Releases the storage of the chunk at `index` and keeps the block: a
     /// buffer given out before may still hold it, and a pool that was rolled
     /// back out of a restore may be restored again into the same block.
-    fn release_chunk(&mut self, index: usize) -> Result<()> {
+    fn release_chunk(&mut self, background: &Background, index: usize) -> Result<()> {
         let Some(block) = self.chunks[index].block.clone() else {
             return Ok(());
         };
         let (offset, bytes) = (self.chunks[index].offset, self.chunks[index].bytes);
-        self.unmap_block(offset, bytes, &block)?
+        self.unmap_block(background, offset, bytes, &block)?
     }
 
     /// Unmaps and releases the storage of `block`, mapped at `offset` for `bytes`, once the
@@ -1032,7 +1059,13 @@ impl VirtualPool {
     /// Returns the outer error when the driver refused the unmap, the block then being mapped
     /// as it was; and once it was unmapped, the inner result of the handle's release and the
     /// budget's restatement.
-    fn unmap_block(&self, offset: u64, bytes: usize, block: &Block) -> Result<Result<()>> {
+    fn unmap_block(
+        &self,
+        background: &Background,
+        offset: u64,
+        bytes: usize,
+        block: &Block,
+    ) -> Result<Result<()>> {
         if !block.is_mapped() {
             return Ok(Ok(()));
         }
@@ -1040,7 +1073,7 @@ impl VirtualPool {
         let raw = block.raw();
         let (unmapped, released) = in_context(self.context.raw(), |driver| {
             let unmapped = {
-                let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
+                let _gate = crate::driver_gate::enter_driver_op(background, "cuMemUnmap");
                 driver.check(
                     // SAFETY: the chunk was mapped by this pool and nothing
                     // addresses it while the pool is suspended.
@@ -1051,14 +1084,15 @@ impl VirtualPool {
             if unmapped.is_err() {
                 return Ok((unmapped, Ok(())));
             }
-            let released = release_pool_handle_accounted(self.context.state(), bytes, || {
-                let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
-                driver.check(
-                    // SAFETY: the handle is this pool's reference.
-                    unsafe { driver.mem_release(raw) },
-                    "cuMemRelease",
-                )
-            });
+            let released =
+                release_pool_handle_accounted(background, self.context.state(), bytes, || {
+                    let _gate = crate::driver_gate::enter_driver_op(background, "cuMemRelease");
+                    driver.check(
+                        // SAFETY: the handle is this pool's reference.
+                        unsafe { driver.mem_release(raw) },
+                        "cuMemRelease",
+                    )
+                });
             Ok((Ok(()), released))
         })?;
         unmapped?;
@@ -1073,11 +1107,16 @@ impl VirtualPool {
 /// Executes a `cuMemCreate` closure while holding `state`'s device window lock and increments
 /// `state.created_bytes()` atomically on success so NVML window sampling never observes an
 /// uncounted pool chunk handle.
-fn create_pool_handle_accounted<F>(state: &DeviceState, bytes: usize, create: F) -> Result<u64>
+fn create_pool_handle_accounted<F>(
+    background: &Background,
+    state: &DeviceState,
+    bytes: usize,
+    create: F,
+) -> Result<u64>
 where
     F: FnOnce() -> Result<u64>,
 {
-    let _window = crate::memory::private::lock_device_window_entry(state.private());
+    let _window = crate::memory::private::lock_device_window_entry(background, state.private());
     let handle = create()?;
     state.add_created_bytes(bytes);
     Ok(handle)
@@ -1086,11 +1125,16 @@ where
 /// Executes a `cuMemRelease` closure while holding `state`'s device window lock and decrements
 /// `state.created_bytes()` atomically on success so NVML window sampling never observes an
 /// already-decremented counter before the driver releases the physical handle.
-fn release_pool_handle_accounted<F>(state: &DeviceState, bytes: usize, release: F) -> Result<()>
+fn release_pool_handle_accounted<F>(
+    background: &Background,
+    state: &DeviceState,
+    bytes: usize,
+    release: F,
+) -> Result<()>
 where
     F: FnOnce() -> Result<()>,
 {
-    let _window = crate::memory::private::lock_device_window_entry(state.private());
+    let _window = crate::memory::private::lock_device_window_entry(background, state.private());
     release()?;
     state.sub_created_bytes(bytes);
     Ok(())
@@ -1120,6 +1164,8 @@ where
 /// leak neither physical storage nor quota.
 struct MappedChunk<'a> {
     pool: &'a VirtualPool,
+    /// The capability of the mapping thread, with which a rollback unmaps and releases.
+    background: &'a Background,
     offset: u64,
     bytes: usize,
     handle: Option<OwnedAllocationHandle>,
@@ -1143,10 +1189,11 @@ impl MappedChunk<'_> {
 
 impl Drop for MappedChunk<'_> {
     fn drop(&mut self) {
+        let background = self.background;
         if self.mapped {
             let address = self.pool.address + self.offset;
             let bytes = self.bytes;
-            let _gate = crate::driver_gate::enter_driver_op("pool_rollback_unmap");
+            let _gate = crate::driver_gate::enter_driver_op(background, "pool_rollback_unmap");
             let _ = in_context(self.pool.context.raw(), |driver| {
                 // SAFETY: `address` was mapped by this guard for `bytes` and never exposed.
                 let _ = unsafe { driver.mem_unmap(address, bytes) };
@@ -1160,12 +1207,17 @@ impl Drop for MappedChunk<'_> {
                 && !reclaim::discarding()
                 && let Ok(driver) = crate::driver::driver()
             {
-                let _ = release_pool_handle_accounted(self.pool.context.state(), bytes, || {
-                    let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
-                    // SAFETY: this rollback guard owns one `cuMemRelease` reference exclusively,
-                    // and `cuMemRelease` requires no current context.
-                    driver.check(unsafe { driver.mem_release(raw) }, "cuMemRelease")
-                });
+                let _ = release_pool_handle_accounted(
+                    background,
+                    self.pool.context.state(),
+                    bytes,
+                    || {
+                        let _gate = crate::driver_gate::enter_driver_op(background, "cuMemRelease");
+                        // SAFETY: this rollback guard owns one `cuMemRelease` reference exclusively,
+                        // and `cuMemRelease` requires no current context.
+                        driver.check(unsafe { driver.mem_release(raw) }, "cuMemRelease")
+                    },
+                );
             }
         }
         if self.quota_reserved {
@@ -1209,7 +1261,7 @@ impl Drop for VirtualPool {
                 mapped.push((address + chunk.offset, chunk.bytes, storage.raw()));
             }
         }
-        reclaim::defer(move || {
+        reclaim::defer(move |background| {
             if reclaim::discarding() {
                 return Ok(());
             }
@@ -1220,7 +1272,7 @@ impl Drop for VirtualPool {
                         return result;
                     }
                     let unmap_status = {
-                        let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
+                        let _gate = crate::driver_gate::enter_driver_op(background, "cuMemUnmap");
                         // SAFETY: each chunk was mapped by this pool, and the permission map
                         // granted its unmap.
                         unsafe { driver.mem_unmap(chunk, bytes) }
@@ -1230,7 +1282,7 @@ impl Drop for VirtualPool {
                         return result;
                     }
                     let released = release_pool_handle_deferred(context.state(), bytes, || {
-                        let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
+                        let _gate = crate::driver_gate::enter_driver_op(background, "cuMemRelease");
                         // SAFETY: each handle is this pool's reference.
                         driver.check(unsafe { driver.mem_release(handle) }, "cuMemRelease")
                     });
@@ -1242,7 +1294,7 @@ impl Drop for VirtualPool {
                          permission map refused their unmap"
                     ))));
                 }
-                let _gate = crate::driver_gate::enter_driver_op("pool_address_free");
+                let _gate = crate::driver_gate::enter_driver_op(background, "pool_address_free");
                 // SAFETY: the range was reserved by this pool, and no block is mapped in it.
                 let status = unsafe { driver.mem_address_free(address, reserved) };
                 result.and(driver.check(status, "cuMemAddressFree"))
@@ -1521,84 +1573,90 @@ mod tests {
 
     #[test]
     fn pool_handle_accounting_tracks_created_bytes_and_skips_failed_calls() {
-        use super::{create_pool_handle_accounted, release_pool_handle_accounted};
+        crate::background::run(crate::Admission::Immediate, |background| {
+            use super::{create_pool_handle_accounted, release_pool_handle_accounted};
 
-        let scope = crate::context::TestDeviceScope::new();
-        let _entered = scope.enter();
-        let device = crate::DeviceId(0);
-        let state = crate::context::device_state(device);
-        assert_eq!(crate::created_bytes(device), 0);
+            let scope = crate::context::TestDeviceScope::new();
+            let _entered = scope.enter();
+            let device = crate::DeviceId(0);
+            let state = crate::context::device_state(device);
+            assert_eq!(crate::created_bytes(device), 0);
 
-        // Failed create must not advance `created_bytes`.
-        assert!(
-            create_pool_handle_accounted(&state, 4 << 20, || Err(Error::invalid("create failed")))
+            // Failed create must not advance `created_bytes`.
+            assert!(
+                create_pool_handle_accounted(background, &state, 4 << 20, || Err(Error::invalid(
+                    "create failed"
+                )))
                 .is_err()
-        );
-        assert_eq!(crate::created_bytes(device), 0);
+            );
+            assert_eq!(crate::created_bytes(device), 0);
 
-        // Successful creates accumulate exact physical chunk bytes.
-        assert_eq!(
-            create_pool_handle_accounted(&state, 200 << 20, || Ok(11)).unwrap(),
-            11
-        );
-        assert_eq!(
-            create_pool_handle_accounted(&state, 100 << 20, || Ok(22)).unwrap(),
-            22
-        );
-        assert_eq!(crate::created_bytes(device), 300 << 20);
+            // Successful creates accumulate exact physical chunk bytes.
+            assert_eq!(
+                create_pool_handle_accounted(background, &state, 200 << 20, || Ok(11)).unwrap(),
+                11
+            );
+            assert_eq!(
+                create_pool_handle_accounted(background, &state, 100 << 20, || Ok(22)).unwrap(),
+                22
+            );
+            assert_eq!(crate::created_bytes(device), 300 << 20);
 
-        // Failed release must keep counting the unreleased physical handle.
-        assert!(
-            release_pool_handle_accounted(&state, 100 << 20, || Err(Error::invalid(
-                "release failed"
-            )))
-            .is_err()
-        );
-        assert_eq!(crate::created_bytes(device), 300 << 20);
+            // Failed release must keep counting the unreleased physical handle.
+            assert!(
+                release_pool_handle_accounted(background, &state, 100 << 20, || Err(
+                    Error::invalid("release failed")
+                ))
+                .is_err()
+            );
+            assert_eq!(crate::created_bytes(device), 300 << 20);
 
-        // Successful releases return `created_bytes` to zero.
-        release_pool_handle_accounted(&state, 100 << 20, || Ok(())).unwrap();
-        assert_eq!(crate::created_bytes(device), 200 << 20);
-        release_pool_handle_accounted(&state, 200 << 20, || Ok(())).unwrap();
-        assert_eq!(crate::created_bytes(device), 0);
+            // Successful releases return `created_bytes` to zero.
+            release_pool_handle_accounted(background, &state, 100 << 20, || Ok(())).unwrap();
+            assert_eq!(crate::created_bytes(device), 200 << 20);
+            release_pool_handle_accounted(background, &state, 200 << 20, || Ok(())).unwrap();
+            assert_eq!(crate::created_bytes(device), 0);
+        })
     }
 
     #[test]
     fn deferred_pool_release_under_reclaim_flush_never_deadlocks_with_device_window() {
-        use std::sync::mpsc;
-        use std::time::Duration;
+        crate::background::run(crate::Admission::Immediate, |background| {
+            use std::sync::mpsc;
+            use std::time::Duration;
 
-        use super::{create_pool_handle_accounted, release_pool_handle_deferred};
+            use super::{create_pool_handle_accounted, release_pool_handle_deferred};
 
-        let scope = crate::context::TestDeviceScope::new();
-        let _entered = scope.enter();
-        let device = crate::DeviceId(0);
-        let state = crate::context::device_state(device);
+            let scope = crate::context::TestDeviceScope::new();
+            let _entered = scope.enter();
+            let device = crate::DeviceId(0);
+            let state = crate::context::device_state(device);
 
-        create_pool_handle_accounted(&state, 64 << 20, || Ok(99)).unwrap();
-        assert_eq!(crate::created_bytes(device), 64 << 20);
+            create_pool_handle_accounted(background, &state, 64 << 20, || Ok(99)).unwrap();
+            assert_eq!(crate::created_bytes(device), 64 << 20);
 
-        // Queue a deferred pool handle release onto the process-wide `cuda-reclaim` thread,
-        // matching `VirtualPool::drop`, then hold `lock_device_window(device)` while calling
-        // `reclaim::flush()` (matching `MeasuredWindow::enter` / `settle`). Must complete without
-        // ABBA deadlock and decrement `created_bytes` back to zero.
-        let deferred_state = std::sync::Arc::clone(&state);
-        crate::reclaim::defer(move || {
-            release_pool_handle_deferred(&deferred_state, 64 << 20, || Ok(()))
-        });
+            // Queue a deferred pool handle release onto the process-wide `cuda-reclaim` thread,
+            // matching `VirtualPool::drop`, then hold `lock_device_window(device)` while calling
+            // `reclaim::flush()` (matching `MeasuredWindow::enter` / `settle`). Must complete without
+            // ABBA deadlock and decrement `created_bytes` back to zero.
+            let deferred_state = std::sync::Arc::clone(&state);
+            crate::reclaim::defer(move |_background| {
+                release_pool_handle_deferred(&deferred_state, 64 << 20, || Ok(()))
+            });
 
-        let (done_tx, done_rx) = mpsc::channel();
-        let scope_for_thread = scope.clone();
-        let handle = std::thread::spawn(move || {
-            let _entered = scope_for_thread.enter();
-            let _window = crate::memory::private::lock_device_window(device);
-            crate::reclaim::flush().unwrap();
-            let _ = done_tx.send(());
-        });
-        done_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("reclaim::flush() under lock_device_window must not deadlock");
-        handle.join().unwrap();
-        assert_eq!(crate::created_bytes(device), 0);
+            let (done_tx, done_rx) = mpsc::channel();
+            let scope_for_thread = scope.clone();
+            let handle = crate::background::spawn_immediate(move |background| {
+                let _entered = scope_for_thread.enter();
+                let _window = crate::memory::private::lock_device_window(background, device);
+                crate::reclaim::flush(background).unwrap();
+                let _ = done_tx.send(());
+            });
+            done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("reclaim::flush() under lock_device_window must not deadlock");
+            handle.join().unwrap();
+            assert_eq!(crate::created_bytes(device), 0);
+        })
     }
 }

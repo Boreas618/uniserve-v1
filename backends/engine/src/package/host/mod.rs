@@ -38,6 +38,7 @@ pub(crate) use meta::Meta;
 pub(crate) use wire::{RequestStore, runtime_objects};
 
 use derived::DerivedGraph;
+use platform::Background;
 use wire::ProbeStack;
 
 /// A content-keyed context's lent fields: each `(field_name, tensor, access)` entry
@@ -1014,7 +1015,7 @@ impl Runtime {
         body()
     }
 
-    pub(crate) fn finalize_open(&mut self) -> Result<(), String> {
+    pub(crate) fn finalize_open(&mut self, background: &Background) -> Result<(), String> {
         let Some(opening) = self.opening.as_mut() else {
             return Ok(());
         };
@@ -1025,7 +1026,7 @@ impl Runtime {
         let loader = unsafe { &*loader };
         opening
             .derived
-            .finalize_all(loader, &mut self.weights.tensors)
+            .finalize_all(background, loader, &mut self.weights.tensors)
     }
 
     fn clear_step(&mut self) {

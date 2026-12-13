@@ -101,7 +101,7 @@ impl Scheduler {
             self.batches_in_flight(),
             Ordering::Relaxed,
         );
-        page.store(live::STEPS, self.exec.step, Ordering::Relaxed);
+        page.store(live::STEPS, self.control.step(), Ordering::Relaxed);
     }
 
     /// Updates the interval's peak batches in flight after a group admits a batch to its
@@ -525,7 +525,7 @@ impl Scheduler {
             .queue_wait_us_total
             .checked_div(report.num_admitted_reqs)
             .unwrap_or(0);
-        report.steps = self.exec.step;
+        report.steps = self.control.step();
         // The interval ran under the step values the scheduler last read.
         report.revision = self.policy.budget.revision;
         report.schedule_calls = self.schedule.calls;

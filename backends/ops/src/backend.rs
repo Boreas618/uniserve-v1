@@ -131,19 +131,6 @@ impl BackendDevice for OpsDevice {
         Ok(synchronize()?)
     }
 
-    fn capture(
-        &self,
-        forward: &mut dyn FnMut() -> tensor::Result<()>,
-    ) -> tensor::Result<Box<dyn Recording>> {
-        match self.gpu {
-            Some(_) => Ok(Box::new(CudaRecording::capture(forward)?)),
-            None => {
-                forward()?;
-                Ok(Box::new(MetaRecording))
-            }
-        }
-    }
-
     fn replay(&self, recording: &dyn Recording) -> tensor::Result<()> {
         match self.gpu {
             Some(_) => {
@@ -488,7 +475,8 @@ impl CudaStorage {
     ///
     /// [`Error::MetaRead`] for a meta storage and under a meta context; [`Error::NoContext`];
     /// [`Error::CapturedRead`] while the stream is being captured; [`Error::Platform`] when the
-    /// stream cannot be queried, copied on or waited for.
+    /// stream cannot be queried, copied on or waited for, or the page-locked staging reserved for
+    /// the device has no room for the storage ([`platform::copy_to_host_reserved`]).
     pub(crate) fn read(&self) -> Result<CpuStorage> {
         if self.gpu.is_none() {
             return Err(Error::MetaRead);
@@ -517,7 +505,9 @@ impl CudaStorage {
             })?
             .narrow(self.address, copy_bytes as u64)?;
         let mut bytes = vec![0u8; copy_bytes];
-        platform::copy_to_host(&mut bytes, &source, stream)?;
+        // A read runs on any thread, also one that launches steps: it stages through page-locked
+        // memory reserved beforehand and allocates none.
+        platform::copy_to_host_reserved(&mut bytes, &source, stream)?;
         CpuStorage::from_le_bytes(self.dtype, &bytes)
             .map_err(|error| Error::Shape(error.to_string()))
     }

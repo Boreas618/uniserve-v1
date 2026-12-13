@@ -613,92 +613,96 @@ mod tests {
 
     #[test]
     fn an_unmap_needs_a_retirement_and_a_drain_and_a_refusal_is_counted() {
-        let scope = TestDeviceScope::new();
-        let _entered = scope.enter();
-        let device = DeviceId(0);
+        crate::background::run(crate::Admission::Immediate, |background| {
+            let scope = TestDeviceScope::new();
+            let _entered = scope.enter();
+            let device = DeviceId(0);
 
-        let region = Region::map(device, 0x10_0000, 0x1000, RegionAccess::ReadWrite).unwrap();
-        // Addresses a held region covers are refused.
-        assert!(Region::map(device, 0x10_0800, 0x1000, RegionAccess::ReadWrite).is_err());
+            let region = Region::map(device, 0x10_0000, 0x1000, RegionAccess::ReadWrite).unwrap();
+            // Addresses a held region covers are refused.
+            assert!(Region::map(device, 0x10_0800, 0x1000, RegionAccess::ReadWrite).is_err());
 
-        let lender = region.bind_lender_for_test().unwrap();
-        let (region, error) = region
-            .unmap(lender.drained().unwrap().expect("idle lender"))
-            .unwrap_err();
-        assert!(matches!(
-            error,
-            Error::Refused {
-                operation: "drain",
-                ..
-            }
-        ));
+            let lender = region.bind_lender_for_test().unwrap();
+            let (region, error) = region
+                .unmap(lender.drained(background).unwrap().expect("idle lender"))
+                .unwrap_err();
+            assert!(matches!(
+                error,
+                Error::Refused {
+                    operation: "drain",
+                    ..
+                }
+            ));
 
-        region.retire().unwrap();
-        region
-            .unmap(lender.drained().unwrap().expect("idle lender"))
-            .unwrap();
-        // The addresses are free once the region was unmapped.
-        Region::map(device, 0x10_0800, 0x1000, RegionAccess::ReadWrite)
-            .unwrap()
-            .retire_and_unmap()
-            .unwrap();
+            region.retire().unwrap();
+            region
+                .unmap(lender.drained(background).unwrap().expect("idle lender"))
+                .unwrap();
+            // The addresses are free once the region was unmapped.
+            Region::map(device, 0x10_0800, 0x1000, RegionAccess::ReadWrite)
+                .unwrap()
+                .retire_and_unmap()
+                .unwrap();
 
-        let (inputs, refusals, refused) = conformance();
-        assert_eq!(inputs, 10);
-        assert_eq!(refusals, 2);
-        assert!(refused.iter().any(|entry| entry.operation == "drain"));
+            let (inputs, refusals, refused) = conformance();
+            assert_eq!(inputs, 10);
+            assert_eq!(refusals, 2);
+            assert!(refused.iter().any(|entry| entry.operation == "drain"));
+        })
     }
 
     #[test]
     fn unmap_refuses_drained_proof_from_other_region_or_device() {
-        let scope = TestDeviceScope::new();
-        let _entered = scope.enter();
-        let d0 = DeviceId(0);
-        let d1 = DeviceId(1);
+        crate::background::run(crate::Admission::Immediate, |background| {
+            let scope = TestDeviceScope::new();
+            let _entered = scope.enter();
+            let d0 = DeviceId(0);
+            let d1 = DeviceId(1);
 
-        let a = Region::map(d0, 0x10_0000, 0x1000, RegionAccess::ReadWrite).unwrap();
-        let b = Region::map(d0, 0x20_0000, 0x1000, RegionAccess::ReadWrite).unwrap();
-        let c = Region::map(d1, 0x10_0000, 0x1000, RegionAccess::ReadWrite).unwrap();
+            let a = Region::map(d0, 0x10_0000, 0x1000, RegionAccess::ReadWrite).unwrap();
+            let b = Region::map(d0, 0x20_0000, 0x1000, RegionAccess::ReadWrite).unwrap();
+            let c = Region::map(d1, 0x10_0000, 0x1000, RegionAccess::ReadWrite).unwrap();
 
-        let lender_a = a.bind_lender_for_test().unwrap();
-        let lender_b = b.bind_lender_for_test().unwrap();
-        let lender_c = c.bind_lender_for_test().unwrap();
+            let lender_a = a.bind_lender_for_test().unwrap();
+            let lender_b = b.bind_lender_for_test().unwrap();
+            let lender_c = c.bind_lender_for_test().unwrap();
 
-        a.retire().unwrap();
-        b.retire().unwrap();
-        c.retire().unwrap();
+            a.retire().unwrap();
+            b.retire().unwrap();
+            c.retire().unwrap();
 
-        // Proof from sibling region `b` on same device must be refused with rule `Region`.
-        let (a, err) = a
-            .unmap(lender_b.drained().unwrap().expect("idle b"))
-            .unwrap_err();
-        assert!(matches!(
-            err,
-            Error::Refused {
-                operation: "drain",
-                ref rule,
-            } if rule == "Region"
-        ));
+            // Proof from sibling region `b` on same device must be refused with rule `Region`.
+            let (a, err) = a
+                .unmap(lender_b.drained(background).unwrap().expect("idle b"))
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                Error::Refused {
+                    operation: "drain",
+                    ref rule,
+                } if rule == "Region"
+            ));
 
-        // Proof from `c` on another device must be refused with rule `Device`.
-        let (a, err) = a
-            .unmap(lender_c.drained().unwrap().expect("idle c"))
-            .unwrap_err();
-        assert!(matches!(
-            err,
-            Error::Refused {
-                operation: "drain",
-                ref rule,
-            } if rule == "Device"
-        ));
+            // Proof from `c` on another device must be refused with rule `Device`.
+            let (a, err) = a
+                .unmap(lender_c.drained(background).unwrap().expect("idle c"))
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                Error::Refused {
+                    operation: "drain",
+                    ref rule,
+                } if rule == "Device"
+            ));
 
-        // Each region still unmaps cleanly with its own verified proof.
-        a.unmap(lender_a.drained().unwrap().expect("idle a"))
-            .unwrap();
-        b.unmap(lender_b.drained().unwrap().expect("idle b"))
-            .unwrap();
-        c.unmap(lender_c.drained().unwrap().expect("idle c"))
-            .unwrap();
+            // Each region still unmaps cleanly with its own verified proof.
+            a.unmap(lender_a.drained(background).unwrap().expect("idle a"))
+                .unwrap();
+            b.unmap(lender_b.drained(background).unwrap().expect("idle b"))
+                .unwrap();
+            c.unmap(lender_c.drained(background).unwrap().expect("idle c"))
+                .unwrap();
+        })
     }
 
     #[test]
@@ -738,76 +742,78 @@ mod tests {
 
     #[test]
     fn rebind_many_authorizes_all_and_resumes_after_partial_refusal() {
-        let scope = TestDeviceScope::new();
-        let _entered = scope.enter();
-        let device = DeviceId(0);
-        let other = DeviceId(1);
-        let a = Region::map(device, 0x400_0000, 0x20_0000, RegionAccess::ReadWrite).unwrap();
-        let b = Region::map(device, 0x600_0000, 0x20_0000, RegionAccess::ReadWrite).unwrap();
+        crate::background::run(crate::Admission::Immediate, |background| {
+            let scope = TestDeviceScope::new();
+            let _entered = scope.enter();
+            let device = DeviceId(0);
+            let other = DeviceId(1);
+            let a = Region::map(device, 0x400_0000, 0x20_0000, RegionAccess::ReadWrite).unwrap();
+            let b = Region::map(device, 0x600_0000, 0x20_0000, RegionAccess::ReadWrite).unwrap();
 
-        let quiet = crate::quiesce(device).unwrap();
-        let wrong_quiet = crate::quiesce(other).unwrap();
+            let quiet = crate::quiesce(background, device).unwrap();
+            let wrong_quiet = crate::quiesce(background, other).unwrap();
 
-        // Wrong-device quiet is refused before the replacement closure runs.
-        let mut called = false;
-        let err = Region::rebind_many(&[&a, &b], &wrong_quiet, RegionAccess::ReadOnly, || {
-            called = true;
-            Ok(())
-        })
-        .unwrap_err();
-        assert!(!called);
-        assert!(matches!(
-            err,
-            Error::Refused {
-                operation: "quiesce",
-                ..
-            }
-        ));
+            // Wrong-device quiet is refused before the replacement closure runs.
+            let mut called = false;
+            let err = Region::rebind_many(&[&a, &b], &wrong_quiet, RegionAccess::ReadOnly, || {
+                called = true;
+                Ok(())
+            })
+            .unwrap_err();
+            assert!(!called);
+            assert!(matches!(
+                err,
+                Error::Refused {
+                    operation: "quiesce",
+                    ..
+                }
+            ));
 
-        // Multi-region rebind authorizes both, updates access, and resumes them to Mapped.
-        Region::rebind_many(&[&a, &b], &quiet, RegionAccess::ReadOnly, || {
-            called = true;
-            Ok(())
-        })
-        .unwrap();
-        assert!(called);
-        assert_eq!(
-            lookup_on(device, 0x400_0400),
-            Some((0x400_0000, 0x20_0000, RegionAccess::ReadOnly))
-        );
-
-        // If the second region cannot quiesce (already retired), `replace` does not run and the
-        // first region is reverted and resumed back to Mapped rather than stranded in Quiet.
-        b.retire().unwrap();
-        called = false;
-        let err = Region::rebind_many(&[&a, &b], &quiet, RegionAccess::ReadWrite, || {
-            called = true;
-            Ok(())
-        })
-        .unwrap_err();
-        assert!(!called);
-        assert!(matches!(
-            err,
-            Error::Refused {
-                operation: "quiesce",
-                ..
-            }
-        ));
-        assert_eq!(
-            lookup_on(device, 0x400_0400),
-            Some((0x400_0000, 0x20_0000, RegionAccess::ReadOnly))
-        );
-
-        // `a` was resumed to Mapped, so a subsequent rebind and release succeed.
-        Region::rebind_many(&[&a], &quiet, RegionAccess::ReadWrite, || Ok(())).unwrap();
-        assert_eq!(
-            lookup_on(device, 0x400_0400),
-            Some((0x400_0000, 0x20_0000, RegionAccess::ReadWrite))
-        );
-        a.retire_and_unmap().unwrap();
-        let lender = b.bind_lender_for_test().unwrap();
-        b.unmap(lender.drained().unwrap().expect("idle lender"))
+            // Multi-region rebind authorizes both, updates access, and resumes them to Mapped.
+            Region::rebind_many(&[&a, &b], &quiet, RegionAccess::ReadOnly, || {
+                called = true;
+                Ok(())
+            })
             .unwrap();
+            assert!(called);
+            assert_eq!(
+                lookup_on(device, 0x400_0400),
+                Some((0x400_0000, 0x20_0000, RegionAccess::ReadOnly))
+            );
+
+            // If the second region cannot quiesce (already retired), `replace` does not run and the
+            // first region is reverted and resumed back to Mapped rather than stranded in Quiet.
+            b.retire().unwrap();
+            called = false;
+            let err = Region::rebind_many(&[&a, &b], &quiet, RegionAccess::ReadWrite, || {
+                called = true;
+                Ok(())
+            })
+            .unwrap_err();
+            assert!(!called);
+            assert!(matches!(
+                err,
+                Error::Refused {
+                    operation: "quiesce",
+                    ..
+                }
+            ));
+            assert_eq!(
+                lookup_on(device, 0x400_0400),
+                Some((0x400_0000, 0x20_0000, RegionAccess::ReadOnly))
+            );
+
+            // `a` was resumed to Mapped, so a subsequent rebind and release succeed.
+            Region::rebind_many(&[&a], &quiet, RegionAccess::ReadWrite, || Ok(())).unwrap();
+            assert_eq!(
+                lookup_on(device, 0x400_0400),
+                Some((0x400_0000, 0x20_0000, RegionAccess::ReadWrite))
+            );
+            a.retire_and_unmap().unwrap();
+            let lender = b.bind_lender_for_test().unwrap();
+            b.unmap(lender.drained(background).unwrap().expect("idle lender"))
+                .unwrap();
+        })
     }
 
     #[test]
