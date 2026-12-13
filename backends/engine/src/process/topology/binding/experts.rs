@@ -208,7 +208,7 @@ impl WeightBinding {
             self.derived_stale.store(true, Ordering::Release);
         }
 
-        let moved = self.each("putting the new weights in place", |index, rank| {
+        let moved = self.each_quiesced("putting the new weights in place", |index, rank| {
             let weights = Arc::clone(&rank.weights);
             let pairs = ranks
                 .get(index)
@@ -216,12 +216,21 @@ impl WeightBinding {
                 .unwrap_or_default();
 
             Box::new(
-                move |background: &Background, runners: &mut [Box<dyn Runner>]| {
+                move |background: &Background,
+                      quiet: Option<&platform::Quiet>,
+                      runners: &mut [Box<dyn Runner>]| {
                     // The worker runs this between two jobs; the observation states that the device
                     // ran every use the rank gave it, which the region permission map asks of each
                     // weight mapping it replaces.
-                    let quiet = platform::quiesce(background, weights.device())?;
-                    let moved = weights.rebind(background, &pairs, &quiet)?;
+                    let moved = match quiet {
+                        Some(quiet) if quiet.device() == weights.device() => {
+                            weights.rebind(background, &pairs, quiet)?
+                        }
+                        _ => {
+                            let quiet = platform::quiesce(background, weights.device())?;
+                            weights.rebind(background, &pairs, &quiet)?
+                        }
+                    };
                     // The graphs read the weights at the addresses that were mapped again.
                     crate::profiling::storage_remapped();
 

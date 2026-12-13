@@ -183,54 +183,62 @@ impl WeightBinding {
         let vmm_gates = self.vmm_gates(groups);
         let _vmm_guards: Vec<_> = vmm_gates.iter().map(|gate| lock(gate)).collect();
 
-        // Phase 1 (on each rank's worker): read-only pre-check every requested region BEFORE
-        // mutating any extent or state, then prepare one RAII-guarded `SplitRelease` (shrinking
-        // live extents without yet committing `DualPoolInput::Detach`). Dropping an uncommitted
-        // `SplitRelease` automatically restores shrunk extents, so a mid-round failure on any rank
-        // leaves zero half-detached ranks behind.
-        let detached = self.each_of(groups, "detaching the cache's segments", |index, rank| {
-            let cache = rank.cache.as_ref().map(Arc::clone);
-            let gauge = self.kv_gauge(index);
+        // Phase 1 (on each rank's worker, non-blocking — zero `cuEventSynchronize`): flush
+        // pending page-table writes, record a non-blocking stream fence, read-only pre-check
+        // every requested region BEFORE mutating any extent or state, and prepare one RAII-guarded
+        // `SplitRelease` carrying the recorded GPU fence so Phase 2 observes completion strictly
+        // off the serving worker thread. Dropping an uncommitted `SplitRelease` automatically
+        // restores shrunk extents, so a mid-round failure on any rank leaves zero half-detached
+        // ranks behind.
+        let detached =
+            self.each_of_fenced(groups, "detaching the cache's segments", |index, rank| {
+                let cache = rank.cache.as_ref().map(Arc::clone);
+                let gauge = self.kv_gauge(index);
 
-            Box::new(move |_, _: &mut [Box<dyn Runner>]| {
-                let Some(cache) = cache else {
-                    return Ok((index, None, None));
-                };
-                let (reported_region, released) = {
-                    let cache_guard = lock(&cache);
-                    let split = cache_guard.split_regions();
-                    let Some(&reported) = split.first() else {
+                Box::new(move |fence, _: &mut [Box<dyn Runner>]| {
+                    let Some(cache) = cache else {
                         return Ok((index, None, None));
                     };
-                    let mut released: Vec<u8> = match region {
-                        Some(region) if split.contains(&region) => vec![region],
-                        Some(_) => return Ok((index, None, None)),
-                        None => split,
+                    let (reported_region, released) = {
+                        let cache_guard = lock(&cache);
+                        let split = cache_guard.split_regions();
+                        let Some(&reported) = split.first() else {
+                            return Ok((index, None, None));
+                        };
+                        let mut released: Vec<u8> = match region {
+                            Some(region) if split.contains(&region) => vec![region],
+                            Some(_) => return Ok((index, None, None)),
+                            None => split,
+                        };
+                        // On full-arena sleep (`region.is_none()`), detach any dual subregion whose
+                        // peer borrows none of its handles FIRST so borrowed handles park cleanly into
+                        // `free_slots` before the peer detaches (`NoBorrowedPeerDetach`).
+                        if region.is_none() && released.len() > 1 {
+                            released.sort_by_key(|&r| {
+                                cache_guard
+                                    .dual_layout(r)
+                                    .map_or(0, |info| info.peer_borrowed)
+                            });
+                        }
+                        (region.unwrap_or(reported), released)
                     };
-                    // On full-arena sleep (`region.is_none()`), detach any dual subregion whose
-                    // peer borrows none of its handles FIRST so borrowed handles park cleanly into
-                    // `free_slots` before the peer detaches (`NoBorrowedPeerDetach`).
-                    if region.is_none() && released.len() > 1 {
-                        released.sort_by_key(|&r| {
-                            cache_guard
-                                .dual_layout(r)
-                                .map_or(0, |info| info.peer_borrowed)
-                        });
-                    }
-                    (region.unwrap_or(reported), released)
-                };
 
-                let work = KvStorage::prepare_releases(&cache, &released, first, bounded_mapped)?;
-                if work.is_some() {
-                    // The graphs address the planes, whose tail is being unmapped.
-                    crate::profiling::storage_remapped();
-                } else {
-                    let cache_guard = lock(&cache);
-                    publish(gauge.as_deref(), &cache_guard);
-                }
-                Ok((index, Some(reported_region), work))
-            })
-        })?;
+                    let mut work =
+                        KvStorage::prepare_releases(&cache, &released, first, bounded_mapped)?;
+                    if let Some(release) = work.as_mut() {
+                        // Attach the worker's non-blocking GPU fence (covering pending table writes
+                        // and every non-capturing stream of this epoch's `StreamScope`) so Phase 2
+                        // awaits device completion off-worker before unmapping any tail segment.
+                        release.with_pending_work(vec![fence]);
+                        // The graphs address the planes, whose tail is being unmapped.
+                        crate::profiling::storage_remapped();
+                    } else {
+                        let cache_guard = lock(&cache);
+                        publish(gauge.as_deref(), &cache_guard);
+                    }
+                    Ok((index, Some(reported_region), work))
+                })
+            })?;
 
         let mut tables: Vec<Option<CacheTable>> = vec![None; detached.len()];
         let mut pending = Vec::new();
@@ -2379,24 +2387,29 @@ impl WeightBinding {
             return Ok((Vec::new(), 0));
         }
 
-        // Phase 1: serialize behind every previously submitted worker job and detach any pending
-        // in-flight stream work before unmapping step pages.
-        let drained = self.each_of(
+        // Phase 1 (non-blocking on each worker): serialize behind every previously submitted
+        // worker job, record a non-blocking GPU fence covering all epoch streams and pending table
+        // writes, and detach any pending in-flight stream work so Phase 2 awaits everything
+        // off-worker before unmapping step pages.
+        let drained = self.each_of_fenced(
             None,
             "draining worker streams before releasing idle step pages",
             |index, rank| {
                 let cache = rank.cache.as_ref().map(Arc::clone);
-                Box::new(move |_, _: &mut [Box<dyn Runner>]| {
+                Box::new(move |fence, _: &mut [Box<dyn Runner>]| {
                     let Some(cache) = cache else {
                         return Ok((index, None, Vec::new()));
                     };
                     let mut guard = lock(&cache);
                     let handle = guard.step_grow_handle();
-                    let pending = if handle.as_ref().is_some_and(|h| h.mapped_chunks() > 0) {
+                    let mut pending = if handle.as_ref().is_some_and(|h| h.mapped_chunks() > 0) {
                         guard.take_in_flight_work()
                     } else {
                         Vec::new()
                     };
+                    if handle.as_ref().is_some_and(|h| h.mapped_chunks() > 0) {
+                        pending.push(fence);
+                    }
                     Ok((index, handle, pending))
                 })
             },
