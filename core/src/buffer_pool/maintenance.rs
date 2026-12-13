@@ -385,8 +385,10 @@ impl BufferPool {
                     0 <= j <= groups@.len(),
                 decreases groups@.len() - j,
             {
-                if self.usable(client, groups[j].0, entry.class, &key).is_some() {
-                    held = held | groups[j].1;
+                if let Some(bid) = self.usable(client, groups[j].0, entry.class, &key) {
+                    if self.block_within_client_mapped(client, bid) {
+                        held = held | groups[j].1;
+                    }
                 }
                 j = j + 1;
             }
