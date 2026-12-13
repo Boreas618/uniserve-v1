@@ -32,9 +32,9 @@ pub(super) struct Observability {
     /// Whether the scheduler held no request when its last step ended, as it last reported
     /// ([`Output::Idle`]).
     idle: bool,
-    /// Per-request rate-limiting state `(last_warned, suppressed)` for `record_shortage` warnings
-    /// so prolonged capacity stalls do not flood logs while keeping first-occurrence visibility.
-    pub(super) shortage_warned: HashMap<RequestId, (Instant, u64)>,
+    /// Per-request edge-triggered shortage warning state `(group_index, top)` so `record_shortage`
+    /// warns on the first shortage and whenever `(group, top)` changes without log flooding.
+    pub(super) shortage_warned: HashMap<RequestId, (usize, usize)>,
     /// Slot-owned metrics store drained into periodic statistics reports.
     pub(super) store: Arc<crate::stats::Store>,
     /// Slot-owned probe runtime observing `Schedule::pick`, `Runner::run`, and `kv.block_event`.

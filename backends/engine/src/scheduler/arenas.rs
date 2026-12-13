@@ -38,6 +38,8 @@ pub(super) struct ArenaState {
     pub(super) windows: Vec<usize>,
     /// The positions of a block of the appended contexts.
     pub(super) block_size: usize,
+    /// Validated wire representation of [`Self::block_size`] (`<= u16::MAX`).
+    block_tokens: u16,
     /// The medium of each region of the session, by its position in the session layout.
     pub(super) layout_regions: Vec<runtime::Medium>,
     /// The number the buffer pool gave each region of the session layout.
@@ -106,6 +108,11 @@ impl ArenaState {
             windows,
             block_size,
         } = decls;
+        let block_tokens = u16::try_from(block_size).map_err(|_| {
+            Error::Storage(format!(
+                "context block_size {block_size} exceeds wire u16::MAX"
+            ))
+        })?;
         let number = |region: u8| {
             u32::from(
                 region_numbers
@@ -221,6 +228,7 @@ impl ArenaState {
             overwritten,
             windows,
             block_size,
+            block_tokens,
             layout_regions: layout.regions.iter().map(|region| region.tier).collect(),
             region_numbers,
             part_bytes,
@@ -235,6 +243,11 @@ impl ArenaState {
             resizing: Vec::new(),
             bounds: Vec::new(),
         })
+    }
+
+    /// Validated wire token count of a full appended block (`block_size <= u16::MAX`).
+    pub(super) fn block_tokens(&self) -> u16 {
+        self.block_tokens
     }
 
     /// Returns the positive `part_bytes` configured for `arena`, or an explicit [`Error::Storage`]
@@ -548,7 +561,7 @@ impl Scheduler {
         if growing(self) {
             return true;
         }
-        self.request_arena_expansion(ro, lack_bytes, rw_reserve_bytes) || growing(self)
+        self.expand_ro_with_rw_reserve(ro, lack_bytes, rw_reserve_bytes) || growing(self)
     }
 
     /// Records why the read-only half could not give the flight on `arena`'s pair the segments it
@@ -722,10 +735,16 @@ impl Scheduler {
     }
 
     /// Delegates dual-arena expansion admission and coarse batch sizing to the verified
-    /// [`DualExpandPolicy`] and emits `Output::ExpandArena` iff it outputs `ExpandOutput::Expand`,
-    /// or when `target` is an epoch-private `kv_rw` refused solely by `SharedSession` (shared
-    /// `kv_ro` during coexistence) with unallocated numbering remaining below its ceiling.
-    pub(in crate::scheduler) fn request_arena_expansion(
+    /// [`DualExpandPolicy`] with zero extra writable-half reserve (`rw_reserve_bytes == 0`),
+    /// emitting `Output::ExpandArena` iff it outputs `ExpandOutput::Expand` or epoch-private
+    /// `kv_rw` quota growth applies under a shared `kv_ro`.
+    pub(in crate::scheduler) fn expand_arena(&mut self, target: u32, missing_bytes: u64) -> bool {
+        self.expand_ro_with_rw_reserve(target, missing_bytes, 0)
+    }
+
+    /// Delegates immutable-arena (`kv_ro`) expansion to [`DualExpandPolicy`] while reserving
+    /// `rw_reserve_bytes` on the paired writable half (`kv_rw`).
+    pub(in crate::scheduler) fn expand_ro_with_rw_reserve(
         &mut self,
         target: u32,
         missing_bytes: u64,

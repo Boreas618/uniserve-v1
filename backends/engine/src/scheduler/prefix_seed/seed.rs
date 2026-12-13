@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc;
+use std::time::Instant;
 
 use crossbeam_channel::Sender;
 use hlse_core::contexts::{Chained, ContextDecl};
@@ -18,6 +19,26 @@ use crate::scheduler::handoff::{BlockRanges, ImportPhase, PendingImport, SeedSta
 /// One queued target seed owner's `(owner, salt, prompt_prefix, blocks, tables)` input to the
 /// background trie commit planner.
 type SeedSpec = (OwnerId, Vec<u8>, Vec<u32>, usize, Vec<(u8, u32, u32)>);
+
+/// Builds [`SeedSpec`] inputs for a batch of `(owner, home, prefix)` tuples.
+fn build_seed_specs<'a>(
+    owners: impl IntoIterator<Item = (OwnerId, &'a PinnedSharedPrefix)>,
+) -> Vec<SeedSpec> {
+    owners
+        .into_iter()
+        .map(|(owner, prefix)| {
+            let salt =
+                crate::scheduler::serving::isolation_salt(prefix.isolation_key, prefix.adapter);
+            (
+                owner,
+                salt,
+                prefix.prompt_prefix.clone(),
+                prefix.blocks,
+                prefix.tables.clone(),
+            )
+        })
+        .collect()
+}
 
 /// Builds target-rooted commits and snapshot anchors for a batch of owners using trie-incremental
 /// hashing ([`hash_prefix_trie`]).
@@ -102,6 +123,28 @@ fn target_commits_from_chained(
 }
 
 impl Scheduler {
+    /// Builds a [`SeedSummary`] stamped with the elapsed milliseconds since `began`.
+    fn seed_summary(
+        &self,
+        began: Instant,
+        prefixes: usize,
+        imported_blocks: u64,
+        committed_blocks: u64,
+    ) -> SeedSummary {
+        SeedSummary {
+            prefixes,
+            imported_blocks,
+            committed_blocks,
+            elapsed_ms: self
+                .clock
+                .now()
+                .saturating_duration_since(began)
+                .as_millis() as u64,
+        }
+    }
+
+    /// Imports compatible predecessor-pinned shared prefixes onto temporary target helper owners,
+    /// commits each block under this target layout's `key_root`, and refreshes the target
     /// catalogue before replying with [`SeedSummary`].
     pub(in crate::scheduler) fn start_seed_shared_prefixes(
         &mut self,
@@ -163,8 +206,8 @@ impl Scheduler {
             }
 
             for home in 0..self.groups.len() {
-                // Class B2-A applies strictly to cross-layout transitions (`lend_root` differs);
-                // same-layout epochs share `kv_ro` directly (Class B1).
+                // Cross-layout prefix seeding applies strictly when `lend_root` differs;
+                // same-layout epochs share `kv_ro` directly.
                 if self.lend_root(home) == prefix.pred_lend_root {
                     tracing::info!(
                         scheduler = self.policy.index,
@@ -221,20 +264,13 @@ impl Scheduler {
         }
 
         if seeded_owners_list.is_empty() {
-            let elapsed_ms = self
-                .clock
-                .now()
-                .saturating_duration_since(began)
-                .as_millis() as u64;
+            let summary = self.seed_summary(began, 0, 0, 0);
             tracing::info!(
                 scheduler = self.policy.index,
-                elapsed_ms,
+                elapsed_ms = summary.elapsed_ms,
                 "target cross-layout prefix seed queued zero import owners"
             );
-            let _ = reply.send(SeedSummary {
-                elapsed_ms,
-                ..SeedSummary::default()
-            });
+            let _ = reply.send(summary);
             return;
         }
 
@@ -246,23 +282,13 @@ impl Scheduler {
         let contexts = self.arenas.contexts.clone();
         let overwritten = self.arenas.overwritten.clone();
         let first_appended = self.first_appended();
-        let specs: Vec<SeedSpec> = seeded_owners_list
-            .into_iter()
-            .map(|(owner, _home, prefix)| {
-                let salt =
-                    crate::scheduler::serving::isolation_salt(prefix.isolation_key, prefix.adapter);
-                (
-                    owner,
-                    salt,
-                    prefix.prompt_prefix,
-                    prefix.blocks,
-                    prefix.tables,
-                )
-            })
-            .collect();
-        let (tx, rx) = mpsc::sync_channel(1);
-        let work = Box::new(move || {
-            let commits = build_target_commit_map(
+        let specs = build_seed_specs(
+            seeded_owners_list
+                .iter()
+                .map(|(owner, _home, prefix)| (*owner, prefix)),
+        );
+        let rx = self.chains.run_task(move || {
+            build_target_commit_map(
                 specs,
                 computation,
                 block_size,
@@ -270,24 +296,15 @@ impl Scheduler {
                 &contexts,
                 &overwritten,
                 first_appended,
-            );
-            let _ = tx.send(commits);
+            )
         });
-        let commit_plan = if let Some(inline_work) = self.chains.spawn_task(work) {
-            inline_work();
-            SeedCommitPlan::Ready {
-                commits: rx.try_recv().unwrap_or_default(),
-                computation,
-            }
-        } else {
-            SeedCommitPlan::Hashing { rx, computation }
-        };
-
+        let seed_id = self.handoff.next_prefix_seed_id();
         self.handoff.prefix_seed = Some(PrefixSeed {
             state: PrefixSeedState::Active {
+                seed_id,
                 reply,
                 began,
-                commit_plan,
+                commit_plan: SeedCommitPlan::Hashing { rx, computation },
                 seeded_prefixes: 0,
                 imported_blocks: 0,
                 committed_blocks: 0,
@@ -295,6 +312,7 @@ impl Scheduler {
                 seeded_owners: SeededOwners::new(),
             },
         });
+        self.poll_prefix_seed_hashing();
     }
 
     /// Whether a completed cross-layout prefix seed retained seeded owner-block keys for the
@@ -396,7 +414,13 @@ impl Scheduler {
                     computation: *computation,
                 }),
                 Err(mpsc::TryRecvError::Empty) => None,
-                Err(mpsc::TryRecvError::Disconnected) => Some(SeedCommitPlan::Consumed),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    tracing::warn!(
+                        scheduler = self.policy.index,
+                        "background prefix-seed trie hash disconnected; Phase 2 will recompute inline"
+                    );
+                    Some(SeedCommitPlan::Failed)
+                }
             },
             _ => None,
         };
@@ -412,13 +436,20 @@ impl Scheduler {
         }
     }
 
-    /// Invoked right after `self.responded` processes a `Request::List` completion so a target
-    /// `PrefixSeed` waiting for its post-commit `list_catalogue(false)` completes once the serving
-    /// machine has learned every seeded block.
-    pub(in crate::scheduler) fn on_prefix_seed_listed(&mut self) {
+    /// Invoked right after `self.responded` processes a `Request::List` completion tagged with
+    /// `seed_id` so a target `PrefixSeed` waiting for its post-commit `list_catalogue_for_seed`
+    /// completes once the serving machine has learned every seeded block. Stale listings from an
+    /// earlier aborted seed (`seed_id != active_seed_id`) are ignored.
+    pub(in crate::scheduler) fn on_prefix_seed_listed(&mut self, seed_id: u64) {
         let done = if let Some(PrefixSeed {
-            state: PrefixSeedState::Active { awaiting_lists, .. },
+            state:
+                PrefixSeedState::Active {
+                    seed_id: active_id,
+                    awaiting_lists,
+                    ..
+                },
         }) = self.handoff.prefix_seed.as_mut()
+            && *active_id == seed_id
             && let Some(remaining) = awaiting_lists.as_mut()
         {
             *remaining = remaining.saturating_sub(1);
@@ -447,16 +478,8 @@ impl Scheduler {
                     },
                 });
             }
-            let summary = SeedSummary {
-                prefixes: seeded_prefixes,
-                imported_blocks,
-                committed_blocks,
-                elapsed_ms: self
-                    .clock
-                    .now()
-                    .saturating_duration_since(began)
-                    .as_millis() as u64,
-            };
+            let summary =
+                self.seed_summary(began, seeded_prefixes, imported_blocks, committed_blocks);
             tracing::info!(
                 scheduler = self.policy.index,
                 prefixes = summary.prefixes,
@@ -672,22 +695,11 @@ impl Scheduler {
         };
         let mut commit_map = precomputed.unwrap_or_else(|| {
             let decls = self.serving.contexts().decls().to_vec();
-            let specs: Vec<SeedSpec> = imported_owners
-                .iter()
-                .map(|(owner, _home, prefix)| {
-                    let salt = crate::scheduler::serving::isolation_salt(
-                        prefix.isolation_key,
-                        prefix.adapter,
-                    );
-                    (
-                        *owner,
-                        salt,
-                        prefix.prompt_prefix.clone(),
-                        prefix.blocks,
-                        prefix.tables.clone(),
-                    )
-                })
-                .collect();
+            let specs = build_seed_specs(
+                imported_owners
+                    .iter()
+                    .map(|(owner, _home, prefix)| (*owner, prefix)),
+            );
             build_target_commit_map(
                 specs,
                 current_computation,
@@ -699,7 +711,7 @@ impl Scheduler {
             )
         });
 
-        let tokens = u16::try_from(self.arenas.block_size).unwrap_or(u16::MAX);
+        let tokens = self.arenas.block_tokens();
         let mut seen_commits: HashSet<(usize, u8, Key)> = HashSet::new();
         for (owner, home, prefix) in imported_owners {
             let TargetCommits {
@@ -813,11 +825,15 @@ impl Scheduler {
         }
 
         if committed_blocks > 0 {
+            let active_seed_id = match self.handoff.prefix_seed.as_ref().map(|s| &s.state) {
+                Some(PrefixSeedState::Active { seed_id, .. }) => *seed_id,
+                _ => return,
+            };
             // Ask the buffer pool for its updated catalogue so every target group learns the
             // newly committed appended blocks and `KeyForm::Snapshot` checkpoints BEFORE
-            // `ready_promotion` returns and promotion opens. Track only this seed's own
-            // `List` completion so unrelated in-flight `List` replies cannot complete early.
-            self.list_catalogue_for_seed();
+            // `ready_promotion` returns and promotion opens. Tag the `List` with `active_seed_id`
+            // so unrelated or stale aborted-seed `List` replies cannot complete this seed early.
+            self.list_catalogue_for_seed(active_seed_id);
             if let Some(PrefixSeed {
                 state:
                     PrefixSeedState::Active {
@@ -838,24 +854,15 @@ impl Scheduler {
             state: PrefixSeedState::Active { reply, began, .. },
         }) = self.handoff.prefix_seed.take()
         {
-            let elapsed_ms = self
-                .clock
-                .now()
-                .saturating_duration_since(began)
-                .as_millis() as u64;
+            let summary = self.seed_summary(began, 0, imported_blocks, 0);
             tracing::info!(
                 scheduler = self.policy.index,
-                imported_blocks,
+                imported_blocks = summary.imported_blocks,
                 committed_blocks = 0,
-                elapsed_ms,
+                elapsed_ms = summary.elapsed_ms,
                 "cross-layout shared prefix seeding finished with zero committed blocks"
             );
-            let _ = reply.send(SeedSummary {
-                prefixes: 0,
-                imported_blocks,
-                committed_blocks: 0,
-                elapsed_ms,
-            });
+            let _ = reply.send(summary);
         }
     }
 
@@ -890,15 +897,11 @@ impl Scheduler {
                 });
             }
         }
-        let _ = reply.send(SeedSummary {
-            prefixes: seeded_prefixes,
+        let _ = reply.send(self.seed_summary(
+            began,
+            seeded_prefixes,
             imported_blocks,
             committed_blocks,
-            elapsed_ms: self
-                .clock
-                .now()
-                .saturating_duration_since(began)
-                .as_millis() as u64,
-        });
+        ));
     }
 }

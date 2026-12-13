@@ -167,12 +167,13 @@ pub enum Message {
     /// pool no longer holds, with no request waiting for the listing
     /// ([`Scheduler::list_catalogue`]).
     Relist,
-    /// Admit nothing new; running requests end or migrate for the cause by the deadline, and with
-    /// no deadline every request held runs to its end, the queued ones admitted in their turn;
-    /// with `true`, give device memory back by `Resize`. With the second `true`, a request still
-    /// running at the deadline migrates with a lend of its committed positions, for the KV
-    /// cache's lease, instead of being evicted. The reply is sent once no request remains and
-    /// every lend the drain made ended.
+    /// Admit nothing new; waiting requests are ended immediately as migratable for the cause, and
+    /// running requests end or migrate by the deadline (with no deadline, every running request
+    /// runs to completion). With the first `true`, give device memory back via `SetTarget`. With
+    /// the second `true`, a request still running at the deadline migrates with a lend of its
+    /// committed positions, for the KV cache's lease, instead of being evicted. The reply is sent
+    /// once no request remains and every lend the drain made ended, leaving the scheduler paused
+    /// until `Resume`.
     Drain(MigrationCause, Option<Instant>, bool, bool, Sender<()>),
     /// Replies once the active drain has zero running, waiting, queued, or in-flight forward
     /// batches (`running == 0 && in_flight == 0`), even while lent KV blocks still await
@@ -230,8 +231,9 @@ pub enum Message {
     RegionSessions(u8, u32, u64),
     /// Bound the region (by number) to `units`, which the pages it holds may still reach past.
     Bound(u8, u32, Option<Instant>, BoundMode, Sender<Bounded>),
-    /// Store to the host tier the cached blocks the shrink to `units` evicts that have no host
-    /// copy; reply with the blocks demoted once every store issued ended.
+    /// Store to the host tier the unoffered published blocks of context classes mapped onto
+    /// `region` whenever shrinking `region` to `units` reduces its current mapped capacity;
+    /// reply with the blocks demoted once every store issued ends.
     Demote(u8, u32, Sender<u32>),
     /// Queries the Storage Server's `Owners` listing and returns exact per-region KV byte
     /// deficits needed above current allocator capacity for `precopy_beside`.
@@ -970,51 +972,64 @@ impl Scheduler {
                 }
             };
 
+            let stall_warn = tracing::enabled!(target: "hlse::stall", tracing::Level::WARN);
+            let stall_cpu =
+                stall_warn && tracing::enabled!(target: "hlse::stall", tracing::Level::DEBUG);
             for message in first.into_iter().chain(inbox.try_iter()) {
                 let kind = message.kind_name();
-                let wall_start = Instant::now();
-                let cpu_start = service::thread_cpu_us();
+                let wall_start = stall_warn.then(Instant::now);
+                let cpu_start = stall_cpu.then(service::thread_cpu_us);
                 self.apply(message);
-                let wall_us = u64::try_from(wall_start.elapsed().as_micros()).unwrap_or(u64::MAX);
-                if wall_us >= service::loop_stall_threshold_us() {
-                    let cpu_us = service::thread_cpu_us().saturating_sub(cpu_start);
-                    service::warn_slow_loop(
-                        "scheduler",
-                        "apply",
-                        wall_us,
-                        cpu_us,
-                        format_args!(
-                            "scheduler={} msg={} running={} waiting={}",
-                            self.policy.index,
-                            kind,
-                            self.requests.len(),
-                            self.requests.waiting.len()
-                        ),
-                    );
+                if let Some(wall_start) = wall_start {
+                    let wall_us =
+                        u64::try_from(wall_start.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    if wall_us >= service::loop_stall_threshold_us() {
+                        let cpu_us = cpu_start.map_or(wall_us, |start| {
+                            service::thread_cpu_us().saturating_sub(start)
+                        });
+                        service::warn_slow_loop(
+                            "scheduler",
+                            "apply",
+                            wall_us,
+                            cpu_us,
+                            format_args!(
+                                "scheduler={} msg={} running={} waiting={}",
+                                self.policy.index,
+                                kind,
+                                self.requests.len(),
+                                self.requests.waiting.len()
+                            ),
+                        );
+                    }
                 }
                 if self.lifecycle.stopped {
                     return;
                 }
             }
-            let step_wall = Instant::now();
-            let step_cpu = service::thread_cpu_us();
+            let step_wall = stall_warn.then(Instant::now);
+            let step_cpu = stall_cpu.then(service::thread_cpu_us);
             let formed = self.step();
-            let step_wall_us = u64::try_from(step_wall.elapsed().as_micros()).unwrap_or(u64::MAX);
-            if step_wall_us >= service::loop_stall_threshold_us() {
-                let step_cpu_us = service::thread_cpu_us().saturating_sub(step_cpu);
-                service::warn_slow_loop(
-                    "scheduler",
-                    "step",
-                    step_wall_us,
-                    step_cpu_us,
-                    format_args!(
-                        "scheduler={} formed={} running={} waiting={}",
-                        self.policy.index,
-                        formed,
-                        self.requests.len(),
-                        self.requests.waiting.len()
-                    ),
-                );
+            if let Some(step_wall) = step_wall {
+                let step_wall_us =
+                    u64::try_from(step_wall.elapsed().as_micros()).unwrap_or(u64::MAX);
+                if step_wall_us >= service::loop_stall_threshold_us() {
+                    let step_cpu_us = step_cpu.map_or(step_wall_us, |start| {
+                        service::thread_cpu_us().saturating_sub(start)
+                    });
+                    service::warn_slow_loop(
+                        "scheduler",
+                        "step",
+                        step_wall_us,
+                        step_cpu_us,
+                        format_args!(
+                            "scheduler={} formed={} running={} waiting={}",
+                            self.policy.index,
+                            formed,
+                            self.requests.len(),
+                            self.requests.waiting.len()
+                        ),
+                    );
+                }
             }
             let idle_moves = self.has_idle_moves();
             let ready_demote = self.has_ready_demote_unheld();
@@ -1175,7 +1190,7 @@ impl Scheduler {
                     self.fail(error);
                 }
             }
-            Message::Demote(_, _, reply) => self.demote(reply),
+            Message::Demote(region, units, reply) => self.demote(region, units, reply),
             Message::PrecopyDemand(reply) => self.start_precopy_demand(reply),
             Message::Precopy(reply) => self.start_precopy(reply),
             Message::PinSharedPrefixes(reply) => self.start_pin_shared_prefixes(reply),
@@ -1267,7 +1282,7 @@ impl Scheduler {
     }
 
     /// Single authoritative completion dispatcher shared by both [`Scheduler::step`] and
-    /// [`Scheduler::pump`] so neither path diverges on prefix-seed or listing completions.
+    /// [`Scheduler::pump_until`] so neither path diverges on prefix-seed or listing completions.
     fn dispatch_completion(
         &mut self,
         number: runtime::RequestId,

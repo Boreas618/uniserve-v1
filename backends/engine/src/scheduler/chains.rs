@@ -153,9 +153,12 @@ impl Chains {
         }
     }
 
-    /// Hashes the prompt chain described by `request`, cancelling and dropping any pending hashes
-    /// for requests `held` no longer names so ended requests leave nothing behind.
-    pub(super) fn hash(&mut self, request: HashJob, held: impl Fn(&RequestId) -> bool) {
+    /// Hashes the prompt chain described by `request` on the background pool.
+    ///
+    /// Ended requests cancel their pending entries in O(1) via [`Self::cancel`] on removal,
+    /// avoiding a full-table scan on every arrival. The `_held` parameter is retained only for
+    /// call-site compatibility with the arrival caller until its signature is updated in tandem.
+    pub(super) fn hash(&mut self, request: HashJob, _held: impl Fn(&RequestId) -> bool) {
         let HashJob {
             id,
             salt,
@@ -164,16 +167,6 @@ impl Chains {
             computation,
             decls,
         } = request;
-        self.pending.retain(|existing, entry| {
-            if held(existing) {
-                true
-            } else {
-                if let Entry::InFlight { cancelled, .. } = entry {
-                    cancelled.store(true, Ordering::Relaxed);
-                }
-                false
-            }
-        });
         let Some(jobs) = &self.jobs else {
             return;
         };
@@ -197,21 +190,27 @@ impl Chains {
         }
     }
 
-    /// Runs `work` on the background hashing pool and pings [`Self::ready`] upon completion.
-    /// Returns `Some(work)` synchronously when no background hashing threads are running (such as
-    /// in single-threaded unit tests), letting the caller execute it inline.
-    pub(super) fn spawn_task(
+    /// Executes `work` on the background hashing pool when worker threads are running, or runs it
+    /// synchronously before returning when no threads were started (single-threaded unit tests).
+    /// Returns a single-shot receiver whose value is immediately ready when executed inline.
+    pub(super) fn run_task<T: Send + 'static>(
         &self,
-        work: Box<dyn FnOnce() + Send + 'static>,
-    ) -> Option<Box<dyn FnOnce() + Send + 'static>> {
-        let Some(jobs) = &self.jobs else {
-            return Some(work);
-        };
-        match jobs.send(QueueItem::Task(work)) {
-            Ok(()) => None,
-            Err(crossbeam_channel::SendError(QueueItem::Task(work))) => Some(work),
-            Err(crossbeam_channel::SendError(QueueItem::Prompt(_))) => None,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> mpsc::Receiver<T> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let task: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
+            let _ = tx.send(work());
+        });
+        if let Some(jobs) = &self.jobs {
+            if let Err(crossbeam_channel::SendError(QueueItem::Task(fallback))) =
+                jobs.send(QueueItem::Task(task))
+            {
+                fallback();
+            }
+        } else {
+            task();
         }
+        rx
     }
 
     /// Cancels any pending background hash for `id`.
