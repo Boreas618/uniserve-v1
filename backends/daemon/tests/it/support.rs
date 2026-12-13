@@ -179,6 +179,7 @@ impl Engine {
                         self.exits.push_back(exit);
                     }
                 }
+                downstream::Kind::CollectiveLease(_) => {}
             }
         }
     }

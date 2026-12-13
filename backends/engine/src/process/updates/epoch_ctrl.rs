@@ -727,6 +727,8 @@ impl EpochLoop {
         let schedulers = engine.inboxes();
         let head = engine.execution.head.clone();
         let binding = Arc::clone(&engine.execution.binding);
+        let route = engine.execution.groups.clone();
+        let cancel = Arc::clone(&self.cancel);
         let promoted = Instant::now();
         self.storage.promoted = Some(promoted);
         self.dispatch(FnJob::new(
@@ -734,6 +736,12 @@ impl EpochLoop {
             move |background| {
                 // The operations thread takes the opening after the jobs queued before it.
                 let queued_ms = promoted.elapsed().as_secs_f64() * 1e3;
+                // Register this epoch's multi-GPU collective leases with the leader daemon before
+                // opening scheduler admission so any co-resident draining epoch yields Exclusive
+                // mode before the first batch of this epoch enters CUDA submission.
+                if let Some(route) = route.as_ref() {
+                    route.activate_collective_leases(Some(&cancel))?;
+                }
                 let opened =
                     epoch::promote(background, &schedulers, head.as_ref(), &binding, readied);
                 if let Ok(opening) = &opened {
@@ -1200,12 +1208,24 @@ impl EpochLoop {
                     return;
                 };
                 let binding = Arc::clone(&engine.execution.binding);
+                let route = engine.execution.groups.clone();
                 let cancel = Arc::clone(&proc.cancel);
                 // A rollback queues Resume on this same serial lane, so any release
                 // already dispatched finishes before the first resumed step.
                 proc.dispatch(FnJob::new(
                     Lane::Serial,
-                    move |background| (!cancel.is_cancelled()).then(|| binding.release_step_pages(background)),
+                    move |background| {
+                        if cancel.is_cancelled() {
+                            return None;
+                        }
+                        // All schedulers are idle (`running == 0 && in_flight == 0`): release
+                        // cluster-wide collective leases immediately so the promoted successor
+                        // returns to zero-overhead Exclusive mode.
+                        if let Some(route) = route.as_ref() {
+                            route.deactivate_collective_leases();
+                        }
+                        Some(binding.release_step_pages(background))
+                    },
                     move |released, proc: &mut EpochLoop, _| {
                         match released {
                             Some(Ok((devices, bytes))) if bytes > 0 && proc.draining_now(drain_gen) => {
@@ -1267,12 +1287,8 @@ impl EpochLoop {
             self.dispatch(FnJob::new(
                 Lane::Serial,
                 move |background| {
-                    let overflow = epoch::release_overflow_dual_rw(
-                        background,
-                        &schedulers,
-                        &head,
-                        &binding,
-                    );
+                    let overflow =
+                        epoch::release_overflow_dual_rw(background, &schedulers, &head, &binding);
                     let detached = if detach_hosts {
                         Some(operations::reclaim::detach_switch_hosts(
                             &schedulers,
@@ -1748,7 +1764,9 @@ mod tests {
             let finish = done
                 .recv_timeout(LONG)
                 .expect("immediate Promote completion");
-            platform::background::run(platform::Admission::Immediate, |bg| finish.apply(&mut main, bg));
+            platform::background::run(platform::Admission::Immediate, |bg| {
+                finish.apply(&mut main, bg)
+            });
         }
         assert_eq!(
             release_calls.load(Ordering::Acquire),
@@ -1771,7 +1789,9 @@ mod tests {
         drain1_tx.send(()).unwrap();
         for _ in 0..2 {
             let stale_finish = done.recv_timeout(LONG).expect("stale Drain #1 completion");
-            platform::background::run(platform::Admission::Immediate, |bg| stale_finish.apply(&mut main, bg));
+            platform::background::run(platform::Admission::Immediate, |bg| {
+                stale_finish.apply(&mut main, bg)
+            });
         }
 
         // Flush `Lane::Serial` with a deterministic barrier job so any wrongly enqueued
@@ -1786,7 +1806,9 @@ mod tests {
         ));
         while flushed_rx.try_recv().is_err() {
             let finish = done.recv_timeout(LONG).expect("serial flush completion");
-            platform::background::run(platform::Admission::Immediate, |bg| finish.apply(&mut main, bg));
+            platform::background::run(platform::Admission::Immediate, |bg| {
+                finish.apply(&mut main, bg)
+            });
         }
         assert_eq!(
             release_calls.load(Ordering::Acquire),
@@ -1800,7 +1822,9 @@ mod tests {
         idle2_tx.send(()).unwrap();
         while release_calls.load(Ordering::Acquire) < 1 {
             let finish = done.recv_timeout(LONG).expect("Drain #2 idle completion");
-            platform::background::run(platform::Admission::Immediate, |bg| finish.apply(&mut main, bg));
+            platform::background::run(platform::Admission::Immediate, |bg| {
+                finish.apply(&mut main, bg)
+            });
         }
         assert_eq!(release_calls.load(Ordering::Acquire), 1);
 
@@ -1809,7 +1833,9 @@ mod tests {
         drain2_tx.send(()).unwrap();
         while main.control.lifecycle() != Lifecycle::Parked {
             let finish = done.recv_timeout(LONG).expect("Drain #2 finish");
-            platform::background::run(platform::Admission::Immediate, |bg| finish.apply(&mut main, bg));
+            platform::background::run(platform::Admission::Immediate, |bg| {
+                finish.apply(&mut main, bg)
+            });
         }
         main.command(proto::process::Command {
             kind: Some(proto::process::command::Kind::Promote(
@@ -1818,7 +1844,9 @@ mod tests {
         });
         while main.control.lifecycle() != Lifecycle::Serving {
             let finish = done.recv_timeout(LONG).expect("Promote before Drain #3");
-            platform::background::run(platform::Admission::Immediate, |bg| finish.apply(&mut main, bg));
+            platform::background::run(platform::Admission::Immediate, |bg| {
+                finish.apply(&mut main, bg)
+            });
         }
         let gen_before_3 = main.control.drain_gen();
         main.drain(proto::process::Drain {
@@ -1834,7 +1862,9 @@ mod tests {
         );
         while main.control.lifecycle() != Lifecycle::Parked {
             let finish = done.recv_timeout(LONG).expect("Drain #3 finish");
-            platform::background::run(platform::Admission::Immediate, |bg| finish.apply(&mut main, bg));
+            platform::background::run(platform::Admission::Immediate, |bg| {
+                finish.apply(&mut main, bg)
+            });
         }
 
         drop(main);
@@ -1952,7 +1982,9 @@ mod tests {
         });
         while main.control.lifecycle() != Lifecycle::Parked {
             let finish = done.recv_timeout(LONG).expect("peer drain completion");
-            platform::background::run(platform::Admission::Immediate, |bg| finish.apply(&mut main, bg));
+            platform::background::run(platform::Admission::Immediate, |bg| {
+                finish.apply(&mut main, bg)
+            });
         }
 
         // Flush `Lane::Serial` to guarantee no delayed `release_step_pages` job was queued.
@@ -1966,7 +1998,9 @@ mod tests {
         ));
         while flushed_rx.try_recv().is_err() {
             let finish = done.recv_timeout(LONG).expect("serial flush completion");
-            platform::background::run(platform::Admission::Immediate, |bg| finish.apply(&mut main, bg));
+            platform::background::run(platform::Admission::Immediate, |bg| {
+                finish.apply(&mut main, bg)
+            });
         }
         assert_eq!(
             release_calls.load(Ordering::Acquire),
@@ -2314,7 +2348,9 @@ mod tests {
             let finish = done
                 .recv_timeout(LONG)
                 .expect("the operations thread is free");
-            platform::background::run(platform::Admission::Immediate, |bg| finish.apply(&mut main, bg));
+            platform::background::run(platform::Admission::Immediate, |bg| {
+                finish.apply(&mut main, bg)
+            });
         }
 
         assert_eq!(
@@ -2390,7 +2426,9 @@ mod tests {
             });
             while released.load(Ordering::Acquire) == 0 {
                 let finish = done.recv_timeout(LONG).expect("the idle drain's release");
-                platform::background::run(platform::Admission::Immediate, |bg| finish.apply(&mut main, bg));
+                platform::background::run(platform::Admission::Immediate, |bg| {
+                    finish.apply(&mut main, bg)
+                });
             }
             // The release's report follows its answer on the control thread.
             let (flushed, flush) = crossbeam_channel::bounded(1);
@@ -2403,7 +2441,9 @@ mod tests {
             ));
             while flush.try_recv().is_err() {
                 let finish = done.recv_timeout(LONG).expect("the release's report");
-                platform::background::run(platform::Admission::Immediate, |bg| finish.apply(&mut main, bg));
+                platform::background::run(platform::Admission::Immediate, |bg| {
+                    finish.apply(&mut main, bg)
+                });
             }
 
             assert_eq!(
@@ -2432,7 +2472,9 @@ mod tests {
             reply.send(()).unwrap();
             while main.control.lifecycle() != Lifecycle::Parked {
                 let finish = done.recv_timeout(LONG).expect("the drain's end");
-                platform::background::run(platform::Admission::Immediate, |bg| finish.apply(&mut main, bg));
+                platform::background::run(platform::Admission::Immediate, |bg| {
+                    finish.apply(&mut main, bg)
+                });
             }
             assert!(
                 reports(&mut daemon)
@@ -2552,7 +2594,9 @@ mod tests {
             let finish = done
                 .recv_timeout(LONG)
                 .expect("fatal partial-unmap failure");
-            platform::background::run(platform::Admission::Immediate, |bg| finish.apply(&mut main, bg));
+            platform::background::run(platform::Admission::Immediate, |bg| {
+                finish.apply(&mut main, bg)
+            });
         }
         assert_eq!(main.control.lifecycle(), Lifecycle::Failed);
 
@@ -2785,7 +2829,9 @@ mod tests {
             let finish = done
                 .recv_timeout(LONG)
                 .expect("fatal partial-unmap failure from drain parked release");
-            platform::background::run(platform::Admission::Immediate, |bg| finish.apply(&mut main, bg));
+            platform::background::run(platform::Admission::Immediate, |bg| {
+                finish.apply(&mut main, bg)
+            });
         }
         assert_eq!(main.control.lifecycle(), Lifecycle::Failed);
 
@@ -2880,7 +2926,9 @@ mod tests {
             let finish = done
                 .recv_timeout(LONG)
                 .expect("overtaking drain completion");
-            platform::background::run(platform::Admission::Immediate, |bg| finish.apply(&mut main, bg));
+            platform::background::run(platform::Admission::Immediate, |bg| {
+                finish.apply(&mut main, bg)
+            });
         }
         assert_eq!(main.control.lifecycle(), Lifecycle::Parked);
     }
@@ -2979,7 +3027,9 @@ mod tests {
             let finish = done
                 .recv_timeout(LONG)
                 .expect("overtaking drain completion from Parked");
-            platform::background::run(platform::Admission::Immediate, |bg| finish.apply(&mut main, bg));
+            platform::background::run(platform::Admission::Immediate, |bg| {
+                finish.apply(&mut main, bg)
+            });
         }
         assert_eq!(main.control.lifecycle(), Lifecycle::Parked);
 
