@@ -252,10 +252,12 @@ pub(super) struct Thread {
     runner_by_function: HashMap<String, usize>,
     /// By runner, tokens and requests of a batch: the time from the launch of the last such
     /// batch to the landing of its outputs, which predicts when the next such batch ends.
-    /// The page-locked staging reserved for each batch in flight, by its submission's number:
-    /// what its step carves ([`Runner::host_staging`] and [`Runner::staging`]), held until
-    /// the batch ended ([`Thread::reserve_staging`]).
-    staging: HashMap<u64, platform::PinnedReservation>,
+    /// The page-locked staging reserved for each job in flight, by its submission's number:
+    /// what a batch step carves ([`Runner::host_staging`] and [`Runner::staging`]) or what a
+    /// stamp/switch/rollback settle carves (`Graphs::eager_staging`), held until the job ended
+    /// ([`Thread::reserve_staging`], [`Thread::reserve_settle_staging`]) and entered on this
+    /// worker thread for the duration of each turn.
+    staging: HashMap<u64, Arc<platform::PinnedReservation>>,
     /// For each runner, by its index, whether the executables its steps found stale are being
     /// instantiated off this thread ([`Thread::catch_up`]): set when the plans leave, cleared
     /// when the instantiated executables are installed.
@@ -515,23 +517,34 @@ impl Thread {
                 job_range,
                 job.batch().map(|batch| batch.id.0),
             );
-            // A batch's step carves its page-locked staging from what is reserved for it: the
-            // worker reserves it here, before the batch's first turn, with its capability, and
-            // only this batch waits for the reservation.
-            if let Job::Execute { batch, .. } = &job
-                && let Err(error) = self.reserve_staging(background, number, batch)
-            {
+            // A job that carves page-locked staging (a batch step, or a stamp/switch/rollback
+            // that may settle rotated state rings via `Graphs::run_eager`) reserves its own
+            // exclusive staging slab here before its turn and binds it to this worker thread for
+            // the turn so no job can steal from or fragment another's reservation.
+            let reserve_result = match &job {
+                Job::Execute { batch, .. } => self.reserve_staging(background, number, batch),
+                Job::Stamp { .. } | Job::Copied { .. } | Job::Switch(_) | Job::Rollback(_)
+                    if !self.staging.contains_key(&number) =>
+                {
+                    self.reserve_settle_staging(background, number)
+                }
+                _ => Ok(()),
+            };
+            if let Err(error) = reserve_result {
                 drop(range);
-                tracing::warn!(device = ?self.device, %error, "a batch's staging was not reserved");
+                tracing::warn!(device = ?self.device, %error, "a job's staging was not reserved");
                 self.queue.complete(submission, Err(error));
                 continue;
             }
+            let staging = self.staging.get(&number).cloned();
+            let _staging = staging.as_deref().map(platform::PinnedReservation::enter);
             let turn = self.turn(
                 job,
                 &submission,
                 started.saturating_duration_since(submitted),
                 lent,
             );
+            drop(_staging);
             drop(range);
             let turn_wall_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
             if turn_wall_us >= service::loop_stall_threshold_us() {
@@ -625,7 +638,27 @@ impl Thread {
         let bytes = usize::try_from(bytes)
             .map_err(|_| Error::Invariant(format!("a step's staging of {bytes} bytes")))?;
         let reserved = platform::reserve_pinned(background, device, bytes)?;
-        self.staging.insert(number, reserved);
+        self.staging.insert(number, Arc::new(reserved));
+        Ok(())
+    }
+
+    /// Reserves the page-locked staging a stamp, shape switch, or shape rollback may carve when
+    /// settling rotated state rings via [`Graphs::run_eager`]: the sum of each runner's base eager
+    /// staging (`Graphs::eager_staging(0)`).
+    fn reserve_settle_staging(&mut self, background: &Background, number: u64) -> Result<()> {
+        let Some(device) = self.device else {
+            return Ok(());
+        };
+        let bytes = self.runners.iter().fold(0_u64, |acc, runner| {
+            acc.saturating_add(runner.graphs().eager_staging(0))
+        });
+        if bytes == 0 {
+            return Ok(());
+        }
+        let bytes = usize::try_from(bytes)
+            .map_err(|_| Error::Invariant(format!("a settle's staging of {bytes} bytes")))?;
+        let reserved = platform::reserve_pinned(background, device, bytes)?;
+        self.staging.insert(number, Arc::new(reserved));
         Ok(())
     }
 
