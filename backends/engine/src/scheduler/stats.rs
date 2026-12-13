@@ -31,7 +31,29 @@ use storage::runtime;
 use super::{Output, Scheduler};
 
 /// The three reporting domains in wire order: context ingestion, token progress, and other work.
-const DOMAINS: [&str; 3] = ["prefill", "decode", "flow"];
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+enum Domain {
+    Prefill = 0,
+    Decode = 1,
+    Flow = 2,
+}
+
+impl Domain {
+    const ALL: [Self; 3] = [Self::Prefill, Self::Decode, Self::Flow];
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Prefill => "prefill",
+            Self::Decode => "decode",
+            Self::Flow => "flow",
+        }
+    }
+
+    const fn index(self) -> usize {
+        self as usize
+    }
+}
 
 /// How often a scheduler reports: one report per second.
 pub(crate) const STATS_PERIOD: Duration = Duration::from_secs(1);
@@ -40,10 +62,10 @@ pub(crate) const STATS_PERIOD: Duration = Duration::from_secs(1);
 /// place.
 pub(super) fn empty() -> SchedulerStats {
     SchedulerStats {
-        domain_stats: DOMAINS
+        domain_stats: Domain::ALL
             .iter()
             .map(|domain| DomainSchedulerStats {
-                domain: (*domain).to_owned(),
+                domain: domain.name().to_owned(),
                 ..DomainSchedulerStats::default()
             })
             .collect(),
@@ -83,14 +105,12 @@ impl Scheduler {
     }
 
     /// Updates the interval's peak batches in flight after a group admits a batch to its
-    /// executor (`Scheduler::submit_queued`).
+    /// executor (`Scheduler::submit_queued`). Live-page gauges are mirrored centrally by
+    /// [`Scheduler::sync_live_counters`].
     pub(super) fn record_batches_in_flight(&mut self) {
         let in_flight = self.batches_in_flight();
         self.obs.stats.peak_batches_in_flight =
             self.obs.stats.peak_batches_in_flight.max(in_flight);
-        if let Some(page) = &self.obs.live_page {
-            page.store(live::BATCHES_IN_FLIGHT, in_flight, Ordering::Relaxed);
-        }
     }
 
     /// Counts a batch passed to its executor: one more batch submitted, and its calls launched in
@@ -103,7 +123,7 @@ impl Scheduler {
         add(&mut self.obs.stats.step_counter, 1);
         self.record_batches_in_flight();
 
-        let domain = &mut self.obs.stats.domain_stats[domain_of(&batch.shape)];
+        let domain = &mut self.obs.stats.domain_stats[domain_of(&batch.shape).index()];
         add(&mut domain.launched_calls, calls);
         add(&mut domain.active_credits, calls);
         domain.peak_credits = domain.peak_credits.max(domain.active_credits);
@@ -130,7 +150,7 @@ impl Scheduler {
             .filter(|call| call.error_code == Some(ErrorCode::NumericalFault))
             .count() as u64;
 
-        let domain = &mut self.obs.stats.domain_stats[domain_of(&batch.shape)];
+        let domain = &mut self.obs.stats.domain_stats[domain_of(&batch.shape).index()];
         add(&mut domain.completed_calls, calls);
         add(&mut domain.error_calls, failed);
         add(&mut domain.reclaimed_credits, calls);
@@ -160,46 +180,38 @@ impl Scheduler {
         add(&mut stats.worker_exec_us, timing.device_us);
         add(&mut stats.batch_roundtrip_us, roundtrip);
         self.count_observed(output);
-        if let Some(page) = &self.obs.live_page {
-            page.store(
-                live::BATCHES_IN_FLIGHT,
-                self.batches_in_flight(),
-                Ordering::Relaxed,
-            );
-        }
     }
 
     /// Joins what the workers observed while they ran a batch to the interval: its forwards'
     /// counters and the device time of their streams, the host tier's copy streams among them.
     /// A batch that carries copies alone ([`Scheduler::carry`]) computes nothing and returns no
     /// credit, but the copies it ran are observed with its output and with no other.
+    ///
+    /// Speculative verification counters (`spec_verify_*`) are owned solely by
+    /// [`Scheduler::count_speculation`]; any worker-populated values in those fields are stripped
+    /// here so they cannot double-count.
     pub(super) fn count_observed(&mut self, output: &BatchOutput) {
         if let Some(forward) = &output.forward_stats {
-            self.obs
+            let target = self
+                .obs
                 .stats
                 .worker_forward_stats
-                .get_or_insert_with(ForwardStats::default)
-                .merge(forward);
-            if let Some(page) = &self.obs.live_page {
-                for (slot, delta) in [
-                    (
-                        live::SPEC_VERIFY_COMMITTED_TOKENS,
-                        forward.spec_verify_committed_tokens,
-                    ),
-                    (live::SPEC_VERIFY_ROWS, forward.spec_verify_rows),
-                    (
-                        live::SPEC_VERIFY_ACCEPTED_TOKENS,
-                        forward.spec_verify_accepted_tokens,
-                    ),
-                    (
-                        live::SPEC_VERIFY_DRAFT_TOKENS,
-                        forward.spec_verify_draft_tokens,
-                    ),
-                ] {
-                    if delta > 0 {
-                        page.fetch_add(slot, delta, Ordering::Relaxed);
-                    }
-                }
+                .get_or_insert_with(ForwardStats::default);
+            let has_spec = forward.spec_verify_rows != 0
+                || forward.spec_verify_draft_tokens != 0
+                || forward.spec_verify_accepted_tokens != 0
+                || forward.spec_verify_rejected_tokens != 0
+                || forward.spec_verify_committed_tokens != 0;
+            if has_spec {
+                let mut worker_only = forward.clone();
+                worker_only.spec_verify_rows = 0;
+                worker_only.spec_verify_draft_tokens = 0;
+                worker_only.spec_verify_accepted_tokens = 0;
+                worker_only.spec_verify_rejected_tokens = 0;
+                worker_only.spec_verify_committed_tokens = 0;
+                target.merge(&worker_only);
+            } else {
+                target.merge(forward);
             }
         }
     }
@@ -285,20 +297,10 @@ impl Scheduler {
         stats.max_queue_wait_us = stats.max_queue_wait_us.max(waited);
         add(&mut stats.resumed_tokens, resumed);
         add(&mut stats.prefix_cache_stats.queries, query);
-        if let Some(page) = &self.obs.live_page {
-            if query > 0 {
-                page.fetch_add(live::PREFIX_CACHE_QUERIED_TOKENS, query, Ordering::Relaxed);
-            }
-            page.store(
-                live::NUM_RUNNING_REQS,
-                self.serving.held().len() as u64,
-                Ordering::Relaxed,
-            );
-            page.store(
-                live::NUM_WAITING_REQS,
-                self.requests.waiting.len() as u64,
-                Ordering::Relaxed,
-            );
+        if let Some(page) = &self.obs.live_page
+            && query > 0
+        {
+            page.fetch_add(live::PREFIX_CACHE_QUERIED_TOKENS, query, Ordering::Relaxed);
         }
     }
 
@@ -669,16 +671,16 @@ fn usage(pages: Pages) -> f64 {
     pages.used.min(pages.capacity) as f64 / pages.capacity as f64
 }
 
-/// The index in [`DOMAINS`], and in a report's `domain_stats`, of the domain a batch's calls
-/// are counted in, derived from its step mode flags: `decode` (1) for token progress, `flow` (2)
-/// for host/media work and expert-join auxiliary steps, and `prefill` (0) for context ingestion.
-fn domain_of(shape: &crate::batch::Shape) -> usize {
+/// The reporting [`Domain`] a batch's calls are counted in, derived from its step mode flags:
+/// `Decode` for token progress, `Flow` for host/media work and expert-join auxiliary steps, and
+/// `Prefill` for context ingestion.
+fn domain_of(shape: &crate::batch::Shape) -> Domain {
     if shape.mode.is_progress() {
-        1
+        Domain::Decode
     } else if shape.mode.is_host() || shape.mode.is_join() {
-        2
+        Domain::Flow
     } else {
-        0
+        Domain::Prefill
     }
 }
 
@@ -710,7 +712,7 @@ mod tests {
 
     use crate::batch::{BatchExtent, Shape, StepMode};
 
-    use super::{DOMAINS, domain_of};
+    use super::{Domain, domain_of};
 
     fn shape(mode: StepMode) -> Shape {
         Shape {
@@ -724,31 +726,13 @@ mod tests {
 
     #[test]
     fn domain_of_classifies_prefill_decode_host_media_and_expert_join() {
-        assert_eq!(
-            DOMAINS[domain_of(&shape(StepMode::PREFILL_WRITE))],
-            "prefill"
-        );
-        assert_eq!(
-            DOMAINS[domain_of(&shape(StepMode::PREFILL_OUTPUT))],
-            "prefill"
-        );
-        assert_eq!(
-            DOMAINS[domain_of(&shape(StepMode::PREFILL_GREEDY))],
-            "prefill"
-        );
-        assert_eq!(
-            DOMAINS[domain_of(&shape(StepMode::PREFILL_SCORED))],
-            "prefill"
-        );
-        assert_eq!(
-            DOMAINS[domain_of(&shape(StepMode::DECODE_GREEDY))],
-            "decode"
-        );
-        assert_eq!(
-            DOMAINS[domain_of(&shape(StepMode::DECODE_SAMPLED))],
-            "decode"
-        );
-        assert_eq!(DOMAINS[domain_of(&shape(StepMode::HOST))], "flow");
-        assert_eq!(DOMAINS[domain_of(&shape(StepMode::EXPERT_JOIN))], "flow");
+        assert_eq!(domain_of(&shape(StepMode::PREFILL_WRITE)), Domain::Prefill);
+        assert_eq!(domain_of(&shape(StepMode::PREFILL_OUTPUT)), Domain::Prefill);
+        assert_eq!(domain_of(&shape(StepMode::PREFILL_GREEDY)), Domain::Prefill);
+        assert_eq!(domain_of(&shape(StepMode::PREFILL_SCORED)), Domain::Prefill);
+        assert_eq!(domain_of(&shape(StepMode::DECODE_GREEDY)), Domain::Decode);
+        assert_eq!(domain_of(&shape(StepMode::DECODE_SAMPLED)), Domain::Decode);
+        assert_eq!(domain_of(&shape(StepMode::HOST)), Domain::Flow);
+        assert_eq!(domain_of(&shape(StepMode::EXPERT_JOIN)), Domain::Flow);
     }
 }

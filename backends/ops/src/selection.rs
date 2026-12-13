@@ -125,15 +125,34 @@ static TABLES: Mutex<Option<ModuleTables>> = Mutex::new(None);
 ///
 /// [`Error::Metadata`] when the writable root cannot be created.
 pub fn set_roots((read_only, writable): (Vec<PathBuf>, PathBuf)) -> Result<()> {
-    if ROOTS.get().is_some() {
-        return Ok(());
+    if let Some(existing) = ROOTS.get() {
+        if existing.read_only == read_only && existing.writable == writable {
+            return Ok(());
+        }
+        return Err(Error::Metadata(format!(
+            "kernel selection roots already configured as {:?} / {}, cannot reconfigure to {:?} / {}",
+            existing.read_only,
+            existing.writable.display(),
+            read_only,
+            writable.display()
+        )));
     }
     builder::Cache::prepare_selection_root(&writable)
         .map_err(|error| Error::Metadata(format!("kernel selection {error}")))?;
-    let _ = ROOTS.set(Roots {
+    if let Err(rejected) = ROOTS.set(Roots {
         read_only,
         writable,
-    });
+    }) && let Some(existing) = ROOTS.get()
+        && (existing.read_only != rejected.read_only || existing.writable != rejected.writable)
+    {
+        return Err(Error::Metadata(format!(
+            "kernel selection roots concurrently configured as {:?} / {}, conflicting with {:?} / {}",
+            existing.read_only,
+            existing.writable.display(),
+            rejected.read_only,
+            rejected.writable.display()
+        )));
+    }
     Ok(())
 }
 

@@ -8,9 +8,8 @@ use half::{bf16, f16};
 
 use super::conv2d::Conv2D;
 use super::kernels::{
-    Affine, AvgPool2D, Cmp, Col2Im1D, ConvTranspose1D, Gather, Im2Col1D, IndexAdd, IndexSelect,
-    MatMul, MaxPool2D, ReduceIndex, ReduceSum, UpsampleNearest2D, WCond, copy_strided_src_,
-    copy2d_,
+    Affine, Cmp, Col2Im1D, ConvTranspose1D, Gather, Im2Col1D, IndexAdd, IndexSelect, MatMul,
+    ReduceIndex, ReduceSum, WCond, copy_strided_src_, copy2d_,
 };
 use super::utils::{Map1, Map2, Map2U8, binary_map, binary_map_vec, unary_map, unary_map_vec};
 
@@ -438,28 +437,6 @@ impl CpuStorage {
 
     pub fn affine(&self, layout: &Layout, mul: f64, add: f64) -> Result<Self> {
         self.map1(&Affine(mul, add), layout)
-    }
-
-    pub fn avg_pool2d(
-        &self,
-        layout: &Layout,
-        kernel_size: (usize, usize),
-        stride: (usize, usize),
-    ) -> Result<Self> {
-        self.map1(&AvgPool2D(kernel_size, stride), layout)
-    }
-
-    pub fn max_pool2d(
-        &self,
-        layout: &Layout,
-        kernel_size: (usize, usize),
-        stride: (usize, usize),
-    ) -> Result<Self> {
-        self.map1(&MaxPool2D(kernel_size, stride), layout)
-    }
-
-    pub fn upsample_nearest2d(&self, layout: &Layout, h: usize, w: usize) -> Result<Self> {
-        self.map1(&UpsampleNearest2D(h, w), layout)
     }
 
     /// `op` of every element. An operation whose result on an integer is no integer of its

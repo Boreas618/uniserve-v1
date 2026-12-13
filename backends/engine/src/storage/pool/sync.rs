@@ -1,6 +1,6 @@
 //! KV page-table synchronization, per-page state resets/raises, and arena poison/readback.
 
-use platform::{Event, Recording, Stream};
+use platform::{Background, Event, Recording, Stream};
 use storage::runtime::Page;
 
 use super::KvStorage;
@@ -411,6 +411,7 @@ impl KvStorage {
     /// A range past the held arena, or the driver's refusal of a copy or synchronize.
     pub(crate) fn read_arena_ranges(
         &self,
+        background: &Background,
         ranges: &[(u64, u64)],
         stream: &Stream,
     ) -> Result<Vec<Vec<u8>>> {
@@ -429,7 +430,7 @@ impl KvStorage {
             }
             let mut host = vec![0_u8; len as usize];
             let lease = self.arena.range(offset, len)?;
-            platform::copy_to_host(&mut host, &lease, stream)?;
+            platform::copy_to_host(background, &mut host, &lease, stream)?;
             buffers.push(host);
         }
         stream.synchronize()?;

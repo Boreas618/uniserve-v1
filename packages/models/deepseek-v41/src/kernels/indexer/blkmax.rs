@@ -7,7 +7,7 @@ use hlse::{Result, register};
 
 use super::sources::{INDEX_SCORE_SM100, RADIX_TOPK_CUDA};
 use crate::kernels::device_sms;
-use crate::kernels::kv::{Place, SourceRows, page_stride};
+use crate::kernels::kv::{KvPlacement, SourceRows, page_stride};
 
 /// The arguments of [`IndexScoreFullBlockMax`].
 pub struct IndexScoreFullBlockMaxArgs<'a> {
@@ -15,7 +15,7 @@ pub struct IndexScoreFullBlockMaxArgs<'a> {
     pub q_scales: &'a Tensor,
     pub weights: &'a Tensor,
     pub src_plane: &'a Tensor,
-    pub place: Place<'a>,
+    pub place: KvPlacement<'a>,
     pub source: SourceRows,
     pub q_offset: usize,
     pub q_count: usize,
@@ -83,7 +83,7 @@ impl Op for IndexScoreFullBlockMax {
             q_scales: q_scales.read()?,
             weights: weights.read()?,
             src_plane: src_plane.read()?,
-            place: Place::from_arguments([tables, slots, positions, offsets])?,
+            place: KvPlacement::from_arguments([tables, slots, positions, offsets])?,
             source: SourceRows::from_arguments([
                 ratio,
                 src_plane_id,
@@ -235,7 +235,7 @@ impl Kernel<IndexScoreFullBlockMax> for IndexScoreFullBlockMaxKernel {
 pub struct SelectTopkFullBlockMaxArgs<'a> {
     pub scores: &'a Tensor,
     pub blk_max: &'a Tensor,
-    pub place: Place<'a>,
+    pub place: KvPlacement<'a>,
     pub source: SourceRows,
     pub q_offset: usize,
     pub q_count: usize,
@@ -284,7 +284,7 @@ impl Op for SelectTopkFullBlockMax {
         Ok(SelectTopkFullBlockMaxArgs {
             scores: scores.read()?,
             blk_max: blk_max.read()?,
-            place: Place::from_arguments([tables, slots, positions, offsets])?,
+            place: KvPlacement::from_arguments([tables, slots, positions, offsets])?,
             source: SourceRows::from_arguments([
                 ratio,
                 src_plane_id,
@@ -359,7 +359,7 @@ impl Kernel<SelectTopkFullBlockMax> for SelectTopkFullBlockMaxKernel {
 /// The arguments of [`SelectCandidateBlocksBlockMax`].
 pub struct SelectCandidateBlocksBlockMaxArgs<'a> {
     pub blk_max: &'a Tensor,
-    pub place: Place<'a>,
+    pub place: KvPlacement<'a>,
     pub source: SourceRows,
     pub q_offset: usize,
     pub q_count: usize,
@@ -411,7 +411,7 @@ impl Op for SelectCandidateBlocksBlockMax {
         ] = listed(Self::NAME, arguments)?;
         Ok(SelectCandidateBlocksBlockMaxArgs {
             blk_max: blk_max.read()?,
-            place: Place::from_arguments([tables, slots, positions, offsets])?,
+            place: KvPlacement::from_arguments([tables, slots, positions, offsets])?,
             source: SourceRows::from_arguments([
                 ratio,
                 src_plane_id,
@@ -495,7 +495,7 @@ pub struct IndexScoreFullBlockMaxShardedArgs<'a> {
     pub q_scales: &'a Tensor,
     pub weights: &'a Tensor,
     pub src_plane: &'a Tensor,
-    pub place: Place<'a>,
+    pub place: KvPlacement<'a>,
     pub source: SourceRows,
     pub q_offset: usize,
     pub q_count: usize,
@@ -567,7 +567,7 @@ impl Op for IndexScoreFullBlockMaxSharded {
             q_scales: q_scales.read()?,
             weights: weights.read()?,
             src_plane: src_plane.read()?,
-            place: Place::from_arguments([tables, slots, positions, offsets])?,
+            place: KvPlacement::from_arguments([tables, slots, positions, offsets])?,
             source: SourceRows::from_arguments([
                 ratio,
                 src_plane_id,
@@ -600,7 +600,7 @@ impl Kernel<IndexScoreFullBlockMaxSharded> for IndexScoreFullBlockMaxShardedKern
 pub struct SelectTopkFullBlockMaxShardedArgs<'a> {
     pub scores: &'a Tensor,
     pub blk_max: &'a Tensor,
-    pub place: Place<'a>,
+    pub place: KvPlacement<'a>,
     pub source: SourceRows,
     pub q_offset: usize,
     pub out_offset: usize,
@@ -653,7 +653,7 @@ impl Op for SelectTopkFullBlockMaxSharded {
         Ok(SelectTopkFullBlockMaxShardedArgs {
             scores: scores.read()?,
             blk_max: blk_max.read()?,
-            place: Place::from_arguments([tables, slots, positions, offsets])?,
+            place: KvPlacement::from_arguments([tables, slots, positions, offsets])?,
             source: SourceRows::from_arguments([
                 ratio,
                 src_plane_id,
@@ -682,7 +682,7 @@ impl Kernel<SelectTopkFullBlockMaxSharded> for SelectTopkFullBlockMaxShardedKern
 /// The arguments of [`SelectCandidateBlocksBlockMaxSharded`].
 pub struct SelectCandidateBlocksBlockMaxShardedArgs<'a> {
     pub blk_max: &'a Tensor,
-    pub place: Place<'a>,
+    pub place: KvPlacement<'a>,
     pub source: SourceRows,
     pub q_offset: usize,
     pub out_offset: usize,
@@ -736,7 +736,7 @@ impl Op for SelectCandidateBlocksBlockMaxSharded {
         ] = listed(Self::NAME, arguments)?;
         Ok(SelectCandidateBlocksBlockMaxShardedArgs {
             blk_max: blk_max.read()?,
-            place: Place::from_arguments([tables, slots, positions, offsets])?,
+            place: KvPlacement::from_arguments([tables, slots, positions, offsets])?,
             source: SourceRows::from_arguments([
                 ratio,
                 src_plane_id,

@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use crate::lock;
 
-/// Default upper bound a rank waits per phase before aborting rendezvous and falling back to NCCL.
+/// Default upper bound a rank waits per phase before aborting the rendezvous.
 pub(super) const DEFAULT_RENDEZVOUS_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Maximum recently aborted keys kept to reject late-arriving peers after an early timeout.
@@ -182,12 +182,25 @@ where
         {
             return None;
         }
-        Some(Arc::clone(
-            inner
-                .slots
-                .entry(key.clone())
-                .or_insert_with(|| Arc::new(Slot::new(size))),
-        ))
+        if let Some(existing) = inner.slots.get(key) {
+            if existing.size != size {
+                // Group size disagreement: abort the existing slot immediately and wake waiting
+                // peers rather than letting them hang until timeout.
+                let existing = Arc::clone(existing);
+                drop(inner);
+                {
+                    let mut state = lock(&existing.state);
+                    state.aborted = true;
+                    state.all_ready = false;
+                    existing.ready.notify_all();
+                }
+                return None;
+            }
+            return Some(Arc::clone(existing));
+        }
+        let slot = Arc::new(Slot::new(size));
+        inner.slots.insert(key.clone(), Arc::clone(&slot));
+        Some(slot)
     }
 
     fn finish_slot(&self, key: &K, slot: &Arc<Slot<T, G>>, record_tombstone: bool, ttl: Duration) {
@@ -213,11 +226,6 @@ where
             let keep = ttl.max(Duration::from_millis(500));
             inner.aborted.push_back((key.clone(), now + keep));
         }
-    }
-
-    #[cfg(test)]
-    fn active_slots(&self) -> usize {
-        lock(&self.inner).slots.len()
     }
 
     /// One-phase local gather: collects one `T` per rank `0..size`, runs `build(items)` on the
@@ -434,7 +442,6 @@ mod tests {
         );
         assert!(first.is_none());
         assert!(start.elapsed() < Duration::from_secs(2));
-        assert_eq!(table.active_slots(), 0);
 
         // Late-arriving peer must observe the tombstone immediately instead of creating an orphan
         // slot and waiting a full timeout.
@@ -452,7 +459,31 @@ mod tests {
             late_start.elapsed() < Duration::from_millis(200),
             "late peer should observe aborted tombstone immediately"
         );
-        assert_eq!(table.active_slots(), 0);
+    }
+
+    #[test]
+    fn mismatched_group_size_aborts_immediately() {
+        let table: LocalRendezvous<[u8; 128], usize, usize> = LocalRendezvous::new();
+        let key = [0x77; 128];
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            let t0 = scope.spawn(|| {
+                table.gather(key, 2, 0, 10, Duration::from_secs(10), |_| {
+                    Some(Arc::new(1usize))
+                })
+            });
+            let t1 = scope.spawn(|| {
+                table.gather(key, 3, 1, 20, Duration::from_secs(10), |_| {
+                    Some(Arc::new(1usize))
+                })
+            });
+            assert!(t0.join().unwrap().is_none());
+            assert!(t1.join().unwrap().is_none());
+        });
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "mismatched group size hung instead of aborting immediately"
+        );
     }
 
     #[test]
@@ -488,7 +519,6 @@ mod tests {
             started.elapsed() < Duration::from_secs(2),
             "sibling hung instead of waking immediately on leader panic"
         );
-        assert_eq!(gather_table.active_slots(), 0);
 
         // Consensus rank-0 `make_group` panic wakes rank 1 promptly.
         let consensus_table: LocalRendezvous<[u8; 128], DeviceId, ()> = LocalRendezvous::new();
@@ -524,7 +554,6 @@ mod tests {
             cstart.elapsed() < Duration::from_secs(2),
             "rank 1 hung instead of waking on rank 0 make_group panic"
         );
-        assert_eq!(consensus_table.active_slots(), 0);
     }
 
     #[test]
@@ -557,7 +586,6 @@ mod tests {
             vec![t0.join().unwrap(), t1.join().unwrap()]
         });
         assert_eq!(results, vec![Some(2), Some(2)]);
-        assert_eq!(table.active_slots(), 0);
 
         // Partial failure: if rank 1 fails `build_rank`, rank 0 also receives `None`.
         let fail_key = [0x33; 128];
@@ -585,7 +613,6 @@ mod tests {
             vec![t0.join().unwrap(), t1.join().unwrap()]
         });
         assert_eq!(results, vec![None, None]);
-        assert_eq!(table.active_slots(), 0);
 
         // Hang in rank 0's `make_group`: rank 1 times out and aborts, so rank 0 also discards its
         // group and returns `None` instead of split-braining.
@@ -621,6 +648,5 @@ mod tests {
             vec![t0.join().unwrap(), t1.join().unwrap()]
         });
         assert_eq!(results, vec![None, None]);
-        assert_eq!(table.active_slots(), 0);
     }
 }

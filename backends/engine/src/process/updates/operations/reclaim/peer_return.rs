@@ -1,7 +1,6 @@
 //! Dual-arena peer-borrowed segment return, parked-tail reclamation, tail release, and unheld
 //! tail demotion into configured permanent host tiers.
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -20,6 +19,7 @@ use crate::process::updates::epoch::{
 };
 use crate::scheduler::{Message, Reservations};
 use crate::storage::pool::info::DualLayout;
+use platform::Background;
 
 /// Refreshes the scheduler's dual-arena unmapped free-pool units after parking or detaching
 /// segments so `DualExpandPolicy` always sees exact live free capacity relative to the buffer
@@ -70,6 +70,7 @@ pub(super) enum PeerReturn {
 /// decode keeps full writable headroom while the returned `kv_ro` handles remain parked for
 /// zero-eviction release.
 pub(super) fn return_peer_borrowed_segments(
+    background: &Background,
     ctx: &ReleaseContext<'_>,
     candidate: &mut ReclaimCandidate,
 ) -> Result<PeerReturn> {
@@ -133,6 +134,7 @@ pub(super) fn return_peer_borrowed_segments(
         },
     };
     let outcome = epoch::return_peer_borrowed_tail(
+        background,
         ctx.schedulers,
         ctx.head,
         ctx.binding,
@@ -236,17 +238,22 @@ pub(super) fn return_peer_borrowed_segments(
 /// `DualPool::free_slots` (`peer_borrowed == 0 && parked_owned > 0`), without issuing
 /// `Message::Bound`, evicting cached prefix blocks, or unmapping any live VA slot.
 pub(super) fn release_parked_owned_tail(
+    background: &Background,
     ctx: &ReleaseContext<'_>,
     inbox: &Sender<Message>,
     candidate: &mut ReclaimCandidate,
     info: DualLayout,
-    region_shared: &BTreeSet<storage::Segment>,
     remaining: u64,
     tally: &mut ReleaseTally,
 ) -> Result<u64> {
     if info.peer_borrowed > 0 || info.parked_owned == 0 || remaining == 0 {
         return Ok(0);
     }
+    let region_shared = if candidate.retained {
+        ctx.shared_segments
+    } else {
+        ctx.empty_shared
+    };
     let Some((first, _)) = tail_plan(
         &candidate.table,
         region_shared,
@@ -266,11 +273,11 @@ pub(super) fn release_parked_owned_tail(
         return Ok(0);
     }
     release_region_tail(
+        background,
         ctx,
         inbox,
         candidate,
-        (release_from, info.mapped),
-        Some(info.peer_region),
+        (release_from, info.mapped, Some(info.peer_region)),
         "parked_tail",
         tally,
     )
@@ -287,11 +294,11 @@ pub(super) fn release_parked_owned_tail(
 /// reclaimable now: the refusal is recorded in `tally`, the pass leaves the region alone
 /// ([`ReclaimCandidate::leave`]) and goes on with the other regions, and `Ok(0)` is returned.
 pub(super) fn release_region_tail(
+    background: &Background,
     ctx: &ReleaseContext<'_>,
     inbox: &Sender<Message>,
     candidate: &mut ReclaimCandidate,
-    (release_from, bounded_mapped): (usize, u32),
-    dual_peer: Option<u8>,
+    (release_from, bounded_mapped, dual_peer): (usize, u32, Option<u8>),
     phase: &'static str,
     tally: &mut ReleaseTally,
 ) -> Result<u64> {
@@ -337,6 +344,7 @@ pub(super) fn release_region_tail(
             from_u32
         };
         match ctx.binding.release_segments_bounded(
+            background,
             &candidate.groups,
             candidate.number,
             keep_owned,
@@ -362,12 +370,14 @@ pub(super) fn release_region_tail(
         }
         // Return any physical slabs parked back into `SlabPool`'s free list by releasing pooled
         // `kv_rw` / local segments straight to CUDA so cross-process `TransferServer` never OOMs.
-        let _ = ctx.binding.release_free_slabs_for_gpu(ctx.gpu, u64::MAX);
+        let _ = ctx
+            .binding
+            .release_free_slabs_for_gpu(background, ctx.gpu, u64::MAX);
         for &touched_gpu in &candidate.touched_gpus {
             if touched_gpu != ctx.gpu {
                 let _ = ctx
                     .binding
-                    .release_free_slabs_for_gpu(touched_gpu, u64::MAX);
+                    .release_free_slabs_for_gpu(background, touched_gpu, u64::MAX);
             }
         }
         ctx.binding.place_peers(ctx.head, Some(&candidate.groups))?;
@@ -477,6 +487,7 @@ pub(super) struct SavedTail<'a> {
 /// If the whole suffix cannot fit, the last segment is the smallest possible
 /// release. Its shortfall is the extra capacity required to make any progress.
 pub(super) fn offload_tail_unheld<'a>(
+    background: &Background,
     ctx: &ReleaseContext<'a>,
     inbox: &Sender<Message>,
     candidate: &ReclaimCandidate,
@@ -492,7 +503,7 @@ pub(super) fn offload_tail_unheld<'a>(
             reservations: HostReservations::none(ctx.head),
         }));
     };
-    let mut missing = match save_tail(ctx, inbox, candidate, plan.1, tail)? {
+    let mut missing = match save_tail(background, ctx, inbox, candidate, plan.1, tail)? {
         Ok((blocks, reservations)) => {
             if ctx.is_cancelled() {
                 return Ok(None);
@@ -514,7 +525,7 @@ pub(super) fn offload_tail_unheld<'a>(
         let kept = candidate.table[last].1.saturating_sub(candidate.reserved);
         let tail = super::inspect_candidate_tail(inbox, candidate, kept)?
             .ok_or_else(|| anyhow::anyhow!("the scheduler did not report its last segment"))?;
-        match save_tail(ctx, inbox, candidate, kept, &tail)? {
+        match save_tail(background, ctx, inbox, candidate, kept, &tail)? {
             Ok((blocks, reservations)) => {
                 if ctx.is_cancelled() {
                     return Ok(None);
@@ -553,6 +564,7 @@ type KeptTail<'a> = std::result::Result<(Arc<[storage::Key]>, HostReservations<'
 /// stands. Returns the blocks past `kept` and the reservations, or the additional host bytes
 /// needed, without copying any block, when the host cannot keep them all.
 fn save_tail<'a>(
+    background: &Background,
     ctx: &ReleaseContext<'a>,
     inbox: &Sender<Message>,
     candidate: &ReclaimCandidate,
@@ -584,7 +596,7 @@ fn save_tail<'a>(
         Message::TailDemand(Arc::clone(&blocks), true, reply)
     })?
     .remove(0);
-    let reservations = match super::host::reserve_switch_host(ctx, &demand)? {
+    let reservations = match super::host::reserve_switch_host(background, ctx, &demand)? {
         Ok(reservations) => reservations,
         Err(missing) => return Ok(Err(missing)),
     };

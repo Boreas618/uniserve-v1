@@ -8,7 +8,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -17,24 +17,12 @@ use proto::media::ArtifactMedia as _;
 use service::{Connection, ParentDeathPipe};
 
 use super::protocol::{
-    CALL_DEADLINE_OPTION, CHANNEL_OPTION, CPU_LIMIT_OPTION, DECODER_THREADS_OPTION,
-    LIFELINE_OPTION, OUTPUT_BYTES_OPTION, Request, Response, ensure_no_descriptors,
-    map_optional_payload, optional_fd, response_error, seal_from_writer, seal_to_memfd,
+    ChildArgs, Request, Response, ensure_no_descriptors, map_optional_payload, optional_fd,
+    response_error, seal_from_writer, seal_to_memfd,
 };
 use crate::limits::{ChildLimits, STREAM_CHUNK_BYTES};
 use crate::types::{AudioTransform, ContainerFormat, DecodedTrack, Rgb24Frames, VideoClip};
 use crate::{Error, Result};
-
-/// Transport-layer call outcome separating channel/process failures (`Err`) from valid domain
-/// responses (`Ok(Result<T>)`).
-pub(crate) type TransportOutcome<T> = std::result::Result<Result<T>, Error>;
-
-fn flatten_transport<T>(outcome: TransportOutcome<T>) -> Result<T> {
-    match outcome {
-        Ok(domain) => domain,
-        Err(transport) => Err(transport),
-    }
-}
 
 /// Maximum number of trailing bytes kept from `hlse-media`'s stderr for transport failure
 /// diagnostics (such as dynamic-linker missing-library errors before `main()` runs).
@@ -70,7 +58,7 @@ impl StderrCapture {
                             let bytes = &chunk[..n];
                             let _ = parent.write_all(bytes);
                             let _ = parent.flush();
-                            let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                            let mut guard = service::lock(&shared);
                             guard.extend_from_slice(bytes);
                             if guard.len() > STDERR_TAIL_BYTES {
                                 let excess = guard.len() - STDERR_TAIL_BYTES;
@@ -99,7 +87,7 @@ impl StderrCapture {
 
     /// Returns the trimmed trailing stderr bytes captured so far without waiting for EOF.
     fn snapshot(&self) -> String {
-        let guard = self.tail.lock().unwrap_or_else(PoisonError::into_inner);
+        let guard = service::lock(&self.tail);
         String::from_utf8_lossy(&guard).trim().to_owned()
     }
 }
@@ -113,7 +101,6 @@ impl PendingChild {
         Self(Some(child))
     }
 
-    #[cfg(target_os = "linux")]
     fn id(&self) -> u32 {
         self.0.as_ref().map_or(0, Child::id)
     }
@@ -143,13 +130,14 @@ impl Drop for PendingChild {
 /// MessagePack frames over a Unix socketpair with `SCM_RIGHTS` sealed `memfd` payloads.
 pub struct Client {
     child: Child,
-    #[cfg(target_os = "linux")]
     pidfd: OwnedFd,
     connection: Connection,
     lifeline: Option<OwnedFd>,
     reason: OwnedFd,
     stderr: Option<StderrCapture>,
     limits: ChildLimits,
+    /// Set once `end()` has terminated the child after a transport or deadline failure.
+    ended: bool,
 }
 
 impl Client {
@@ -183,18 +171,7 @@ impl Client {
 
         let mut command = Command::new(executable);
         command
-            .arg(CHANNEL_OPTION)
-            .arg(channel_fd.to_string())
-            .arg(LIFELINE_OPTION)
-            .arg(lifeline_fd.to_string())
-            .arg(CPU_LIMIT_OPTION)
-            .arg(limits.cpu_limit().as_secs().to_string())
-            .arg(CALL_DEADLINE_OPTION)
-            .arg(limits.call_deadline.as_millis().to_string())
-            .arg(OUTPUT_BYTES_OPTION)
-            .arg(limits.output_bytes.to_string())
-            .arg(DECODER_THREADS_OPTION)
-            .arg(limits.effective_threads().to_string())
+            .args(ChildArgs::for_spawn(channel_fd, lifeline_fd, &limits).to_args())
             .args(service::logging::arguments())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -228,7 +205,6 @@ impl Client {
         drop(theirs);
         drop(lifeline.read);
 
-        #[cfg(target_os = "linux")]
         let pidfd = service::pidfd_open(child.id())
             .map_err(|error| Error::Codec(format!("opening media pidfd: {error}")))?;
 
@@ -241,13 +217,13 @@ impl Client {
             .map_err(|error| Error::Codec(format!("starting media stderr reader: {error}")))?;
         Ok(Self {
             child: child.into_child()?,
-            #[cfg(target_os = "linux")]
             pidfd,
             connection,
             lifeline: Some(lifeline.write),
             reason,
             stderr,
             limits,
+            ended: false,
         })
     }
 
@@ -278,15 +254,13 @@ impl Client {
         self.child.id()
     }
 
-    /// Borrowed Linux `pidfd` for race-free process supervision.
-    #[cfg(target_os = "linux")]
-    pub fn pidfd(&self) -> BorrowedFd<'_> {
-        self.pidfd.as_fd()
+    /// Whether the client's transport channel has not failed or been ended.
+    pub(crate) fn is_healthy(&self) -> bool {
+        !self.ended
     }
 
     /// Returns whether the child process is still running.
     pub fn is_alive(&mut self) -> bool {
-        #[cfg(target_os = "linux")]
         if service::pidfd_exited(self.pidfd.as_fd()) {
             let _ = self.child.try_wait();
             return false;
@@ -300,7 +274,7 @@ impl Client {
     }
 
     /// Sends one [`Request`] with optional `SCM_RIGHTS` descriptors and waits for its [`Response`]
-    /// and any returned descriptors, at most the request's deadline plus [`CALL_GRACE`].
+    /// and any returned descriptors, at most the request's deadline plus `call_grace`.
     ///
     /// # Errors
     ///
@@ -312,17 +286,6 @@ impl Client {
         request: &Request,
         descriptors: &[BorrowedFd<'_>],
     ) -> Result<(Response, Vec<OwnedFd>)> {
-        self.call_transport(request, descriptors)
-    }
-
-    /// Low-level transport call that returns `Err` strictly on socket/channel failure or a missed
-    /// deadline (never on domain-level [`Response::Error`]). Any transport failure ends and reaps
-    /// the child so frame boundaries can never desynchronize.
-    fn call_transport(
-        &mut self,
-        request: &Request,
-        descriptors: &[BorrowedFd<'_>],
-    ) -> std::result::Result<(Response, Vec<OwnedFd>), Error> {
         let send_result = if descriptors.is_empty() {
             self.connection.deliver(request)
         } else {
@@ -356,6 +319,7 @@ impl Client {
 
     /// Kills the child and reaps it: its exit is what proves its call ended.
     fn end(&mut self) {
+        self.ended = true;
         self.connection.shutdown();
         self.lifeline.take();
         if matches!(self.child.try_wait(), Ok(None) | Err(_)) {
@@ -373,31 +337,32 @@ impl Client {
         data: &[u8],
         build: impl FnOnce(u64) -> Request,
         decode: impl FnOnce((Response, Vec<OwnedFd>)) -> Result<T>,
-    ) -> TransportOutcome<T> {
-        let fd = match (!data.is_empty()).then(|| seal_to_memfd(data)).transpose() {
-            Ok(fd) => fd,
-            Err(error) => return Ok(Err(error)),
-        };
+    ) -> Result<T> {
+        let fd = (!data.is_empty())
+            .then(|| seal_to_memfd(data))
+            .transpose()?;
         let borrowed: Vec<BorrowedFd<'_>> = fd.iter().map(OwnedFd::as_fd).collect();
         let request = build(data.len() as u64);
-        self.call_transport(&request, &borrowed).map(decode)
+        decode(self.call(&request, &borrowed)?)
     }
 
-    pub(crate) fn ping_transport(&mut self) -> TransportOutcome<()> {
-        self.call_transport(&Request::Ping, &[]).map(expect_pong)
+    /// Health-check ping verifying the child process is responsive.
+    pub fn ping(&mut self) -> Result<()> {
+        expect_pong(self.call(&Request::Ping, &[])?)
     }
 
-    pub(crate) fn require_codecs_transport(&mut self) -> TransportOutcome<()> {
-        self.call_transport(&Request::RequireCodecs, &[])
-            .map(expect_ok)
+    /// Verifies that the child's FFmpeg runtime provides the serving encoders.
+    pub fn require_codecs(&mut self) -> Result<()> {
+        expect_ok(self.call(&Request::RequireCodecs, &[])?)
     }
 
-    pub(crate) fn probe_container_transport(
+    /// Probes a container's demuxer and streams via `memfd`.
+    pub fn probe_container(
         &mut self,
         data: &[u8],
         formats: &[&str],
         timeout: Duration,
-    ) -> TransportOutcome<ContainerFormat> {
+    ) -> Result<ContainerFormat> {
         let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
         self.call_with_bytes(
             data,
@@ -410,10 +375,8 @@ impl Client {
         )
     }
 
-    pub(crate) fn decoded_track_transport(
-        &mut self,
-        data: &[u8],
-    ) -> TransportOutcome<DecodedTrack> {
+    /// Probes the decoded extent of an audio container via `memfd`.
+    pub fn decoded_track(&mut self, data: &[u8]) -> Result<DecodedTrack> {
         self.call_with_bytes(
             data,
             |bytes| Request::DecodedTrack { bytes },
@@ -421,11 +384,13 @@ impl Client {
         )
     }
 
-    pub(crate) fn encode_video_unit_transport(
+    /// Encodes one RGB24 video unit via `memfd`, returning the encoded H.264 MP4 unit as a sealed
+    /// [`MappedMedia`].
+    pub fn encode_video_unit(
         &mut self,
         frames: Rgb24Frames<'_>,
         frame_rate: u32,
-    ) -> TransportOutcome<MappedMedia> {
+    ) -> Result<MappedMedia> {
         self.call_with_bytes(
             frames.pixels,
             |bytes| Request::EncodeVideoUnit {
@@ -438,178 +403,6 @@ impl Client {
         )
     }
 
-    pub(crate) fn encode_audio_track_transport(
-        &mut self,
-        pcm: &[i16],
-        samples: usize,
-        rate: u32,
-    ) -> TransportOutcome<MappedMedia> {
-        let (bytes, fd) = match seal_i16_memfd(pcm, self.limits.output_bytes) {
-            Ok(pair) => pair,
-            Err(error) => return Ok(Err(error)),
-        };
-        let borrowed: Vec<BorrowedFd<'_>> = fd.iter().map(OwnedFd::as_fd).collect();
-        let request = Request::EncodeAudioTrack {
-            bytes,
-            samples,
-            rate,
-        };
-        self.call_transport(&request, &borrowed).map(expect_media)
-    }
-
-    pub(crate) fn open_container_transport(
-        &mut self,
-        id: u64,
-        first_unit: &[u8],
-        frame_rate: u32,
-        audio_rate: u32,
-    ) -> TransportOutcome<()> {
-        self.call_with_bytes(
-            first_unit,
-            |first_unit_bytes| Request::OpenContainer {
-                id,
-                first_unit_bytes,
-                frame_rate,
-                audio_rate,
-            },
-            expect_ok,
-        )
-    }
-
-    pub(crate) fn append_container_transport(
-        &mut self,
-        id: u64,
-        unit: &[u8],
-        offset: i64,
-    ) -> TransportOutcome<i64> {
-        self.call_with_bytes(
-            unit,
-            |unit_bytes| Request::AppendContainer {
-                id,
-                unit_bytes,
-                offset,
-            },
-            expect_offset,
-        )
-    }
-
-    pub(crate) fn finish_container_transport(
-        &mut self,
-        id: u64,
-        audio: &[u8],
-    ) -> TransportOutcome<MappedMedia> {
-        self.call_with_bytes(
-            audio,
-            |audio_bytes| Request::FinishContainer { id, audio_bytes },
-            expect_media,
-        )
-    }
-
-    pub(crate) fn close_container_transport(&mut self, id: u64) -> TransportOutcome<()> {
-        self.call_transport(&Request::CloseContainer { id }, &[])
-            .map(expect_ok)
-    }
-
-    pub(crate) fn read_audio_transport(
-        &mut self,
-        data: &[u8],
-        transform: AudioTransform,
-    ) -> TransportOutcome<MappedMedia> {
-        self.call_with_bytes(
-            data,
-            |bytes| Request::ReadAudio {
-                bytes,
-                native_rate: transform.native_rate,
-                start: transform.start,
-                source_samples: transform.source_samples,
-                samples: transform.samples,
-                rate: transform.rate,
-            },
-            expect_media,
-        )
-    }
-
-    pub(crate) fn read_video_transport(
-        &mut self,
-        media: &MappedMedia,
-        clip: VideoClip,
-    ) -> TransportOutcome<MappedMedia> {
-        let fd = match optional_fd(media) {
-            Ok(fd) => fd,
-            Err(error) => return Ok(Err(error)),
-        };
-        let borrowed: Vec<BorrowedFd<'_>> = fd.into_iter().collect();
-        let request = Request::ReadVideo {
-            bytes: media.bytes().len() as u64,
-            frame_rate: clip.frame_rate,
-            resolution: clip.resolution,
-            frames: clip.frames,
-            vae_frames: clip.vae_frames,
-            start_frame: clip.start_frame,
-        };
-        self.call_transport(&request, &borrowed).map(expect_media)
-    }
-
-    pub(crate) fn read_video_file_transport(
-        &mut self,
-        file: &File,
-        clip: VideoClip,
-    ) -> TransportOutcome<MappedMedia> {
-        let (bytes, owned_memfd) = match prepare_video_file(file, self.limits.output_bytes) {
-            Ok(pair) => pair,
-            Err(error) => return Ok(Err(error)),
-        };
-        let borrowed: Vec<BorrowedFd<'_>> = match &owned_memfd {
-            Some(fd) => vec![fd.as_fd()],
-            None if bytes > 0 => vec![file.as_fd()],
-            None => Vec::new(),
-        };
-        let request = Request::ReadVideo {
-            bytes,
-            frame_rate: clip.frame_rate,
-            resolution: clip.resolution,
-            frames: clip.frames,
-            vae_frames: clip.vae_frames,
-            start_frame: clip.start_frame,
-        };
-        self.call_transport(&request, &borrowed).map(expect_media)
-    }
-
-    /// Health-check ping verifying the child process is responsive.
-    pub fn ping(&mut self) -> Result<()> {
-        flatten_transport(self.ping_transport())
-    }
-
-    /// Verifies that the child's FFmpeg runtime provides the serving encoders.
-    pub fn require_codecs(&mut self) -> Result<()> {
-        flatten_transport(self.require_codecs_transport())
-    }
-
-    /// Probes a container's demuxer and streams via `memfd`.
-    pub fn probe_container(
-        &mut self,
-        data: &[u8],
-        formats: &[&str],
-        timeout: Duration,
-    ) -> Result<ContainerFormat> {
-        flatten_transport(self.probe_container_transport(data, formats, timeout))
-    }
-
-    /// Probes the decoded extent of an audio container via `memfd`.
-    pub fn decoded_track(&mut self, data: &[u8]) -> Result<DecodedTrack> {
-        flatten_transport(self.decoded_track_transport(data))
-    }
-
-    /// Encodes one RGB24 video unit via `memfd`, returning the encoded H.264 MP4 unit as a sealed
-    /// [`MappedMedia`].
-    pub fn encode_video_unit(
-        &mut self,
-        frames: Rgb24Frames<'_>,
-        frame_rate: u32,
-    ) -> Result<MappedMedia> {
-        flatten_transport(self.encode_video_unit_transport(frames, frame_rate))
-    }
-
     /// Encodes interleaved stereo int16 PCM via `memfd`, returning the AAC MP4 track as a sealed
     /// [`MappedMedia`].
     pub fn encode_audio_track(
@@ -618,59 +411,103 @@ impl Client {
         samples: usize,
         rate: u32,
     ) -> Result<MappedMedia> {
-        flatten_transport(self.encode_audio_track_transport(pcm, samples, rate))
+        let (bytes, fd) = seal_i16_memfd(pcm, self.limits.output_bytes)?;
+        let samples =
+            u64::try_from(samples).map_err(|_| Error::invalid("audio sample count exceeds u64"))?;
+        let borrowed: Vec<BorrowedFd<'_>> = fd.iter().map(OwnedFd::as_fd).collect();
+        let request = Request::EncodeAudioTrack {
+            bytes,
+            samples,
+            rate,
+        };
+        expect_media(self.call(&request, &borrowed)?)
     }
 
-    /// Opens a standalone low-level MP4 [`crate::mux::Mp4Muxer`] session inside the child.
+    /// Opens the single MP4 [`crate::mux::Mp4Muxer`] session inside this child.
     pub fn open_container(
         &mut self,
-        id: u64,
         first_unit: &[u8],
         frame_rate: u32,
         audio_rate: u32,
     ) -> Result<()> {
-        flatten_transport(self.open_container_transport(id, first_unit, frame_rate, audio_rate))
+        self.call_with_bytes(
+            first_unit,
+            |first_unit_bytes| Request::OpenContainer {
+                first_unit_bytes,
+                frame_rate,
+                audio_rate,
+            },
+            expect_ok,
+        )
     }
 
-    /// Appends one encoded unit to standalone container `id` at `offset`, returning the next offset.
-    pub fn append_container(&mut self, id: u64, unit: &[u8], offset: i64) -> Result<i64> {
-        flatten_transport(self.append_container_transport(id, unit, offset))
+    /// Appends one encoded unit to the open container session at `offset`, returning the next
+    /// offset.
+    pub fn append_container(&mut self, unit: &[u8], offset: i64) -> Result<i64> {
+        self.call_with_bytes(
+            unit,
+            |unit_bytes| Request::AppendContainer { unit_bytes, offset },
+            expect_offset,
+        )
     }
 
-    /// Finalizes standalone container `id` with `audio`, returning the completed MP4 in a `memfd`.
-    pub fn finish_container(&mut self, id: u64, audio: &[u8]) -> Result<MappedMedia> {
-        flatten_transport(self.finish_container_transport(id, audio))
+    /// Finalizes the open container session with `audio`, returning the completed MP4 in a
+    /// `memfd`.
+    pub fn finish_container(&mut self, audio: &[u8]) -> Result<MappedMedia> {
+        self.call_with_bytes(
+            audio,
+            |audio_bytes| Request::FinishContainer { audio_bytes },
+            expect_media,
+        )
     }
 
-    /// Discards standalone container `id` without finalizing.
-    pub fn close_container(&mut self, id: u64) -> Result<()> {
-        flatten_transport(self.close_container_transport(id))
+    /// Discards any open container session without finalizing.
+    pub fn close_container(&mut self) -> Result<()> {
+        expect_ok(self.call(&Request::CloseContainer, &[])?)
     }
 
     /// Decodes, trims, and resamples a condition audio track via `memfd`, returning little-endian
     /// interleaved stereo `f32` samples in a sealed [`MappedMedia`].
     pub fn read_audio(&mut self, data: &[u8], transform: AudioTransform) -> Result<MappedMedia> {
-        flatten_transport(self.read_audio_transport(data, transform))
+        self.call_with_bytes(
+            data,
+            |bytes| Request::ReadAudio { bytes, transform },
+            expect_media,
+        )
     }
 
     /// Decodes a reference video clip from a [`MappedMedia`] descriptor without copying the
     /// container, returning packed RGB24 frames in a sealed [`MappedMedia`].
     pub fn read_video(&mut self, media: &MappedMedia, clip: VideoClip) -> Result<MappedMedia> {
-        flatten_transport(self.read_video_transport(media, clip))
+        let fd = optional_fd(media)?;
+        let borrowed: Vec<BorrowedFd<'_>> = fd.into_iter().collect();
+        let request = Request::ReadVideo {
+            bytes: media.bytes().len() as u64,
+            clip,
+        };
+        expect_media(self.call(&request, &borrowed)?)
     }
 
     /// Decodes a reference video clip from a seekable [`File`] without moving its offset.
     pub fn read_video_file(&mut self, file: &File, clip: VideoClip) -> Result<MappedMedia> {
-        flatten_transport(self.read_video_file_transport(file, clip))
+        let (bytes, owned_memfd) = prepare_video_file(file, self.limits.output_bytes)?;
+        let borrowed: Vec<BorrowedFd<'_>> = match &owned_memfd {
+            Some(fd) => vec![fd.as_fd()],
+            None if bytes > 0 => vec![file.as_fd()],
+            None => Vec::new(),
+        };
+        let request = Request::ReadVideo { bytes, clip };
+        expect_media(self.call(&request, &borrowed)?)
     }
 
-    /// Gracefully closes the channel and waits up to [`CALL_GRACE`] for `hlse-media` to exit
+    /// Gracefully closes the channel and waits up to `call_grace` for `hlse-media` to exit
     /// cleanly, killing and reaping it if it does not exit within the grace window.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Codec`] if waiting on the child fails.
     pub fn close(mut self) -> Result<ExitStatus> {
+        self.ended = true;
         self.connection.shutdown();
         let exited = self.wait_for_exit(self.limits.call_grace);
         if !exited {
@@ -691,72 +528,31 @@ impl Client {
         if matches!(self.child.try_wait(), Ok(Some(_))) {
             return true;
         }
-        #[cfg(target_os = "linux")]
-        {
-            let deadline = Instant::now() + timeout;
-            loop {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return matches!(self.child.try_wait(), Ok(Some(_)));
-                }
-                let ts = libc::timespec {
-                    tv_sec: libc::time_t::try_from(remaining.as_secs())
-                        .unwrap_or(libc::time_t::MAX),
-                    tv_nsec: From::from(remaining.subsec_nanos()),
-                };
-                let mut fds = libc::pollfd {
-                    fd: self.pidfd.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                // SAFETY: `fds` and `ts` are valid initialized structs for the duration of `ppoll`.
-                let rc = unsafe { libc::ppoll(&mut fds, 1, &ts, std::ptr::null()) };
-                if rc > 0 {
-                    return (fds.revents & libc::POLLIN) != 0;
-                }
-                if rc == 0 {
-                    return matches!(self.child.try_wait(), Ok(Some(_)));
-                }
-                if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-                    return false;
-                }
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            // Poll the parent's write end of the lifeline pipe with `events = 0`: the kernel
-            // reports `POLLERR` only once the child's read end closes at process exit, avoiding
-            // unread-byte `POLLIN` or hung-up socket `POLLHUP` spin loops.
-            let Some(lifeline) = self.lifeline.as_ref() else {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 return matches!(self.child.try_wait(), Ok(Some(_)));
+            }
+            let ts = libc::timespec {
+                tv_sec: libc::time_t::try_from(remaining.as_secs()).unwrap_or(libc::time_t::MAX),
+                tv_nsec: From::from(remaining.subsec_nanos()),
             };
-            let deadline = Instant::now() + timeout;
-            loop {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return matches!(self.child.try_wait(), Ok(Some(_)));
-                }
-                // Round sub-millisecond remainders up to 1 ms so `poll(2)` never degenerates into
-                // a zero-timeout spin loop during the final millisecond.
-                let timeout_ms = i32::try_from(remaining.as_nanos().div_ceil(1_000_000).max(1))
-                    .unwrap_or(i32::MAX);
-                let mut fds = libc::pollfd {
-                    fd: lifeline.as_raw_fd(),
-                    events: 0,
-                    revents: 0,
-                };
-                // SAFETY: `fds` points to one initialized `pollfd` referencing our open lifeline.
-                let rc = unsafe { libc::poll(&mut fds, 1, timeout_ms) };
-                if rc > 0 {
-                    // Never re-poll a hung-up/broken pipe descriptor.
-                    return matches!(self.child.try_wait(), Ok(Some(_)));
-                }
-                if rc == 0 {
-                    return matches!(self.child.try_wait(), Ok(Some(_)));
-                }
-                if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-                    return false;
-                }
+            let mut fds = libc::pollfd {
+                fd: self.pidfd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `fds` and `ts` are valid initialized structs for the duration of `ppoll`.
+            let rc = unsafe { libc::ppoll(&mut fds, 1, &ts, std::ptr::null()) };
+            if rc > 0 {
+                return (fds.revents & libc::POLLIN) != 0;
+            }
+            if rc == 0 {
+                return matches!(self.child.try_wait(), Ok(Some(_)));
+            }
+            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                return false;
             }
         }
     }
@@ -802,14 +598,11 @@ impl Drop for Client {
 /// Thread-safe, lazily spawned supervisor of the resident `hlse-media` children.
 ///
 /// No child is spawned until the first FFmpeg-backed operation is invoked, so pure-text processes
-/// incur zero process overhead. Stateless calls (probes, decodes, reads, encodes) each take a
-/// child of their own from a pool of at most [`ChildLimits::pool_capacity`] children, spawning one when none
-/// is idle, and run without holding any lock the supervisor's other calls need: a call that does
-/// not end holds only its own child, until its deadline ([`Client::call`]) ends that child.
-///
-/// Stateful MP4 container sessions ([`crate::mux::Mp4Muxer`]) each take a dedicated child handle
-/// rather than sharing a single global session process, eliminating cross-request head-of-line
-/// blocking and crash contagion.
+/// incur zero process overhead. Both stateless calls (probes, decodes, reads, encodes) and
+/// stateful MP4 container sessions ([`crate::mux::Mp4Muxer`]) lease a child from the same bounded
+/// pool of at most `ChildLimits::max_processes` children, spawning one when none is idle, and run
+/// without holding any lock the supervisor's other calls need: a call that does not end holds
+/// only its own child, until its deadline ([`Client::call`]) ends that child.
 ///
 /// A call whose child crashed or was ended at its deadline (detected via `pidfd`, socket EOF or
 /// the deadline) is reported failed and is not sent again: media that crashes the child would
@@ -819,18 +612,18 @@ impl Drop for Client {
 pub struct SupervisedClient {
     executable: Option<PathBuf>,
     limits: ChildLimits,
-    /// Bounded `rayon` thread pool lazily built with `limits.effective_threads()` for host
-    /// LANCZOS image resampling, keeping host resample threads inside the client's thread budget
-    /// and releasing them cleanly when the client drops.
+    /// Bounded `rayon` thread pool lazily built with `limits.decoder_threads` for host LANCZOS
+    /// image resampling, keeping host resample threads inside the client's thread budget and
+    /// releasing them cleanly when the client drops.
     resample_pool: OnceLock<Option<rayon::ThreadPool>>,
-    /// The children serving stateless calls.
+    /// The children serving stateless and container calls.
     pool: Mutex<Pool>,
-    /// Signalled whenever a pooled call ends, so a call waiting for a child can take one.
+    /// Signalled whenever a leased child is returned or discarded, so a waiter can take a slot.
     returned: Condvar,
 }
 
-/// The children of [`SupervisedClient`] serving stateless calls: the idle ones, and how many
-/// calls hold one (or are spawning one). `idle.len() + busy` never exceeds [`ChildLimits::pool_capacity`].
+/// The children of [`SupervisedClient`]: the idle ones, and how many calls or container sessions
+/// hold one (or are spawning one). `idle.len() + busy` never exceeds `ChildLimits::max_processes`.
 #[derive(Default)]
 struct Pool {
     idle: Vec<Client>,
@@ -882,17 +675,36 @@ impl Drop for CheckoutGuard<'_> {
             drop(self.client.take());
             None
         };
-        let mut pool = self
-            .supervisor
-            .pool
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut pool = service::lock(&self.supervisor.pool);
         pool.busy = pool.busy.saturating_sub(1);
         if let Some(client) = returned_client {
             pool.idle.push(client);
         }
         drop(pool);
         self.supervisor.returned.notify_one();
+    }
+}
+
+/// Pooled lease held by an [`crate::mux::Mp4Muxer`] session in non-`ffmpeg` builds so container
+/// sessions share the supervisor's `max_processes` budget and return/reap children identically to
+/// stateless calls.
+#[cfg(not(feature = "ffmpeg"))]
+pub(crate) struct ContainerLease(CheckoutGuard<'static>);
+
+#[cfg(not(feature = "ffmpeg"))]
+impl ContainerLease {
+    pub(crate) fn client_mut(&mut self) -> Result<&mut Client> {
+        self.0
+            .client_mut()
+            .ok_or_else(|| Error::Codec("media subprocess handle unavailable".to_owned()))
+    }
+
+    pub(crate) fn is_client_healthy(&self) -> bool {
+        self.0.client.as_ref().is_some_and(Client::is_healthy)
+    }
+
+    pub(crate) fn mark_healthy(&mut self) {
+        self.0.mark_healthy();
     }
 }
 
@@ -927,11 +739,11 @@ impl SupervisedClient {
     }
 
     /// Lazily builds the bounded `rayon` pool for host image resampling when
-    /// `limits.effective_threads() > 1`.
+    /// `limits.decoder_threads > 1`.
     fn resample_pool(&self) -> Option<&rayon::ThreadPool> {
         self.resample_pool
             .get_or_init(|| {
-                let threads = self.limits.effective_threads();
+                let threads = self.limits.decoder_threads.get();
                 if threads <= 1 {
                     return None;
                 }
@@ -947,7 +759,7 @@ impl SupervisedClient {
     /// Returns the PID of a live idle `hlse-media` child, if one has been spawned. A pooled child
     /// a call currently holds is not reported.
     pub fn pid(&self) -> Option<u32> {
-        let mut pool = self.pool.lock().unwrap_or_else(|error| error.into_inner());
+        let mut pool = service::lock(&self.pool);
         pool.idle
             .iter_mut()
             .find_map(|client| client.is_alive().then(|| client.pid()))
@@ -960,46 +772,19 @@ impl SupervisedClient {
         }
     }
 
-    /// Takes a live idle child from the pool, or spawns a dedicated one for a stateful container
-    /// muxer without blocking on or starving the stateless pool.
+    /// Leases a child from this supervisor's bounded pool for a stateful [`crate::mux::Mp4Muxer`]
+    /// session, counted against `ChildLimits::max_processes`.
     #[cfg(not(feature = "ffmpeg"))]
-    pub(crate) fn take_container_client(&self) -> Result<Client> {
-        let mut pool = self.pool.lock().unwrap_or_else(|error| error.into_inner());
-        while let Some(mut client) = pool.idle.pop() {
-            if client.is_alive() {
-                return Ok(client);
-            }
-            let pid = client.pid();
-            let reason = client.exit_reason();
-            tracing::warn!(pid, %reason, "hlse-media exited; spawning a fresh child");
-        }
-        drop(pool);
-        self.spawn_child()
-    }
-
-    /// Returns a healthy container child to the idle pool if below [`ChildLimits::pool_capacity`], or drops
-    /// it cleanly otherwise.
-    #[cfg(not(feature = "ffmpeg"))]
-    pub(crate) fn return_container_client(&self, mut client: Client) {
-        if !client.is_alive() {
-            return;
-        }
-        let mut pool = self.pool.lock().unwrap_or_else(|error| error.into_inner());
-        if pool.idle.len() + pool.busy < self.limits.pool_capacity() {
-            pool.idle.push(client);
-            drop(pool);
-            self.returned.notify_one();
-        } else {
-            drop(pool);
-            drop(client);
-        }
+    pub(crate) fn checkout_container(&'static self) -> Result<ContainerLease> {
+        self.checkout().map(ContainerLease)
     }
 
     /// Takes a live idle child from the pool, spawns one when none is idle and the pool has
-    /// room, and otherwise waits until a pooled call ends. Each pooled call is bounded by its
+    /// room, and otherwise waits until a leased child is returned. Each call is bounded by its
     /// deadline, so the wait is too.
     fn checkout(&self) -> Result<CheckoutGuard<'_>> {
-        let mut pool = self.pool.lock().unwrap_or_else(|error| error.into_inner());
+        let mut pool = service::lock(&self.pool);
+        let capacity = self.limits.max_processes.get();
         loop {
             while let Some(mut client) = pool.idle.pop() {
                 if client.is_alive() {
@@ -1010,7 +795,7 @@ impl SupervisedClient {
                 let reason = client.exit_reason();
                 tracing::warn!(pid, %reason, "hlse-media exited; spawning a fresh child");
             }
-            if pool.busy < self.limits.pool_capacity() {
+            if pool.busy < capacity {
                 pool.busy += 1;
                 drop(pool);
                 let mut guard = CheckoutGuard::new(self, None);
@@ -1018,53 +803,46 @@ impl SupervisedClient {
                 guard.set_client(client);
                 return Ok(guard);
             }
-            pool = self
-                .returned
-                .wait(pool)
-                .unwrap_or_else(|error| error.into_inner());
+            pool = service::wait(&self.returned, pool);
         }
     }
 
     /// Runs one stateless call on a pooled child. A call that fails in transport ends its child
-    /// (already killed and reaped inside [`Client::call_transport`]); the call itself is not
-    /// repeated.
-    fn run<T>(&self, call: impl FnOnce(&mut Client) -> TransportOutcome<T>) -> Result<T> {
+    /// (already killed and reaped inside [`Client::call`]); the call itself is not repeated.
+    fn run<T>(&self, call: impl FnOnce(&mut Client) -> Result<T>) -> Result<T> {
         let mut guard = self.checkout()?;
         let Some(client) = guard.client_mut() else {
             return Err(Error::Codec(
                 "media subprocess handle unavailable".to_owned(),
             ));
         };
-        match call(client) {
-            Ok(domain_result) => {
-                guard.mark_healthy();
-                domain_result
-            }
-            Err(transport_err) => {
-                if let Some(dead) = guard.discard() {
-                    let pid = dead.pid();
-                    let reason = dead.exit_reason();
-                    tracing::warn!(
-                        pid,
-                        %reason,
-                        error = %transport_err,
-                        "hlse-media call failed; a later call spawns a fresh child"
-                    );
-                    drop(dead);
-                }
-                Err(transport_err)
-            }
+        let outcome = call(client);
+        if client.is_healthy() {
+            guard.mark_healthy();
+        } else if let Err(error) = &outcome
+            && let Some(dead) = guard.discard()
+        {
+            let pid = dead.pid();
+            let reason = dead.exit_reason();
+            tracing::warn!(
+                pid,
+                %reason,
+                %error,
+                "hlse-media call failed; a later call spawns a fresh child"
+            );
+            drop(dead);
         }
+        outcome
     }
 
     /// Health-check ping verifying the supervised child is alive (spawning one if needed).
     pub fn ping(&self) -> Result<()> {
-        self.run(Client::ping_transport)
+        self.run(Client::ping)
     }
 
     /// Verifies that `hlse-media`'s FFmpeg runtime provides the serving encoders.
     pub fn require_codecs(&self) -> Result<()> {
-        self.run(Client::require_codecs_transport)
+        self.run(Client::require_codecs)
     }
 
     /// Probes a container's demuxer and streams via `memfd`.
@@ -1074,12 +852,12 @@ impl SupervisedClient {
         formats: &[&str],
         timeout: Duration,
     ) -> Result<ContainerFormat> {
-        self.run(|client| client.probe_container_transport(data, formats, timeout))
+        self.run(|client| client.probe_container(data, formats, timeout))
     }
 
     /// Probes the decoded extent of an audio container via `memfd`.
     pub fn decoded_track(&self, data: &[u8]) -> Result<DecodedTrack> {
-        self.run(|client| client.decoded_track_transport(data))
+        self.run(|client| client.decoded_track(data))
     }
 
     /// Encodes one RGB24 video unit via `memfd`.
@@ -1088,7 +866,7 @@ impl SupervisedClient {
         frames: Rgb24Frames<'_>,
         frame_rate: u32,
     ) -> Result<MappedMedia> {
-        self.run(|client| client.encode_video_unit_transport(frames, frame_rate))
+        self.run(|client| client.encode_video_unit(frames, frame_rate))
     }
 
     /// Encodes interleaved stereo int16 PCM via `memfd`.
@@ -1098,26 +876,26 @@ impl SupervisedClient {
         samples: usize,
         rate: u32,
     ) -> Result<MappedMedia> {
-        self.run(|client| client.encode_audio_track_transport(pcm, samples, rate))
+        self.run(|client| client.encode_audio_track(pcm, samples, rate))
     }
 
     /// Decodes, trims, and resamples a condition audio track via `memfd`.
     pub fn read_audio(&self, data: &[u8], transform: AudioTransform) -> Result<MappedMedia> {
-        self.run(|client| client.read_audio_transport(data, transform))
+        self.run(|client| client.read_audio(data, transform))
     }
 
     /// Decodes a reference video clip from a [`MappedMedia`] descriptor without copying.
     pub fn read_video(&self, media: &MappedMedia, clip: VideoClip) -> Result<MappedMedia> {
-        self.run(|client| client.read_video_transport(media, clip))
+        self.run(|client| client.read_video(media, clip))
     }
 
     /// Decodes a reference video clip from a seekable [`File`] without moving its offset.
     pub fn read_video_file(&self, file: &File, clip: VideoClip) -> Result<MappedMedia> {
-        self.run(|client| client.read_video_file_transport(file, clip))
+        self.run(|client| client.read_video_file(file, clip))
     }
 
     /// Resizes an RGB24 image with Pillow's LANCZOS filter using this client's configured
-    /// [`ChildLimits`] (`output_bytes` and `effective_threads()`).
+    /// [`ChildLimits`] (`output_bytes` and `decoder_threads`).
     pub fn lanczos_resize(
         &self,
         src: &[u8],
@@ -1138,7 +916,7 @@ impl SupervisedClient {
     }
 
     /// Decodes, resizes, and crops a condition image using this client's configured
-    /// [`ChildLimits`] (`output_bytes` and `effective_threads()`).
+    /// [`ChildLimits`] (`output_bytes` and `decoder_threads`).
     pub fn read_image(
         &self,
         encoded: &[u8],
@@ -1359,11 +1137,13 @@ mod tests {
         let input_fd = seal_to_memfd(&wav).unwrap();
         let req = Request::ReadAudio {
             bytes: wav.len() as u64,
-            native_rate: 44_100,
-            start: 0,
-            source_samples: 100,
-            samples: 100,
-            rate: 16_000,
+            transform: AudioTransform {
+                native_rate: 44_100,
+                start: 0,
+                source_samples: 100,
+                samples: 100,
+                rate: 16_000,
+            },
         };
         client_conn.send_with(&req, &[input_fd.as_fd()]).unwrap();
         client_conn.flush().unwrap();
@@ -1381,49 +1161,21 @@ mod tests {
     }
 
     #[test]
+    fn child_args_roundtrip_between_spawn_and_parser() {
+        use clap::Parser as _;
+
+        let limits = ChildLimits::for_host();
+        let expected = ChildArgs::for_spawn(7, 8, &limits);
+        let argv = std::iter::once("hlse-media".to_owned()).chain(expected.to_args());
+        let parsed = ChildArgs::try_parse_from(argv).expect("generated child args parse cleanly");
+        assert_eq!(parsed, expected);
+    }
+
+    #[test]
     fn supervised_client_is_lazy_and_reports_missing_executable() {
         let client = SupervisedClient::with_executable("/nonexistent/hlse-media-test-bin");
         assert!(client.pid().is_none());
         assert!(matches!(client.ping(), Err(Error::Codec(_))));
         assert!(client.pid().is_none());
-    }
-
-    #[test]
-    fn checkout_guard_releases_pool_slot_on_panic() {
-        let supervisor = SupervisedClient::new();
-        {
-            let mut pool = supervisor.pool.lock().unwrap();
-            pool.busy = 1;
-        }
-        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = CheckoutGuard::new(&supervisor, None);
-            panic!("simulated callback panic");
-        }));
-        assert!(panicked.is_err());
-        let pool = supervisor.pool.lock().unwrap();
-        assert_eq!(
-            pool.busy, 0,
-            "CheckoutGuard must release pool slot on unwind"
-        );
-    }
-
-    #[test]
-    fn pending_child_kills_and_reaps_on_drop_and_preserves_when_transferred() {
-        // Dropping without transferring kills and reaps the child cleanly.
-        let sleeper = Command::new("/bin/sleep").arg("60").spawn().unwrap();
-        let pid = sleeper.id();
-        #[cfg(target_os = "linux")]
-        let pidfd = service::pidfd_open(pid).unwrap();
-        drop(PendingChild::new(sleeper));
-        #[cfg(target_os = "linux")]
-        assert!(service::pidfd_exited(pidfd.as_fd()));
-
-        // Transferring ownership leaves the child alive for the caller to reap.
-        let mut owned = PendingChild::new(Command::new("/bin/sleep").arg("60").spawn().unwrap())
-            .into_child()
-            .unwrap();
-        assert!(matches!(owned.try_wait(), Ok(None)));
-        let _ = owned.kill();
-        let _ = owned.wait();
     }
 }

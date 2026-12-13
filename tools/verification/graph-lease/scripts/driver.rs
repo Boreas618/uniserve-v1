@@ -2,13 +2,13 @@
 //!
 //! Replays simulated TLC behaviours of `MC_GraphLease`, `MC_Lifecycle`, `MC_Capture`, and `MC_Gate`
 //! against the real Verus-verified Rust production types (`GraphLifecycle`, `CaptureCoordinator`,
-//! `BipartiteGate`, `ThreadLockState`) and checks full post-state agreement at every step.
+//! `GroupMutex`, `ThreadLockState`) and checks full post-state agreement at every step.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use hlse_core::graph_lease::{
-    BipartiteGate, BucketId, BucketRole, CaptureCoordinator, CaptureInput, CaptureOutput,
-    ColdFinishKind, ColdState, GateError, GateInput, GateOutput, GenId, GraphId, GraphLifecycle,
+    GroupMutex, BucketId, BucketRole, CaptureCoordinator, CaptureInput, CaptureOutput,
+    ColdFinishKind, ColdState, GateError, GateInput, GateOutput, Generation, GraphId, GraphLifecycle,
     GraphState, GroupMode, InstallOutcome, LifecycleInput, LifecycleOutput, LockRank, Phase,
     RangeId, RunnerId, StreamItemKind, ThreadLockInput, ThreadLockOutput, ThreadLockState,
 };
@@ -25,19 +25,19 @@ fn cc_step(cc: &mut CaptureCoordinator, input: CaptureInput) -> CaptureOutput {
     cc.next().expect("CaptureCoordinator::take emits one output")
 }
 
-fn gate_ok(gate: &mut BipartiteGate, input: GateInput) -> bool {
+fn gate_ok(gate: &mut GroupMutex, input: GateInput) -> bool {
     gate.take(input);
     match gate.next() {
         Some(GateOutput::Ok(ok)) => ok,
-        other => panic!("unexpected BipartiteGate output {other:?}"),
+        other => panic!("unexpected GroupMutex output {other:?}"),
     }
 }
 
-fn gate_notify(gate: &mut BipartiteGate, input: GateInput) -> bool {
+fn gate_notify(gate: &mut GroupMutex, input: GateInput) -> bool {
     gate.take(input);
     match gate.next() {
         Some(GateOutput::Notify(notify)) => notify,
-        other => panic!("unexpected BipartiteGate output {other:?}"),
+        other => panic!("unexpected GroupMutex output {other:?}"),
     }
 }
 
@@ -72,15 +72,15 @@ struct Ids {
     runners: BTreeMap<String, RunnerId>,
     worker_buckets: BTreeMap<String, BucketId>,
     threads: BTreeMap<String, usize>,
-    capture_gens: Vec<GenId>,
+    capture_gens: Vec<Generation>,
 }
 
-/// Replay harness over the exact production `BipartiteGate` + `ThreadLockState` primitives
+/// Replay harness over the exact production `GroupMutex` + `ThreadLockState` primitives
 /// mirroring `backends/platform/src/driver_gate.rs` (two independent gates, per-thread lock
 /// states, explicit wait tracking, exclusive DeviceWindow / GraphDriver holders, and GroupHold).
 struct GateHarness {
-    tier1: BipartiteGate,
-    tier2: BipartiteGate,
+    tier1: GroupMutex,
+    tier2: GroupMutex,
     dev_win_holder: Option<usize>,
     graph_drv_holder: Option<usize>,
     grp_graph_held: bool,
@@ -101,8 +101,8 @@ impl GateHarness {
             waiting.insert(t, "none");
         }
         Self {
-            tier1: BipartiteGate::new(),
-            tier2: BipartiteGate::new(),
+            tier1: GroupMutex::new(),
+            tier2: GroupMutex::new(),
             dev_win_holder: None,
             graph_drv_holder: None,
             grp_graph_held: false,
@@ -250,7 +250,7 @@ fn assert_lifecycle_matches(st: &State, tla: &JsonValue, ids: &Ids, ctx: &str) {
         assert_eq!(got_role, tla.get("role").tla_fn_get(b_str).as_str(), "{ctx}: role[{b_str}]");
     }
 
-    let exp_active: BTreeSet<(BucketId, GenId)> = tla
+    let exp_active: BTreeSet<(BucketId, Generation)> = tla
         .get("active")
         .as_tla_set()
         .iter()
@@ -259,7 +259,7 @@ fn assert_lifecycle_matches(st: &State, tla: &JsonValue, ids: &Ids, ctx: &str) {
             (ids.buckets[arr[0].as_str()], arr[1].as_u64())
         })
         .collect();
-    let got_active: BTreeSet<(BucketId, GenId)> = lc.active().keys().iter().copied().collect();
+    let got_active: BTreeSet<(BucketId, Generation)> = lc.active().keys().iter().copied().collect();
     assert_eq!(got_active, exp_active, "{ctx}: active");
 }
 
@@ -267,14 +267,14 @@ fn assert_capture_matches(st: &State, tla: &JsonValue, ids: &Ids, ctx: &str) {
     let cc = &st.cc;
     assert_eq!(cc.active_work().unwrap_or(0), tla.get("activeWork").as_u64(), "{ctx}: activeWork");
     assert_eq!(cc.active_cold().unwrap_or(0), tla.get("activeCold").as_u64(), "{ctx}: activeCold");
-    let got_q: BTreeSet<GenId> = cc.queued_work().iter().copied().collect();
+    let got_q: BTreeSet<Generation> = cc.queued_work().iter().copied().collect();
     assert_eq!(got_q, as_u64_set(tla.get("queuedWork")), "{ctx}: queuedWork");
     for (r_str, &r_id) in &ids.runners {
         let exp = tla.get("defaultInst").tla_fn_get(r_str).as_u64();
         let got = *cc.default_instances().get(&r_id).unwrap_or_else(|| panic!("{ctx}: missing defaultInst[{r_str}]"));
         assert_eq!(got, exp, "{ctx}: defaultInst[{r_str}]");
     }
-    let exp_stash: BTreeSet<(GenId, (RunnerId, BucketId))> = tla
+    let exp_stash: BTreeSet<(Generation, (RunnerId, BucketId))> = tla
         .get("stash")
         .as_tla_set()
         .iter()
@@ -284,10 +284,10 @@ fn assert_capture_matches(st: &State, tla: &JsonValue, ids: &Ids, ctx: &str) {
             (arr[0].as_u64(), (ids.runners[key[0].as_str()], ids.worker_buckets[key[1].as_str()]))
         })
         .collect();
-    let got_stash: BTreeSet<(GenId, (RunnerId, BucketId))> = cc.stash().keys().iter().copied().collect();
+    let got_stash: BTreeSet<(Generation, (RunnerId, BucketId))> = cc.stash().keys().iter().copied().collect();
     assert_eq!(got_stash, exp_stash, "{ctx}: stash");
 
-    let mut exp_cold: BTreeMap<(GenId, (RunnerId, BucketId)), &str> = BTreeMap::new();
+    let mut exp_cold: BTreeMap<(Generation, (RunnerId, BucketId)), &str> = BTreeMap::new();
     for entry in tla.get("coldState").get("$fn").as_arr() {
         let pair = entry.as_arr();
         let tup = pair[0].as_arr();
@@ -318,9 +318,9 @@ fn assert_capture_matches(st: &State, tla: &JsonValue, ids: &Ids, ctx: &str) {
         let exp_cold_blocked = g < exp_committed || exp_ret.contains(&g);
         assert_eq!(cc.is_cold_blocked(g), exp_cold_blocked, "{ctx}: coldBlocked[{g}]");
     }
-    let got_pd: BTreeSet<GenId> = cc.pending_drains().iter().copied().collect();
+    let got_pd: BTreeSet<Generation> = cc.pending_drains().iter().copied().collect();
     assert_eq!(got_pd, as_u64_set(tla.get("pendingDrains")), "{ctx}: pendingDrains");
-    let exp_ren: BTreeSet<(RunnerId, GenId)> = tla
+    let exp_ren: BTreeSet<(RunnerId, Generation)> = tla
         .get("renewPending")
         .as_tla_set()
         .iter()
@@ -329,7 +329,7 @@ fn assert_capture_matches(st: &State, tla: &JsonValue, ids: &Ids, ctx: &str) {
             (ids.runners[arr[0].as_str()], arr[1].as_u64())
         })
         .collect();
-    let got_ren: BTreeSet<(RunnerId, GenId)> = cc.renew_pending().iter().copied().collect();
+    let got_ren: BTreeSet<(RunnerId, Generation)> = cc.renew_pending().iter().copied().collect();
     assert_eq!(got_ren, exp_ren, "{ctx}: renewPending");
 }
 
@@ -832,7 +832,7 @@ impl TraceReplay for GraphLeaseReplay {
                 );
             }
 
-            // Part 4: Production BipartiteGate + ThreadLockState + GroupHold actions
+            // Part 4: Production GroupMutex + ThreadLockState + GroupHold actions
             "GateBeginWaitDevWin" => {
                 let t = ids.threads[args[0].as_str()];
                 assert!(st.gate.thread(t).can_wait_for(LockRank::DeviceWindow), "{ctx}: can_wait_for(DeviceWindow)");
@@ -1086,7 +1086,7 @@ fn main() {
     let config = root.get("config").as_str().to_owned();
     let constants = root.get("constants");
 
-    let mut capture_gens: Vec<GenId> = constants
+    let mut capture_gens: Vec<Generation> = constants
         .get("MCCaptureGens")
         .as_tla_set()
         .iter()

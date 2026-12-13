@@ -343,7 +343,7 @@ fn device_accounting_pairs_window_owner_across_slot_registration() {
         .claim(Claimant::Head, 2, vec![scope.clone()], Vec::new())
         .unwrap();
 
-    let connect_slot = |epoch: u64, claim: Claim, active: bool| -> Arc<ServingAccounting> {
+    let connect_slot = |epoch: u64, claim: Claim| -> Arc<ServingAccounting> {
         let role = Role::Worker {
             scope: scope.clone(),
             generation: epoch,
@@ -373,15 +373,14 @@ fn device_accounting_pairs_window_owner_across_slot_registration() {
             gpu,
             total,
             client: dedicated,
-            active: AtomicBool::new(active),
             ledger: Mutex::new(DeltaLedger::default()),
             raising: Mutex::new(()),
             scope: None,
         })
     };
 
-    let slot1 = connect_slot(1, claim1, true);
-    let slot2 = connect_slot(2, claim2, false);
+    let slot1 = connect_slot(1, claim1);
+    let slot2 = connect_slot(2, claim2);
     let hub = DeviceAccounting {
         device,
         slots: Mutex::new(vec![(1, 1, Arc::clone(&slot1))]),
@@ -395,12 +394,6 @@ fn device_accounting_pairs_window_owner_across_slot_registration() {
     // Epoch 1 opens the exclusive GPU window on the real Storage Server.
     hub.begin_window(device).unwrap();
     // A newer co-resident slot registers and supersedes epoch 1 before `end_window` runs.
-    slot1
-        .active
-        .store(false, std::sync::atomic::Ordering::Release);
-    slot2
-        .active
-        .store(true, std::sync::atomic::Ordering::Release);
     hub.slots.lock().unwrap().push((2, 2, Arc::clone(&slot2)));
     // `end_window` must close epoch 1's window (not epoch 2's) and zero superseded epoch 1.
     hub.end_window(device, StorageTag::Process, 4 << 30)
@@ -465,415 +458,18 @@ fn slot_retirement_clears_window_connection_and_keeps_process_off_survivor_main(
     use storage::Claimant;
     use testkit::serving::{DEPLOYMENT, StorageServer};
 
-    let server = StorageServer::start();
-    let gpu = [0x99_u8; 16];
-    let total = 32_u64 << 30;
-    let limit = 24_u64 << 30;
-    let scope = Scope {
-        deployment: DEPLOYMENT.into(),
-        group: "model".into(),
-        rank: 0,
-    };
-    // Use a high fake device ordinal isolated from any real CUDA device.
-    let device = DeviceId(917);
-
-    let mut head = Client::connect(
-        &server.socket,
-        Role::Head {
-            deployment: DEPLOYMENT.into(),
-            epoch: 1,
-            generation: 1,
-            claim: None,
-        },
-    )
-    .unwrap();
-    let claim1 = head
-        .claim(Claimant::Head, 1, vec![scope.clone()], Vec::new())
-        .unwrap();
-    let claim2 = head
-        .claim(Claimant::Head, 2, vec![scope.clone()], Vec::new())
-        .unwrap();
-
-    let connect_slot = |epoch: u64, claim: Claim| -> Arc<ServingAccounting> {
-        let role = Role::Worker {
-            scope: scope.clone(),
-            generation: epoch,
-            claim,
-            epoch,
-        };
-        let mut main = Client::connect(&server.socket, role.clone()).unwrap();
-        main.reserve(gpu, total, Some(limit), Vec::new()).unwrap();
-        let dedicated =
-            FullDuplex::from_client(Client::connect(&server.socket, role).unwrap(), false).unwrap();
-        let storage_client = Arc::new(
-            StorageClient::over(
-                main,
-                DEPLOYMENT.into(),
-                Some(scope.clone()),
-                epoch,
-                None,
-                false,
-                StorageContext::default(),
-            )
-            .unwrap(),
-        );
-        lock(&storage_client.inner.local).gpus.insert(device.0, gpu);
-        Arc::new(ServingAccounting {
-            this: storage_client,
-            tag: StorageTag::Private,
-            gpu,
-            total,
-            client: dedicated,
-            active: AtomicBool::new(true),
-            ledger: Mutex::new(DeltaLedger::default()),
-            raising: Mutex::new(()),
-            scope: None,
-        })
-    };
-
-    let slot1 = connect_slot(1, claim1);
-    let slot2 = connect_slot(2, claim2);
-
-    // Register a DeviceAccounting with both co-resident slots (epoch 1 retiring, epoch 2
-    // surviving) on `device`.
-    let hub = Arc::new(DeviceAccounting {
-        device,
-        slots: Mutex::new(vec![(1, 1, Arc::clone(&slot1)), (2, 2, Arc::clone(&slot2))]),
-        window_holder: Mutex::new(None),
-        platform_guard: Mutex::new(None),
-        ledger: Mutex::new(DeltaLedger::default()),
-        raising: Mutex::new(()),
-        predecessor: Mutex::new(PredecessorTracking::default()),
-    });
-    let pguard =
-        platform::private::register(device, Arc::clone(&hub) as Arc<dyn StorageAccounting>)
-            .unwrap();
-    *lock(&hub.platform_guard) = Some(pguard);
-
-    // Epoch 1 books 2 GiB default-scope Private and 6 GiB Process on `slot1.client`.
-    slot1.reserve_process_total(device, 2 << 30).unwrap();
-    slot1.begin_window(device).unwrap();
-    slot1
-        .end_window(device, StorageTag::Process, 6 << 30)
-        .unwrap();
-
-    // Epoch 2 books 4 GiB default-scope Private and 6 GiB Process on `slot2.client`.
-    slot2.reserve_process_total(device, 4 << 30).unwrap();
-    let w = platform::private::MeasuredWindow::enter(device, StorageTag::Process, 6 << 30).unwrap();
-    w.settle_total(6 << 30).unwrap();
-
-    // Drop epoch 1's AccountingGuard while epoch 2 survives.
-    drop(AccountingGuard::serving(Arc::clone(&hub), 1, None));
-    drop(slot1);
-
-    // Verify epoch 1 left ZERO bytes (no leaked Process/Private in `lost`), even before
-    // `claim(retire=[1])`.
-    let quota_after_retire = slot2
-        .this
-        .usage_raw(vec![gpu])
-        .unwrap()
-        .quotas
-        .into_iter()
-        .next()
-        .unwrap();
-    let ep1_bytes: u64 = quota_after_retire
-        .reservations
-        .iter()
-        .filter(|item| item.epochs.contains(&1))
-        .map(|item| item.bytes)
-        .sum();
-    assert_eq!(ep1_bytes, 0, "retiring slot must leave 0 bytes in ledger");
-
-    // Now settle epoch 2's Process DOWN from 6 GiB to 3 GiB via its MeasurementWindow:
-    // because `sync_survivor` never wrote Process onto `slot2.this`, the Storage Server
-    // ledger must reflect the exact reduced 3 GiB (no 6 GiB stale peak).
-    let w2 =
-        platform::private::MeasuredWindow::enter(device, StorageTag::Process, 6 << 30).unwrap();
-    w2.settle_total(3 << 30).unwrap();
-
-    let quota_after_settle = slot2
-        .this
-        .usage_raw(vec![gpu])
-        .unwrap()
-        .quotas
-        .into_iter()
-        .next()
-        .unwrap();
-    let ep2_process: u64 = quota_after_settle
-        .reservations
-        .iter()
-        .filter(|item| item.epochs.contains(&2) && item.tag == StorageTag::Process)
-        .map(|item| item.bytes)
-        .sum();
-    assert_eq!(
-        ep2_process,
-        3 << 30,
-        "surviving epoch Process must lower cleanly with no stale peak on main connection"
-    );
-
-    // Clean up the final slot on `device`.
-    drop(AccountingGuard::serving(hub, 2, None));
-    drop(slot2);
-}
-
-/// Co-resident epoch slots sharing one `hlse engine` host OS PID on the same GPU must transfer
-/// `StorageTag::Process` and `StorageTag::Private` ownership cleanly on registration and
-/// retirement without ever double- or triple-counting the same process's HBM in Storage Server.
-#[test]
-fn coresident_slot_handoff_never_double_or_triple_counts_process_or_private() {
-    use storage::Claimant;
-    use testkit::serving::{DEPLOYMENT, StorageServer};
-
-    let server = StorageServer::start();
-    let gpu = [0x9A_u8; 16];
-    let total = 32_u64 << 30;
-    let limit = 24_u64 << 30;
-    let scope = Scope {
-        deployment: DEPLOYMENT.into(),
-        group: "model".into(),
-        rank: 0,
-    };
-    // High synthetic device ordinal isolated from other tests and any real CUDA device.
-    let device = DeviceId(918);
-
-    let mut head = Client::connect(
-        &server.socket,
-        Role::Head {
-            deployment: DEPLOYMENT.into(),
-            epoch: 1,
-            generation: 1,
-            claim: None,
-        },
-    )
-    .unwrap();
-    let claim1 = head
-        .claim(Claimant::Head, 1, vec![scope.clone()], Vec::new())
-        .unwrap();
-    let claim2 = head
-        .claim(Claimant::Head, 2, vec![scope.clone()], Vec::new())
-        .unwrap();
-    let claim3 = head
-        .claim(Claimant::Head, 3, vec![scope.clone()], Vec::new())
-        .unwrap();
-
-    let connect_slot = |epoch: u64, claim: Claim| -> Arc<ServingAccounting> {
-        let role = Role::Worker {
-            scope: scope.clone(),
-            generation: epoch,
-            claim,
-            epoch,
-        };
-        let mut main = Client::connect(&server.socket, role.clone()).unwrap();
-        main.reserve(gpu, total, Some(limit), Vec::new()).unwrap();
-        let dedicated =
-            FullDuplex::from_client(Client::connect(&server.socket, role).unwrap(), false).unwrap();
-        let storage_client = Arc::new(
-            StorageClient::over(
-                main,
-                DEPLOYMENT.into(),
-                Some(scope.clone()),
-                epoch,
-                None,
-                false,
-                StorageContext::default(),
-            )
-            .unwrap(),
-        );
-        lock(&storage_client.inner.local).gpus.insert(device.0, gpu);
-        Arc::new(ServingAccounting {
-            this: storage_client,
-            tag: StorageTag::Private,
-            gpu,
-            total,
-            client: dedicated,
-            active: AtomicBool::new(false),
-            ledger: Mutex::new(DeltaLedger::default()),
-            raising: Mutex::new(()),
-            scope: None,
-        })
-    };
-
-    let totals_by_tag = |client: &StorageClient| -> (u64, u64) {
-        let quota = client
-            .usage_raw(vec![gpu])
-            .unwrap()
-            .quotas
-            .into_iter()
-            .next()
-            .unwrap();
-        let process: u64 = quota
-            .reservations
-            .iter()
-            .filter(|item| item.tag == StorageTag::Process)
-            .map(|item| item.bytes)
-            .sum();
-        let private: u64 = quota
-            .reservations
-            .iter()
-            .filter(|item| item.tag == StorageTag::Private)
-            .map(|item| item.bytes)
-            .sum();
-        (process, private)
-    };
-
-    let hub = Arc::new(DeviceAccounting {
-        device,
-        slots: Mutex::new(Vec::new()),
-        window_holder: Mutex::new(None),
-        platform_guard: Mutex::new(None),
-        ledger: Mutex::new(DeltaLedger::default()),
-        raising: Mutex::new(()),
-        predecessor: Mutex::new(PredecessorTracking::default()),
-    });
-
-    // Epoch 1 registers first, records the shared primary-context baseline (512 MiB), reserves
-    // 2 GiB Private via `platform::private::reserve`, and settles 5 GiB Process via
-    // `MeasuredWindow`.
-    let slot1 = connect_slot(1, claim1);
-    let guard1 = hub.register_slot(1, Arc::clone(&slot1)).unwrap().unwrap();
-    let baseline_ctx = 512 << 20;
-    hub.record_baseline_process(baseline_ctx);
-    assert_eq!(
-        hub.co_resident_predecessor(1),
-        CoResidentPredecessor::default(),
-        "solo epoch 1 has no co-resident predecessor"
-    );
-    let priv1 =
-        platform::private::reserve(device, 2 << 30, platform::private::NvmlPresence::Counted)
-            .unwrap();
-    let w1 =
-        platform::private::MeasuredWindow::enter(device, StorageTag::Process, 5 << 30).unwrap();
-    w1.settle_total(5 << 30).unwrap();
-    assert_eq!(totals_by_tag(&slot1.this), (5 << 30, 2 << 30));
-
-    // Co-resident Epoch 2 registers on the same GPU: Epoch 1 must immediately be zeroed before
-    // Epoch 2 assumes ownership, keeping total Process == 5 GiB and total default-scope Private ==
-    // 2 GiB (never 10 GiB / 4 GiB), while snapshotting Epoch 1's retiring driver footprint
-    // (5 GiB - 512 MiB process above shared primary context) strictly for Epoch 2.
-    let slot2 = connect_slot(2, claim2);
-    let guard2 = hub.register_slot(2, Arc::clone(&slot2)).unwrap().unwrap();
-    assert_eq!(totals_by_tag(&slot2.this), (5 << 30, 2 << 30));
-    // Re-recording baseline on Epoch 2 must not overwrite Epoch 1's primary-context baseline.
-    hub.record_baseline_process(5 << 30);
-    assert_eq!(
-        hub.co_resident_predecessor(1),
-        CoResidentPredecessor::default(),
-        "older epoch 1 must never observe a predecessor snapshot"
-    );
-    assert_eq!(
-        hub.co_resident_predecessor(2),
-        CoResidentPredecessor {
-            process: (5 << 30) - baseline_ctx,
-        },
-        "co-resident epoch 2 must observe exact retiring epoch 1 footprint above baseline"
-    );
-
-    // Epoch 2 grows Private by +1 GiB and Process to 6.5 GiB (e.g. NCCL comm + buffers).
-    let priv2 =
-        platform::private::reserve(device, 1 << 30, platform::private::NvmlPresence::Counted)
-            .unwrap();
-    let w2 =
-        platform::private::MeasuredWindow::enter(device, StorageTag::Process, 6500 << 20).unwrap();
-    w2.settle_total(6500 << 20).unwrap();
-    assert_eq!(totals_by_tag(&slot2.this), (6500 << 20, 3 << 30));
-
-    // Co-resident Epoch 3 registers while both Epoch 1 and Epoch 2 still exist: neither Epoch 1
-    // nor Epoch 2 may retain duplicate reservations (zero triple-counting), and Epoch 3 captures
-    // the combined retiring footprint while preserving Epoch 2's snapshot.
-    let slot3 = connect_slot(3, claim3);
-    let guard3 = hub.register_slot(3, Arc::clone(&slot3)).unwrap().unwrap();
-    assert_eq!(totals_by_tag(&slot3.this), (6500 << 20, 3 << 30));
-    assert_eq!(
-        hub.co_resident_predecessor(3),
-        CoResidentPredecessor {
-            process: (6500 << 20) - baseline_ctx,
-        }
-    );
-
-    // Epoch 3 fails and drops its guard: ownership returns cleanly to Epoch 2 with no duplicate
-    // reservations, Epoch 3's snapshot is cleared, and Epoch 2's snapshot stays intact because
-    // Epoch 1 is still co-resident.
-    drop(guard3);
-    drop(slot3);
-    assert_eq!(totals_by_tag(&slot2.this), (6500 << 20, 3 << 30));
-    assert_eq!(
-        hub.co_resident_predecessor(3),
-        CoResidentPredecessor::default()
-    );
-    assert_eq!(
-        hub.co_resident_predecessor(2),
-        CoResidentPredecessor {
-            process: (5 << 30) - baseline_ctx,
-        }
-    );
-
-    // Epoch 2 aborts its communicator (settling Process back to 5 GiB) and drops its 1 GiB
-    // Private reservation before retiring: Epoch 1 regains ownership with exact (5 GiB, 2 GiB),
-    // and Epoch 2's predecessor snapshot is cleared.
-    let w3 =
-        platform::private::MeasuredWindow::enter(device, StorageTag::Process, 5 << 30).unwrap();
-    w3.settle_total(5 << 30).unwrap();
-    drop(priv2);
-    drop(guard2);
-    drop(slot2);
-    assert_eq!(totals_by_tag(&slot1.this), (5 << 30, 2 << 30));
-    assert_eq!(
-        hub.co_resident_predecessor(2),
-        CoResidentPredecessor::default()
-    );
-
-    // Also verify the normal handoff path where Epoch 1 retires while Epoch 2 survives: once
-    // Epoch 1 drops, Epoch 2 is now solo and its co-resident predecessor snapshot must clear to
-    // zero immediately.
-    let slot2b = connect_slot(2, claim2);
-    let guard2b = hub.register_slot(2, Arc::clone(&slot2b)).unwrap().unwrap();
-    assert_eq!(
-        hub.co_resident_predecessor(2),
-        CoResidentPredecessor {
-            process: (5 << 30) - baseline_ctx,
-        }
-    );
-    drop(priv1);
-    drop(guard1);
-    drop(slot1);
-    assert_eq!(
-        hub.co_resident_predecessor(2),
-        CoResidentPredecessor::default(),
-        "surviving epoch 2 must clear predecessor snapshot once epoch 1 retires"
-    );
-
-    // Final slot unwinds cleanly.
-    drop(guard2b);
-    drop(slot2b);
-}
-
-/// With three co-resident epochs `[E1, E2, E3]` sharing one OS process, retiring either `E1` first
-/// (leaving `[E2, E3]`) or `E2` first (leaving `[E1, E3]`) must subtract only the retired epoch's
-/// marginal driver footprint from `E3`'s predecessor snapshot so `alone` sizing
-/// neither retains retired bytes nor under-counts the still-resident older epoch.
-#[test]
-fn three_epoch_predecessor_tracking_subtracts_marginal_footprint_on_out_of_order_retirement() {
-    use storage::Claimant;
-    use testkit::serving::{DEPLOYMENT, StorageServer};
-
-    const MIB: u64 = 1 << 20;
-    const GIB: u64 = 1 << 30;
-    let baseline = 512 * MIB;
-    let e1_proc = 2 * GIB;
-    let e1_priv = GIB;
-    let e2_proc = GIB;
-    let e2_priv = 512 * MIB;
-
-    let run_scenario = |device: DeviceId, gpu_byte: u8, retire_e1_first: bool| {
+    platform::background::run(platform::Admission::Immediate, |background| {
         let server = StorageServer::start();
-        let gpu = [gpu_byte; 16];
-        let total = 32 * GIB;
-        let limit = 24 * GIB;
+        let gpu = [0x99_u8; 16];
+        let total = 32_u64 << 30;
+        let limit = 24_u64 << 30;
         let scope = Scope {
             deployment: DEPLOYMENT.into(),
             group: "model".into(),
             rank: 0,
         };
+        // Use a high fake device ordinal isolated from any real CUDA device.
+        let device = DeviceId(917);
 
         let mut head = Client::connect(
             &server.socket,
@@ -886,347 +482,13 @@ fn three_epoch_predecessor_tracking_subtracts_marginal_footprint_on_out_of_order
         )
         .unwrap();
         let claim1 = head
-            .claim(Claimant::Head, 0, vec![scope.clone()], Vec::new())
+            .claim(Claimant::Head, 1, vec![scope.clone()], Vec::new())
             .unwrap();
         let claim2 = head
-            .claim(Claimant::Head, 0, vec![scope.clone()], Vec::new())
-            .unwrap();
-        let claim3 = head
-            .claim(Claimant::Head, 0, vec![scope.clone()], Vec::new())
+            .claim(Claimant::Head, 2, vec![scope.clone()], Vec::new())
             .unwrap();
 
-        let connect_slot = |epoch: u64, claim: ::storage::Claim| -> Arc<ServingAccounting> {
-            let role = Role::Worker {
-                scope: scope.clone(),
-                generation: epoch,
-                claim,
-                epoch,
-            };
-            let main = Client::connect(&server.socket, role.clone()).unwrap();
-            let this = Arc::new(
-                StorageClient::over(
-                    main,
-                    DEPLOYMENT.into(),
-                    Some(scope.clone()),
-                    epoch,
-                    None,
-                    false,
-                    StorageContext::default(),
-                )
-                .unwrap(),
-            );
-            let _ = this
-                .inner
-                .transport
-                .reserve(gpu, total, Some(limit), None, Vec::new());
-            let dedicated =
-                FullDuplex::from_client(Client::connect(&server.socket, role).unwrap(), false)
-                    .unwrap();
-            Arc::new(ServingAccounting {
-                this,
-                tag: StorageTag::Private,
-                gpu,
-                total,
-                client: dedicated,
-                active: AtomicBool::new(false),
-                ledger: Mutex::new(DeltaLedger::default()),
-                raising: Mutex::new(()),
-                scope: None,
-            })
-        };
-
-        let hub = Arc::new(DeviceAccounting {
-            device,
-            slots: Mutex::new(Vec::new()),
-            window_holder: Mutex::new(None),
-            platform_guard: Mutex::new(None),
-            ledger: Mutex::new(DeltaLedger::default()),
-            raising: Mutex::new(()),
-            predecessor: Mutex::new(PredecessorTracking::default()),
-        });
-
-        // E1 starts: baseline + e1_proc, e1_priv.
-        let slot1 = connect_slot(1, claim1);
-        let guard1 = hub.register_slot(1, Arc::clone(&slot1)).unwrap().unwrap();
-        hub.record_baseline_process(baseline);
-        let priv1 =
-            platform::private::reserve(device, e1_priv, platform::private::NvmlPresence::Counted)
-                .unwrap();
-        let w1 = platform::private::MeasuredWindow::enter(
-            device,
-            StorageTag::Process,
-            baseline + e1_proc,
-        )
-        .unwrap();
-        w1.settle_total(baseline + e1_proc).unwrap();
-
-        // E2 starts over E1, then adds e2_proc and e2_priv.
-        let slot2 = connect_slot(2, claim2);
-        let guard2 = hub.register_slot(2, Arc::clone(&slot2)).unwrap().unwrap();
-        assert_eq!(
-            hub.co_resident_predecessor(2),
-            CoResidentPredecessor { process: e1_proc }
-        );
-        let priv2 =
-            platform::private::reserve(device, e2_priv, platform::private::NvmlPresence::Counted)
-                .unwrap();
-        let w2 = platform::private::MeasuredWindow::enter(
-            device,
-            StorageTag::Process,
-            baseline + e1_proc + e2_proc,
-        )
-        .unwrap();
-        w2.settle_total(baseline + e1_proc + e2_proc).unwrap();
-
-        // E3 starts over [E1, E2].
-        let slot3 = connect_slot(3, claim3);
-        let guard3 = hub.register_slot(3, Arc::clone(&slot3)).unwrap().unwrap();
-        assert_eq!(
-            hub.co_resident_predecessor(3),
-            CoResidentPredecessor {
-                process: e1_proc + e2_proc,
-            }
-        );
-
-        if retire_e1_first {
-            // Retire E1 first -> [E2, E3]: E2 becomes solo-oldest (0 pred), E3 sees only E2.
-            drop(priv1);
-            drop(guard1);
-            drop(slot1);
-            assert_eq!(
-                hub.co_resident_predecessor(2),
-                CoResidentPredecessor::default()
-            );
-            assert_eq!(
-                hub.co_resident_predecessor(3),
-                CoResidentPredecessor { process: e2_proc }
-            );
-            // Retire E2 next -> [E3] solo: E3 clears to 0.
-            drop(priv2);
-            drop(guard2);
-            drop(slot2);
-            assert_eq!(
-                hub.co_resident_predecessor(3),
-                CoResidentPredecessor::default()
-            );
-        } else {
-            // Retire E2 first -> [E1, E3]: E2 cleared, E3 sees only E1.
-            drop(priv2);
-            drop(guard2);
-            drop(slot2);
-            assert_eq!(
-                hub.co_resident_predecessor(2),
-                CoResidentPredecessor::default()
-            );
-            assert_eq!(
-                hub.co_resident_predecessor(3),
-                CoResidentPredecessor { process: e1_proc }
-            );
-            // Retire E1 next -> [E3] solo: E3 clears to 0.
-            drop(priv1);
-            drop(guard1);
-            drop(slot1);
-            assert_eq!(
-                hub.co_resident_predecessor(3),
-                CoResidentPredecessor::default()
-            );
-        }
-
-        drop(guard3);
-        drop(slot3);
-    };
-
-    run_scenario(DeviceId(921), 0xA1, true);
-    run_scenario(DeviceId(922), 0xA2, false);
-}
-
-/// When the last serving slot on a device exits while cross-epoch resident private allocations
-/// (such as `SlabPool` backing slabs) remain alive in `platform::private`, `DeviceAccounting`
-/// must reset its `DeltaLedger` upon last-slot exit so a subsequent epoch re-registration on the
-/// same `DeviceAccounting` hub books the resident bytes exactly once (never double-counting) and
-/// releasing the resident allocation afterwards returns both `hub.ledger` and Storage Server to `0`.
-#[test]
-fn last_slot_exit_and_reregistration_never_double_counts_resident_private_allocations() {
-    use storage::Claimant;
-    use testkit::serving::{DEPLOYMENT, StorageServer};
-
-    let server = StorageServer::start();
-    let gpu = [0x9B_u8; 16];
-    let total = 32_u64 << 30;
-    let limit = 24_u64 << 30;
-    let scope = Scope {
-        deployment: DEPLOYMENT.into(),
-        group: "model".into(),
-        rank: 0,
-    };
-    // High synthetic device ordinal isolated from other tests and any real CUDA device.
-    let device = DeviceId(919);
-
-    let mut head = Client::connect(
-        &server.socket,
-        Role::Head {
-            deployment: DEPLOYMENT.into(),
-            epoch: 1,
-            generation: 1,
-            claim: None,
-        },
-    )
-    .unwrap();
-    let claim1 = head
-        .claim(Claimant::Head, 1, vec![scope.clone()], Vec::new())
-        .unwrap();
-    let claim2 = head
-        .claim(Claimant::Head, 2, vec![scope.clone()], Vec::new())
-        .unwrap();
-
-    let connect_slot = |epoch: u64, claim: Claim| -> Arc<ServingAccounting> {
-        let role = Role::Worker {
-            scope: scope.clone(),
-            generation: epoch,
-            claim,
-            epoch,
-        };
-        let mut main = Client::connect(&server.socket, role.clone()).unwrap();
-        main.reserve(gpu, total, Some(limit), Vec::new()).unwrap();
-        let dedicated =
-            FullDuplex::from_client(Client::connect(&server.socket, role).unwrap(), false).unwrap();
-        let storage_client = Arc::new(
-            StorageClient::over(
-                main,
-                DEPLOYMENT.into(),
-                Some(scope.clone()),
-                epoch,
-                None,
-                false,
-                StorageContext::default(),
-            )
-            .unwrap(),
-        );
-        lock(&storage_client.inner.local).gpus.insert(device.0, gpu);
-        Arc::new(ServingAccounting {
-            this: storage_client,
-            tag: StorageTag::Private,
-            gpu,
-            total,
-            client: dedicated,
-            active: AtomicBool::new(false),
-            ledger: Mutex::new(DeltaLedger::default()),
-            raising: Mutex::new(()),
-            scope: None,
-        })
-    };
-
-    let private_total = |client: &StorageClient| -> u64 {
-        let quota = client
-            .usage_raw(vec![gpu])
-            .unwrap()
-            .quotas
-            .into_iter()
-            .next()
-            .unwrap();
-        quota
-            .reservations
-            .iter()
-            .filter(|item| item.tag == StorageTag::Private)
-            .map(|item| item.bytes)
-            .sum()
-    };
-
-    let hub = DeviceAccounting::for_device(device);
-
-    // Epoch 1 registers, allocates a 2 GiB resident cross-epoch `PrivateReservation` plus a
-    // transient 1 GiB reservation that drops before Epoch 1 exits.
-    let slot1 = connect_slot(1, claim1);
-    let guard1 = hub.register_slot(1, Arc::clone(&slot1)).unwrap().unwrap();
-    let resident =
-        platform::private::reserve(device, 2 << 30, platform::private::NvmlPresence::Counted)
-            .unwrap();
-    let transient =
-        platform::private::reserve(device, 1 << 30, platform::private::NvmlPresence::Counted)
-            .unwrap();
-    assert_eq!(private_total(&slot1.this), 3 << 30);
-
-    drop(transient);
-    platform::private::flush_releases();
-    assert_eq!(private_total(&slot1.this), 2 << 30);
-
-    // Last slot (Epoch 1) exits while `resident` remains alive across the epoch boundary.
-    drop(guard1);
-    drop(slot1);
-    assert_eq!(
-        platform::private::reserved_bytes(device),
-        2 << 30,
-        "resident allocation must remain tracked by platform::private across epoch restart"
-    );
-
-    // Epoch 2 re-registers on the SAME `DeviceAccounting` hub: `install_backend` replays the
-    // 2 GiB resident delta onto the freshly reset `hub.ledger`, so Storage Server must show
-    // exactly 2 GiB (never 4 GiB double-counting).
-    let slot2 = connect_slot(2, claim2);
-    let guard2 = hub.register_slot(2, Arc::clone(&slot2)).unwrap().unwrap();
-    assert_eq!(
-        private_total(&slot2.this),
-        2 << 30,
-        "re-registration after last-slot exit must not double-count resident private bytes"
-    );
-
-    // Releasing the resident allocation under Epoch 2 must return Storage Server cleanly to 0.
-    drop(resident);
-    platform::private::flush_releases();
-    assert_eq!(private_total(&slot2.this), 0);
-
-    drop(guard2);
-    drop(slot2);
-}
-
-/// Two epochs that share one OS process each book the private storage their threads create in
-/// their serving private scopes under their own epoch, whichever epoch registered last, and a
-/// release from another thread lowers the epoch that booked it. The older epoch's raise that does
-/// not fit is answered as its own at once: no epoch older than it can give the bytes, so the
-/// Storage Server refuses it instead of reclaiming from the older epoch on the newer epoch's
-/// behalf, which is what a promotion of the older epoch in a rollback asks.
-#[test]
-fn coresident_epochs_book_their_own_private_storage_and_an_older_raise_is_answered() {
-    use std::sync::mpsc;
-    use std::time::Duration;
-
-    use platform::private::{NvmlPresence, PrivateScope};
-    use storage::Claimant;
-    use testkit::serving::{DEPLOYMENT, StorageServer};
-
-    const GIB: u64 = 1 << 30;
-
-    let server = StorageServer::start();
-    let gpu = [0x9C_u8; 16];
-    let total = 32 * GIB;
-    let limit = 24 * GIB;
-    let scope = Scope {
-        deployment: DEPLOYMENT.into(),
-        group: "model".into(),
-        rank: 0,
-    };
-    // High synthetic device ordinal isolated from other tests and any real CUDA device.
-    let device = DeviceId(923);
-
-    let mut head = Client::connect(
-        &server.socket,
-        Role::Head {
-            deployment: DEPLOYMENT.into(),
-            epoch: 1,
-            generation: 1,
-            claim: None,
-        },
-    )
-    .unwrap();
-    let claim1 = head
-        .claim(Claimant::Head, 1, vec![scope.clone()], Vec::new())
-        .unwrap();
-    let claim2 = head
-        .claim(Claimant::Head, 2, vec![scope.clone()], Vec::new())
-        .unwrap();
-
-    let connect_slot =
-        |epoch: u64, claim: Claim, private: &PrivateScope| -> Arc<ServingAccounting> {
+        let connect_slot = |epoch: u64, claim: Claim| -> Arc<ServingAccounting> {
             let role = Role::Worker {
                 scope: scope.clone(),
                 generation: epoch,
@@ -1257,103 +519,910 @@ fn coresident_epochs_book_their_own_private_storage_and_an_older_raise_is_answer
                 gpu,
                 total,
                 client: dedicated,
-                active: AtomicBool::new(false),
                 ledger: Mutex::new(DeltaLedger::default()),
                 raising: Mutex::new(()),
-                scope: Some(private.clone()),
+                scope: None,
             })
         };
 
-    // The Private bytes the Storage Server books under `epoch` on the GPU.
-    let private_of = |client: &StorageClient, epoch: u64| -> u64 {
-        let quota = client
+        let slot1 = connect_slot(1, claim1);
+        let slot2 = connect_slot(2, claim2);
+
+        // Register a DeviceAccounting with both co-resident slots (epoch 1 retiring, epoch 2
+        // surviving) on `device`.
+        let hub = Arc::new(DeviceAccounting {
+            device,
+            slots: Mutex::new(vec![(1, 1, Arc::clone(&slot1)), (2, 2, Arc::clone(&slot2))]),
+            window_holder: Mutex::new(None),
+            platform_guard: Mutex::new(None),
+            ledger: Mutex::new(DeltaLedger::default()),
+            raising: Mutex::new(()),
+            predecessor: Mutex::new(PredecessorTracking::default()),
+        });
+        let pguard =
+            platform::private::register(device, Arc::clone(&hub) as Arc<dyn StorageAccounting>)
+                .unwrap();
+        *lock(&hub.platform_guard) = Some(pguard);
+
+        // Epoch 1 books 2 GiB default-scope Private and 6 GiB Process on `slot1.client`.
+        slot1.reserve_process_total(device, 2 << 30).unwrap();
+        slot1.begin_window(device).unwrap();
+        slot1
+            .end_window(device, StorageTag::Process, 6 << 30)
+            .unwrap();
+
+        // Epoch 2 books 4 GiB default-scope Private and 6 GiB Process on `slot2.client`.
+        slot2.reserve_process_total(device, 4 << 30).unwrap();
+        let w = platform::private::MeasuredWindow::enter(
+            background,
+            device,
+            StorageTag::Process,
+            6 << 30,
+        )
+        .unwrap();
+        w.settle_total(6 << 30).unwrap();
+
+        // Drop epoch 1's AccountingGuard while epoch 2 survives.
+        AccountingGuard::serving(Arc::clone(&hub), 1, None).retire(background);
+        drop(slot1);
+
+        // Verify epoch 1 left ZERO bytes (no leaked Process/Private in `lost`), even before
+        // `claim(retire=[1])`.
+        let quota_after_retire = slot2
+            .this
             .usage_raw(vec![gpu])
             .unwrap()
             .quotas
             .into_iter()
             .next()
             .unwrap();
-        quota
+        let ep1_bytes: u64 = quota_after_retire
             .reservations
             .iter()
-            .filter(|item| item.tag == StorageTag::Private && item.epochs == [epoch])
+            .filter(|item| item.epochs.contains(&1))
             .map(|item| item.bytes)
-            .sum()
-    };
+            .sum();
+        assert_eq!(ep1_bytes, 0, "retiring slot must leave 0 bytes in ledger");
 
-    let hub = Arc::new(DeviceAccounting {
-        device,
-        slots: Mutex::new(Vec::new()),
-        window_holder: Mutex::new(None),
-        platform_guard: Mutex::new(None),
-        ledger: Mutex::new(DeltaLedger::default()),
-        raising: Mutex::new(()),
-        predecessor: Mutex::new(PredecessorTracking::default()),
+        // Now settle epoch 2's Process DOWN from 6 GiB to 3 GiB via its MeasurementWindow:
+        // because `sync_survivor` never wrote Process onto `slot2.this`, the Storage Server
+        // ledger must reflect the exact reduced 3 GiB (no 6 GiB stale peak).
+        let w2 = platform::private::MeasuredWindow::enter(
+            background,
+            device,
+            StorageTag::Process,
+            6 << 30,
+        )
+        .unwrap();
+        w2.settle_total(3 << 30).unwrap();
+
+        let quota_after_settle = slot2
+            .this
+            .usage_raw(vec![gpu])
+            .unwrap()
+            .quotas
+            .into_iter()
+            .next()
+            .unwrap();
+        let ep2_process: u64 = quota_after_settle
+            .reservations
+            .iter()
+            .filter(|item| item.epochs.contains(&2) && item.tag == StorageTag::Process)
+            .map(|item| item.bytes)
+            .sum();
+        assert_eq!(
+            ep2_process,
+            3 << 30,
+            "surviving epoch Process must lower cleanly with no stale peak on main connection"
+        );
+
+        // Clean up the final slot on `device`.
+        AccountingGuard::serving(hub, 2, None).retire(background);
+        drop(slot2);
     });
-    let scope1 = PrivateScope::serving();
-    let scope2 = PrivateScope::serving();
+}
 
-    // Epoch 1 registers and creates 2 GiB of private storage in its own scope.
-    let slot1 = connect_slot(1, claim1, &scope1);
-    let (guard1, priv1) = {
-        let _entered = scope1.enter();
-        let guard = hub.register_slot(1, Arc::clone(&slot1)).unwrap().unwrap();
-        let reservation =
-            platform::private::reserve(device, 2 * GIB, NvmlPresence::Counted).unwrap();
-        (guard, reservation)
-    };
+/// Co-resident epoch slots sharing one `hlse engine` host OS PID on the same GPU must transfer
+/// `StorageTag::Process` and `StorageTag::Private` ownership cleanly on registration and
+/// retirement without ever double- or triple-counting the same process's HBM in Storage Server.
+#[test]
+fn coresident_slot_handoff_never_double_or_triple_counts_process_or_private() {
+    use storage::Claimant;
+    use testkit::serving::{DEPLOYMENT, StorageServer};
 
-    // Epoch 2 registers over it in the same process and creates 3 GiB in its own scope.
-    let slot2 = connect_slot(2, claim2, &scope2);
-    let (guard2, priv2) = {
-        let _entered = scope2.enter();
-        let guard = hub.register_slot(2, Arc::clone(&slot2)).unwrap().unwrap();
-        let reservation =
-            platform::private::reserve(device, 3 * GIB, NvmlPresence::Counted).unwrap();
-        (guard, reservation)
-    };
-    assert_eq!(private_of(&slot2.this, 1), 2 * GIB);
-    assert_eq!(private_of(&slot2.this, 2), 3 * GIB);
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let server = StorageServer::start();
+        let gpu = [0x9A_u8; 16];
+        let total = 32_u64 << 30;
+        let limit = 24_u64 << 30;
+        let scope = Scope {
+            deployment: DEPLOYMENT.into(),
+            group: "model".into(),
+            rank: 0,
+        };
+        // High synthetic device ordinal isolated from other tests and any real CUDA device.
+        let device = DeviceId(918);
 
-    // Epoch 1 asks for more than the quota holds. The bound on the wait only turns a hang of the
-    // test into a failure; the Storage Server answers at once.
-    let (answered_tx, answered_rx) = mpsc::channel();
-    let raising_scope = scope1.clone();
-    std::thread::spawn(move || {
-        let _entered = raising_scope.enter();
-        let answer = platform::private::reserve(device, limit, NvmlPresence::Counted).map(drop);
-        let _ = answered_tx.send(answer);
+        let mut head = Client::connect(
+            &server.socket,
+            Role::Head {
+                deployment: DEPLOYMENT.into(),
+                epoch: 1,
+                generation: 1,
+                claim: None,
+            },
+        )
+        .unwrap();
+        let claim1 = head
+            .claim(Claimant::Head, 1, vec![scope.clone()], Vec::new())
+            .unwrap();
+        let claim2 = head
+            .claim(Claimant::Head, 2, vec![scope.clone()], Vec::new())
+            .unwrap();
+        let claim3 = head
+            .claim(Claimant::Head, 3, vec![scope.clone()], Vec::new())
+            .unwrap();
+
+        let connect_slot = |epoch: u64, claim: Claim| -> Arc<ServingAccounting> {
+            let role = Role::Worker {
+                scope: scope.clone(),
+                generation: epoch,
+                claim,
+                epoch,
+            };
+            let mut main = Client::connect(&server.socket, role.clone()).unwrap();
+            main.reserve(gpu, total, Some(limit), Vec::new()).unwrap();
+            let dedicated =
+                FullDuplex::from_client(Client::connect(&server.socket, role).unwrap(), false)
+                    .unwrap();
+            let storage_client = Arc::new(
+                StorageClient::over(
+                    main,
+                    DEPLOYMENT.into(),
+                    Some(scope.clone()),
+                    epoch,
+                    None,
+                    false,
+                    StorageContext::default(),
+                )
+                .unwrap(),
+            );
+            lock(&storage_client.inner.local).gpus.insert(device.0, gpu);
+            Arc::new(ServingAccounting {
+                this: storage_client,
+                tag: StorageTag::Private,
+                gpu,
+                total,
+                client: dedicated,
+                ledger: Mutex::new(DeltaLedger::default()),
+                raising: Mutex::new(()),
+                scope: None,
+            })
+        };
+
+        let totals_by_tag = |client: &StorageClient| -> (u64, u64) {
+            let quota = client
+                .usage_raw(vec![gpu])
+                .unwrap()
+                .quotas
+                .into_iter()
+                .next()
+                .unwrap();
+            let process: u64 = quota
+                .reservations
+                .iter()
+                .filter(|item| item.tag == StorageTag::Process)
+                .map(|item| item.bytes)
+                .sum();
+            let private: u64 = quota
+                .reservations
+                .iter()
+                .filter(|item| item.tag == StorageTag::Private)
+                .map(|item| item.bytes)
+                .sum();
+            (process, private)
+        };
+
+        let hub = Arc::new(DeviceAccounting {
+            device,
+            slots: Mutex::new(Vec::new()),
+            window_holder: Mutex::new(None),
+            platform_guard: Mutex::new(None),
+            ledger: Mutex::new(DeltaLedger::default()),
+            raising: Mutex::new(()),
+            predecessor: Mutex::new(PredecessorTracking::default()),
+        });
+
+        // Epoch 1 registers first, records the shared primary-context baseline (512 MiB), reserves
+        // 2 GiB Private via `platform::private::reserve`, and settles 5 GiB Process via
+        // `MeasuredWindow`.
+        let slot1 = connect_slot(1, claim1);
+        let guard1 = hub
+            .register_slot(background, 1, Arc::clone(&slot1))
+            .unwrap()
+            .unwrap();
+        let baseline_ctx = 512 << 20;
+        hub.record_baseline_process(baseline_ctx);
+        assert_eq!(
+            hub.co_resident_predecessor(1),
+            CoResidentPredecessor::default(),
+            "solo epoch 1 has no co-resident predecessor"
+        );
+        let priv1 =
+            platform::private::reserve(device, 2 << 30, platform::private::NvmlPresence::Counted)
+                .unwrap();
+        let w1 = platform::private::MeasuredWindow::enter(
+            background,
+            device,
+            StorageTag::Process,
+            5 << 30,
+        )
+        .unwrap();
+        w1.settle_total(5 << 30).unwrap();
+        assert_eq!(totals_by_tag(&slot1.this), (5 << 30, 2 << 30));
+
+        // Co-resident Epoch 2 registers on the same GPU: Epoch 1 must immediately be zeroed before
+        // Epoch 2 assumes ownership, keeping total Process == 5 GiB and total default-scope Private ==
+        // 2 GiB (never 10 GiB / 4 GiB), while snapshotting Epoch 1's retiring driver footprint
+        // (5 GiB - 512 MiB process above shared primary context) strictly for Epoch 2.
+        let slot2 = connect_slot(2, claim2);
+        let guard2 = hub
+            .register_slot(background, 2, Arc::clone(&slot2))
+            .unwrap()
+            .unwrap();
+        assert_eq!(totals_by_tag(&slot2.this), (5 << 30, 2 << 30));
+        // Re-recording baseline on Epoch 2 must not overwrite Epoch 1's primary-context baseline.
+        hub.record_baseline_process(5 << 30);
+        assert_eq!(
+            hub.co_resident_predecessor(1),
+            CoResidentPredecessor::default(),
+            "older epoch 1 must never observe a predecessor snapshot"
+        );
+        assert_eq!(
+            hub.co_resident_predecessor(2),
+            CoResidentPredecessor {
+                process: (5 << 30) - baseline_ctx,
+            },
+            "co-resident epoch 2 must observe exact retiring epoch 1 footprint above baseline"
+        );
+
+        // Epoch 2 grows Private by +1 GiB and Process to 6.5 GiB (e.g. NCCL comm + buffers).
+        let priv2 =
+            platform::private::reserve(device, 1 << 30, platform::private::NvmlPresence::Counted)
+                .unwrap();
+        let w2 = platform::private::MeasuredWindow::enter(
+            background,
+            device,
+            StorageTag::Process,
+            6500 << 20,
+        )
+        .unwrap();
+        w2.settle_total(6500 << 20).unwrap();
+        assert_eq!(totals_by_tag(&slot2.this), (6500 << 20, 3 << 30));
+
+        // Co-resident Epoch 3 registers while both Epoch 1 and Epoch 2 still exist: neither Epoch 1
+        // nor Epoch 2 may retain duplicate reservations (zero triple-counting), and Epoch 3 captures
+        // the combined retiring footprint while preserving Epoch 2's snapshot.
+        let slot3 = connect_slot(3, claim3);
+        let guard3 = hub
+            .register_slot(background, 3, Arc::clone(&slot3))
+            .unwrap()
+            .unwrap();
+        assert_eq!(totals_by_tag(&slot3.this), (6500 << 20, 3 << 30));
+        assert_eq!(
+            hub.co_resident_predecessor(3),
+            CoResidentPredecessor {
+                process: (6500 << 20) - baseline_ctx,
+            }
+        );
+
+        // Epoch 3 fails and drops its guard: ownership returns cleanly to Epoch 2 with no duplicate
+        // reservations, Epoch 3's snapshot is cleared, and Epoch 2's snapshot stays intact because
+        // Epoch 1 is still co-resident.
+        guard3.retire(background);
+        drop(slot3);
+        assert_eq!(totals_by_tag(&slot2.this), (6500 << 20, 3 << 30));
+        assert_eq!(
+            hub.co_resident_predecessor(3),
+            CoResidentPredecessor::default()
+        );
+        assert_eq!(
+            hub.co_resident_predecessor(2),
+            CoResidentPredecessor {
+                process: (5 << 30) - baseline_ctx,
+            }
+        );
+
+        // Epoch 2 aborts its communicator (settling Process back to 5 GiB) and drops its 1 GiB
+        // Private reservation before retiring: Epoch 1 regains ownership with exact (5 GiB, 2 GiB),
+        // and Epoch 2's predecessor snapshot is cleared.
+        let w3 = platform::private::MeasuredWindow::enter(
+            background,
+            device,
+            StorageTag::Process,
+            5 << 30,
+        )
+        .unwrap();
+        w3.settle_total(5 << 30).unwrap();
+        drop(priv2);
+        guard2.retire(background);
+        drop(slot2);
+        assert_eq!(totals_by_tag(&slot1.this), (5 << 30, 2 << 30));
+        assert_eq!(
+            hub.co_resident_predecessor(2),
+            CoResidentPredecessor::default()
+        );
+
+        // Also verify the normal handoff path where Epoch 1 retires while Epoch 2 survives: once
+        // Epoch 1 drops, Epoch 2 is now solo and its co-resident predecessor snapshot must clear to
+        // zero immediately.
+        let slot2b = connect_slot(2, claim2);
+        let guard2b = hub
+            .register_slot(background, 2, Arc::clone(&slot2b))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            hub.co_resident_predecessor(2),
+            CoResidentPredecessor {
+                process: (5 << 30) - baseline_ctx,
+            }
+        );
+        drop(priv1);
+        guard1.retire(background);
+        drop(slot1);
+        assert_eq!(
+            hub.co_resident_predecessor(2),
+            CoResidentPredecessor::default(),
+            "surviving epoch 2 must clear predecessor snapshot once epoch 1 retires"
+        );
+
+        // Final slot unwinds cleanly.
+        guard2b.retire(background);
+        drop(slot2b);
     });
-    let answer = answered_rx
-        .recv_timeout(Duration::from_secs(30))
-        .expect("the older epoch's raise is answered");
-    assert!(
-        matches!(&answer, Err(error) if error.is_quota()),
-        "the older epoch's raise must be refused for its quota, got {answer:?}"
-    );
-    assert_eq!(private_of(&slot2.this, 1), 2 * GIB);
+}
 
-    // A release on another thread lowers the epoch that booked the storage.
-    std::thread::spawn(move || drop(priv1)).join().unwrap();
-    platform::private::flush_releases();
-    assert_eq!(private_of(&slot2.this, 1), 0);
-    assert_eq!(private_of(&slot2.this, 2), 3 * GIB);
+/// With three co-resident epochs `[E1, E2, E3]` sharing one OS process, retiring either `E1` first
+/// (leaving `[E2, E3]`) or `E2` first (leaving `[E1, E3]`) must subtract only the retired epoch's
+/// marginal driver footprint from `E3`'s predecessor snapshot so `alone` sizing
+/// neither retains retired bytes nor under-counts the still-resident older epoch.
+#[test]
+fn three_epoch_predecessor_tracking_subtracts_marginal_footprint_on_out_of_order_retirement() {
+    use storage::Claimant;
+    use testkit::serving::{DEPLOYMENT, StorageServer};
 
-    drop(priv2);
-    platform::private::flush_releases();
-    assert_eq!(private_of(&slot2.this, 2), 0);
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let baseline = 512 * MIB;
+        let e1_proc = 2 * GIB;
+        let e1_priv = GIB;
+        let e2_proc = GIB;
+        let e2_priv = 512 * MIB;
 
-    // Private storage created by a thread in no scope is booked under the newest epoch, with the
-    // epoch's own private storage.
-    let process_private = platform::private::reserve(device, GIB, NvmlPresence::Counted).unwrap();
-    assert_eq!(private_of(&slot2.this, 2), GIB);
-    drop(process_private);
-    platform::private::flush_releases();
-    assert_eq!(private_of(&slot2.this, 2), 0);
-    drop(guard1);
-    drop(slot1);
-    drop(guard2);
-    drop(slot2);
+        let run_scenario = |device: DeviceId, gpu_byte: u8, retire_e1_first: bool| {
+            let server = StorageServer::start();
+            let gpu = [gpu_byte; 16];
+            let total = 32 * GIB;
+            let limit = 24 * GIB;
+            let scope = Scope {
+                deployment: DEPLOYMENT.into(),
+                group: "model".into(),
+                rank: 0,
+            };
+
+            let mut head = Client::connect(
+                &server.socket,
+                Role::Head {
+                    deployment: DEPLOYMENT.into(),
+                    epoch: 1,
+                    generation: 1,
+                    claim: None,
+                },
+            )
+            .unwrap();
+            let claim1 = head
+                .claim(Claimant::Head, 0, vec![scope.clone()], Vec::new())
+                .unwrap();
+            let claim2 = head
+                .claim(Claimant::Head, 0, vec![scope.clone()], Vec::new())
+                .unwrap();
+            let claim3 = head
+                .claim(Claimant::Head, 0, vec![scope.clone()], Vec::new())
+                .unwrap();
+
+            let connect_slot = |epoch: u64, claim: ::storage::Claim| -> Arc<ServingAccounting> {
+                let role = Role::Worker {
+                    scope: scope.clone(),
+                    generation: epoch,
+                    claim,
+                    epoch,
+                };
+                let main = Client::connect(&server.socket, role.clone()).unwrap();
+                let this = Arc::new(
+                    StorageClient::over(
+                        main,
+                        DEPLOYMENT.into(),
+                        Some(scope.clone()),
+                        epoch,
+                        None,
+                        false,
+                        StorageContext::default(),
+                    )
+                    .unwrap(),
+                );
+                let _ = this
+                    .inner
+                    .transport
+                    .reserve(gpu, total, Some(limit), None, Vec::new());
+                let dedicated =
+                    FullDuplex::from_client(Client::connect(&server.socket, role).unwrap(), false)
+                        .unwrap();
+                Arc::new(ServingAccounting {
+                    this,
+                    tag: StorageTag::Private,
+                    gpu,
+                    total,
+                    client: dedicated,
+                    ledger: Mutex::new(DeltaLedger::default()),
+                    raising: Mutex::new(()),
+                    scope: None,
+                })
+            };
+
+            let hub = Arc::new(DeviceAccounting {
+                device,
+                slots: Mutex::new(Vec::new()),
+                window_holder: Mutex::new(None),
+                platform_guard: Mutex::new(None),
+                ledger: Mutex::new(DeltaLedger::default()),
+                raising: Mutex::new(()),
+                predecessor: Mutex::new(PredecessorTracking::default()),
+            });
+
+            // E1 starts: baseline + e1_proc, e1_priv.
+            let slot1 = connect_slot(1, claim1);
+            let guard1 = hub
+                .register_slot(background, 1, Arc::clone(&slot1))
+                .unwrap()
+                .unwrap();
+            hub.record_baseline_process(baseline);
+            let priv1 = platform::private::reserve(
+                device,
+                e1_priv,
+                platform::private::NvmlPresence::Counted,
+            )
+            .unwrap();
+            let w1 = platform::private::MeasuredWindow::enter(
+                background,
+                device,
+                StorageTag::Process,
+                baseline + e1_proc,
+            )
+            .unwrap();
+            w1.settle_total(baseline + e1_proc).unwrap();
+
+            // E2 starts over E1, then adds e2_proc and e2_priv.
+            let slot2 = connect_slot(2, claim2);
+            let guard2 = hub
+                .register_slot(background, 2, Arc::clone(&slot2))
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                hub.co_resident_predecessor(2),
+                CoResidentPredecessor { process: e1_proc }
+            );
+            let priv2 = platform::private::reserve(
+                device,
+                e2_priv,
+                platform::private::NvmlPresence::Counted,
+            )
+            .unwrap();
+            let w2 = platform::private::MeasuredWindow::enter(
+                background,
+                device,
+                StorageTag::Process,
+                baseline + e1_proc + e2_proc,
+            )
+            .unwrap();
+            w2.settle_total(baseline + e1_proc + e2_proc).unwrap();
+
+            // E3 starts over [E1, E2].
+            let slot3 = connect_slot(3, claim3);
+            let guard3 = hub
+                .register_slot(background, 3, Arc::clone(&slot3))
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                hub.co_resident_predecessor(3),
+                CoResidentPredecessor {
+                    process: e1_proc + e2_proc,
+                }
+            );
+
+            if retire_e1_first {
+                // Retire E1 first -> [E2, E3]: E2 becomes solo-oldest (0 pred), E3 sees only E2.
+                drop(priv1);
+                guard1.retire(background);
+                drop(slot1);
+                assert_eq!(
+                    hub.co_resident_predecessor(2),
+                    CoResidentPredecessor::default()
+                );
+                assert_eq!(
+                    hub.co_resident_predecessor(3),
+                    CoResidentPredecessor { process: e2_proc }
+                );
+                // Retire E2 next -> [E3] solo: E3 clears to 0.
+                drop(priv2);
+                guard2.retire(background);
+                drop(slot2);
+                assert_eq!(
+                    hub.co_resident_predecessor(3),
+                    CoResidentPredecessor::default()
+                );
+            } else {
+                // Retire E2 first -> [E1, E3]: E2 cleared, E3 sees only E1.
+                drop(priv2);
+                guard2.retire(background);
+                drop(slot2);
+                assert_eq!(
+                    hub.co_resident_predecessor(2),
+                    CoResidentPredecessor::default()
+                );
+                assert_eq!(
+                    hub.co_resident_predecessor(3),
+                    CoResidentPredecessor { process: e1_proc }
+                );
+                // Retire E1 next -> [E3] solo: E3 clears to 0.
+                drop(priv1);
+                guard1.retire(background);
+                drop(slot1);
+                assert_eq!(
+                    hub.co_resident_predecessor(3),
+                    CoResidentPredecessor::default()
+                );
+            }
+
+            guard3.retire(background);
+            drop(slot3);
+        };
+
+        run_scenario(DeviceId(921), 0xA1, true);
+        run_scenario(DeviceId(922), 0xA2, false);
+    });
+}
+
+/// When the last serving slot on a device exits while cross-epoch resident private allocations
+/// (such as `SlabPool` backing slabs) remain alive in `platform::private`, `DeviceAccounting`
+/// must reset its `DeltaLedger` upon last-slot exit so a subsequent epoch re-registration on the
+/// same `DeviceAccounting` hub books the resident bytes exactly once (never double-counting) and
+/// releasing the resident allocation afterwards returns both `hub.ledger` and Storage Server to `0`.
+#[test]
+fn last_slot_exit_and_reregistration_never_double_counts_resident_private_allocations() {
+    use storage::Claimant;
+    use testkit::serving::{DEPLOYMENT, StorageServer};
+
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let server = StorageServer::start();
+        let gpu = [0x9B_u8; 16];
+        let total = 32_u64 << 30;
+        let limit = 24_u64 << 30;
+        let scope = Scope {
+            deployment: DEPLOYMENT.into(),
+            group: "model".into(),
+            rank: 0,
+        };
+        // High synthetic device ordinal isolated from other tests and any real CUDA device.
+        let device = DeviceId(919);
+
+        let mut head = Client::connect(
+            &server.socket,
+            Role::Head {
+                deployment: DEPLOYMENT.into(),
+                epoch: 1,
+                generation: 1,
+                claim: None,
+            },
+        )
+        .unwrap();
+        let claim1 = head
+            .claim(Claimant::Head, 1, vec![scope.clone()], Vec::new())
+            .unwrap();
+        let claim2 = head
+            .claim(Claimant::Head, 2, vec![scope.clone()], Vec::new())
+            .unwrap();
+
+        let connect_slot = |epoch: u64, claim: Claim| -> Arc<ServingAccounting> {
+            let role = Role::Worker {
+                scope: scope.clone(),
+                generation: epoch,
+                claim,
+                epoch,
+            };
+            let mut main = Client::connect(&server.socket, role.clone()).unwrap();
+            main.reserve(gpu, total, Some(limit), Vec::new()).unwrap();
+            let dedicated =
+                FullDuplex::from_client(Client::connect(&server.socket, role).unwrap(), false)
+                    .unwrap();
+            let storage_client = Arc::new(
+                StorageClient::over(
+                    main,
+                    DEPLOYMENT.into(),
+                    Some(scope.clone()),
+                    epoch,
+                    None,
+                    false,
+                    StorageContext::default(),
+                )
+                .unwrap(),
+            );
+            lock(&storage_client.inner.local).gpus.insert(device.0, gpu);
+            Arc::new(ServingAccounting {
+                this: storage_client,
+                tag: StorageTag::Private,
+                gpu,
+                total,
+                client: dedicated,
+                ledger: Mutex::new(DeltaLedger::default()),
+                raising: Mutex::new(()),
+                scope: None,
+            })
+        };
+
+        let private_total = |client: &StorageClient| -> u64 {
+            let quota = client
+                .usage_raw(vec![gpu])
+                .unwrap()
+                .quotas
+                .into_iter()
+                .next()
+                .unwrap();
+            quota
+                .reservations
+                .iter()
+                .filter(|item| item.tag == StorageTag::Private)
+                .map(|item| item.bytes)
+                .sum()
+        };
+
+        let hub = DeviceAccounting::for_device(device);
+
+        // Epoch 1 registers, allocates a 2 GiB resident cross-epoch `PrivateReservation` plus a
+        // transient 1 GiB reservation that drops before Epoch 1 exits.
+        let slot1 = connect_slot(1, claim1);
+        let guard1 = hub
+            .register_slot(background, 1, Arc::clone(&slot1))
+            .unwrap()
+            .unwrap();
+        let resident =
+            platform::private::reserve(device, 2 << 30, platform::private::NvmlPresence::Counted)
+                .unwrap();
+        let transient =
+            platform::private::reserve(device, 1 << 30, platform::private::NvmlPresence::Counted)
+                .unwrap();
+        assert_eq!(private_total(&slot1.this), 3 << 30);
+
+        drop(transient);
+        platform::private::flush_releases(background);
+        assert_eq!(private_total(&slot1.this), 2 << 30);
+
+        // Last slot (Epoch 1) exits while `resident` remains alive across the epoch boundary.
+        guard1.retire(background);
+        drop(slot1);
+        assert_eq!(
+            platform::private::reserved_bytes(device),
+            2 << 30,
+            "resident allocation must remain tracked by platform::private across epoch restart"
+        );
+
+        // Epoch 2 re-registers on the SAME `DeviceAccounting` hub: `install_backend` replays the
+        // 2 GiB resident delta onto the freshly reset `hub.ledger`, so Storage Server must show
+        // exactly 2 GiB (never 4 GiB double-counting).
+        let slot2 = connect_slot(2, claim2);
+        let guard2 = hub
+            .register_slot(background, 2, Arc::clone(&slot2))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            private_total(&slot2.this),
+            2 << 30,
+            "re-registration after last-slot exit must not double-count resident private bytes"
+        );
+
+        // Releasing the resident allocation under Epoch 2 must return Storage Server cleanly to 0.
+        drop(resident);
+        platform::private::flush_releases(background);
+        assert_eq!(private_total(&slot2.this), 0);
+
+        guard2.retire(background);
+        drop(slot2);
+    });
+}
+
+/// Two epochs that share one OS process each book the private storage their threads create in
+/// their serving private scopes under their own epoch, whichever epoch registered last, and a
+/// release from another thread lowers the epoch that booked it. The older epoch's raise that does
+/// not fit is answered as its own at once: no epoch older than it can give the bytes, so the
+/// Storage Server refuses it instead of reclaiming from the older epoch on the newer epoch's
+/// behalf, which is what a promotion of the older epoch in a rollback asks.
+#[test]
+fn coresident_epochs_book_their_own_private_storage_and_an_older_raise_is_answered() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use platform::private::{NvmlPresence, PrivateScope};
+    use storage::Claimant;
+    use testkit::serving::{DEPLOYMENT, StorageServer};
+
+    const GIB: u64 = 1 << 30;
+
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let server = StorageServer::start();
+        let gpu = [0x9C_u8; 16];
+        let total = 32 * GIB;
+        let limit = 24 * GIB;
+        let scope = Scope {
+            deployment: DEPLOYMENT.into(),
+            group: "model".into(),
+            rank: 0,
+        };
+        // High synthetic device ordinal isolated from other tests and any real CUDA device.
+        let device = DeviceId(923);
+
+        let mut head = Client::connect(
+            &server.socket,
+            Role::Head {
+                deployment: DEPLOYMENT.into(),
+                epoch: 1,
+                generation: 1,
+                claim: None,
+            },
+        )
+        .unwrap();
+        let claim1 = head
+            .claim(Claimant::Head, 1, vec![scope.clone()], Vec::new())
+            .unwrap();
+        let claim2 = head
+            .claim(Claimant::Head, 2, vec![scope.clone()], Vec::new())
+            .unwrap();
+
+        let connect_slot =
+            |epoch: u64, claim: Claim, private: &PrivateScope| -> Arc<ServingAccounting> {
+                let role = Role::Worker {
+                    scope: scope.clone(),
+                    generation: epoch,
+                    claim,
+                    epoch,
+                };
+                let mut main = Client::connect(&server.socket, role.clone()).unwrap();
+                main.reserve(gpu, total, Some(limit), Vec::new()).unwrap();
+                let dedicated =
+                    FullDuplex::from_client(Client::connect(&server.socket, role).unwrap(), false)
+                        .unwrap();
+                let storage_client = Arc::new(
+                    StorageClient::over(
+                        main,
+                        DEPLOYMENT.into(),
+                        Some(scope.clone()),
+                        epoch,
+                        None,
+                        false,
+                        StorageContext::default(),
+                    )
+                    .unwrap(),
+                );
+                lock(&storage_client.inner.local).gpus.insert(device.0, gpu);
+                Arc::new(ServingAccounting {
+                    this: storage_client,
+                    tag: StorageTag::Private,
+                    gpu,
+                    total,
+                    client: dedicated,
+                    ledger: Mutex::new(DeltaLedger::default()),
+                    raising: Mutex::new(()),
+                    scope: Some(private.clone()),
+                })
+            };
+
+        // The Private bytes the Storage Server books under `epoch` on the GPU.
+        let private_of = |client: &StorageClient, epoch: u64| -> u64 {
+            let quota = client
+                .usage_raw(vec![gpu])
+                .unwrap()
+                .quotas
+                .into_iter()
+                .next()
+                .unwrap();
+            quota
+                .reservations
+                .iter()
+                .filter(|item| item.tag == StorageTag::Private && item.epochs == [epoch])
+                .map(|item| item.bytes)
+                .sum()
+        };
+
+        let hub = Arc::new(DeviceAccounting {
+            device,
+            slots: Mutex::new(Vec::new()),
+            window_holder: Mutex::new(None),
+            platform_guard: Mutex::new(None),
+            ledger: Mutex::new(DeltaLedger::default()),
+            raising: Mutex::new(()),
+            predecessor: Mutex::new(PredecessorTracking::default()),
+        });
+        let scope1 = PrivateScope::serving();
+        let scope2 = PrivateScope::serving();
+
+        // Epoch 1 registers and creates 2 GiB of private storage in its own scope.
+        let slot1 = connect_slot(1, claim1, &scope1);
+        let (guard1, priv1) = {
+            let _entered = scope1.enter();
+            let guard = hub
+                .register_slot(background, 1, Arc::clone(&slot1))
+                .unwrap()
+                .unwrap();
+            let reservation =
+                platform::private::reserve(device, 2 * GIB, NvmlPresence::Counted).unwrap();
+            (guard, reservation)
+        };
+
+        // Epoch 2 registers over it in the same process and creates 3 GiB in its own scope.
+        let slot2 = connect_slot(2, claim2, &scope2);
+        let (guard2, priv2) = {
+            let _entered = scope2.enter();
+            let guard = hub
+                .register_slot(background, 2, Arc::clone(&slot2))
+                .unwrap()
+                .unwrap();
+            let reservation =
+                platform::private::reserve(device, 3 * GIB, NvmlPresence::Counted).unwrap();
+            (guard, reservation)
+        };
+        assert_eq!(private_of(&slot2.this, 1), 2 * GIB);
+        assert_eq!(private_of(&slot2.this, 2), 3 * GIB);
+
+        // Epoch 1 asks for more than the quota holds. The bound on the wait only turns a hang of the
+        // test into a failure; the Storage Server answers at once.
+        let (answered_tx, answered_rx) = mpsc::channel();
+        let raising_scope = scope1.clone();
+        std::thread::spawn(move || {
+            let _entered = raising_scope.enter();
+            let answer = platform::private::reserve(device, limit, NvmlPresence::Counted).map(drop);
+            let _ = answered_tx.send(answer);
+        });
+        let answer = answered_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the older epoch's raise is answered");
+        assert!(
+            matches!(&answer, Err(error) if error.is_quota()),
+            "the older epoch's raise must be refused for its quota, got {answer:?}"
+        );
+        assert_eq!(private_of(&slot2.this, 1), 2 * GIB);
+
+        // A release on another thread lowers the epoch that booked the storage.
+        std::thread::spawn(move || drop(priv1)).join().unwrap();
+        platform::private::flush_releases(background);
+        assert_eq!(private_of(&slot2.this, 1), 0);
+        assert_eq!(private_of(&slot2.this, 2), 3 * GIB);
+
+        drop(priv2);
+        platform::private::flush_releases(background);
+        assert_eq!(private_of(&slot2.this, 2), 0);
+
+        // Private storage created by a thread in no scope is booked under the newest epoch, with the
+        // epoch's own private storage.
+        let process_private =
+            platform::private::reserve(device, GIB, NvmlPresence::Counted).unwrap();
+        assert_eq!(private_of(&slot2.this, 2), GIB);
+        drop(process_private);
+        platform::private::flush_releases(background);
+        assert_eq!(private_of(&slot2.this, 2), 0);
+        guard1.retire(background);
+        drop(slot1);
+        guard2.retire(background);
+        drop(slot2);
+    });
 }
 
 /// When the newest of two epochs that share one OS process retires and the older one survives, as
@@ -1432,7 +1501,6 @@ fn the_process_driver_memory_stays_booked_when_the_newest_coresident_epoch_retir
                 gpu,
                 total,
                 client: dedicated,
-                active: AtomicBool::new(false),
                 ledger: Mutex::new(DeltaLedger::default()),
                 raising: Mutex::new(()),
                 scope: Some(private.clone()),
@@ -1468,37 +1536,49 @@ fn the_process_driver_memory_stays_booked_when_the_newest_coresident_epoch_retir
     let scope1 = PrivateScope::serving();
     let scope2 = PrivateScope::serving();
 
-    let slot1 = connect_slot(1, claim1, &scope1);
-    let guard1 = {
-        let _entered = scope1.enter();
-        hub.register_slot(1, Arc::clone(&slot1)).unwrap().unwrap()
-    };
-    let slot2 = connect_slot(2, claim2, &scope2);
-    let guard2 = {
-        let _entered = scope2.enter();
-        let guard = hub.register_slot(2, Arc::clone(&slot2)).unwrap().unwrap();
-        // The newest epoch's thread settles the process's driver memory, which the newest epoch
-        // books for the whole process.
-        MeasuredWindow::enter(device, platform::private::StorageTag::Process, PROCESS)
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let slot1 = connect_slot(1, claim1, &scope1);
+        let guard1 = {
+            let _entered = scope1.enter();
+            hub.register_slot(background, 1, Arc::clone(&slot1))
+                .unwrap()
+                .unwrap()
+        };
+        let slot2 = connect_slot(2, claim2, &scope2);
+        let guard2 = {
+            let _entered = scope2.enter();
+            let guard = hub
+                .register_slot(background, 2, Arc::clone(&slot2))
+                .unwrap()
+                .unwrap();
+            // The newest epoch's thread settles the process's driver memory, which the newest epoch
+            // books for the whole process.
+            MeasuredWindow::enter(
+                background,
+                device,
+                platform::private::StorageTag::Process,
+                PROCESS,
+            )
             .unwrap()
             .settle_total(PROCESS)
             .unwrap();
-        guard
-    };
-    assert_eq!(process_of(&slot1.this, 2), PROCESS);
-    assert_eq!(process_of(&slot1.this, 1), 0);
+            guard
+        };
+        assert_eq!(process_of(&slot1.this, 2), PROCESS);
+        assert_eq!(process_of(&slot1.this, 1), 0);
 
-    // The newest epoch retires on its own thread, inside its serving private scope.
-    {
-        let _entered = scope2.enter();
-        drop(guard2);
-    }
-    assert_eq!(process_of(&slot1.this, 2), 0);
-    assert_eq!(process_of(&slot1.this, 1), PROCESS);
+        // The newest epoch retires on its own thread, inside its serving private scope.
+        {
+            let _entered = scope2.enter();
+            guard2.retire(background);
+        }
+        assert_eq!(process_of(&slot1.this, 2), 0);
+        assert_eq!(process_of(&slot1.this, 1), PROCESS);
 
-    drop(slot2);
-    drop(guard1);
-    drop(slot1);
+        drop(slot2);
+        guard1.retire(background);
+        drop(slot1);
+    });
 }
 
 /// Verifies that a single [`StorageClient`] connection runs concurrent RPCs and unsolicited
@@ -1695,76 +1775,81 @@ fn sanitizer_accounting_guard_survives_loader_drop_when_cloned_into_session_owne
 
     const MIB: u64 = 1024 * 1024;
     const GPU_TOTAL: u64 = 100 * MIB;
-    let gpu = [0xB6_u8; 16];
-    let dev = DeviceId(9_102);
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let gpu = [0xB6_u8; 16];
+        let dev = DeviceId(9_102);
 
-    let server = StorageServer::start();
-    let mut head = Client::connect(
-        &server.socket,
-        Role::Head {
-            deployment: DEPLOYMENT.into(),
-            epoch: 1,
-            generation: 1,
-            claim: None,
-        },
-    )
-    .unwrap();
-    let scope_id = Scope {
-        deployment: DEPLOYMENT.into(),
-        group: "model-0".into(),
-        rank: 0,
-    };
-    let claim = head
-        .claim(Claimant::Head, 1, vec![scope_id.clone()], Vec::new())
+        let server = StorageServer::start();
+        let mut head = Client::connect(
+            &server.socket,
+            Role::Head {
+                deployment: DEPLOYMENT.into(),
+                epoch: 1,
+                generation: 1,
+                claim: None,
+            },
+        )
         .unwrap();
-    let sanitizer_client = Client::connect(
-        &server.socket,
-        Role::Worker {
-            scope: scope_id,
-            generation: 2,
-            claim,
-            epoch: 1,
-        },
-    )
-    .unwrap();
-    let full_duplex = FullDuplex::from_client(sanitizer_client, false).unwrap();
-    let backend = Arc::new(SanitizerAccounting::new(gpu, GPU_TOTAL, full_duplex, None));
+        let scope_id = Scope {
+            deployment: DEPLOYMENT.into(),
+            group: "model-0".into(),
+            rank: 0,
+        };
+        let claim = head
+            .claim(Claimant::Head, 1, vec![scope_id.clone()], Vec::new())
+            .unwrap();
+        let sanitizer_client = Client::connect(
+            &server.socket,
+            Role::Worker {
+                scope: scope_id,
+                generation: 2,
+                claim,
+                epoch: 1,
+            },
+        )
+        .unwrap();
+        let full_duplex = FullDuplex::from_client(sanitizer_client, false).unwrap();
+        let backend = Arc::new(SanitizerAccounting::new(gpu, GPU_TOTAL, full_duplex, None));
 
-    let private_scope = PrivateScope::new();
-    let _entered = private_scope.enter();
+        let private_scope = PrivateScope::new();
+        let _entered = private_scope.enter();
 
-    let platform_guard = platform::private::register(
-        dev,
-        Arc::clone(&backend) as Arc<dyn platform::private::StorageAccounting>,
-    )
-    .unwrap();
-    let loader_private = Some(Arc::new(AccountingGuard::sanitizer(
-        platform_guard,
-        Arc::clone(&backend),
-    )));
+        let platform_guard = platform::private::register(
+            dev,
+            Arc::clone(&backend) as Arc<dyn platform::private::StorageAccounting>,
+        )
+        .unwrap();
+        let loader_private = Some(Arc::new(AccountingGuard::sanitizer(
+            platform_guard,
+            Arc::clone(&backend),
+        )));
 
-    // Simulate `init_golden_ranks` cloning `rank.private` into `GoldenRank.private`, then
-    // `Session::load` returning and dropping local `loaded`.
-    let session_private = loader_private.clone();
-    drop(loader_private);
+        // Simulate `init_golden_ranks` cloning `rank.private` into `GoldenRank.private`, then
+        // `Session::load` returning and dropping local `loaded`.
+        let session_private = loader_private.clone();
+        drop(loader_private);
 
-    // Isolated `PrivateScope` MUST remain registered and book every allocation at its size.
-    assert!(platform::private::is_registered(dev));
-    let booked = platform::private::reserve(dev, 16 * MIB, NvmlPresence::Counted)
-        .expect("the reservation is booked through the retained hook");
-    assert_eq!(
-        service::lock(&backend.ledger).delta.committed_bytes(),
-        16 * MIB
-    );
-    drop(booked);
+        // Isolated `PrivateScope` MUST remain registered and book every allocation at its size.
+        assert!(platform::private::is_registered(dev));
+        let booked = platform::private::reserve(dev, 16 * MIB, NvmlPresence::Counted)
+            .expect("the reservation is booked through the retained hook");
+        assert_eq!(
+            service::lock(&backend.ledger).delta.committed_bytes(),
+            16 * MIB
+        );
+        drop(booked);
 
-    // Dropping the session's retained `AccountingGuard` LAST unregisters the scope hook and
-    // zeroes `StorageTag::Sanitizer`.
-    drop(session_private);
-    assert!(!platform::private::is_registered(dev));
-    assert_eq!(service::lock(&backend.ledger).delta.committed_bytes(), 0);
-    assert_eq!(service::lock(&backend.ledger).driver_bytes, 0);
-    assert_eq!(service::lock(&backend.ledger).explicit_bytes, 0);
+        // Retiring the session's retained `AccountingGuard` unregisters the scope hook and
+        // zeroes `StorageTag::Sanitizer`.
+        if let Some(guard) = &session_private {
+            guard.retire(background);
+        }
+        drop(session_private);
+        assert!(!platform::private::is_registered(dev));
+        assert_eq!(service::lock(&backend.ledger).delta.committed_bytes(), 0);
+        assert_eq!(service::lock(&backend.ledger).driver_bytes, 0);
+        assert_eq!(service::lock(&backend.ledger).explicit_bytes, 0);
+    });
 }
 
 /// Verifies against a real `StorageServer`:
@@ -2049,131 +2134,133 @@ fn segment_allocation_txn_rolls_back_allocated_ids_on_drop_and_put_error_only() 
     use std::os::unix::net::UnixListener;
     use storage::protocol::{ClientMessage, ErrorKind, Request, Response, ServerMessage, Welcome};
 
-    let dir = tempfile::tempdir().unwrap();
-    let sock = dir.path().join("mock-seg-txn.sock");
-    let listener = UnixListener::bind(&sock).unwrap();
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("mock-seg-txn.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
 
-    let server_thread = std::thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        let mut conn = Connection::new(stream).unwrap();
-        let (ClientMessage::Hello(hello), _) = conn.recv_next_with::<ClientMessage>().unwrap()
-        else {
-            panic!("expected Hello");
-        };
-        conn.deliver(&ServerMessage::Welcome(Welcome::of_version(
-            &hello,
-            storage::protocol::VERSIONS.newest(),
-        )))
-        .unwrap();
-
-        let mut seen_puts: Vec<(Vec<u64>, usize)> = Vec::new();
-        while let Ok((ClientMessage::Request { id, request }, _)) =
-            conn.recv_next_with::<ClientMessage>()
-        {
-            match request {
-                Request::Put { storages, tensors } => {
-                    let tensor_count = tensors.len();
-                    seen_puts.push((storages.clone(), tensor_count));
-                    // Fail the second Put (simulating a Storage Server error during commit) so
-                    // `SegmentAllocationTxn::commit` must issue a rollback Put with empty tensors.
-                    if seen_puts.len() == 2 {
-                        conn.deliver(&ServerMessage::Response {
-                            id,
-                            response: Response::Error {
-                                kind: ErrorKind::Quota,
-                                message: "simulated put failure".into(),
-                            },
-                        })
-                        .unwrap();
-                    } else {
-                        conn.deliver(&ServerMessage::Response {
-                            id,
-                            response: Response::Put,
-                        })
-                        .unwrap();
-                    }
-                }
-                Request::List => {
-                    conn.deliver(&ServerMessage::Response {
-                        id,
-                        response: Response::Listing(Box::new(storage::Listing {
-                            tensors: Vec::new(),
-                            device_bytes: Vec::new(),
-                            host_bytes: Vec::new(),
-                            deployments: Vec::new(),
-                            connector: false,
-                            children: Vec::new(),
-                            transfer: None,
-                            quotas: Vec::new(),
-                            buffer_pools: Vec::new(),
-                        })),
-                    })
-                    .unwrap();
-                    break;
-                }
-                other => panic!("unexpected request: {other:?}"),
-            }
-        }
-        seen_puts
-    });
-
-    let client =
-        StorageClient::connect_head(&sock, "dep", 1, 1, [3_u8; 16], StorageContext::default())
+        let server_thread = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut conn = Connection::new(stream).unwrap();
+            let (ClientMessage::Hello(hello), _) = conn.recv_next_with::<ClientMessage>().unwrap()
+            else {
+                panic!("expected Hello");
+            };
+            conn.deliver(&ServerMessage::Welcome(Welcome::of_version(
+                &hello,
+                storage::protocol::VERSIONS.newest(),
+            )))
             .unwrap();
 
-    // Case 1: uncommitted Drop releases allocated storage IDs `[101, 102]`.
-    {
-        let mut txn = super::rpc::SegmentAllocationTxn::new(&client, &[], 2);
-        txn.push_allocated_ids(&[101, 102]);
-    }
+            let mut seen_puts: Vec<(Vec<u64>, usize)> = Vec::new();
+            while let Ok((ClientMessage::Request { id, request }, _)) =
+                conn.recv_next_with::<ClientMessage>()
+            {
+                match request {
+                    Request::Put { storages, tensors } => {
+                        let tensor_count = tensors.len();
+                        seen_puts.push((storages.clone(), tensor_count));
+                        // Fail the second Put (simulating a Storage Server error during commit) so
+                        // `SegmentAllocationTxn::commit` must issue a rollback Put with empty tensors.
+                        if seen_puts.len() == 2 {
+                            conn.deliver(&ServerMessage::Response {
+                                id,
+                                response: Response::Error {
+                                    kind: ErrorKind::Quota,
+                                    message: "simulated put failure".into(),
+                                },
+                            })
+                            .unwrap();
+                        } else {
+                            conn.deliver(&ServerMessage::Response {
+                                id,
+                                response: Response::Put,
+                            })
+                            .unwrap();
+                        }
+                    }
+                    Request::List => {
+                        conn.deliver(&ServerMessage::Response {
+                            id,
+                            response: Response::Listing(Box::new(storage::Listing {
+                                tensors: Vec::new(),
+                                device_bytes: Vec::new(),
+                                host_bytes: Vec::new(),
+                                deployments: Vec::new(),
+                                connector: false,
+                                children: Vec::new(),
+                                transfer: None,
+                                quotas: Vec::new(),
+                                buffer_pools: Vec::new(),
+                            })),
+                        })
+                        .unwrap();
+                        break;
+                    }
+                    other => panic!("unexpected request: {other:?}"),
+                }
+            }
+            seen_puts
+        });
 
-    // Case 2: failed commit sends publish Put (`[201]`, 1 tensor) -> Quota error -> automatic
-    // rollback Put (`[201]`, 0 tensors), and Drop does not double-free.
-    {
-        let mut txn = super::rpc::SegmentAllocationTxn::new(&client, &[], 1);
-        txn.push_allocated_id(201);
-        txn.push_tensor(super::byte_tensor(
-            storage::Key([7_u8; 32]),
-            "seg-201".into(),
-            0,
-            4096,
-            storage::protocol::Sharing::Private,
-        ));
-        let err = txn.commit().expect_err("simulated quota error must fail");
-        let chain = error_chain(&err);
-        assert!(
-            chain.contains("simulated put failure"),
-            "unexpected error chain: {chain}"
+        let client =
+            StorageClient::connect_head(&sock, "dep", 1, 1, [3_u8; 16], StorageContext::default())
+                .unwrap();
+
+        // Case 1: uncommitted Drop releases allocated storage IDs `[101, 102]`.
+        {
+            let mut txn = super::rpc::SegmentAllocationTxn::new(&client, background, &[], 2);
+            txn.push_allocated_ids(&[101, 102]);
+        }
+
+        // Case 2: failed commit sends publish Put (`[201]`, 1 tensor) -> Quota error -> automatic
+        // rollback Put (`[201]`, 0 tensors), and Drop does not double-free.
+        {
+            let mut txn = super::rpc::SegmentAllocationTxn::new(&client, background, &[], 1);
+            txn.push_allocated_id(201);
+            txn.push_tensor(super::byte_tensor(
+                storage::Key([7_u8; 32]),
+                "seg-201".into(),
+                0,
+                4096,
+                storage::protocol::Sharing::Private,
+            ));
+            let err = txn.commit().expect_err("simulated quota error must fail");
+            let chain = error_chain(&err);
+            assert!(
+                chain.contains("simulated put failure"),
+                "unexpected error chain: {chain}"
+            );
+        }
+
+        // Case 3: successful commit sends only the publish Put (`[301]`, 1 tensor) and Drop sends no
+        // rollback Put.
+        {
+            let mut txn = super::rpc::SegmentAllocationTxn::new(&client, background, &[], 1);
+            txn.push_allocated_id(301);
+            txn.push_tensor(super::byte_tensor(
+                storage::Key([8_u8; 32]),
+                "seg-301".into(),
+                0,
+                4096,
+                storage::protocol::Sharing::Private,
+            ));
+            txn.commit().expect("publish put succeeds");
+        }
+
+        // Sentinel RPC so the server exits cleanly after all Put RPCs are ordered.
+        client.list("sentinel").unwrap();
+        let seen_puts = server_thread.join().unwrap();
+        assert_eq!(
+            seen_puts,
+            vec![
+                (vec![101, 102], 0),
+                (vec![201], 1),
+                (vec![201], 0),
+                (vec![301], 1),
+            ]
         );
-    }
-
-    // Case 3: successful commit sends only the publish Put (`[301]`, 1 tensor) and Drop sends no
-    // rollback Put.
-    {
-        let mut txn = super::rpc::SegmentAllocationTxn::new(&client, &[], 1);
-        txn.push_allocated_id(301);
-        txn.push_tensor(super::byte_tensor(
-            storage::Key([8_u8; 32]),
-            "seg-301".into(),
-            0,
-            4096,
-            storage::protocol::Sharing::Private,
-        ));
-        txn.commit().expect("publish put succeeds");
-    }
-
-    // Sentinel RPC so the server exits cleanly after all Put RPCs are ordered.
-    client.list("sentinel").unwrap();
-    let seen_puts = server_thread.join().unwrap();
-    assert_eq!(
-        seen_puts,
-        vec![
-            (vec![101, 102], 0),
-            (vec![201], 1),
-            (vec![201], 0),
-            (vec![301], 1),
-        ]
-    );
+    });
 }
 
 /// Verifies `release_keys` keeps `local.retained` intact when Storage Server rejects `Unretain`,
@@ -2283,113 +2370,122 @@ fn storage_client_uses_explicit_storage_context_independent_of_thread_local_epoc
 
     use crate::process::control::host::{CancelSignal, EpochContext};
 
-    let server = StorageServer::start();
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let server = StorageServer::start();
 
-    let make_runtime = |slab_bytes: usize| -> Arc<dyn DeviceRuntime> {
-        Arc::new(
-            MockRuntime::open_with_capacity(
-                DeviceKind::Cpu,
-                &RuntimeConfig {
-                    devices: vec![DeviceId(0)],
-                    slab_bytes: Some(slab_bytes),
-                    preallocate_bytes: Vec::new(),
-                },
-                1 << 30,
-                2 << 20,
+        let make_runtime = |slab_bytes: usize| -> Arc<dyn DeviceRuntime> {
+            Arc::new(
+                MockRuntime::open_with_capacity(
+                    background,
+                    DeviceKind::Cpu,
+                    &RuntimeConfig {
+                        devices: vec![DeviceId(0)],
+                        slab_bytes: Some(slab_bytes),
+                        preallocate_bytes: Vec::new(),
+                    },
+                    1 << 30,
+                    2 << 20,
+                )
+                .expect("open mock runtime"),
             )
-            .expect("open mock runtime"),
+        };
+
+        let rt_explicit = make_runtime(16 << 20);
+        let rt_tls = make_runtime(64 << 20);
+        let buffers_explicit = Arc::new(DeviceBufferRegistry::new());
+        let buffers_tls = Arc::new(DeviceBufferRegistry::new());
+        let cancel_explicit = Arc::new(CancelSignal::default());
+        let cancel_tls = Arc::new(CancelSignal::default());
+
+        let mut tls_ctx = EpochContext::default();
+        tls_ctx.runtime = Some(Arc::clone(&rt_tls));
+        tls_ctx.device_buffers = Some(Arc::clone(&buffers_tls));
+        tls_ctx.cancel = Some(Arc::clone(&cancel_tls));
+
+        let (client_explicit, client_default) = {
+            let _guard = tls_ctx.enter();
+            let explicit = StorageClient::connect_head(
+                &server.socket,
+                DEPLOYMENT,
+                1,
+                1,
+                server.claim(1),
+                StorageContext::new(
+                    Some(Arc::clone(&rt_explicit)),
+                    Some(Arc::clone(&buffers_explicit)),
+                    Some(Arc::clone(&cancel_explicit)),
+                ),
+            )
+            .expect("connect head with explicit context");
+            let default = StorageClient::connect_head(
+                &server.socket,
+                DEPLOYMENT,
+                2,
+                2,
+                server.claim(2),
+                StorageContext::default(),
+            )
+            .expect("connect head with default context");
+
+            // Even while `tls_ctx` is active on this thread, each client exposes only its own context.
+            assert_eq!(
+                explicit
+                    .runtime()
+                    .expect("explicit runtime")
+                    .slab_pool()
+                    .slab_bytes(background, DeviceId(0))
+                    .unwrap(),
+                16 << 20
+            );
+            assert!(Arc::ptr_eq(explicit.device_buffers(), &buffers_explicit));
+            assert!(Arc::ptr_eq(
+                explicit.cancel().expect("explicit cancel"),
+                &cancel_explicit
+            ));
+
+            assert!(default.runtime().is_none());
+            assert!(!Arc::ptr_eq(default.device_buffers(), &buffers_tls));
+            assert!(default.cancel().is_none());
+
+            (explicit, default)
+        };
+
+        // Querying from a fresh thread with no thread-local `EpochContext` preserves the exact
+        // explicitly bound handles.
+        let buffers_check = Arc::clone(&buffers_explicit);
+        let cancel_check = Arc::clone(&cancel_explicit);
+        // A fresh thread of its own capability, as every thread that queries a slab pool holds.
+        platform::background::spawn(
+            std::thread::Builder::new(),
+            platform::Admission::Immediate,
+            move |background| {
+                assert_eq!(
+                    client_explicit
+                        .runtime()
+                        .expect("explicit runtime on fresh thread")
+                        .slab_pool()
+                        .slab_bytes(background, DeviceId(0))
+                        .unwrap(),
+                    16 << 20
+                );
+                assert!(Arc::ptr_eq(
+                    client_explicit.device_buffers(),
+                    &buffers_check
+                ));
+                assert!(Arc::ptr_eq(
+                    client_explicit
+                        .cancel()
+                        .expect("explicit cancel on fresh thread"),
+                    &cancel_check
+                ));
+                assert!(client_default.runtime().is_none());
+                assert!(client_default.cancel().is_none());
+            },
         )
-    };
-
-    let rt_explicit = make_runtime(16 << 20);
-    let rt_tls = make_runtime(64 << 20);
-    let buffers_explicit = Arc::new(DeviceBufferRegistry::new());
-    let buffers_tls = Arc::new(DeviceBufferRegistry::new());
-    let cancel_explicit = Arc::new(CancelSignal::default());
-    let cancel_tls = Arc::new(CancelSignal::default());
-
-    let mut tls_ctx = EpochContext::default();
-    tls_ctx.runtime = Some(Arc::clone(&rt_tls));
-    tls_ctx.device_buffers = Some(Arc::clone(&buffers_tls));
-    tls_ctx.cancel = Some(Arc::clone(&cancel_tls));
-
-    let (client_explicit, client_default) = {
-        let _guard = tls_ctx.enter();
-        let explicit = StorageClient::connect_head(
-            &server.socket,
-            DEPLOYMENT,
-            1,
-            1,
-            server.claim(1),
-            StorageContext::new(
-                Some(Arc::clone(&rt_explicit)),
-                Some(Arc::clone(&buffers_explicit)),
-                Some(Arc::clone(&cancel_explicit)),
-            ),
-        )
-        .expect("connect head with explicit context");
-        let default = StorageClient::connect_head(
-            &server.socket,
-            DEPLOYMENT,
-            2,
-            2,
-            server.claim(2),
-            StorageContext::default(),
-        )
-        .expect("connect head with default context");
-
-        // Even while `tls_ctx` is active on this thread, each client exposes only its own context.
-        assert_eq!(
-            explicit
-                .runtime()
-                .expect("explicit runtime")
-                .slab_pool()
-                .slab_bytes(DeviceId(0))
-                .unwrap(),
-            16 << 20
-        );
-        assert!(Arc::ptr_eq(explicit.device_buffers(), &buffers_explicit));
-        assert!(Arc::ptr_eq(
-            explicit.cancel().expect("explicit cancel"),
-            &cancel_explicit
-        ));
-
-        assert!(default.runtime().is_none());
-        assert!(!Arc::ptr_eq(default.device_buffers(), &buffers_tls));
-        assert!(default.cancel().is_none());
-
-        (explicit, default)
-    };
-
-    // Querying from a fresh thread with no thread-local `EpochContext` preserves the exact
-    // explicitly bound handles.
-    let buffers_check = Arc::clone(&buffers_explicit);
-    let cancel_check = Arc::clone(&cancel_explicit);
-    std::thread::spawn(move || {
-        assert_eq!(
-            client_explicit
-                .runtime()
-                .expect("explicit runtime on fresh thread")
-                .slab_pool()
-                .slab_bytes(DeviceId(0))
-                .unwrap(),
-            16 << 20
-        );
-        assert!(Arc::ptr_eq(
-            client_explicit.device_buffers(),
-            &buffers_check
-        ));
-        assert!(Arc::ptr_eq(
-            client_explicit
-                .cancel()
-                .expect("explicit cancel on fresh thread"),
-            &cancel_check
-        ));
-        assert!(client_default.runtime().is_none());
-        assert!(client_default.cancel().is_none());
-    })
-    .join()
-    .expect("fresh thread check succeeds");
+        .expect("the operating system starts a thread")
+        .join()
+        .expect("fresh thread check succeeds");
+    });
 }
 
 /// Renders `error` followed by every `source()` cause, since [`Error::Transport`] displays only

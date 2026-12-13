@@ -3,6 +3,7 @@
 use std::ffi::c_void;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 
+use crate::Background;
 use crate::driver::{Driver, driver, reserve_addresses};
 use crate::sys::cuda as sys;
 use crate::{DeviceGuard, DeviceId, Error, PrimaryContext, Result, lock, reclaim};
@@ -43,12 +44,14 @@ impl Drop for OwnedAllocationHandle {
         }
         let raw = self.0;
         self.0 = 0;
-        if let Ok(driver) = driver() {
-            let _op = crate::driver_gate::enter_driver_op("cuMemRelease");
-            // SAFETY: this wrapper owns one `cuMemRelease` reference exclusively, and
+        // `cuMemRelease` holds the driver's resource lock: it runs on the release thread.
+        reclaim::defer(move |background| {
+            let driver = driver()?;
+            let _op = crate::driver_gate::enter_driver_op(background, "cuMemRelease");
+            // SAFETY: this wrapper owned one `cuMemRelease` reference exclusively, and
             // `cuMemRelease` requires no current context.
-            let _ = unsafe { driver.mem_release(raw) };
-        }
+            driver.check(unsafe { driver.mem_release(raw) }, "cuMemRelease")
+        });
     }
 }
 
@@ -60,8 +63,13 @@ pub(crate) struct ReservedAddress {
 }
 
 impl ReservedAddress {
-    pub(crate) fn reserve(driver: &Driver, bytes: usize, alignment: usize) -> Result<Self> {
-        let address = reserve_addresses(driver, bytes, alignment)?;
+    pub(crate) fn reserve(
+        background: &Background,
+        driver: &Driver,
+        bytes: usize,
+        alignment: usize,
+    ) -> Result<Self> {
+        let address = reserve_addresses(background, driver, bytes, alignment)?;
         Ok(Self { address, bytes })
     }
 
@@ -82,13 +90,18 @@ impl Drop for ReservedAddress {
         if self.address == 0 || reclaim::discarding() {
             return;
         }
-        let address = self.address;
+        let (address, bytes) = (self.address, self.bytes);
         self.address = 0;
-        if let Ok(driver) = driver() {
-            let _op = crate::driver_gate::enter_driver_op("cuMemAddressFree");
+        // `cuMemAddressFree` holds the driver's resource lock: it runs on the release thread.
+        reclaim::defer(move |background| {
+            let driver = driver()?;
+            let _op = crate::driver_gate::enter_driver_op(background, "cuMemAddressFree");
             // SAFETY: this reservation was never mapped or was unmapped before dropping.
-            let _ = unsafe { driver.mem_address_free(address, self.bytes) };
-        }
+            driver.check(
+                unsafe { driver.mem_address_free(address, bytes) },
+                "cuMemAddressFree",
+            )
+        });
     }
 }
 
@@ -119,14 +132,14 @@ impl HandleType {
     /// device attributes alone do not establish that fabric export works (it
     /// also needs an IMEX channel). The result is cached per device, and the
     /// cache lock is never held across CUDA driver calls.
-    pub fn probe(device: DeviceId) -> Result<Self> {
+    pub fn probe(background: &Background, device: DeviceId) -> Result<Self> {
         let state = crate::context::device_state(device);
         if let Some(handle_type) = *lock(state.probed_handle_type()) {
             return Ok(handle_type);
         }
 
         let _guard = DeviceGuard::new(device)?;
-        let handle_type = if fabric_usable(device)? {
+        let handle_type = if fabric_usable(background, device)? {
             Self::Fabric
         } else {
             Self::Descriptor
@@ -194,7 +207,7 @@ fn is_fabric_unsupported_error(error: &Error) -> bool {
 /// (`CUDA_ERROR_NOT_SUPPORTED` / `CUDA_ERROR_INVALID_VALUE`). Transient errors
 /// such as `CUDA_ERROR_OUT_OF_MEMORY` propagate as `Err` so [`HandleType::probe`]
 /// does not permanently cache [`HandleType::Descriptor`] on a fabric-capable GPU.
-fn fabric_usable(device: DeviceId) -> Result<bool> {
+fn fabric_usable(background: &Background, device: DeviceId) -> Result<bool> {
     let granularity = match HandleType::Fabric.granularity(device) {
         Ok(granularity) => granularity,
         Err(error) if is_fabric_unsupported_error(&error) => return Ok(false),
@@ -206,7 +219,7 @@ fn fabric_usable(device: DeviceId) -> Result<bool> {
     let mut handle = 0;
 
     let status = {
-        let _op = crate::driver_gate::enter_driver_op("cuMemCreate");
+        let _op = crate::driver_gate::enter_driver_op(background, "cuMemCreate");
         // SAFETY: the driver reads the properties and writes one handle.
         unsafe { driver.mem_create(&mut handle, granularity, &properties, 0) }
     };
@@ -220,7 +233,7 @@ fn fabric_usable(device: DeviceId) -> Result<bool> {
     let owned = unsafe { OwnedAllocationHandle::from_raw(handle) };
     let raw = owned.into_raw();
     {
-        let _op = crate::driver_gate::enter_driver_op("cuMemRelease");
+        let _op = crate::driver_gate::enter_driver_op(background, "cuMemRelease");
         driver.check(
             // SAFETY: transfers ownership of the unmapped probe allocation to `cuMemRelease`.
             unsafe { driver.mem_release(raw) },
@@ -266,9 +279,13 @@ impl ShareableHandle {
     }
 
     /// Exports one reference of `handle`, a `CUmemGenericAllocationHandle`.
-    pub(crate) fn export(handle: u64, handle_type: HandleType) -> Result<Self> {
+    pub(crate) fn export(
+        background: &Background,
+        handle: u64,
+        handle_type: HandleType,
+    ) -> Result<Self> {
         let driver = driver()?;
-        let _op = crate::driver_gate::enter_driver_op("cuMemExportToShareableHandle");
+        let _op = crate::driver_gate::enter_driver_op(background, "cuMemExportToShareableHandle");
         match handle_type {
             HandleType::Fabric => {
                 let mut bytes = [0_u8; 64];
@@ -308,12 +325,18 @@ impl ShareableHandle {
     }
 
     /// Imports a new reference to the exported physical allocation.
-    pub(in crate::memory) fn import(&self) -> Result<OwnedAllocationHandle> {
+    pub(in crate::memory) fn import(
+        &self,
+        background: &Background,
+    ) -> Result<OwnedAllocationHandle> {
         match self {
             Self::Fabric(bytes) => {
                 let driver = driver()?;
                 let mut handle = 0;
-                let _gate = crate::driver_gate::enter_driver_op("cuMemImportFromShareableHandle");
+                let _gate = crate::driver_gate::enter_driver_op(
+                    background,
+                    "cuMemImportFromShareableHandle",
+                );
                 driver.check(
                     // SAFETY: the driver reads the 64 handle bytes, live for the call, through the
                     // pointer and writes one handle to the local `handle`.
@@ -329,7 +352,7 @@ impl ShareableHandle {
                 // SAFETY: `cuMemImportFromShareableHandle` returned a fresh owned reference.
                 Ok(unsafe { OwnedAllocationHandle::from_raw(handle) })
             }
-            Self::Descriptor(fd) => import_descriptor(fd.as_fd()),
+            Self::Descriptor(fd) => import_descriptor(background, fd.as_fd()),
         }
     }
 }
@@ -338,11 +361,12 @@ impl ShareableHandle {
 /// the caller keeps: the driver reads the descriptor during the call and keeps nothing of it, so
 /// a descriptor a Storage Server lent is imported as it is, without a duplicate.
 pub(in crate::memory) fn import_descriptor(
+    background: &Background,
     descriptor: BorrowedFd<'_>,
 ) -> Result<OwnedAllocationHandle> {
     let driver = driver()?;
     let mut handle = 0;
-    let _gate = crate::driver_gate::enter_driver_op("cuMemImportFromShareableHandle");
+    let _gate = crate::driver_gate::enter_driver_op(background, "cuMemImportFromShareableHandle");
     driver.check(
         // SAFETY: the descriptor is open for the call and travels by value in the pointer
         // argument; the driver writes one handle to the local `handle`.
@@ -375,6 +399,7 @@ pub(super) fn default_import_workers(batch_len: usize) -> usize {
 /// Imports a batch of POSIX VMM descriptors on `device` using up to `max_workers` host threads,
 /// returning all handles only when every descriptor imports cleanly.
 pub(super) fn import_descriptors(
+    background: &Background,
     device: DeviceId,
     descriptors: &[&OwnedFd],
     max_workers: usize,
@@ -386,32 +411,43 @@ pub(super) fn import_descriptors(
             let handles: Vec<_> = descriptors
                 .chunks(chunk)
                 .map(|slice| {
-                    scope.spawn(move || -> Vec<Result<OwnedAllocationHandle>> {
-                        let ctx = match PrimaryContext::retain(device) {
-                            Ok(ctx) => ctx,
-                            Err(err) => {
-                                return (0..slice.len())
-                                    .map(|_| Err(Error::invalid(err.to_string())))
-                                    .collect();
-                            }
-                        };
-                        let _entered = match ctx.enter() {
-                            Ok(guard) => guard,
-                            Err(err) => {
-                                return (0..slice.len())
-                                    .map(|_| Err(Error::invalid(err.to_string())))
-                                    .collect();
-                            }
-                        };
-                        slice
-                            .iter()
-                            .map(|descriptor| import_descriptor(descriptor.as_fd()))
-                            .collect()
-                    })
+                    background.spawn_scoped(
+                        std::thread::Builder::new(),
+                        scope,
+                        move |background| -> Vec<Result<OwnedAllocationHandle>> {
+                            let ctx = match PrimaryContext::retain(device) {
+                                Ok(ctx) => ctx,
+                                Err(err) => {
+                                    return (0..slice.len())
+                                        .map(|_| Err(Error::invalid(err.to_string())))
+                                        .collect();
+                                }
+                            };
+                            let _entered = match ctx.enter() {
+                                Ok(guard) => guard,
+                                Err(err) => {
+                                    return (0..slice.len())
+                                        .map(|_| Err(Error::invalid(err.to_string())))
+                                        .collect();
+                                }
+                            };
+                            slice
+                                .iter()
+                                .map(|descriptor| import_descriptor(background, descriptor.as_fd()))
+                                .collect()
+                        },
+                    )
                 })
                 .collect();
             let mut out = Vec::with_capacity(descriptors.len());
             for handle in handles {
+                let handle = match handle {
+                    Ok(handle) => handle,
+                    Err(error) => {
+                        out.push(Err(Error::invalid(format!("starting a thread: {error}"))));
+                        continue;
+                    }
+                };
                 match handle.join() {
                     Ok(part) => out.extend(part),
                     Err(_) => out.push(Err(Error::invalid(
@@ -424,7 +460,7 @@ pub(super) fn import_descriptors(
     } else {
         descriptors
             .iter()
-            .map(|descriptor| import_descriptor(descriptor.as_fd()))
+            .map(|descriptor| import_descriptor(background, descriptor.as_fd()))
             .collect()
     };
 

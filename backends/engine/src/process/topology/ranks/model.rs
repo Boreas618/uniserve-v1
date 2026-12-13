@@ -15,6 +15,7 @@ use proto::config::{EngineArgs, WorkerGroupConfig, WorkerGroupRole};
 use crate::parallel::HostGroup;
 use crate::runner::buckets::Buckets;
 use crate::runner::step::plan::{self, JoinHook};
+use platform::Background;
 
 /// One rank's model runner: it loads the rank's model on its device, divides what the device's
 /// quota leaves among the rank's storages and builds the rank's runner. The ranks of a process
@@ -502,6 +503,7 @@ impl ModelRunner {
     /// not load.
     pub(crate) fn compile_range_markers(
         &self,
+        background: &Background,
         compiler: &crate::modules::kernels::Compiler,
         sources: &ops::compute::Sources,
     ) -> Result<Option<Vec<(DeviceId, crate::profiling::markers::Kernels)>>> {
@@ -520,8 +522,10 @@ impl ModelRunner {
                 .map(|&device| {
                     let source = &source;
                     let variants = &variants;
-                    slot_ctx.spawn_scoped(scope, move || {
-                        let images = compiler.images(device, source, variants)?;
+                    let slot_ctx = slot_ctx.clone();
+                    background.spawn_scoped(std::thread::Builder::new(), scope, move |background| {
+                        let _ctx = slot_ctx.enter();
+                        let images = compiler.images(background, device, source, variants)?;
                         let kernels = crate::profiling::markers::Kernels {
                             stamp: Arc::clone(&images[0]),
                             clock: Arc::clone(&images[1]),
@@ -534,6 +538,7 @@ impl ModelRunner {
                 .into_iter()
                 .map(|handle| {
                     handle
+                        .map_err(|error| anyhow::anyhow!("starting a range markers load: {error}"))?
                         .join()
                         .map_err(|_| anyhow::anyhow!("loading range markers panicked"))?
                 })
@@ -606,11 +611,12 @@ impl ModelRunner {
     /// meta load responds to the same weights' element types and extents without reading them.
     pub(crate) fn load_text(
         &self,
+        background: &Background,
         weights: &dyn weights::RetainedWeights,
         experts: &ExpertOrder,
     ) -> Result<Arc<crate::package::PackageModel>> {
         let drafts = self.engine_config().speculative.num_draft_tokens;
-        self.load_drafting(weights, experts, drafts)
+        self.load_drafting(background, weights, experts, drafts)
     }
 
     /// [`ModelRunner::load_text`] for a deployment that drafts `drafts` tokens a step: the model
@@ -619,11 +625,27 @@ impl ModelRunner {
     /// the serving model.
     pub(crate) fn load_drafting(
         &self,
+        background: &Background,
         weights: &dyn weights::RetainedWeights,
         experts: &ExpertOrder,
         drafts: u32,
     ) -> Result<Arc<crate::package::PackageModel>> {
-        self.opening(weights, experts, drafts, crate::package::load_with_format)
+        self.opening(
+            weights,
+            experts,
+            drafts,
+            |modules, architecture, placement, loader, bracketed, drafts| {
+                crate::package::load_with_format(
+                    background,
+                    modules,
+                    architecture,
+                    placement,
+                    loader,
+                    bracketed,
+                    drafts,
+                )
+            },
+        )
     }
 
     /// This rank's model opened over `weights` as [`ModelRunner::load_text`] opens it, without
@@ -632,11 +654,27 @@ impl ModelRunner {
     /// a plan of the rank's weights reads.
     pub(crate) fn open_text(
         &self,
+        background: &Background,
         weights: &dyn weights::RetainedWeights,
         experts: &ExpertOrder,
     ) -> Result<crate::package::Opened> {
         let drafts = self.engine_config().speculative.num_draft_tokens;
-        self.opening(weights, experts, drafts, crate::package::open_with_format)
+        self.opening(
+            weights,
+            experts,
+            drafts,
+            |modules, architecture, placement, loader, bracketed, drafts| {
+                crate::package::open_with_format(
+                    background,
+                    modules,
+                    architecture,
+                    placement,
+                    loader,
+                    bracketed,
+                    drafts,
+                )
+            },
+        )
     }
 
     /// Calls `open` (a load or an open of the model) with this rank's modules, architecture,
@@ -652,7 +690,6 @@ impl ModelRunner {
             crate::package::Placement<'_>,
             &weights::CheckpointLoader<'_>,
             &[String],
-            &str,
             (u32, &hlse::progress::Acceptance),
         ) -> weights::Result<T>,
     ) -> Result<T> {
@@ -705,7 +742,12 @@ impl ModelRunner {
         Ok(open(
             (&built, module.as_ref()),
             &architecture,
-            (&opened, mesh, (&self.member.blocks, &unread), experts),
+            (
+                (&opened, load_format),
+                mesh,
+                (&self.member.blocks, &unread),
+                experts,
+            ),
             &loader,
             &crate::probes::Probing::module_functions_for(
                 builtins,
@@ -713,7 +755,6 @@ impl ModelRunner {
                 &Arc::new(crate::stats::Store::new()),
                 &(Arc::new(registry::Unreachable) as Arc<dyn registry::Egress>),
             ),
-            load_format,
             (drafts, &acceptance),
         )?)
     }

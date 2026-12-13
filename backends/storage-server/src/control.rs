@@ -1,6 +1,7 @@
 //! Thread-control handle, socket/readiness helpers, and common protocol error constructors for
 //! the storage server ([`crate::Server`]).
 
+use std::collections::VecDeque;
 use std::io;
 use std::net::TcpListener;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -29,14 +30,14 @@ pub struct Control {
     /// Prevents the server from restarting exited children (TransferServer, connector) while the
     /// owning daemon is shutting down and draining engines before stopping the server itself.
     suppress_child_restarts: AtomicBool,
-    /// The switchover asked for; taken by the loop.
-    switchover: Mutex<Option<crate::server::Switchover>>,
-    /// The predecessor whose clients the loop re-binds to this process; taken by the loop.
-    rebind: Mutex<Option<i32>>,
-    /// Where the loop tells that it took the commit the owner told it of, while it did not take
-    /// it yet: the update that started this process committed, and no build before it takes the
-    /// server over any more.
-    commit: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    /// Queued switchover requests; drained in FIFO order by the server loop so concurrent callers
+    /// never overwrite and drop an earlier caller's channel.
+    switchover: Mutex<VecDeque<crate::server::Switchover>>,
+    /// Queued predecessor PIDs whose clients the loop re-binds to this process.
+    rebind: Mutex<VecDeque<i32>>,
+    /// Queued commit acknowledgements drained by the server loop so concurrent callers are all
+    /// notified once the loop commits.
+    commit: Mutex<VecDeque<std::sync::mpsc::Sender<()>>>,
     /// Whether the server completed switchover and released everything: set before the outcome
     /// is sent so the owner observes it immediately.
     switched: AtomicBool,
@@ -60,9 +61,9 @@ impl Control {
             wake,
             stop: AtomicBool::new(false),
             suppress_child_restarts: AtomicBool::new(false),
-            switchover: Mutex::new(None),
-            rebind: Mutex::new(None),
-            commit: Mutex::new(None),
+            switchover: Mutex::new(VecDeque::new()),
+            rebind: Mutex::new(VecDeque::new()),
+            commit: Mutex::new(VecDeque::new()),
             switched: AtomicBool::new(false),
             transfer_ready: (Mutex::new(TransferReadyState::default()), Condvar::new()),
         })
@@ -83,20 +84,19 @@ impl Control {
         self.suppress_child_restarts.load(Ordering::Acquire)
     }
 
-    /// The switchover the owner asked for since the last call.
+    /// The next switchover request queued by the owner since the last call.
     pub(crate) fn switchover(&self) -> Option<crate::server::Switchover> {
-        service::lock(&self.switchover).take()
+        service::lock(&self.switchover).pop_front()
     }
 
-    /// The predecessor whose clients the owner asked to re-bind since the last call.
+    /// The next predecessor PID queued by the owner to re-bind since the last call.
     pub(crate) fn rebinding(&self) -> Option<i32> {
-        service::lock(&self.rebind).take()
+        service::lock(&self.rebind).pop_front()
     }
 
-    /// Where to tell that the loop took the commit the owner told it of ([`Self::commit`]) since
-    /// the last call, if it told one.
+    /// The next commit acknowledgement queued by [`Self::commit`] since the last call.
     pub(crate) fn take_commit(&self) -> Option<std::sync::mpsc::Sender<()>> {
-        service::lock(&self.commit).take()
+        service::lock(&self.commit).pop_front()
     }
 
     /// Records that the server completed switchover and released everything it held.
@@ -171,7 +171,7 @@ impl Control {
     /// Asks the server to switch over to the successor process `switchover` names
     /// ([`crate::server::Switchover`]).
     pub fn switch_to(&self, switchover: crate::server::Switchover) {
-        *service::lock(&self.switchover) = Some(switchover);
+        service::lock(&self.switchover).push_back(switchover);
         self.notify();
     }
 
@@ -182,7 +182,7 @@ impl Control {
     /// it reads another hello; a server whose thread ended tells nothing: the sender drops.
     pub fn commit(&self) -> std::sync::mpsc::Receiver<()> {
         let (told, taken) = std::sync::mpsc::channel();
-        *service::lock(&self.commit) = Some(told);
+        service::lock(&self.commit).push_back(told);
         self.notify();
         taken
     }
@@ -190,7 +190,7 @@ impl Control {
     /// Asks the server, a switchover's successor, to re-bind every client and peer whose process
     /// is `predecessor` to this process, once the predecessor ended.
     pub fn rebind(&self, predecessor: i32) {
-        *service::lock(&self.rebind) = Some(predecessor);
+        service::lock(&self.rebind).push_back(predecessor);
         self.notify();
     }
 
@@ -252,4 +252,30 @@ pub(crate) fn resource(error: io::Error) -> (ErrorKind, String) {
 pub(crate) fn drain(wake: BorrowedFd<'_>) {
     let mut buffer = [0_u8; 64];
     while matches!(rustix::io::read(wake, &mut buffer), Ok(n) if n > 0) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queued_control_commands_never_overwrite_earlier_callers() {
+        let control = Control::new().unwrap();
+        let rx1 = control.commit();
+        let rx2 = control.commit();
+        control.rebind(101);
+        control.rebind(202);
+
+        let tx1 = control.take_commit().expect("first commit");
+        let tx2 = control.take_commit().expect("second commit");
+        assert!(control.take_commit().is_none());
+        tx1.send(()).unwrap();
+        tx2.send(()).unwrap();
+        rx1.recv().unwrap();
+        rx2.recv().unwrap();
+
+        assert_eq!(control.rebinding(), Some(101));
+        assert_eq!(control.rebinding(), Some(202));
+        assert_eq!(control.rebinding(), None);
+    }
 }

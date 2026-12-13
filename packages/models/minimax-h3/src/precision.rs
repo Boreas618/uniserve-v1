@@ -218,49 +218,14 @@ mod tests {
         assert!(calibrated(&stray).is_err());
     }
 
-    struct ManifestCheckpoint {
-        response: std::result::Result<Vec<u8>, String>,
-    }
-
-    impl hlse::objects::Checkpoint for ManifestCheckpoint {
-        fn file(&self, name: &str) -> Result<Vec<u8>> {
-            assert_eq!(name, MANIFEST);
-            self.response.clone().map_err(Error::new)
-        }
-    }
-
-    struct ManifestDispatcher {
-        response: std::result::Result<Vec<u8>, String>,
-    }
-
-    impl hlse::base::test_objects::Dispatcher for ManifestDispatcher {
-        fn call(
-            &mut self,
-            _handle: u32,
-            interface: &str,
-            method: u32,
-            input: &[u8],
-        ) -> Result<Vec<u8>> {
-            use hlse::interface::Interface;
-            assert_eq!(interface, "Checkpoint");
-            let mut checkpoint: Box<dyn hlse::objects::Checkpoint> = Box::new(ManifestCheckpoint {
-                response: self.response.clone(),
-            });
-            <dyn hlse::objects::Checkpoint as Interface>::dispatch(&mut *checkpoint, method, input)
-        }
-
-        fn startup(&mut self, _interface: &str) -> Result<u32> {
-            Ok(1)
-        }
-    }
-
     fn run_precisions(
         response: std::result::Result<Vec<u8>, String>,
     ) -> Result<BTreeMap<&'static str, LayerQuantization>> {
-        hlse::base::test_objects::scope(Box::new(ManifestDispatcher { response }), || {
-            hlse::checkpoint::lend_checkpoint(1, precisions)
-        })
-        .1
+        let checkpoint = match response {
+            Ok(bytes) => hlse_testing::FakeCheckpoint::new().with_file(MANIFEST, bytes),
+            Err(message) => hlse_testing::FakeCheckpoint::new().with_error(MANIFEST, message),
+        };
+        hlse_testing::with_checkpoint(checkpoint, precisions)
     }
 
     #[test]

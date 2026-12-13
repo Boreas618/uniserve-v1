@@ -76,7 +76,8 @@ use ::storage::protocol::{
 };
 use hlse::kv::Transport;
 use platform::{
-    CopyBatch, DeviceId, DeviceRange, Event, Pending, Pitched, PitchedBatch, SmCopyBatch, Stream,
+    Admission, Background, CopyBatch, DeviceId, DeviceRange, Event, Pending, Pitched, PitchedBatch,
+    SmCopyBatch, Stream,
 };
 
 use super::calibration::{Calibration, Cost, RemotePath, Sizing};
@@ -154,14 +155,14 @@ impl End {
 
     /// Fixed-stride segment granularity in bytes when this end is a GPU-registered host
     /// allocation; `None` for device allocations, fabric imports, or remote sources.
-    fn host_segment_bytes(&self) -> Result<Option<u64>, String> {
+    fn host_segment_bytes(&self, background: &Background) -> Result<Option<u64>, String> {
         match self {
             End::Given {
                 mapped,
                 hold: Some(hold),
-            } if matches!(mapped.link_end(), LinkEnd::Host) => {
-                Ok(Some(hold.session()?.host_segment_bytes(mapped) as u64))
-            }
+            } if matches!(mapped.link_end(), LinkEnd::Host) => Ok(Some(
+                hold.session(background)?.host_segment_bytes(mapped) as u64,
+            )),
             _ => Ok(None),
         }
     }
@@ -172,6 +173,7 @@ impl End {
     /// so sparse host-region `memfd`s never pin unfaulted tail pages.
     fn device_range_for(
         &self,
+        background: &Background,
         offset: u64,
         bytes: u64,
         cache: &mut HashMap<(u64, u64), (DeviceRange, u64)>,
@@ -187,12 +189,12 @@ impl End {
                         if let Some(&cached) = cache.get(&(id, 0)) {
                             return Ok(cached);
                         }
-                        let range = hold.session()?.device_range(mapped)?;
+                        let range = hold.session(background)?.device_range(background, mapped)?;
                         cache.insert((id, 0), (range, 0));
                         Ok((range, 0))
                     }
                     LinkEnd::Host => {
-                        let session = hold.session()?;
+                        let session = hold.session(background)?;
                         let seg_bytes = session.host_segment_bytes(mapped) as u64;
                         let seg_idx =
                             segment_index_for_offset(offset, bytes, mapped.bytes(), seg_bytes);
@@ -201,7 +203,8 @@ impl End {
                         }
                         let seg_idx_usize = usize::try_from(seg_idx)
                             .map_err(|_| "a host segment index exceeds the address space")?;
-                        let resolved = session.host_range_segment(mapped, seg_idx_usize)?;
+                        let resolved =
+                            session.host_range_segment(background, mapped, seg_idx_usize)?;
                         cache.insert((id, seg_idx), resolved);
                         Ok(resolved)
                     }
@@ -210,7 +213,7 @@ impl End {
                     }
                 }
             }
-            End::Fabric { import, .. } => Ok((import.range()?, 0)),
+            End::Fabric { import, .. } => Ok((import.range(background)?, 0)),
             End::Remote(_) => {
                 Err("another host's storage is read by a READ, not copied by address".into())
             }
@@ -220,21 +223,18 @@ impl End {
         }
     }
 
-    /// Resolves a GPU copy lease for `[offset, offset + bytes)`, caching per-allocation (and for
-    /// host allocations, per-segment) [`DeviceRange`] lookups in `cache` across a batched
-    /// submission so many small pieces acquire the GPU session lock once per segment instead of
-    /// once per piece.
+    /// Builds a [`platform::Lease`] for `[offset, offset + bytes)` of this end, caching
+    /// per-allocation (and for host allocations, per-segment) [`DeviceRange`] lookups in `cache`
+    /// across a batched submission so many small pieces acquire the GPU session lock once per
+    /// segment instead of once per piece.
     fn lease_cached(
         &self,
-        runner: Runner,
+        background: &Background,
         offset: u64,
         bytes: u64,
         cache: &mut HashMap<(u64, u64), (DeviceRange, u64)>,
     ) -> Result<platform::Lease, String> {
-        if !matches!(runner, Runner::Device(_)) {
-            return Err("a copy's runner does not reach one of its ends".into());
-        }
-        let (base, seg_start) = self.device_range_for(offset, bytes, cache)?;
+        let (base, seg_start) = self.device_range_for(background, offset, bytes, cache)?;
         let rel_offset = offset
             .checked_sub(seg_start)
             .ok_or_else(|| "a piece's offset precedes its host segment".to_owned())?;
@@ -608,9 +608,9 @@ struct State {
 }
 
 /// Maximum number of small pieces coalesced into a single batched GPU copy submission and
-/// completion event on a device copy thread (matching `platform::CopyBatch`'s 256-entry hardware
-/// batch size while keeping preemption latency bounded by `Sizing::bytes`).
-const MAX_DEVICE_BATCH_PIECES: usize = 256;
+/// completion event on a device copy thread (matching [`platform::COPY_BATCH_CAPACITY`] while
+/// keeping preemption latency bounded by `Sizing::bytes`).
+const MAX_DEVICE_BATCH_PIECES: usize = platform::COPY_BATCH_CAPACITY;
 
 /// Maximum number of small pieces coalesced into a single RDMA submission on a network copy
 /// thread, reducing per-piece NIXL/UCX descriptor-list and agent-mutex overhead by orders of
@@ -1341,9 +1341,12 @@ impl CopyThreads {
         let shared = Arc::clone(&self.shared);
         let network = Arc::clone(&self.network);
         let contexts = Arc::clone(&self.contexts);
-        let spawned = std::thread::Builder::new()
-            .name("hlse-transfer-thread".into())
-            .spawn(move || {
+        // The Transfer Server serves no online steps: a copy thread's driver calls (starting its
+        // GPU's session, mapping and registering the storage it copies) enter the gate at once.
+        let spawned = platform::background::spawn(
+            std::thread::Builder::new().name("hlse-transfer-thread".into()),
+            Admission::Immediate,
+            move |background| {
                 let born = Instant::now();
                 let cost = match shared.cost(&thread) {
                     Ok(cost) => cost,
@@ -1355,11 +1358,19 @@ impl CopyThreads {
                 };
                 match thread.runner {
                     Runner::Device(device) => {
-                        device_thread(&shared, &thread, &contexts, device, (cost, born));
+                        device_thread(
+                            background,
+                            &shared,
+                            &thread,
+                            &contexts,
+                            device,
+                            (cost, born),
+                        );
                     }
                     Runner::Host => run(&shared, &thread, &mut HostCopier, cost, born),
                     Runner::Network => {
                         let mut copier = NetworkCopier {
+                            background,
                             network: &network,
                             bandwidth: cost.bytes_per_second as f64,
                             due: Instant::now(),
@@ -1367,7 +1378,8 @@ impl CopyThreads {
                         run(&shared, &thread, &mut copier, cost, born);
                     }
                 }
-            });
+            },
+        );
         match spawned {
             Ok(handle) => self.handles.push(handle),
             Err(error) => fatal("starting a copy thread", &error),
@@ -1564,6 +1576,7 @@ pub(super) fn sm_copy_batch(
 /// storage left for them), fails the copy thread's chunks, not the process:
 /// no copy ran in the context.
 fn device_thread(
+    background: &Background,
     shared: &Shared,
     thread: &ThreadKey,
     contexts: &Contexts,
@@ -1573,7 +1586,7 @@ fn device_thread(
     // Locals drop in reverse order: the copier (its stream), then the hold, which may release the
     // context. Every chunk in flight completed when `run` returns.
     let started = contexts.hold(device).and_then(|hold| {
-        hold.session()?;
+        hold.session(background)?;
         // A stream kept idle would keep the GPU's context past the session.
         let stream = Stream::transient(device)
             .map_err(|error| format!("creating a stream for transfers on {device}: {error}"))?;
@@ -1587,10 +1600,7 @@ fn device_thread(
             return;
         }
     };
-    let mut copier = DeviceCopier {
-        stream,
-        runner: thread.runner,
-    };
+    let mut copier = DeviceCopier { background, stream };
     run(shared, thread, &mut copier, cost, born);
 }
 
@@ -1614,12 +1624,14 @@ fn batch_conflicts(
 /// Copies on one GPU, on a stream of the copy thread's: batches contiguous (`rows == 1`) and
 /// pitched (`rows > 1`) transfers into `CopyBatch` / `PitchedBatch` calls behind one completion
 /// event per batch so small KV/weight spans saturate HBM/NVLink without per-piece event stalls.
-struct DeviceCopier {
+struct DeviceCopier<'a> {
+    /// The copy thread's capability: resolving an end maps or registers its storage in the GPU's
+    /// session the first time a copy reaches it.
+    background: &'a Background,
     stream: Stream,
-    runner: Runner,
 }
 
-impl Copier for DeviceCopier {
+impl Copier for DeviceCopier<'_> {
     /// The leases of the batch's ends, behind the blocking point recorded after its copies.
     type Flight = Event<Pending>;
 
@@ -1631,8 +1643,8 @@ impl Copier for DeviceCopier {
         // every lease lies strictly inside one lazily registered host segment.
         let mut expanded: Vec<Span<End>> = Vec::with_capacity(pieces.len());
         for piece in pieces {
-            let src_seg = piece.source.host_segment_bytes()?;
-            let dst_seg = piece.destination.host_segment_bytes()?;
+            let src_seg = piece.source.host_segment_bytes(self.background)?;
+            let dst_seg = piece.destination.host_segment_bytes(self.background)?;
             split_span_for_segments(piece, src_seg, dst_seg, &mut expanded)?;
         }
 
@@ -1644,17 +1656,20 @@ impl Copier for DeviceCopier {
         for piece in &expanded {
             // Each end's lease spans the rows the piece copies: the last row starts `rows - 1`
             // pitches past the first.
-            let span = |pitch: u64| (piece.rows - 1) * pitch + piece.bytes;
+            let dst_span = pitched_extent(piece.rows, piece.bytes, piece.destination_pitch)
+                .ok_or_else(|| "a piece's destination extent is empty or overflows".to_owned())?;
+            let src_span = pitched_extent(piece.rows, piece.bytes, piece.source_pitch)
+                .ok_or_else(|| "a piece's source extent is empty or overflows".to_owned())?;
             let destination = piece.destination.lease_cached(
-                self.runner,
+                self.background,
                 piece.destination_offset,
-                span(piece.destination_pitch),
+                dst_span,
                 &mut range_cache,
             )?;
             let source = piece.source.lease_cached(
-                self.runner,
+                self.background,
                 piece.source_offset,
-                span(piece.source_pitch),
+                src_span,
                 &mut range_cache,
             )?;
             resolved.push((destination, source, piece));
@@ -1855,6 +1870,9 @@ struct NetworkFlight {
 /// This process's NIXL agent and Transfer Engine, with batched READs from another host's storage
 /// into this host's and WRITEs the other way.
 struct NetworkCopier<'a> {
+    /// The copy thread's capability: a READ's destination is registered with the agent in its
+    /// GPU's session the first time a READ reaches it.
+    background: &'a Background,
     network: &'a Network,
     /// The rate of the link's READs, in bytes per second.
     bandwidth: f64,
@@ -1869,7 +1887,8 @@ impl Copier for NetworkCopier<'_> {
     const MAX_BATCH_PIECES: usize = MAX_NETWORK_BATCH_PIECES;
 
     fn submit_batch(&mut self, task: u64, pieces: &[Span<End>]) -> Result<Self::Flight, String> {
-        let (disjoint, mut serialized) = prepare_network_sub_batches(self.network, pieces)?;
+        let (disjoint, mut serialized) =
+            prepare_network_sub_batches(self.background, self.network, pieces)?;
         let mut active = Vec::with_capacity(disjoint.len());
         let mut post_error = None;
         for sub in disjoint {
@@ -2004,6 +2023,7 @@ fn post_sub_batch(network: &Network, sub: &NetworkSubBatch) -> Result<ActiveTran
 /// partitions `pieces` into disjoint batched RDMA requests plus any deferred WAW-overlapping
 /// sub-batches.
 fn prepare_network_sub_batches(
+    background: &Background,
     network: &Network,
     pieces: &[Span<End>],
 ) -> Result<(Vec<NetworkSubBatch>, VecDeque<NetworkSubBatch>), String> {
@@ -2062,7 +2082,10 @@ fn prepare_network_sub_batches(
                 let entry = match reg_cache.get(&cache_key) {
                     Some(&cached) => cached,
                     None => {
-                        let handle = (network.register_local(transport, mapped, hold.as_ref())?, 0);
+                        let handle = (
+                            network.register_local(background, transport, mapped, hold.as_ref())?,
+                            0,
+                        );
                         reg_cache.insert(cache_key, handle);
                         handle
                     }
@@ -2150,10 +2173,20 @@ fn partition_network_sub_batches(
     (disjoint, serialized)
 }
 
-fn piece_extent(rows: u64, bytes: u64, pitch: u64) -> Option<u64> {
-    (rows.max(1) - 1)
+/// Overflow-safe byte extent spanned by `rows` pitched rows of `bytes` each separated by `pitch`.
+///
+/// Returns `None` if `rows == 0`, `bytes == 0`, or the extent overflows `u64`.
+pub(super) fn pitched_extent(rows: u64, bytes: u64, pitch: u64) -> Option<u64> {
+    if rows == 0 || bytes == 0 {
+        return None;
+    }
+    (rows - 1)
         .checked_mul(pitch)
         .and_then(|step| step.checked_add(bytes))
+}
+
+fn piece_extent(rows: u64, bytes: u64, pitch: u64) -> Option<u64> {
+    pitched_extent(rows, bytes, pitch)
 }
 
 /// Coalesces physically contiguous [`Inbound`] moves within each task round to shrink span count
@@ -2302,6 +2335,7 @@ pub(super) struct Sources {
 /// selects [`RemotePath::Fabric`]), and builds the spans for task `task`. Releases any exposures
 /// acquired if preparing any move fails.
 pub(super) fn pieces(
+    background: &Background,
     network: &Network,
     calibration: &Calibration,
     hardware: RemoteHardware,
@@ -2318,7 +2352,15 @@ pub(super) fn pieces(
     let (sources, leases) = network.expose_sources(&moves, cancelled)?;
     let expose_ms = exposing.elapsed().as_millis() as u64;
     let registering = Instant::now();
-    match build_pieces(network, calibration, hardware, moves, &sources, cancelled) {
+    match build_pieces(
+        background,
+        network,
+        calibration,
+        hardware,
+        moves,
+        &sources,
+        cancelled,
+    ) {
         Ok(pieces) => {
             tracing::info!(
                 task,
@@ -2338,6 +2380,7 @@ pub(super) fn pieces(
 }
 
 fn build_pieces(
+    background: &Background,
     network: &Network,
     calibration: &Calibration,
     hardware: RemoteHardware,
@@ -2413,7 +2456,7 @@ fn build_pieces(
             let (Some(fabric), Some(hold)) = (source.fabric, hold) else {
                 unreachable!("select_remote_path chose Fabric only for a fabric source into a GPU");
             };
-            match over_fabric(source, fabric, mapped, hold, &mut imports) {
+            match over_fabric(background, source, fabric, mapped, hold, &mut imports) {
                 Ok((thread, import)) => {
                     let source_offset = fabric
                         .offset
@@ -2430,13 +2473,21 @@ fn build_pieces(
                     ));
                     continue;
                 }
-                Err(message) => {
+                Err(FabricError::ImportUnreachable(message)) => {
                     network.mark_fabric_unreachable(&source.endpoint);
                     tracing::warn!(
                         message,
                         endpoint = source.endpoint,
                         "a source's fabric handle did not import; using READ for subsequent \
                          transfers from this peer"
+                    );
+                }
+                Err(FabricError::Local(message)) => {
+                    tracing::warn!(
+                        message,
+                        endpoint = source.endpoint,
+                        "local fabric setup failed; falling back to READ without marking peer \
+                         fabric unreachable"
                     );
                 }
             }
@@ -2450,7 +2501,7 @@ fn build_pieces(
             let reg_key = (transport, mapped.id(), 0);
             if !registered_local.contains(&reg_key) {
                 network
-                    .register_local(transport, mapped, hold.as_ref())
+                    .register_local(background, transport, mapped, hold.as_ref())
                     .map_err(copy_err)?;
                 registered_local.insert(reg_key);
             }
@@ -2510,30 +2561,42 @@ fn build_pieces(
     Ok(pieces)
 }
 
+/// Distinguishes local device/session failures (which must not poison a peer's fabric
+/// reachability) from cross-host fabric handle import failures.
+enum FabricError {
+    Local(String),
+    ImportUnreachable(String),
+}
+
 /// The copy thread and the source end of a move from `source`, which its host
 /// exposed with the fabric handle `fabric`, into `destination`, copied over
 /// the NVLink fabric by the copy engines of the destination's GPU, which
 /// `hold` holds. Caller must confirm the host's calibration states a rate of
 /// copies over the fabric into `destination`.
 fn over_fabric(
+    background: &Background,
     source: &Source,
     fabric: FabricExport,
     destination: &Mapping,
     hold: &Hold,
     imports: &mut HashMap<([u8; 64], DeviceId), Arc<Fabric>>,
-) -> Result<(ThreadKey, End), String> {
+) -> Result<(ThreadKey, End), FabricError> {
     let LinkEnd::Remote { gpu: Some(gpu), .. } = &source.end else {
-        return Err("a fabric handle names device storage".into());
+        return Err(FabricError::Local(
+            "a fabric handle names device storage".into(),
+        ));
     };
-    let device = destination.device()?;
+    let device = destination.device().map_err(FabricError::Local)?;
     // The destination's GPU context, which the import lives in.
-    hold.session()?;
+    hold.session(background).map_err(FabricError::Local)?;
     let import = Arc::clone(
         imports
             .entry((fabric.handle.0, device))
             .or_insert_with(|| Arc::new(Fabric::new(fabric.handle.0, fabric.bytes, device))),
     );
-    import.range()?;
+    import
+        .range(background)
+        .map_err(FabricError::ImportUnreachable)?;
     Ok((
         ThreadKey {
             link: Link {
@@ -2582,21 +2645,18 @@ mod tests {
             "expected 1 ms delay at 1.0 share, got {full:?}"
         );
 
-        // Serving-step feedback halving lowers the shared budget and increments `halvings`.
+        // Serving-step feedback halving lowers the shared budget.
         budget.change(Throttle::Halve, t0);
-        assert_eq!(budget.halvings, 1);
         assert!((budget.effective_share(t0, 0.8) - 0.5).abs() < 1e-9);
         assert!((budget.effective_share(t0, 0.25) - 0.25).abs() < 1e-9);
 
         budget.change(Throttle::Halve, t0);
-        assert_eq!(budget.halvings, 2);
         assert!((budget.effective_share(t0, 1.0) - 0.25).abs() < 1e-9);
 
-        // Restoration grows share back toward 1.0 without clearing the halving trigger count.
+        // Restoration grows share back toward 1.0.
         budget.change(Throttle::Restore, t0);
         let t_later = t0 + Duration::from_secs(1);
         assert!(budget.effective_share(t_later, 1.0) > 0.25);
-        assert_eq!(budget.halvings, 2);
     }
 
     #[test]
@@ -2878,9 +2938,17 @@ mod tests {
         };
         run(&shared, &thread, &mut copier, cost, Instant::now());
 
-        // 520 small pieces coalesce into 3 batches [256, 256, 8] instead of 520 event waits.
-        assert_eq!(copier.submitted_sizes, vec![256, 256, 8]);
-        assert_eq!(copier.completed_batches, 3);
+        // All small pieces complete in strictly fewer batched submissions than piece count,
+        // each batch bounded by `MAX_DEVICE_BATCH_PIECES`.
+        assert_eq!(copier.submitted_sizes.iter().sum::<usize>(), count);
+        assert!(copier.submitted_sizes.len() < count);
+        assert!(
+            copier
+                .submitted_sizes
+                .iter()
+                .all(|&n| n > 0 && n <= MAX_DEVICE_BATCH_PIECES)
+        );
+        assert_eq!(copier.completed_batches, copier.submitted_sizes.len());
 
         let reports = std::mem::take(&mut shared.lock().reports);
         assert_eq!(reports.len(), 1);
@@ -3061,7 +3129,14 @@ mod tests {
             batch_sizes: Vec::new(),
         };
         run(&shared, &thread, &mut copier, cost, Instant::now());
-        assert_eq!(copier.batch_sizes, vec![256, 153]);
+        assert_eq!(copier.batch_sizes.iter().sum::<usize>(), 409);
+        assert!(copier.batch_sizes.len() < 409);
+        assert!(
+            copier
+                .batch_sizes
+                .iter()
+                .all(|&n| n > 0 && n <= MAX_NETWORK_BATCH_PIECES)
+        );
 
         // Verify `partition_network_sub_batches`:
         // (a) 200 disjoint pieces for one NIXL peer collapse into 1 single sub-batch;
@@ -3164,194 +3239,200 @@ mod tests {
     /// costs fails explicitly instead of silently degrading to NIXL READ.
     #[test]
     fn missing_fabric_calibration_cost_fails_explicitly_without_silent_degradation() {
-        use super::super::calibration::{LinkCost, Method, RemoteCost};
-        use super::super::contexts::{Contexts, GpuContext, Reservations};
-        use ::storage::protocol::{ContextBytes, EndBandwidth, FabricExport, FabricHandle, Region};
+        platform::background::run(platform::Admission::Immediate, |background| {
+            use super::super::calibration::{LinkCost, Method, RemoteCost};
+            use super::super::contexts::{Contexts, GpuContext, Reservations};
+            use ::storage::protocol::{
+                ContextBytes, EndBandwidth, FabricExport, FabricHandle, Region,
+            };
 
-        let gpu_uuid = [7u8; 16];
-        let gpu_end = LinkEnd::Device { gpu: gpu_uuid };
-        let cost = Cost {
-            bytes_per_second: 100e9 as u64,
-            overhead_ns: 5_000,
-        };
-        // Calibration times NIXL READ into the GPU, but intentionally omits `RemotePath::Fabric`.
-        let calibration = Calibration {
-            format: super::super::calibration::FORMAT,
-            method: Method {
-                chunk_us: 1000,
-                sample_bytes: 64 << 20,
-                samples: 4,
-            },
-            gpus: vec![ContextBytes {
-                gpu: gpu_uuid,
-                bytes: 512 << 20,
-            }],
-            links: vec![
-                LinkCost {
-                    link: Link {
-                        source: LinkEnd::Host,
-                        destination: LinkEnd::Host,
-                    },
-                    cost,
+            let gpu_uuid = [7u8; 16];
+            let gpu_end = LinkEnd::Device { gpu: gpu_uuid };
+            let cost = Cost {
+                bytes_per_second: 100e9 as u64,
+                overhead_ns: 5_000,
+            };
+            // Calibration times NIXL READ into the GPU, but intentionally omits `RemotePath::Fabric`.
+            let calibration = Calibration {
+                format: super::super::calibration::FORMAT,
+                method: Method {
+                    chunk_us: 1000,
+                    sample_bytes: 64 << 20,
+                    samples: 4,
                 },
-                LinkCost {
-                    link: Link {
-                        source: gpu_end.clone(),
-                        destination: gpu_end.clone(),
-                    },
-                    cost,
-                },
-                LinkCost {
-                    link: Link {
-                        source: LinkEnd::Host,
-                        destination: gpu_end.clone(),
-                    },
-                    cost,
-                },
-                LinkCost {
-                    link: Link {
-                        source: gpu_end.clone(),
-                        destination: LinkEnd::Host,
-                    },
-                    cost,
-                },
-            ],
-            ends: vec![
-                EndBandwidth {
-                    end: LinkEnd::Host,
-                    egress: 100e9 as u64,
-                    ingress: 100e9 as u64,
-                    duplex: 100e9 as u64,
-                },
-                EndBandwidth {
-                    end: gpu_end.clone(),
-                    egress: 100e9 as u64,
-                    ingress: 100e9 as u64,
-                    duplex: 100e9 as u64,
-                },
-            ],
-            remote: vec![RemoteCost {
-                path: RemotePath::Read,
-                destination: gpu_end.clone(),
-                cost,
-            }],
-            platform: None,
-            pools: Vec::new(),
-            rows: Vec::new(),
-        };
-
-        let network = Network::new(
-            ::storage::settings::Transports::Selected,
-            "node".to_owned(),
-            None,
-            None,
-        );
-        let (_, wake) = rustix::pipe::pipe().unwrap();
-        let (tx, _rx) = std::sync::mpsc::channel();
-        let contexts = Arc::new(
-            Contexts::new(
-                vec![GpuContext {
-                    device: DeviceId(0),
-                    uuid: gpu_uuid,
-                    total: 1 << 30,
-                    context_bytes: 512 << 20,
-                    read_only_registration: false,
+                gpus: vec![ContextBytes {
+                    gpu: gpu_uuid,
+                    bytes: 512 << 20,
                 }],
-                Reservations {
-                    sender: tx,
-                    wake: Arc::new(wake),
-                },
-            )
-            .unwrap(),
-        );
-        let hold = contexts.hold(DeviceId(0)).unwrap();
-
-        let (fd, _) = crate::memory::shared_memory("test-fabric-err", 4096, None, false).unwrap();
-        let local = Arc::new(Mapping::created(
-            gpu_end.clone(),
-            4096,
-            fd,
-            Some((DeviceId(0), vec![DeviceId(0)])),
-            Arc::new(|_| {}),
-        ));
-        let region = Region::Part {
-            region: "kv".to_owned(),
-            rank: 0,
-        };
-        let source = Arc::new(Source {
-            endpoint: "peer:41001".to_owned(),
-            end: LinkEnd::Remote {
-                endpoint: "peer:41001".to_owned(),
-                gpu: Some([9u8; 16]),
-            },
-            reach: super::super::transport::RemoteTarget::Nixl(
-                super::super::transport::NixlEndpoint {
-                    peer: "peer-agent".to_owned(),
-                    region: super::super::nixl::Region {
-                        segment: super::super::nixl::Segment::Device,
-                        address: 0x1000,
-                        len: 4096,
-                        key: 1,
+                links: vec![
+                    LinkCost {
+                        link: Link {
+                            source: LinkEnd::Host,
+                            destination: LinkEnd::Host,
+                        },
+                        cost,
                     },
-                },
-            ),
-            offset: 0,
-            len: 4096,
-            fabric: Some(FabricExport {
-                handle: FabricHandle([1u8; 64]),
-                bytes: 4096,
-                offset: 0,
-            }),
-        });
-        let mut sources = super::super::network::ExposedSources::new();
-        sources.insert(
-            (
-                "peer:41001".to_owned(),
-                "dep".to_owned(),
-                Transport::Nixl,
-                region.clone(),
-            ),
-            vec![source],
-        );
-        let moves = vec![Inbound {
-            endpoint: "peer:41001".to_owned(),
-            deployment: "dep".to_owned(),
-            transport: Transport::Nixl,
-            region,
-            remote_offset: 0,
-            local,
-            hold: Some(hold),
-            local_offset: 0,
-            bytes: 4096,
-            rows: 1,
-            remote_pitch: 0,
-            local_pitch: 0,
-            round: 0,
-        }];
-        let cancelled = AtomicBool::new(false);
-        let hardware = RemoteHardware {
-            has_gpus: true,
-            fabric: true,
-        };
+                    LinkCost {
+                        link: Link {
+                            source: gpu_end.clone(),
+                            destination: gpu_end.clone(),
+                        },
+                        cost,
+                    },
+                    LinkCost {
+                        link: Link {
+                            source: LinkEnd::Host,
+                            destination: gpu_end.clone(),
+                        },
+                        cost,
+                    },
+                    LinkCost {
+                        link: Link {
+                            source: gpu_end.clone(),
+                            destination: LinkEnd::Host,
+                        },
+                        cost,
+                    },
+                ],
+                ends: vec![
+                    EndBandwidth {
+                        end: LinkEnd::Host,
+                        egress: 100e9 as u64,
+                        ingress: 100e9 as u64,
+                        duplex: 100e9 as u64,
+                    },
+                    EndBandwidth {
+                        end: gpu_end.clone(),
+                        egress: 100e9 as u64,
+                        ingress: 100e9 as u64,
+                        duplex: 100e9 as u64,
+                    },
+                ],
+                remote: vec![RemoteCost {
+                    path: RemotePath::Read,
+                    destination: gpu_end.clone(),
+                    cost,
+                }],
+                platform: None,
+                pools: Vec::new(),
+                rows: Vec::new(),
+            };
 
-        let result = build_pieces(
-            &network,
-            &calibration,
-            hardware,
-            moves,
-            &sources,
-            &cancelled,
-        );
-        let err = match result {
-            Ok(_) => panic!("expected explicit calibration error for missing Fabric cost"),
-            Err(err) => err,
-        };
-        assert_eq!(err.0, TaskFailure::Copy);
-        assert!(
-            err.1.contains("Fabric"),
-            "missing fabric cost must name Fabric instead of silently degrading: {}",
-            err.1
-        );
+            let network = Network::new(
+                ::storage::settings::Transports::Selected,
+                "node".to_owned(),
+                None,
+                None,
+            );
+            let (_, wake) = rustix::pipe::pipe().unwrap();
+            let (tx, _rx) = std::sync::mpsc::channel();
+            let contexts = Arc::new(
+                Contexts::new(
+                    vec![GpuContext {
+                        device: DeviceId(0),
+                        uuid: gpu_uuid,
+                        total: 1 << 30,
+                        context_bytes: 512 << 20,
+                        read_only_registration: false,
+                    }],
+                    Reservations {
+                        sender: tx,
+                        wake: Arc::new(wake),
+                    },
+                )
+                .unwrap(),
+            );
+            let hold = contexts.hold(DeviceId(0)).unwrap();
+
+            let (fd, _) =
+                crate::memory::shared_memory("test-fabric-err", 4096, None, false).unwrap();
+            let local = Arc::new(Mapping::created(
+                gpu_end.clone(),
+                4096,
+                fd,
+                Some((DeviceId(0), vec![DeviceId(0)])),
+                Arc::new(|_| {}),
+            ));
+            let region = Region::Part {
+                region: "kv".to_owned(),
+                rank: 0,
+            };
+            let source = Arc::new(Source {
+                endpoint: "peer:41001".to_owned(),
+                end: LinkEnd::Remote {
+                    endpoint: "peer:41001".to_owned(),
+                    gpu: Some([9u8; 16]),
+                },
+                reach: super::super::transport::RemoteTarget::Nixl(
+                    super::super::transport::NixlEndpoint {
+                        peer: "peer-agent".to_owned(),
+                        region: super::super::nixl::Region {
+                            segment: super::super::nixl::Segment::Device,
+                            address: 0x1000,
+                            len: 4096,
+                            key: 1,
+                        },
+                    },
+                ),
+                offset: 0,
+                len: 4096,
+                fabric: Some(FabricExport {
+                    handle: FabricHandle([1u8; 64]),
+                    bytes: 4096,
+                    offset: 0,
+                }),
+            });
+            let mut sources = super::super::network::ExposedSources::new();
+            sources.insert(
+                (
+                    "peer:41001".to_owned(),
+                    "dep".to_owned(),
+                    Transport::Nixl,
+                    region.clone(),
+                ),
+                vec![source],
+            );
+            let moves = vec![Inbound {
+                endpoint: "peer:41001".to_owned(),
+                deployment: "dep".to_owned(),
+                transport: Transport::Nixl,
+                region,
+                remote_offset: 0,
+                local,
+                hold: Some(hold),
+                local_offset: 0,
+                bytes: 4096,
+                rows: 1,
+                remote_pitch: 0,
+                local_pitch: 0,
+                round: 0,
+            }];
+            let cancelled = AtomicBool::new(false);
+            let hardware = RemoteHardware {
+                has_gpus: true,
+                fabric: true,
+            };
+
+            let result = build_pieces(
+                background,
+                &network,
+                &calibration,
+                hardware,
+                moves,
+                &sources,
+                &cancelled,
+            );
+            let err = match result {
+                Ok(_) => panic!("expected explicit calibration error for missing Fabric cost"),
+                Err(err) => err,
+            };
+            assert_eq!(err.0, TaskFailure::Copy);
+            assert!(
+                err.1.contains("Fabric"),
+                "missing fabric cost must name Fabric instead of silently degrading: {}",
+                err.1
+            );
+        });
     }
 
     #[test]

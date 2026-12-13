@@ -34,18 +34,16 @@ use super::succession::MustBeEmpty;
 use super::{Handling, Server, StorageId, invalid};
 use crate::ClientId;
 
-/// Page alignment of each exposed range inside a peer's staging (`transfer::staging::ALIGNMENT`).
-const STAGING_ALIGNMENT: u64 = 4096;
-
 /// Derives the per-wave remote staging byte budget by dividing the configured `peer_staging_bytes`
 /// cap equally across `concurrent` simultaneous derivations/workers on this host, rounded down to
-/// [`STAGING_ALIGNMENT`]. Returns `None` when `peer_staging_bytes` is unset (no artificial wave
-/// cap; bounded only by host/device quota).
+/// [`crate::transfer::staging::alignment`]. Returns `None` when `peer_staging_bytes` is unset (no
+/// artificial wave cap; bounded only by host/device quota).
 fn remote_wave_bytes(peer_staging_bytes: Option<u64>, concurrent: usize) -> Option<u64> {
     let cap = peer_staging_bytes?;
+    let align = crate::transfer::staging::alignment();
     let shares = u64::try_from(concurrent.max(1)).unwrap_or(u64::MAX);
     let raw = cap / shares;
-    Some((raw / STAGING_ALIGNMENT).max(1) * STAGING_ALIGNMENT)
+    Some((raw / align).max(1) * align)
 }
 
 /// The derivations under way.
@@ -58,6 +56,17 @@ pub(crate) struct Derives {
     /// Target device allocations awaiting the Transfer Server: the tag of the derivation each
     /// storage number belongs to.
     allocating: BTreeMap<u64, u64>,
+}
+
+impl Derives {
+    /// Active derivation tags requested by `client`.
+    pub(super) fn tags_for_client(&self, client: ClientId) -> Vec<u64> {
+        self.active
+            .iter()
+            .filter(|(_, deriving)| deriving.client == client)
+            .map(|(&tag, _)| tag)
+            .collect()
+    }
 }
 
 /// A derivation under way: the worker waiting for it, and what its copies need.
@@ -600,15 +609,15 @@ impl Server {
                 Some(message.clone())
             }
         };
-        if failure.is_some() || deriving.waves.is_empty() {
-            self.end_derive(tag, failure);
-            return;
-        }
         if !self.connections.clients.contains_key(&deriving.client) {
             self.end_derive(
                 tag,
                 Some("the worker disconnected during derivation".to_owned()),
             );
+            return;
+        }
+        if failure.is_some() || deriving.waves.is_empty() {
+            self.end_derive(tag, failure);
             return;
         }
         match self.submit_wave(tag) {
@@ -725,7 +734,7 @@ impl Server {
 /// invalid pitch, or overflowing offsets) pass through unsplit so `submit_for` rejects them with
 /// its standard validation errors.
 fn remote_waves(spans: &[(u32, Span)], wave_bytes: u64) -> Vec<Vec<(u32, Span)>> {
-    let limit = wave_bytes.max(STAGING_ALIGNMENT);
+    let limit = wave_bytes.max(crate::transfer::staging::alignment());
     let mut waves: Vec<Vec<(u32, Span)>> = Vec::new();
     let mut current: Vec<(u32, Span)> = Vec::new();
     let mut current_remote: u64 = 0;
@@ -768,7 +777,7 @@ fn remote_extent(span: &Span) -> Option<u64> {
 /// The page-aligned staging footprint of `span` on the source host (`0` for malformed spans).
 fn remote_footprint(span: &Span) -> u64 {
     remote_extent(span)
-        .and_then(|extent| extent.checked_next_multiple_of(STAGING_ALIGNMENT))
+        .and_then(|extent| extent.checked_next_multiple_of(crate::transfer::staging::alignment()))
         .unwrap_or(0)
 }
 
@@ -905,9 +914,10 @@ mod tests {
 
     #[test]
     fn large_1d_and_2d_remote_spans_split_into_bounded_waves_and_reconstruct_exact_bytes() {
-        let wave_bytes = 3 * STAGING_ALIGNMENT; // 12 KiB
-        // 1D remote span larger than 2.5 waves (30 KiB + 37 bytes).
-        let len_1d = 30 * 1024 + 37;
+        let align = crate::transfer::staging::alignment();
+        let wave_bytes = 3 * align;
+        // 1D remote span larger than 2.5 waves regardless of host page size.
+        let len_1d = (7 * align + align / 2 + 37) as usize;
         let src_1d: Vec<u8> = (0..len_1d + 128).map(|i| (i * 31 + 7) as u8).collect();
         let span_1d = Span {
             source: remote_region(),
@@ -925,11 +935,11 @@ mod tests {
         replay_waves(&waves_1d, &src_1d, &mut dst_1d, wave_bytes);
         assert_eq!(&dst_1d[16..16 + len_1d], &src_1d[64..64 + len_1d]);
 
-        // 2D pitched remote span (8 rows, row width 3000, source pitch 5000 -> extent 38000 > 12 KiB).
+        // 2D pitched remote span exceeding `wave_bytes` splits across multiple waves.
         let rows = 8_usize;
-        let row_bytes = 3000_usize;
-        let src_pitch = 5000_usize;
-        let dst_pitch = 3500_usize;
+        let row_bytes = (align / 2 + 300) as usize;
+        let src_pitch = (align + 300) as usize;
+        let dst_pitch = (align / 2 + 500) as usize;
         let src_2d: Vec<u8> = (0..rows * src_pitch + 128)
             .map(|i| (i * 17 + 3) as u8)
             .collect();

@@ -27,7 +27,7 @@ use std::ffi::{c_char, c_void};
 use std::path::Path;
 use std::sync::{Arc, Barrier, Mutex};
 
-use builder::{Build, Cache, Jobs, Key, Target};
+use builder::{Build, Cache, Jobs, Target};
 use ops::abi::MESSAGE;
 use ops::moe::ExchangeTransport;
 use ops::moe::exchange::{
@@ -35,6 +35,7 @@ use ops::moe::exchange::{
     TransportViews,
 };
 use ops::{Context, Generation, Image, Operand};
+use platform::Background;
 use platform::{DeviceAllocation, DeviceId, Stream};
 use proto::config::{BuilderConfig, positive};
 use tensor::{DType, Device, Tensor};
@@ -155,7 +156,11 @@ fn shape(rank: u32, attention: u32) -> TransportShape {
     clippy::disallowed_methods,
     reason = "integration test reads builtin kernel source files from the checkout"
 )]
-fn generations((jobs, build): &(Jobs, Arc<Build>), shape: &TransportShape) -> Vec<Arc<Generation>> {
+fn generations(
+    background: &Background,
+    (jobs, build): &(Jobs, Arc<Build>),
+    shape: &TransportShape,
+) -> Vec<Arc<Generation>> {
     let kernels = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../packages/kernels/builtin-kernels/kernels");
     let read = |rel: &str| std::fs::read_to_string(kernels.join(rel)).unwrap();
@@ -192,14 +197,14 @@ fn generations((jobs, build): &(Jobs, Arc<Build>), shape: &TransportShape) -> Ve
         ops::collective::expert_exchange(shape.args(Mode::Dispatch)).unwrap();
     }
     let launches = context.take_launches();
-    let key = Key::parse(launches[0].key.split(' ').nth(2).unwrap()).unwrap();
+    let key = launches[0].key.module_keys[0].clone();
     let request = ops::compute::request(&key).unwrap();
     let directory = jobs.ensure(&[request]).unwrap().remove(0);
 
     (0..RANKS as i32)
         .map(|rank| {
             let device = platform::Device::new(DeviceId(rank)).unwrap();
-            let image = ops::compute::load(&device, &directory).unwrap();
+            let image = ops::compute::load(background, &device, &directory).unwrap();
             Arc::new(base().with_modules([(key.clone(), Arc::new(image))]))
         })
         .collect()
@@ -213,22 +218,24 @@ struct Rank {
 }
 
 impl Rank {
-    fn new(rank: u32) -> Self {
+    fn new(background: &Background, rank: u32) -> Self {
         let id = DeviceId(rank as i32);
         Self {
             id,
             stream: Stream::with_least_priority(id).unwrap(),
-            region: Arc::new(DeviceAllocation::linear(id, REGION).unwrap()),
+            region: Arc::new(DeviceAllocation::linear(background, id, REGION).unwrap()),
         }
     }
 
     /// `host` copied to device memory the rank keeps, as a tensor of its device.
-    fn upload(&self, host: &Tensor) -> Tensor {
+    fn upload(&self, background: &Background, host: &Tensor) -> Tensor {
         let host = host.contiguous().unwrap();
         let mut bytes = Vec::new();
         host.write_bytes(&mut bytes).unwrap();
-        let allocation = Arc::new(DeviceAllocation::linear(self.id, bytes.len().max(1)).unwrap());
+        let allocation =
+            Arc::new(DeviceAllocation::linear(background, self.id, bytes.len().max(1)).unwrap());
         self.write(
+            background,
             &allocation.lease().slice(0, bytes.len() as u64).unwrap(),
             &bytes,
         );
@@ -243,15 +250,15 @@ impl Rank {
     }
 
     /// `bytes` written into the device memory `to` lends, waited for.
-    fn write(&self, to: &platform::Lease, bytes: &[u8]) {
-        platform::copy_from_host(to, bytes, &self.stream)
+    fn write(&self, background: &Background, to: &platform::Lease, bytes: &[u8]) {
+        platform::copy_from_host(background, to, bytes, &self.stream)
             .unwrap()
             .wait()
             .unwrap();
     }
 
     /// The bytes of `operand`, once the stream has passed what wrote them.
-    fn read(&self, operand: &Operand) -> Vec<u8> {
+    fn read(&self, background: &Background, operand: &Operand) -> Vec<u8> {
         let length = operand.byte_len().unwrap() as usize;
         let mut bytes = vec![0_u8; length];
         let source = operand
@@ -259,7 +266,7 @@ impl Rank {
             .unwrap()
             .narrow(operand.address(), length as u64)
             .unwrap();
-        platform::copy_to_host(&mut bytes, &source, &self.stream).unwrap();
+        platform::copy_to_host(background, &mut bytes, &source, &self.stream).unwrap();
         bytes
     }
 
@@ -372,8 +379,13 @@ fn lifecycle(transport: &Transport, shape: &TransportShape, group: *const HostGr
 }
 
 /// One rank's alltoall lifecycle: create, the trials, suspend, restore, release.
-fn alltoall_rank(rank: u32, generation: Arc<Generation>, channel: Arc<Channel>) {
-    let device = Rank::new(rank);
+fn alltoall_rank(
+    background: &Background,
+    rank: u32,
+    generation: Arc<Generation>,
+    channel: Arc<Channel>,
+) {
+    let device = Rank::new(background, rank);
     let shape = shape(rank, 0);
     let module = Transport::module(&generation, &shape).unwrap();
     let mut member = Box::new(Member {
@@ -393,8 +405,14 @@ fn alltoall_rank(rank: u32, generation: Arc<Generation>, channel: Arc<Channel>) 
     // SAFETY: `member` is boxed at a stable heap address and owned by `OwnedHostGroup`.
     let group = unsafe { OwnedHostGroup::new(abi, member) };
 
-    let mut transport =
-        Transport::create(Arc::clone(&module), group, shape, &device.stream).unwrap();
+    let mut transport = Transport::create(
+        background,
+        Arc::clone(&module),
+        group,
+        shape,
+        &device.stream,
+    )
+    .unwrap();
     let views: TransportViews = transport.views().unwrap();
     let local = EXPERTS / RANKS as usize;
     let factor: Vec<f32> = (1..=EXPERTS)
@@ -436,14 +454,21 @@ fn alltoall_rank(rank: u32, generation: Arc<Generation>, channel: Arc<Channel>) 
             hidden_host.write_bytes(&mut bytes).unwrap();
             bytes
         });
-        let state = device.upload(&hidden_host);
-        let ids =
-            device.upload(&Tensor::from_vec(routes.clone(), (rows, TOP), &Device::Cpu).unwrap());
-        let route_weights =
-            device.upload(&Tensor::from_vec(weights.clone(), (rows, TOP), &Device::Cpu).unwrap());
-        let live_word =
-            device.upload(&Tensor::from_vec(vec![count as u32], 1, &Device::Cpu).unwrap());
+        let state = device.upload(background, &hidden_host);
+        let ids = device.upload(
+            background,
+            &Tensor::from_vec(routes.clone(), (rows, TOP), &Device::Cpu).unwrap(),
+        );
+        let route_weights = device.upload(
+            background,
+            &Tensor::from_vec(weights.clone(), (rows, TOP), &Device::Cpu).unwrap(),
+        );
+        let live_word = device.upload(
+            background,
+            &Tensor::from_vec(vec![count as u32], 1, &Device::Cpu).unwrap(),
+        );
         let out = device.upload(
+            background,
             &Tensor::from_vec(vec![f32::NAN; rows * HIDDEN], (rows, HIDDEN), &Device::Cpu)
                 .unwrap()
                 .to_dtype(DType::BF16)
@@ -470,10 +495,10 @@ fn alltoall_rank(rank: u32, generation: Arc<Generation>, channel: Arc<Channel>) 
 
         // Stand in for the experts: each received row sums weight · factor over the routes to
         // this rank's experts, times the row.
-        let received = words(&device.read(&views.live))[0] as usize;
-        let states = halves(&device.read(&views.states));
-        let received_ids = words(&device.read(&views.ids));
-        let received_weights = floats(&device.read(&views.weights));
+        let received = words(&device.read(background, &views.live))[0] as usize;
+        let states = halves(&device.read(background, &views.states));
+        let received_ids = words(&device.read(background, &views.ids));
+        let received_weights = floats(&device.read(background, &views.weights));
         let mut combined = vec![0.0_f32; received * HIDDEN];
         for row in 0..received {
             let mut taken = 0.0_f32;
@@ -495,7 +520,7 @@ fn alltoall_rank(rank: u32, generation: Arc<Generation>, channel: Arc<Channel>) 
                 .unwrap()
                 .narrow(views.combined.address(), bytes.len() as u64)
                 .unwrap();
-            device.write(&to, &bytes);
+            device.write(background, &to, &bytes);
         }
         let combine = ExchangeArgs {
             state: Operand::unread(),
@@ -506,7 +531,7 @@ fn alltoall_rank(rank: u32, generation: Arc<Generation>, channel: Arc<Channel>) 
         device.run(lent, || ops::collective::expert_exchange(combine));
 
         if tokens > 0 {
-            let got = halves(&device.read(&operand(&out)));
+            let got = halves(&device.read(background, &operand(&out)));
             let mut expected = vec![0.0_f64; count * HIDDEN];
             for row in 0..count {
                 let sum: f64 = (0..TOP)
@@ -583,15 +608,17 @@ fn alltoall_rank(rank: u32, generation: Arc<Generation>, channel: Arc<Channel>) 
     }
     // The views lease the transport's memory: they go before its release, as a graph's leases do.
     drop(views);
-    transport.release().unwrap();
+    transport.release(background).unwrap();
 }
 
-/// Runs `body` on one thread per rank, each with the group's channel.
+/// Runs `body` for every rank on a thread of its own, each with the group's channel and its own
+/// capability: the ranks create, drive and release their transports as their workers' background
+/// work does.
 #[expect(
-    clippy::disallowed_methods,
+    clippy::disallowed_types,
     reason = "integration test spawns one thread per simulated rank"
 )]
-fn on_every_rank(body: impl Fn(u32, Arc<Channel>) + Send + Sync + 'static) {
+fn on_every_rank(body: impl Fn(&Background, u32, Arc<Channel>) + Send + Sync + 'static) {
     let channel = Arc::new(Channel {
         meeting: Barrier::new(RANKS as usize),
         slots: Mutex::new(vec![Vec::new(); RANKS as usize]),
@@ -600,7 +627,12 @@ fn on_every_rank(body: impl Fn(u32, Arc<Channel>) + Send + Sync + 'static) {
     let threads: Vec<_> = (0..RANKS)
         .map(|rank| {
             let (channel, body) = (Arc::clone(&channel), Arc::clone(&body));
-            std::thread::spawn(move || body(rank, channel))
+            platform::background::spawn(
+                std::thread::Builder::new(),
+                platform::Admission::Immediate,
+                move |background| body(background, rank, channel),
+            )
+            .expect("the operating system starts a thread")
         })
         .collect();
     for thread in threads {
@@ -610,24 +642,31 @@ fn on_every_rank(body: impl Fn(u32, Arc<Channel>) + Send + Sync + 'static) {
 
 #[test]
 fn two_ranks_dispatch_combine_suspend_and_restore_over_alltoall() {
-    let Some(setup) = jobs() else {
-        return;
-    };
-    let generations = Arc::new(generations(&setup, &shape(0, 0)));
-    on_every_rank(move |rank, channel| {
-        alltoall_rank(rank, Arc::clone(&generations[rank as usize]), channel);
-    });
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let Some(setup) = jobs() else {
+            return;
+        };
+        let generations = Arc::new(generations(background, &setup, &shape(0, 0)));
+        on_every_rank(move |background, rank, channel| {
+            alltoall_rank(
+                background,
+                rank,
+                Arc::clone(&generations[rank as usize]),
+                channel,
+            );
+        });
+    })
 }
 
 /// Creates the transport of a group with `attention` leading ranks without experts on every
 /// rank, states its footprint, and releases it.
-fn created_and_released(attention: u32) {
+fn created_and_released(background: &Background, attention: u32) {
     let Some(setup) = jobs() else {
         return;
     };
-    let generations = Arc::new(generations(&setup, &shape(0, attention)));
-    on_every_rank(move |rank, channel| {
-        let device = Rank::new(rank);
+    let generations = Arc::new(generations(background, &setup, &shape(0, attention)));
+    on_every_rank(move |background, rank, channel| {
+        let device = Rank::new(background, rank);
         let shape = shape(rank, attention);
         let generation = &generations[rank as usize];
         let module: Arc<Image> = Transport::module(generation, &shape).unwrap();
@@ -650,7 +689,8 @@ fn created_and_released(attention: u32) {
         };
         // SAFETY: `member` is boxed at a stable heap address and owned by `OwnedHostGroup`.
         let group = unsafe { OwnedHostGroup::new(abi, member) };
-        let transport = Transport::create(module, group, shape, &device.stream).unwrap();
+        let transport =
+            Transport::create(background, module, group, shape, &device.stream).unwrap();
         let views = transport.views().unwrap();
         assert_ne!(
             views.states.address(),
@@ -659,11 +699,13 @@ fn created_and_released(attention: u32) {
         );
         // The views lease the transport's memory: they go before its release.
         drop(views);
-        transport.release().unwrap();
+        transport.release(background).unwrap();
     });
 }
 
 #[test]
 fn a_deepep_transport_over_an_attention_rank_is_created_and_released() {
-    created_and_released(1);
+    platform::background::run(platform::Admission::Immediate, |background| {
+        created_and_released(background, 1);
+    })
 }

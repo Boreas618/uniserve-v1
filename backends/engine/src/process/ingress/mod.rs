@@ -910,7 +910,7 @@ impl EpochLoop {
     /// and returns either an immediate wire reply or a [`wire::ComputeTask`] for `Leader::submit`.
     pub(in crate::process) fn handle_bytes(&mut self, front: usize, req: wire::HandleBytes) {
         let handlers = Arc::clone(&self.services.handlers);
-        let router_core = service::lock(&self.services.router).core();
+        let router_core = self.services.router.core();
         let (builtins, package) = (
             Arc::clone(&self.generations.options.builtins),
             self.generations.options.package.clone(),
@@ -924,7 +924,7 @@ impl EpochLoop {
             .as_ref()
             .map(|e| e.schedulers.bounds.limits.clone());
         let fallback_max_logprobs = self.generations.options.max_logprobs;
-        let engine_config = Arc::new(self.launch.engine_config.clone());
+        let engine_config = Arc::clone(&self.engine_config);
         let probes = Arc::clone(&self.requests.next_request);
         let arrived_at = registry::clock::now();
         // The trace id the daemon gave the request the bytes may complete: every stage of its
@@ -1027,7 +1027,7 @@ impl EpochLoop {
         };
         self.dispatch(FnJob::new(
             lane,
-            move || {
+            move |_| {
                 let result = (|| -> Result<Option<wire::operated::Reports>> {
                     // The request is the pooled thread's while it handles it: a service its packages
                     // call meanwhile (the media a processor reads) records its stages under the
@@ -1504,7 +1504,7 @@ impl EpochLoop {
                 let id = reply_to.load(Ordering::Acquire);
                 (id, result)
             },
-            move |(id, result), proc| proc.operated(front, id, result),
+            move |(id, result), proc, _| proc.operated(front, id, result),
         ));
     }
 
@@ -1570,7 +1570,7 @@ impl EpochLoop {
             .as_ref()
             .and_then(|engine| engine.observability.probing.clone());
 
-        self.dispatch(OperatedJob::new(Lane::WorkPool, front, req.id, move || {
+        self.dispatch(OperatedJob::new(Lane::WorkPool, front, req.id, move |_| {
             let mut session = match service::msgpack::decode::<FormatSession>(&req.session)
                 .map_err(|err| anyhow::anyhow!("decoding format session: {err}"))?
             {
@@ -1650,14 +1650,14 @@ impl EpochLoop {
     /// scheduler, lent to the deployment's `Schedule::pick` over the slots the leader states, as
     /// `HandleBytes` lends it for a request it lowers.
     pub(in crate::process) fn route(&mut self, front: usize, req: wire::Route) {
-        let router_core = service::lock(&self.services.router).core();
+        let router_core = self.services.router.core();
         let (builtins, package) = (
             Arc::clone(&self.generations.options.builtins),
             self.generations.options.package.clone(),
         );
-        let engine_config = Arc::new(self.launch.engine_config.clone());
+        let engine_config = Arc::clone(&self.engine_config);
 
-        self.dispatch(OperatedJob::new(Lane::WorkPool, front, req.id, move || {
+        self.dispatch(OperatedJob::new(Lane::WorkPool, front, req.id, move |_| {
             let decoded = proto::request::Request::decode_wire(&req.request)
                 .map_err(|err| anyhow::anyhow!("the routed request: {err}"))?;
             let slots: Vec<router::Slot> = req.slots.iter().map(router::Slot::from).collect();
@@ -1681,8 +1681,8 @@ impl EpochLoop {
                     &slots,
                     Some(req.waiter),
                 ),
-                (proto::request::Request::Media(_), Some(current)) => {
-                    (current < slots.len()).then_some((current, current))
+                (proto::request::Request::Media(_), Some(_)) => {
+                    anyhow::bail!("media requests do not support held re-routing");
                 }
                 (proto::request::Request::Media(_), None) => slots
                     .iter()
@@ -1701,14 +1701,14 @@ impl EpochLoop {
     /// `RouteBatch`: sequentially re-evaluates a batch of live held generation requests over
     /// `req.slots` in one `Schedule::pick` checkout, accumulating working slot loads across items.
     pub(in crate::process) fn route_batch(&mut self, front: usize, req: wire::RouteBatch) {
-        let router_core = service::lock(&self.services.router).core();
+        let router_core = self.services.router.core();
         let (builtins, package) = (
             Arc::clone(&self.generations.options.builtins),
             self.generations.options.package.clone(),
         );
-        let engine_config = Arc::new(self.launch.engine_config.clone());
+        let engine_config = Arc::clone(&self.engine_config);
 
-        self.dispatch(OperatedJob::new(Lane::WorkPool, front, req.id, move || {
+        self.dispatch(OperatedJob::new(Lane::WorkPool, front, req.id, move |_| {
             let slots: Vec<router::Slot> = req.slots.iter().map(router::Slot::from).collect();
             let routed = router_core.route_held_batch(
                 &engine_config,
@@ -1732,7 +1732,7 @@ impl EpochLoop {
     /// `sync.reporting` is present, toggles per-step `CacheDelta` emission on every local
     /// scheduler.
     pub(in crate::process) fn apply_cache_sync(&mut self, sync: wire::CacheSync) {
-        let router_core = service::lock(&self.services.router).core();
+        let router_core = self.services.router.core();
         router_core.apply_cache_sync(&sync);
         if let Some(enabled) = sync.reporting {
             self.cache_reporting = enabled;
@@ -1757,7 +1757,7 @@ impl EpochLoop {
             self.generations.options.package.clone(),
         );
 
-        self.dispatch(OperatedJob::new(Lane::WorkPool, front, req.id, move || {
+        self.dispatch(OperatedJob::new(Lane::WorkPool, front, req.id, move |_| {
             let handlers::Subscription {
                 key,
                 request,
@@ -1804,7 +1804,7 @@ impl EpochLoop {
             Lane::AdminPool,
             front,
             req.id,
-            move || {
+            move |_| {
                 let handlers::Subscription {
                     key,
                     mut request,
@@ -1862,7 +1862,7 @@ fn ask_daemon_fetch(
     let (answer, answered) = crossbeam_channel::bounded(1);
     // Registered before the ask is sent, so an answer that arrives at once finds it.
     service::lock(fetches).insert(asked, (front, answer));
-    let sent = control.post(move |proc| {
+    let sent = control.post(move |proc, _| {
         proc.operated(front, asked, Ok(Some(report)));
     });
     if !sent {

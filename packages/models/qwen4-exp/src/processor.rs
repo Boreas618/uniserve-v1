@@ -2,40 +2,25 @@
 //! chat template, `<think>` reasoning, and tool calls written as XML function/parameter tags.
 //! The model computes text alone and refuses conversations carrying images.
 
-use chat::{Chat, Formats, ToolCallFormat};
-use hlse::checkpoint::Checkpoint;
-use hlse::processor::{Completion, Messages, Processor, Prompt, RenderError};
+use chat::{ChatFormat, ChatProcessor, Formats, ToolCallFormat};
 
-/// What Qwen3.8 Flash Next writes; its prompts take no images.
-const FORMATS: Formats = Formats {
-    reasoning: Some(chat::output::THINK),
-    tool_calls: Some(ToolCallFormat::Xml),
-    images: None,
-};
+/// Format configuration for Qwen4-Exp: `<think>` reasoning, XML tool calls, text-only prompts.
+pub struct Qwen4ExpFormat;
 
-/// Qwen3.8 Flash Next's text-only processor.
-pub struct Qwen4ExpProcessor(Chat);
-
-impl Processor for Qwen4ExpProcessor {
-    fn open(checkpoint: &Checkpoint) -> hlse::Result<Self> {
-        Chat::open(checkpoint, FORMATS).map(Self)
-    }
-
-    fn render(&self, messages: &Messages) -> Result<Prompt, RenderError> {
-        self.0.render(messages)
-    }
-
-    fn parse(&self, completion: &Completion) -> hlse::Result<Vec<u8>> {
-        self.0.parse(completion)
-    }
-
-    fn delimiters(&self) -> Vec<String> {
-        self.0.delimiters()
-    }
+impl ChatFormat for Qwen4ExpFormat {
+    const FORMATS: Formats = Formats {
+        reasoning: Some(chat::output::THINK),
+        tool_calls: Some(ToolCallFormat::Xml),
+        images: None,
+    };
 }
+
+/// Qwen4-Exp's text-only processor.
+pub type Qwen4ExpProcessor = ChatProcessor<Qwen4ExpFormat>;
 
 #[cfg(test)]
 mod tests {
+    use hlse::processor::{Messages, Processor};
     use hlse::{Error, Result as SdkResult};
 
     use super::*;

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use super::dual::SegmentBacking;
 use super::physical::PhysicalAllocation;
 use super::range::VirtualRange;
+use crate::Background;
 use crate::context::DeviceState;
 use crate::driver::driver;
 use crate::{Result, reclaim};
@@ -85,8 +86,8 @@ impl ReleasedSegments {
         let mut released = reclaim::Completion::done();
 
         let unmapped = self.defer_release_with(|raw_handles, reservations| {
-            released = reclaim::defer_observed(move || {
-                release_handles_on_reclaimer(raw_handles, reservations)
+            released = reclaim::defer_observed(move |background| {
+                release_handles_on_reclaimer(background, raw_handles, reservations)
             });
         });
 
@@ -154,6 +155,7 @@ fn release_handles_with(
 /// `driver_gate::enter_driver_op`, updates each handle's originating `DeviceState::created_bytes`,
 /// and drops private reservations strictly after physical HBM returns to the driver.
 fn release_handles_on_reclaimer(
+    background: &Background,
     raw_handles: Vec<ReleaseHandle>,
     reservations: Vec<crate::private::PrivateReservation>,
 ) -> Result<()> {
@@ -163,7 +165,7 @@ fn release_handles_on_reclaimer(
     }
     let driver = driver()?;
     release_handles_with(raw_handles, reservations, |raw| {
-        let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
+        let _gate = crate::driver_gate::enter_driver_op(background, "cuMemRelease");
         // SAFETY: caller detached the sole remaining handle reference after all
         // virtual mappings were unmapped.
         driver.check(unsafe { driver.mem_release(raw) }, "cuMemRelease")
@@ -381,7 +383,7 @@ mod tests {
         };
         async_batch
             .defer_release_with(move |handles, _reservations| {
-                reclaim::defer(move || {
+                reclaim::defer(move |_background| {
                     let _ = tx.send((std::thread::current().id(), handle_pairs(&handles)));
                     Ok(())
                 });
@@ -400,55 +402,57 @@ mod tests {
     #[test]
     fn released_segments_decrements_originating_device_state_on_reclaimer_without_touching_process_table()
      {
-        let device = DeviceId(0);
-        let process_before = crate::created_bytes(device);
+        crate::background::run(crate::Admission::Immediate, |background| {
+            let device = DeviceId(0);
+            let process_before = crate::created_bytes(device);
 
-        let scope = TestDeviceScope::new();
-        let _entered = scope.enter();
-        let alloc = Arc::new(PhysicalAllocation::synthetic_for_test(device, 0x5555, 8192));
-        assert_eq!(crate::created_bytes(device), 8192);
+            let scope = TestDeviceScope::new();
+            let _entered = scope.enter();
+            let alloc = Arc::new(PhysicalAllocation::synthetic_for_test(device, 0x5555, 8192));
+            assert_eq!(crate::created_bytes(device), 8192);
 
-        let caller_tid = std::thread::current().id();
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let mut batch = ReleasedSegments {
-            unmap_result: Ok(()),
-            items: vec![ReleasedItem::Dual {
-                backing: SegmentBacking::Created(alloc),
-                reservation: None,
-            }],
-        };
-        batch
-            .defer_release_with(move |handles, reservations| {
-                reclaim::defer(move || {
-                    let mut released_raws = Vec::new();
-                    let outcome = release_handles_with(handles, reservations, |raw| {
-                        released_raws.push(raw);
-                        Ok(())
+            let caller_tid = std::thread::current().id();
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let mut batch = ReleasedSegments {
+                unmap_result: Ok(()),
+                items: vec![ReleasedItem::Dual {
+                    backing: SegmentBacking::Created(alloc),
+                    reservation: None,
+                }],
+            };
+            batch
+                .defer_release_with(move |handles, reservations| {
+                    reclaim::defer(move |_background| {
+                        let mut released_raws = Vec::new();
+                        let outcome = release_handles_with(handles, reservations, |raw| {
+                            released_raws.push(raw);
+                            Ok(())
+                        });
+                        let _ = tx.send((std::thread::current().id(), released_raws));
+                        outcome
                     });
-                    let _ = tx.send((std::thread::current().id(), released_raws));
-                    outcome
-                });
-            })
-            .unwrap();
+                })
+                .unwrap();
 
-        let (worker_tid, released_raws) = rx
-            .recv_timeout(std::time::Duration::from_secs(2))
-            .expect("reclaimer thread must complete deferred physical release");
-        reclaim::flush().unwrap();
+            let (worker_tid, released_raws) = rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("reclaimer thread must complete deferred physical release");
+            reclaim::flush(background).unwrap();
 
-        assert_ne!(worker_tid, caller_tid);
-        assert_eq!(released_raws, vec![0x5555]);
-        assert_eq!(
-            crate::created_bytes(device),
-            0,
-            "originating TestDeviceScope DeviceState::created_bytes must return to 0"
-        );
+            assert_ne!(worker_tid, caller_tid);
+            assert_eq!(released_raws, vec![0x5555]);
+            assert_eq!(
+                crate::created_bytes(device),
+                0,
+                "originating TestDeviceScope DeviceState::created_bytes must return to 0"
+            );
 
-        drop(_entered);
-        assert_eq!(
-            crate::created_bytes(device),
-            process_before,
-            "PROCESS_DEVICES created_bytes must remain completely untouched"
-        );
+            drop(_entered);
+            assert_eq!(
+                crate::created_bytes(device),
+                process_before,
+                "PROCESS_DEVICES created_bytes must remain completely untouched"
+            );
+        })
     }
 }

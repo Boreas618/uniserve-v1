@@ -240,53 +240,6 @@ impl Storage {
         }
     }
 
-    pub(crate) fn avg_pool2d(
-        &self,
-        layout: &Layout,
-        kernel_size: (usize, usize),
-        stride: (usize, usize),
-    ) -> Result<Self> {
-        match self {
-            Self::Cpu(storage) => Ok(Self::Cpu(storage.avg_pool2d(
-                layout,
-                kernel_size,
-                stride,
-            )?)),
-            Self::Backend(storage) => Ok(Self::Backend(storage.avg_pool2d(
-                layout,
-                kernel_size,
-                stride,
-            )?)),
-        }
-    }
-
-    pub(crate) fn max_pool2d(
-        &self,
-        layout: &Layout,
-        kernel_size: (usize, usize),
-        stride: (usize, usize),
-    ) -> Result<Self> {
-        match self {
-            Self::Cpu(storage) => Ok(Self::Cpu(storage.max_pool2d(
-                layout,
-                kernel_size,
-                stride,
-            )?)),
-            Self::Backend(storage) => Ok(Self::Backend(storage.max_pool2d(
-                layout,
-                kernel_size,
-                stride,
-            )?)),
-        }
-    }
-
-    pub(crate) fn upsample_nearest2d(&self, layout: &Layout, h: usize, w: usize) -> Result<Self> {
-        match self {
-            Self::Cpu(storage) => Ok(Self::Cpu(storage.upsample_nearest2d(layout, h, w)?)),
-            Self::Backend(storage) => Ok(Self::Backend(storage.upsample_nearest2d(layout, h, w)?)),
-        }
-    }
-
     pub(crate) fn where_cond(
         &self,
         layout: &Layout,

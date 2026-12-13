@@ -79,12 +79,18 @@ use crate::worker::completion::{
 use crate::worker::{Error, Result};
 use service::lock;
 
-/// Recorded peer-loss reason and whether only orderly `Closing` frames were observed.
-/// Protected by one mutex so abrupt `lose()` always overrides `peer_closing()` atomically.
+/// Lifecycle state of an engine process's peer links, protected by one mutex so abrupt `lose()`
+/// always overrides `peer_closing()` atomically and no duplicate atomic flags can drift.
 #[derive(Default)]
-struct LivenessState {
-    reason: Option<String>,
-    peer_closed_in_order: bool,
+enum LivenessState {
+    #[default]
+    Serving,
+    /// The scheduler node closed this peer's link in order.
+    ClosedByHead,
+    /// A peer host closed its link in order after sending [`MainProcessResponse::Closing`].
+    PeerOrderlyClose(String),
+    /// A peer link was lost abruptly (overrides any prior orderly peer close).
+    Lost(String),
 }
 
 /// Whether the processes at the far ends of an engine process's peer links still serve, and the
@@ -96,10 +102,7 @@ struct LivenessState {
 /// the scheduler node closed in order ([`MainProcessRequest::Close`]) is no loss: it records the
 /// epoch's end and calls the same callback, and the peer's control thread ends in order.
 pub struct Liveness {
-    lost: AtomicBool,
     state: Mutex<LivenessState>,
-    /// The scheduler node closed this peer's link in order.
-    closed: AtomicBool,
     /// Shared epoch cancellation primitive triggered synchronously on `StopEpoch` / `SIGTERM` /
     /// `Shutdown` so simultaneous peer disconnects during orderly teardown are never classified as
     /// abrupt peer loss.
@@ -126,9 +129,7 @@ impl Liveness {
         close_timeout: Duration,
     ) -> Arc<Self> {
         Arc::new(Self {
-            lost: AtomicBool::new(false),
-            state: Mutex::new(LivenessState::default()),
-            closed: AtomicBool::new(false),
+            state: Mutex::new(LivenessState::Serving),
             cancel,
             close_timeout,
             callback,
@@ -158,33 +159,41 @@ impl Liveness {
 
     /// The first reason a link was lost, once one was.
     pub(crate) fn lost(&self) -> Option<String> {
-        if !self.lost.load(Ordering::Acquire) {
-            return None;
+        match &*lock(&self.state) {
+            LivenessState::PeerOrderlyClose(reason) | LivenessState::Lost(reason) => {
+                Some(reason.clone())
+            }
+            LivenessState::Serving | LivenessState::ClosedByHead => None,
         }
-        lock(&self.state).reason.clone()
     }
 
     /// Whether the scheduler node closed this peer's link in order: the epoch ends, and the peer
     /// with it.
     pub(crate) fn closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
+        matches!(&*lock(&self.state), LivenessState::ClosedByHead)
     }
 
     /// Whether the peer disconnection recorded on the scheduler node came strictly from an
     /// explicit [`MainProcessResponse::Closing`] orderly-close frame (never from an abrupt crash
     /// or `SIGKILL`).
     pub(crate) fn peer_closed_in_order(&self) -> bool {
-        if !self.lost.load(Ordering::Acquire) {
-            return false;
-        }
-        lock(&self.state).peer_closed_in_order
+        matches!(&*lock(&self.state), LivenessState::PeerOrderlyClose(_))
     }
 
     /// Records that the scheduler node closed this peer's link in order, and calls the control
     /// thread's callback the first time.
     pub(super) fn close(&self) {
-        if !self.closed.swap(true, Ordering::AcqRel) {
-            tracing::info!("the scheduler node closed this peer's link: the epoch ends");
+        let notify = {
+            let mut state = lock(&self.state);
+            if matches!(*state, LivenessState::ClosedByHead) {
+                false
+            } else {
+                tracing::info!("the scheduler node closed this peer's link: the epoch ends");
+                *state = LivenessState::ClosedByHead;
+                true
+            }
+        };
+        if notify {
             (self.callback)();
         }
     }
@@ -203,17 +212,16 @@ impl Liveness {
         }
         let first = {
             let mut state = lock(&self.state);
-            let first = state.reason.is_none();
-            if first {
+            if matches!(*state, LivenessState::Serving) {
                 tracing::info!(
                     %reason,
                     "a peer engine process closed its link in order"
                 );
-                state.reason = Some(reason);
-                state.peer_closed_in_order = true;
-                self.lost.store(true, Ordering::Release);
+                *state = LivenessState::PeerOrderlyClose(reason);
+                true
+            } else {
+                false
             }
-            first
         };
         if first {
             (self.callback)();
@@ -236,18 +244,23 @@ impl Liveness {
         }
         // An abrupt peer loss always overrides any earlier orderly peer close so a real crash on
         // another peer host is never classified as orderly retirement.
-        let first = {
+        let notify = {
             let mut state = lock(&self.state);
-            let first = state.reason.is_none();
-            let was_orderly = std::mem::replace(&mut state.peer_closed_in_order, false);
-            if first || was_orderly {
-                tracing::error!(%reason, "a peer link of this engine process was lost");
-                state.reason = Some(reason);
+            match &*state {
+                LivenessState::Serving => {
+                    tracing::error!(%reason, "a peer link of this engine process was lost");
+                    *state = LivenessState::Lost(reason);
+                    true
+                }
+                LivenessState::PeerOrderlyClose(_) => {
+                    tracing::error!(%reason, "a peer link of this engine process was lost");
+                    *state = LivenessState::Lost(reason);
+                    false
+                }
+                LivenessState::ClosedByHead | LivenessState::Lost(_) => false,
             }
-            self.lost.store(true, Ordering::Release);
-            first
         };
-        if first {
+        if notify {
             (self.callback)();
         }
     }
@@ -701,12 +714,13 @@ fn deliver_room_ask(room_asks: &Mutex<RoomAskSink>, ask: RoomAsk) {
 
 /// Per-group delivery state for unsolicited [`MainProcessResponse::ColdAdmitted`] notifications
 /// arriving from a peer host: buffers early signals per `GroupId` until `Route::new` attaches
-/// that group's coordinator handler, so multiple groups sharing one peer link never overwrite
-/// each other.
+/// that group's coordinator handler, and drops late signals once `clear_cold_admitted` closes a
+/// group so retired groups never accumulate unbounded pending entries.
 #[derive(Default)]
 struct ColdDispatch {
     handlers: BTreeMap<GroupId, ColdNotify>,
     pending: BTreeMap<GroupId, Vec<(u64, Key)>>,
+    closed: std::collections::BTreeSet<GroupId>,
 }
 
 /// What a sanitizer on a peer host asks of the scheduler node over the peer link about a
@@ -757,12 +771,15 @@ fn deliver_slot_ask(rank: u32, slot_asks: &Mutex<Option<SlotAskHandler>>, ask: P
 }
 
 /// Delivers `(generation, key)` to `group`'s attached cold-admission callback outside the lock,
-/// or buffers it while `Route::new` has not attached `group`'s callback yet.
+/// buffers it while `Route::new` has not attached `group`'s callback yet, or drops it once
+/// `group` has been detached/closed.
 fn deliver_cold(cold: &Mutex<ColdDispatch>, group: GroupId, generation: u64, key: Key) {
     let delivery = {
         let mut dispatch = lock(cold);
         if let Some(handler) = dispatch.handlers.get(&group) {
             Some((Arc::clone(handler), key))
+        } else if dispatch.closed.contains(&group) {
+            None
         } else {
             dispatch
                 .pending
@@ -925,6 +942,7 @@ impl Remote {
     pub(super) fn on_cold_admitted(&self, group: GroupId, callback: ColdNotify) {
         let buffered = {
             let mut dispatch = lock(&self.cold);
+            dispatch.closed.remove(&group);
             dispatch.handlers.insert(group, Arc::clone(&callback));
             dispatch.pending.remove(&group).unwrap_or_default()
         };
@@ -934,11 +952,12 @@ impl Remote {
     }
 
     /// Detaches any cold-capture admission handler and clears buffered events for `group` when the
-    /// owning [`super::route::Route`] drops.
+    /// owning [`super::route::Route`] drops, marking `group` closed so late arrivals are dropped.
     pub(super) fn clear_cold_admitted(&self, group: GroupId) {
         let mut dispatch = lock(&self.cold);
         dispatch.handlers.remove(&group);
         dispatch.pending.remove(&group);
+        dispatch.closed.insert(group);
     }
 
     /// Attaches the route's handler of the sanitizer slot asks of this peer

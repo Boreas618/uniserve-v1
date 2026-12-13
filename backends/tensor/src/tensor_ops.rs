@@ -630,45 +630,6 @@ impl Tensor {
         })
     }
 
-    pub fn avg_pool2d(&self, sz: usize) -> Result<Self> {
-        if sz == 0 {
-            bail!("avg_pool2d kernel size must be non-zero")
-        }
-        let kernel_size = (sz, sz);
-        let stride = (sz, sz);
-        let (n, c, h, w) = self.shape().dims4()?;
-        if h < sz || w < sz {
-            bail!("kernel-size {kernel_size:?} is larger than the input size {h},{w}")
-        }
-        let h_out = (h - sz) / sz + 1;
-        let w_out = (w - sz) / sz + 1;
-        let storage = self.with_storage(|s| s.avg_pool2d(self.layout(), kernel_size, stride))?;
-        Ok(Tensor::of_storage(storage, (n, c, h_out, w_out)))
-    }
-
-    pub fn max_pool2d(&self, sz: usize) -> Result<Self> {
-        if sz == 0 {
-            bail!("max_pool2d kernel size must be non-zero")
-        }
-        let kernel_size = (sz, sz);
-        let stride = (sz, sz);
-        let (n, c, h, w) = self.shape().dims4()?;
-        if h < sz || w < sz {
-            bail!("kernel-size {kernel_size:?} is larger than the input size {h},{w}")
-        }
-        let h_out = (h - sz) / sz + 1;
-        let w_out = (w - sz) / sz + 1;
-        let storage = self.with_storage(|s| s.max_pool2d(self.layout(), kernel_size, stride))?;
-        Ok(Tensor::of_storage(storage, (n, c, h_out, w_out)))
-    }
-
-    pub fn upsample_nearest2d(&self, target_h: usize, target_w: usize) -> Result<Self> {
-        let (n, c, _h, _w) = self.shape().dims4()?;
-        let storage =
-            self.with_storage(|s| s.upsample_nearest2d(self.layout(), target_h, target_w))?;
-        Ok(Tensor::of_storage(storage, (n, c, target_h, target_w)))
-    }
-
     fn conv1d_single_group(&self, kernel: &Self, params: &ParamsConv1D) -> Result<Self> {
         let storage = Tensor::with_two_storages(self, kernel, |inp_s, k_s| {
             inp_s.conv1d(self.layout(), k_s, kernel.layout(), params)

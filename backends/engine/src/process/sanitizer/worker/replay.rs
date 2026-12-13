@@ -9,7 +9,7 @@ use std::time::Instant;
 use anyhow::{Context as _, Result, anyhow, bail};
 use half::{bf16, f16};
 use platform::driver_gate::GroupMode;
-use platform::{DeviceId, PinnedBuffer, Stream};
+use platform::{Background, DeviceId, PinnedBuffer, Stream};
 use serde::{Deserialize, Serialize};
 use tensor::{DType, Tensor};
 
@@ -757,6 +757,7 @@ fn dispatch_host_step(
 /// decode or repeated bucket in `plan`, returning the set of bucket indices captured cleanly by
 /// every participating rank across all hosts.
 fn capture_shadow_buckets(
+    background: &Background,
     ranks: &mut [GoldenRank],
     candidates: Option<&mut [Candidate]>,
     plan: &ReplayPlan,
@@ -813,7 +814,7 @@ fn capture_shadow_buckets(
                 let kernels = Arc::clone(kernels);
                 let wanted = &wanted;
                 let cancel = Arc::clone(cancel);
-                spawn_rank(scope, index, move || {
+                spawn_rank(background, scope, index, move |background| {
                     let runner = service::lock(&runner_arc);
                     let graphs = Forward::graphs(&*runner);
                     let mut cached = BTreeSet::new();
@@ -827,9 +828,13 @@ fn capture_shadow_buckets(
                             cached.insert(bucket_idx);
                             continue;
                         }
-                        match graphs.plan_shadow_bucket(&*runner, bucket, &kernels, || {
-                            runner.shadow_forward(bucket).map(drop)
-                        }) {
+                        match graphs.plan_shadow_bucket(
+                            background,
+                            &*runner,
+                            bucket,
+                            &kernels,
+                            || runner.shadow_forward(bucket).map(drop),
+                        ) {
                             Ok(_) => planned.push(bucket_idx),
                             Err(error) => {
                                 tracing::info!(
@@ -881,7 +886,7 @@ fn capture_shadow_buckets(
                     let kernels = Arc::clone(kernels);
                     let local_ready = &local_ready;
                     let cancel = Arc::clone(cancel);
-                    spawn_rank(scope, index, move || {
+                    spawn_rank(background, scope, index, move |background| {
                         let runner = service::lock(&runner_arc);
                         let graphs = Forward::graphs(&*runner);
                         for bucket_idx in planned {
@@ -893,6 +898,7 @@ fn capture_shadow_buckets(
                             }
                             let bucket = &plan.buckets[bucket_idx];
                             match graphs.capture_shadow_bucket(
+                                background,
                                 &*runner,
                                 bucket,
                                 Arc::clone(&kernels),
@@ -954,6 +960,7 @@ fn capture_shadow_buckets(
 /// Runs `plan` across all local ranks, defaulting teacher-forcing to each rank's pinned
 /// `golden_outputs` when verifying candidates or to `forced` on ranks that compute logits.
 pub(super) fn run_replay_suites(
+    background: &Background,
     ranks: &mut [GoldenRank],
     candidates: Option<&mut [Candidate]>,
     plan: &ReplayPlan,
@@ -971,11 +978,20 @@ pub(super) fn run_replay_suites(
             }
         })
         .collect();
-    run_replay_suites_with_forced(ranks, candidates, plan, &forced_per_rank, run, peers)
+    run_replay_suites_with_forced(
+        background,
+        ranks,
+        candidates,
+        plan,
+        &forced_per_rank,
+        run,
+        peers,
+    )
 }
 
 /// Runs `plan` in parallel across all local ranks with per-rank teacher-forcing references.
 pub(super) fn run_replay_suites_with_forced(
+    background: &Background,
     ranks: &mut [GoldenRank],
     mut candidates: Option<&mut [Candidate]>,
     plan: &ReplayPlan,
@@ -983,7 +999,8 @@ pub(super) fn run_replay_suites_with_forced(
     run: ReplayRun,
     peers: &Peers,
 ) -> Result<Vec<RankSuiteResult>> {
-    let graphed_buckets = capture_shadow_buckets(ranks, candidates.as_deref_mut(), plan, peers)?;
+    let graphed_buckets =
+        capture_shadow_buckets(background, ranks, candidates.as_deref_mut(), plan, peers)?;
     let cancel = peers.cancel_signal();
     let sync = StepSync::new(ranks.len(), Arc::clone(cancel));
 
@@ -1014,17 +1031,17 @@ pub(super) fn run_replay_suites_with_forced(
                 let sync = Arc::clone(&sync);
                 let cancel = Arc::clone(cancel);
                 let graphed_buckets = &graphed_buckets;
-                spawn_rank(scope, index, move || {
+                spawn_rank(background, scope, index, move |background| {
                     let sync_guard =
                         StepSyncGuard::new(&sync, "sanitizer rank exited replay early");
                     let outcome = reported(
                         index,
                         run_replay_suite(
+                            background,
                             index,
                             rank,
                             candidate,
-                            plan,
-                            forced.as_ref(),
+                            (plan, forced.as_ref()),
                             run,
                             (&sync, &cancel, graphed_buckets, peers),
                         ),
@@ -1064,11 +1081,11 @@ fn reported<T>(rank: usize, result: Result<T>) -> Result<T> {
 }
 
 fn run_replay_suite(
+    background: &Background,
     rank_index: usize,
     rank: &mut GoldenRank,
     candidate: Option<&mut Candidate>,
-    plan: &ReplayPlan,
-    forced: Option<&SuiteOutputs>,
+    (plan, forced): (&ReplayPlan, Option<&SuiteOutputs>),
     run: ReplayRun,
     (sync, cancel, graphed_buckets, peers): (&StepSync, &CancelSignal, &BTreeSet<usize>, &Peers),
 ) -> Result<RankSuiteResult> {
@@ -1115,6 +1132,7 @@ fn run_replay_suite(
         ),
     };
     let mut side = RankSide {
+        background,
         runner,
         union_owner,
         device: rank.device,
@@ -1190,6 +1208,9 @@ impl<T: ReplaySide + ?Sized> ReplaySide for &mut T {
 }
 
 struct RankSide<'a> {
+    /// The rank thread's capability: a step whose readback outgrows the rank's page-locked
+    /// buffer allocates a larger one.
+    background: &'a Background,
     runner: Arc<Mutex<step::ModelRunner>>,
     /// When `runner` is a remodeled candidate instance (which shares `regions` but owns no
     /// expert-union `Member`), points at the golden rank's union owner so each shadow step writes
@@ -1268,14 +1289,18 @@ impl ReplaySide for RankSide<'_> {
             Some(owner) => service::lock(owner).prepare_shadow_exchange(bucket)?,
             None => service::lock(&self.runner).prepare_shadow_exchange(bucket)?,
         }
+        let background = self.background;
         let readback = &mut *self.readback;
         let staged = if graphed {
             let runner = service::lock(&self.runner);
             Forward::graphs(&*runner).run_shadow_graphed(
+                background,
                 &*runner,
                 (bucket, kernels),
-                |block| runner.probe_inputs(bucket, &step.columns, tables, block),
-                || runner.shadow_forward(bucket).map(drop),
+                (
+                    |block: &mut [u8]| runner.probe_inputs(bucket, &step.columns, tables, block),
+                    || runner.shadow_forward(bucket).map(drop),
+                ),
                 |stream, mode, launch| {
                     sync.dispatch_step(device, Some(stream), mode, peers, launch)
                         .map_err(|error| crate::error::Error::Invariant(format!("{error:#}")))
@@ -1285,13 +1310,13 @@ impl ReplaySide for RankSide<'_> {
                         return Ok(None);
                     };
                     let staged = queue_probe_readback(
+                        background,
                         &runner,
                         stream,
                         readback,
                         (chosen, logits),
                         (active_rows, bucket_logits),
-                        scored,
-                        speculates,
+                        (scored, speculates),
                     )?;
                     Ok(Some(staged))
                 },
@@ -1337,13 +1362,13 @@ impl ReplaySide for RankSide<'_> {
                         return Ok(None);
                     };
                     let staged = queue_probe_readback(
+                        background,
                         &runner,
                         stream,
                         readback,
                         (&chosen, &logits),
                         (active_rows, bucket_logits),
-                        scored,
-                        speculates,
+                        (scored, speculates),
                     )?;
                     Ok(Some(staged))
                 },
@@ -1399,7 +1424,7 @@ impl ReplaySide for RankSide<'_> {
             .iter()
             .map(|(_, range)| (range.offset, range.bytes))
             .collect();
-        let buffers = cache.read_arena_ranges(&raw_ranges, self.stream)?;
+        let buffers = cache.read_arena_ranges(self.background, &raw_ranges, self.stream)?;
         drop(cache);
 
         let mut total_tampered = 0_usize;
@@ -1821,11 +1846,16 @@ fn slot_full_row(plan: &ReplayPlan, slot: i32) -> Option<usize> {
 
 /// Projects `full`'s teacher-forcing outputs onto `half_plan`'s steps so every half of a
 /// bisection follows the exact same token prefixes as `full` during `GoldenRef` self-calibration.
+///
+/// # Errors
+///
+/// Returns an error if any scored half-plan row or slot has no matching token/row mapping in
+/// `full_outputs` (preventing silent substitution of token 0 or row 0).
 pub(in crate::process::sanitizer) fn project_forced_for_half(
     full_plan: &ReplayPlan,
     half_plan: &ReplayPlan,
     full_outputs: &SuiteOutputs,
-) -> SuiteOutputs {
+) -> Result<SuiteOutputs> {
     // Map each `(scored_ordinal, full_row)` in `full` to its chosen token & futures.
     type ForcedRowInputs = (Vec<u32>, Vec<u32>);
     let mut prefill_chosen: BTreeMap<usize, u32> = BTreeMap::new();
@@ -1881,25 +1911,36 @@ pub(in crate::process::sanitizer) fn project_forced_for_half(
         if is_decode {
             let mut chosen = Vec::with_capacity(step.logical_rows.len());
             let mut futures = Vec::with_capacity(step.columns.slots.len());
-            if let Some(map) = decode_steps.get(decode_ordinal) {
-                let mut cursors: BTreeMap<usize, usize> = BTreeMap::new();
-                for &full_row in &step.logical_rows {
-                    let cursor = cursors.entry(full_row).or_default();
-                    let tok = map
-                        .get(&full_row)
-                        .and_then(|(toks, _)| toks.get(*cursor).copied())
-                        .unwrap_or(0);
-                    *cursor += 1;
-                    chosen.push(tok);
-                }
-                for &slot in &step.columns.slots {
-                    let full_row = slot_full_row(half_plan, slot).unwrap_or(0);
-                    let fut = map
-                        .get(&full_row)
-                        .map(|(_, f)| f.clone())
-                        .unwrap_or_default();
-                    futures.push(fut);
-                }
+            let map = decode_steps.get(decode_ordinal).ok_or_else(|| {
+                anyhow!("missing full-plan decode step {decode_ordinal} while projecting half")
+            })?;
+            let mut cursors: BTreeMap<usize, usize> = BTreeMap::new();
+            for &full_row in &step.logical_rows {
+                let cursor = cursors.entry(full_row).or_default();
+                let tok = map
+                    .get(&full_row)
+                    .and_then(|(toks, _)| toks.get(*cursor).copied())
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "missing teacher-forced decode token for row {full_row} \
+                             (cursor {}, decode step {decode_ordinal})",
+                            *cursor
+                        )
+                    })?;
+                *cursor += 1;
+                chosen.push(tok);
+            }
+            for &slot in &step.columns.slots {
+                let full_row = slot_full_row(half_plan, slot).ok_or_else(|| {
+                    anyhow!(
+                        "unmapped decode slot {slot} in half plan (decode step {decode_ordinal})"
+                    )
+                })?;
+                let fut = map
+                    .get(&full_row)
+                    .map(|(_, f)| f.clone())
+                    .unwrap_or_default();
+                futures.push(fut);
             }
             decode_ordinal += 1;
             // A teacher-forcing reference holds no logits rows, so no places either.
@@ -1914,20 +1955,20 @@ pub(in crate::process::sanitizer) fn project_forced_for_half(
                 inputs: Vec::new(),
             });
         } else {
-            let chosen: Vec<u32> = step
-                .logical_rows
-                .iter()
-                .map(|r| prefill_chosen.get(r).copied().unwrap_or(0))
-                .collect();
-            let futures: Vec<Vec<u32>> = step
-                .columns
-                .slots
-                .iter()
-                .map(|&slot| {
-                    let full_row = slot_full_row(half_plan, slot).unwrap_or(0);
-                    prefill_futures.get(&full_row).cloned().unwrap_or_default()
-                })
-                .collect();
+            let mut chosen = Vec::with_capacity(step.logical_rows.len());
+            for &row in &step.logical_rows {
+                let tok = prefill_chosen
+                    .get(&row)
+                    .copied()
+                    .ok_or_else(|| anyhow!("missing teacher-forced prefill token for row {row}"))?;
+                chosen.push(tok);
+            }
+            let mut futures = Vec::with_capacity(step.columns.slots.len());
+            for &slot in &step.columns.slots {
+                let full_row = slot_full_row(half_plan, slot)
+                    .ok_or_else(|| anyhow!("unmapped prefill slot {slot} in half plan"))?;
+                futures.push(prefill_futures.get(&full_row).cloned().unwrap_or_default());
+            }
             steps.push(StepOutputs {
                 rows: chosen.len(),
                 chosen,
@@ -1940,7 +1981,7 @@ pub(in crate::process::sanitizer) fn project_forced_for_half(
             });
         }
     }
-    SuiteOutputs { steps }
+    Ok(SuiteOutputs { steps })
 }
 
 /// Per-row predecessor output slice extracted from one scored step for
@@ -1955,7 +1996,7 @@ type RowStepProjection<'a> = (
 
 /// Projects a predecessor epoch's published `GoldenRef` [`SuiteOutputs`] onto `target_plan` when
 /// `target_plan` was built from a strict verbatim row-prefix subset `0..k` of `pred_batch`
-/// (preserving every token, seed, and `D = 4` follow-up of those `k` rows verbatim).
+/// (preserving every token, seed, and [`FOLLOWUP_DECODE_STEPS`] follow-up of those `k` rows verbatim).
 ///
 /// Returns `None` if `pred_batch`'s rebuilt plan does not structurally match `pred_outputs` step
 /// for step or if any scored row/step required by `target_plan` is missing from `pred_outputs`, so
@@ -2130,10 +2171,15 @@ fn max_propagating_nan(a: f64, b: f64) -> f64 {
     }
 }
 
-/// Merges [`CalibrationBaseline`] observations (of the hosts of one session, or of a predecessor
-/// epoch and its successor) by taking the conservative element-wise maximum of `eps_nat_max`,
-/// `eps_nat_mean`, and the sample counts `rows`, `batches`, `bisections`, `requests` and
-/// `placements`, summing non-finite rows, and propagating `NaN`.
+/// Merges [`CalibrationBaseline`] observations across independent full-suite evaluations (the
+/// hosts of one multi-host session, or a predecessor layout and its successor layout during
+/// cross-layout succession).
+///
+/// Because each input is a complete suite measurement rather than a disjoint shard, `eps_nat_max`
+/// and `eps_nat_mean` take the conservative worst-case envelope across hosts/layouts (propagating
+/// any `NaN`), suite coverage counts (`rows`, `batches`, `bisections`, `requests`, `placements`)
+/// take the element-wise maximum, and `non_finite_rows` sums across all inputs so any non-finite
+/// observation on any host or layout is preserved and fails the gate.
 pub(crate) fn merge_calibration_baselines(
     parts: impl IntoIterator<Item = CalibrationBaseline>,
 ) -> CalibrationBaseline {
@@ -2271,6 +2317,24 @@ impl CalibrationTally {
     }
 }
 
+/// Error type accepted by [`calibrate`] so both production [`super::Failure`] callers and
+/// `anyhow::Error` test callers receive projection failures without polluting `From<anyhow::Error>`.
+pub(in crate::process::sanitizer) trait CalibrationError {
+    fn from_projection_error(error: anyhow::Error) -> Self;
+}
+
+impl CalibrationError for anyhow::Error {
+    fn from_projection_error(error: anyhow::Error) -> Self {
+        error
+    }
+}
+
+impl CalibrationError for super::Failure {
+    fn from_projection_error(error: anyhow::Error) -> Self {
+        Self::clean(format!("{error:#}"))
+    }
+}
+
 /// Production `GoldenRef` self-calibration shared by
 /// [`super::session::Session::ensure_calibrated`] and behavioral tests.
 ///
@@ -2282,7 +2346,7 @@ impl CalibrationTally {
 ///
 /// `run` executes one plan on every local rank with the given per-rank teacher-forcing outputs
 /// (`None` entries run free) under a progress phase, and returns each rank's outputs.
-pub(in crate::process::sanitizer) fn calibrate<E>(
+pub(in crate::process::sanitizer) fn calibrate<E: CalibrationError>(
     pinned: &CalibratedPlan,
     pinned_full: &[Option<SuiteOutputs>],
     further: &[CalibratedPlan],
@@ -2305,7 +2369,7 @@ pub(in crate::process::sanitizer) fn calibrate<E>(
 
 /// Replays every bisection of `plan` against `full`, its per-rank full-batch outputs, and adds
 /// the batch to `tally`.
-fn calibrate_batch<E>(
+fn calibrate_batch<E: CalibrationError>(
     tally: &mut CalibrationTally,
     plan: &CalibratedPlan,
     full: &[Option<SuiteOutputs>],
@@ -2327,8 +2391,10 @@ fn calibrate_batch<E>(
                 .map(|full| {
                     full.as_ref()
                         .map(|full| project_forced_for_half(&plan.full, half, full))
+                        .transpose()
                 })
-                .collect();
+                .collect::<Result<Vec<_>>>()
+                .map_err(E::from_projection_error)?;
             let outputs = run(half, &forced, bisection.kind.phase(index))?;
             for (rank_halves, outputs) in per_rank_halves.iter_mut().zip(outputs) {
                 rank_halves.push(outputs);
@@ -2388,13 +2454,13 @@ fn last_choices(
 /// `speculates`) the whole `future` and `lengths` tables into `readback`'s reusable page-locked
 /// host buffer on `stream`, behind the step's forward and ahead of the step's single stream sync.
 fn queue_probe_readback(
+    background: &Background,
     runner: &step::ModelRunner,
     stream: &Stream,
     readback: &mut PinnedReadback,
     (chosen, logits): (&Tensor, &Tensor),
     (active_rows, bucket_logits): (usize, usize),
-    scored: bool,
-    speculates: bool,
+    (scored, speculates): (bool, bool),
 ) -> crate::error::Result<StagedReadback> {
     let tensor_lease = |tensor: &Tensor| -> crate::error::Result<(platform::Lease, usize)> {
         if !tensor.is_contiguous() {
@@ -2457,7 +2523,7 @@ fn queue_probe_readback(
         None
     };
 
-    let pinned = readback.ensure(total)?;
+    let pinned = readback.ensure(background, total)?;
     let dst = pinned.lease();
     let mut batch = platform::CopyBatch::new();
     batch.push(dst.slice(0, chosen_len as u64)?, chosen_src)?;

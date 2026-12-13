@@ -404,7 +404,7 @@ impl Serving {
             Some(found) => found,
             None => {
                 if demote {
-                    self.emit(Output::Reclaim(Reclaim { block, granted: false }));
+                    self.emit(Output::Reclaim(Reclaim { block, granted: false, group: None }));
                 } else {
                     self.refuse();
                 }
@@ -448,7 +448,7 @@ impl Serving {
             self.contexts.take(CtxInput::Demote { block });
             let drained = self.drain_contexts(RequestId(0), 0, 0, 0, &mut none);
             if !drained.reclaimed {
-                self.emit(Output::Reclaim(Reclaim { block, granted: false }));
+                self.emit(Output::Reclaim(Reclaim { block, granted: false, group: None }));
             }
             proof {
                 reveal(spec_demote);
@@ -612,7 +612,7 @@ impl Serving {
         let mut none: Vec<(usize, usize)> = Vec::new();
         let drained = self.drain_contexts(RequestId(0), 0, 0, 0, &mut none);
         if !drained.reclaimed {
-            self.emit(Output::Reclaim(Reclaim { block, granted: false }));
+            self.emit(Output::Reclaim(Reclaim { block, granted: false, group: None }));
         }
         proof {
             reveal(spec_reclaim);

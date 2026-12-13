@@ -501,7 +501,7 @@ impl Server {
                     Role::Worker { scope, .. } => Some(scope.deployment.as_str()),
                     Role::Transfer | Role::Peer { .. } | Role::Operator | Role::Connector => None,
                 };
-                let quotas = self.quotas_for(Some(id), gpus, deployment);
+                let quotas = self.quotas(gpus, deployment);
                 let tasks = deployment
                     .map(|deployment| self.transfers.totals(deployment))
                     .unwrap_or_default();

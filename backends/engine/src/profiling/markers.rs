@@ -69,6 +69,7 @@ use registry::Closed;
 use tensor::DType;
 
 use crate::error::{Error, Result};
+use platform::Background;
 use service::lock;
 
 /// `log2` of the stamps a half holds: 4096 stamps, 64 KiB.
@@ -388,6 +389,7 @@ impl Markers {
     ///
     /// Fails when a device cannot allocate its marker buffers.
     pub(crate) fn with_calibration_interval(
+        background: &Background,
         kernels: Vec<(DeviceId, Kernels)>,
         sink: Arc<dyn Fn(Closed) + Send + Sync>,
         calibration_interval: Option<std::time::Duration>,
@@ -407,7 +409,7 @@ impl Markers {
             &markers.devices,
             &markers.install_gate,
             kernels,
-            DeviceMarkers::new,
+            |device, kernels| DeviceMarkers::new(background, device, kernels),
         )?;
         Ok(markers)
     }
@@ -783,14 +785,14 @@ fn lose(taken: &mut Vec<Read>, stamps: u64) {
 }
 
 impl DeviceMarkers {
-    fn new(device: DeviceId, kernels: Kernels) -> Result<Self> {
+    fn new(background: &Background, device: DeviceId, kernels: Kernels) -> Result<Self> {
         let control = Stream::with_side_priority(device)?;
-        let switches = private::allocate(device, 4)?;
-        let counters = private::allocate(device, 16)?;
-        let cells = private::allocate(device, 4 * CELLS)?;
-        let mut stamps = PinnedBuffer::new(device, (16 * 2 * HALF) as usize)?;
-        let mut filled = PinnedBuffer::new(device, 16)?;
-        let mut clock_out = PinnedBuffer::new(device, 8)?;
+        let switches = private::allocate(background, device, 4)?;
+        let counters = private::allocate(background, device, 16)?;
+        let cells = private::allocate(background, device, 4 * CELLS)?;
+        let mut stamps = PinnedBuffer::new(background, device, (16 * 2 * HALF) as usize)?;
+        let mut filled = PinnedBuffer::new(background, device, 16)?;
+        let mut clock_out = PinnedBuffer::new(background, device, 8)?;
 
         // Every slot starts tagged with an epoch no write of the first two epochs carries.
         // SAFETY: no device work addresses the buffers yet.
@@ -1131,13 +1133,13 @@ impl DeviceMarkers {
     fn sample(&self, done: &CudaEvent) -> Result<Clock> {
         let mut arguments = Arguments::new("range_marker");
         arguments.pointer("out", &self.views.clock_out);
-        let before = realtime();
+        let before = registry::clock::now();
         self.kernels
             .clock
             .launch(LaunchGrid::linear(1)?, &mut arguments, &self.control)?;
         done.record(&self.control)?;
         done.synchronize()?;
-        let after = realtime();
+        let after = registry::clock::now();
         let gpu = Self::word(&self.clock_out, 0).load(Ordering::Acquire);
 
         let span = after.saturating_sub(before);
@@ -1149,11 +1151,10 @@ impl DeviceMarkers {
     }
 }
 
-/// The host's `CLOCK_REALTIME`, nanoseconds.
+/// The unified process clock (nanoseconds since UNIX epoch, monotonically advanced from a single
+/// wall-clock origin via [`registry::clock::now`]).
 pub(crate) fn realtime() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_nanos() as u64)
+    registry::clock::now()
 }
 
 /// The epoch tag of a stamp's packed word.

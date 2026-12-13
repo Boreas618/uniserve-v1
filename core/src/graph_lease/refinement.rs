@@ -2,7 +2,7 @@
 //! address-region authority [`PermissionMap`] (`crate::regions`) and transitively to the shared
 //! permission ledger [`crate::ledger::model`] and device model [`DeviceModel`].
 //!
-//! Each tracked graph-lease range `r: RangeId` (and each tracked capture generation `g: GenId`)
+//! Each tracked graph-lease range `r: RangeId` (and each tracked capture generation `g: Generation`)
 //! with `slot < u64::MAX` maps to the unit device address slot `[slot, slot + 1)` with
 //! [`RegionAccess::ReadWrite`] inside [`PermissionMap`]. Pairwise distinct slots yield pairwise
 //! disjoint address ranges automatically, so every active range or undrained generation owns a
@@ -41,8 +41,8 @@ use vstd::prelude::*;
 
 use crate::device::{DeviceModel, Mapping};
 use crate::graph_lease::capture::{
-    CaptureAction, CaptureCoordinator, CaptureInput, CaptureOutput, ColdState, GenId, RunnerId,
-    WorkerKey,
+    CaptureAction, CaptureCoordinator, CaptureInput, CaptureOutput, ColdState, Generation,
+    RunnerId, WorkerKey,
 };
 use crate::graph_lease::lifecycle::{
     GraphId, GraphLifecycle, GraphState, LifecycleInput, LifecycleOutput, RangeId, RangeRecord,
@@ -1547,7 +1547,7 @@ pub(crate) proof fn theorem_released_range_reclaimed_and_remapped_fresh(
 // ---------------------------------------------------------------------------
 
 /// [`RegionState`] corresponding to a tracked, undrained generation `g` in [`CaptureCoordinator`].
-pub open spec fn capture_gen_state(cc: CaptureCoordinator, g: GenId) -> RegionState {
+pub open spec fn capture_gen_state(cc: CaptureCoordinator, g: Generation) -> RegionState {
     if cc.spec_is_retired(g) {
         RegionState::Retiring
     } else {
@@ -1556,7 +1556,7 @@ pub open spec fn capture_gen_state(cc: CaptureCoordinator, g: GenId) -> RegionSt
 }
 
 /// Authoritative [`Region`] record representing tracked generation `g` under region identifier `id`.
-pub open spec fn capture_region_for(cc: CaptureCoordinator, g: GenId, id: u64) -> Region {
+pub open spec fn capture_region_for(cc: CaptureCoordinator, g: Generation, id: u64) -> Region {
     Region {
         id,
         start: g,
@@ -1570,13 +1570,13 @@ pub open spec fn capture_region_for(cc: CaptureCoordinator, g: GenId, id: u64) -
 /// generations, and a region-table projection `(regions, next_id)` via `ids`.
 pub open spec fn coupled_capture_regions(
     cc: CaptureCoordinator,
-    gens: Set<GenId>,
+    gens: Set<Generation>,
     regions: Seq<Region>,
     next_id: u64,
-    ids: Map<GenId, u64>,
+    ids: Map<Generation, u64>,
 ) -> bool {
     &&& well_formed(regions, next_id)
-    &&& forall|g: GenId|
+    &&& forall|g: Generation|
         #![trigger gens.contains(g)]
         gens.contains(g) && !cc.spec_is_drained(g) ==> {
             &&& g < u64::MAX
@@ -1584,7 +1584,7 @@ pub open spec fn coupled_capture_regions(
             &&& exists|i: int|
                 0 <= i < regions.len() && regions[i] == capture_region_for(cc, g, ids[g])
         }
-    &&& forall|g: GenId|
+    &&& forall|g: Generation|
         #![trigger ids.contains_key(g)]
         ids.contains_key(g) ==> (gens.contains(g) && !cc.spec_is_drained(g))
     &&& forall|i: int|
@@ -1602,9 +1602,9 @@ pub open spec fn coupled_capture_regions(
 /// Coupling invariant between [`CaptureCoordinator`] and the runtime [`PermissionMap`].
 pub open spec fn coupled_capture_pm(
     cc: CaptureCoordinator,
-    gens: Set<GenId>,
+    gens: Set<Generation>,
     pm: PermissionMap,
-    ids: Map<GenId, u64>,
+    ids: Map<Generation, u64>,
 ) -> bool {
     &&& pm.inv()
     &&& coupled_capture_regions(cc, gens, pm.spec_regions(), pm.spec_next_id(), ids)
@@ -1614,7 +1614,7 @@ pub open spec fn coupled_capture_pm(
 pub open spec fn capture_drained_gen(
     input: CaptureInput,
     out: CaptureOutput,
-) -> Option<GenId> {
+) -> Option<Generation> {
     match input {
         CaptureInput::DispatchNext => match out {
             CaptureOutput::Action(CaptureAction::CompleteDrain { generation }) => Some(generation),
@@ -1636,9 +1636,9 @@ pub open spec fn capture_drained_gen(
 pub open(in crate::graph_lease) spec fn capture_region_transition(
     cc_pre: CaptureCoordinator,
     cc_post: CaptureCoordinator,
-    gens: Set<GenId>,
+    gens: Set<Generation>,
     input: CaptureInput,
-    ids: Map<GenId, u64>,
+    ids: Map<Generation, u64>,
 ) -> RegionTransition {
     match input {
         CaptureInput::CancelAndDrain { generation } => {
@@ -1665,10 +1665,10 @@ pub open(in crate::graph_lease) spec fn capture_region_transition(
 pub open(in crate::graph_lease) spec fn capture_next_ids(
     cc_pre: CaptureCoordinator,
     cc_post: CaptureCoordinator,
-    gens: Set<GenId>,
+    gens: Set<Generation>,
     input: CaptureInput,
-    ids: Map<GenId, u64>,
-) -> Map<GenId, u64> {
+    ids: Map<Generation, u64>,
+) -> Map<Generation, u64> {
     match capture_drained_gen(input, cc_post.outputs.view().last()) {
         Some(generation) => {
             if gens.contains(generation) && !cc_pre.spec_is_drained(generation) {
@@ -1706,11 +1706,11 @@ pub proof fn theorem_capture_init_refines(
 /// (`Draw` + `Lend`) and preserves [`coupled_capture_pm`].
 pub proof fn theorem_capture_track_generation_refines(
     cc: CaptureCoordinator,
-    gens: Set<GenId>,
+    gens: Set<Generation>,
     pm_pre: PermissionMap,
     pm_post: PermissionMap,
-    ids_pre: Map<GenId, u64>,
-    g: GenId,
+    ids_pre: Map<Generation, u64>,
+    g: Generation,
     holder: Holder,
 )
     requires
@@ -1757,7 +1757,7 @@ pub proof fn theorem_capture_track_generation_refines(
     let ids_post = ids_pre.insert(g, pm_pre.spec_next_id());
     assert(after == pm_pre.spec_regions().push(fresh));
 
-    assert forall|x: GenId|
+    assert forall|x: Generation|
         #![trigger gens_post.contains(x)]
         gens_post.contains(x) && !cc.spec_is_drained(x) implies {
             &&& x < u64::MAX
@@ -1776,7 +1776,7 @@ pub proof fn theorem_capture_track_generation_refines(
         }
     };
 
-    assert forall|x: GenId| #![trigger ids_post.contains_key(x)] ids_post.contains_key(x) implies (
+    assert forall|x: Generation| #![trigger ids_post.contains_key(x)] ids_post.contains_key(x) implies (
         gens_post.contains(x) && !cc.spec_is_drained(x)
     ) by {
         if x != g {
@@ -1808,11 +1808,11 @@ pub proof fn theorem_capture_track_generation_refines(
 proof fn lemma_coupled_capture_after_retire(
     cc_pre: CaptureCoordinator,
     cc_post: CaptureCoordinator,
-    gens: Set<GenId>,
+    gens: Set<Generation>,
     regions_pre: Seq<Region>,
     next_id: u64,
-    ids: Map<GenId, u64>,
-    g: GenId,
+    ids: Map<Generation, u64>,
+    g: Generation,
     idx: int,
 )
     requires
@@ -1821,8 +1821,8 @@ proof fn lemma_coupled_capture_after_retire(
         !cc_pre.spec_is_retired(g),
         !cc_pre.spec_is_drained(g),
         cc_post.spec_is_retired(g),
-        forall|g2: GenId| g2 != g ==> (cc_post.spec_is_retired(g2) <==> cc_pre.spec_is_retired(g2)),
-        forall|g2: GenId| cc_post.spec_is_drained(g2) <==> cc_pre.spec_is_drained(g2),
+        forall|g2: Generation| g2 != g ==> (cc_post.spec_is_retired(g2) <==> cc_pre.spec_is_retired(g2)),
+        forall|g2: Generation| cc_post.spec_is_drained(g2) <==> cc_pre.spec_is_drained(g2),
         0 <= idx < regions_pre.len(),
         regions_pre[idx] == capture_region_for(cc_pre, g, ids[g]),
     ensures
@@ -1852,7 +1852,7 @@ proof fn lemma_coupled_capture_after_retire(
         };
     };
 
-    assert forall|x: GenId|
+    assert forall|x: Generation|
         #![trigger gens.contains(x)]
         gens.contains(x) && !cc_post.spec_is_drained(x) implies {
             &&& x < u64::MAX
@@ -1903,11 +1903,11 @@ proof fn lemma_coupled_capture_after_retire(
 proof fn lemma_coupled_capture_after_unmap(
     cc_pre: CaptureCoordinator,
     cc_post: CaptureCoordinator,
-    gens: Set<GenId>,
+    gens: Set<Generation>,
     regions_pre: Seq<Region>,
     next_id: u64,
-    ids_pre: Map<GenId, u64>,
-    g: GenId,
+    ids_pre: Map<Generation, u64>,
+    g: Generation,
     idx: int,
 )
     requires
@@ -1916,8 +1916,8 @@ proof fn lemma_coupled_capture_after_unmap(
         cc_pre.spec_is_retired(g),
         !cc_pre.spec_is_drained(g),
         cc_post.spec_is_drained(g),
-        forall|g2: GenId| cc_post.spec_is_retired(g2) <==> cc_pre.spec_is_retired(g2),
-        forall|g2: GenId| g2 != g ==> (cc_post.spec_is_drained(g2) <==> cc_pre.spec_is_drained(g2)),
+        forall|g2: Generation| cc_post.spec_is_retired(g2) <==> cc_pre.spec_is_retired(g2),
+        forall|g2: Generation| g2 != g ==> (cc_post.spec_is_drained(g2) <==> cc_pre.spec_is_drained(g2)),
         0 <= idx < regions_pre.len(),
         regions_pre[idx] == capture_region_for(cc_pre, g, ids_pre[g]),
     ensures
@@ -1946,7 +1946,7 @@ proof fn lemma_coupled_capture_after_unmap(
         };
     };
 
-    assert forall|x: GenId|
+    assert forall|x: Generation|
         #![trigger gens.contains(x)]
         gens.contains(x) && !cc_post.spec_is_drained(x) implies {
             &&& x < u64::MAX
@@ -1969,7 +1969,7 @@ proof fn lemma_coupled_capture_after_unmap(
         assert(ids_post[x] == ids_pre[x]);
     };
 
-    assert forall|x: GenId| #![trigger ids_post.contains_key(x)] ids_post.contains_key(x) implies (
+    assert forall|x: Generation| #![trigger ids_post.contains_key(x)] ids_post.contains_key(x) implies (
         gens.contains(x) && !cc_post.spec_is_drained(x)
     ) by {
         assert(x != g);
@@ -2003,19 +2003,19 @@ proof fn lemma_coupled_capture_after_unmap(
 proof fn lemma_coupled_capture_stutter(
     cc_pre: CaptureCoordinator,
     cc_post: CaptureCoordinator,
-    gens: Set<GenId>,
+    gens: Set<Generation>,
     regions: Seq<Region>,
     next_id: u64,
-    ids: Map<GenId, u64>,
+    ids: Map<Generation, u64>,
 )
     requires
         coupled_capture_regions(cc_pre, gens, regions, next_id, ids),
-        forall|g: GenId| gens.contains(g) ==> (cc_post.spec_is_retired(g) <==> cc_pre.spec_is_retired(g)),
-        forall|g: GenId| gens.contains(g) ==> (cc_post.spec_is_drained(g) <==> cc_pre.spec_is_drained(g)),
+        forall|g: Generation| gens.contains(g) ==> (cc_post.spec_is_retired(g) <==> cc_pre.spec_is_retired(g)),
+        forall|g: Generation| gens.contains(g) ==> (cc_post.spec_is_drained(g) <==> cc_pre.spec_is_drained(g)),
     ensures
         coupled_capture_regions(cc_post, gens, regions, next_id, ids),
 {
-    assert forall|g: GenId|
+    assert forall|g: Generation|
         #![trigger gens.contains(g)]
         gens.contains(g) && !cc_post.spec_is_drained(g) implies {
             &&& g < u64::MAX
@@ -2046,10 +2046,10 @@ proof fn lemma_coupled_capture_stutter(
 pub proof fn lemma_capture_step_witness(
     cc_pre: CaptureCoordinator,
     cc_post: CaptureCoordinator,
-    gens: Set<GenId>,
+    gens: Set<Generation>,
     input: CaptureInput,
     view_pre: RegionView,
-    ids_pre: Map<GenId, u64>,
+    ids_pre: Map<Generation, u64>,
 ) -> (view_post: RegionView)
     requires
         <CaptureCoordinator as Machine>::spec_step(cc_pre, cc_post, input),
@@ -2157,11 +2157,11 @@ pub proof fn lemma_capture_step_witness(
 pub(crate) proof fn theorem_capture_step_refines_regions_and_ledger(
     cc_pre: CaptureCoordinator,
     cc_post: CaptureCoordinator,
-    gens: Set<GenId>,
+    gens: Set<Generation>,
     input: CaptureInput,
     pm_pre: PermissionMap,
     pm_post: PermissionMap,
-    ids_pre: Map<GenId, u64>,
+    ids_pre: Map<Generation, u64>,
     holder: Holder,
 )
     requires
@@ -2305,11 +2305,11 @@ pub(crate) proof fn theorem_capture_step_refines_regions_and_ledger(
 pub proof fn theorem_capture_complete_drain_for_refines(
     cc_pre: CaptureCoordinator,
     cc_post: CaptureCoordinator,
-    gens: Set<GenId>,
-    g: GenId,
+    gens: Set<Generation>,
+    g: Generation,
     pm_pre: PermissionMap,
     pm_post: PermissionMap,
-    ids_pre: Map<GenId, u64>,
+    ids_pre: Map<Generation, u64>,
     holder: Holder,
 )
     requires
@@ -2322,8 +2322,8 @@ pub proof fn theorem_capture_complete_drain_for_refines(
         cc_pre.spec_is_retired(g),
         !cc_pre.spec_gen_lease_held(g),
         cc_post.spec_is_drained(g),
-        forall|g2: GenId| cc_post.spec_is_retired(g2) <==> cc_pre.spec_is_retired(g2),
-        forall|g2: GenId| g2 != g ==> (cc_post.spec_is_drained(g2) <==> cc_pre.spec_is_drained(g2)),
+        forall|g2: Generation| cc_post.spec_is_retired(g2) <==> cc_pre.spec_is_retired(g2),
+        forall|g2: Generation| g2 != g ==> (cc_post.spec_is_drained(g2) <==> cc_pre.spec_is_drained(g2)),
         pm_executes(pm_pre, pm_post, RegionTransition::DrainUnmap(ids_pre[g])),
     ensures
         coupled_capture_pm(cc_post, gens, pm_post, ids_pre.remove(g)),
@@ -2369,12 +2369,12 @@ pub proof fn theorem_capture_complete_drain_for_refines(
 /// 4. under [`regions::abstracts`], the underlying [`DeviceModel`] range is never [`Mapping::Free`].
 pub(crate) proof fn theorem_capture_lease_blocks_region_unmap(
     cc: CaptureCoordinator,
-    gens: Set<GenId>,
+    gens: Set<Generation>,
     pm: PermissionMap,
     pm_post: PermissionMap,
-    ids: Map<GenId, u64>,
+    ids: Map<Generation, u64>,
     holder: Holder,
-    g: GenId,
+    g: Generation,
     device: DeviceModel,
     dev_range: spec_fn(u64) -> usize,
 )

@@ -211,6 +211,23 @@ fn runs(
         .collect()
 }
 
+/// Resolves placed ranks preferring `epoch` and falling back to the newest placed epoch when
+/// `epoch` has no placements for `(deployment, region, memory)`.
+fn resolve_ranks<'a>(
+    places: &'a BTreeMap<Place, Rank>,
+    deployment: &str,
+    epoch: u64,
+    region: &str,
+    memory: &str,
+) -> BTreeMap<u32, &'a Rank> {
+    let own = ranks(places, deployment, Some(epoch), region, memory);
+    if !own.is_empty() {
+        own
+    } else {
+        ranks(places, deployment, None, region, memory)
+    }
+}
+
 /// The ranks of a deployment's memory that placed a region's units, by rank index. When `epoch`
 /// is `Some(epoch)`, matches only placements of that epoch; when `None`, falls back to the newest
 /// epoch that placed `(deployment, region, memory)`.
@@ -402,18 +419,15 @@ pub(super) fn transfer_blocks(
             // The content is read from a memory that holds it and whose ranks placed the region's
             // units: prefer the requesting session's epoch, falling back to any placed epoch for
             // cross-epoch crossings such as media `Replicate`.
-            let resolve = |region: &str, memory: &str| {
-                let own = ranks(places, deployment, Some(epoch), region, memory);
-                if !own.is_empty() {
-                    own
-                } else {
-                    ranks(places, deployment, None, region, memory)
-                }
-            };
-            let destinations = resolve(region, to);
+            let destinations = resolve_ranks(places, deployment, epoch, region, to);
             let source = from
                 .iter()
-                .map(|memory| (memory, resolve(source_region, memory)))
+                .map(|memory| {
+                    (
+                        memory,
+                        resolve_ranks(places, deployment, epoch, source_region, memory),
+                    )
+                })
                 .find(|(_, sources)| !sources.is_empty());
             let Some((from, sources)) = source else {
                 if destinations.is_empty() && read == write {

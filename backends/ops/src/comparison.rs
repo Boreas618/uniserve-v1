@@ -88,6 +88,34 @@ pub fn bytes(written: impl IntoIterator<Item = (u64, Option<u64>)>) -> u64 {
     }
 }
 
+/// The page-locked bytes the comparison of a call carves at once from the staging reserved for
+/// its diagnostic forward, where `read` is the most bytes of one operand its spans read back
+/// ([`spans`], each read carved apart and returned before the next): that read, or the read of
+/// the pending differences ([`Comparison::finish`] and a full differences area), which holds at
+/// most the differences area. The two are carved one after the other, each returned before the
+/// next, and each carve takes whole [`ALIGNMENT`] units of the reservation.
+pub fn readback_bytes(read: u64) -> u64 {
+    read.max(DIFFERENCES_AREA)
+        .checked_next_multiple_of(ALIGNMENT)
+        .unwrap_or(u64::MAX)
+}
+
+/// The most bytes of one operand `extents`' spans read back ([`spans`]), each in whole
+/// [`ALIGNMENT`] units: measured by the spans themselves over operands of zeros, which a
+/// profile run makes of a call's meta arguments, since the operands a call's spans read and
+/// their sizes follow from its arguments' shapes alone. Zero when the spans read none, or refuse
+/// the zeros before they read every operand they would read: such a call is refused alike when
+/// its diagnostic forward reads its spans.
+pub fn spans_read_bytes(extents: &dyn Extents) -> u64 {
+    let mut most = 0_u64;
+    let _ = extents.spans(&mut |operand: &Operand| {
+        let bytes = operand.byte_len()?;
+        most = most.max(bytes.next_multiple_of(ALIGNMENT));
+        Ok(vec![0_u8; usize::try_from(bytes).unwrap_or(0)])
+    });
+    most
+}
+
 /// What a diagnostic forward compared: its compared calls, the largest difference among them,
 /// and the function whose call differed most (`NaN` and that function when a call's output was
 /// not finite).
@@ -228,17 +256,10 @@ pub struct Comparison {
     /// Each tensor the call in progress writes, as it was lent to the candidate, in the call's
     /// order.
     outputs: Vec<Shadow>,
-    /// The page-locked copy of the pending differences, [`DIFFERENCE_BYTES`] a pair; grown to
-    /// the most pairs read at once so far.
-    host: Option<Arc<PinnedBuffer>>,
     /// The compared calls whose differences are written to the region's differences area and
     /// not read yet, in the forward's order, and the pairs they take there.
     pending: Vec<Pending>,
     pending_pairs: u64,
-    /// Superseded page-locked buffers retained until the comparison drops, after its forward
-    /// ended, so a diagnostic forward never invokes `cuMemFreeHost` while the ranks of a
-    /// tensor-parallel group execute its NCCL collectives.
-    retired: Vec<Arc<PinnedBuffer>>,
     /// Per-forward comparison state and deferred refusal.
     tally: Tally,
     /// The generation the references of the diagnostic forward compute under, the serving one, and,
@@ -260,10 +281,8 @@ impl Comparison {
             region,
             cursor: 0,
             outputs: Vec::new(),
-            host: None,
             pending: Vec::new(),
             pending_pairs: 0,
-            retired: Vec::new(),
             tally: Tally::default(),
             kept: None,
             paired: None,
@@ -609,24 +628,20 @@ impl Comparison {
     ///
     /// # Errors
     ///
-    /// A page-locked buffer that cannot be allocated, or a copy or wait the driver refuses; the
-    /// pending calls are then dropped unrecorded.
+    /// No room in the page-locked staging reserved for the comparison
+    /// ([`platform::PinnedBuffer::carve`]), or a copy or wait the driver refuses; the pending
+    /// calls are then dropped unrecorded.
     fn read_pending(&mut self, stream: &Stream) -> Result<()> {
         let bytes = (DIFFERENCE_BYTES * self.pending_pairs) as usize;
         if bytes == 0 {
             self.pending.clear();
             return Ok(());
         }
-        let held = self.host.as_ref().map_or(0, |host| host.len());
-        if held < bytes {
-            let grown = PinnedBuffer::new(stream.device(), bytes.next_power_of_two())?;
-            if let Some(old) = self.host.replace(Arc::new(grown)) {
-                self.retired.push(old);
-            }
-        }
-        let Some(host) = &self.host else {
-            return Ok(());
-        };
+        // A diagnostic forward runs on a thread that launches steps: it carves exactly the
+        // pending differences from the staging reserved for the comparison, allocates none, and
+        // returns the span to the reservation once it read them (the carve's drop calls no
+        // driver), so a read holds at most the differences area ([`readback_bytes`]).
+        let host = Arc::new(PinnedBuffer::carve(stream.device(), bytes)?);
         // The source is the region's differences area, which the launches before this copy on
         // the same stream wrote; the copy is waited for before the buffer is read.
         let length = bytes as u64;
@@ -931,8 +946,9 @@ fn part_copies(
 ///
 /// # Errors
 ///
-/// An operand that is not row-major or not leased, a copy the driver refuses, or what the
-/// arguments' spans refuse.
+/// An operand that is not row-major or not leased, no room in the reserved page-locked staging
+/// ([`platform::copy_to_host_reserved`]), a copy the driver refuses, or what the arguments'
+/// spans refuse.
 pub fn spans(extents: &dyn Extents, stream: &Stream) -> Result<Vec<Vec<Span>>> {
     extents.spans(&mut |operand: &Operand| {
         if !operand.is_row_major() {
@@ -942,7 +958,7 @@ pub fn spans(extents: &dyn Extents, stream: &Stream) -> Result<Vec<Vec<Span>>> {
         }
         let bytes = operand.byte_len()?;
         let mut host = vec![0_u8; bytes as usize];
-        platform::copy_to_host(&mut host, &span(operand, bytes)?, stream)?;
+        platform::copy_to_host_reserved(&mut host, &span(operand, bytes)?, stream)?;
         Ok(host)
     })
 }

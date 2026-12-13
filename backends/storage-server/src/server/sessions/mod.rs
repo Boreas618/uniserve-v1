@@ -15,7 +15,7 @@
 //!   refuses any other. The engine closes it ([`Request::Close`]) once its
 //!   workers stopped.
 //!   When its connection closes first, the session closes only once the
-//!   engine's processes have exited and no GPU lists them (A7), the
+//!   engine's processes have exited and no GPU lists them, the
 //!   evidence a shoot-down gathers, never on the connection's close alone:
 //!   the processes are the main process and every worker of the epoch the
 //!   server knows.
@@ -80,7 +80,7 @@
 //!   that cannot reach every part of a unit moves none of it. A child's
 //!   report ends the task; a child's loss ends its tasks as failed once its
 //!   process has exited, so an end is reported only when nothing touches
-//!   the blocks any more (A5). A part on another host ends with that host's
+//!   the blocks any more. A part on another host ends with that host's
 //!   report alone: a part whose helper's connection failed is lost, as is a
 //!   part whose Transfer Server, here or there, did not see its copies with
 //!   another host end (`TaskStatus::Lost`). A lost part fails its task in
@@ -270,7 +270,7 @@ pub(super) enum Dispatch {
 pub(in crate::server) enum SessionLifecycle {
     /// The opening head connection is still connected.
     Open { head: ClientId },
-    /// The opening head disconnected; waiting for the engine's processes to exit (A7).
+    /// The opening head disconnected; waiting for the engine's processes to exit and clear all GPUs.
     Closing,
 }
 
@@ -1141,6 +1141,15 @@ impl Sessions {
             state,
             secrets: secrets.all(),
         }))
+    }
+
+    /// Read-only diagnostic describing any buffer pools that are not yet quiet for switchover.
+    pub(in crate::server) fn busy_pools_summary(&self) -> Vec<String> {
+        let quarantined: BTreeSet<(String, PoolTask)> =
+            self.persistent.quarantined.keys().cloned().collect();
+        self.thread
+            .call(move |pools| pools.busy_summary(&quarantined))
+            .unwrap_or_else(|error| vec![format!("pool_thread_error={error}")])
     }
 
     /// The switchover that carried the pools ended before a boundary: their snapshots and logs
@@ -2894,7 +2903,7 @@ impl Sessions {
     }
 
     /// A task whose parts that did not end are all lost ([`Self::parts_lost`]) is quarantined:
-    /// the pool, which failed it, keeps every block its copies read and write (A5/R9), and its
+    /// the pool, which failed it, keeps every block its copies read and write until stop proof, and its
     /// helper release handles stay parked until periodic `ConfirmStopped` probes receive explicit
     /// stop proof for every lost remote part.
     fn quarantine(&mut self, running: Running) {

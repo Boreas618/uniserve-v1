@@ -42,7 +42,7 @@ use service::Connection;
 const STABILITY_WINDOW: Duration = Duration::from_secs(30);
 
 /// Maximum time a failed spawn's cleanup polls for the killed child to exit so
-/// an uninterruptible (`D`-state) child cannot block the server's single-threaded event loop.
+/// an uninterruptible (`D`-state) child cannot stall the server's main coordination loop.
 const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The option of a child's command line that names its channel's descriptor.
@@ -791,7 +791,12 @@ pub(crate) fn run(channel: OwnedFd, levels: &service::logging::Levels) -> anyhow
         }
         Launch::Transfer(options) => {
             service::logging::init("TransferServer", levels, service::logging::Output::Stderr);
-            let ran = crate::transfer::run(connection, &options).map_err(anyhow::Error::from);
+            // The Transfer Server serves no online steps: its main thread holds a capability
+            // admitted at once, on the thread `background::run` starts for it.
+            let ran = platform::background::run(platform::Admission::Immediate, |background| {
+                crate::transfer::run(background, connection, &options)
+            })
+            .map_err(anyhow::Error::from);
             ("the Transfer Server", ran)
         }
     };

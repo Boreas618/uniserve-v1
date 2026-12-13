@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use platform::DeviceId;
+use platform::{Background, DeviceId};
 use proto::config::GraphOptions;
 
 use crate::process::control::host::CancelSignal;
@@ -44,7 +44,11 @@ use super::{Built, Failure, meeting};
 /// of the pinned batch and the matched-sample [`CalibrationBaseline`]. Every byte it holds on a
 /// GPU is reserved at its exact size in Storage Server `DeviceStorage` and admitted against the
 /// GPU's room (`DeviceBound`).
-pub(super) struct Session {
+pub(super) struct Session<'a> {
+    /// The capability of the sanitizer thread that owns the session: its ranks' storage, modules
+    /// and communicators are made and released on that thread or on scoped threads it starts,
+    /// including when the session drops without an explicit teardown.
+    pub(super) background: &'a Background,
     pub(super) compiler: Arc<crate::modules::kernels::Compiler>,
     pub(super) ranks: Vec<GoldenRank>,
     /// Every real batch the session was started with: the pinned batch is a form of one of them,
@@ -69,10 +73,11 @@ pub(super) struct Session {
     pub(super) verified_fingerprints: BTreeSet<([u8; 32], [u8; 32])>,
 }
 
-impl Session {
+impl<'a> Session<'a> {
     /// Loads pinned Gen 0 `GoldenRef` over zero-copy RO shared weights and builds the real
     /// [`CalibratedPlan`] + `PoisonPool` arena, each byte reserved at its exact size.
     pub(super) fn load(
+        background: &'a Background,
         spec: &mut SanitizerSpec,
         progress: &Progress,
         peers: &Peers,
@@ -136,13 +141,19 @@ impl Session {
             .map(|rank| rank.with_slots(slots + 1).with_buckets(served.clone()))
             .collect();
 
-        let mut loaded =
-            load_golden_ranks(spec, &launch, &compiler, model_runners, &preloaded_devices)?;
+        let mut loaded = load_golden_ranks(
+            background,
+            spec,
+            &launch,
+            &compiler,
+            model_runners,
+            &preloaded_devices,
+        )?;
         let loaded_devices: Vec<DeviceId> = loaded
             .iter()
             .filter_map(|rank| rank.model_runner.device())
             .collect();
-        settle_sanitizer_devices(&loaded_devices)?;
+        settle_sanitizer_devices(background, &loaded_devices)?;
 
         let baselines = measure_post_warmup_baselines(&loaded)?;
 
@@ -159,6 +170,7 @@ impl Session {
         let publisher = Publisher::new(spec.storage.clone(), first_rank);
 
         let (ranks, plan, golden_full_elapsed) = size_and_warm_golden(
+            background,
             spec,
             baselines,
             &mut loaded,
@@ -195,6 +207,7 @@ impl Session {
         }
 
         Ok(Self {
+            background,
             compiler,
             ranks,
             batches: spec.batches.clone(),
@@ -217,8 +230,9 @@ impl Session {
     /// handles/workspaces lazily created on a forward) into `Item::Sanitizer` in parallel across
     /// devices.
     pub(super) fn settle_sanitizer_memory(&self) -> Result<()> {
+        let background = self.background;
         let devices: Vec<DeviceId> = self.ranks.iter().map(|rank| rank.device).collect();
-        settle_sanitizer_devices(&devices)
+        settle_sanitizer_devices(background, &devices)
     }
 
     /// Verifies candidate generation `generation` (`stated`) directly against pinned Gen 0
@@ -237,6 +251,7 @@ impl Session {
         peers: &Peers,
         on_executing: impl FnOnce() -> Result<()>,
     ) -> std::result::Result<VerifyOutcome, Failure> {
+        let background = self.background;
         peers.check_cancelled()?;
         let verify_began = Instant::now();
         let (stated, golden) = (&judged(stated), &judged(golden));
@@ -360,6 +375,7 @@ impl Session {
         {
             if let Some(mut staged) = self.staged.take() {
                 let diag = compare_operators_offline(
+                    background,
                     &mut self.ranks,
                     &self.compiler,
                     &self.plan.full,
@@ -445,6 +461,7 @@ impl Session {
         (stated, golden): (&GraphOptions, &GraphOptions),
         cancel: &CancelSignal,
     ) -> std::result::Result<Build, Failure> {
+        let background = self.background;
         let sources = Arc::new(
             crate::modules::sources(&stated.builtins, stated.package.as_deref(), None)
                 .map_err(|error| Failure::clean(format!("reading kernel sources: {error}")))?,
@@ -455,6 +472,7 @@ impl Session {
 
         let candidates = match kernels_only {
             true => build_replaced_candidates(
+                background,
                 &mut self.ranks,
                 &self.compiler,
                 generation,
@@ -462,11 +480,11 @@ impl Session {
                 cancel,
             )?,
             false => build_remodeled_candidates(
+                background,
                 &mut self.ranks,
                 &self.compiler,
                 (&self.plan.full.buckets, None),
-                generation,
-                (&sources, stated),
+                (generation, &sources, stated),
                 cancel,
             )?,
         };
@@ -477,7 +495,9 @@ impl Session {
     }
 
     fn give_back(&self, candidates: Vec<Candidate>) -> std::result::Result<(), Failure> {
+        let background = self.background;
         release_candidates(
+            background,
             &self.ranks,
             &self.compiler,
             candidates,
@@ -487,8 +507,10 @@ impl Session {
     }
 
     fn discard_staged(&mut self) -> std::result::Result<(), Failure> {
+        let background = self.background;
         if let Some(staged) = self.staged.take() {
             release_candidates(
+                background,
                 &self.ranks,
                 &self.compiler,
                 staged.candidates,
@@ -504,11 +526,13 @@ impl Session {
         tolerance: f64,
         peers: &Peers,
     ) -> std::result::Result<(GateMetrics, Verdict), Failure> {
+        let background = self.background;
         let Some(mut staged) = self.staged.take() else {
             return Err(Failure::clean("no candidate is staged"));
         };
         let suite_began = Instant::now();
         let results = run_replay_suites(
+            background,
             &mut self.ranks,
             Some(&mut staged.candidates),
             &self.plan.full,
@@ -611,11 +635,12 @@ impl Session {
     /// `ncclCommDestroy` so teardown cannot hang on a faulted context, while still releasing
     /// outside-quota ledger reservations cleanly.
     pub(super) fn teardown(mut self, poisoned: bool) {
+        let background = self.background;
         let began = Instant::now();
         let devices: Vec<DeviceId> = self.ranks.iter().map(|rank| rank.device).collect();
         let _ = self.discard_staged();
         let ranks = std::mem::take(&mut self.ranks);
-        let private_guards = teardown_ranks(ranks, poisoned);
+        let private_guards = teardown_ranks(background, ranks, poisoned);
 
         let _ = self.compiler.release_unused_images();
         let _ = crate::modules::release_unused_modules();
@@ -623,7 +648,7 @@ impl Session {
             // Quiesce ONLY the sanitizer's isolated `StreamScope` and flush deferred VMM unmaps;
             // never call `reclaim::begin_discard()` or `PrimaryContext::reset_all()` in-process!
             for &device in &devices {
-                if let Err(error) = platform::quiesce(device) {
+                if let Err(error) = platform::quiesce(background, device) {
                     tracing::warn!(
                         device = device.0,
                         %error,
@@ -631,7 +656,7 @@ impl Session {
                     );
                 }
             }
-            if let Err(error) = platform::reclaim::flush() {
+            if let Err(error) = platform::reclaim::flush(background) {
                 tracing::warn!(%error, "sanitizer reclaim flush failed during orderly teardown");
             }
             if let Some(scope) = platform::private::current_scope() {
@@ -642,7 +667,9 @@ impl Session {
         }
         // Detach isolated `PrivateScope` accounting hooks LAST, after every GPU resource, stream
         // quiesce, and deferred VMM unmap flush has completed.
-        drop(private_guards);
+        for guard in private_guards {
+            guard.retire(background);
+        }
         tracing::info!(
             poisoned,
             elapsed_ms = began.elapsed().as_millis() as u64,
@@ -651,21 +678,25 @@ impl Session {
     }
 }
 
-impl Drop for Session {
+impl Drop for Session<'_> {
     fn drop(&mut self) {
         // If `Session` unwinds without an explicit `Session::teardown` call (e.g. a broken IPC
         // send), drop any staged candidate runners first so cloned transport region leases clear
-        // before tearing down the golden ranks' expert-exchange transports in parallel.
+        // before tearing down the golden ranks' expert-exchange transports in parallel. The
+        // release runs on the session's own thread, with the capability it borrows.
+        let background = self.background;
         self.staged = None;
         let ranks = std::mem::take(&mut self.ranks);
         if !ranks.is_empty() {
             let devices: Vec<DeviceId> = ranks.iter().map(|rank| rank.device).collect();
-            let private_guards = teardown_ranks(ranks, false);
+            let private_guards = teardown_ranks(background, ranks, false);
             for device in devices {
-                let _ = platform::quiesce(device);
+                let _ = platform::quiesce(background, device);
             }
-            let _ = platform::reclaim::flush();
-            drop(private_guards);
+            let _ = platform::reclaim::flush(background);
+            for guard in private_guards {
+                guard.retire(background);
+            }
         }
     }
 }
@@ -728,6 +759,7 @@ impl<T, F: FnOnce(Vec<T>)> Drop for TeardownGuard<T, F> {
 /// the deployment when the room is short; one it refuses fails the session with the bytes asked
 /// and what the GPU lacked.
 fn size_and_warm_golden(
+    background: &Background,
     spec: &SanitizerSpec,
     baselines: Vec<u64>,
     loaded: &mut [LoadedRank],
@@ -764,9 +796,9 @@ fn size_and_warm_golden(
     let selected_slots = plan.full.slots + 1;
     let poison_layout = build_poison_layout(&layout, &plan.full.pages);
     let memories = open_sanitizer_ranks(
+        background,
         loaded,
-        selected_slots,
-        poison_layout.total_bytes,
+        (selected_slots, poison_layout.total_bytes),
         &plan.all_buckets,
         &baselines,
         cancel,
@@ -797,11 +829,13 @@ fn size_and_warm_golden(
         .map(|rank| progress.watch(rank.model_runner.rank() as usize))
         .collect();
     let mut ranks = TeardownGuard::new(
-        init_golden_ranks(loaded, memories, watches, &plan.full.pages)?,
+        init_golden_ranks(background, loaded, memories, watches, &plan.full.pages)?,
         move |ranks| {
-            let private_guards = teardown_ranks(ranks, false);
-            let _ = platform::reclaim::flush();
-            drop(private_guards);
+            let private_guards = teardown_ranks(background, ranks, false);
+            let _ = platform::reclaim::flush(background);
+            for guard in private_guards {
+                guard.retire(background);
+            }
         },
     );
 
@@ -810,6 +844,7 @@ fn size_and_warm_golden(
     // `PoisonPool` integrity on the Gen 0 baseline.
     let full_began = Instant::now();
     let full_outputs = run_replay_suites(
+        background,
         &mut ranks,
         None,
         &plan.full,
@@ -825,7 +860,7 @@ fn size_and_warm_golden(
     // What the first forward left on each GPU (driver handles and workspaces) is measured and
     // booked at its exact size.
     let devices: Vec<DeviceId> = ranks.iter().map(|rank| rank.device).collect();
-    settle_sanitizer_devices(&devices)?;
+    settle_sanitizer_devices(background, &devices)?;
     for rank in ranks.iter() {
         settle_sanitizer_outside(rank.client.as_deref(), rank.device, "after_golden_full")?;
     }
@@ -987,16 +1022,18 @@ fn build_shape_and_buckets(
 }
 
 fn load_golden_ranks(
+    background: &Background,
     spec: &mut SanitizerSpec,
     launch: &proto::config::EngineArgs,
     compiler: &crate::modules::kernels::Compiler,
     model_runners: Vec<ModelRunner>,
     preloaded_devices: &[DeviceId],
 ) -> Result<Vec<LoadedRank>> {
-    let open_keys = discover_open_keys(&model_runners);
+    let open_keys = discover_open_keys(background, &model_runners);
     let rank_meeting = meeting(spec)?;
     if open_keys.as_ref().is_some_and(BTreeSet::is_empty) {
         let mut loaded = load_ranks(
+            background,
             model_runners,
             Backing::Sanitizer {
                 storage: &spec.storage,
@@ -1007,10 +1044,11 @@ fn load_golden_ranks(
             launch,
             rank_meeting,
         )?;
-        load_golden_modules(compiler, &mut loaded)?;
+        load_golden_modules(background, compiler, &mut loaded)?;
         Ok(loaded)
     } else {
         preload_open_key_modules(
+            background,
             compiler,
             &model_runners,
             launch,
@@ -1018,6 +1056,7 @@ fn load_golden_ranks(
             open_keys,
         )?;
         let loaded = load_ranks(
+            background,
             model_runners,
             Backing::Sanitizer {
                 storage: &spec.storage,
@@ -1092,32 +1131,34 @@ mod tests {
 
     #[test]
     fn teardown_guard_runs_parallel_collective_release_on_error_and_skips_when_taken() {
-        const RANKS: usize = 4;
-        let released = AtomicUsize::new(0);
-        let barrier = Barrier::new(RANKS);
+        platform::background::run(platform::Admission::Immediate, |background| {
+            const RANKS: usize = 4;
+            let released = AtomicUsize::new(0);
+            let barrier = Barrier::new(RANKS);
 
-        // Early error path: dropping the guard without calling `take()` runs the parallel
-        // teardown closure so all 4 ranks meet on the collective release barrier concurrently.
-        let err_path = || -> anyhow::Result<()> {
-            let _guard = TeardownGuard::new((0..RANKS).collect(), |ranks| {
-                run_rank_tasks(ranks, "guard-test", |_| {
-                    barrier.wait();
-                    released.fetch_add(1, Ordering::Relaxed);
+            // Early error path: dropping the guard without calling `take()` runs the parallel
+            // teardown closure so all 4 ranks meet on the collective release barrier concurrently.
+            let err_path = || -> anyhow::Result<()> {
+                let _guard = TeardownGuard::new((0..RANKS).collect(), |ranks| {
+                    run_rank_tasks(background, ranks, "guard-test", |_, _| {
+                        barrier.wait();
+                        released.fetch_add(1, Ordering::Relaxed);
+                    });
                 });
-            });
-            anyhow::bail!("simulated replay failure");
-        };
-        assert!(err_path().is_err());
-        assert_eq!(released.load(Ordering::Relaxed), RANKS);
+                anyhow::bail!("simulated replay failure");
+            };
+            assert!(err_path().is_err());
+            assert_eq!(released.load(Ordering::Relaxed), RANKS);
 
-        // Success / reclaim handoff path: `take()` disarms the guard so teardown never runs twice.
-        let spurious = AtomicUsize::new(0);
-        let guard = TeardownGuard::new((0..RANKS).collect(), |ranks| {
-            spurious.fetch_add(ranks.len(), Ordering::Relaxed);
+            // Success / reclaim handoff path: `take()` disarms the guard so teardown never runs twice.
+            let spurious = AtomicUsize::new(0);
+            let guard = TeardownGuard::new((0..RANKS).collect(), |ranks| {
+                spurious.fetch_add(ranks.len(), Ordering::Relaxed);
+            });
+            let taken = guard.take();
+            assert_eq!(taken.len(), RANKS);
+            assert_eq!(spurious.load(Ordering::Relaxed), 0);
         });
-        let taken = guard.take();
-        assert_eq!(taken.len(), RANKS);
-        assert_eq!(spurious.load(Ordering::Relaxed), 0);
     }
 
     #[test]

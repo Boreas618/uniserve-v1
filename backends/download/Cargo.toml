@@ -1,6 +1,6 @@
 [package]
 name = "download"
-description = "Subprocess backend and pluggable checkpoint sources for checkpoint resolution and downloads, and the fetches of the http(s) media video requests name"
+description = "Subprocess backend for local and Hugging Face Hub checkpoint resolution, downloads, and bounded http(s) media fetches"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

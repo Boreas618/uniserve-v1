@@ -30,7 +30,6 @@ The source tree holds these third-party files; NOTICE carries their attributions
 | Path | Origin | License |
 |---|---|---|
 | `backends/tensor/` | Derived from candle-core of [huggingface/candle](https://github.com/huggingface/candle) at `cfcbd7186d13` | MIT OR Apache-2.0 (`backends/tensor/LICENSE-MIT`, `backends/tensor/LICENSE-APACHE`) |
-| `backends/tensor/src/cpu/erf.rs` | [statrs](https://github.com/statrs-dev/statrs), Copyright (c) 2016 Michael Ma | MIT |
 | `packages/kernels/builtin-kernels/kernels/moe/sort_routing.cu` | Modified from TensorRT-LLM's `cpp/tensorrt_llm/kernels/moe/trtllmGen/routing/RoutingKernel.cuh`, Copyright (c) 2022-2026 NVIDIA CORPORATION | Apache-2.0 |
 | `packages/kernels/builtin-kernels/kernels/linear/nvfp4/nvfp4_gemm.py` | Modified from CUTLASS's CuTe DSL example `examples/python/CuTeDSL/blackwell/tutorial_gemm/nvfp4_gemm_0.py`, Copyright (c) 2025 - 2026 NVIDIA CORPORATION & AFFILIATES | BSD-3-Clause, whose text the file carries |
 | `packages/kernels/builtin-kernels/kernels/attention/tcgen05/unpaired-tile.patch` | A patch of FastVideo's `fastvideo-kernel/csrc/attention/block_sparse_kernel_blackwell.cuh`, which quotes its lines | Apache-2.0 |
@@ -44,7 +43,7 @@ Every other source file is HLSE's, Apache-2.0. A kernel source that implements a
 - **Base licenses** ([`deny.toml`](../deny.toml), `[licenses]`): every crate the workspace builds with its default features, which is every crate of `hlse`, `hlse-download`, the tools and the sysroot's packages, has a license expression satisfiable by the allowed licenses alone: 0BSD, Apache-2.0 (also WITH LLVM-exception), BSD-2-Clause, BSD-3-Clause, BSL-1.0, CC0-1.0, CDLA-Permissive-2.0, ISC, MIT, MIT-0, MPL-2.0, Unicode-3.0, Unlicense and Zlib. No GPL, AGPL or LGPL license is allowed: Cargo links every crate statically. A crate that offers one only as an alternative is taken under a permissive alternative. A crate that builds bundled native code licensed apart from it is clarified in `deny.toml` (`onig_sys` builds Oniguruma, BSD-2-Clause; `tikv-jemalloc-sys` builds jemalloc, BSD-2-Clause).
 - **MPL-2.0**: `option-ext` (in `hlse-download` and `hlse-eval`, through `dirs`) and `smartstring` (in the packages, through `serde-json-fmt`) are used unmodified from crates.io, where their source is published; a binary distribution that includes them states that.
 - **Media component** ([`backends/media/deny.toml`](../backends/media/deny.toml)): the crates of `hlse-media`, built with the `vendored` feature, may also carry GPL-2.0-or-later, GPL-3.0-or-later, LGPL-2.1-or-later or LGPL-3.0-or-later, the licenses a GPL-3.0-or-later work can combine; GPL-2.0-only, GPL-3.0-only and AGPL are not allowed.
-- **Advisories**: no crate of the workspace, with every feature, has a RustSec vulnerability, unsound or yanked release; a crate the workspace depends on directly is not unmaintained. `deny.toml` lists each ignored advisory with its reason.
+- **Advisories**: no crate of the workspace, with every feature, has a RustSec vulnerability, unsound or yanked release; a crate the workspace depends on directly is not unmaintained, and `deny.toml` ignores no advisories.
 - **Sources**: every crate comes from crates.io, except the Mooncake Store bindings, from Mooncake's repository.
 - **Duplicates**: several releases of one crate in the graph are reported as warnings.
 

@@ -498,11 +498,11 @@ impl Serving {
         }
 
         let ghost before = *self;
-        self.scheduler.take(SchedInput::Demand { request, pending: 0 });
+        self.scheduler.take(SchedInput::PendingPositions { request, pending: 0 });
         let ghost taken = self.scheduler;
         let _ = self.drain_scheduler();
         proof {
-            crate::scheduler::lemma_sched_step(before.scheduler, taken, SchedInput::Demand { request, pending: 0 });
+            crate::scheduler::lemma_sched_step(before.scheduler, taken, SchedInput::PendingPositions { request, pending: 0 });
             assert forall|x: RequestId| x != request implies #[trigger] self.spec_scheduled(x) == before.spec_scheduled(x) by {};
             lemma_sched_frame(before, *self, slot as int, request);
             lemma_except(before, Set::empty(), slot as int);

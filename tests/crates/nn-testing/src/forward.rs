@@ -87,7 +87,7 @@ pub fn record<T, E>(
     let table = context.take_launches();
     let launches = table
         .iter()
-        .map(|record| (record.operator.clone(), kernel(record.key.clone())))
+        .map(|record| (record.operator.clone(), kernel(&record.key)))
         .collect();
     let compilations = table
         .iter()
@@ -129,22 +129,16 @@ pub fn install_kernels() {
     }
 }
 
-/// What a launch table's entry states of a call: the kernel key of an operator's call, and, for a call the registry's kernels compute, the path its kernel is registered at
-/// (`ops::call`'s entry is that path, the kernel's identity and its modules' keys).
-fn kernel(entry: String) -> String {
-    match entry.split_once(' ') {
-        Some((path, _)) => path.to_owned(),
-        None => entry,
-    }
+/// What a launch table's entry states of a call: the kernel path an operator's call reached.
+fn kernel(entry: &ops::LaunchKey) -> String {
+    entry.kernel_path.clone()
 }
 
 /// What a launch table's entry states of a call's compilation: its kernel's path and the keys of
 /// the modules it reached, its kernel's identity left out.
-fn compilation(entry: &str) -> String {
-    let mut words = entry.split(' ');
-    let path = words.next().unwrap_or_default();
-    std::iter::once(path)
-        .chain(words.skip(1))
-        .collect::<Vec<_>>()
-        .join(" ")
+fn compilation(entry: &ops::LaunchKey) -> String {
+    let mut parts = Vec::with_capacity(1 + entry.module_keys.len());
+    parts.push(entry.kernel_path.clone());
+    parts.extend(entry.module_keys.iter().map(ToString::to_string));
+    parts.join(" ")
 }

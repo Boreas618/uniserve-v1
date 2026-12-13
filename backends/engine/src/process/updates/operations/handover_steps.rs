@@ -234,7 +234,9 @@ pub(super) fn release(parts: &Parts<'_>, gpu: [u8; 16], ids: &[u64]) -> Result<u
                 .filter_map(|&chunk| lengths.get(chunk as usize))
                 .sum::<u64>(),
         );
-        parts.binding.release_step_chunks(&[group], &chunks)?;
+        parts
+            .binding
+            .release_step_chunks(parts.background, &[group], &chunks)?;
         let now = parts.binding.step_chunks(&[group])?;
         let inbox = parts
             .schedulers

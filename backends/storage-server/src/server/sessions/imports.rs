@@ -417,7 +417,15 @@ impl Sessions {
                     }
                     return None;
                 }
-                let transport = storage::runtime::transport_from_code(work.transport);
+                let Some(transport) = storage::runtime::transport_from_code(work.transport) else {
+                    let reason = format!(
+                        "the import carries an unknown transport code {}",
+                        work.transport.0
+                    );
+                    refused(&session, task, &work, &reason);
+                    self.end_pool_task(number, false);
+                    return None;
+                };
                 if !self.transports.contains(&transport) {
                     let reason = format!(
                         "the import crosses hosts by {transport:?}, which this host's \
@@ -1527,7 +1535,9 @@ pub(super) fn compute_import_tasks(
     input: &PlanInput,
     templates: &mut arena::TemplateCache,
 ) -> std::result::Result<(Tasks, Cost), String> {
-    let transport = storage::runtime::transport_from_code(input.transport);
+    let Some(transport) = storage::runtime::transport_from_code(input.transport) else {
+        return Err(format!("unknown transport code {}", input.transport.0));
+    };
     let calibration = &input.calibration;
     let mut placed = Vec::new();
     let mut cost = Cost::default();
@@ -1975,7 +1985,7 @@ fn follow_at(
             // explicitly writes to `stop`. Dropping `Stop` without writing (e.g. predecessor
             // switchover retirement while quarantined) delivers EOF (`read == 0`), so this thread
             // closes its TCP socket WITHOUT sending `Request::Return`, preserving lender-side
-            // A5/R9 revocation safety.
+            // revocation safety while remote reads may still be in flight.
             if lender_ended && !connection_broken {
                 let mut fds = [::service::readable_fd(stop.as_raw_fd())];
                 let _ = ::service::wait_ready(&mut fds, None);

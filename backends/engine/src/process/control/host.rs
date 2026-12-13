@@ -54,6 +54,7 @@ use crate::executor::route::Route;
 use crate::executor::upstream::SlotAsks;
 use crate::storage::pool::local_copy::DeviceBufferRegistry;
 use crate::storage::weights::WeightStore;
+use platform::Background;
 
 /// Serializes in-place remaps of weight mappings a colocated read-only borrower (an in-process
 /// sanitizer) shares with a serving store against the borrower's own GPU submissions.
@@ -721,6 +722,11 @@ pub(crate) struct EpochContext {
     /// loads inside one epoch share mmaps/FDs via the weak checkpoint table and drop them
     /// automatically when the epoch exits.
     checkpoints: Option<Arc<Mutex<Vec<Arc<weights::Checkpoint>>>>>,
+    /// The accounting guards of this epoch's ranks ([`crate::storage::client::AccountingGuard`]),
+    /// which the epoch's thread retires with its capability once the epoch ended
+    /// ([`Self::retire_accounting`]): a guard's retirement waits for the release thread and
+    /// settles its device's measurement window, which no `Drop` may do.
+    accounting: Option<Arc<Mutex<Vec<Arc<crate::storage::client::AccountingGuard>>>>>,
 }
 
 /// RAII guard restoring the calling thread's previous [`EpochContext`], [`ops::SourceScope`],
@@ -730,7 +736,6 @@ pub(crate) struct ContextGuard {
     _source: Option<ops::ScopeGuard>,
     _stream: Option<platform::StreamScopeGuard>,
     _private: Option<platform::private::PrivateScopeGuard>,
-    _slack: Option<platform::step_slack::SlackGuard>,
 }
 
 impl Drop for ContextGuard {
@@ -791,7 +796,32 @@ impl EpochContext {
     /// checkpoints remain live for the duration of the epoch and drop automatically on exit.
     pub(crate) fn with_checkpoint_scope(mut self) -> Self {
         self.checkpoints = Some(Arc::new(Mutex::new(Vec::new())));
+        self.accounting = Some(Arc::new(Mutex::new(Vec::new())));
         self
+    }
+
+    /// Keeps `guard`, the accounting guard of one of this epoch's ranks, for the epoch's thread to
+    /// retire once the epoch ended; outside an epoch context the caller retires it itself.
+    pub(crate) fn keep_accounting(guard: &Arc<crate::storage::client::AccountingGuard>) {
+        CURRENT_CONTEXT.with(|cell| {
+            if let Some(kept) = &cell.borrow().accounting {
+                lock(kept).push(Arc::clone(guard));
+            }
+        });
+    }
+
+    /// Retires the accounting guards this epoch's ranks registered, once everything that books
+    /// device storage under them (the ranks' communicators, weights and pools) was released:
+    /// each retirement waits for the release thread, then settles its device's window.
+    pub(crate) fn retire_accounting(&self, background: &platform::Background) {
+        let kept = self
+            .accounting
+            .as_ref()
+            .map(|kept| std::mem::take(&mut *lock(kept)))
+            .unwrap_or_default();
+        for guard in kept {
+            guard.retire(background);
+        }
     }
 
     /// Retains `checkpoint` for the lifetime of the active epoch (deduplicated by pointer
@@ -820,18 +850,48 @@ impl EpochContext {
             .private_scope
             .as_ref()
             .map(platform::private::PrivateScope::enter);
-        let slack_guard = self
-            .step_slack
-            .as_ref()
-            .map(platform::step_slack::StepSlack::enter);
         let previous = CURRENT_CONTEXT.with(|cell| cell.replace(self.clone()));
         ContextGuard {
             previous,
             _source: source_guard,
             _stream: stream_guard,
             _private: private_guard,
-            _slack: slack_guard,
         }
+    }
+
+    /// When the driver calls of this epoch's background threads enter the driver's gate: in the
+    /// slack of the serving predecessor's online steps while the epoch prepares beside it, at
+    /// once otherwise ([`platform::Admission`]).
+    pub(crate) fn admission(&self) -> platform::Admission {
+        match &self.step_slack {
+            Some(slack) => platform::Admission::Slack(slack.clone()),
+            None => platform::Admission::Immediate,
+        }
+    }
+
+    /// Spawns `work` inside `scope` with a capability of its own, whose driver calls enter the
+    /// gate as `admission` states (the epoch's own is [`Self::admission`]), while inheriting this
+    /// [`EpochContext`]: the thread of a loader, a rank's opening or any other background work of
+    /// the epoch, which maps, registers and waits for devices.
+    pub(crate) fn spawn_background_scoped<'scope, 'env, F, T>(
+        &self,
+        scope: &'scope std::thread::Scope<'scope, 'env>,
+        admission: platform::Admission,
+        work: F,
+    ) -> std::thread::ScopedJoinHandle<'scope, T>
+    where
+        F: FnOnce(&platform::Background) -> T + Send + 'scope,
+        T: Send + 'scope,
+    {
+        let ctx = self.clone();
+        // A capability exists only on a thread the platform starts for it: the scoped thread
+        // waits for that one, which runs the work inside this context.
+        scope.spawn(move || {
+            platform::background::run(admission, move |background| {
+                let _guard = ctx.enter();
+                work(background)
+            })
+        })
     }
 
     /// Spawns `work` inside `scope` while inheriting this [`EpochContext`] (including its
@@ -1130,7 +1190,10 @@ fn resolve_host_devices(kind: DeviceKind, launch: &EngineArgs) -> Result<Vec<Dev
 /// the exact same non-empty device list (never an empty `RuntimeConfig::default()`) so
 /// `load_ranks` Step 1 can reclaim via `MeasuredWindow` while symmetric P2P access is enabled
 /// across every configured device as contexts are retained.
-pub(crate) fn open_host_runtime(launch: &EngineArgs) -> Result<Arc<dyn DeviceRuntime>> {
+pub(crate) fn open_host_runtime(
+    background: &Background,
+    launch: &EngineArgs,
+) -> Result<Arc<dyn DeviceRuntime>> {
     let kind = runtime_device_kind(launch);
     let devices = resolve_host_devices(kind, launch)?;
     let config = RuntimeConfig {
@@ -1138,7 +1201,7 @@ pub(crate) fn open_host_runtime(launch: &EngineArgs) -> Result<Arc<dyn DeviceRun
         slab_bytes: None,
         preallocate_bytes: Vec::new(),
     };
-    match platform::runtime::open_runtime(kind, &config) {
+    match platform::runtime::open_runtime(background, kind, &config) {
         Ok(runtime) => Ok(runtime),
         Err(error) if kind == DeviceKind::Cuda && error.is_out_of_memory() => {
             tracing::info!(
@@ -1147,7 +1210,7 @@ pub(crate) fn open_host_runtime(launch: &EngineArgs) -> Result<Arc<dyn DeviceRun
                 "resident CudaRuntime context preload hit OOM; opening deferred CudaRuntime \
                  preserving all devices so rank startup reclaim retry can free room and enable P2P"
             );
-            platform::runtime::open_runtime_deferred(kind, &config)
+            platform::runtime::open_runtime_deferred(background, kind, &config)
                 .context("opening deferred CudaRuntime")
         }
         Err(error) => Err(error).with_context(|| format!("opening {kind} DeviceRuntime")),
@@ -1293,9 +1356,12 @@ impl Process {
     /// Runs the resident [`Process`] event loop over an already-opened [`DeviceRuntime`] and a
     /// pluggable epoch spawner.
     ///
-    /// Used directly by pure-CPU unit tests with `MockRuntime` + `UnixStream::pair()`.
+    /// Used directly by pure-CPU unit tests with `MockRuntime` + `UnixStream::pair()`. The
+    /// calling test thread lends its own capability (`background`) to the event loop, as the
+    /// control thread [`Self::run_session`] starts lends its own.
     #[cfg(test)]
     pub(crate) fn run_with_runtime<F>(
+        background: &Background,
         runtime: Arc<dyn DeviceRuntime>,
         initial_launch: EngineArgs,
         host_control: Option<Connection>,
@@ -1312,6 +1378,7 @@ impl Process {
     {
         let greeted = greet_control(host_control, initial_launch.engine)?;
         Self::run_with_greeted_control(
+            background,
             runtime,
             initial_launch,
             greeted,
@@ -1323,6 +1390,7 @@ impl Process {
     /// Runs the resident [`Process`] event loop over a pre-greeted `--host-control` channel and
     /// an already-opened [`DeviceRuntime`].
     fn run_with_greeted_control<F>(
+        background: &Background,
         runtime: Arc<dyn DeviceRuntime>,
         initial_launch: EngineArgs,
         greeted_control: Option<GreetedControl>,
@@ -1706,12 +1774,12 @@ impl Process {
                         if let Some(writer) = control_writer.take() {
                             writer.shutdown();
                         }
-                        if let Err(error) = runtime.shutdown() {
+                        if let Err(error) = runtime.shutdown(background) {
                             tracing::warn!(%error, "DeviceRuntime::shutdown reported an error");
                         }
                         // SAFETY: every active epoch has exited and its control/worker/scheduler
                         // threads have joined; no device work remains in this process.
-                        if let Err(error) = unsafe { runtime.reset_devices_on_exit() } {
+                        if let Err(error) = unsafe { runtime.reset_devices_on_exit(background) } {
                             tracing::warn!(
                                 %error,
                                 "DeviceRuntime::reset_devices_on_exit reported an error"
@@ -1742,6 +1810,7 @@ impl Process {
     /// Runs a session using a custom runtime opener so tests can observe that `HostHello` is
     /// delivered on `--host-control` strictly before device runtime initialization begins.
     fn run_session_with<R, F>(
+        background: &Background,
         initial_launch: EngineArgs,
         host_control: Option<Connection>,
         install_sigterm: bool,
@@ -1749,7 +1818,7 @@ impl Process {
         spawn_epoch: F,
     ) -> std::result::Result<(), (String, bool, Option<Box<super::Engine>>)>
     where
-        R: FnOnce(&EngineArgs) -> Result<Arc<dyn DeviceRuntime>>,
+        R: FnOnce(&Background, &EngineArgs) -> Result<Arc<dyn DeviceRuntime>>,
         F: FnMut(
             SpawnPayload,
             Arc<dyn DeviceRuntime>,
@@ -1762,7 +1831,7 @@ impl Process {
         let mut greeted = greet_control(host_control, initial_launch.engine)
             .map_err(|fault| (fault.reason, fault.sticky_fault, fault._wedged_engine))?;
 
-        let runtime = match open_runtime(&initial_launch) {
+        let runtime = match open_runtime(background, &initial_launch) {
             Ok(runtime) => runtime,
             Err(error) => {
                 let reason = format!("{error:#}");
@@ -1783,6 +1852,7 @@ impl Process {
         };
 
         Self::run_with_greeted_control(
+            background,
             runtime,
             initial_launch,
             greeted,
@@ -1813,56 +1883,77 @@ impl Process {
         // Every media probe of the process holds to the deployment's bound, whichever request asks.
         crate::package::media::configure_probes(&initial_launch.engine_config.media);
 
-        Self::run_session_with(
-            initial_launch,
-            host_control,
-            true,
-            open_host_runtime,
-            |payload, runtime, source_scope, done_tx| {
-                let (launch, req_conn, proc_conn) = payload.into_parts();
-                let engine = launch.engine;
-                let (inbox_tx, inbox_rx) = crossbeam_channel::unbounded();
-                let epoch_inbox = inbox_tx.clone();
-                let cancel = Arc::new(
-                    CancelSignal::new()
-                        .with_context(|| format!("creating cancel signal for epoch {engine}"))?,
+        // The process's control thread holds the capability of the process's background work:
+        // it opens the device runtime and retires it, and it serves no online step. It runs on
+        // the thread the platform starts for it, which this thread waits for.
+        platform::background::run(platform::Admission::Immediate, |background| {
+            Self::run_session_with(
+                background,
+                initial_launch,
+                host_control,
+                true,
+                open_host_runtime,
+                Self::spawn_epoch,
+            )
+        })
+    }
+
+    /// Starts the thread of the epoch `payload` launches, which loads, prepares and serves the
+    /// epoch. Its driver calls enter the gate in the slack of the predecessor's online steps
+    /// while the epoch prepares beside a predecessor that still serves
+    /// ([`EpochContext::admission`]).
+    fn spawn_epoch(
+        payload: SpawnPayload,
+        runtime: Arc<dyn DeviceRuntime>,
+        source_scope: ops::SourceScope,
+        done_tx: Sender<EpochExit>,
+    ) -> Result<Epoch> {
+        let (launch, req_conn, proc_conn) = payload.into_parts();
+        let engine = launch.engine;
+        let (inbox_tx, inbox_rx) = crossbeam_channel::unbounded();
+        let epoch_inbox = inbox_tx.clone();
+        let cancel = Arc::new(
+            CancelSignal::new()
+                .with_context(|| format!("creating cancel signal for epoch {engine}"))?,
+        );
+        let epoch_cancel = Arc::clone(&cancel);
+        let mut ctx = EpochContext::current().with_checkpoint_scope();
+        ctx.source_scope = Some(source_scope);
+        ctx.stream_scope = Some(platform::StreamScope::new());
+        // The private storage the epoch's threads create is booked under the epoch itself,
+        // apart from any other epoch this process hosts (`storage::client::accounting`).
+        ctx.private_scope = Some(platform::private::PrivateScope::serving());
+        ctx.runtime = Some(runtime);
+        ctx.epoch_key = Some((launch.deployment.clone(), launch.epoch, engine));
+        ctx.cancel = Some(Arc::clone(&epoch_cancel));
+        // An update's target loads, maps and captures beside the predecessor that still
+        // serves from this process: its driver calls yield to the predecessor's steps.
+        ctx.step_slack = launch
+            .predecessor
+            .is_some()
+            .then(platform::step_slack::StepSlack::new);
+        let admission = ctx.admission();
+        let thread = platform::background::spawn(
+            std::thread::Builder::new().name(format!("epoch-{engine}")),
+            admission,
+            move |background| {
+                let done = super::run_epoch(
+                    background,
+                    launch,
+                    (req_conn, proc_conn),
+                    ctx,
+                    (inbox_tx, inbox_rx),
+                    epoch_cancel,
                 );
-                let epoch_cancel = Arc::clone(&cancel);
-                let mut ctx = EpochContext::current().with_checkpoint_scope();
-                ctx.source_scope = Some(source_scope);
-                ctx.stream_scope = Some(platform::StreamScope::new());
-                // The private storage the epoch's threads create is booked under the epoch itself,
-                // apart from any other epoch this process hosts (`storage::client::accounting`).
-                ctx.private_scope = Some(platform::private::PrivateScope::serving());
-                ctx.runtime = Some(runtime);
-                ctx.epoch_key = Some((launch.deployment.clone(), launch.epoch, engine));
-                ctx.cancel = Some(Arc::clone(&epoch_cancel));
-                // An update's target loads, maps and captures beside the predecessor that still
-                // serves from this process: its driver calls yield to the predecessor's steps.
-                ctx.step_slack = launch
-                    .predecessor
-                    .is_some()
-                    .then(platform::step_slack::StepSlack::new);
-                let thread = std::thread::Builder::new()
-                    .name(format!("epoch-{engine}"))
-                    .spawn(move || {
-                        let done = super::run_epoch(
-                            launch,
-                            (req_conn, proc_conn),
-                            ctx,
-                            (inbox_tx, inbox_rx),
-                            epoch_cancel,
-                        );
-                        let _ = done_tx.send(done);
-                    })
-                    .with_context(|| format!("spawning epoch {engine} thread"))?;
-                Ok(Epoch {
-                    inbox: epoch_inbox,
-                    cancel,
-                    thread,
-                })
+                let _ = done_tx.send(done);
             },
         )
+        .with_context(|| format!("spawning epoch {engine} thread"))?;
+        Ok(Epoch {
+            inbox: epoch_inbox,
+            cancel,
+            thread,
+        })
     }
 }
 
@@ -1959,56 +2050,64 @@ mod tests {
         OwnedFd::from(file)
     }
 
-    fn mock_runtime() -> Arc<MockRuntime> {
+    fn mock_runtime(background: &platform::Background) -> Arc<MockRuntime> {
         let config = RuntimeConfig {
             devices: vec![DeviceId(0), DeviceId(1)],
             slab_bytes: None,
             preallocate_bytes: Vec::new(),
         };
-        Arc::new(MockRuntime::open(DeviceKind::Cpu, &config).expect("open MockRuntime"))
+        Arc::new(MockRuntime::open(background, DeviceKind::Cpu, &config).expect("open MockRuntime"))
     }
 
     #[test]
     fn multi_slot_coexistence_refcounts_runtime_reset_and_recycles_slabs() {
-        let rt = mock_runtime();
-        let rt_dyn: Arc<dyn DeviceRuntime> = Arc::clone(&rt) as Arc<dyn DeviceRuntime>;
-        let (daemon_sock, host_sock) = UnixStream::pair().expect("UnixStream::pair");
-        let mut daemon = Connection::new(daemon_sock).expect("daemon Connection");
-        let host_conn = Connection::new(host_sock).expect("host Connection");
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let rt = mock_runtime(background);
+            let rt_dyn: Arc<dyn DeviceRuntime> = Arc::clone(&rt) as Arc<dyn DeviceRuntime>;
+            let (daemon_sock, host_sock) = UnixStream::pair().expect("UnixStream::pair");
+            let mut daemon = Connection::new(daemon_sock).expect("daemon Connection");
+            let host_conn = Connection::new(host_sock).expect("host Connection");
 
-        let slab_bytes = rt
-            .slab_pool()
-            .slab_bytes(DeviceId(0))
-            .expect("default slab size") as u64;
+            let slab_bytes = rt
+                .slab_pool()
+                .slab_bytes(background, DeviceId(0))
+                .expect("default slab size") as u64;
 
-        let mut launch1 = test_launch(1, 10);
-        launch1.deployment = "test-deployment-coexist".to_owned();
-        launch1.engine_config.kv_cache.prefix_caching = true;
+            let mut launch1 = test_launch(1, 10);
+            launch1.deployment = "test-deployment-coexist".to_owned();
+            launch1.engine_config.kv_cache.prefix_caching = true;
 
-        let (ctx_tx, ctx_rx) = crossbeam_channel::unbounded::<EpochContext>();
-        let (leased_tx, leased_rx) = crossbeam_channel::unbounded::<u64>();
-        let rt_host = Arc::clone(&rt_dyn);
-        let host_thread = std::thread::spawn(move || {
-            Process::run_with_runtime(
-                rt_host,
-                launch1,
-                Some(host_conn),
-                false,
-                move |payload, runtime, scope, done_tx| {
-                    let (launch, _, _) = payload.into_parts();
-                    let deployment = launch.deployment.clone();
-                    let engine = launch.engine;
-                    let epoch = launch.epoch;
-                    let (tx, rx) = crossbeam_channel::unbounded();
-                    let cancel = Arc::new(CancelSignal::new().expect("cancel signal"));
-                    let epoch_cancel = Arc::clone(&cancel);
-                    let mut ctx = EpochContext::current();
-                    ctx.source_scope = Some(scope);
-                    ctx.runtime = Some(Arc::clone(&runtime));
-                    ctx.cancel = Some(Arc::clone(&epoch_cancel));
-                    let _ = ctx_tx.send(ctx.clone());
-                    let leased_tx = leased_tx.clone();
-                    let thread = std::thread::spawn(move || {
+            let (ctx_tx, ctx_rx) = crossbeam_channel::unbounded::<EpochContext>();
+            let (leased_tx, leased_rx) = crossbeam_channel::unbounded::<u64>();
+            let rt_host = Arc::clone(&rt_dyn);
+            let host_thread = platform::background::spawn(
+                std::thread::Builder::new(),
+                platform::Admission::Immediate,
+                move |background| {
+                    Process::run_with_runtime(
+                        background,
+                        rt_host,
+                        launch1,
+                        Some(host_conn),
+                        false,
+                        move |payload, runtime, scope, done_tx| {
+                            let (launch, _, _) = payload.into_parts();
+                            let deployment = launch.deployment.clone();
+                            let engine = launch.engine;
+                            let epoch = launch.epoch;
+                            let (tx, rx) = crossbeam_channel::unbounded();
+                            let cancel = Arc::new(CancelSignal::new().expect("cancel signal"));
+                            let epoch_cancel = Arc::clone(&cancel);
+                            let mut ctx = EpochContext::current();
+                            ctx.source_scope = Some(scope);
+                            ctx.runtime = Some(Arc::clone(&runtime));
+                            ctx.cancel = Some(Arc::clone(&epoch_cancel));
+                            let _ = ctx_tx.send(ctx.clone());
+                            let leased_tx = leased_tx.clone();
+                            let thread = platform::background::spawn(
+                        std::thread::Builder::new(),
+                        platform::Admission::Immediate,
+                        move |background| {
                         let _ctx = ctx.enter();
                         let storage_ctx = EpochContext::current().storage_context();
                         assert!(storage_ctx.runtime.is_some());
@@ -2018,7 +2117,7 @@ mod tests {
                         // exit returns it to `SlabPool` with zero driver deallocations.
                         let _lease = runtime
                             .slab_pool()
-                            .acquire_slabs(EpochId(epoch), DeviceId(0), 1)
+                            .acquire_slabs(background, EpochId(epoch), DeviceId(0), 1)
                             .expect("acquire slab for epoch");
                         let _ = leased_tx.send(engine);
                         // Wait until StopEpoch sends Input::Terminate; `cancel` must already be
@@ -2043,374 +2142,396 @@ mod tests {
                             sticky_fault: false,
                             wedged_engine: None,
                         });
-                    });
-                    Ok(Epoch {
-                        inbox: tx,
-                        cancel,
-                        thread,
-                    })
+                        },
+                    )
+                    .expect("the operating system starts the epoch thread");
+                            Ok(Epoch {
+                                inbox: tx,
+                                cancel,
+                                thread,
+                            })
+                        },
+                    )
                 },
             )
-        });
+            .expect("the operating system starts the process thread");
 
-        // 1. Expect HostHello for initial_engine = 1.
-        let hello: FromHost = daemon
-            .recv(Duration::from_secs(5))
-            .expect("recv HostHello")
-            .expect("HostHello frame");
-        match hello.kind {
-            Some(from_host::Kind::Hello(h)) => {
-                assert_eq!(h.initial_engine, 1);
-                assert_eq!(h.newest, proto::ENGINE_INTERFACE.newest());
+            // 1. Expect HostHello for initial_engine = 1.
+            let hello: FromHost = daemon
+                .recv(Duration::from_secs(5))
+                .expect("recv HostHello")
+                .expect("HostHello frame");
+            match hello.kind {
+                Some(from_host::Kind::Hello(h)) => {
+                    assert_eq!(h.initial_engine, 1);
+                    assert_eq!(h.newest, proto::ENGINE_INTERFACE.newest());
+                }
+                other => panic!("expected HostHello, got {other:?}"),
             }
-            other => panic!("expected HostHello, got {other:?}"),
-        }
 
-        // 2. Spawn Epoch 2 via sealed memfd over SCM_RIGHTS.
-        let mut launch2 = test_launch(2, 20);
-        launch2.deployment = "test-deployment-coexist".to_owned();
-        launch2.engine_config.kv_cache.prefix_caching = true;
-        let memfd = sealed_launch_memfd(&launch2);
-        let spawn_msg = ToHost {
-            kind: Some(to_host::Kind::SpawnEpoch(SpawnEpoch {
-                request_id: 7,
-                engine: 2,
-                inherited_count: 0,
-                has_req_fd: false,
-                has_proc_fd: false,
-                launch: Vec::new(),
-            })),
-        };
-        daemon
-            .send_with(&spawn_msg, &[memfd.as_fd()])
-            .expect("send SpawnEpoch");
-        daemon.flush().expect("flush SpawnEpoch");
-
-        let spawned: FromHost = daemon
-            .recv(Duration::from_secs(5))
-            .expect("recv EpochSpawned")
-            .expect("EpochSpawned frame");
-        match spawned.kind {
-            Some(from_host::Kind::EpochSpawned(ack)) => {
-                assert_eq!(ack.request_id, 7);
-                assert_eq!(ack.engine, 2);
-                assert!(
-                    ack.error.is_empty(),
-                    "unexpected spawn error: {}",
-                    ack.error
-                );
-            }
-            other => panic!("expected EpochSpawned, got {other:?}"),
-        }
-
-        // Wait deterministically for both epochs to hold their leased slabs.
-        let _ = leased_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("first epoch leased slab");
-        let _ = leased_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("second epoch leased slab");
-        assert_eq!(rt.slab_pool().stats(DeviceId(0)).leased_slabs, 2);
-        assert_eq!(
-            rt.slab_pool().epoch_bytes(EpochId(10), DeviceId(0)),
-            slab_bytes
-        );
-        assert_eq!(
-            rt.slab_pool().epoch_bytes(EpochId(20), DeviceId(0)),
-            slab_bytes
-        );
-        // Outside the process's EpochContext, the runtime does not leak globally.
-        assert!(EpochContext::current().runtime.is_none());
-        let _host_ctx = ctx_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("process epoch context");
-        assert!(!rt.was_reset());
-
-        // 3. Stop Epoch 1 (non-last): runtime MUST NOT reset; Epoch 1's slab returns to free list.
-        daemon
-            .deliver(&ToHost {
-                kind: Some(to_host::Kind::StopEpoch(proto::process::StopEpoch {
-                    engine: 1,
-                    reason: "handoff retired".to_owned(),
-                })),
-            })
-            .expect("send StopEpoch(1)");
-
-        let exited1: FromHost = daemon
-            .recv(Duration::from_secs(5))
-            .expect("recv EpochExited(1)")
-            .expect("EpochExited(1) frame");
-        match exited1.kind {
-            Some(from_host::Kind::EpochExited(ex)) => {
-                assert_eq!(ex.engine, 1);
-                assert_eq!(ex.code, 0);
-                assert!(!ex.sticky_fault);
-            }
-            other => panic!("expected EpochExited(1), got {other:?}"),
-        }
-        assert!(
-            !rt.was_reset(),
-            "non-last epoch exit must NEVER reset DeviceRuntime"
-        );
-        assert_eq!(rt.slab_pool().epoch_bytes(EpochId(10), DeviceId(0)), 0);
-        assert_eq!(
-            rt.slab_pool().epoch_bytes(EpochId(20), DeviceId(0)),
-            slab_bytes
-        );
-        assert_eq!(rt.slab_pool().stats(DeviceId(0)).free_slabs, 1);
-
-        // 4. Stop Epoch 2 (last): runtime MUST reset cleanly and process thread exits Ok(()).
-        daemon
-            .deliver(&ToHost {
-                kind: Some(to_host::Kind::StopEpoch(proto::process::StopEpoch {
-                    engine: 2,
-                    reason: "planned stop".to_owned(),
-                })),
-            })
-            .expect("send StopEpoch(2)");
-
-        let exited2: FromHost = daemon
-            .recv(Duration::from_secs(5))
-            .expect("recv EpochExited(2)")
-            .expect("EpochExited(2) frame");
-        match exited2.kind {
-            Some(from_host::Kind::EpochExited(ex)) => {
-                assert_eq!(ex.engine, 2);
-                assert_eq!(ex.code, 0);
-                assert!(!ex.sticky_fault);
-            }
-            other => panic!("expected EpochExited(2), got {other:?}"),
-        }
-
-        host_thread
-            .join()
-            .expect("join process thread")
-            .expect("process exited cleanly");
-        assert!(rt.was_reset(), "last epoch exit MUST reset DeviceRuntime");
-        assert_eq!(rt.slab_pool().stats(DeviceId(0)).total_slabs, 0);
-    }
-
-    #[test]
-    fn sticky_fault_exits_host_immediately_with_sticky_flag() {
-        let rt = mock_runtime();
-        let rt_dyn: Arc<dyn DeviceRuntime> = Arc::clone(&rt) as Arc<dyn DeviceRuntime>;
-        let (daemon_sock, host_sock) = UnixStream::pair().expect("UnixStream::pair");
-        let mut daemon = Connection::new(daemon_sock).expect("daemon Connection");
-        let host_conn = Connection::new(host_sock).expect("host Connection");
-
-        let fault_rt = Arc::clone(&rt);
-        let rt_host = Arc::clone(&rt_dyn);
-        let host_thread = std::thread::spawn(move || {
-            Process::run_with_runtime(
-                rt_host,
-                test_launch(1, 10),
-                Some(host_conn),
-                false,
-                move |payload, _runtime, _scope, done_tx| {
-                    let (launch, _, _) = payload.into_parts();
-                    let deployment = launch.deployment.clone();
-                    let engine = launch.engine;
-                    let epoch = launch.epoch;
-                    let (tx, rx) = crossbeam_channel::unbounded();
-                    let fault_rt = Arc::clone(&fault_rt);
-                    let thread = std::thread::spawn(move || {
-                        let _ = rx.recv();
-                        fault_rt.inject_fault(DeviceId(0), "synthetic CUDA illegal address");
-                        let _ = done_tx.send(EpochExit {
-                            deployment,
-                            engine,
-                            epoch,
-                            code: 1,
-                            reason: "device 0 sticky fault".to_owned(),
-                            sticky_fault: true,
-                            wedged_engine: None,
-                        });
-                    });
-                    Ok(Epoch {
-                        inbox: tx,
-                        cancel: Arc::new(CancelSignal::new().expect("cancel signal")),
-                        thread,
-                    })
-                },
-            )
-        });
-
-        let _hello: FromHost = daemon
-            .recv(Duration::from_secs(5))
-            .expect("recv HostHello")
-            .expect("HostHello");
-
-        // Trigger the epoch fault via StopEpoch wakeup.
-        daemon
-            .deliver(&ToHost {
-                kind: Some(to_host::Kind::StopEpoch(proto::process::StopEpoch {
-                    engine: 1,
-                    reason: "trigger fault".to_owned(),
-                })),
-            })
-            .expect("send trigger");
-
-        let exited: FromHost = daemon
-            .recv(Duration::from_secs(5))
-            .expect("recv sticky EpochExited")
-            .expect("EpochExited");
-        match exited.kind {
-            Some(from_host::Kind::EpochExited(ex)) => {
-                assert_eq!(ex.engine, 1);
-                assert_eq!(ex.code, 1);
-                assert!(ex.sticky_fault);
-                assert!(ex.reason.contains("sticky fault"));
-            }
-            other => panic!("expected sticky EpochExited, got {other:?}"),
-        }
-
-        let fault = host_thread
-            .join()
-            .expect("join process thread")
-            .expect_err("sticky fault must return Err(ProcessFault)");
-        assert!(fault.sticky_fault);
-        assert!(
-            !rt.was_reset(),
-            "sticky fault must terminate immediately without blocking on reset_devices_on_exit"
-        );
-    }
-
-    #[test]
-    fn non_last_clean_slot_failure_keeps_sibling_alive_and_control_eof_does_not_kill_slots() {
-        let rt = mock_runtime();
-        let rt_dyn: Arc<dyn DeviceRuntime> = Arc::clone(&rt) as Arc<dyn DeviceRuntime>;
-        let (daemon_sock, host_sock) = UnixStream::pair().expect("UnixStream::pair");
-        let mut daemon_probe = daemon_sock.try_clone().expect("clone daemon socket");
-        let mut daemon = Connection::new(daemon_sock).expect("daemon Connection");
-        let host_conn = Connection::new(host_sock).expect("host Connection");
-
-        let release_epoch1 = Arc::new(CancelSignal::new().expect("release signal"));
-        let release_epoch1_child = Arc::clone(&release_epoch1);
-
-        let rt_host = Arc::clone(&rt_dyn);
-        let host_thread = std::thread::spawn(move || {
-            Process::run_with_runtime(
-                rt_host,
-                test_launch(1, 10),
-                Some(host_conn),
-                false,
-                move |payload, _runtime, _scope, done_tx| {
-                    let (launch, _, _) = payload.into_parts();
-                    let deployment = launch.deployment.clone();
-                    let engine = launch.engine;
-                    let epoch = launch.epoch;
-                    let (tx, _rx) = crossbeam_channel::unbounded();
-                    let release = Arc::clone(&release_epoch1_child);
-                    let cancel = Arc::new(CancelSignal::new().expect("cancel signal"));
-                    let thread = std::thread::spawn(move || {
-                        if engine == 2 {
-                            // Clean start failure before Engine existed (e.g. claim refused).
-                            let _ = done_tx.send(EpochExit {
-                                deployment,
-                                engine,
-                                epoch,
-                                code: 1,
-                                reason: "claim refused".to_owned(),
-                                sticky_fault: false,
-                                wedged_engine: None,
-                            });
-                            return;
-                        }
-                        release.wait();
-                        let _ = done_tx.send(EpochExit {
-                            deployment,
-                            engine,
-                            epoch,
-                            code: 0,
-                            reason: String::new(),
-                            sticky_fault: false,
-                            wedged_engine: None,
-                        });
-                    });
-                    Ok(Epoch {
-                        inbox: tx,
-                        cancel,
-                        thread,
-                    })
-                },
-            )
-        });
-
-        let _hello: FromHost = daemon
-            .recv(Duration::from_secs(5))
-            .expect("recv HostHello")
-            .expect("HostHello");
-
-        // Spawn Epoch 2 (inline JSON fallback), which fails cleanly without sticky fault.
-        let launch2 = test_launch(2, 20);
-        daemon
-            .deliver(&ToHost {
+            // 2. Spawn Epoch 2 via sealed memfd over SCM_RIGHTS.
+            let mut launch2 = test_launch(2, 20);
+            launch2.deployment = "test-deployment-coexist".to_owned();
+            launch2.engine_config.kv_cache.prefix_caching = true;
+            let memfd = sealed_launch_memfd(&launch2);
+            let spawn_msg = ToHost {
                 kind: Some(to_host::Kind::SpawnEpoch(SpawnEpoch {
-                    request_id: 99,
+                    request_id: 7,
                     engine: 2,
                     inherited_count: 0,
                     has_req_fd: false,
                     has_proc_fd: false,
-                    launch: serde_json::to_vec(&launch2).expect("json"),
+                    launch: Vec::new(),
                 })),
-            })
-            .expect("send SpawnEpoch(2)");
+            };
+            daemon
+                .send_with(&spawn_msg, &[memfd.as_fd()])
+                .expect("send SpawnEpoch");
+            daemon.flush().expect("flush SpawnEpoch");
 
-        let ack: FromHost = daemon
-            .recv(Duration::from_secs(5))
-            .expect("recv ack")
-            .expect("ack");
-        assert!(matches!(
-            ack.kind,
-            Some(from_host::Kind::EpochSpawned(EpochSpawned { ref error, .. })) if error.is_empty()
-        ));
-
-        let ex2: FromHost = daemon
-            .recv(Duration::from_secs(5))
-            .expect("recv ex2")
-            .expect("ex2");
-        match ex2.kind {
-            Some(from_host::Kind::EpochExited(ex)) => {
-                assert_eq!(ex.engine, 2);
-                assert_eq!(ex.code, 1);
-                assert!(!ex.sticky_fault);
+            let spawned: FromHost = daemon
+                .recv(Duration::from_secs(5))
+                .expect("recv EpochSpawned")
+                .expect("EpochSpawned frame");
+            match spawned.kind {
+                Some(from_host::Kind::EpochSpawned(ack)) => {
+                    assert_eq!(ack.request_id, 7);
+                    assert_eq!(ack.engine, 2);
+                    assert!(
+                        ack.error.is_empty(),
+                        "unexpected spawn error: {}",
+                        ack.error
+                    );
+                }
+                other => panic!("expected EpochSpawned, got {other:?}"),
             }
-            other => panic!("expected clean EpochExited(2), got {other:?}"),
-        }
 
-        // Simulate daemon hot-restart closing `--host-control` while Epoch 1 is still active:
-        // half-closing the write side delivers EOF to `host-control-reader`, which causes the
-        // process loop to process `ControlClosed` and drop `control_writer` (closing our read end).
-        daemon_probe
-            .shutdown(std::net::Shutdown::Write)
-            .expect("half-close daemon write side");
-        drop(daemon);
-        daemon_probe
-            .set_nonblocking(false)
-            .expect("restore blocking mode on probe");
-        daemon_probe
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("set read timeout");
-        let mut eof_buf = [0_u8; 1];
-        assert_eq!(
+            // Wait deterministically for both epochs to hold their leased slabs.
+            let _ = leased_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("first epoch leased slab");
+            let _ = leased_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("second epoch leased slab");
+            assert_eq!(rt.slab_pool().stats(DeviceId(0)).leased_slabs, 2);
+            assert_eq!(
+                rt.slab_pool().epoch_bytes(EpochId(10), DeviceId(0)),
+                slab_bytes
+            );
+            assert_eq!(
+                rt.slab_pool().epoch_bytes(EpochId(20), DeviceId(0)),
+                slab_bytes
+            );
+            // Outside the process's EpochContext, the runtime does not leak globally.
+            assert!(EpochContext::current().runtime.is_none());
+            let _host_ctx = ctx_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("process epoch context");
+            assert!(!rt.was_reset());
+
+            // 3. Stop Epoch 1 (non-last): runtime MUST NOT reset; Epoch 1's slab returns to free list.
+            daemon
+                .deliver(&ToHost {
+                    kind: Some(to_host::Kind::StopEpoch(proto::process::StopEpoch {
+                        engine: 1,
+                        reason: "handoff retired".to_owned(),
+                    })),
+                })
+                .expect("send StopEpoch(1)");
+
+            let exited1: FromHost = daemon
+                .recv(Duration::from_secs(5))
+                .expect("recv EpochExited(1)")
+                .expect("EpochExited(1) frame");
+            match exited1.kind {
+                Some(from_host::Kind::EpochExited(ex)) => {
+                    assert_eq!(ex.engine, 1);
+                    assert_eq!(ex.code, 0);
+                    assert!(!ex.sticky_fault);
+                }
+                other => panic!("expected EpochExited(1), got {other:?}"),
+            }
+            assert!(
+                !rt.was_reset(),
+                "non-last epoch exit must NEVER reset DeviceRuntime"
+            );
+            assert_eq!(rt.slab_pool().epoch_bytes(EpochId(10), DeviceId(0)), 0);
+            assert_eq!(
+                rt.slab_pool().epoch_bytes(EpochId(20), DeviceId(0)),
+                slab_bytes
+            );
+            assert_eq!(rt.slab_pool().stats(DeviceId(0)).free_slabs, 1);
+
+            // 4. Stop Epoch 2 (last): runtime MUST reset cleanly and process thread exits Ok(()).
+            daemon
+                .deliver(&ToHost {
+                    kind: Some(to_host::Kind::StopEpoch(proto::process::StopEpoch {
+                        engine: 2,
+                        reason: "planned stop".to_owned(),
+                    })),
+                })
+                .expect("send StopEpoch(2)");
+
+            let exited2: FromHost = daemon
+                .recv(Duration::from_secs(5))
+                .expect("recv EpochExited(2)")
+                .expect("EpochExited(2) frame");
+            match exited2.kind {
+                Some(from_host::Kind::EpochExited(ex)) => {
+                    assert_eq!(ex.engine, 2);
+                    assert_eq!(ex.code, 0);
+                    assert!(!ex.sticky_fault);
+                }
+                other => panic!("expected EpochExited(2), got {other:?}"),
+            }
+
+            host_thread
+                .join()
+                .expect("join process thread")
+                .expect("process exited cleanly");
+            assert!(rt.was_reset(), "last epoch exit MUST reset DeviceRuntime");
+            assert_eq!(rt.slab_pool().stats(DeviceId(0)).total_slabs, 0);
+        })
+    }
+
+    #[test]
+    fn sticky_fault_exits_host_immediately_with_sticky_flag() {
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let rt = mock_runtime(background);
+            let rt_dyn: Arc<dyn DeviceRuntime> = Arc::clone(&rt) as Arc<dyn DeviceRuntime>;
+            let (daemon_sock, host_sock) = UnixStream::pair().expect("UnixStream::pair");
+            let mut daemon = Connection::new(daemon_sock).expect("daemon Connection");
+            let host_conn = Connection::new(host_sock).expect("host Connection");
+
+            let fault_rt = Arc::clone(&rt);
+            let rt_host = Arc::clone(&rt_dyn);
+            let host_thread = platform::background::spawn(
+                std::thread::Builder::new(),
+                platform::Admission::Immediate,
+                move |background| {
+                    Process::run_with_runtime(
+                        background,
+                        rt_host,
+                        test_launch(1, 10),
+                        Some(host_conn),
+                        false,
+                        move |payload, _runtime, _scope, done_tx| {
+                            let (launch, _, _) = payload.into_parts();
+                            let deployment = launch.deployment.clone();
+                            let engine = launch.engine;
+                            let epoch = launch.epoch;
+                            let (tx, rx) = crossbeam_channel::unbounded();
+                            let fault_rt = Arc::clone(&fault_rt);
+                            let thread = std::thread::spawn(move || {
+                                let _ = rx.recv();
+                                fault_rt
+                                    .inject_fault(DeviceId(0), "synthetic CUDA illegal address");
+                                let _ = done_tx.send(EpochExit {
+                                    deployment,
+                                    engine,
+                                    epoch,
+                                    code: 1,
+                                    reason: "device 0 sticky fault".to_owned(),
+                                    sticky_fault: true,
+                                    wedged_engine: None,
+                                });
+                            });
+                            Ok(Epoch {
+                                inbox: tx,
+                                cancel: Arc::new(CancelSignal::new().expect("cancel signal")),
+                                thread,
+                            })
+                        },
+                    )
+                },
+            )
+            .expect("the operating system starts the process thread");
+
+            let _hello: FromHost = daemon
+                .recv(Duration::from_secs(5))
+                .expect("recv HostHello")
+                .expect("HostHello");
+
+            // Trigger the epoch fault via StopEpoch wakeup.
+            daemon
+                .deliver(&ToHost {
+                    kind: Some(to_host::Kind::StopEpoch(proto::process::StopEpoch {
+                        engine: 1,
+                        reason: "trigger fault".to_owned(),
+                    })),
+                })
+                .expect("send trigger");
+
+            let exited: FromHost = daemon
+                .recv(Duration::from_secs(5))
+                .expect("recv sticky EpochExited")
+                .expect("EpochExited");
+            match exited.kind {
+                Some(from_host::Kind::EpochExited(ex)) => {
+                    assert_eq!(ex.engine, 1);
+                    assert_eq!(ex.code, 1);
+                    assert!(ex.sticky_fault);
+                    assert!(ex.reason.contains("sticky fault"));
+                }
+                other => panic!("expected sticky EpochExited, got {other:?}"),
+            }
+
+            let fault = host_thread
+                .join()
+                .expect("join process thread")
+                .expect_err("sticky fault must return Err(ProcessFault)");
+            assert!(fault.sticky_fault);
+            assert!(
+                !rt.was_reset(),
+                "sticky fault must terminate immediately without blocking on reset_devices_on_exit"
+            );
+        })
+    }
+
+    #[test]
+    fn non_last_clean_slot_failure_keeps_sibling_alive_and_control_eof_does_not_kill_slots() {
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let rt = mock_runtime(background);
+            let rt_dyn: Arc<dyn DeviceRuntime> = Arc::clone(&rt) as Arc<dyn DeviceRuntime>;
+            let (daemon_sock, host_sock) = UnixStream::pair().expect("UnixStream::pair");
+            let mut daemon_probe = daemon_sock.try_clone().expect("clone daemon socket");
+            let mut daemon = Connection::new(daemon_sock).expect("daemon Connection");
+            let host_conn = Connection::new(host_sock).expect("host Connection");
+
+            let release_epoch1 = Arc::new(CancelSignal::new().expect("release signal"));
+            let release_epoch1_child = Arc::clone(&release_epoch1);
+
+            let rt_host = Arc::clone(&rt_dyn);
+            let host_thread = platform::background::spawn(
+                std::thread::Builder::new(),
+                platform::Admission::Immediate,
+                move |background| {
+                    Process::run_with_runtime(
+                        background,
+                        rt_host,
+                        test_launch(1, 10),
+                        Some(host_conn),
+                        false,
+                        move |payload, _runtime, _scope, done_tx| {
+                            let (launch, _, _) = payload.into_parts();
+                            let deployment = launch.deployment.clone();
+                            let engine = launch.engine;
+                            let epoch = launch.epoch;
+                            let (tx, _rx) = crossbeam_channel::unbounded();
+                            let release = Arc::clone(&release_epoch1_child);
+                            let cancel = Arc::new(CancelSignal::new().expect("cancel signal"));
+                            let thread = std::thread::spawn(move || {
+                                if engine == 2 {
+                                    // Clean start failure before Engine existed (e.g. claim refused).
+                                    let _ = done_tx.send(EpochExit {
+                                        deployment,
+                                        engine,
+                                        epoch,
+                                        code: 1,
+                                        reason: "claim refused".to_owned(),
+                                        sticky_fault: false,
+                                        wedged_engine: None,
+                                    });
+                                    return;
+                                }
+                                release.wait();
+                                let _ = done_tx.send(EpochExit {
+                                    deployment,
+                                    engine,
+                                    epoch,
+                                    code: 0,
+                                    reason: String::new(),
+                                    sticky_fault: false,
+                                    wedged_engine: None,
+                                });
+                            });
+                            Ok(Epoch {
+                                inbox: tx,
+                                cancel,
+                                thread,
+                            })
+                        },
+                    )
+                },
+            )
+            .expect("the operating system starts the process thread");
+
+            let _hello: FromHost = daemon
+                .recv(Duration::from_secs(5))
+                .expect("recv HostHello")
+                .expect("HostHello");
+
+            // Spawn Epoch 2 (inline JSON fallback), which fails cleanly without sticky fault.
+            let launch2 = test_launch(2, 20);
+            daemon
+                .deliver(&ToHost {
+                    kind: Some(to_host::Kind::SpawnEpoch(SpawnEpoch {
+                        request_id: 99,
+                        engine: 2,
+                        inherited_count: 0,
+                        has_req_fd: false,
+                        has_proc_fd: false,
+                        launch: serde_json::to_vec(&launch2).expect("json"),
+                    })),
+                })
+                .expect("send SpawnEpoch(2)");
+
+            let ack: FromHost = daemon
+                .recv(Duration::from_secs(5))
+                .expect("recv ack")
+                .expect("ack");
+            assert!(matches!(
+                ack.kind,
+                Some(from_host::Kind::EpochSpawned(EpochSpawned { ref error, .. })) if error.is_empty()
+            ));
+
+            let ex2: FromHost = daemon
+                .recv(Duration::from_secs(5))
+                .expect("recv ex2")
+                .expect("ex2");
+            match ex2.kind {
+                Some(from_host::Kind::EpochExited(ex)) => {
+                    assert_eq!(ex.engine, 2);
+                    assert_eq!(ex.code, 1);
+                    assert!(!ex.sticky_fault);
+                }
+                other => panic!("expected clean EpochExited(2), got {other:?}"),
+            }
+
+            // Simulate daemon hot-restart closing `--host-control` while Epoch 1 is still active:
+            // half-closing the write side delivers EOF to `host-control-reader`, which causes the
+            // process loop to process `ControlClosed` and drop `control_writer` (closing our read end).
             daemon_probe
-                .read(&mut eof_buf)
-                .expect("wait for writer close"),
-            0,
-            "Process must drop control_writer after ControlClosed"
-        );
-        assert!(
-            !rt.was_reset(),
-            "closing --host-control must not kill active Epoch 1 or reset DeviceRuntime"
-        );
+                .shutdown(std::net::Shutdown::Write)
+                .expect("half-close daemon write side");
+            drop(daemon);
+            daemon_probe
+                .set_nonblocking(false)
+                .expect("restore blocking mode on probe");
+            daemon_probe
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("set read timeout");
+            let mut eof_buf = [0_u8; 1];
+            assert_eq!(
+                daemon_probe
+                    .read(&mut eof_buf)
+                    .expect("wait for writer close"),
+                0,
+                "Process must drop control_writer after ControlClosed"
+            );
+            assert!(
+                !rt.was_reset(),
+                "closing --host-control must not kill active Epoch 1 or reset DeviceRuntime"
+            );
 
-        // Now let Epoch 1 retire cleanly.
-        release_epoch1.trigger();
-        host_thread
-            .join()
-            .expect("join process")
-            .expect("clean process exit");
-        assert!(rt.was_reset());
+            // Now let Epoch 1 retire cleanly.
+            release_epoch1.trigger();
+            host_thread
+                .join()
+                .expect("join process")
+                .expect("clean process exit");
+            assert!(rt.was_reset());
+        })
     }
 
     #[test]
@@ -2470,131 +2591,139 @@ mod tests {
 
     #[test]
     fn spawn_epoch_rejected_when_host_has_sticky_fault_or_duplicate_engine() {
-        let rt = mock_runtime();
-        let rt_dyn: Arc<dyn DeviceRuntime> = Arc::clone(&rt) as Arc<dyn DeviceRuntime>;
-        let (daemon_sock, host_sock) = UnixStream::pair().expect("UnixStream::pair");
-        let mut daemon = Connection::new(daemon_sock).expect("daemon Connection");
-        let host_conn = Connection::new(host_sock).expect("host Connection");
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let rt = mock_runtime(background);
+            let rt_dyn: Arc<dyn DeviceRuntime> = Arc::clone(&rt) as Arc<dyn DeviceRuntime>;
+            let (daemon_sock, host_sock) = UnixStream::pair().expect("UnixStream::pair");
+            let mut daemon = Connection::new(daemon_sock).expect("daemon Connection");
+            let host_conn = Connection::new(host_sock).expect("host Connection");
 
-        let rt_host = Arc::clone(&rt_dyn);
-        let host_thread = std::thread::spawn(move || {
-            Process::run_with_runtime(
-                rt_host,
-                test_launch(1, 10),
-                Some(host_conn),
-                false,
-                |payload, _runtime, _scope, done_tx| {
-                    let (launch, _, _) = payload.into_parts();
-                    let deployment = launch.deployment.clone();
-                    let engine = launch.engine;
-                    let epoch = launch.epoch;
-                    let (tx, rx) = crossbeam_channel::unbounded();
-                    let thread = std::thread::spawn(move || {
-                        while let Ok(input) = rx.recv() {
-                            if matches!(input, Input::Terminate) {
-                                break;
-                            }
-                        }
-                        let _ = done_tx.send(EpochExit {
-                            deployment,
-                            engine,
-                            epoch,
-                            code: 0,
-                            reason: String::new(),
-                            sticky_fault: false,
-                            wedged_engine: None,
-                        });
-                    });
-                    Ok(Epoch {
-                        inbox: tx,
-                        cancel: Arc::new(CancelSignal::new().expect("cancel signal")),
-                        thread,
-                    })
+            let rt_host = Arc::clone(&rt_dyn);
+            let host_thread = platform::background::spawn(
+                std::thread::Builder::new(),
+                platform::Admission::Immediate,
+                move |background| {
+                    Process::run_with_runtime(
+                        background,
+                        rt_host,
+                        test_launch(1, 10),
+                        Some(host_conn),
+                        false,
+                        |payload, _runtime, _scope, done_tx| {
+                            let (launch, _, _) = payload.into_parts();
+                            let deployment = launch.deployment.clone();
+                            let engine = launch.engine;
+                            let epoch = launch.epoch;
+                            let (tx, rx) = crossbeam_channel::unbounded();
+                            let thread = std::thread::spawn(move || {
+                                while let Ok(input) = rx.recv() {
+                                    if matches!(input, Input::Terminate) {
+                                        break;
+                                    }
+                                }
+                                let _ = done_tx.send(EpochExit {
+                                    deployment,
+                                    engine,
+                                    epoch,
+                                    code: 0,
+                                    reason: String::new(),
+                                    sticky_fault: false,
+                                    wedged_engine: None,
+                                });
+                            });
+                            Ok(Epoch {
+                                inbox: tx,
+                                cancel: Arc::new(CancelSignal::new().expect("cancel signal")),
+                                thread,
+                            })
+                        },
+                    )
                 },
             )
-        });
+            .expect("the operating system starts the process thread");
 
-        let _hello: FromHost = daemon
-            .recv(Duration::from_secs(5))
-            .expect("recv HostHello")
-            .expect("HostHello");
+            let _hello: FromHost = daemon
+                .recv(Duration::from_secs(5))
+                .expect("recv HostHello")
+                .expect("HostHello");
 
-        // Duplicate engine id 1 must be refused cleanly.
-        daemon
-            .deliver(&ToHost {
-                kind: Some(to_host::Kind::SpawnEpoch(SpawnEpoch {
-                    request_id: 10,
-                    engine: 1,
-                    inherited_count: 0,
-                    has_req_fd: false,
-                    has_proc_fd: false,
-                    launch: serde_json::to_vec(&test_launch(1, 11)).expect("json"),
-                })),
-            })
-            .expect("send duplicate SpawnEpoch");
-        let dup_ack: FromHost = daemon
-            .recv(Duration::from_secs(5))
-            .expect("recv dup ack")
-            .expect("dup ack");
-        match dup_ack.kind {
-            Some(from_host::Kind::EpochSpawned(ack)) => {
-                assert_eq!(ack.request_id, 10);
-                assert!(ack.error.contains("already active"), "got: {}", ack.error);
+            // Duplicate engine id 1 must be refused cleanly.
+            daemon
+                .deliver(&ToHost {
+                    kind: Some(to_host::Kind::SpawnEpoch(SpawnEpoch {
+                        request_id: 10,
+                        engine: 1,
+                        inherited_count: 0,
+                        has_req_fd: false,
+                        has_proc_fd: false,
+                        launch: serde_json::to_vec(&test_launch(1, 11)).expect("json"),
+                    })),
+                })
+                .expect("send duplicate SpawnEpoch");
+            let dup_ack: FromHost = daemon
+                .recv(Duration::from_secs(5))
+                .expect("recv dup ack")
+                .expect("dup ack");
+            match dup_ack.kind {
+                Some(from_host::Kind::EpochSpawned(ack)) => {
+                    assert_eq!(ack.request_id, 10);
+                    assert!(ack.error.contains("already active"), "got: {}", ack.error);
+                }
+                other => panic!("expected duplicate EpochSpawned refusal, got {other:?}"),
             }
-            other => panic!("expected duplicate EpochSpawned refusal, got {other:?}"),
-        }
 
-        // Inject sticky fault into runtime -> subsequent SpawnEpoch must be refused immediately.
-        rt.inject_fault(DeviceId(0), "synthetic fault before spawn");
-        daemon
-            .deliver(&ToHost {
-                kind: Some(to_host::Kind::SpawnEpoch(SpawnEpoch {
-                    request_id: 11,
-                    engine: 2,
-                    inherited_count: 0,
-                    has_req_fd: false,
-                    has_proc_fd: false,
-                    launch: serde_json::to_vec(&test_launch(2, 20)).expect("json"),
-                })),
-            })
-            .expect("send SpawnEpoch after fault");
-        let fault_ack: FromHost = daemon
-            .recv(Duration::from_secs(5))
-            .expect("recv fault ack")
-            .expect("fault ack");
-        match fault_ack.kind {
-            Some(from_host::Kind::EpochSpawned(ack)) => {
-                assert_eq!(ack.request_id, 11);
-                assert!(ack.error.contains("sticky fault"), "got: {}", ack.error);
+            // Inject sticky fault into runtime -> subsequent SpawnEpoch must be refused immediately.
+            rt.inject_fault(DeviceId(0), "synthetic fault before spawn");
+            daemon
+                .deliver(&ToHost {
+                    kind: Some(to_host::Kind::SpawnEpoch(SpawnEpoch {
+                        request_id: 11,
+                        engine: 2,
+                        inherited_count: 0,
+                        has_req_fd: false,
+                        has_proc_fd: false,
+                        launch: serde_json::to_vec(&test_launch(2, 20)).expect("json"),
+                    })),
+                })
+                .expect("send SpawnEpoch after fault");
+            let fault_ack: FromHost = daemon
+                .recv(Duration::from_secs(5))
+                .expect("recv fault ack")
+                .expect("fault ack");
+            match fault_ack.kind {
+                Some(from_host::Kind::EpochSpawned(ack)) => {
+                    assert_eq!(ack.request_id, 11);
+                    assert!(ack.error.contains("sticky fault"), "got: {}", ack.error);
+                }
+                other => panic!("expected sticky-fault EpochSpawned refusal, got {other:?}"),
             }
-            other => panic!("expected sticky-fault EpochSpawned refusal, got {other:?}"),
-        }
 
-        // Stop Epoch 1 -> because runtime health is sticky faulted, process exits with sticky_fault=true.
-        daemon
-            .deliver(&ToHost {
-                kind: Some(to_host::Kind::StopEpoch(proto::process::StopEpoch {
-                    engine: 1,
-                    reason: "drain".to_owned(),
-                })),
-            })
-            .expect("send StopEpoch(1)");
-        let ex: FromHost = daemon
-            .recv(Duration::from_secs(5))
-            .expect("recv sticky EpochExited")
-            .expect("sticky EpochExited");
-        match ex.kind {
-            Some(from_host::Kind::EpochExited(ex)) => {
-                assert!(ex.sticky_fault);
-                assert_eq!(ex.code, 1);
+            // Stop Epoch 1 -> because runtime health is sticky faulted, process exits with sticky_fault=true.
+            daemon
+                .deliver(&ToHost {
+                    kind: Some(to_host::Kind::StopEpoch(proto::process::StopEpoch {
+                        engine: 1,
+                        reason: "drain".to_owned(),
+                    })),
+                })
+                .expect("send StopEpoch(1)");
+            let ex: FromHost = daemon
+                .recv(Duration::from_secs(5))
+                .expect("recv sticky EpochExited")
+                .expect("sticky EpochExited");
+            match ex.kind {
+                Some(from_host::Kind::EpochExited(ex)) => {
+                    assert!(ex.sticky_fault);
+                    assert_eq!(ex.code, 1);
+                }
+                other => panic!("expected sticky EpochExited, got {other:?}"),
             }
-            other => panic!("expected sticky EpochExited, got {other:?}"),
-        }
-        let fault = host_thread
-            .join()
-            .expect("join process")
-            .expect_err("sticky process fault");
-        assert!(fault.sticky_fault);
+            let fault = host_thread
+                .join()
+                .expect("join process")
+                .expect_err("sticky process fault");
+            assert!(fault.sticky_fault);
+        })
     }
 
     /// End-to-end resident `Process` regression for `#1466`: when a co-resident candidate epoch
@@ -2605,487 +2734,524 @@ mod tests {
     /// (`epoch=3`) and `Process` alive, and lets `Process` accept a subsequent hot update.
     #[test]
     fn candidate_sanitizer_refusal_keeps_serving_slot_alive_and_accepts_next_update() {
-        let rt = mock_runtime();
-        let rt_dyn: Arc<dyn DeviceRuntime> = Arc::clone(&rt) as Arc<dyn DeviceRuntime>;
-        let (daemon_sock, host_sock) = UnixStream::pair().expect("UnixStream::pair");
-        let mut daemon = Connection::new(daemon_sock).expect("daemon Connection");
-        let host_conn = Connection::new(host_sock).expect("host Connection");
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let rt = mock_runtime(background);
+            let rt_dyn: Arc<dyn DeviceRuntime> = Arc::clone(&rt) as Arc<dyn DeviceRuntime>;
+            let (daemon_sock, host_sock) = UnixStream::pair().expect("UnixStream::pair");
+            let mut daemon = Connection::new(daemon_sock).expect("daemon Connection");
+            let host_conn = Connection::new(host_sock).expect("host Connection");
 
-        let candidate_closed = Arc::new(AtomicBool::new(false));
-        let candidate_closed_epoch = Arc::clone(&candidate_closed);
-        let next_update_served = Arc::new(AtomicBool::new(false));
-        let next_update_epoch = Arc::clone(&next_update_served);
+            let candidate_closed = Arc::new(AtomicBool::new(false));
+            let candidate_closed_epoch = Arc::clone(&candidate_closed);
+            let next_update_served = Arc::new(AtomicBool::new(false));
+            let next_update_epoch = Arc::clone(&next_update_served);
 
-        let rt_host = Arc::clone(&rt_dyn);
-        let host_thread = std::thread::spawn(move || {
-            Process::run_with_runtime(
-                rt_host,
-                test_launch(1, 3),
-                Some(host_conn),
-                false,
-                move |payload, runtime, scope, done_tx| {
-                    let (launch, _, _) = payload.into_parts();
-                    let deployment = launch.deployment.clone();
-                    let engine = launch.engine;
-                    let epoch = launch.epoch;
-                    let (tx, rx) = crossbeam_channel::unbounded();
-                    let cancel = Arc::new(CancelSignal::new().expect("cancel signal"));
-                    let ctx = EpochContext {
-                        source_scope: Some(scope),
-                        runtime: Some(runtime),
-                        cancel: Some(Arc::clone(&cancel)),
-                        ..EpochContext::default()
-                    };
-                    let candidate_closed = Arc::clone(&candidate_closed_epoch);
-                    let next_update = Arc::clone(&next_update_epoch);
-                    let thread = std::thread::spawn(move || {
-                        let _guard = ctx.enter();
-                        if engine == 2 {
-                            // Exercise the real `EpochLoop::sanitized` -> `EpochLoop::end`
-                            // path with a started `Engine` installed on the candidate epoch.
-                            let (eng_req, _dm_req) = UnixStream::pair().unwrap();
-                            let (eng_proc, _dm_proc) = UnixStream::pair().unwrap();
-                            let mut cand_launch = launch;
-                            // An epoch loads its chat engine from the checkpoint its model reads
-                            // before it serves anything, so the candidate names a checkpoint that
-                            // opens: the testkit's Qwen3-MoE fixture.
-                            cand_launch.engine_config.model.model =
-                                testkit::fixtures::qwen3_moe_bf16()
-                                    .to_string_lossy()
-                                    .into_owned();
-                            cand_launch.predecessor = Some(proto::request::wire::Predecessor {
-                                epoch: 3,
-                                ..Default::default()
-                            });
-                            let mut main = super::super::EpochLoop::new(
-                                Connection::new(eng_req).unwrap(),
-                                std::num::NonZeroU32::MIN,
-                                proto::Version(proto::ENGINE_INTERFACE.newest()),
-                                Connection::new(eng_proc).unwrap(),
-                                cand_launch.clone(),
+            let rt_host = Arc::clone(&rt_dyn);
+            let host_thread = platform::background::spawn(
+                std::thread::Builder::new(),
+                platform::Admission::Immediate,
+                move |background| {
+                    Process::run_with_runtime(
+                        background,
+                        rt_host,
+                        test_launch(1, 3),
+                        Some(host_conn),
+                        false,
+                        move |payload, runtime, scope, done_tx| {
+                            let (launch, _, _) = payload.into_parts();
+                            let deployment = launch.deployment.clone();
+                            let engine = launch.engine;
+                            let epoch = launch.epoch;
+                            let (tx, rx) = crossbeam_channel::unbounded();
+                            let cancel = Arc::new(CancelSignal::new().expect("cancel signal"));
+                            let ctx = EpochContext {
+                                source_scope: Some(scope),
+                                runtime: Some(runtime),
+                                cancel: Some(Arc::clone(&cancel)),
+                                ..EpochContext::default()
+                            };
+                            let candidate_closed = Arc::clone(&candidate_closed_epoch);
+                            let next_update = Arc::clone(&next_update_epoch);
+                            let thread = platform::background::spawn(
+                                std::thread::Builder::new(),
+                                platform::Admission::Immediate,
+                                move |background| {
+                                    let _guard = ctx.enter();
+                                    if engine == 2 {
+                                        // Exercise the real `EpochLoop::sanitized` -> `EpochLoop::end`
+                                        // path with a started `Engine` installed on the candidate epoch.
+                                        let (eng_req, _dm_req) = UnixStream::pair().unwrap();
+                                        let (eng_proc, _dm_proc) = UnixStream::pair().unwrap();
+                                        let mut cand_launch = launch;
+                                        // An epoch loads its chat engine from the checkpoint its model
+                                        // reads before it serves anything, so the candidate names a
+                                        // checkpoint that opens: the testkit's Qwen3-MoE fixture.
+                                        cand_launch.engine_config.model.model =
+                                            testkit::fixtures::qwen3_moe_bf16()
+                                                .to_string_lossy()
+                                                .into_owned();
+                                        cand_launch.predecessor =
+                                            Some(proto::request::wire::Predecessor {
+                                                epoch: 3,
+                                                ..Default::default()
+                                            });
+                                        let mut main = super::super::EpochLoop::new(
+                                            Connection::new(eng_req).unwrap(),
+                                            std::num::NonZeroU32::MIN,
+                                            proto::Version(proto::ENGINE_INTERFACE.newest()),
+                                            Connection::new(eng_proc).unwrap(),
+                                            cand_launch.clone(),
+                                        )
+                                        .unwrap();
+                                        main.engine =
+                                            Some(super::super::tests::started_test_engine(
+                                                &cand_launch.engine_config,
+                                                Box::new(move || {
+                                                    candidate_closed.store(true, Ordering::Release);
+                                                    Ok(())
+                                                }),
+                                            ));
+                                        main.sanitized(Ok(Some(
+                                            super::super::tests::sanitizer_refusal(0),
+                                        )));
+                                        let ending = main.take_ending().expect("ending error");
+                                        let failed = main
+                                            .end(background, ending)
+                                            .expect_err("candidate refused");
+                                        let sticky_fault =
+                                            failed.sticky_fault || failed.engine.is_some();
+                                        let _ = done_tx.send(EpochExit {
+                                            deployment,
+                                            engine,
+                                            epoch,
+                                            code: 1,
+                                            reason: format!("{:#}", failed.error),
+                                            sticky_fault,
+                                            wedged_engine: failed.engine,
+                                        });
+                                        return;
+                                    }
+                                    if engine == 3 {
+                                        next_update.store(true, Ordering::Release);
+                                    }
+                                    let _ = rx.recv();
+                                    let _ = done_tx.send(EpochExit {
+                                        deployment,
+                                        engine,
+                                        epoch,
+                                        code: 0,
+                                        reason: String::new(),
+                                        sticky_fault: false,
+                                        wedged_engine: None,
+                                    });
+                                },
                             )
-                            .unwrap();
-                            main.engine = Some(super::super::tests::started_test_engine(
-                                &cand_launch.engine_config,
-                                Box::new(move || {
-                                    candidate_closed.store(true, Ordering::Release);
-                                    Ok(())
-                                }),
-                            ));
-                            main.sanitized(Ok(Some(super::super::tests::sanitizer_refusal(0))));
-                            let ending = main.take_ending().expect("ending error");
-                            let failed = main.end(ending).expect_err("candidate refused");
-                            let sticky_fault = failed.sticky_fault || failed.engine.is_some();
-                            let _ = done_tx.send(EpochExit {
-                                deployment,
-                                engine,
-                                epoch,
-                                code: 1,
-                                reason: format!("{:#}", failed.error),
-                                sticky_fault,
-                                wedged_engine: failed.engine,
-                            });
-                            return;
-                        }
-                        if engine == 3 {
-                            next_update.store(true, Ordering::Release);
-                        }
-                        let _ = rx.recv();
-                        let _ = done_tx.send(EpochExit {
-                            deployment,
-                            engine,
-                            epoch,
-                            code: 0,
-                            reason: String::new(),
-                            sticky_fault: false,
-                            wedged_engine: None,
-                        });
-                    });
-                    Ok(Epoch {
-                        inbox: tx,
-                        cancel,
-                        thread,
-                    })
+                            .expect("the operating system starts the epoch thread");
+                            Ok(Epoch {
+                                inbox: tx,
+                                cancel,
+                                thread,
+                            })
+                        },
+                    )
                 },
             )
-        });
+            .expect("the operating system starts the process thread");
 
-        let _hello: FromHost = daemon
-            .recv(Duration::from_secs(5))
-            .expect("recv HostHello")
-            .expect("HostHello");
+            let _hello: FromHost = daemon
+                .recv(Duration::from_secs(5))
+                .expect("recv HostHello")
+                .expect("HostHello");
 
-        // Spawn candidate Epoch 2 (`epoch=4`), which hits a numerical sanitizer refusal.
-        let launch2 = test_launch(2, 4);
-        daemon
-            .deliver(&ToHost {
-                kind: Some(to_host::Kind::SpawnEpoch(SpawnEpoch {
-                    request_id: 201,
-                    engine: 2,
-                    inherited_count: 0,
-                    has_req_fd: false,
-                    has_proc_fd: false,
-                    launch: serde_json::to_vec(&launch2).expect("json"),
-                })),
-            })
-            .expect("send SpawnEpoch(2)");
-        let ack2: FromHost = daemon
-            .recv(Duration::from_secs(5))
-            .expect("recv ack2")
-            .expect("ack2");
-        assert!(matches!(
-            ack2.kind,
-            Some(from_host::Kind::EpochSpawned(EpochSpawned { ref error, .. })) if error.is_empty()
-        ));
-
-        let ex2: FromHost = daemon
-            .recv(Duration::from_secs(5))
-            .expect("recv ex2")
-            .expect("ex2");
-        match ex2.kind {
-            Some(from_host::Kind::EpochExited(ex)) => {
-                assert_eq!(ex.engine, 2);
-                assert_eq!(ex.code, 1);
-                assert!(!ex.sticky_fault, "numerical refusal must be non-sticky");
-                assert!(ex.reason.contains("d_mean 0.011508"));
-            }
-            other => panic!("expected clean EpochExited(2), got {other:?}"),
-        }
-        assert!(
-            candidate_closed.load(Ordering::Acquire),
-            "candidate Engine::close must run before EpochExited"
-        );
-        assert!(
-            !rt.was_reset(),
-            "serving predecessor Epoch 1 must keep Process and DeviceRuntime alive"
-        );
-
-        // Process remains healthy and immediately accepts a subsequent hot update (Epoch 3).
-        let launch3 = test_launch(3, 5);
-        daemon
-            .deliver(&ToHost {
-                kind: Some(to_host::Kind::SpawnEpoch(SpawnEpoch {
-                    request_id: 202,
-                    engine: 3,
-                    inherited_count: 0,
-                    has_req_fd: false,
-                    has_proc_fd: false,
-                    launch: serde_json::to_vec(&launch3).expect("json"),
-                })),
-            })
-            .expect("send SpawnEpoch(3)");
-        let ack3: FromHost = daemon
-            .recv(Duration::from_secs(5))
-            .expect("recv ack3")
-            .expect("ack3");
-        assert!(matches!(
-            ack3.kind,
-            Some(from_host::Kind::EpochSpawned(EpochSpawned { ref error, .. })) if error.is_empty()
-        ));
-
-        // Stop Epoch 3 and Epoch 1 cleanly.
-        for engine in [3_u64, 1_u64] {
+            // Spawn candidate Epoch 2 (`epoch=4`), which hits a numerical sanitizer refusal.
+            let launch2 = test_launch(2, 4);
             daemon
                 .deliver(&ToHost {
-                    kind: Some(to_host::Kind::StopEpoch(proto::process::StopEpoch {
-                        engine,
-                        reason: "orderly stop".to_owned(),
+                    kind: Some(to_host::Kind::SpawnEpoch(SpawnEpoch {
+                        request_id: 201,
+                        engine: 2,
+                        inherited_count: 0,
+                        has_req_fd: false,
+                        has_proc_fd: false,
+                        launch: serde_json::to_vec(&launch2).expect("json"),
                     })),
                 })
-                .expect("send StopEpoch");
-            let ex: FromHost = daemon
+                .expect("send SpawnEpoch(2)");
+            let ack2: FromHost = daemon
                 .recv(Duration::from_secs(5))
-                .expect("recv EpochExited")
-                .expect("EpochExited");
-            match ex.kind {
+                .expect("recv ack2")
+                .expect("ack2");
+            assert!(matches!(
+                ack2.kind,
+                Some(from_host::Kind::EpochSpawned(EpochSpawned { ref error, .. })) if error.is_empty()
+            ));
+
+            let ex2: FromHost = daemon
+                .recv(Duration::from_secs(5))
+                .expect("recv ex2")
+                .expect("ex2");
+            match ex2.kind {
                 Some(from_host::Kind::EpochExited(ex)) => {
-                    assert_eq!(ex.engine, engine);
-                    assert_eq!(ex.code, 0);
-                    assert!(!ex.sticky_fault);
+                    assert_eq!(ex.engine, 2);
+                    assert_eq!(ex.code, 1);
+                    assert!(!ex.sticky_fault, "numerical refusal must be non-sticky");
+                    assert!(ex.reason.contains("d_mean 0.011508"));
                 }
-                other => panic!("expected clean EpochExited({engine}), got {other:?}"),
+                other => panic!("expected clean EpochExited(2), got {other:?}"),
             }
-        }
-        assert!(next_update_served.load(Ordering::Acquire));
-        host_thread
-            .join()
-            .expect("join process")
-            .expect("clean process exit");
-        assert!(rt.was_reset());
+            assert!(
+                candidate_closed.load(Ordering::Acquire),
+                "candidate Engine::close must run before EpochExited"
+            );
+            assert!(
+                !rt.was_reset(),
+                "serving predecessor Epoch 1 must keep Process and DeviceRuntime alive"
+            );
+
+            // Process remains healthy and immediately accepts a subsequent hot update (Epoch 3).
+            let launch3 = test_launch(3, 5);
+            daemon
+                .deliver(&ToHost {
+                    kind: Some(to_host::Kind::SpawnEpoch(SpawnEpoch {
+                        request_id: 202,
+                        engine: 3,
+                        inherited_count: 0,
+                        has_req_fd: false,
+                        has_proc_fd: false,
+                        launch: serde_json::to_vec(&launch3).expect("json"),
+                    })),
+                })
+                .expect("send SpawnEpoch(3)");
+            let ack3: FromHost = daemon
+                .recv(Duration::from_secs(5))
+                .expect("recv ack3")
+                .expect("ack3");
+            assert!(matches!(
+                ack3.kind,
+                Some(from_host::Kind::EpochSpawned(EpochSpawned { ref error, .. })) if error.is_empty()
+            ));
+
+            // Stop Epoch 3 and Epoch 1 cleanly.
+            for engine in [3_u64, 1_u64] {
+                daemon
+                    .deliver(&ToHost {
+                        kind: Some(to_host::Kind::StopEpoch(proto::process::StopEpoch {
+                            engine,
+                            reason: "orderly stop".to_owned(),
+                        })),
+                    })
+                    .expect("send StopEpoch");
+                let ex: FromHost = daemon
+                    .recv(Duration::from_secs(5))
+                    .expect("recv EpochExited")
+                    .expect("EpochExited");
+                match ex.kind {
+                    Some(from_host::Kind::EpochExited(ex)) => {
+                        assert_eq!(ex.engine, engine);
+                        assert_eq!(ex.code, 0);
+                        assert!(!ex.sticky_fault);
+                    }
+                    other => panic!("expected clean EpochExited({engine}), got {other:?}"),
+                }
+            }
+            assert!(next_update_served.load(Ordering::Acquire));
+            host_thread
+                .join()
+                .expect("join process")
+                .expect("clean process exit");
+            assert!(rt.was_reset());
+        })
     }
 
     #[test]
     fn host_hello_is_sent_before_runtime_opens() {
-        let (daemon_sock, host_sock) = UnixStream::pair().expect("UnixStream::pair");
-        let mut daemon = Connection::new(daemon_sock).expect("daemon Connection");
-        let host_conn = Connection::new(host_sock).expect("host Connection");
-        let (allow_open_tx, allow_open_rx) = crossbeam_channel::bounded::<()>(1);
-        let rt = mock_runtime();
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let (daemon_sock, host_sock) = UnixStream::pair().expect("UnixStream::pair");
+            let mut daemon = Connection::new(daemon_sock).expect("daemon Connection");
+            let host_conn = Connection::new(host_sock).expect("host Connection");
+            let (allow_open_tx, allow_open_rx) = crossbeam_channel::bounded::<()>(1);
+            let rt = mock_runtime(background);
 
-        let host_thread = std::thread::spawn(move || {
-            Process::run_session_with(
-                test_launch(42, 7),
-                Some(host_conn),
-                false,
-                move |_launch| {
-                    // Block runtime initialization until the test has already received HostHello.
-                    allow_open_rx
-                        .recv_timeout(Duration::from_secs(5))
-                        .expect("HostHello arrived before runtime init completed");
-                    Ok(rt as Arc<dyn DeviceRuntime>)
-                },
-                |payload, _runtime, _scope, done_tx| {
-                    let (launch, _, _) = payload.into_parts();
-                    let deployment = launch.deployment.clone();
-                    let engine = launch.engine;
-                    let epoch = launch.epoch;
-                    let (tx, _rx) = crossbeam_channel::unbounded();
-                    let thread = std::thread::spawn(move || {
-                        let _ = done_tx.send(EpochExit {
-                            deployment,
-                            engine,
-                            epoch,
-                            code: 0,
-                            reason: String::new(),
-                            sticky_fault: false,
-                            wedged_engine: None,
-                        });
-                    });
-                    Ok(Epoch {
-                        inbox: tx,
-                        cancel: Arc::new(CancelSignal::new().expect("cancel signal")),
-                        thread,
-                    })
-                },
-            )
-        });
-
-        // HostHello MUST arrive while `open_runtime` is still blocked on `allow_open_rx`.
-        let hello: FromHost = daemon
-            .recv(Duration::from_secs(5))
-            .expect("recv HostHello before runtime open")
-            .expect("HostHello frame");
-        assert!(matches!(
-            hello.kind,
-            Some(from_host::Kind::Hello(HostHello {
-                initial_engine: 42,
-                ..
-            }))
-        ));
-        allow_open_tx.send(()).expect("release runtime init");
-
-        let exited: FromHost = daemon
-            .recv(Duration::from_secs(5))
-            .expect("recv EpochExited")
-            .expect("EpochExited");
-        assert!(matches!(
-            exited.kind,
-            Some(from_host::Kind::EpochExited(EpochExited {
-                engine: 42,
-                code: 0,
-                ..
-            }))
-        ));
-        let result = host_thread.join().expect("join process");
-        assert!(result.is_ok(), "expected clean session exit");
-    }
-
-    #[test]
-    fn active_epochs_discovers_compatible_predecessors_newest_first_and_cleans_up_on_exit() {
-        let rt = mock_runtime();
-        let rt_dyn: Arc<dyn DeviceRuntime> = Arc::clone(&rt) as Arc<dyn DeviceRuntime>;
-        let (daemon_sock, host_sock) = UnixStream::pair().expect("UnixStream::pair");
-        let mut daemon = Connection::new(daemon_sock).expect("daemon Connection");
-        let host_conn = Connection::new(host_sock).expect("host Connection");
-
-        // Record the predecessor epoch numbers observed by each spawned epoch thread via
-        // Process-owned `ActiveEpochs` + `EpochContext` (zero process-global statics).
-        let observed = Arc::new(Mutex::new(HashMap::<u64, Vec<u64>>::new()));
-        let observed_bg = Arc::clone(&observed);
-
-        let mut launch1 = test_launch(1, 10);
-        launch1.deployment = "dep-a".to_owned();
-        launch1.engine_config.kv_cache.prefix_caching = true;
-
-        let rt_host = Arc::clone(&rt_dyn);
-        let host_thread = std::thread::spawn(move || {
-            Process::run_with_runtime(
-                rt_host,
-                launch1,
-                Some(host_conn),
-                false,
-                move |payload, runtime, source_scope, done_tx| {
-                    let (launch, _, _) = payload.into_parts();
-                    let deployment = launch.deployment.clone();
-                    let engine = launch.engine;
-                    let epoch = launch.epoch;
-                    let (tx, rx) = crossbeam_channel::unbounded();
-                    let cancel = Arc::new(CancelSignal::new().expect("cancel signal"));
-                    let mut ctx = EpochContext::current().with_checkpoint_scope();
-                    ctx.source_scope = Some(source_scope);
-                    ctx.runtime = Some(runtime);
-                    ctx.epoch_key = Some((deployment.clone(), epoch, engine));
-                    ctx.cancel = Some(Arc::clone(&cancel));
-                    let (started_tx, started_rx) = crossbeam_channel::bounded::<()>(1);
-                    let observed_bg = Arc::clone(&observed_bg);
-                    let thread = std::thread::spawn(move || {
-                        let _guard = ctx.enter();
-                        let preds: Vec<u64> = compatible_predecessor_schedulers()
-                            .into_iter()
-                            .map(|(pred_epoch, _)| pred_epoch)
-                            .collect();
-                        lock(&observed_bg).insert(engine, preds);
-
-                        // Publish a serving scheduler inbox for this epoch (models `epoch::promote`).
-                        let (sched_tx, _sched_rx) = crossbeam_channel::unbounded();
-                        publish_serving_schedulers(&[sched_tx]);
-                        let _ = started_tx.send(());
-                        let _ = rx.recv();
-                        let _ = done_tx.send(EpochExit {
-                            deployment,
-                            engine,
-                            epoch,
-                            code: 0,
-                            reason: String::new(),
-                            sticky_fault: false,
-                            wedged_engine: None,
-                        });
-                    });
-                    let _ = started_rx.recv_timeout(Duration::from_secs(5));
-                    Ok(Epoch {
-                        inbox: tx,
-                        cancel,
-                        thread,
-                    })
+            let host_thread = platform::background::spawn(
+                std::thread::Builder::new(),
+                platform::Admission::Immediate,
+                move |background| {
+                    Process::run_session_with(
+                        background,
+                        test_launch(42, 7),
+                        Some(host_conn),
+                        false,
+                        move |_background, _launch| {
+                            // Block runtime initialization until the test has already received HostHello.
+                            allow_open_rx
+                                .recv_timeout(Duration::from_secs(5))
+                                .expect("HostHello arrived before runtime init completed");
+                            Ok(rt as Arc<dyn DeviceRuntime>)
+                        },
+                        |payload, _runtime, _scope, done_tx| {
+                            let (launch, _, _) = payload.into_parts();
+                            let deployment = launch.deployment.clone();
+                            let engine = launch.engine;
+                            let epoch = launch.epoch;
+                            let (tx, _rx) = crossbeam_channel::unbounded();
+                            let thread = std::thread::spawn(move || {
+                                let _ = done_tx.send(EpochExit {
+                                    deployment,
+                                    engine,
+                                    epoch,
+                                    code: 0,
+                                    reason: String::new(),
+                                    sticky_fault: false,
+                                    wedged_engine: None,
+                                });
+                            });
+                            Ok(Epoch {
+                                inbox: tx,
+                                cancel: Arc::new(CancelSignal::new().expect("cancel signal")),
+                                thread,
+                            })
+                        },
+                    )
                 },
             )
-        });
+            .expect("the operating system starts the process thread");
 
-        let _hello: FromHost = daemon
-            .recv(Duration::from_secs(5))
-            .expect("recv HostHello")
-            .expect("HostHello");
-
-        let spawn = |daemon: &mut Connection, req_id: u64, launch: &EngineArgs| {
-            daemon
-                .deliver(&ToHost {
-                    kind: Some(to_host::Kind::SpawnEpoch(SpawnEpoch {
-                        request_id: req_id,
-                        engine: launch.engine,
-                        inherited_count: 0,
-                        has_req_fd: false,
-                        has_proc_fd: false,
-                        launch: serde_json::to_vec(launch).expect("json"),
-                    })),
-                })
-                .expect("send SpawnEpoch");
-            let ack: FromHost = daemon
+            // HostHello MUST arrive while `open_runtime` is still blocked on `allow_open_rx`.
+            let hello: FromHost = daemon
                 .recv(Duration::from_secs(5))
-                .expect("recv ack")
-                .expect("ack");
+                .expect("recv HostHello before runtime open")
+                .expect("HostHello frame");
             assert!(matches!(
-                ack.kind,
-                Some(from_host::Kind::EpochSpawned(EpochSpawned { ref error, .. }))
-                    if error.is_empty()
+                hello.kind,
+                Some(from_host::Kind::Hello(HostHello {
+                    initial_engine: 42,
+                    ..
+                }))
             ));
-        };
+            allow_open_tx.send(()).expect("release runtime init");
 
-        // Epoch 2 (compatible cross-layout TP2 vs TP1): sees Epoch 1 (epoch 10).
-        let mut launch2 = test_launch(2, 20);
-        launch2.deployment = "dep-a".to_owned();
-        launch2.engine_config.kv_cache.prefix_caching = true;
-        launch2.engine_config.parallel.tensor_parallel_size =
-            NonZeroUsize::new(2).expect("non-zero");
-        spawn(&mut daemon, 1, &launch2);
-
-        // Epoch 3 (compatible cross-layout): sees [20, 10] ordered newest predecessor first.
-        let mut launch3 = test_launch(3, 30);
-        launch3.deployment = "dep-a".to_owned();
-        launch3.engine_config.kv_cache.prefix_caching = true;
-        spawn(&mut daemon, 2, &launch3);
-
-        // Epoch 4 (incompatible KV dtype): must discover zero predecessors and must not be
-        // discovered by subsequent compatible epochs.
-        let mut launch4 = test_launch(4, 40);
-        launch4.deployment = "dep-a".to_owned();
-        launch4.engine_config.kv_cache.prefix_caching = true;
-        launch4.engine_config.kv_cache.dtype = Some(proto::request::PrefixCacheDtype::Float8E4m3Fn);
-        spawn(&mut daemon, 3, &launch4);
-
-        // Epoch 5 (prefix_caching disabled): must discover zero predecessors.
-        let mut launch5 = test_launch(5, 50);
-        launch5.deployment = "dep-a".to_owned();
-        launch5.engine_config.kv_cache.prefix_caching = false;
-        spawn(&mut daemon, 4, &launch5);
-
-        // Epoch 6 (different deployment): must discover zero predecessors.
-        let mut launch6 = test_launch(6, 60);
-        launch6.deployment = "dep-b".to_owned();
-        launch6.engine_config.kv_cache.prefix_caching = true;
-        spawn(&mut daemon, 5, &launch6);
-
-        // Retire Epoch 2 (`engine = 2, epoch = 20`) and verify it is removed from `ActiveEpochs`.
-        daemon
-            .deliver(&ToHost {
-                kind: Some(to_host::Kind::StopEpoch(proto::process::StopEpoch {
-                    engine: 2,
-                    reason: "retire predecessor".to_owned(),
-                })),
-            })
-            .expect("stop epoch 2");
-        let ex2: FromHost = daemon
-            .recv(Duration::from_secs(5))
-            .expect("recv ex2")
-            .expect("ex2");
-        assert!(matches!(
-            ex2.kind,
-            Some(from_host::Kind::EpochExited(EpochExited {
-                engine: 2,
-                code: 0,
-                ..
-            }))
-        ));
-
-        // Epoch 7 (compatible with dep-a): must see [30, 10] — neither retired 20 nor
-        // incompatible 40/50/60.
-        let mut launch7 = test_launch(7, 70);
-        launch7.deployment = "dep-a".to_owned();
-        launch7.engine_config.kv_cache.prefix_caching = true;
-        spawn(&mut daemon, 6, &launch7);
-
-        let snap = lock(&observed).clone();
-        assert_eq!(snap.get(&1), Some(&vec![]));
-        assert_eq!(snap.get(&2), Some(&vec![10]));
-        assert_eq!(snap.get(&3), Some(&vec![20, 10]));
-        assert_eq!(snap.get(&4), Some(&vec![]));
-        assert_eq!(snap.get(&5), Some(&vec![]));
-        assert_eq!(snap.get(&6), Some(&vec![]));
-        assert_eq!(snap.get(&7), Some(&vec![30, 10]));
-
-        // Cleanly stop all remaining epochs.
-        for engine in [1_u64, 3, 4, 5, 6, 7] {
-            daemon
-                .deliver(&ToHost {
-                    kind: Some(to_host::Kind::StopEpoch(proto::process::StopEpoch {
-                        engine,
-                        reason: "done".to_owned(),
-                    })),
-                })
-                .expect("stop remaining epoch");
-            let ex: FromHost = daemon
+            let exited: FromHost = daemon
                 .recv(Duration::from_secs(5))
                 .expect("recv EpochExited")
                 .expect("EpochExited");
             assert!(matches!(
-                ex.kind,
-                Some(from_host::Kind::EpochExited(EpochExited { code: 0, .. }))
+                exited.kind,
+                Some(from_host::Kind::EpochExited(EpochExited {
+                    engine: 42,
+                    code: 0,
+                    ..
+                }))
             ));
-        }
+            let result = host_thread.join().expect("join process");
+            assert!(result.is_ok(), "expected clean session exit");
+        })
+    }
 
-        host_thread
-            .join()
-            .expect("join host")
-            .expect("clean process exit");
+    #[test]
+    fn active_epochs_discovers_compatible_predecessors_newest_first_and_cleans_up_on_exit() {
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let rt = mock_runtime(background);
+            let rt_dyn: Arc<dyn DeviceRuntime> = Arc::clone(&rt) as Arc<dyn DeviceRuntime>;
+            let (daemon_sock, host_sock) = UnixStream::pair().expect("UnixStream::pair");
+            let mut daemon = Connection::new(daemon_sock).expect("daemon Connection");
+            let host_conn = Connection::new(host_sock).expect("host Connection");
+
+            // Record the predecessor epoch numbers observed by each spawned epoch thread via
+            // Process-owned `ActiveEpochs` + `EpochContext` (zero process-global statics).
+            let observed = Arc::new(Mutex::new(HashMap::<u64, Vec<u64>>::new()));
+            let observed_bg = Arc::clone(&observed);
+
+            let mut launch1 = test_launch(1, 10);
+            launch1.deployment = "dep-a".to_owned();
+            launch1.engine_config.kv_cache.prefix_caching = true;
+
+            let rt_host = Arc::clone(&rt_dyn);
+            let host_thread = platform::background::spawn(
+                std::thread::Builder::new(),
+                platform::Admission::Immediate,
+                move |background| {
+                    Process::run_with_runtime(
+                        background,
+                        rt_host,
+                        launch1,
+                        Some(host_conn),
+                        false,
+                        move |payload, runtime, source_scope, done_tx| {
+                            let (launch, _, _) = payload.into_parts();
+                            let deployment = launch.deployment.clone();
+                            let engine = launch.engine;
+                            let epoch = launch.epoch;
+                            let (tx, rx) = crossbeam_channel::unbounded();
+                            let cancel = Arc::new(CancelSignal::new().expect("cancel signal"));
+                            let mut ctx = EpochContext::current().with_checkpoint_scope();
+                            ctx.source_scope = Some(source_scope);
+                            ctx.runtime = Some(runtime);
+                            ctx.epoch_key = Some((deployment.clone(), epoch, engine));
+                            ctx.cancel = Some(Arc::clone(&cancel));
+                            let (started_tx, started_rx) = crossbeam_channel::bounded::<()>(1);
+                            let observed_bg = Arc::clone(&observed_bg);
+                            let thread = std::thread::spawn(move || {
+                                let _guard = ctx.enter();
+                                let preds: Vec<u64> = compatible_predecessor_schedulers()
+                                    .into_iter()
+                                    .map(|(pred_epoch, _)| pred_epoch)
+                                    .collect();
+                                lock(&observed_bg).insert(engine, preds);
+
+                                // Publish a serving scheduler inbox for this epoch (models `epoch::promote`).
+                                let (sched_tx, _sched_rx) = crossbeam_channel::unbounded();
+                                publish_serving_schedulers(&[sched_tx]);
+                                let _ = started_tx.send(());
+                                let _ = rx.recv();
+                                let _ = done_tx.send(EpochExit {
+                                    deployment,
+                                    engine,
+                                    epoch,
+                                    code: 0,
+                                    reason: String::new(),
+                                    sticky_fault: false,
+                                    wedged_engine: None,
+                                });
+                            });
+                            let _ = started_rx.recv_timeout(Duration::from_secs(5));
+                            Ok(Epoch {
+                                inbox: tx,
+                                cancel,
+                                thread,
+                            })
+                        },
+                    )
+                },
+            )
+            .expect("the operating system starts the process thread");
+
+            let _hello: FromHost = daemon
+                .recv(Duration::from_secs(5))
+                .expect("recv HostHello")
+                .expect("HostHello");
+
+            let spawn = |daemon: &mut Connection, req_id: u64, launch: &EngineArgs| {
+                daemon
+                    .deliver(&ToHost {
+                        kind: Some(to_host::Kind::SpawnEpoch(SpawnEpoch {
+                            request_id: req_id,
+                            engine: launch.engine,
+                            inherited_count: 0,
+                            has_req_fd: false,
+                            has_proc_fd: false,
+                            launch: serde_json::to_vec(launch).expect("json"),
+                        })),
+                    })
+                    .expect("send SpawnEpoch");
+                let ack: FromHost = daemon
+                    .recv(Duration::from_secs(5))
+                    .expect("recv ack")
+                    .expect("ack");
+                assert!(matches!(
+                    ack.kind,
+                    Some(from_host::Kind::EpochSpawned(EpochSpawned { ref error, .. }))
+                        if error.is_empty()
+                ));
+            };
+
+            // Epoch 2 (compatible cross-layout TP2 vs TP1): sees Epoch 1 (epoch 10).
+            let mut launch2 = test_launch(2, 20);
+            launch2.deployment = "dep-a".to_owned();
+            launch2.engine_config.kv_cache.prefix_caching = true;
+            launch2.engine_config.parallel.tensor_parallel_size =
+                NonZeroUsize::new(2).expect("non-zero");
+            spawn(&mut daemon, 1, &launch2);
+
+            // Epoch 3 (compatible cross-layout): sees [20, 10] ordered newest predecessor first.
+            let mut launch3 = test_launch(3, 30);
+            launch3.deployment = "dep-a".to_owned();
+            launch3.engine_config.kv_cache.prefix_caching = true;
+            spawn(&mut daemon, 2, &launch3);
+
+            // Epoch 4 (incompatible KV dtype): must discover zero predecessors and must not be
+            // discovered by subsequent compatible epochs.
+            let mut launch4 = test_launch(4, 40);
+            launch4.deployment = "dep-a".to_owned();
+            launch4.engine_config.kv_cache.prefix_caching = true;
+            launch4.engine_config.kv_cache.dtype =
+                Some(proto::request::PrefixCacheDtype::Float8E4m3Fn);
+            spawn(&mut daemon, 3, &launch4);
+
+            // Epoch 5 (prefix_caching disabled): must discover zero predecessors.
+            let mut launch5 = test_launch(5, 50);
+            launch5.deployment = "dep-a".to_owned();
+            launch5.engine_config.kv_cache.prefix_caching = false;
+            spawn(&mut daemon, 4, &launch5);
+
+            // Epoch 6 (different deployment): must discover zero predecessors.
+            let mut launch6 = test_launch(6, 60);
+            launch6.deployment = "dep-b".to_owned();
+            launch6.engine_config.kv_cache.prefix_caching = true;
+            spawn(&mut daemon, 5, &launch6);
+
+            // Retire Epoch 2 (`engine = 2, epoch = 20`) and verify it is removed from `ActiveEpochs`.
+            daemon
+                .deliver(&ToHost {
+                    kind: Some(to_host::Kind::StopEpoch(proto::process::StopEpoch {
+                        engine: 2,
+                        reason: "retire predecessor".to_owned(),
+                    })),
+                })
+                .expect("stop epoch 2");
+            let ex2: FromHost = daemon
+                .recv(Duration::from_secs(5))
+                .expect("recv ex2")
+                .expect("ex2");
+            assert!(matches!(
+                ex2.kind,
+                Some(from_host::Kind::EpochExited(EpochExited {
+                    engine: 2,
+                    code: 0,
+                    ..
+                }))
+            ));
+
+            // Epoch 7 (compatible with dep-a): must see [30, 10] — neither retired 20 nor
+            // incompatible 40/50/60.
+            let mut launch7 = test_launch(7, 70);
+            launch7.deployment = "dep-a".to_owned();
+            launch7.engine_config.kv_cache.prefix_caching = true;
+            spawn(&mut daemon, 6, &launch7);
+
+            let snap = lock(&observed).clone();
+            assert_eq!(snap.get(&1), Some(&vec![]));
+            assert_eq!(snap.get(&2), Some(&vec![10]));
+            assert_eq!(snap.get(&3), Some(&vec![20, 10]));
+            assert_eq!(snap.get(&4), Some(&vec![]));
+            assert_eq!(snap.get(&5), Some(&vec![]));
+            assert_eq!(snap.get(&6), Some(&vec![]));
+            assert_eq!(snap.get(&7), Some(&vec![30, 10]));
+
+            // Cleanly stop all remaining epochs.
+            for engine in [1_u64, 3, 4, 5, 6, 7] {
+                daemon
+                    .deliver(&ToHost {
+                        kind: Some(to_host::Kind::StopEpoch(proto::process::StopEpoch {
+                            engine,
+                            reason: "done".to_owned(),
+                        })),
+                    })
+                    .expect("stop remaining epoch");
+                let ex: FromHost = daemon
+                    .recv(Duration::from_secs(5))
+                    .expect("recv EpochExited")
+                    .expect("EpochExited");
+                assert!(matches!(
+                    ex.kind,
+                    Some(from_host::Kind::EpochExited(EpochExited { code: 0, .. }))
+                ));
+            }
+
+            host_thread
+                .join()
+                .expect("join host")
+                .expect("clean process exit");
+        })
     }
 
     #[test]

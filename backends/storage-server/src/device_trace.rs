@@ -269,10 +269,7 @@ pub fn check(
                 };
                 let moved = record.field("move")? == "1";
                 let write = record.field("w")? == "1";
-                // A trace written before `fill` was stated took every write for a fill.
-                let fill = record
-                    .optional_field("fill")
-                    .map_or(write, |value| value == "1");
+                let fill = record.field("fill")? == "1";
                 let tables = record.optional_field("tables") == Some("1");
                 let _ = ledger.issue(
                     &mut ranges,
@@ -480,22 +477,18 @@ mod tests {
     use super::*;
 
     fn records(text: &str) -> Vec<Record> {
-        let path = std::env::temp_dir().join(format!(
-            "device-trace-{}-{}.trace",
-            std::process::id(),
-            text.len()
-        ));
-        std::fs::write(&path, text).unwrap();
-        let read = read(&path).unwrap();
-        std::fs::remove_file(&path).unwrap();
-        read
+        use std::io::Write as _;
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(text.as_bytes()).unwrap();
+        file.flush().unwrap();
+        read(file.path()).unwrap()
     }
 
     /// A batch that carries a page move and nothing else, as a batch with no rows does: its
     /// report needs a point behind the move that the host observed.
     const MOVE: &str = "\
-issue t=1 s=0x10 rank=0.0 batch=1 range=page:1:0 w=0 move=1 lease=-
-issue t=2 s=0x10 rank=0.0 batch=1 range=page:1:4096 w=1 move=1 lease=-
+issue t=1 s=0x10 rank=0.0 batch=1 range=page:1:0 w=0 fill=0 move=1 lease=-
+issue t=2 s=0x10 rank=0.0 batch=1 range=page:1:4096 w=1 fill=1 move=1 lease=-
 ";
 
     #[test]
@@ -524,13 +517,13 @@ issue t=2 s=0x10 rank=0.0 batch=1 range=page:1:4096 w=1 move=1 lease=-
     #[test]
     fn a_read_of_a_placed_page_before_its_write_is_refused() {
         let text = "\
-issue t=1 s=0x10 rank=- batch=0 range=page:1:0 w=1 move=0 lease=-
+issue t=1 s=0x10 rank=- batch=0 range=page:1:0 w=1 fill=1 move=0 lease=-
 record t=2 s=0x10 p=1
 observe t=3 p=1
 place t=4 range=page:1:0
-issue t=5 s=0x10 rank=- batch=0 range=page:1:0 w=0 move=0 lease=-
-issue t=6 s=0x10 rank=- batch=0 range=page:1:0 w=1 move=0 lease=-
-issue t=7 s=0x10 rank=- batch=0 range=page:1:0 w=0 move=0 lease=-
+issue t=5 s=0x10 rank=- batch=0 range=page:1:0 w=0 fill=0 move=0 lease=-
+issue t=6 s=0x10 rank=- batch=0 range=page:1:0 w=1 fill=1 move=0 lease=-
+issue t=7 s=0x10 rank=- batch=0 range=page:1:0 w=0 fill=0 move=0 lease=-
 ";
         let (ledger, _) = check(&records(text), None).unwrap();
         assert_eq!(ledger.refusals(), 1, "{}", describe(&ledger, 3));
@@ -672,7 +665,7 @@ observe t=22 p=3
         let text = "\
 map t=1 range=addr:0x1000
 grant t=2 l=5 range=addr:0x1000
-issue t=3 s=0x10 rank=- batch=0 range=addr:0x1000 w=1 move=0 lease=5
+issue t=3 s=0x10 rank=- batch=0 range=addr:0x1000 w=1 fill=1 move=0 lease=5
 record t=4 s=0x10 p=1
 observe t=5 p=1
 release t=6 range=addr:0x1000
@@ -682,6 +675,12 @@ return t=8 l=5
         let (ledger, _) = check(&records(text), None).unwrap();
         assert_eq!(ledger.refusals(), 1);
         assert_eq!(ledger.kept()[0].rule, "Leased");
+    }
+
+    #[test]
+    fn issue_without_fill_field_is_rejected() {
+        let text = "issue t=1 s=0x10 rank=- batch=0 range=page:1:0 w=1 move=0 lease=-\n";
+        assert!(check(&records(text), None).is_err());
     }
 
     #[test]

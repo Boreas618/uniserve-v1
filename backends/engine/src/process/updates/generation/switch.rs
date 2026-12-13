@@ -17,6 +17,7 @@ use crate::worker::Worker;
 use crate::worker::capture::Key;
 
 use super::{ended, on_ranks};
+use platform::Background;
 
 /// The modules a generation's schedulers serve: the built-in packages' module of `builtins` and
 /// the deployment's module of `package`, its root package (`None` for a deployment without one,
@@ -642,6 +643,7 @@ impl Drop for Switching {
 ///
 /// A device that did not commit, a region that was not given back, or a scheduler that stopped.
 pub(crate) fn commit(
+    background: &Background,
     schedulers: &[Sender<Message>],
     route: Option<&Route>,
     (workers, binding): (&[Arc<Worker>], &WeightBinding),
@@ -661,10 +663,10 @@ pub(crate) fn commit(
         )?;
     }
     binding
-        .commit_regions(generation)
+        .commit_regions(background, generation)
         .with_context(|| format!("giving back the regions generation {generation} replaced"))?;
     binding
-        .commit_models(generation)
+        .commit_models(background, generation)
         .with_context(|| format!("releasing the weights generation {generation} replaced"))?;
 
     let commit_schedules = || -> Result<()> {
@@ -688,7 +690,7 @@ pub(crate) fn commit(
     } else {
         commit_schedules()?;
     }
-    if let Err(error) = reclaim_at_boundary(schedulers, workers, binding) {
+    if let Err(error) = reclaim_at_boundary(background, schedulers, workers, binding) {
         tracing::warn!(generation, %error, "boundary reclamation after commit failed");
     }
     Ok(())
@@ -703,8 +705,10 @@ pub(crate) fn commit(
 ///
 /// A generation of other graph options rolls the runners' shapes back with it, and every
 /// scheduler forms its batches within `limits`, the kept generation's, from the boundary on; the
-/// regions the generation mapped are given back. Its boundary is one at which the schedulers
-/// submit nothing at all, as its switch's is ([`switch_whole`]).
+/// regions the generation mapped are given back. When `untrusted` is true, running requests are
+/// preempted and resumed from pre-trial trusted blocks even if `numerics` is unchanged. Its
+/// boundary is one at which the schedulers submit nothing at all, as its switch's is
+/// ([`switch_whole`]).
 ///
 /// # Errors
 ///
@@ -713,13 +717,13 @@ pub(crate) fn commit(
 /// with the epoch; a region or a model not given back; a scheduler that stopped or whose
 /// previous schedule faults again. Each other part is done whatever another did.
 pub(crate) fn rollback(
+    background: &Background,
     schedulers: &[Sender<Message>],
     route: Option<&Route>,
     (workers, binding): (&[Arc<Worker>], &WeightBinding),
     served: &Generations,
-    ((generation, kept), numerics): ((u64, u64), Numerics),
-    limits: Option<&Arc<GraphLimits>>,
-    untrusted: bool,
+    (generation, untrusted): (u64, bool),
+    (kept, numerics, limits): (u64, Numerics, Option<&Arc<GraphLimits>>),
 ) -> Result<()> {
     let back = || {
         let devices = ended(
@@ -745,11 +749,11 @@ pub(crate) fn rollback(
         // A device that did not roll back may still serve the generation: its regions and
         // models stay until the epoch ends.
         let (regions, models) = match &devices {
-            Ok(()) => give_back(binding, generation),
+            Ok(()) => give_back(background, binding, generation),
             Err(_) => (Ok(()), Ok(())),
         };
         if devices.is_ok()
-            && let Err(error) = reclaim_inside_boundary(workers, binding)
+            && let Err(error) = reclaim_inside_boundary(background, workers, binding)
         {
             tracing::warn!(generation, %error, "boundary reclamation after rollback failed");
         }
@@ -847,7 +851,11 @@ fn devices_with_reserved_graph_memory(
 /// zero NCCL collectives are in flight on any rank (local or peer).
 ///
 /// [`Compiler::reclaim_unused_images`]: crate::modules::kernels::Compiler::reclaim_unused_images
-pub(crate) fn reclaim_local(workers: &[Arc<Worker>], binding: &WeightBinding) -> Result<()> {
+pub(crate) fn reclaim_local(
+    background: &Background,
+    workers: &[Arc<Worker>],
+    binding: &WeightBinding,
+) -> Result<()> {
     let compiler = crate::modules::kernels::compiler();
     let mut unloaded_images = compiler.map_or(0, |compiler| {
         compiler.reclaim_unused_images(false, Some(MAX_BOUNDARY_IMAGE_UNLOADS))
@@ -859,7 +867,7 @@ pub(crate) fn reclaim_local(workers: &[Arc<Worker>], binding: &WeightBinding) ->
 
     // Flush deferred `cuGraphExecDestroy` / `cuGraphDestroy` / `cuMemFree` / `cuLibraryUnload`
     // queued during generation commit or rollback before checking NVML.
-    platform::reclaim::flush()
+    platform::reclaim::flush(background)
         .context("flushing deferred CUDA releases at quiescent generation boundary")?;
 
     if let Some(compiler) = compiler.filter(|compiler| compiler.holds_unused_images())
@@ -868,7 +876,7 @@ pub(crate) fn reclaim_local(workers: &[Arc<Worker>], binding: &WeightBinding) ->
         let unloaded = compiler.reclaim_unused_images(true, None);
         if unloaded > 0 {
             unloaded_images += unloaded;
-            platform::reclaim::flush()
+            platform::reclaim::flush(background)
                 .context("flushing the unloads of unreferenced module images")?;
         }
     }
@@ -886,7 +894,7 @@ pub(crate) fn reclaim_local(workers: &[Arc<Worker>], binding: &WeightBinding) ->
         let should_trim = before_graph.is_none_or(|(_, reserved)| reserved > 0);
         if should_trim {
             trimmed_any = true;
-            if let Err(error) = device.trim_graph_memory() {
+            if let Err(error) = device.trim_graph_memory(background) {
                 tracing::warn!(%device, %error, "trimming CUDA graph memory pool at generation boundary failed");
             }
         }
@@ -908,13 +916,13 @@ pub(crate) fn reclaim_local(workers: &[Arc<Worker>], binding: &WeightBinding) ->
     }
 
     if trimmed_any {
-        let _ = platform::reclaim::flush();
+        let _ = platform::reclaim::flush(background);
     }
 
     crate::heap::release();
 
     binding
-        .settle_process()
+        .settle_process(background)
         .context("setting the process's reservation to what it holds once released")
 }
 
@@ -922,6 +930,7 @@ pub(crate) fn reclaim_local(workers: &[Arc<Worker>], binding: &WeightBinding) ->
 /// `MAX_BOUNDARY_IMAGE_UNLOADS` GPU module images, trims only devices with non-zero reserved graph
 /// memory, and flushes only when a quiescent CUDA release actually ran.
 fn reclaim_quiescent_local(
+    background: &Background,
     devices_to_trim: &[(platform::DeviceId, (u64, u64))],
     exceeded: bool,
     released_modules: usize,
@@ -931,13 +940,13 @@ fn reclaim_quiescent_local(
         compiler.reclaim_unused_images(exceeded, Some(MAX_BOUNDARY_IMAGE_UNLOADS))
     });
     if unloaded_images > 0 {
-        platform::reclaim::flush()
+        platform::reclaim::flush(background)
             .context("flushing quiescent image unloads at generation boundary")?;
     }
     let mut trimmed_any = false;
     for &(device, (used_before, reserved_before)) in devices_to_trim {
         trimmed_any = true;
-        if let Err(error) = device.trim_graph_memory() {
+        if let Err(error) = device.trim_graph_memory(background) {
             tracing::warn!(%device, %error, "trimming CUDA graph memory pool at generation boundary failed");
         }
         let after_graph = device.graph_memory_bytes().ok();
@@ -953,7 +962,7 @@ fn reclaim_quiescent_local(
         );
     }
     if trimmed_any {
-        let _ = platform::reclaim::flush();
+        let _ = platform::reclaim::flush(background);
     } else if unloaded_images > 0 || released_modules > 0 {
         tracing::info!(
             unloaded_images,
@@ -966,16 +975,20 @@ fn reclaim_quiescent_local(
 
 /// Runs [`reclaim_local`] and peer reclamation (`DataOperation::Reclaim`) inside an already-held
 /// quiescent batch boundary.
-fn reclaim_inside_boundary(workers: &[Arc<Worker>], binding: &WeightBinding) -> Result<()> {
+fn reclaim_inside_boundary(
+    background: &Background,
+    workers: &[Arc<Worker>],
+    binding: &WeightBinding,
+) -> Result<()> {
     if !binding.has_peers() {
-        return reclaim_local(workers, binding);
+        return reclaim_local(background, workers, binding);
     }
     let slot_ctx = crate::process::control::host::EpochContext::current();
     std::thread::scope(|scope| {
         let peers = slot_ctx.spawn_scoped(scope, || {
             binding.reclaim_peers().map_err(anyhow::Error::from)
         });
-        let local = reclaim_local(workers, binding);
+        let local = reclaim_local(background, workers, binding);
         let peers = peers
             .join()
             .map_err(|_| anyhow!("reclaiming peer buffers and images panicked"))?;
@@ -990,6 +1003,7 @@ fn reclaim_inside_boundary(workers: &[Arc<Worker>], binding: &WeightBinding) -> 
 /// GPU module image unloads, non-zero graph pool trims, and peer reclamation run inside
 /// `at_boundary`.
 pub(crate) fn reclaim_at_boundary(
+    background: &Background,
     schedulers: &[Sender<Message>],
     workers: &[Arc<Worker>],
     binding: &WeightBinding,
@@ -1000,7 +1014,7 @@ pub(crate) fn reclaim_at_boundary(
 
     // 1. Pre-boundary work that does not contend with in-flight TP collectives.
     let released_modules = crate::modules::release_unused_modules();
-    platform::reclaim::flush()
+    platform::reclaim::flush(background)
         .context("flushing deferred CUDA releases before generation boundary")?;
 
     let compiler = crate::modules::kernels::compiler();
@@ -1014,15 +1028,20 @@ pub(crate) fn reclaim_at_boundary(
     if needs_boundary {
         at_boundary(schedulers, || {
             if !binding.has_peers() {
-                reclaim_quiescent_local(&devices_to_trim, exceeded, released_modules).map(|_| ())
+                reclaim_quiescent_local(background, &devices_to_trim, exceeded, released_modules)
+                    .map(|_| ())
             } else {
                 let slot_ctx = crate::process::control::host::EpochContext::current();
                 std::thread::scope(|scope| {
                     let peers = slot_ctx.spawn_scoped(scope, || {
                         binding.reclaim_peers().map_err(anyhow::Error::from)
                     });
-                    let local =
-                        reclaim_quiescent_local(&devices_to_trim, exceeded, released_modules);
+                    let local = reclaim_quiescent_local(
+                        background,
+                        &devices_to_trim,
+                        exceeded,
+                        released_modules,
+                    );
                     let peers = peers
                         .join()
                         .map_err(|_| anyhow!("reclaiming peer buffers and images panicked"))?;
@@ -1041,7 +1060,7 @@ pub(crate) fn reclaim_at_boundary(
                     let count =
                         compiler.reclaim_unused_images(true, Some(MAX_BOUNDARY_IMAGE_UNLOADS));
                     if count > 0 {
-                        platform::reclaim::flush()
+                        platform::reclaim::flush(background)
                             .context("flushing bounded unloads of unreferenced module images")?;
                     }
                     Ok(count)
@@ -1056,7 +1075,7 @@ pub(crate) fn reclaim_at_boundary(
     // 3. Post-boundary host heap release and NVML quota settlement outside any serving pause.
     crate::heap::release();
     binding
-        .settle_process()
+        .settle_process(background)
         .context("setting the process's reservation to what it holds once released")
 }
 
@@ -1070,6 +1089,7 @@ pub(crate) fn reclaim_at_boundary(
 /// A device that did not release the generation, which keeps its regions and models until the
 /// epoch ends, or a region that was not given back.
 pub(crate) fn discard(
+    background: &Background,
     workers: &[Arc<Worker>],
     binding: &WeightBinding,
     generation: u64,
@@ -1084,7 +1104,7 @@ pub(crate) fn discard(
     // A device that did not release the generation may still hold its shapes: its regions and
     // models stay until the epoch ends.
     let (regions, models) = match &released {
-        Ok(()) => give_back(binding, generation),
+        Ok(()) => give_back(background, binding, generation),
         Err(_) => (Ok(()), Ok(())),
     };
     released.and(regions).and(models)
@@ -1092,12 +1112,16 @@ pub(crate) fn discard(
 
 /// Gives back the regions and the models of generation `generation`, which no device serves or
 /// holds any longer: each whatever the other did.
-fn give_back(binding: &WeightBinding, generation: u64) -> (Result<()>, Result<()>) {
+fn give_back(
+    background: &Background,
+    binding: &WeightBinding,
+    generation: u64,
+) -> (Result<()>, Result<()>) {
     let regions = binding
-        .release_regions(generation)
+        .release_regions(background, generation)
         .with_context(|| format!("giving back the regions of generation {generation}"));
     let models = binding
-        .release_models(generation)
+        .release_models(background, generation)
         .with_context(|| format!("giving back the models of generation {generation}"));
     (regions, models)
 }

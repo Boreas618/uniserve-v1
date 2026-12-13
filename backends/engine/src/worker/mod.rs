@@ -217,6 +217,7 @@ use crate::runner::{GraphOptions, Runner};
 use crate::storage::pool::PageTable;
 
 use self::capture::{Capturer, Key, Readiness};
+use platform::Background;
 
 /// What starting a batch's copies and writing the tables before it issued: the copies, which the
 /// batch returns the start of and whose end the copy lander observes, and the table writes, which
@@ -529,7 +530,8 @@ impl Measured {
 /// A control operation: what the worker calls with its runners at a batch boundary, with
 /// nothing in flight on the device. The runners are in the order the worker was given them,
 /// so `RunnerId(index)` names `runners[index]`.
-pub(crate) type Operation = Box<dyn FnOnce(&mut [Box<dyn Runner>]) -> Result<()> + Send>;
+pub(crate) type Operation =
+    Box<dyn FnOnce(&Background, &mut [Box<dyn Runner>]) -> Result<()> + Send>;
 
 /// Completion gate shared between local workers of a multi-rank group when a job runs on a
 /// subset of local ranks while sibling ranks pass it (for example `encode_image` running on rank
@@ -816,11 +818,10 @@ impl Drop for SanitizerSlotTicket {
     }
 }
 
-/// The streams of each kind a worker makes for each runner (and each group's side streams) at
-/// its start for the generation updates beside serving to take ([`Worker::spawn`]): an update's
-/// profile instances, its model's instance and the capture instances its commit renews take a
-/// stream each beside the ones the worker's start made.
-const STREAMS_RESERVED: usize = 4;
+/// Roles of streams a worker reserves per runner at startup so generation updates beside serving
+/// never block on driver stream creation: serving, capture, planning, and trial/profile update.
+const STREAM_ROLES: [&str; 4] = ["serving", "capture", "planning", "update"];
+const STREAMS_RESERVED: usize = STREAM_ROLES.len();
 
 /// One job of a worker's queue.
 pub(crate) enum Job {
@@ -1154,11 +1155,14 @@ impl std::fmt::Display for Job {
 ///
 /// As [`Graphs::planning`](crate::runner::graphs::Graphs::planning) and
 /// [`Graphs::beside`](crate::runner::graphs::Graphs::beside).
-pub(crate) fn planning(runner: &dyn Runner) -> crate::error::Result<crate::runner::graphs::Graphs> {
+pub(crate) fn planning(
+    background: &Background,
+    runner: &dyn Runner,
+) -> crate::error::Result<crate::runner::graphs::Graphs> {
     let captured = runner.buckets();
     match captured.is_empty() {
         true => runner.graphs().beside(),
-        false => runner.graphs().planning(&captured),
+        false => runner.graphs().planning(background, &captured),
     }
 }
 
@@ -1241,6 +1245,27 @@ pub struct Worker {
     thread: Option<JoinHandle<()>>,
 }
 
+/// Per-slot profiling telemetry wired into a [`Worker`] thread (range markers and live NVTX
+/// range toggle).
+#[derive(Default)]
+pub struct WorkerTelemetry {
+    markers: Option<Arc<crate::profiling::markers::Markers>>,
+    nvtx_ranges: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl WorkerTelemetry {
+    /// Creates telemetry bound to the slot's range `markers` and live `nvtx_ranges` switch.
+    pub(crate) fn new(
+        markers: Option<Arc<crate::profiling::markers::Markers>>,
+        nvtx_ranges: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        Self {
+            markers,
+            nvtx_ranges,
+        }
+    }
+}
+
 impl Worker {
     /// Starts the worker of `device` over `runners`, whose graphs serve `kernels`, as rank
     /// `rank` of the worker group whose device block tables `tables` holds for this rank, and
@@ -1252,7 +1277,7 @@ impl Worker {
     ///
     /// `device` is the CUDA device the runners issue on: the worker keeps its context current on
     /// the thread and checks it for a sticky error. `None` is a worker of runners that hold no
-    /// device (host work, or graphs made by [`Graphs::meta`](crate::runner::graphs::Graphs::meta)).
+    /// CUDA state (host work or meta graphs), wired to `telemetry`.
     ///
     /// From this call on the runners and the tables are the worker thread's alone.
     ///
@@ -1260,41 +1285,21 @@ impl Worker {
     ///
     /// Tables and watermark of different groups, a rank that does not report to the watermark,
     /// or a thread that cannot start.
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn(
+        background: &Background,
         device: Option<DeviceId>,
         runners: Vec<Box<dyn Runner>>,
         kernels: Arc<Generation>,
         tables: PageTable,
         watermark: Arc<Watermark>,
         rank: usize,
+        telemetry: WorkerTelemetry,
     ) -> Result<Self> {
-        Self::spawn_with(
-            device,
-            runners,
-            kernels,
-            tables,
-            watermark,
-            rank,
-            None,
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        )
-    }
-
-    /// Starts a worker wired to the slot's range `markers` and live `nvtx_ranges` switch.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "adds explicit per-slot markers and nvtx_ranges handles without a wrapper bag"
-    )]
-    pub(crate) fn spawn_with(
-        device: Option<DeviceId>,
-        runners: Vec<Box<dyn Runner>>,
-        kernels: Arc<Generation>,
-        tables: PageTable,
-        watermark: Arc<Watermark>,
-        rank: usize,
-        markers: Option<Arc<crate::profiling::markers::Markers>>,
-        nvtx_ranges: Arc<std::sync::atomic::AtomicBool>,
-    ) -> Result<Self> {
+        let WorkerTelemetry {
+            markers,
+            nvtx_ranges,
+        } = telemetry;
         let group = tables.group();
         if watermark.group() != group || rank >= watermark.ranks() {
             return Err(Error::Invalid(format!(
@@ -1327,13 +1332,14 @@ impl Worker {
             }
             instances.insert(
                 index,
-                runner.capture_pair(graphs.beside()?, planning(runner.as_ref())?)?,
+                runner.capture_pair(graphs.beside()?, planning(background, runner.as_ref())?)?,
             );
         }
         let readiness = Arc::new(Readiness::default());
         let first = kernels.number();
         let capturer = Capturer::spawn(
             device,
+            (group, rank),
             instances,
             first,
             Arc::clone(&queue),
@@ -1408,13 +1414,19 @@ impl Worker {
             None => "worker-host".to_owned(),
         };
         let slot_ctx = crate::process::control::host::EpochContext::current();
-        let thread = std::thread::Builder::new()
-            .name(name)
-            .spawn(move || {
+        // The worker thread holds a capability and lends it only to the jobs between its batches
+        // ([`queue::Queue::next`]); its driver calls are admitted as its epoch's background
+        // threads' are.
+        let admission = slot_ctx.admission();
+        let thread = platform::background::spawn(
+            std::thread::Builder::new().name(name),
+            admission,
+            move |background| {
                 let _ctx = slot_ctx.enter();
-                state.run()
-            })
-            .map_err(|error| Error::transport_source("starting a worker thread", error))?;
+                state.run(background)
+            },
+        )
+        .map_err(|error| Error::transport_source("starting a worker thread", error))?;
 
         Ok(Self {
             device,
@@ -1522,9 +1534,9 @@ impl Worker {
     /// Safe and idempotent to call before joining a worker thread that may be blocked inside a
     /// collective with a lost or wedged peer: once aborted, `Thread::retire`'s `Group::destroy`
     /// becomes a clean no-op instead of double-destroying the communicator.
-    pub(crate) fn abort_communicators(&self) {
+    pub(crate) fn abort_communicators(&self, background: &Background) {
         for handle in &self.communicators {
-            if let Err(error) = handle.abort() {
+            if let Err(error) = handle.abort(background) {
                 tracing::warn!(
                     device = ?self.device,
                     %error,
@@ -1556,10 +1568,7 @@ impl Worker {
 
     /// Whether a runner of this worker serves `function`.
     pub(crate) fn serves(&self, function: &str) -> bool {
-        self.queue
-            .functions()
-            .iter()
-            .any(|served| served == function)
+        self.queue.serves(function)
     }
 
     /// Submits `batch`, the group's job number `sequence`, for execution; the submission completes
@@ -1680,10 +1689,11 @@ impl Worker {
         self.queue.submit(Job::DetachHostRegions(regions))
     }
 
-    /// Warms the runners up: hands every bucket they state to the capture thread under the
-    /// serving generation ([`Job::Capture`]), which captures them, each planned by the rank's
-    /// load. The submission completes once every bucket's graph is installed, and fails with
-    /// the first capture that failed.
+    /// Warms the runners up according to `profile`: hands the hot-set buckets selected by
+    /// `profile` (all buckets when full warmup, or the foreground tier while remaining cold
+    /// buckets capture lazily on demand) to the capture thread under the serving generation
+    /// ([`Job::Capture`]). The submission completes once the requested warmup buckets are
+    /// installed, and fails with the first capture that failed.
     ///
     /// # Errors
     ///
@@ -1729,23 +1739,26 @@ impl Worker {
         sources: Option<Arc<ops::compute::Sources>>,
     ) -> Result<Vec<Option<Profiled>>> {
         let asked = model.clone();
-        let made = self.call("making the instances of another model", move |runners| {
-            runners
-                .iter()
-                .map(|runner| {
-                    let Some(instances) = runner.instances(&asked)? else {
-                        return Ok(None);
-                    };
-                    let graphs = runner.graphs();
-                    let room = (graphs.region_bytes(), graphs.values_bytes());
-                    Ok(Some((
-                        instances,
-                        room,
-                        keyed(graphs.kernels(), sources.as_ref()),
-                    )))
-                })
-                .collect::<Result<Vec<_>>>()
-        })?;
+        let made = self.call(
+            "making the instances of another model",
+            move |background, runners| {
+                runners
+                    .iter()
+                    .map(|runner| {
+                        let Some(instances) = runner.instances(background, &asked)? else {
+                            return Ok(None);
+                        };
+                        let graphs = runner.graphs();
+                        let room = (graphs.region_bytes(), graphs.values_bytes());
+                        Ok(Some((
+                            instances,
+                            room,
+                            keyed(graphs.kernels(), sources.as_ref()),
+                        )))
+                    })
+                    .collect::<Result<Vec<_>>>()
+            },
+        )?;
 
         // The device's context is current on the calling thread while it profiles, as on the
         // capture thread whose instances these are: a native module reads the device from the
@@ -1789,18 +1802,21 @@ impl Worker {
         sources: Option<Arc<ops::compute::Sources>>,
     ) -> Result<Vec<Option<Measured>>> {
         let asked = options.clone();
-        let measures = self.call("measuring the runners' shapes", move |runners| {
-            runners
-                .iter()
-                .map(|runner| {
-                    let graphs = runner.graphs();
-                    let kernels = keyed(graphs.kernels(), sources.as_ref());
-                    Ok(runner
-                        .measure(&asked, model.as_ref(), &kernels)?
-                        .map(|measure| (measure, held(graphs))))
-                })
-                .collect::<Result<Vec<_>>>()
-        })?;
+        let measures = self.call(
+            "measuring the runners' shapes",
+            move |background, runners| {
+                runners
+                    .iter()
+                    .map(|runner| {
+                        let graphs = runner.graphs();
+                        let kernels = keyed(graphs.kernels(), sources.as_ref());
+                        Ok(runner
+                            .measure(background, &asked, model.as_ref(), &kernels)?
+                            .map(|measure| (measure, held(graphs))))
+                    })
+                    .collect::<Result<Vec<_>>>()
+            },
+        )?;
 
         measures.into_iter().map(measured).collect()
     }
@@ -1826,12 +1842,12 @@ impl Worker {
         kernels: Arc<Generation>,
     ) -> Result<Vec<Option<Measured>>> {
         let asked = options.clone();
-        let measures = self.call("sizing the runners' shapes", move |runners| {
+        let measures = self.call("sizing the runners' shapes", move |background, runners| {
             runners
                 .iter()
                 .map(|runner| {
                     Ok(runner
-                        .size(&asked, model.as_ref(), &kernels)?
+                        .size(background, &asked, model.as_ref(), &kernels)?
                         .map(|measure| (measure, held(runner.graphs()))))
                 })
                 .collect::<Result<Vec<_>>>()
@@ -1872,11 +1888,10 @@ impl Worker {
         self.readiness.foreground(number)
     }
 
-    /// Switches whether asynchronously captured cold graphs stay stashed in `Readiness` for
-    /// cross-node `Route::install_cold` coordination (`true`) or deliver directly to this worker's
-    /// queue (`false`).
-    pub(crate) fn set_staged_cold_install(&self, staged: bool) {
-        self.readiness.set_staged_cold_install(staged);
+    /// Enables staged cold-capture installation so asynchronously captured cold graphs stay
+    /// stashed in `Readiness` for cross-node `Route::install_cold` coordination.
+    pub(crate) fn enable_staged_cold_install(&self) {
+        self.readiness.enable_staged_cold_install();
     }
 
     /// Registers or clears the multi-rank `Route` trigger invoked whenever a fresh cold capture is
@@ -1990,7 +2005,7 @@ impl Worker {
         &self,
         shapes: Vec<crate::batch::Shape>,
     ) -> Result<Vec<crate::batch::Shape>> {
-        self.call("reading the shapes the runners serve", move |runners| {
+        self.call("reading the shapes the runners serve", move |_, runners| {
             Ok(shapes
                 .into_iter()
                 .filter(|shape| {
@@ -2024,14 +2039,14 @@ impl Worker {
     pub(crate) fn call<T: Send + 'static>(
         &self,
         label: impl Into<String>,
-        operation: impl FnOnce(&mut [Box<dyn Runner>]) -> Result<T> + Send + 'static,
+        operation: impl FnOnce(&Background, &mut [Box<dyn Runner>]) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let (value, produced) = crossbeam_channel::bounded(1);
         let submission = self.queue.submit(Job::Control {
             label: label.into(),
-            operation: Box::new(move |runners| {
+            operation: Box::new(move |background, runners| {
                 // A caller that stopped waiting has nothing to be told.
-                let _ = value.send(operation(runners)?);
+                let _ = value.send(operation(background, runners)?);
                 Ok(())
             }),
             quiesce: false,
@@ -2250,26 +2265,18 @@ fn extract_retarget_map(kept: &Launches, next: &Launches) -> Option<ReplacedKeys
     let mut replaced: BTreeMap<builder::Key, builder::Key> = BTreeMap::new();
     let mut unchanged: BTreeSet<builder::Key> = BTreeSet::new();
     for (left, right) in kept.table.iter().zip(&next.table) {
-        if left.operator != right.operator {
+        if left.operator != right.operator
+            || left.key.kernel_path != right.key.kernel_path
+            || left.key.kernel_id != right.key.kernel_id
+            || left.key.module_keys.len() != right.key.module_keys.len()
+        {
             return None;
         }
-        let words_a: Vec<&str> = left.key.split(' ').collect();
-        let words_b: Vec<&str> = right.key.split(' ').collect();
-        if words_a.len() != words_b.len() {
-            return None;
-        }
-        // Leading words (path and kernel identity, or single-word break) must match exactly.
-        let prefix = words_a.len().min(2);
-        if words_a[..prefix] != words_b[..prefix] {
-            return None;
-        }
-        for (wa, wb) in words_a[prefix..].iter().zip(&words_b[prefix..]) {
-            let ka = builder::Key::parse(wa).ok()?;
-            let kb = builder::Key::parse(wb).ok()?;
+        for (ka, kb) in left.key.module_keys.iter().zip(&right.key.module_keys) {
             if ka == kb {
-                unchanged.insert(ka);
+                unchanged.insert(ka.clone());
             } else if let Some(prev) = replaced.insert(ka.clone(), kb.clone())
-                && prev != kb
+                && &prev != kb
             {
                 return None;
             }

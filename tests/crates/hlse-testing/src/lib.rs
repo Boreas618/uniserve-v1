@@ -688,3 +688,116 @@ pub fn budget(tokens: u32, requests: u32) -> Budget {
         buckets: Vec::new(),
     }
 }
+
+/// Reusable in-memory [`hlse::objects::Checkpoint`] double for package unit tests.
+///
+/// Serves static file bytes (or explicit per-file errors) without each model package duplicating
+/// a custom `Checkpoint` + `Dispatcher` pair.
+#[derive(Clone, Debug)]
+pub struct FakeCheckpoint {
+    files: BTreeMap<String, std::result::Result<Vec<u8>, String>>,
+    format: String,
+    chat: hlse::processor::ChatOptions,
+}
+
+impl Default for FakeCheckpoint {
+    fn default() -> Self {
+        Self {
+            files: BTreeMap::new(),
+            format: "safetensors".to_owned(),
+            chat: hlse::processor::ChatOptions::default(),
+        }
+    }
+}
+
+impl FakeCheckpoint {
+    /// Creates an empty checkpoint double with `"safetensors"` format and default chat options.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a file's raw bytes under `name`.
+    #[must_use]
+    pub fn with_file(mut self, name: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Self {
+        self.files.insert(name.into(), Ok(bytes.into()));
+        self
+    }
+
+    /// Registers an explicit error returned when `name` is read.
+    #[must_use]
+    pub fn with_error(mut self, name: impl Into<String>, error: impl Into<String>) -> Self {
+        self.files.insert(name.into(), Err(error.into()));
+        self
+    }
+
+    /// Overrides the checkpoint format string returned by [`hlse::objects::Checkpoint::format`].
+    #[must_use]
+    pub fn with_format(mut self, format: impl Into<String>) -> Self {
+        self.format = format.into();
+        self
+    }
+
+    /// Overrides the chat options returned by [`hlse::objects::Checkpoint::chat`].
+    #[must_use]
+    pub fn with_chat(mut self, chat: hlse::processor::ChatOptions) -> Self {
+        self.chat = chat;
+        self
+    }
+}
+
+impl hlse::objects::Checkpoint for FakeCheckpoint {
+    fn file(&self, name: &str) -> Result<Vec<u8>> {
+        match self.files.get(name) {
+            Some(Ok(bytes)) => Ok(bytes.clone()),
+            Some(Err(message)) => Err(Error::new(message.clone())),
+            None => Err(Error::new(format!("reading {name}: no such file"))),
+        }
+    }
+
+    fn format(&self) -> String {
+        self.format.clone()
+    }
+
+    fn chat(&self) -> Result<hlse::processor::ChatOptions> {
+        Ok(self.chat.clone())
+    }
+}
+
+struct CheckpointDispatcher {
+    checkpoint: FakeCheckpoint,
+}
+
+impl Dispatcher for CheckpointDispatcher {
+    fn call(
+        &mut self,
+        _handle: u32,
+        interface: &str,
+        method: u32,
+        input: &[u8],
+    ) -> Result<Vec<u8>> {
+        if interface != "Checkpoint" {
+            return Err(Error::new(format!(
+                "FakeCheckpoint dispatcher does not serve interface {interface}"
+            )));
+        }
+        <dyn hlse::objects::Checkpoint as Interface>::dispatch(&mut self.checkpoint, method, input)
+    }
+
+    fn startup(&mut self, interface: &str) -> Result<u32> {
+        Err(Error::new(format!(
+            "FakeCheckpoint dispatcher does not serve startup {interface}"
+        )))
+    }
+}
+
+/// Runs `f` with a lent [`hlse::checkpoint::Checkpoint`] backed by `checkpoint`.
+pub fn with_checkpoint<T>(
+    checkpoint: FakeCheckpoint,
+    f: impl FnOnce(&hlse::checkpoint::Checkpoint) -> T,
+) -> T {
+    scope(Box::new(CheckpointDispatcher { checkpoint }), || {
+        hlse::checkpoint::lend_checkpoint(1, f)
+    })
+    .1
+}

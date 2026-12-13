@@ -4,7 +4,7 @@
 //!
 //! Thin OS wrappers (`Mutex` + `Condvar` + `thread_local!`) delegating all gate, priority,
 //! wake-up, and lock-order decisions to the Verus-verified
-//! [`hlse_core::graph_lease::gate::BipartiteGate`] and
+//! [`hlse_core::graph_lease::gate::GroupMutex`] and
 //! [`hlse_core::graph_lease::gate::ThreadLockState`] state machines.
 //!
 //! Lock ordering across the crate is strictly acyclic and verified in `core/src/graph_lease/gate.rs`:
@@ -18,27 +18,27 @@ use std::panic::Location;
 use std::sync::{Condvar, Mutex};
 use std::time::Instant;
 
-use hlse_core::graph_lease::{
-    BipartiteGate, GateInput, GateOutput, ThreadLockInput, ThreadLockOutput, ThreadLockState,
-};
 pub use hlse_core::graph_lease::{GateError, GroupMode, LockRank};
+use hlse_core::graph_lease::{
+    GateInput, GateOutput, GroupMutex, ThreadLockInput, ThreadLockOutput, ThreadLockState,
+};
 use hlse_core::machine::Machine;
 
 #[inline]
-fn gate_ok(gate: &mut BipartiteGate, input: GateInput) -> bool {
+fn gate_ok(gate: &mut GroupMutex, input: GateInput) -> bool {
     gate.take(input);
     match gate.next() {
         Some(GateOutput::Ok(ok)) => ok,
-        other => unreachable!("unexpected BipartiteGate output {other:?} for {input:?}"),
+        other => unreachable!("unexpected GroupMutex output {other:?} for {input:?}"),
     }
 }
 
 #[inline]
-fn gate_notify(gate: &mut BipartiteGate, input: GateInput) -> bool {
+fn gate_notify(gate: &mut GroupMutex, input: GateInput) -> bool {
     gate.take(input);
     match gate.next() {
         Some(GateOutput::Notify(notify)) => notify,
-        other => unreachable!("unexpected BipartiteGate output {other:?} for {input:?}"),
+        other => unreachable!("unexpected GroupMutex output {other:?} for {input:?}"),
     }
 }
 
@@ -69,6 +69,7 @@ fn lock_acquired(ts: &mut ThreadLockState, input: ThreadLockInput) -> bool {
     }
 }
 
+use crate::Background;
 pub use crate::observability::{
     SlowOpSink, SlowOpThresholds, set_slow_op_sink, set_slow_op_thresholds,
 };
@@ -87,7 +88,7 @@ struct HolderInfo {
 }
 
 struct GateState {
-    gate: BipartiteGate,
+    gate: GroupMutex,
     holders_a: Vec<(u64, HolderInfo)>,
     holders_b: Vec<(u64, HolderInfo)>,
     /// Last holder whose release drained its side to zero while opposite callers were waiting,
@@ -100,7 +101,7 @@ struct GateState {
 impl GateState {
     const fn new() -> Self {
         Self {
-            gate: BipartiteGate::new(),
+            gate: GroupMutex::new(),
             holders_a: Vec::new(),
             holders_b: Vec::new(),
             last_release_a: None,
@@ -138,7 +139,7 @@ impl GateState {
     }
 }
 
-/// Process-wide OS condition-variable wrapper over the verified [`BipartiteGate`] state machine.
+/// Process-wide OS condition-variable wrapper over the verified [`GroupMutex`] state machine.
 struct Gate {
     op_a: &'static str,
     op_b: &'static str,
@@ -189,7 +190,7 @@ impl Gate {
         if matches!(side, Side::B) && prefer_a {
             state = self.wait_side_a_idle(state);
         }
-        let can_enter = |g: &BipartiteGate| match side {
+        let can_enter = |g: &GroupMutex| match side {
             Side::A => g.can_enter_a(),
             Side::B => g.can_enter_b(),
         };
@@ -615,8 +616,10 @@ pub fn check_enter_launch_barrier() -> Result<(), GateError> {
 }
 
 /// Validates lock rank 1 (`DeviceWindow`) before running `acquire`, then records the held window
-/// in [`ThreadLockState`] until the returned [`GateGuard`] drops.
+/// in [`ThreadLockState`] until the returned [`GateGuard`] drops. A device's window measures its
+/// memory around driver calls, so only background work enters one ([`Background`]).
 pub(crate) fn try_enter_device_window<T>(
+    _background: &Background,
     acquire: impl FnOnce() -> T,
 ) -> Result<(T, GateGuard), GateError> {
     let mut ts = LOCK_STATE.get();
@@ -637,14 +640,18 @@ pub(crate) fn try_enter_device_window<T>(
 /// Validates lock rank 1 (`DeviceWindow`) before running `acquire`, panicking on lock-order
 /// violation.
 #[track_caller]
-pub(crate) fn enter_device_window<T>(acquire: impl FnOnce() -> T) -> (T, GateGuard) {
-    try_enter_device_window(acquire)
+pub(crate) fn enter_device_window<T>(
+    background: &Background,
+    acquire: impl FnOnce() -> T,
+) -> (T, GateGuard) {
+    try_enter_device_window(background, acquire)
         .unwrap_or_else(|err| panic!("device window entry violated lock order: {err:?}"))
 }
 
 /// Validates lock rank 3 (`GraphDriver`) before running `acquire`, then records the held lock in
 /// [`ThreadLockState`] until the returned [`GateGuard`] drops.
 pub(crate) fn try_enter_graph_driver<T>(
+    _background: &Background,
     acquire: impl FnOnce() -> T,
 ) -> Result<(T, GateGuard), GateError> {
     let mut ts = LOCK_STATE.get();
@@ -665,15 +672,19 @@ pub(crate) fn try_enter_graph_driver<T>(
 /// Validates lock rank 3 (`GraphDriver`) before running `acquire`, panicking on lock-order
 /// violation.
 #[track_caller]
-pub(crate) fn enter_graph_driver<T>(acquire: impl FnOnce() -> T) -> (T, GateGuard) {
-    try_enter_graph_driver(acquire)
+pub(crate) fn enter_graph_driver<T>(
+    background: &Background,
+    acquire: impl FnOnce() -> T,
+) -> (T, GateGuard) {
+    try_enter_graph_driver(background, acquire)
         .unwrap_or_else(|err| panic!("graph driver lock entry violated lock order: {err:?}"))
 }
 
 /// Attempts to enter stream capture (Tier 1 Side A, re-entrant on the same thread; mutually
-/// exclusive with planning and eager group holds).
+/// exclusive with planning and eager group holds). A capture ends in a graph that is instantiated
+/// before it replays, so only background work captures ([`Background`]).
 #[track_caller]
-pub fn try_enter_capture() -> Result<GateGuard, GateError> {
+pub fn try_enter_capture(_background: &Background) -> Result<GateGuard, GateError> {
     let caller = Location::caller();
     let mut ts = LOCK_STATE.get();
     let outer = lock_flag(&mut ts, ThreadLockInput::EnterCapture)?;
@@ -698,8 +709,9 @@ pub fn try_enter_capture() -> Result<GateGuard, GateError> {
 
 /// Enters stream capture (re-entrant on the same thread; mutually exclusive with planning).
 #[track_caller]
-pub fn enter_capture() -> GateGuard {
-    try_enter_capture().unwrap_or_else(|err| panic!("stream capture violated lock order: {err:?}"))
+pub fn enter_capture(background: &Background) -> GateGuard {
+    try_enter_capture(background)
+        .unwrap_or_else(|err| panic!("stream capture violated lock order: {err:?}"))
 }
 
 /// Attempts to enter planning / library load (Tier 1 Side B, re-entrant on the same thread).
@@ -767,19 +779,23 @@ pub fn run_plan_gated<T>(has_scratch: bool, call: impl FnOnce() -> T) -> T {
 /// collective submission). Immediately returns `Err(GateError::DriverOpWhileSubmit)` if this
 /// thread holds a graph-launch guard or participates in any [`GroupHold`].
 ///
-/// On a thread inside a [`crate::step_slack::StepSlack`] scope the outermost entry first waits
-/// for the slack of the online steps in flight, for a time that scope's rule bounds.
+/// Only background work makes such a call ([`Background`]). When the caller's capability yields
+/// to online steps ([`crate::Admission::Slack`]), the outermost entry first waits for the slack
+/// of the online steps in flight, for a time [`crate::step_slack`]'s rule bounds.
 #[track_caller]
-pub fn try_enter_driver_op(tag: &'static str) -> Result<GateGuard, GateError> {
+pub fn try_enter_driver_op(
+    background: &Background,
+    tag: &'static str,
+) -> Result<GateGuard, GateError> {
     let caller = Location::caller();
-    let site = await_step_slack_at(caller);
+    let site = await_step_slack_at(background, caller);
     try_enter_driver_op_at(tag, caller, site)
 }
 
 /// Enters a driver-syncing CUDA call (re-entrant; yields priority to collective submission).
 #[track_caller]
-pub fn enter_driver_op(tag: &'static str) -> GateGuard {
-    try_enter_driver_op(tag)
+pub fn enter_driver_op(background: &Background, tag: &'static str) -> GateGuard {
+    try_enter_driver_op(background, tag)
         .unwrap_or_else(|err| panic!("driver-op `{tag}` violated lock order: {err:?}"))
 }
 
@@ -789,21 +805,25 @@ pub fn enter_driver_op(tag: &'static str) -> GateGuard {
 /// A caller that serializes its driver calls under a lock of its own waits here *before* it
 /// takes that lock, so a thread that waits for slack never keeps another thread's call out.
 #[track_caller]
-pub(crate) fn await_step_slack() -> Option<crate::step_slack::Site> {
-    await_step_slack_at(Location::caller())
+pub(crate) fn await_step_slack(background: &Background) -> Option<crate::step_slack::Site> {
+    await_step_slack_at(background, Location::caller())
 }
 
-fn await_step_slack_at(caller: &'static Location<'static>) -> Option<crate::step_slack::Site> {
+fn await_step_slack_at(
+    background: &Background,
+    caller: &'static Location<'static>,
+) -> Option<crate::step_slack::Site> {
     // A call nested in another holds the gate already: only the outermost one is admitted.
     if LOCK_STATE.get().driver_op_depth() > 0 {
         return None;
     }
-    crate::step_slack::admit(caller)
+    crate::step_slack::admit(background.slack(), caller)
 }
 
 /// Enters the driver-syncing CUDA call [`await_step_slack`] returned `site` for.
 #[track_caller]
 pub(crate) fn enter_driver_op_admitted(
+    _background: &Background,
     tag: &'static str,
     site: Option<crate::step_slack::Site>,
 ) -> GateGuard {
@@ -983,58 +1003,60 @@ mod tests {
 
     #[test]
     fn reentrant_guards_and_lock_order_are_enforced() {
-        let outer = super::enter_driver_op("test");
-        let inner = super::enter_driver_op("test");
-        drop(inner);
-        drop(outer);
-
-        assert!(!super::in_capture());
-        {
-            let outer = super::enter_capture();
-            assert!(super::in_capture());
-            let inner = super::enter_capture();
+        crate::background::run(crate::Admission::Immediate, |background| {
+            let outer = super::enter_driver_op(background, "test");
+            let inner = super::enter_driver_op(background, "test");
             drop(inner);
-            assert!(super::in_capture());
             drop(outer);
-        }
-        assert!(!super::in_capture());
 
-        // Lock-order violations fail immediately with structured errors.
-        {
-            let _driver = super::enter_driver_op("outer_op");
-            assert_eq!(
-                super::try_enter_plan("illegal_inner_plan").err(),
-                Some(GateError::LockOrderViolation)
-            );
-            assert_eq!(
-                super::try_enter_device_window(|| ()).err(),
-                Some(GateError::LockOrderViolation)
-            );
-            assert_eq!(
-                super::try_enter_graph_driver(|| ()).err(),
-                Some(GateError::LockOrderViolation)
-            );
-            assert_eq!(
-                GroupHold::try_acquire(GroupMode::GraphSubmit).err(),
-                Some(GateError::SubmitWhileDriverOp)
-            );
-        }
+            assert!(!super::in_capture());
+            {
+                let outer = super::enter_capture(background);
+                assert!(super::in_capture());
+                let inner = super::enter_capture(background);
+                drop(inner);
+                assert!(super::in_capture());
+                drop(outer);
+            }
+            assert!(!super::in_capture());
 
-        // Valid five-rank order: DeviceWindow (1) -> Plan (2) -> GraphDriver (3) -> DriverOp (4).
-        {
-            let ((), _win) = super::enter_device_window(|| ());
-            assert_eq!(
-                super::try_enter_device_window(|| ()).err(),
-                Some(GateError::LockOrderViolation)
-            );
-            let _plan = super::enter_plan("recovery_plan");
-            let ((), _graph_drv) = super::enter_graph_driver(|| ());
-            assert_eq!(
-                super::try_enter_graph_driver(|| ()).err(),
-                Some(GateError::LockOrderViolation)
-            );
-            let _driver = super::enter_driver_op("recovery_op");
-        }
+            // Lock-order violations fail immediately with structured errors.
+            {
+                let _driver = super::enter_driver_op(background, "outer_op");
+                assert_eq!(
+                    super::try_enter_plan("illegal_inner_plan").err(),
+                    Some(GateError::LockOrderViolation)
+                );
+                assert_eq!(
+                    super::try_enter_device_window(background, || ()).err(),
+                    Some(GateError::LockOrderViolation)
+                );
+                assert_eq!(
+                    super::try_enter_graph_driver(background, || ()).err(),
+                    Some(GateError::LockOrderViolation)
+                );
+                assert_eq!(
+                    GroupHold::try_acquire(GroupMode::GraphSubmit).err(),
+                    Some(GateError::SubmitWhileDriverOp)
+                );
+            }
+
+            // Valid five-rank order: DeviceWindow (1) -> Plan (2) -> GraphDriver (3) -> DriverOp (4).
+            {
+                let ((), _win) = super::enter_device_window(background, || ());
+                assert_eq!(
+                    super::try_enter_device_window(background, || ()).err(),
+                    Some(GateError::LockOrderViolation)
+                );
+                let _plan = super::enter_plan("recovery_plan");
+                let ((), _graph_drv) = super::enter_graph_driver(background, || ());
+                assert_eq!(
+                    super::try_enter_graph_driver(background, || ()).err(),
+                    Some(GateError::LockOrderViolation)
+                );
+                let _driver = super::enter_driver_op(background, "recovery_op");
+            }
+        })
     }
 
     #[test]
@@ -1104,109 +1126,111 @@ mod tests {
 
     #[test]
     fn group_eager_allows_nested_run_plan_and_excludes_capture_and_driver_ops() {
-        assert!(!super::in_group(GroupMode::Eager));
-        {
-            let _member = GroupHold::enter(GroupMode::Eager);
-            assert!(super::in_group(GroupMode::Eager));
-            // Nested re-entrant eager entry and internal `run_plan_gated` calls run without
-            // self-deadlocking on `CAPTURE_PLAN_GATE` or `GATE::wait_side_a_idle`.
-            let _nested = GroupHold::enter(GroupMode::Eager);
-            assert_eq!(super::run_plan_gated(false, || 7usize), 7);
-            assert_eq!(super::run_plan_gated(true, || 11usize), 11);
-            // Graph launch inside a group hold skips re-acquiring Tier 2 Side A.
-            let _launch = super::enter_graph_launch();
-            assert!(_launch.token.is_none());
-            // Violating lock order inside an eager group fails fast instead of self-blocking.
-            assert_eq!(
-                super::try_enter_driver_op("illegal_in_eager").err(),
-                Some(GateError::DriverOpWhileSubmit)
-            );
-            assert_eq!(
-                super::try_enter_capture().err(),
-                Some(GateError::CaptureWhilePlan)
-            );
-        }
-        assert!(!super::in_group(GroupMode::Eager));
-
-        // Stress concurrent eager groups + internal `run_plan_gated` against `enter_capture` and
-        // `enter_plan + enter_driver_op("cuLibraryLoadData")` with zero overlap and zero deadlock.
-        let in_eager = Arc::new(AtomicUsize::new(0));
-        let in_capture = Arc::new(AtomicUsize::new(0));
-        let in_driver_load = Arc::new(AtomicUsize::new(0));
-        let overlap = Arc::new(AtomicBool::new(false));
-        let done = Arc::new(AtomicBool::new(false));
-
-        let c_eager = Arc::clone(&in_eager);
-        let c_cap = Arc::clone(&in_capture);
-        let c_ov = Arc::clone(&overlap);
-        let c_done = Arc::clone(&done);
-        let capture_thread = thread::spawn(move || {
-            let mut n = 0usize;
-            while !c_done.load(Ordering::Acquire) || n < 20 {
-                let _cap = super::enter_capture();
-                c_cap.fetch_add(1, Ordering::AcqRel);
-                if c_eager.load(Ordering::Acquire) > 0 {
-                    c_ov.store(true, Ordering::Release);
-                }
-                c_cap.fetch_sub(1, Ordering::AcqRel);
-                n += 1;
+        crate::background::run(crate::Admission::Immediate, |background| {
+            assert!(!super::in_group(GroupMode::Eager));
+            {
+                let _member = GroupHold::enter(GroupMode::Eager);
+                assert!(super::in_group(GroupMode::Eager));
+                // Nested re-entrant eager entry and internal `run_plan_gated` calls run without
+                // self-deadlocking on `CAPTURE_PLAN_GATE` or `GATE::wait_side_a_idle`.
+                let _nested = GroupHold::enter(GroupMode::Eager);
+                assert_eq!(super::run_plan_gated(false, || 7usize), 7);
+                assert_eq!(super::run_plan_gated(true, || 11usize), 11);
+                // Graph launch inside a group hold skips re-acquiring Tier 2 Side A.
+                let _launch = super::enter_graph_launch();
+                assert!(_launch.token.is_none());
+                // Violating lock order inside an eager group fails fast instead of self-blocking.
+                assert_eq!(
+                    super::try_enter_driver_op(background, "illegal_in_eager").err(),
+                    Some(GateError::DriverOpWhileSubmit)
+                );
+                assert_eq!(
+                    super::try_enter_capture(background).err(),
+                    Some(GateError::CaptureWhilePlan)
+                );
             }
-            n
-        });
+            assert!(!super::in_group(GroupMode::Eager));
 
-        let l_eager = Arc::clone(&in_eager);
-        let l_load = Arc::clone(&in_driver_load);
-        let l_ov = Arc::clone(&overlap);
-        let l_done = Arc::clone(&done);
-        let load_thread = thread::spawn(move || {
-            let mut n = 0usize;
-            while !l_done.load(Ordering::Acquire) || n < 20 {
-                let _plan = super::enter_plan("cuLibraryLoadData");
-                let _op = super::enter_driver_op("cuLibraryLoadData");
-                l_load.fetch_add(1, Ordering::AcqRel);
-                if l_eager.load(Ordering::Acquire) > 0 {
-                    l_ov.store(true, Ordering::Release);
-                }
-                l_load.fetch_sub(1, Ordering::AcqRel);
-                n += 1;
-            }
-            n
-        });
+            // Stress concurrent eager groups + internal `run_plan_gated` against `enter_capture` and
+            // `enter_plan + enter_driver_op("cuLibraryLoadData")` with zero overlap and zero deadlock.
+            let in_eager = Arc::new(AtomicUsize::new(0));
+            let in_capture = Arc::new(AtomicUsize::new(0));
+            let in_driver_load = Arc::new(AtomicUsize::new(0));
+            let overlap = Arc::new(AtomicBool::new(false));
+            let done = Arc::new(AtomicBool::new(false));
 
-        let mut eager_workers = Vec::new();
-        for _ in 0..3 {
-            let w_eager = Arc::clone(&in_eager);
-            let w_cap = Arc::clone(&in_capture);
-            let w_load = Arc::clone(&in_driver_load);
-            let w_ov = Arc::clone(&overlap);
-            eager_workers.push(thread::spawn(move || {
-                for _ in 0..80 {
-                    let _member = GroupHold::enter(GroupMode::Eager);
-                    w_eager.fetch_add(1, Ordering::AcqRel);
-                    let planned = super::run_plan_gated(false, || {
-                        w_cap.load(Ordering::Acquire) + w_load.load(Ordering::Acquire)
-                    });
-                    if planned > 0
-                        || w_cap.load(Ordering::Acquire) > 0
-                        || w_load.load(Ordering::Acquire) > 0
-                    {
-                        w_ov.store(true, Ordering::Release);
+            let c_eager = Arc::clone(&in_eager);
+            let c_cap = Arc::clone(&in_capture);
+            let c_ov = Arc::clone(&overlap);
+            let c_done = Arc::clone(&done);
+            let capture_thread = crate::background::spawn_immediate(move |background| {
+                let mut n = 0usize;
+                while !c_done.load(Ordering::Acquire) || n < 20 {
+                    let _cap = super::enter_capture(background);
+                    c_cap.fetch_add(1, Ordering::AcqRel);
+                    if c_eager.load(Ordering::Acquire) > 0 {
+                        c_ov.store(true, Ordering::Release);
                     }
-                    w_eager.fetch_sub(1, Ordering::AcqRel);
+                    c_cap.fetch_sub(1, Ordering::AcqRel);
+                    n += 1;
                 }
-            }));
-        }
+                n
+            });
 
-        for w in eager_workers {
-            w.join().expect("eager worker completed without deadlock");
-        }
-        done.store(true, Ordering::Release);
-        assert!(capture_thread.join().expect("capture thread joined") >= 20);
-        assert!(load_thread.join().expect("load thread joined") >= 20);
-        assert!(
-            !overlap.load(Ordering::Acquire),
-            "collective eager overlapped capture or cuLibraryLoadData"
-        );
+            let l_eager = Arc::clone(&in_eager);
+            let l_load = Arc::clone(&in_driver_load);
+            let l_ov = Arc::clone(&overlap);
+            let l_done = Arc::clone(&done);
+            let load_thread = crate::background::spawn_immediate(move |background| {
+                let mut n = 0usize;
+                while !l_done.load(Ordering::Acquire) || n < 20 {
+                    let _plan = super::enter_plan("cuLibraryLoadData");
+                    let _op = super::enter_driver_op(background, "cuLibraryLoadData");
+                    l_load.fetch_add(1, Ordering::AcqRel);
+                    if l_eager.load(Ordering::Acquire) > 0 {
+                        l_ov.store(true, Ordering::Release);
+                    }
+                    l_load.fetch_sub(1, Ordering::AcqRel);
+                    n += 1;
+                }
+                n
+            });
+
+            let mut eager_workers = Vec::new();
+            for _ in 0..3 {
+                let w_eager = Arc::clone(&in_eager);
+                let w_cap = Arc::clone(&in_capture);
+                let w_load = Arc::clone(&in_driver_load);
+                let w_ov = Arc::clone(&overlap);
+                eager_workers.push(thread::spawn(move || {
+                    for _ in 0..80 {
+                        let _member = GroupHold::enter(GroupMode::Eager);
+                        w_eager.fetch_add(1, Ordering::AcqRel);
+                        let planned = super::run_plan_gated(false, || {
+                            w_cap.load(Ordering::Acquire) + w_load.load(Ordering::Acquire)
+                        });
+                        if planned > 0
+                            || w_cap.load(Ordering::Acquire) > 0
+                            || w_load.load(Ordering::Acquire) > 0
+                        {
+                            w_ov.store(true, Ordering::Release);
+                        }
+                        w_eager.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }));
+            }
+
+            for w in eager_workers {
+                w.join().expect("eager worker completed without deadlock");
+            }
+            done.store(true, Ordering::Release);
+            assert!(capture_thread.join().expect("capture thread joined") >= 20);
+            assert!(load_thread.join().expect("load thread joined") >= 20);
+            assert!(
+                !overlap.load(Ordering::Acquire),
+                "collective eager overlapped capture or cuLibraryLoadData"
+            );
+        })
     }
 
     #[test]
@@ -1215,7 +1239,7 @@ mod tests {
         let hold = Arc::new(GroupHold::acquire(GroupMode::GraphSubmit));
         let worker_hold = Arc::clone(&hold);
 
-        let worker = thread::spawn(move || {
+        let worker = crate::background::spawn_immediate(move |background| {
             let _member = worker_hold.join();
             assert!(super::in_group(GroupMode::GraphSubmit));
             // Participating threads skip redundant Tier 2 lock acquisition on graph launch.
@@ -1224,7 +1248,7 @@ mod tests {
             drop(launch);
             // Issuing a driver op while participating in the group hold returns an immediate
             // error rather than blocking forever on the group's own Tier 2 Side A hold.
-            let err = super::try_enter_driver_op("driver_op_inside_group").err();
+            let err = super::try_enter_driver_op(background, "driver_op_inside_group").err();
             let _ = done_tx.send(err);
         });
 

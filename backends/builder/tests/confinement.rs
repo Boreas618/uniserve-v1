@@ -264,7 +264,10 @@ fn a_compile_job_writes_only_its_own_directories_and_its_processes_end_with_it()
         std::fs::read(found.join("module.cubin")).unwrap(),
         b"compiled by its own job"
     );
-    assert!(other.cache().log(&victim_key).exists(), "its own job ran");
+    assert!(
+        !other.cache().log(&victim_key).exists(),
+        "successful compile log is cleaned up once published"
+    );
 
     // Past the time the left process would have rewritten the module: it ended with the job.
     std::thread::sleep(Duration::from_millis(1500));
@@ -613,6 +616,7 @@ fn a_child_neither_reads_the_sealing_keys_nor_writes_outside_its_directories() {
     let _cache = Cache::new(Vec::new(), modules.clone()).unwrap();
     let canonical_modules = modules.canonicalize().unwrap();
     let root_key = builder::seal::key_directories()
+        .unwrap()
         .into_iter()
         .map(|directory| directory.join("seal"))
         .find(|key| {

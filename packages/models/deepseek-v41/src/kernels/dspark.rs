@@ -53,7 +53,7 @@ const DSPARK_CUDA: Source = Source::Cuda {
 };
 
 /// Physical split-N factor for local vocab argmax: fills idle SMs when `rows <= sms / 4` while
-/// avoiding a second reduction launch once `rows` already saturates HBM bandwidth (`rows >= 38`).
+/// avoiding a second reduction launch once `rows` already saturates HBM bandwidth (`rows > sms / 4`).
 fn argmax_parts(rows: usize, valid_cols: usize) -> Result<usize> {
     if rows == 0 || valid_cols < 4096 {
         return Ok(1);

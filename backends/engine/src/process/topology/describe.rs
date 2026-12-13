@@ -28,6 +28,7 @@ use storage::manifest::{Epoch, Manifest, Rank, Request, Storage};
 use super::ranks::ModelRunner;
 use crate::storage::manifest;
 use crate::storage::storage_key;
+use platform::Background;
 use weights::MetaWeights;
 
 /// What placing each rank `describing.launch` places on its host on each GPU the launch gives
@@ -45,11 +46,11 @@ use weights::MetaWeights;
 /// When the target's model cannot be opened on the meta device, two of the host's ranks share a
 /// GPU (nothing to permute), the host's Storage Server or a GPU's identity cannot be read, or the
 /// costs cannot be computed.
-pub fn describe(describing: &Describing) -> Result<Description> {
+pub fn describe(background: &Background, describing: &Describing) -> Result<Description> {
     let began = Instant::now();
     std::thread::scope(|scope| {
         let reading = scope.spawn(|| read_retained(describing));
-        let (plan, mut phases) = plan(describing)?;
+        let (plan, mut phases) = plan(background, describing)?;
         // The fingerprints are read from the ranks' storages, whose fields name each tensor by
         // its fingerprint, so no weight is hashed twice; they borrow the fields' names, over a
         // million for a checkpoint of one module an expert, while the manifests may still be
@@ -251,7 +252,7 @@ struct DescribePlan {
 /// does before it loads (no GPU memory, no share of a quota, no claim), and states each rank's
 /// weights as the copy manifest's storages, the ranks on threads of their own: each rank's load
 /// is planned apart from the others'.
-fn plan(describing: &Describing) -> Result<(DescribePlan, Phases)> {
+fn plan(background: &Background, describing: &Describing) -> Result<(DescribePlan, Phases)> {
     let launch = &describing.launch;
     let mut phases = Phases::new();
     // Each describe call owns its own SourceScope so concurrent describes or tests never share
@@ -288,9 +289,9 @@ fn plan(describing: &Describing) -> Result<(DescribePlan, Phases)> {
             .iter()
             .map(|runner| {
                 let source_scope = source_scope.clone();
-                scope.spawn(move || {
+                background.spawn_in(scope, move |background| {
                     let _guard = source_scope.enter();
-                    rank_storages(runner)
+                    rank_storages(background, runner)
                 })
             })
             .collect();
@@ -318,10 +319,13 @@ fn plan(describing: &Describing) -> Result<(DescribePlan, Phases)> {
 /// The weights of `runner`'s rank as a load of them on its device asks for them, each once, as
 /// copy-manifest storages alongside their retention record keys; a table the model writes after
 /// its load is no weight another epoch retains.
-fn rank_storages(runner: &ModelRunner) -> Result<(Vec<Storage>, Vec<storage::Key>)> {
+fn rank_storages(
+    background: &Background,
+    runner: &ModelRunner,
+) -> Result<(Vec<Storage>, Vec<storage::Key>)> {
     let planned = MetaWeights::new();
     runner
-        .open_text(&planned, &runner.experts())
+        .open_text(background, &planned, &runner.experts())
         .with_context(|| format!("opening rank {}'s model on the meta device", runner.rank()))?;
     let mut seen = BTreeSet::new();
     let mut storages = Vec::new();
@@ -447,29 +451,34 @@ mod tests {
     /// GPU is touched.
     #[test]
     fn a_host_retaining_no_weights_describes_its_ranks_holding_nothing() {
-        let server = StorageServer::start();
-        let mut target = launch();
-        let group = &mut target.engine_config.parallel.worker_groups[0];
-        group.ranks.truncate(1);
-        group.ranks[0].device = RankDevice::cuda(1);
-        let mut second = group.ranks[0].clone();
-        second.device = RankDevice::cuda(0);
-        group.ranks.push(second);
-        group.blocks = WorkerGroupConfig::single_block(DEFAULT_BLOCK, 2);
-        target.engine_config.parallel.tensor_parallel_size = NonZeroUsize::new(2).unwrap();
-        target.devices = vec![1, 0];
-        target.world_size = 2;
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let server = StorageServer::start();
+            let mut target = launch();
+            let group = &mut target.engine_config.parallel.worker_groups[0];
+            group.ranks.truncate(1);
+            group.ranks[0].device = RankDevice::cuda(1);
+            let mut second = group.ranks[0].clone();
+            second.device = RankDevice::cuda(0);
+            group.ranks.push(second);
+            group.blocks = WorkerGroupConfig::single_block(DEFAULT_BLOCK, 2);
+            target.engine_config.parallel.tensor_parallel_size = NonZeroUsize::new(2).unwrap();
+            target.devices = vec![1, 0];
+            target.world_size = 2;
 
-        for socket in [Some(server.socket.to_string_lossy().into_owned()), None] {
-            let description = describe(&Describing {
-                launch: target.clone(),
-                socket,
-            })
-            .unwrap();
-            assert_eq!(description.devices, [1, 0]);
-            assert_eq!(description.local, [[0, 0], [0, 0]]);
-            assert_eq!(description.seconds, [[0.0, 0.0], [0.0, 0.0]]);
-        }
+            for socket in [Some(server.socket.to_string_lossy().into_owned()), None] {
+                let description = describe(
+                    background,
+                    &Describing {
+                        launch: target.clone(),
+                        socket,
+                    },
+                )
+                .unwrap();
+                assert_eq!(description.devices, [1, 0]);
+                assert_eq!(description.local, [[0, 0], [0, 0]]);
+                assert_eq!(description.seconds, [[0.0, 0.0], [0.0, 0.0]]);
+            }
+        });
     }
 
     /// A description plans a rank's weights by the model's open alone: the open asks for every
@@ -480,23 +489,25 @@ mod tests {
     /// (`kernels::properties`), which initialises the CUDA driver: the test needs a visible GPU.
     #[test]
     fn a_ranks_open_asks_for_the_weights_its_load_asks_for() {
-        let launch = launch();
-        let sources = ops::SourceScope::new();
-        let _guard = sources.enter();
-        crate::modules::kernels::serve_in(&sources, &launch).unwrap();
-        let runner = ModelRunner::of(&launch, None)
-            .and_then(|base| base.ranks())
-            .unwrap()
-            .remove(0);
-        let experts = runner.experts();
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let launch = launch();
+            let sources = ops::SourceScope::new();
+            let _guard = sources.enter();
+            crate::modules::kernels::serve_in(&sources, &launch).unwrap();
+            let runner = ModelRunner::of(&launch, None)
+                .and_then(|base| base.ranks())
+                .unwrap()
+                .remove(0);
+            let experts = runner.experts();
 
-        let loaded = MetaWeights::new();
-        runner.load_text(&loaded, &experts).unwrap();
-        let opened = MetaWeights::new();
-        runner.open_text(&opened, &experts).unwrap();
+            let loaded = MetaWeights::new();
+            runner.load_text(background, &loaded, &experts).unwrap();
+            let opened = MetaWeights::new();
+            runner.open_text(background, &opened, &experts).unwrap();
 
-        let loads = loaded.into_loads();
-        assert!(!loads.is_empty());
-        assert_eq!(opened.into_loads(), loads);
+            let loads = loaded.into_loads();
+            assert!(!loads.is_empty());
+            assert_eq!(opened.into_loads(), loads);
+        });
     }
 }

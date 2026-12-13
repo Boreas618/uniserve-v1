@@ -27,7 +27,7 @@ pub(in crate::process) fn sanitizer_room(
         let answer = move |made| {
             let _ = reply.send(made);
         };
-        if !control.post(move |proc| proc.own_room(devices_bound, answer)) {
+        if !control.post(move |proc, _| proc.own_room(devices_bound, answer)) {
             return Err("the control thread ended before making room for the sanitizer".into());
         }
         replied
@@ -413,8 +413,8 @@ impl EpochLoop {
         };
         self.dispatch(FnJob::new(
             Lane::Detached("work"),
-            move || prepare_generation(inputs),
-            move |result, proc: &mut EpochLoop| proc.prepared(generation, updating, result),
+            move |background| prepare_generation(background, inputs),
+            move |result, proc: &mut EpochLoop, _| proc.prepared(generation, updating, result),
         ));
     }
 
@@ -424,7 +424,7 @@ impl EpochLoop {
     fn load_modules(
         &mut self,
         generation: u64,
-        job: Box<dyn FnOnce() -> Result<()> + Send>,
+        job: generation::BoundaryJob,
         reply: Sender<Result<()>>,
     ) {
         if self.control.is_boundary_blocked() {
@@ -441,13 +441,11 @@ impl EpochLoop {
             let _ = reply.send(Err(anyhow::anyhow!("the engine has not started")));
             return;
         };
+        // The load runs on the operations thread, whose capability its module loads use, at one
+        // batch boundary of every scheduler (none to pause when the engine has none).
         let schedulers = engine.inboxes();
-        if schedulers.is_empty() {
-            let _ = reply.send(job());
-            return;
-        }
-        self.dispatch(SilentJob::serial(move || {
-            let result = epoch::at_boundary(&schedulers, job);
+        self.dispatch(SilentJob::serial(move |background| {
+            let result = epoch::at_boundary(&schedulers, || job(background));
             let _ = reply.send(result);
         }));
     }
@@ -493,13 +491,14 @@ impl EpochLoop {
         let queued = std::time::Instant::now();
         self.dispatch(FnJob::new(
             Lane::Serial,
-            move || apply_program_swap(&schedulers, &chat, &router, &handlers, *program, queued),
+            move |_| apply_program_swap(&schedulers, &chat, &router, &handlers, *program, queued),
             move |ProgramSwap {
                       target,
                       built,
                       result,
                   },
-                  proc: &mut EpochLoop| {
+                  proc: &mut EpochLoop,
+                  _| {
                 proc.program_installed(front, id, target, built, result);
             },
         ));
@@ -536,6 +535,7 @@ impl EpochLoop {
         );
         self.launch.engine_config.builtins = builtins;
         self.launch.engine_config.package = package;
+        self.sync_engine_config();
         if let Some(probing) = self
             .engine
             .as_ref()
@@ -567,7 +567,7 @@ impl EpochLoop {
         let egress: Arc<dyn registry::Egress> =
             Arc::clone(&self.links.egress_relay) as Arc<dyn registry::Egress>;
         let launch_states = self.launch.policy_states.clone();
-        self.dispatch(OperatedJob::new(Lane::AdminPool, front, id, move || {
+        self.dispatch(OperatedJob::new(Lane::AdminPool, front, id, move |_| {
             let target_lost = slot.with_host(
                 version,
                 || build_controllers(&builtins, package.as_deref(), &store, &egress),
@@ -613,7 +613,7 @@ impl EpochLoop {
             .map(crate::process::topology::start::Engine::inboxes)
             .unwrap_or_default();
         let launch_states = self.launch.policy_states.clone();
-        self.dispatch(OperatedJob::new(Lane::AdminPool, front, id, move || {
+        self.dispatch(OperatedJob::new(Lane::AdminPool, front, id, move |_| {
             let snapshot_scheduler = || -> Result<Vec<proto::config::PolicyState>> {
                 let Some(scheduler) = schedulers.first() else {
                     return Ok(Vec::new());
@@ -776,11 +776,13 @@ impl EpochLoop {
         let schedulers = engine.inboxes();
         let workers = engine.execution.workers.clone();
         let binding = Arc::clone(&engine.execution.binding);
-        self.dispatch(SilentJob::serial(move || {
-            if let Err(error) = generation::discard(&workers, &binding, generation) {
+        self.dispatch(SilentJob::serial(move |background| {
+            if let Err(error) = generation::discard(background, &workers, &binding, generation) {
                 tracing::warn!(generation, %error, "a discarded generation was not released");
             }
-            if let Err(error) = generation::reclaim_at_boundary(&schedulers, &workers, &binding) {
+            if let Err(error) =
+                generation::reclaim_at_boundary(background, &schedulers, &workers, &binding)
+            {
                 tracing::warn!(generation, %error, "boundary reclamation after discard failed");
             }
         }));
@@ -841,12 +843,12 @@ impl EpochLoop {
         // A switch of the trial's buckets that fails ends the trial in a rollback.
         let control = self.jobs.control();
         let failed: generation::Failed = Box::new(move |reason| {
-            let _ = control.post(move |proc| proc.switching_failed(generation, reason));
+            let _ = control.post(move |proc, _| proc.switching_failed(generation, reason));
         });
         let shaped = shaped.map(Box::new);
         self.dispatch(FnJob::new(
             Lane::Serial,
-            move || {
+            move |_| {
                 generation::switch(
                     &schedulers,
                     route.as_ref(),
@@ -858,7 +860,7 @@ impl EpochLoop {
                     (kept_numerics, numerics),
                 )
             },
-            move |result, proc: &mut EpochLoop| {
+            move |result, proc: &mut EpochLoop, _| {
                 proc.switched(generation, (shaped.map(|s| *s), numerics), result);
             },
         ));
@@ -989,13 +991,13 @@ impl EpochLoop {
         if engine.peers.upstream.is_some() {
             return self.dispatch(FnJob::new(
                 Lane::Serial,
-                move || {
+                move |background| {
                     binding
-                        .commit_regions(generation)
-                        .and_then(|()| binding.commit_models(generation))
+                        .commit_regions(background, generation)
+                        .and_then(|()| binding.commit_models(background, generation))
                         .map_err(anyhow::Error::from)
                 },
-                move |result, proc: &mut EpochLoop| proc.committed(generation, result),
+                move |result, proc: &mut EpochLoop, _| proc.committed(generation, result),
             ));
         }
         let schedulers = engine.inboxes();
@@ -1016,7 +1018,7 @@ impl EpochLoop {
         let renumbered = (kept_numerics != numerics).then_some(numerics);
         self.dispatch(FnJob::new(
             Lane::Serial,
-            move || {
+            move |background| {
                 // The trial's buckets after its hottest group switch before the commit; a switch
                 // that failed ends the trial in a rollback instead.
                 if let Some(Err(error)) = switching.map(generation::Switching::finish) {
@@ -1024,13 +1026,13 @@ impl EpochLoop {
                         "generation {generation}'s buckets did not switch before its commit: {error:#}"
                     );
                     let rolled = generation::rollback(
+                        background,
                         &schedulers,
                         route.as_deref(),
                         (&workers, &binding),
                         &served,
-                        ((generation, kept), kept_numerics),
-                        limits.as_ref(),
-                        true,
+                        (generation, true),
+                        (kept, kept_numerics, limits.as_ref()),
                     );
                     return CommitOutcome::RolledBack {
                         update: updating,
@@ -1039,6 +1041,7 @@ impl EpochLoop {
                     };
                 }
                 let committed = generation::commit(
+                    background,
                     &schedulers,
                     route.as_deref(),
                     (&workers, &binding),
@@ -1050,7 +1053,7 @@ impl EpochLoop {
                     result: committed,
                 }
             },
-            move |outcome, proc: &mut EpochLoop| match outcome {
+            move |outcome, proc: &mut EpochLoop, _| match outcome {
                 CommitOutcome::Committed { generation, result } => {
                     proc.committed(generation, result)
                 }
@@ -1139,7 +1142,7 @@ impl EpochLoop {
         }
         // The shadow sandbox's baseline is the generation that serves.
         if let Some(sanitizer) = &self.sanitizer.handle {
-            sanitizer.commit(generation, self.generations.options.clone());
+            sanitizer.commit(generation);
         }
         self.state_ledger(format!("the commit of generation {generation}"));
         // Report `Committed` tagged with the committed update before taking any waiting prepare.
@@ -1203,15 +1206,15 @@ impl EpochLoop {
         }
         self.dispatch(FnJob::new(
             Lane::Serial,
-            move || {
+            move |background| {
                 let rolled = generation::rollback(
+                    background,
                     &schedulers,
                     route.as_deref(),
                     (&workers, &binding),
                     &served,
-                    ((generation, kept), kept_numerics),
-                    limits.as_ref(),
-                    untrusted,
+                    (generation, untrusted),
+                    (kept, kept_numerics, limits.as_ref()),
                 );
                 if let Some(Err(error)) = switching.map(generation::Switching::finish) {
                     tracing::info!(
@@ -1222,7 +1225,7 @@ impl EpochLoop {
                 }
                 rolled
             },
-            move |result, proc: &mut EpochLoop| proc.rolled_back(updating, reason, result),
+            move |result, proc: &mut EpochLoop, _| proc.rolled_back(updating, reason, result),
         ));
     }
 
@@ -1495,7 +1498,7 @@ mod program_occupancy_tests {
         let egress: Arc<dyn registry::Egress> =
             Arc::clone(&main.links.egress_relay) as Arc<dyn registry::Egress>;
         let instances = reports::Instances::prepare(
-            (&[], &main.services.router, 1),
+            (&[], 1),
             (&target.0, target.1.as_ref()),
             (&module, None),
             (&main.telemetry.store, &egress, None),
@@ -1517,7 +1520,7 @@ mod program_occupancy_tests {
         // Hold `Lane::Serial` behind a deterministic gate so `install_program` remains queued.
         let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
         let (release_tx, release_rx) = crossbeam_channel::bounded(1);
-        main.dispatch(SilentJob::serial(move || {
+        main.dispatch(SilentJob::serial(move |_| {
             let _ = entered_tx.send(());
             let _ = release_rx.recv();
         }));
@@ -1586,7 +1589,7 @@ mod program_occupancy_tests {
             let finish = done
                 .recv_timeout(LONG)
                 .expect("program_installed completion");
-            finish.apply(&mut main);
+            platform::background::run(platform::Admission::Immediate, |bg| finish.apply(&mut main, bg));
         }
 
         let first = operation(&mut daemon_requests);
@@ -1606,7 +1609,7 @@ mod program_occupancy_tests {
             let finish = done
                 .recv_timeout(LONG)
                 .expect("failed apply_program completion");
-            finish.apply(&mut main);
+            platform::background::run(platform::Admission::Immediate, |bg| finish.apply(&mut main, bg));
         }
         let missing = operation(&mut daemon_requests);
         assert_eq!(missing.id, 43);

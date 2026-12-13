@@ -90,9 +90,10 @@ impl From<hlse::Error> for Fault {
 pub(super) type Answered = Vec<(usize, Vec<(usize, NonZeroU32)>)>;
 
 /// The fields of a request record a schedule reads (`hlse::base::RequestField`, in its
-/// order): priority, arrival, last output, generated tokens, pending tokens, the positions
-/// whose results landed and those its steps on the device may commit, whether its admission
-/// is under way, and its typed cache isolation key (never sourced from client `extras`).
+/// order): priority, arrival, last output, generated tokens, pending tokens, prompt length,
+/// admission timestamp, the positions whose results landed and those its steps on the device may
+/// commit, whether its admission is under way, and its typed cache isolation key (never sourced
+/// from client `extras`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Fields {
     priority: i32,
@@ -100,6 +101,8 @@ pub(super) struct Fields {
     emitted_at: u64,
     generated: u32,
     pending: u32,
+    prompt: u32,
+    admitted_at: u64,
     computed: u32,
     in_flight: u32,
     admitting: bool,
@@ -176,20 +179,26 @@ impl SchedulerHost for Records {
         let Some(fields) = inputs.fields.get(&request) else {
             return 0;
         };
+        let Some(field) = hlse::base::RequestField::from_wire(field) else {
+            return 0;
+        };
         match field {
             // A priority crosses as the bits of its 64-bit extension.
-            0 => i64::from(fields.priority) as u64,
-            1 => fields.arrived_at,
-            2 => fields.emitted_at,
-            3 => u64::from(fields.generated),
-            4 => u64::from(fields.pending),
-            7 => u64::from(fields.computed),
-            8 => u64::from(fields.in_flight),
-            9 => u64::from(fields.admitting),
-            _ => 0,
+            hlse::base::RequestField::Priority => i64::from(fields.priority) as u64,
+            hlse::base::RequestField::ArrivedAt => fields.arrived_at,
+            hlse::base::RequestField::EmittedAt => fields.emitted_at,
+            hlse::base::RequestField::Generated => u64::from(fields.generated),
+            hlse::base::RequestField::Pending => u64::from(fields.pending),
+            hlse::base::RequestField::Prompt => u64::from(fields.prompt),
+            hlse::base::RequestField::AdmittedAt => fields.admitted_at,
+            hlse::base::RequestField::Computed => u64::from(fields.computed),
+            hlse::base::RequestField::InFlight => u64::from(fields.in_flight),
+            hlse::base::RequestField::Admitting => u64::from(fields.admitting),
         }
     }
 
+    // Required by `hlse::objects::Scheduler` ABI; per-request model output vectors (such as
+    // speculative survival probabilities) are not yet populated by the scheduler host.
     fn request_output(&self, _request: u64, _name: &str) -> Vec<f32> {
         Vec::new()
     }
@@ -986,15 +995,21 @@ impl Scheduler {
             (None, Some(record)) => count(record.prompt.len() + record.generated.len()),
             (None, None) => prompt,
         };
+        let admitted_at =
+            registry::clock::at(entry.timing.admitted.unwrap_or(entry.timing.arrival));
+        let admitting =
+            view.is_none() && (entry.owner.is_some() || self.is_awaiting_tier_or_list(id));
         Fields {
             priority: entry.input.priority,
             arrived_at: registry::clock::at(entry.timing.arrival),
             emitted_at: registry::clock::at(entry.timing.emitted),
             generated,
             pending,
+            prompt,
+            admitted_at,
             computed,
             in_flight,
-            admitting: false,
+            admitting,
             isolation_key: entry.input.cache.isolation_key,
         }
     }
@@ -1359,80 +1374,44 @@ mod tests {
         assert_eq!(victims, unheld.chain(latest).collect::<Vec<_>>());
     }
 
-    /// Resolves a checkpoint path from `env_var` for ignored checkpoint tests without pinning
-    /// host-specific `/workspace/models/...` locations in source.
-    fn checkpoint_dir_env(env_var: &str) -> std::path::PathBuf {
-        std::path::PathBuf::from(
-            std::env::var_os(env_var)
-                .unwrap_or_else(|| panic!("set {env_var} to the checkpoint directory")),
-        )
-    }
-
-    /// A generation that states a drafter released as a checkpoint of its own where the serving
-    /// epoch stated none, and drafts with it, is asked of the model of the generation's
-    /// checkpoint once the scheduler takes the generation's graphs: a decoding Ergo request's next
-    /// step is then a verification of its token and the drafter's eight drafts, as the ranks'
-    /// model computes it. The serving epoch's checkpoint holds no drafter, over which the model
-    /// does not draft, and the scheduler would ask it for a decode of one token.
     #[test]
-    #[ignore = "[hw:checkpoint] reads HLSE_ERGO_CHECKPOINT and HLSE_ERGO_DRAFTER_CHECKPOINT and builds \
-                the package tests/deployments/ergo for wasm32"]
-    fn a_generation_of_another_drafter_is_asked_of_its_checkpoints_model() {
-        const DRAFTS: u32 = 8;
+    fn request_field_serves_prompt_admitted_at_and_admitting() {
+        let mut inputs = Inputs::default();
+        inputs.fields.insert(
+            7,
+            Fields {
+                priority: -3,
+                arrived_at: 100,
+                emitted_at: 200,
+                generated: 5,
+                pending: 2,
+                prompt: 128,
+                admitted_at: 150,
+                computed: 130,
+                in_flight: 1,
+                admitting: true,
+                isolation_key: None,
+            },
+        );
+        let records = Records::default();
+        *service::lock(&records.0) = inputs;
 
-        let ergo = checkpoint_dir_env("HLSE_ERGO_CHECKPOINT");
-        let drafter_path = checkpoint_dir_env("HLSE_ERGO_DRAFTER_CHECKPOINT");
-        let builtins = registry::tree_builtins().expect("the built-in packages build");
-        let deployment = proto::config::Package {
-            directory: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../tests/deployments/ergo")
-                .to_string_lossy()
-                .into_owned(),
-            digest: String::new(),
-            kernels: proto::config::Kernels::new(),
-        };
-        let module = crate::package::module(&deployment).expect("the Ergo package builds");
-        let mut schedule = Schedule::new(
-            builtins.clone(),
-            Some(module),
-            proto::config::DEFAULT_SCHEDULE_FUEL.get(),
-        )
-        .expect("the Ergo schedule instantiates");
-
-        // The serving epoch: Ergo alone, no drafts.
-        let open = |drafter: Option<&std::path::Path>| {
-            let checkpoint = crate::package::open_checkpoint(&ergo, None, drafter)
-                .expect("the checkpoint opens");
-            Arc::new(checkpoint)
-        };
-        schedule
-            .ask_model(open(None), 0)
-            .expect("the serving epoch's model opens");
-
-        // A request that has computed its prompt and the token it sampled last.
-        let decoding = || Waiting {
-            prompt: 16,
-            generated: 1,
-            computed: 16,
-            in_flight: 0,
-            uncomputed: 1,
-            media: None,
-        };
-        let next = |schedule: &mut Schedule| {
-            schedule
-                .next(decoding(), &std::collections::BTreeMap::new())
-                .expect("the scheduler asks a model")
-                .expect("the model answers")
-                .expect("the request computes a step")
-        };
-        assert_eq!(next(&mut schedule), Forward::new("forward", 1));
-
-        // The generation composes the drafter into the checkpoint and drafts with it.
-        schedule.follow_model(Some(&open(Some(&drafter_path))), DRAFTS);
+        use hlse::base::RequestField;
         assert_eq!(
-            next(&mut schedule),
-            Forward::new("verify", DRAFTS + 1),
-            "a decoding request verifies its token and the drafter's drafts"
+            hlse::objects::Scheduler::request_field(&records, 7, RequestField::Prompt.code()),
+            128
+        );
+        assert_eq!(
+            hlse::objects::Scheduler::request_field(&records, 7, RequestField::AdmittedAt.code()),
+            150
+        );
+        assert_eq!(
+            hlse::objects::Scheduler::request_field(&records, 7, RequestField::Admitting.code()),
+            1
+        );
+        assert_eq!(
+            hlse::objects::Scheduler::request_field(&records, 7, RequestField::Priority.code()),
+            (-3i64) as u64
         );
     }
 

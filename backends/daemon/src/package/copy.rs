@@ -180,9 +180,9 @@ pub(crate) fn fill(copy: &mut proto::process::CopySource) -> anyhow::Result<()> 
     Ok(())
 }
 
-/// Maximum cumulative replicated `.wasm` payload attached to a single `CopySource` frame, leaving
-/// generous headroom below `proto::MESSAGE_BYTES` (64 MiB) for source trees and kernel sources.
-const MAX_REPLICATED_MODULES_BYTES: usize = 32 << 20;
+/// Maximum cumulative replicated `.wasm` payload attached to a single `CopySource` frame,
+/// half of `proto::MESSAGE_BYTES` to leave room for source trees and kernel sources.
+const MAX_REPLICATED_MODULES_BYTES: usize = proto::MESSAGE_BYTES / 2;
 
 /// Populates `modules` from verified sealed artifacts stored under `packages_cache`. Missing or
 /// oversized artifacts are left empty so the receiving node can fall back to compiling from source.

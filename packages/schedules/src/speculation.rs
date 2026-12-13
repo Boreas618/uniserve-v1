@@ -44,13 +44,15 @@
 //! It rejects no request: a waiting request waits until a step admits it.
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroU32;
 
 use hlse::decision::{Candidates, Pick};
 use hlse::register;
 use hlse::request::{Request, RequestId};
 use hlse::schedule::{self, Batch, Block, Budget, Group, Packing, Schedule, Shortage, Victim};
+
+use crate::survival;
 
 /// A step the schedule granted a request and holds to be on the device.
 #[derive(Clone, Copy, Debug)]
@@ -162,14 +164,8 @@ impl Speculation {
     /// The survival probability of each draft worth verifying of `request`, at most
     /// `available`, in draft order: each below the one before it.
     fn drafts(&self, request: &Request, available: u32) -> Vec<f64> {
-        let survival = request.output("survival");
-        if !survival.is_empty() {
-            return survival
-                .iter()
-                .take(available as usize)
-                .map(|&probability| f64::from(probability))
-                .take_while(|&probability| probability >= self.keep)
-                .collect();
+        if let Some(kept) = survival::prefix(request, self.keep, available) {
+            return kept;
         }
 
         let rate = self
@@ -277,8 +273,8 @@ impl Schedule for Speculation {
         // Every running request takes in the steps that landed since it was last seen; the
         // measurements of the requests no longer running are dropped. A request whose steps are
         // still on the device states its next step all the same and may be granted it.
-        self.measured
-            .retain(|id, _| running.iter().any(|request| request.id() == *id));
+        let active: HashSet<RequestId> = running.iter().map(Request::id).collect();
+        self.measured.retain(|id, _| active.contains(id));
         for request in running.iter() {
             self.measured
                 .entry(request.id())

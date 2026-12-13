@@ -173,7 +173,6 @@ pub(crate) enum MainProcessRequest {
         /// the group runs the batch alone.
         pass: bool,
         /// Whether this batch participates in the cross-host two-phase prepare/release barrier.
-        #[serde(default)]
         coordinated: bool,
         /// The batch.
         batch: Box<ScheduleOutput>,
@@ -461,7 +460,6 @@ pub(crate) enum DataOperation {
         groups: Vec<GroupId>,
         region: u8,
         from: u32,
-        #[serde(default)]
         bounded_mapped: Option<u32>,
     },
     /// Creates again the segments of device region `region` the ranks of `groups` gave back that
@@ -933,19 +931,15 @@ pub(crate) struct MainProcessResponseError {
     /// Whether the failure is a typed Storage Server / GPU quota refusal
     /// (`storage::protocol::ErrorKind::Quota`), preserved across the peer wire without message
     /// parsing.
-    #[serde(default)]
     pub quota: bool,
     /// Originating rank on the peer host, when attributed to a specific rank.
-    #[serde(default)]
     pub rank: Option<u32>,
     /// Whether this failure is a secondary Phase-1 prepare-barrier abort before execution.
-    #[serde(default)]
     pub aborted_before_execute: bool,
     /// Whether the failure is a give-back the rank's dual pool refused because the peer
     /// subregion still maps the handles asked back (`Error::PeerBorrowed`): nothing was
     /// unmapped, and the segments are in use now. Preserved across the peer wire so the head
     /// tells it apart from a failed give-back without message parsing.
-    #[serde(default)]
     pub peer_borrowed: bool,
     /// Optional worker phase that failed.
     pub phase: Option<String>,
@@ -1252,25 +1246,6 @@ impl MainProcessResponse {
         Self::Error {
             error: MainProcessResponseError {
                 message: fault.to_string(),
-                code: Some(ErrorCode::FatalWorkerFailure),
-                fatal: true,
-                quota: false,
-                rank: None,
-                aborted_before_execute: false,
-                peer_borrowed: false,
-                phase: None,
-                route: None,
-            },
-            requests: Vec::new(),
-            ended,
-        }
-    }
-
-    /// Constructs a fatal cancellation response when workers closed before completing the job.
-    pub(crate) fn cancelled(message: String, ended: u64) -> Self {
-        Self::Error {
-            error: MainProcessResponseError {
-                message,
                 code: Some(ErrorCode::FatalWorkerFailure),
                 fatal: true,
                 quota: false,

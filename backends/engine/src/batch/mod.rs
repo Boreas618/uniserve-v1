@@ -136,8 +136,9 @@ impl Generations {
 /// One phase of one step on one worker group, as the scheduler assembled it.
 ///
 /// `shape` is the scheduler's statement of the batch's size, the rows and tokens it wrote, and
-/// the worker serves the batch from the smallest captured bucket that holds it; a shape no
-/// bucket holds is an error, never an eager fallback.
+/// the worker selects the smallest declared bucket that holds it: a shape exceeding every
+/// declared bucket is an error, while an uncaptured cold bucket runs eagerly while its graph
+/// captures asynchronously.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ScheduleOutput {
     /// The batch's number, which its output and a stall report name it by.

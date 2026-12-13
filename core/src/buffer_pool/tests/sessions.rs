@@ -3419,6 +3419,27 @@ fn active_writer_peer_caps_shared_resize_and_drained_lender_uncaps_immediately()
         pool.next_completion(),
         Some((q2, RequestId(7), Completion::Done))
     );
+    // Epoch 1 must NOT be able to `Request::Take` Epoch 2's lent block at `5 * PAGE` either
+    // (`usable_block` / `private_usable` enforce `block_within_client_mapped`), so rollback
+    // continuations copy unmapped tail blocks via `Request::Import` instead of faulting past
+    // `held extent`.
+    pool.take(
+        q1,
+        RequestId(8),
+        Request::Take {
+            owner: OwnerId(3),
+            session: 2,
+            lent: OwnerId(2),
+            class: KV,
+            at: 0,
+            count: 1,
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q1, RequestId(8), Completion::Taken { blocks: Vec::new() })),
+        "session must not zero-copy Take a lent block past its mapped virtual range"
+    );
     assert_eq!(
         pool.active_peer_cap(1, units_reg),
         Some(8),
@@ -8390,4 +8411,189 @@ fn dual_arena_unstarted_publish_deallocate_does_not_spin_after_rollback_lease() 
     }
     pool.check()
         .expect("pool remains consistent after rollback publish");
+}
+
+/// Opening a device region unsegmented with non-zero initial units (`segments` empty) records
+/// those initial units as the session's mapped extent (`topology.mapped`): when a newer epoch
+/// later grants tail segments past them, the earlier session keeps its initial mapped extent so
+/// `active_peer_cap` reports that extent (not 0), `List` and `Pin` keep serving blocks within
+/// the initial extent, and `List` and `Pin` both exclude blocks placed in the newer epoch's tail
+/// segments.
+#[test]
+fn unsegmented_open_retains_initial_mapped_extent_when_successor_grants_tail_segments() {
+    let mut pool = BufferPool::new((1_000, 1_000));
+    let mut layout1 = paged_layout(vec![stated(0, "process a", 1, vec![vec![0], vec![3]])]);
+    layout1.regions[0].units = 4;
+    layout1.regions[0].limit = 8;
+    layout1.regions[1].units = 4;
+    layout1.regions[1].limit = 5;
+    pool.admit(1, &layout1).unwrap();
+    let units_reg = pool.region_number("units").unwrap();
+
+    // Epoch 1 closes admission (drains) so Epoch 2 may grow past Epoch 1's 4 initial units.
+    let (q1, q2) = ((1, 0), (2, 0));
+    pool.take(q1, RequestId(1), Request::Admission { open: false });
+    assert_eq!(
+        pool.next_completion(),
+        Some((q1, RequestId(1), Completion::Done))
+    );
+
+    let mut layout2 = layout1.clone();
+    layout2.epoch = 2;
+    layout2.regions[0].units = 8;
+    pool.admit(2, &layout2).unwrap();
+    let seg2_1 = Segment {
+        epoch: 2,
+        ordinal: 1,
+    };
+    pool.grant_segments(units_reg, 4, &[(seg2_1, 4)], Some(2))
+        .unwrap();
+    while pool.next_asked().is_some() {}
+
+    // Epoch 2 grows to 8 units, places one block inside Epoch 1's [0..4) extent (offset 2*PAGE)
+    // and one block past it in Epoch 2's tail segment (offset 5*PAGE), then commits both.
+    pool.take(
+        q2,
+        RequestId(1),
+        Request::Lease {
+            arena: u32::from(units_reg),
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q2, RequestId(1), Completion::Done))
+    );
+    while pool.next_asked().is_some() {}
+    pool.take(
+        q2,
+        RequestId(2),
+        Request::SetTarget {
+            arena: u32::from(units_reg),
+            bytes: 8 * PAGE,
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q2, RequestId(2), Completion::Resized { bytes: 8 * PAGE }))
+    );
+    pool.take(
+        q2,
+        RequestId(3),
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    assert!(matches!(
+        pool.next_completion(),
+        Some((q, RequestId(3), Completion::Attached { .. })) if q == q2
+    ));
+    pool.take(
+        q2,
+        RequestId(4),
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(KV, 2)])],
+        },
+    );
+    let Some(Output::Allocate(alloc_q)) = pool.next_asked() else {
+        panic!("Grow asks Allocate");
+    };
+    crate::machine::Machine::take(
+        &mut pool,
+        alloc_q.answer(vec![Some(2 * PAGE), Some(5 * PAGE)]),
+    );
+    let _ = pool.next_completion();
+    pool.take(
+        q2,
+        RequestId(5),
+        Request::Commit {
+            owner: OwnerId(1),
+            class: KV,
+            at: 0,
+            key: key(10),
+            tokens: 16,
+            after: Vec::new(),
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q2, RequestId(5), Completion::Committed))
+    );
+    pool.take(
+        q2,
+        RequestId(6),
+        Request::Commit {
+            owner: OwnerId(1),
+            class: KV,
+            at: 1,
+            key: key(11),
+            tokens: 16,
+            after: Vec::new(),
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q2, RequestId(6), Completion::Committed))
+    );
+
+    // Epoch 1 resumes admission: its active peer cap for Epoch 2 must be its initial 4 units
+    // (not 0), `List` must include only the in-range block `key(10)` (excluding `key(11)` at
+    // 5*PAGE), and `Pin` must pin `key(10)` while stopping before `key(11)`.
+    pool.take(q1, RequestId(2), Request::Admission { open: true });
+    assert_eq!(
+        pool.next_completion(),
+        Some((q1, RequestId(2), Completion::Done))
+    );
+    assert_eq!(pool.active_peer_cap(2, units_reg), Some(4));
+
+    pool.take(q1, RequestId(3), Request::List);
+    let listed = match pool.next_completion() {
+        Some((q, RequestId(3), Completion::Listing { keys })) if q == q1 => keys,
+        other => panic!("expected Listing for epoch 1, got {other:?}"),
+    };
+    assert!(
+        listed.iter().any(|(k, ..)| *k == key(10)),
+        "in-range block at 2*PAGE must appear in epoch 1's List: {listed:?}"
+    );
+    assert!(
+        !listed.iter().any(|(k, ..)| *k == key(11)),
+        "tail block at 5*PAGE past epoch 1's 4 mapped units must not appear in List: {listed:?}"
+    );
+
+    pool.take(
+        q1,
+        RequestId(4),
+        Request::Attach {
+            owner: OwnerId(2),
+            group: GroupId(0),
+        },
+    );
+    assert!(matches!(
+        pool.next_completion(),
+        Some((q, RequestId(4), Completion::Attached { .. })) if q == q1
+    ));
+    pool.take(
+        q1,
+        RequestId(5),
+        Request::Pin {
+            owner: OwnerId(2),
+            class: KV,
+            at: 0,
+            keys: vec![key(10), key(11)],
+        },
+    );
+    match pool.next_completion() {
+        Some((q, RequestId(5), Completion::Pinned { blocks, host: 0 })) if q == q1 => {
+            assert_eq!(
+                blocks.len(),
+                1,
+                "epoch 1 must pin key(10) within [0..4) and stop before key(11) at 5*PAGE: {blocks:?}"
+            );
+            assert_eq!(blocks[0][0].offset, 2 * PAGE);
+        }
+        other => panic!("expected 1 pinned block for epoch 1, got {other:?}"),
+    }
+    pool.check().unwrap();
 }

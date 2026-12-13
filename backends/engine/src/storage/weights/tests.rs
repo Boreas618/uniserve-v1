@@ -139,31 +139,33 @@ fn pack_entries_forget_retained_records_without_freeing_and_free_empty_ephemeral
 
 #[test]
 fn rebind_watchers_trigger_live_borrowers_and_skip_dropped_watchers() {
-    use crate::process::control::host::CancelSignal;
+    platform::background::run(platform::Admission::Immediate, |background| {
+        use crate::process::control::host::CancelSignal;
 
-    let live_a = Arc::new(CancelSignal::default());
-    let live_b = Arc::new(CancelSignal::default());
-    let dropped = Arc::new(CancelSignal::default());
-    let weak_dropped = Arc::downgrade(&dropped);
-    drop(dropped);
+        let live_a = Arc::new(CancelSignal::default());
+        let live_b = Arc::new(CancelSignal::default());
+        let dropped = Arc::new(CancelSignal::default());
+        let weak_dropped = Arc::downgrade(&dropped);
+        drop(dropped);
 
-    let watchers = vec![
-        (Arc::downgrade(&live_a), None),
-        (weak_dropped, None),
-        (Arc::downgrade(&live_b), None),
-    ];
+        let watchers = vec![
+            (Arc::downgrade(&live_a), None),
+            (weak_dropped, None),
+            (Arc::downgrade(&live_b), None),
+        ];
 
-    assert!(!live_a.is_cancelled());
-    assert!(!live_b.is_cancelled());
-    notify_rebind_watchers(watchers, DeviceId(0));
-    assert!(
-        live_a.is_cancelled(),
-        "live colocated borrower A must be cancelled before Storage::rebind"
-    );
-    assert!(
-        live_b.is_cancelled(),
-        "live colocated borrower B must be cancelled before Storage::rebind"
-    );
+        assert!(!live_a.is_cancelled());
+        assert!(!live_b.is_cancelled());
+        notify_rebind_watchers(background, watchers, DeviceId(0));
+        assert!(
+            live_a.is_cancelled(),
+            "live colocated borrower A must be cancelled before Storage::rebind"
+        );
+        assert!(
+            live_b.is_cancelled(),
+            "live colocated borrower B must be cancelled before Storage::rebind"
+        );
+    });
 }
 
 /// A remap of shared weights waits for a borrower launch admitted before it to finish
@@ -188,11 +190,16 @@ fn a_rebind_waits_for_admitted_borrower_launches_and_holds_new_ones_off_until_re
 
     let (remapped_tx, remapped_rx) = crossbeam_channel::bounded(1);
     let watcher = Arc::downgrade(&registered);
-    let remapper = std::thread::spawn(move || {
-        let permits = notify_rebind_watchers(vec![(watcher, None)], DeviceId(0));
-        remapped_tx.send(()).unwrap();
-        permits
-    });
+    let remapper = platform::background::spawn(
+        std::thread::Builder::new(),
+        platform::Admission::Immediate,
+        move |background| {
+            let permits = notify_rebind_watchers(background, vec![(watcher, None)], DeviceId(0));
+            remapped_tx.send(()).unwrap();
+            permits
+        },
+    )
+    .expect("the operating system starts a thread");
     assert!(
         remapped_rx.recv_timeout(SHORT).is_err(),
         "the remap must wait for the admitted launch to finish submitting"
@@ -259,12 +266,17 @@ fn a_remap_and_a_multi_rank_step_never_deadlock_on_the_driver_gate() {
         "a step is not admitted while a remap is in progress"
     );
     let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
-    let rebinding = std::thread::spawn(move || {
-        let op = enter_driver_op("test_rebind");
-        entered_tx.send(()).unwrap();
-        drop(op);
-        drop(remapping);
-    });
+    let rebinding = platform::background::spawn(
+        std::thread::Builder::new(),
+        platform::Admission::Immediate,
+        move |background| {
+            let op = enter_driver_op(background, "test_rebind");
+            entered_tx.send(()).unwrap();
+            drop(op);
+            drop(remapping);
+        },
+    )
+    .expect("the operating system starts a thread");
     entered_rx
         .recv_timeout(LONG)
         .expect("the remap's driver op must not wait on a step that holds no driver gate");
@@ -279,11 +291,16 @@ fn a_remap_and_a_multi_rank_step_never_deadlock_on_the_driver_gate() {
     let step = Arc::new(StepHold::acquire(Some(&gate), GroupMode::GraphSubmit));
     let watcher = Arc::downgrade(&cancel);
     let (remapped_tx, remapped_rx) = crossbeam_channel::bounded(1);
-    let remapper = std::thread::spawn(move || {
-        let permits = notify_rebind_watchers(vec![(watcher, None)], DeviceId(0));
-        remapped_tx.send(()).unwrap();
-        drop(permits);
-    });
+    let remapper = platform::background::spawn(
+        std::thread::Builder::new(),
+        platform::Admission::Immediate,
+        move |background| {
+            let permits = notify_rebind_watchers(background, vec![(watcher, None)], DeviceId(0));
+            remapped_tx.send(()).unwrap();
+            drop(permits);
+        },
+    )
+    .expect("the operating system starts a thread");
     assert!(
         remapped_rx.recv_timeout(SHORT).is_err(),
         "the remap waits for the admitted step"

@@ -9,8 +9,10 @@
 //!
 //! The ordering rules:
 //!
-//! - the smallest captured bucket that holds a forward serves it, never a larger one, and a
-//!   forward no bucket holds is an error, never an eager fallback;
+//! - the smallest declared bucket that holds a forward serves it, never a larger one; a forward
+//!   whose shape exceeds every declared bucket is an error, while a declared bucket whose graph
+//!   is not yet captured runs eagerly on the serving stream while its graph captures in the
+//!   background;
 //! - captures run largest first, so the smaller captures reuse the allocator blocks of the
 //!   larger ones.
 //!

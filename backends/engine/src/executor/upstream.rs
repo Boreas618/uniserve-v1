@@ -26,10 +26,17 @@ use crate::worker::{Error, Result};
 /// [`MainProcessResponseError`] (preserving `fatal` across the wire). It runs on the peer's
 /// operations thread, one operation at a time, except an operation that waits for the Storage
 /// Server's answer to an exact demand ([`DataOperation::runs_apart`]), which runs on a thread of
-/// its own so the operations behind it are not held for that answer. [`Upstream`] frames the
-/// reply directly into [`MainProcessResponse::Operated`] or [`MainProcessResponse::Error`].
+/// its own (with its own [`platform::Background`] capability) so the operations behind it are not
+/// held for that answer. [`Upstream`] frames the reply directly into
+/// [`MainProcessResponse::Operated`] or [`MainProcessResponse::Error`].
+///
+/// The operations thread holds a capability of background work and lends it to each operation:
+/// an operation maps, releases and waits for devices between the peer's steps.
 pub(crate) type Operate = Arc<
-    dyn Fn(DataOperation) -> std::result::Result<OperatedReply, MainProcessResponseError>
+    dyn Fn(
+            &platform::Background,
+            DataOperation,
+        ) -> std::result::Result<OperatedReply, MainProcessResponseError>
         + Send
         + Sync,
 >;
@@ -349,7 +356,7 @@ impl Upstream {
             channel,
             route,
             liveness,
-            Arc::new(|_| {
+            Arc::new(|_, _| {
                 Err(MainProcessResponseError::non_fatal(
                     "this peer runs no operation",
                 ))
@@ -439,9 +446,11 @@ impl Upstream {
             let wake = wake.clone();
             let slot_ctx = slot_ctx.clone();
 
-            std::thread::Builder::new()
-                .name("peer-operations".into())
-                .spawn(move || {
+            let admission = slot_ctx.admission();
+            platform::background::spawn(
+                std::thread::Builder::new().name("peer-operations".into()),
+                admission,
+                move |background| {
                     let _ctx = slot_ctx.enter();
                     let respond = |id, result| {
                         let response = match result {
@@ -462,21 +471,22 @@ impl Upstream {
                                 let operate = &operate;
                                 let respond = &respond;
                                 let slot_ctx = slot_ctx.clone();
-                                apart.spawn(move || {
+                                background.spawn_in(apart, move |apart_background| {
                                     let _ctx = slot_ctx.enter();
-                                    respond(id, operate(operation));
+                                    respond(id, operate(apart_background, operation));
                                 });
                                 continue;
                             }
-                            if !respond(id, operate(operation)) {
+                            if !respond(id, operate(background, operation)) {
                                 return;
                             }
                         }
                     });
-                })
-                .map_err(|error| {
-                    Error::transport_source("starting the peer's operations thread", error)
-                })?
+                },
+            )
+            .map_err(|error| {
+                Error::transport_source("starting the peer's operations thread", error)
+            })?
         };
         spawned.threads.push(operator);
 
@@ -653,20 +663,7 @@ fn respond(
                 // group's is read once the job completed.
                 let status = submission.wait();
                 let ended = group.map_or(Ok(0), |group| route.completed(group));
-                let response = match (status, ended) {
-                    (Status::Success((output, requests)), Ok(ended)) => {
-                        MainProcessResponse::result(output, &requests, ended)
-                    }
-                    (Status::Success(_), Err(error)) => MainProcessResponse::from_error(&error, 0),
-                    (Status::Failed(error), ended) => {
-                        let ended = ended.unwrap_or(0);
-                        MainProcessResponse::from_fault(error.as_ref(), ended)
-                    }
-                    (Status::Cancelled, ended) => MainProcessResponse::cancelled(
-                        "the job was cancelled".into(),
-                        ended.unwrap_or(0),
-                    ),
-                };
+                let response = status_to_response(status, ended);
                 if responses.send(FromPeer { id, response }).is_err() {
                     return;
                 }
@@ -678,12 +675,20 @@ fn respond(
 
 type InstallOutcome = Status<(BatchOutput, Vec<Request>), Fault>;
 
-/// Converts a settled non-watermarked submission status into its peer wire response.
-fn status_to_response(status: InstallOutcome) -> MainProcessResponse {
-    match status {
-        Status::Success((output, requests)) => MainProcessResponse::result(output, &requests, 0),
-        Status::Failed(error) => MainProcessResponse::from_fault(error.as_ref(), 0),
-        Status::Cancelled => MainProcessResponse::Cancelled { ended: 0 },
+/// Converts a settled submission status and optional group watermark read into its peer wire
+/// response.
+fn status_to_response(status: InstallOutcome, ended: Result<u64>) -> MainProcessResponse {
+    match (status, ended) {
+        (Status::Success((output, requests)), Ok(ended)) => {
+            MainProcessResponse::result(output, &requests, ended)
+        }
+        (Status::Success(_), Err(error)) => MainProcessResponse::from_error(&error, 0),
+        (Status::Failed(error), ended) => {
+            MainProcessResponse::from_fault(error.as_ref(), ended.unwrap_or(0))
+        }
+        (Status::Cancelled, ended) => MainProcessResponse::Cancelled {
+            ended: ended.unwrap_or(0),
+        },
     }
 }
 
@@ -730,7 +735,7 @@ fn respond_event_driven(
     wake: service::Wake,
 ) {
     submission.on_complete(move |status| {
-        let response = status_to_response(status);
+        let response = status_to_response(status, Ok(0));
         if responses.send(FromPeer { id, response }).is_ok() {
             wake.wake();
         }
@@ -955,7 +960,7 @@ fn upstream_link(
                 MainProcessRequest::Rollback { generation } => (None, route.rollback(generation)),
                 MainProcessRequest::StageColdInstall { group } => {
                     let response =
-                        match route.set_staged_cold_install_indexed(group, true, |worker_index| {
+                        match route.enable_staged_cold_install_indexed(group, |worker_index| {
                             let responses = responses.clone();
                             let wake = wake.clone();
                             let peer_cold = Arc::clone(&peer_cold);
@@ -1073,7 +1078,7 @@ fn upstream_link(
                                 let final_status = lock(&outcome).take().unwrap_or_else(|| {
                                     Status::Success((BatchOutput::default(), Vec::new()))
                                 });
-                                let reply = status_to_response(final_status);
+                                let reply = status_to_response(final_status, Ok(0));
                                 let mut order = lock(&peer_cold);
                                 let deferred = order
                                     .discarding
@@ -1727,12 +1732,13 @@ mod tests {
                 req,
                 MainProcessRequest::StageColdInstall { group } if group == GROUP
             ));
-            respond(
-                &mut channel,
+            // `Route::new` fails fast once the first peer refuses, so the main
+            // thread may close this peer's link before the reply finishes writing.
+            let _ = channel.deliver(&FromPeer {
                 id,
-                MainProcessResponse::result(BatchOutput::default(), &[], 0),
-            );
-            let _ = next_request(&mut channel);
+                response: MainProcessResponse::result(BatchOutput::default(), &[], 0),
+            });
+            let _ = channel.recv::<ToPeer>(LONG);
         });
         let watermark = Watermark::new(GROUP, 2, Vec::new());
         let links = vec![
@@ -1807,7 +1813,7 @@ mod tests {
         let (outcomes_tx, outcomes_rx) = crossbeam_channel::unbounded();
         let (remote, peer) = linked(1, 3, liveness, move |channel| {
             let route = Route::new(Vec::new(), Vec::new(), Vec::new()).expect("a route");
-            let operate: Operate = Arc::new(|_| {
+            let operate: Operate = Arc::new(|_, _| {
                 Err(MainProcessResponseError::non_fatal(
                     "this peer runs no operation",
                 ))
@@ -1892,7 +1898,7 @@ mod tests {
         let log = Arc::clone(&operated_log);
         let (remote, peer) = linked(1, 3, liveness, move |channel| {
             let route = Route::new(Vec::new(), Vec::new(), Vec::new()).expect("a route");
-            let operate: Operate = Arc::new(move |operation| {
+            let operate: Operate = Arc::new(move |_, operation| {
                 lock(&log).push(operation.clone());
                 match operation {
                     DataOperation::AwaitModules { generation } => {
@@ -1971,7 +1977,7 @@ mod tests {
 
         let (remote, peer) = linked(1, 3, liveness, move |channel| {
             let route = Route::new(Vec::new(), Vec::new(), Vec::new()).expect("a route");
-            let operate: Operate = Arc::new(move |operation| match operation {
+            let operate: Operate = Arc::new(move |_, operation| match operation {
                 DataOperation::MapStepChunks { .. } => {
                     released.recv_timeout(LONG).expect("the mapping is let go");
                     Ok(OperatedReply::Unit)
@@ -2189,7 +2195,7 @@ mod tests {
         let peer = std::thread::spawn(move || {
             let channel = register(&address, 4, 7, LONG).expect("the peer registers");
             let route = Route::new(Vec::new(), Vec::new(), Vec::new()).expect("a route");
-            let operate: Operate = Arc::new(|op| match op {
+            let operate: Operate = Arc::new(|_, op| match op {
                 DataOperation::ReportReclaimed { .. } => Ok(OperatedReply::Unit),
                 other => Err(MainProcessResponseError::non_fatal(format!(
                     "unexpected op {other:?}"

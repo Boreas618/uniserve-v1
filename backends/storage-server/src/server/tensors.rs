@@ -792,7 +792,7 @@ impl Server {
                 }
                 Ok(Handling::Response(
                     Response::Usage(Usage {
-                        quotas: self.quotas_for(Some(id), &[gpu], deployment.as_deref()),
+                        quotas: self.quotas(&[gpu], deployment.as_deref()),
                         host: self
                             .host_report(id)
                             .map_err(resource)
@@ -806,7 +806,7 @@ impl Server {
                 let deployments: Vec<String> = match deployment {
                     Some(deployment) => vec![deployment],
                     None => self
-                        .quotas_of(&[gpu], None)
+                        .quotas(&[gpu], None)
                         .into_iter()
                         .filter_map(|quota| quota.deployment)
                         .collect(),
@@ -1021,7 +1021,7 @@ impl Server {
                 }
                 // Zero-shortfall single-epoch KV segment growth arriving behind a transient
                 // measurement window, queue, or in-flight Transfer Server release falls through to
-                // `ReclaimQueue` FIFO wait (`#334`); any other non-reclaimable allocation runs
+                // `ReclaimQueue` FIFO wait; any other non-reclaimable allocation runs
                 // immediately and returns the standard quota refusal if it exceeds the limit (while
                 // asking an idle Transfer Server to release its primary context so subsequent grows
                 // see the reclaimed headroom).

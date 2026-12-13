@@ -46,7 +46,7 @@ pub(crate) open spec fn retained_nonempty(tens: Map<TensorId, SpecTensor>, stos:
 
 /// What ending retentions keeps from `pre` to `cur`: tensors only lose retainers or go; a
 /// storage goes only once it is retained and no tensor lies in it; every other storage stays.
-pub(crate) open spec fn drop_progress(pre: DeviceStorageSpec, cur: DeviceStorageSpec) -> bool {
+pub(crate) open spec fn drop_progress(pre: SpecDeviceStorage, cur: SpecDeviceStorage) -> bool {
     &&& forall|s: StorageId| #[trigger] cur.storages.contains_key(s) ==>
         pre.storages.contains_key(s) && cur.storages[s] == pre.storages[s]
     &&& forall|s: StorageId| #[trigger] pre.storages.contains_key(s) && !cur.storages.contains_key(s) ==> (
@@ -57,7 +57,7 @@ pub(crate) open spec fn drop_progress(pre: DeviceStorageSpec, cur: DeviceStorage
         pre.tensors.contains_key(x) && cur.tensors[x].storage == pre.tensors[x].storage
 }
 
-pub(crate) proof fn lemma_drop_progress_refl(s: DeviceStorageSpec)
+pub(crate) proof fn lemma_drop_progress_refl(s: SpecDeviceStorage)
     requires
         retained_nonempty(s.tensors, s.storages),
     ensures
@@ -66,7 +66,7 @@ pub(crate) proof fn lemma_drop_progress_refl(s: DeviceStorageSpec)
 }
 
 /// Ending retentions settles the storages as `Settle` states.
-pub(crate) proof fn lemma_drop_progress_settled(pre: DeviceStorageSpec, cur: DeviceStorageSpec)
+pub(crate) proof fn lemma_drop_progress_settled(pre: SpecDeviceStorage, cur: SpecDeviceStorage)
     requires
         drop_progress(pre, cur),
     ensures
@@ -770,7 +770,7 @@ impl DeviceStorage {
                 None => final(self).spec_view().storages =~= old(self).spec_view().storages,
             },
             retained_nonempty(final(self).spec_view().tensors, final(self).spec_view().storages),
-            final(self).spec_view() == (DeviceStorageSpec {
+            final(self).spec_view() == (SpecDeviceStorage {
                 tensors: final(self).spec_view().tensors,
                 storages: final(self).spec_view().storages,
                 ..old(self).spec_view()
@@ -916,7 +916,7 @@ impl DeviceStorage {
             spec_dropped(old(self).spec_view().tensors, final(self).spec_view().tensors, sel.gone()),
             spec_settled(old(self).spec_view().storages, final(self).spec_view().tensors, final(self).spec_view().storages),
             drop_progress(old(self).spec_view(), final(self).spec_view()),
-            final(self).spec_view() == (DeviceStorageSpec {
+            final(self).spec_view() == (SpecDeviceStorage {
                 tensors: final(self).spec_view().tensors,
                 storages: final(self).spec_view().storages,
                 ..old(self).spec_view()
@@ -952,7 +952,7 @@ impl DeviceStorage {
                 pre.tensor_inv(),
                 self.spec_view().tensors == minus(pre.tensors, gone),
                 drop_progress(pre, self.spec_view()),
-                self.spec_view() == (DeviceStorageSpec {
+                self.spec_view() == (SpecDeviceStorage {
                     tensors: self.spec_view().tensors,
                     storages: self.spec_view().storages,
                     ..pre
@@ -1017,7 +1017,7 @@ impl DeviceStorage {
                     pre.tensor_inv(),
                     self.spec_view().tensors == minus(pre.tensors, gone),
                     drop_progress(pre, self.spec_view()),
-                    self.spec_view() == (DeviceStorageSpec {
+                    self.spec_view() == (SpecDeviceStorage {
                         tensors: self.spec_view().tensors,
                         storages: self.spec_view().storages,
                         ..pre
@@ -1189,7 +1189,7 @@ impl DeviceStorage {
             ),
             spec_settled(old(self).spec_view().storages, final(self).spec_view().tensors, final(self).spec_view().storages),
             drop_progress(old(self).spec_view(), final(self).spec_view()),
-            final(self).spec_view() == (DeviceStorageSpec {
+            final(self).spec_view() == (SpecDeviceStorage {
                 tensors: final(self).spec_view().tensors,
                 storages: final(self).spec_view().storages,
                 ..old(self).spec_view()
@@ -1220,7 +1220,7 @@ impl DeviceStorage {
                 pre.tensor_inv(),
                 self.spec_view().tensors == minus(pre.tensors, gone),
                 drop_progress(pre, self.spec_view()),
-                self.spec_view() == (DeviceStorageSpec {
+                self.spec_view() == (SpecDeviceStorage {
                     tensors: self.spec_view().tensors,
                     storages: self.spec_view().storages,
                     ..pre
@@ -1326,7 +1326,7 @@ impl DeviceStorage {
 
 /// The entries of `released` from `len0` on name storages `pre` held and `cur` freed, each once,
 /// and every storage freed since `pre` is among them.
-pub(crate) open spec fn released_ok(pre: DeviceStorageSpec, cur: DeviceStorageSpec, released: Seq<StorageId>, len0: nat) -> bool {
+pub(crate) open spec fn released_ok(pre: SpecDeviceStorage, cur: SpecDeviceStorage, released: Seq<StorageId>, len0: nat) -> bool {
     &&& released.len() >= len0
     &&& forall|a: int| len0 <= a < released.len() ==>
         pre.storages.contains_key(#[trigger] released[a]) && !cur.storages.contains_key(released[a])
@@ -1337,9 +1337,9 @@ pub(crate) open spec fn released_ok(pre: DeviceStorageSpec, cur: DeviceStorageSp
 
 /// Freeing at most one storage, appended to `released`, keeps `released_ok`.
 pub(crate) proof fn lemma_released_step(
-    pre: DeviceStorageSpec,
-    before: DeviceStorageSpec,
-    after: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    before: SpecDeviceStorage,
+    after: SpecDeviceStorage,
     rel_before: Seq<StorageId>,
     rel_after: Seq<StorageId>,
     len0: nat,

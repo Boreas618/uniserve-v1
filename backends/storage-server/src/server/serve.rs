@@ -350,27 +350,22 @@ impl Server {
                 }
             }
             let meta = Meta::decode(&tensor.meta);
-            tensors.push(TensorListing {
-                key: *key,
-                name: meta.name,
-                scopes: retainers
-                    .iter()
-                    .map(|retainer| retainer.scope.clone())
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect(),
-                retainers: retainers.into_iter().collect(),
+            let scopes: Vec<::storage::protocol::Scope> = retainers
+                .iter()
+                .map(|retainer| retainer.scope.clone())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            tensors.push(self.build_tensor_listing(
+                *key,
+                tensor,
+                meta,
+                scopes,
+                retainers.into_iter().collect(),
                 location,
-                storage_bytes: storage.size,
-                dtype: meta.dtype,
-                shape: meta.shape,
-                access: sharing_of(tensor.access),
-                writer: tensor
-                    .writer
-                    .and_then(|writer| self.connections.peers.get(&writer).map(|(pid, _)| *pid)),
-                publisher: tensor.publisher.1,
-                private: self.private_epoch(tensor.publisher.0, tensor.publisher.1),
-            });
+                storage.size,
+                true,
+            ));
         }
         tensors.sort_by(|left, right| left.name.cmp(&right.name));
         let mut children = Vec::new();
@@ -439,8 +434,40 @@ impl Server {
             connector: self.kv_storage.is_connected(),
             children,
             transfer: self.listed_transfer(),
-            quotas: self.quotas_of(&[], None),
+            quotas: self.quotas(&[], None),
             buffer_pools: self.sessions.listing(),
+        }
+    }
+
+    /// Constructs a [`TensorListing`] consistently for both `Request::List` and `Request::Weights`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn build_tensor_listing(
+        &self,
+        key: ::storage::protocol::Key,
+        tensor: &hlse_core::device_storage::TensorRecord,
+        meta: Meta,
+        scopes: Vec<::storage::protocol::Scope>,
+        retainers: Vec<Retainer>,
+        location: Location,
+        storage_bytes: u64,
+        include_writer: bool,
+    ) -> TensorListing {
+        TensorListing {
+            key,
+            name: meta.name,
+            scopes,
+            retainers,
+            location,
+            storage_bytes,
+            dtype: meta.dtype,
+            shape: meta.shape,
+            access: sharing_of(tensor.access),
+            writer: include_writer
+                .then_some(tensor.writer)
+                .flatten()
+                .and_then(|writer| self.connections.peers.get(&writer).map(|(pid, _)| *pid)),
+            publisher: tensor.publisher.1,
+            private: self.private_epoch(tensor.publisher.0, tensor.publisher.1),
         }
     }
 }

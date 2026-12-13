@@ -319,20 +319,23 @@ fn spawn_video_unit(
 }
 
 /// `bytes` bytes of `tensor`, a contiguous buffer on the runner's device, from byte `offset`,
-/// read to the host.
+/// read to the host. A step reads them, so the copy stages through the page-locked memory the
+/// rank reserved at its load for the runner's steps (`MediaRunner::host_staging`) and allocates
+/// none.
 fn read_rows(stream: &Stream, tensor: &Tensor, offset: usize, bytes: usize) -> Result<Vec<u8>> {
     let mut host = vec![0u8; bytes];
     let from =
         super::super::span(tensor, (offset + bytes) as u64)?.slice(offset as u64, bytes as u64)?;
-    platform::copy_to_host(&mut host, &from, stream)?;
+    platform::copy_to_host_reserved(&mut host, &from, stream)?;
     Ok(host)
 }
 
-/// The bytes of `tensor`, a contiguous buffer on the runner's device, read to the host.
+/// The bytes of `tensor`, a contiguous buffer on the runner's device, read to the host through
+/// the reserved staging, as [`read_rows`] reads.
 fn read_tensor(stream: &Stream, tensor: &Tensor) -> Result<Vec<u8>> {
     let size = bytes(tensor);
     let mut host = vec![0u8; size as usize];
-    platform::copy_to_host(&mut host, &super::super::span(tensor, size)?, stream)?;
+    platform::copy_to_host_reserved(&mut host, &super::super::span(tensor, size)?, stream)?;
     Ok(host)
 }
 

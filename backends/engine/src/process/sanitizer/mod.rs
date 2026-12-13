@@ -1095,7 +1095,7 @@ impl Sanitizer {
 
     /// Committing generation `generation` keeps pinned Gen 0 `golden` unchanged (eliminating
     /// multi-generation cumulative drift) and unblocks any waiting verification.
-    pub(crate) fn commit(self: &Arc<Self>, generation: u64, _options: GraphOptions) {
+    pub(crate) fn commit(self: &Arc<Self>, generation: u64) {
         self.settled(generation);
     }
 
@@ -1262,11 +1262,16 @@ pub(super) fn write_frame<T: Serialize>(stream: &mut impl Write, value: &T) -> R
     Ok(())
 }
 
+/// Maximum serialized sanitizer control/replay frame size on the peer link, matching the engine
+/// wire frame budget (`ToEngine::MAX_BYTES`).
+const MAX_SANITIZER_FRAME_BYTES: usize =
+    <proto::request::wire::ToEngine as service::Message>::MAX_BYTES;
+
 pub(super) fn read_frame<T: for<'de> Deserialize<'de>>(stream: &mut impl Read) -> Result<T> {
     let mut header = [0_u8; 4];
     stream.read_exact(&mut header)?;
     let length = u32::from_le_bytes(header) as usize;
-    if length == 0 || length > proto::SPAN_PAGE_BYTES {
+    if length == 0 || length > MAX_SANITIZER_FRAME_BYTES {
         bail!("a sanitizer frame of {length} bytes");
     }
     let mut payload = vec![0_u8; length];

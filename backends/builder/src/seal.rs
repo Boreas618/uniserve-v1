@@ -77,15 +77,16 @@ pub fn key_directory() -> io::Result<PathBuf> {
     Ok(directory)
 }
 
-/// Every directory that holds a sealing key of this process: the user's ([`key_directory`]), when
-/// the user's cache directory is stated, and each one a key was read from
-/// ([`MacKey::in_directory`]). A toolchain child this process starts reads none of them
-/// ([`crate::child`]).
-pub fn key_directories() -> Vec<PathBuf> {
-    let read = KEYS_READ
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut directories: Vec<PathBuf> = key_directory().into_iter().collect();
+/// Every directory that holds a sealing key of this process: the user's ([`key_directory`]),
+/// and each one a key was read from ([`MacKey::in_directory`]). A toolchain child this process
+/// starts reads none of them ([`crate::child`]).
+///
+/// # Errors
+///
+/// When the user's cache directory is not stated or its sealing key directory cannot be created.
+pub fn key_directories() -> io::Result<Vec<PathBuf>> {
+    let read = service::lock(&KEYS_READ);
+    let mut directories = vec![key_directory()?];
     for path in read.iter().flat_map(HashMap::keys) {
         if let Some(directory) = path.parent()
             && !directories.iter().any(|known| known == directory)
@@ -93,7 +94,7 @@ pub fn key_directories() -> Vec<PathBuf> {
             directories.push(directory.to_owned());
         }
     }
-    directories
+    Ok(directories)
 }
 
 /// Creates `directory` and makes it readable, writable and searchable by its owner alone.
@@ -147,9 +148,7 @@ impl MacKey {
     fn read(directory: &Path) -> Result<Self> {
         let path = directory.join(KEY);
         {
-            let read = KEYS_READ
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let read = service::lock(&KEYS_READ);
             if let Some(key) = read.as_ref().and_then(|map| map.get(&path)) {
                 return Ok(Self(*key));
             }
@@ -167,7 +166,8 @@ impl MacKey {
                 // Written whole and synced under a globally unique staged name, then hard-linked
                 // into place: a link fails on a name that exists, so exactly one key is ever made,
                 // and a reader on another host finds it whole.
-                let staged = directory.join(format!(".{KEY}.{}", unique_tag()));
+                let tag = unique_tag().map_err(|error| Error::io(&path, error))?;
+                let staged = directory.join(format!(".{KEY}.{tag}"));
                 let written = std::fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
@@ -193,9 +193,7 @@ impl MacKey {
             Err(error) => return Err(Error::io(&path, error)),
         };
 
-        let mut read = KEYS_READ
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut read = service::lock(&KEYS_READ);
         let winner = *read
             .get_or_insert_with(HashMap::new)
             .entry(path)
@@ -211,21 +209,24 @@ impl MacKey {
 
 /// A per-process random nonce mixed with PID and an atomic counter so staged file and directory
 /// names never collide across containers or hosts that share a PID namespace over NFS.
-pub(crate) fn unique_tag() -> String {
+///
+/// # Errors
+///
+/// When the operating system random source fails.
+pub(crate) fn unique_tag() -> io::Result<String> {
     static NONCE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let nonce = *NONCE.get_or_init(|| {
-        let mut bytes = [0_u8; 8];
-        if getrandom::fill(&mut bytes).is_ok() {
-            u64::from_le_bytes(bytes)
-        } else {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |since| since.as_nanos() as u64)
+    let nonce = match NONCE.get() {
+        Some(&nonce) => nonce,
+        None => {
+            let mut bytes = [0_u8; 8];
+            getrandom::fill(&mut bytes).map_err(|error| io::Error::other(error.to_string()))?;
+            let fresh = u64::from_le_bytes(bytes);
+            *NONCE.get_or_init(|| fresh)
         }
-    });
+    };
     let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    format!("{}-{nonce:016x}-{seq}", std::process::id())
+    Ok(format!("{}-{nonce:016x}-{seq}", std::process::id()))
 }
 
 /// Fsyncs `directory` so renames and links created in it are durable across crashes.
@@ -303,7 +304,8 @@ pub fn write_file(path: &Path, bytes: &[u8], context: &str) -> Result<()> {
 /// Writes `bytes` to `path` whole, read-only, fsynced, and renamed into place over what was there.
 fn write_whole(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".{}.part", unique_tag()));
+    let tag = unique_tag().map_err(|error| Error::io(path, error))?;
+    name.push(format!(".{tag}.part"));
     let staged = path.with_file_name(name);
     let written = std::fs::OpenOptions::new()
         .write(true)

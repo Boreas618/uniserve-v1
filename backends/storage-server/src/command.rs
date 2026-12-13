@@ -143,7 +143,10 @@ pub fn run(args: Args, levels: &service::logging::Levels) -> anyhow::Result<()> 
                 let error = crate::child::reexec();
                 return Err(error).context("executing the calibration step with its environment");
             }
-            crate::transfer::calibration::measure::run(&arguments)
+            // The step serves no online steps: its thread's driver calls enter the gate at once.
+            platform::background::run(platform::Admission::Immediate, |background| {
+                crate::transfer::calibration::measure::run(background, &arguments)
+            })
         }
         Command::Status { server } => {
             let socket = server.socket()?;

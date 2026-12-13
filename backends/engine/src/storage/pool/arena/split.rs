@@ -8,10 +8,10 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
-use hlse_core::dual_pool::{DualPool, DualPoolInput, Subregion};
+use hlse_core::dual_pool::{DualPool, DualPoolInput, SegmentRange, Subregion};
 use hlse_core::machine::Machine;
 use platform::reclaim::Completion;
-use platform::{DeviceId, Event, SegmentKind, Stream};
+use platform::{Background, DeviceId, Event, SegmentKind, Stream};
 use proto::config::WriteProtection;
 use service::lock;
 
@@ -152,6 +152,7 @@ impl SplitRelease {
     /// mid-way so `DualPool` and `DualMapping` never diverge).
     pub(crate) fn run(
         &self,
+        background: &Background,
         cache: &Mutex<super::super::KvStorage>,
         owner: &dyn ExclusiveStorage,
     ) -> Result<()> {
@@ -195,9 +196,9 @@ impl SplitRelease {
             }
         }
 
-        // Execute and commit one subregion at a time so each subregion records its exact
-        // `pre_detach` snapshot before VMM mutations and reconciles from observed `DualMapping`
-        // state on any mid-VMM or Storage Server failure.
+        // Execute and commit one subregion at a time so each subregion stages `BeginDetach`
+        // before VMM mutations and reconciles in place via `ReconcileDetach` from observed
+        // `DualMapping` state on any mid-VMM or Storage Server failure.
         for op in &prepared {
             {
                 let mut guard = lock(cache);
@@ -209,7 +210,7 @@ impl SplitRelease {
                     return Err(error);
                 }
             }
-            match execute_single_release(op, owner, began) {
+            match execute_single_release(background, op, owner, began) {
                 Ok(()) => {
                     let mut guard = lock(cache);
                     if let Err(error) =
@@ -265,6 +266,7 @@ impl SplitRelease {
 }
 
 fn execute_single_release(
+    background: &Background,
     op: &CommittedSubregionRelease,
     owner: &dyn ExclusiveStorage,
     began: std::time::Instant,
@@ -289,7 +291,7 @@ fn execute_single_release(
             if let Some((start, count, park_front)) = *park_tail {
                 op.target
                     .storage
-                    .park_range(start, count, park_front, true)?;
+                    .park_range(background, start, count, park_front, true)?;
                 parked_back = count;
             }
             (release_parked_indices.len(), parked_back)
@@ -297,7 +299,7 @@ fn execute_single_release(
     };
     // The parked handles are back at the driver before their keys leave the Storage Server in
     // Step 3 and before the caller reports this give-back.
-    await_returned([parked_returned])?;
+    await_returned(background, [parked_returned])?;
 
     // Step 3: unmap subregion-owned mapped tail segments and drop all corresponding Storage
     // Server keys (both parked-only and mapped) in one coalesced VMM + retention update.
@@ -312,7 +314,7 @@ fn execute_single_release(
                 keys.push(key_idx);
             }
         }
-        owner.release_segments_with_keys(&config, &op.target.storage, &segs, &keys)?;
+        owner.release_segments_with_keys(background, &config, &op.target.storage, &segs, &keys)?;
     }
 
     tracing::info!(
@@ -377,7 +379,12 @@ impl SplitRestore {
     /// then either parks them into the free pool (`park_into_free.is_some()`) or zeroes them on
     /// `stream` and synchronizes it (via `Lease<ReadWrite>` for hardware-RO `DualReadOnly`
     /// segments). Any failure rolls back every restored/parked segment atomically.
-    pub(crate) fn run(&self, owner: &dyn ExclusiveStorage, stream: &Stream) -> Result<()> {
+    pub(crate) fn run(
+        &self,
+        background: &Background,
+        owner: &dyn ExclusiveStorage,
+        stream: &Stream,
+    ) -> Result<()> {
         let began = std::time::Instant::now();
         let config = self.target.segmented_config();
 
@@ -389,7 +396,7 @@ impl SplitRestore {
             } => (immutable, park_into_free),
         };
 
-        owner.restore_segments(&config, &self.target.storage, &self.indices)?;
+        owner.restore_segments(background, &config, &self.target.storage, &self.indices)?;
 
         if let Some(park_front) = park_into_free {
             let mut runs: Vec<(usize, usize)> = Vec::new();
@@ -410,7 +417,7 @@ impl SplitRestore {
                 for &(start, len) in &runs {
                     self.target
                         .storage
-                        .park_range(start, len, park_front, park_front)?;
+                        .park_range(background, start, len, park_front, park_front)?;
                     parked += len;
                 }
                 Ok(())
@@ -423,13 +430,13 @@ impl SplitRestore {
                         .target
                         .storage
                         .release_parked(parked, park_front)
-                        .and_then(|(_, returned)| await_returned([returned]))
+                        .and_then(|(_, returned)| await_returned(background, [returned]))
                 {
                     fatal |= undo.is_partial_unmap();
                     undo_errors.push(format!("release_parked({parked}): {undo}"));
                 }
                 if let Err(undo) =
-                    owner.release_segments(&config, &self.target.storage, &self.indices)
+                    owner.release_segments(background, &config, &self.target.storage, &self.indices)
                 {
                     fatal |= undo.is_partial_unmap();
                     undo_errors.push(format!("release_segments: {undo}"));
@@ -474,7 +481,8 @@ impl SplitRestore {
             Ok(())
         })();
         if let Err(error) = zero_res {
-            if let Err(undo) = owner.release_segments(&config, &self.target.storage, &self.indices)
+            if let Err(undo) =
+                owner.release_segments(background, &config, &self.target.storage, &self.indices)
             {
                 return Err(crate::error::rollback_error(
                     error.is_partial_unmap() || undo.is_partial_unmap(),
@@ -500,7 +508,11 @@ impl SplitRestore {
     /// [`Self::run`] before [`super::super::KvStorage::commit_wake`] is applied, used by
     /// `WeightBinding::create_of` when a sibling rank fails mid-round (e.g. `Quota` deferral) so
     /// all ranks remain strictly lockstep in `DualPool` ownership.
-    pub(crate) fn rollback(&self, owner: &dyn ExclusiveStorage) -> Result<()> {
+    pub(crate) fn rollback(
+        &self,
+        background: &Background,
+        owner: &dyn ExclusiveStorage,
+    ) -> Result<()> {
         let config = self.target.segmented_config();
         if let Some(park_front) = self.parked() {
             // The handles created for the restore are back at the driver before their keys
@@ -509,15 +521,16 @@ impl SplitRestore {
                 .target
                 .storage
                 .release_parked(self.indices.len(), park_front)?;
-            await_returned([returned])?;
+            await_returned(background, [returned])?;
         }
-        owner.release_segments(&config, &self.target.storage, &self.indices)
+        owner.release_segments(background, &config, &self.target.storage, &self.indices)
     }
 
     /// Rolls back a subset of directly imported segment indices (e.g. when
     /// `KvStorage::commit_wake` rejects a restore commit after `run_import`).
     pub(crate) fn rollback_indices(
         &self,
+        background: &Background,
         owner: &dyn ExclusiveStorage,
         indices: &[usize],
     ) -> Result<()> {
@@ -525,17 +538,25 @@ impl SplitRestore {
             return Ok(());
         }
         let config = self.target.segmented_config();
-        owner.release_segments(&config, &self.target.storage, indices)
+        owner.release_segments(background, &config, &self.target.storage, indices)
     }
 
     /// Zero-copy imports existing retained predecessor segments in `[from, count)` without
     /// allocating new physical memory or zeroing live prefix-cache contents, returning the new
     /// contiguous held segment count (`from + imported`).
-    pub(crate) fn run_import(&self, owner: &dyn ExclusiveStorage) -> Result<u32> {
+    pub(crate) fn run_import(
+        &self,
+        background: &Background,
+        owner: &dyn ExclusiveStorage,
+    ) -> Result<u32> {
         let began = std::time::Instant::now();
         let config = self.target.segmented_config();
-        let imported =
-            owner.import_existing_segments(&config, &self.target.storage, &self.indices)?;
+        let imported = owner.import_existing_segments(
+            background,
+            &config,
+            &self.target.storage,
+            &self.indices,
+        )?;
         let held = self.from.saturating_add(imported as u32);
         if imported > 0 {
             tracing::info!(
@@ -695,7 +716,12 @@ impl StepGrowHandle {
     /// during an update, from what the leaving epoch releases. The chunk is zeroed on `stream`
     /// and the zeroing awaited before its flag is published, so a step that reads the flag sees
     /// zeroed memory without a wait of its own.
-    pub(crate) fn map(&self, chunks: &[usize], stream: Option<&Stream>) -> Result<usize> {
+    pub(crate) fn map(
+        &self,
+        background: &Background,
+        chunks: &[usize],
+        stream: Option<&Stream>,
+    ) -> Result<usize> {
         let mut mapped_now = 0usize;
         for &chunk in chunks {
             if chunk >= self.chunk_lengths.len() || self.state.is_mapped(chunk) {
@@ -714,7 +740,7 @@ impl StepGrowHandle {
                 if !storage.segment_mapped(part)? {
                     let bytes = usize::try_from(length)
                         .map_err(|_| Error::Invalid("step-page chunk exceeds usize".into()))?;
-                    storage.create_segment_local_pooled(part, self.own_epoch, bytes)?;
+                    storage.create_segment_local_pooled(background, part, self.own_epoch, bytes)?;
                 }
                 if let Some(stream) = stream {
                     let range = storage.lease().slice(offset, length)?;
@@ -747,7 +773,7 @@ impl StepGrowHandle {
     /// holds a slot row in them. The flags drop first, so a row of them that is staged anyway is
     /// refused on the host; the release then waits for the launches issued before it, and for
     /// them alone, before the driver unmaps the memory, and aborts if the epoch is cancelled.
-    pub(crate) fn release(&self, chunks: &[usize]) -> Result<(usize, u64)> {
+    pub(crate) fn release(&self, background: &Background, chunks: &[usize]) -> Result<(usize, u64)> {
         // The chunks' locks are taken in ascending order, and a mapping holds one lock at a time,
         // so two operations never wait for each other's locks.
         let mut named: Vec<usize> = chunks
@@ -793,8 +819,8 @@ impl StepGrowHandle {
                 .collect();
             // The ledger lowers each chunk's reservation once the driver has its memory back;
             // the caller reports the bytes as released only after that.
-            let returned = storage.release_segments(&parts)?;
-            await_returned([returned])?;
+            let returned = storage.release_segments(background, &parts)?;
+            await_returned(background, [returned])?;
         }
         tracing::info!(
             released_chunks = hidden.len(),
@@ -950,6 +976,7 @@ pub(super) fn dual_ro_create_cap(
 /// pages, keyed by `epoch`, the rank's own, on `device`, which `peers` address, from `owner`,
 /// honoring `protection` (`"always"` or `"off"`).
 pub(super) fn split(
+    background: &Background,
     (parts, unit_bytes, step_layout, epoch): (&[PlaneSegment], u64, &StepLayout, u64),
     protection: ArenaProtection,
     guard_bytes: u64,
@@ -1109,7 +1136,7 @@ pub(super) fn split(
             owner.pre_reclaim(device, needed_bytes)?;
         }
     }
-    let (storage, mut made) = owner.segmented(&config)?;
+    let (storage, mut made) = owner.segmented(background, &config)?;
 
     // In `"always"` mode, count mapped `ImmutableArena` segments (zero-copy imported on hard-fault
     // respawn or newly created on fresh start), then allocate `MutableArena` locally for the
@@ -1140,7 +1167,7 @@ pub(super) fn split(
             .map(|i| rw_start_index + i)
             .collect();
         if !rw_indices.is_empty() {
-            owner.restore_segments(&config, &storage, &rw_indices)?;
+            owner.restore_segments(background, &config, &storage, &rw_indices)?;
             for &idx in &rw_indices {
                 if let Some(flag) = made.get_mut(idx) {
                     *flag = true;
@@ -1229,7 +1256,6 @@ pub(super) fn split(
             next_handle_id: 1,
             rw_warm_segments,
             rw_demand_segments: 0,
-            pre_detach: None,
         };
         for (i, &seg) in all_ro_segments.iter().enumerate().take(ro_held as usize) {
             let handle = shell.alloc_handle(Subregion::Immutable, seg, i, runs.get(i).cloned());
@@ -1299,7 +1325,7 @@ pub(super) fn split(
     let segments = Segments {
         segments: all_ro_segments,
         own_epoch: epoch,
-        released_from,
+        range: SegmentRange::new(count as u32, released_from),
         parts: segment_parts,
         spares,
         dual,

@@ -706,8 +706,6 @@ pub fn files(directory: &Path, deployment: &str) -> (PathBuf, PathBuf) {
 pub(crate) struct Trace {
     inputs: BufWriter<File>,
     completions: BufWriter<File>,
-    /// Where the next record of the inputs begins, in bytes of their file.
-    position: u64,
     /// The clock as the pool was last told it, and as the trace last
     /// recorded it.
     clock: (u64, u64),
@@ -725,11 +723,9 @@ impl Trace {
         let (inputs, completions) = files(directory, deployment);
         let open = |path: &Path| OpenOptions::new().create(true).append(true).open(path);
         let inputs = open(&inputs)?;
-        let position = inputs.metadata()?.len();
         let mut trace = Self {
             inputs: BufWriter::new(inputs),
             completions: BufWriter::new(open(&completions)?),
-            position,
             clock: (pool.now(), pool.now()),
         };
         let image = super::serde_image::to_newest(pool).map_err(io::Error::other)?;
@@ -742,12 +738,12 @@ impl Trace {
     }
 
     /// Appends an input, after the clock when the clock changed since the
-    /// trace last recorded it. Returns where the input's record begins.
+    /// trace last recorded it.
     ///
     /// # Errors
     ///
     /// Fails when the record cannot be written.
-    pub(crate) fn record(&mut self, input: &Input) -> io::Result<u64> {
+    pub(crate) fn record(&mut self, input: &Input) -> io::Result<()> {
         if let Input::Tick(now) = input {
             self.clock = (*now, *now);
             self.stamp(*now)?;
@@ -770,15 +766,14 @@ impl Trace {
             });
         let mut body = now.to_le_bytes().to_vec();
         body.extend_from_slice(&real.to_le_bytes());
-        self.position += frame(&mut self.inputs, CLOCK, &body)?;
+        frame(&mut self.inputs, CLOCK, &body)?;
         Ok(())
     }
 
-    fn append(&mut self, input: &Input) -> io::Result<u64> {
+    fn append(&mut self, input: &Input) -> io::Result<()> {
         let (kind, body) = input.encode()?;
-        let at = self.position;
-        self.position += frame(&mut self.inputs, kind, &body)?;
-        Ok(at)
+        frame(&mut self.inputs, kind, &body)?;
+        Ok(())
     }
 
     /// The pool was told the time and no deadline passed: the trace states

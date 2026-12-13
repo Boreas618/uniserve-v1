@@ -181,91 +181,12 @@ use crate::runtime::{Open, Opened};
 /// state-holding process executes next goes on with every connection only when
 /// it speaks each connection's agreed version.
 ///
-/// In every version of the window the server is a thread of the state-holding
-/// process, which passes it across its `exec` and ends it with itself, so the
-/// protocol has no operator's `Restart` or `Stop`; an engine's head states the
-/// claim it runs under (`Role::Head::claim`), and the server opens a session
-/// only under its deployment's current claim; an exposure states the byte ranges
-/// it reaches and whether it writes them ([`Request::Expose`]), and the Transfer
-/// Server reports the end of an exposure's registrations
-/// ([`Request::Deregistered`]); a connection from another host proves that it
-/// holds its deployment's peer secret at its hello ([`ServerMessage::Challenge`],
-/// [`ClientMessage::Proof`]) and a peer states its deployment ([`Role::Peer`]);
-/// a peer's operations reach its staging rather than the exposed ranges
-/// ([`Request::Expose`]), and a peer that ends a written exposure says whether
-/// its places are copied into the ranges ([`Request::Unexpose`]); and the server
-/// creates every storage it retains ([`Request::Allocate`]) and a quota counts
-/// each at the size its creator observed: a put names the storages the server
-/// created and states no size, and a tensor states its length
-/// ([`TensorRecord::bytes`]); the Transfer Server reports the fabric handle of
-/// fabric-exportable device storage it creates ([`Request::Allocated`]) and
-/// holds the storage's creating handle until the server frees it
-/// ([`Event::StorageReleased`]).
+/// In every version of the supported window (`59..=64`), the server runs as a thread of the
+/// state-holding process, authenticates peers with [`ServerMessage::Challenge`]/[`ClientMessage::Proof`],
+/// uses receiver-initiated READs over exposed ranges, tracks quotas at observed allocation sizes,
+/// delegates optional same-PID local copies via [`Request::SetLocalCopy`], and supports streaming
+/// cross-host KV follow, batched allocations, segment queries, and unretain.
 ///
-/// In version 40 a quota states the room the stagings the Transfer Server keeps for the
-/// deployment's other hosts may still take on its GPU (`Quota::transfer_staging`). In version 41
-/// a borrow states the lent blocks' pages by their bytes ([`Lent::pages`]), which a page of an
-/// arena region needs, lying inside a unit. In version 42 a rank's place of an arena region states
-/// the ranges of the model's axes its pages hold, by which a handoff reshards an arena page between
-/// replicas of other tensor-parallel layouts. In version 43 the
-/// server names the storages one request freed in one event ([`Event::StoragesReleased`]), the
-/// Transfer Server reports the creating handles it released ([`Request::Released`]), and a request
-/// whose handling freed such storage is responded once they are released, so its storage has left
-/// the GPU. In version 44 a worker derives a read-only tensor on a GPU from the read-only tensors
-/// its epoch retains ([`Request::Derive`]), which the server publishes only once every copy landed.
-/// In version 45 a worker asks its server for the shared tensors and weights manifests another
-/// host's server retains for its deployment ([`Request::PeerWeights`]), which this server relays as
-/// a [`Role::Peer`] of the deployment ([`Request::Weights`]). In version 46 the Transfer Server
-/// reports, and a listing states, what each end of the host sustains over all of its links at once
-/// ([`EndBandwidth`], [`Bandwidths::ends`]), which bounds a copy manifest's copies besides
-/// each link's bandwidth, and the fixed cost of one task the server timed
-/// ([`TransferListing::task_ns`]). In version 47 the Transfer Server reports, and a listing states,
-/// the rate of READs from another host into each end of the host its calibration timed
-/// ([`ReadBandwidth`], [`Bandwidths::reads`]), at which a copy manifest copies weights from
-/// another host's GPUs. In version 48 a listing states the epoch that published each tensor and
-/// whether that epoch is private to the server ([`TensorListing::publisher`],
-/// [`TensorListing::private`]), so a worker counts as retained only what its own epoch maps.
-/// In version 49 a grant states a run of consecutive segments, which the server grants together
-/// or refuses whole ([`Request::Grant`]'s `following`), and a rank's place of an arena region
-/// states its blocks in the copy manifest's vocabulary and the scale planes of its E4M3 parts
-/// ([`UnitLayout::paged`]), by which a handoff copies a running request's pages and states between
-/// replicas of any two layouts (another tensor-parallel degree, block size or cache element type)
-/// through a copy manifest, and a lend states its blocks by their pages alone ([`Lent`]).
-/// In version 51 the server adds temporary switch host regions ([`Request::AttachHost`],
-/// [`Request::DetachHost`]), per-GPU serial device measurement windows ([`Request::WindowBegin`],
-/// [`Request::WindowEnd`]), non-blocking reclaim coordination ([`Event::Reclaim`],
-/// [`Event::LiftReclaim`], [`Request::Reclaimed`], [`Request::RequestReclaim`],
-/// [`Request::ExpirePending`]), and [`StorageTag::Private`].
-/// In version 52 the Transfer Server reports, and a listing states, the platform its host's
-/// hardware plugin describes, the rate of each pool of links that share one rate across ends as
-/// its calibration measured it, and the rate pitched copies of each row width reach on each class
-/// of links ([`Platform`], [`PoolBandwidth`], [`RowBandwidth`]; [`Bandwidths::pools`]), which
-/// bound a copy manifest's copies besides each link's and each end's rates; a derivation also
-/// derives several tensors in one request, each on its own GPU, its copies in rounds
-/// ([`Request::Derive`], [`Rounds`]), and the Transfer Server's task states the rounds its moves
-/// copy in and any per-link pre-copy bandwidth shares ([`Event::Task`], [`LinkShare`]).
-/// In version 53 a worker may allocate multiple storages at one location atomically in one
-/// round-trip ([`Request::AllocateBatch`], [`Response::AllocatedBatch`]), backed on device
-/// locations by one Transfer Server batch request ([`Event::AllocateBatch`],
-/// [`Request::AllocatedBatch`]).
-/// In version 54 an engine head reads the authoritative segment table of a device region in its
-/// open buffer pool session ([`Request::Segments`], [`Response::Segments`]), including the
-/// minimum units mapped by any other open session sharing the region (`peer_mapped_units`) and
-/// the total open session count (`sessions`) so a promoting successor never grows a shared region
-/// past what a still-open peer maps.
-/// In version 56 a worker may release retention of specific keys directly without resending every
-/// still-retained key over the wire ([`Request::Unretain`]).
-/// In version 57 the server may delegate same-PID device-to-device buffer-pool import spans
-/// directly to the importing engine head ([`Event::LocalCopy`], [`Request::LocalCopyDone`]) so
-/// co-resident epochs inside one `hlse engine` host copy KV blocks in-process via `CopyEngine`
-/// without Transfer Server IPC round-trips.
-/// In version 58 the protocol removes remote write-direction exposures (`Expose::write`,
-/// `Register::write`, `Unexpose::land`, `Deregister::land`) so every cross-host transfer is a
-/// receiver-initiated READ, adds single-borrow cross-host streaming KV follow
-/// ([`Request::Follow`], [`Response::Following`], [`Event::FollowBatch`], [`Event::FollowEnded`]),
-/// and requires importing engine heads to explicitly opt into same-PID [`Event::LocalCopy`]
-/// delegation ([`Request::SetLocalCopy`]) once their event watcher thread is live so plain
-/// `Role::Head` clients without an active event loop route cleanly through the Transfer Server.
 /// In version 59 an engine head reports a reclaim pass that failed ([`Request::ReclaimFailed`])
 /// apart from one that found nothing to reclaim ([`Request::Reclaimed`]).
 /// Version 59 also adds explicit peer stop-evidence verification

@@ -1,5 +1,6 @@
 //! Devices, their ordinals, attributes, identity and storage information.
 
+use crate::Background;
 use crate::driver::driver;
 use crate::sys::cuda as sys;
 use crate::{Error, Result};
@@ -76,14 +77,11 @@ pub enum TensorFormat {
 }
 
 /// The dense multiply-adds one multiprocessor's tensor cores retire a clock in `format`, by
-/// compute capability: the hardware rate the driver does not report. Each is the architecture's
-/// peak dense rate over its multiprocessors and boost clock in NVIDIA's architecture white
-/// papers, two FLOPs a multiply-add: BF16 is 312 TFLOPS over the A100's (`sm_80`) 108
-/// multiprocessors at 1410 MHz, 989.4 TFLOPS over the H100 SXM's (`sm_90`) 132 at 1830 MHz, and
-/// twice Hopper's rate a multiprocessor on Blackwell (`sm_100`, fifth-generation tensor cores);
-/// NVFP4, which only Blackwell's tensor cores compute, is four times its BF16 rate (9 PFLOPS
-/// against 2.25 PFLOPS dense on the B200). `None` for a format or an architecture the table does
-/// not describe.
+/// compute capability: the per-SM hardware rate the driver does not report. Each value follows the
+/// compute-capability tensor-core specification (two FLOPs per multiply-add): `sm_80` retires 1024
+/// BF16 FMAs/SM/clock, `sm_90` retires 2048 BF16 FMAs/SM/clock, and `sm_100` retires 4096 BF16
+/// FMAs/SM/clock and 16384 NVFP4 FMAs/SM/clock. `None` for a format or compute capability not in
+/// the table.
 pub const fn dense_per_clock(capability: (i32, i32), format: TensorFormat) -> Option<u64> {
     match (capability, format) {
         ((8, 0), TensorFormat::Bf16) => Some(1024),
@@ -342,10 +340,10 @@ impl DeviceId {
 
     /// Releases unused device memory held by the CUDA graphs allocator on this
     /// device back to the OS/driver (`cuDeviceGraphMemTrim`).
-    pub fn trim_graph_memory(self) -> Result<()> {
+    pub fn trim_graph_memory(self, background: &Background) -> Result<()> {
         let driver = driver()?;
         let device = self.handle()?;
-        let _gate = crate::driver_gate::enter_driver_op("cuDeviceGraphMemTrim");
+        let _gate = crate::driver_gate::enter_driver_op(background, "cuDeviceGraphMemTrim");
         driver.check(
             // SAFETY: `device` is a valid CUdevice handle obtained above.
             unsafe { driver.device_graph_mem_trim(device) },
@@ -431,11 +429,6 @@ impl Device {
             architecture,
             context,
         })
-    }
-
-    /// The number of devices visible to this process.
-    pub fn count() -> Result<i32> {
-        DeviceId::count()
     }
 
     pub fn id(&self) -> DeviceId {

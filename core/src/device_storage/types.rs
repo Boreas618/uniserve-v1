@@ -96,7 +96,7 @@ pub enum GetMode {
 /// GPUs in time, which keeps its access and refuses every request that waits for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
-pub enum ShootState {
+pub enum RevocationState {
     None,
     Killing,
     Done,
@@ -131,7 +131,7 @@ pub struct ProcState {
     pub epoch: EpochId,
     pub claim: u64,
     pub alive: bool,
-    pub shoot: ShootState,
+    pub shoot: RevocationState,
     pub reservations: SlotMap,
 }
 
@@ -1009,7 +1009,7 @@ pub(crate) struct DeviceTopology {
 }
 
 /// Deduplicated sideband log of storages touched since the backend last called
-/// [`DeviceStorage::take_changed`]; kept outside `DeviceStorageSpec`.
+/// [`DeviceStorage::take_changed`]; kept outside `SpecDeviceStorage`.
 pub(crate) struct ChangeLog {
     /// Whether the ledger notes the storages its changes touch in `changed`: a backend that keeps
     /// figures derived from the storages and their tensors turns it on

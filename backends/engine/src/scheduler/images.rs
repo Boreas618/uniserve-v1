@@ -300,11 +300,11 @@ fn imports_images(entry: &Entry) -> bool {
 }
 
 /// What a decision lends of a request with images: the record position its next step starts at,
-/// the positions the model stated for that step, and its image blocks.
+/// the positions the model stated for that step, and its image blocks (shared via `Arc`).
 pub(super) struct Reach {
     issued: usize,
     pending: usize,
-    blocks: Vec<ImageBlock>,
+    blocks: Arc<[ImageBlock]>,
 }
 
 /// The schedule's answer `answered` (per group, the requests it picks by position among `ids`,
@@ -378,7 +378,7 @@ impl Scheduler {
             .map_or(0, |group| group.capacity.bos_token_id);
         let laid = lay_out(&entry.input, bos)?;
         entry.prompt = laid.prompt;
-        entry.images = laid.blocks;
+        entry.images = laid.blocks.into();
         Ok(())
     }
 
@@ -531,7 +531,7 @@ impl Scheduler {
                 let reach = Reach {
                     issued: view.computed.saturating_add(view.in_flight),
                     pending: self.serving.stated(id).unwrap_or(0) as usize,
-                    blocks: entry.images.clone(),
+                    blocks: Arc::clone(&entry.images),
                 };
                 Some((id, reach))
             })

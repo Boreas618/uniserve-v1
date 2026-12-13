@@ -86,12 +86,8 @@ pub const PLAN_ENTRY: &str = "hlse_plan";
 /// Status returned by a module's [`PLAN_ENTRY`] when a run needs more scratch memory than
 /// [`Plan::scratch_bytes`] offered: the entry writes the exact needed bytes into
 /// [`Plan::scratch_bytes`] without enqueuing device work, so a growing planning region can
-/// reallocate to that exact size and retry the entry.
+/// reallocate once to that exact size and retry the entry.
 pub const NEED_SCRATCH: i32 = 2;
-
-/// Maximum scratch reallocations permitted for a single [`PLAN_ENTRY`] call (`initial attempt +
-/// up to 2 growths`), bounding retry iterations against misbehaving native modules.
-const MAX_SCRATCH_GROWS: usize = 2;
 
 /// The signature of a module's [`PLAN_ENTRY`].
 pub type Entry =
@@ -257,8 +253,9 @@ impl Planner {
     }
 }
 
-/// Runs a native plan entry with bounded [`NEED_SCRATCH`] retries (at most [`MAX_SCRATCH_GROWS`]
-/// scratch reallocations), accumulating elapsed wall-clock time reported by the backend runner.
+/// Runs a native plan entry, permitting a single exact scratch reallocation when the entry
+/// returns [`NEED_SCRATCH`] with zero enqueued runs and a strictly larger byte requirement, and
+/// accumulating elapsed wall-clock time reported by the backend runner.
 fn run_with_bounded_scratch<L>(
     name: &str,
     mut lease: impl FnMut(u64) -> Result<L>,
@@ -267,43 +264,48 @@ fn run_with_bounded_scratch<L>(
     message: &dyn Fn() -> Option<String>,
 ) -> Result<(Plan, Duration)> {
     let mut scratch = lease(0)?;
-    let mut total_elapsed = Duration::ZERO;
-    for attempt in 0..=MAX_SCRATCH_GROWS {
-        let offered = offered_bytes(&scratch);
-        let (status, plan, elapsed) = invoke(&scratch)?;
-        total_elapsed += elapsed;
-        if status == 0 {
-            return Ok((plan, total_elapsed));
-        }
-        if attempt < MAX_SCRATCH_GROWS && status == NEED_SCRATCH && plan.runs == 0 {
-            let wanted = u64::try_from(plan.scratch_bytes).unwrap_or(0);
-            if wanted > offered {
-                match lease(wanted) {
-                    Ok(grown) if offered_bytes(&grown) >= wanted => {
-                        scratch = grown;
-                        continue;
+    let offered = offered_bytes(&scratch);
+    let (status, plan, mut total_elapsed) = invoke(&scratch)?;
+    if status == 0 {
+        return Ok((plan, total_elapsed));
+    }
+    if status == NEED_SCRATCH && plan.runs == 0 {
+        let wanted = u64::try_from(plan.scratch_bytes).unwrap_or(0);
+        if wanted > offered {
+            match lease(wanted) {
+                Ok(grown) if offered_bytes(&grown) >= wanted => {
+                    scratch = grown;
+                    let (retry_status, retry_plan, retry_elapsed) = invoke(&scratch)?;
+                    total_elapsed += retry_elapsed;
+                    if retry_status == 0 {
+                        return Ok((retry_plan, total_elapsed));
                     }
-                    Ok(_) | Err(Error::OutOfMemory { .. }) => {}
-                    Err(other) => return Err(other),
+                    let detail = message().or_else(|| {
+                        (retry_status == NEED_SCRATCH).then(|| {
+                            format!(
+                                "plan entry still requested more scratch ({} bytes) after \
+                                 exact reallocation to {} bytes",
+                                retry_plan.scratch_bytes,
+                                offered_bytes(&scratch)
+                            )
+                        })
+                    });
+                    return Err(Error::Native {
+                        entry: format!("{name} ({PLAN_ENTRY})"),
+                        status: retry_status,
+                        message: detail,
+                    });
                 }
+                Ok(_) | Err(Error::OutOfMemory { .. }) => {}
+                Err(other) => return Err(other),
             }
         }
-        let detail = message().or_else(|| {
-            (status == NEED_SCRATCH && attempt == MAX_SCRATCH_GROWS).then(|| {
-                format!(
-                    "plan entry still requested more scratch ({} bytes) after \
-                     {MAX_SCRATCH_GROWS} growths",
-                    plan.scratch_bytes
-                )
-            })
-        });
-        return Err(Error::Native {
-            entry: format!("{name} ({PLAN_ENTRY})"),
-            status,
-            message: detail,
-        });
     }
-    unreachable!("bounded loop exits on final attempt")
+    Err(Error::Native {
+        entry: format!("{name} ({PLAN_ENTRY})"),
+        status,
+        message: message(),
+    })
 }
 
 /// The bytes of device workspace a launch of the native call at `call` of `image` takes and the
@@ -407,8 +409,8 @@ mod tests {
     }
 
     #[test]
-    fn scratch_retry_succeeds_within_bound_and_rejects_runaway_growth() {
-        // Two growths succeed on the 3rd attempt (attempt index == MAX_SCRATCH_GROWS).
+    fn scratch_retry_succeeds_after_exact_growth_and_rejects_second_request() {
+        // A single exact reallocation satisfies the contract and succeeds on the retry.
         let mut calls = 0usize;
         let (plan, elapsed) = run_with_bounded_scratch(
             "test_mod",
@@ -417,24 +419,20 @@ mod tests {
             |&bytes| {
                 calls += 1;
                 if bytes < 1024 {
-                    Ok((
-                        NEED_SCRATCH,
-                        empty_plan((bytes * 4) as i64, 0),
-                        Duration::from_millis(1),
-                    ))
+                    Ok((NEED_SCRATCH, empty_plan(1024, 0), Duration::from_millis(1)))
                 } else {
                     Ok((0, empty_plan(bytes as i64, 1), Duration::from_millis(5)))
                 }
             },
             &|| None,
         )
-        .expect("two growths within bound must succeed");
-        assert_eq!(calls, 3);
+        .expect("single exact growth must succeed");
+        assert_eq!(calls, 2);
         assert_eq!(plan.runs, 1);
-        assert_eq!(elapsed, Duration::from_millis(7));
+        assert_eq!(elapsed, Duration::from_millis(6));
 
-        // A native module that keeps demanding larger scratch past MAX_SCRATCH_GROWS fails cleanly
-        // instead of looping until OOM.
+        // A native module that demands even more scratch after receiving its stated exact size
+        // violates the single-reallocation contract and fails immediately.
         let mut runaway_calls = 0usize;
         let err = run_with_bounded_scratch(
             "runaway_mod",
@@ -451,8 +449,8 @@ mod tests {
             &|| None,
         )
         .err()
-        .expect("runaway NEED_SCRATCH must fail at MAX_SCRATCH_GROWS");
-        assert_eq!(runaway_calls, MAX_SCRATCH_GROWS + 1);
+        .expect("second NEED_SCRATCH after exact reallocation must fail");
+        assert_eq!(runaway_calls, 2);
         match err {
             Error::Native {
                 status,
@@ -460,9 +458,12 @@ mod tests {
                 ..
             } => {
                 assert_eq!(status, NEED_SCRATCH);
-                assert!(msg.contains("growths"), "unexpected message: {msg}");
+                assert!(
+                    msg.contains("exact reallocation"),
+                    "unexpected message: {msg}"
+                );
             }
-            other => panic!("expected Error::Native with growth bound detail, got {other:?}"),
+            other => panic!("expected Error::Native with reallocation detail, got {other:?}"),
         }
     }
 }

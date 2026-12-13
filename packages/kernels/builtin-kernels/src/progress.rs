@@ -4,7 +4,7 @@
 //! flags and proposal into the progress (`Commit`), one warp per row, with the copy of the
 //! proposal's distributions into the slots that keep them (`hlse_commit_distributions`), and
 //! the moves of the cache entries of a tree path it compacted in every appended context
-//! (`CompactEntries`), one warp per row, field view and chunk of an entry, and the writes of a
+//! (`CompactCache`), one warp per row, field view and chunk of an entry, and the writes of a
 //! verification's standing drafts into the E4M3 fields (`CommitEntries`), one CTA per row and
 //! field view.
 
@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use hlse::compute::{self, Arg, Grid, Source, Value};
 use hlse::kernel::{Kernel, Op};
 use hlse::progress::{
-    Commit, CommitArgs, CommitEntries, CommitEntriesArgs, CompactEntries, CompactEntriesArgs,
+    Commit, CommitArgs, CommitEntries, CommitEntriesArgs, CompactCache, CompactEntriesArgs,
     PrepareArgs, PrepareInputs,
 };
 use hlse::tensor::{DType, Tensor};
@@ -643,13 +643,13 @@ fn layout(view: &Tensor) -> Result<Layout> {
     let (shape, strides) = (view.shape(), view.strides());
     let [units, page, entry] = shape[..] else {
         return Err(refused(
-            CompactEntries::NAME,
+            CompactCache::NAME,
             format!("a field view is [units, page, entry], not {shape:?}"),
         ));
     };
     if entry > 1 && strides[2] != 1 {
         return Err(refused(
-            CompactEntries::NAME,
+            CompactCache::NAME,
             format!(
                 "an entry is unit-strided, not {} elements apart",
                 strides[2]
@@ -680,11 +680,11 @@ fn layout(view: &Tensor) -> Result<Layout> {
 /// layer's slots, each warp owning a row's moves over one view and one 256-word chunk.
 struct CompactEntriesCuda;
 
-impl Kernel<CompactEntries> for CompactEntriesCuda {
+impl Kernel<CompactCache> for CompactEntriesCuda {
     fn launch(&self, args: CompactEntriesArgs<'_>) -> Result<()> {
         let rows = args.rows.len();
         let tokens = args.into.len();
-        let name = CompactEntries::NAME;
+        let name = CompactCache::NAME;
         operand(
             name,
             "the rows",
@@ -948,6 +948,6 @@ impl Kernel<CommitEntries> for CommitEntriesCuda {
 pub(crate) fn register() {
     register::kernel::<PrepareInputs>("", PrepareInputsCuda);
     register::kernel::<Commit>("", CommitCuda);
-    register::kernel::<CompactEntries>("", CompactEntriesCuda);
+    register::kernel::<CompactCache>("", CompactEntriesCuda);
     register::kernel::<CommitEntries>("", CommitEntriesCuda);
 }

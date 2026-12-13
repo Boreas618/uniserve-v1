@@ -52,25 +52,6 @@ pub trait BackendDevice: Debug + Send + Sync + 'static {
     /// Blocks until every operation issued on the device has completed.
     fn synchronize(&self) -> Result<()>;
 
-    /// Records the device work `forward` issues on the calling thread instead of performing it,
-    /// for [`BackendDevice::replay`] to perform again: what a runner captures once per shape. The
-    /// recording is made replayable by [`Recording::instantiate`].
-    ///
-    /// The work is recorded as the thread issues it; work other threads issue meanwhile is
-    /// neither recorded nor disturbed. A device that records no work refuses, by default.
-    ///
-    /// # Errors
-    ///
-    /// When `forward` fails, the thread records already, or the device refuses the recording;
-    /// the thread then issues work as before.
-    fn capture(&self, forward: &mut dyn FnMut() -> Result<()>) -> Result<Box<dyn Recording>> {
-        let _ = forward;
-        Err(Error::Msg(format!(
-            "the {:?} device records no work",
-            self.location()
-        )))
-    }
-
     /// Performs the work `recording` holds again, issued on the calling thread after the work it
     /// issued before. A device that records no work refuses, by default.
     ///
@@ -86,19 +67,15 @@ pub trait BackendDevice: Debug + Send + Sync + 'static {
     }
 }
 
-/// Device work [`BackendDevice::capture`] recorded, which [`BackendDevice::replay`] performs again.
+/// Device work a backend recorded, which [`BackendDevice::replay`] performs again. The backend
+/// that records work also makes and prepares its recordings, through operations of its own: they
+/// map memory and wait for devices, which this crate's interface leaves to the backend's callers.
 pub trait Recording: Debug + Send + Sync + 'static {
     /// The recording as [`Any`], for the device that made it to downcast to its own type.
     fn as_any(&self) -> &dyn Any;
 
-    /// Makes the recording replayable: what a replay performs. Called once after the capture,
-    /// and again when what the recorded work addresses was mapped anew or the way the device
-    /// traces it changed, which a replay of the earlier preparation would not follow.
-    ///
-    /// # Errors
-    ///
-    /// When the device refuses; the recording then stays as it was.
-    fn instantiate(&mut self) -> Result<()>;
+    /// The recording as mutable [`Any`], for the backend that made it to prepare it.
+    fn as_any_mut(&mut self) -> &mut dyn Any;
 
     /// The kernel launches one replay performs.
     fn launches(&self) -> u64;
@@ -307,26 +284,5 @@ pub trait BackendStorage: Debug + Send + Sync + 'static {
         kernel: &dyn BackendStorage,
         kernel_layout: &Layout,
         params: &ParamsConv2D,
-    ) -> Result<Box<dyn BackendStorage>>;
-
-    fn avg_pool2d(
-        &self,
-        layout: &Layout,
-        kernel_size: (usize, usize),
-        stride: (usize, usize),
-    ) -> Result<Box<dyn BackendStorage>>;
-
-    fn max_pool2d(
-        &self,
-        layout: &Layout,
-        kernel_size: (usize, usize),
-        stride: (usize, usize),
-    ) -> Result<Box<dyn BackendStorage>>;
-
-    fn upsample_nearest2d(
-        &self,
-        layout: &Layout,
-        height: usize,
-        width: usize,
     ) -> Result<Box<dyn BackendStorage>>;
 }

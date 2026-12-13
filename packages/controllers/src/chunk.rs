@@ -20,7 +20,9 @@ use hlse::controller::Controller;
 use hlse::options::Options;
 use hlse::register;
 use hlse::stats::stats;
-use hlse::time::{Duration, secs};
+use hlse::time::Duration;
+
+use crate::MIN_OBSERVATION_BUCKET;
 
 /// The series of each write of a request's tokens after its first since the write before it,
 /// in seconds.
@@ -50,17 +52,18 @@ pub struct Chunk {
 
 impl Chunk {
     /// The controller of `bounds`, observing over a window derived from the TTFT target (at least
-    /// one second).
+    /// one observation bucket).
     pub fn new(bounds: Bounds) -> Self {
-        let period = bounds.ttft.max(secs(1));
+        let period = bounds.ttft.max(MIN_OBSERVATION_BUCKET);
         Self::with_period(bounds, period)
     }
 
-    /// The controller of `bounds`, observing and tuning every `period` (at least one second).
+    /// The controller of `bounds`, observing and tuning every `period` (at least one observation
+    /// bucket).
     pub fn with_period(bounds: Bounds, period: Duration) -> Self {
         Self {
             bounds,
-            period: period.max(secs(1)),
+            period: period.max(MIN_OBSERVATION_BUCKET),
         }
     }
 }
@@ -115,7 +118,7 @@ pub fn register(bounds: Bounds) {
 
 #[cfg(test)]
 mod tests {
-    use hlse::time::Duration;
+    use hlse::time::{Duration, secs};
     use hlse_testing::Base;
 
     use super::*;

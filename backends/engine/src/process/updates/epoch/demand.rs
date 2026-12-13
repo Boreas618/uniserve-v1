@@ -40,6 +40,7 @@ use crate::storage::client::StorageClient;
 /// When the head opened no session or states no such region, a rank or peer fails to create,
 /// map or place the segments other than for want of quota, or a scheduler stopped.
 pub(crate) fn answer_demand(
+    background: &platform::Background,
     schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
@@ -72,7 +73,7 @@ pub(crate) fn answer_demand(
         }));
     };
 
-    let refused = match binding.create_segments(&groups, region, Some(to)) {
+    let refused = match binding.create_segments(background, &groups, region, Some(to)) {
         Ok(tables) => {
             binding.place_peers(head, Some(&groups))?;
             grant_held_with_blocked(head, index, &tables, &mut BTreeSet::new())?;
@@ -81,7 +82,8 @@ pub(crate) fn answer_demand(
             if let Some(layout) = binding.dual_layout(&groups, region)?
                 && layout.parked_owned > 0
             {
-                let _ = binding.map_free_segments(&groups, region, layout.parked_owned)?;
+                let _ =
+                    binding.map_free_segments(background, &groups, region, layout.parked_owned)?;
                 binding.place_peers(head, Some(&groups))?;
                 let tables = binding.segment_tables(&groups, region)?;
                 grant_held_with_blocked(head, index, &tables, &mut BTreeSet::new())?;
@@ -95,7 +97,7 @@ pub(crate) fn answer_demand(
     // Every scheduler resizes its regions to what the head granted before the demanding one is
     // answered. The growth is measured as the units the Storage Server granted the region past
     // those it held before the demand, never computed from the segments asked for.
-    grow_regions(schedulers, head, binding)?;
+    grow_regions(background, schedulers, head, binding)?;
     let units_after = granted_units(head, index)?;
     let grown = u64::from(units_after.saturating_sub(units_before)).saturating_mul(part_bytes);
     if grown >= bytes {

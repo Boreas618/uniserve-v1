@@ -3,7 +3,8 @@
 //! One executable runs every HLSE process, each as a command. The public
 //! commands are `serve` (a node's daemon, and on the leader the application),
 //! `stats` (the time series of the deployment a package names, read from its
-//! daemon) and `storage-server` (a deployment's Storage Server on a node, whose
+//! daemon), `live-gate` (gates a serving deployment on its device-interface
+//! conformance checkers), and `storage-server` (a deployment's Storage Server on a node, whose
 //! commands are its crate's own, `storage_server::command`). `engine` (a node's
 //! main process for one epoch, `engine::command`) is started by the daemon from
 //! its own image and hidden from the help. The binary's own options, its log

@@ -1013,7 +1013,7 @@ impl Replicas {
         }
         let replica_holds: Vec<Arc<AdmissionGate>> = candidates
             .iter()
-            .map(|candidate| candidate.replica.next_target(0).hold)
+            .map(|candidate| candidate.replica.hold())
             .collect();
         let slots = wire_slots_of(&candidates);
 

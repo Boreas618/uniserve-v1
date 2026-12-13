@@ -626,7 +626,7 @@ fn a_request_s_handler_stages_name_its_trace_id() {
     // The handler's thread holds the request while it handles it, as `HandleBytes` does.
     let attached = service::span::attach(trace);
     let lowered = engine
-        .lower(&modules(), generate, RequestId(1), trace, None, 20)
+        .lower_with_extras(&modules(), generate, &[], (RequestId(1), trace), (None, 20))
         .unwrap()
         .remove(0);
     assert_eq!(lowered.generation.trace, trace);

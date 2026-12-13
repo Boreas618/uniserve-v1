@@ -3256,6 +3256,7 @@ impl BufferPool {
                 super::keeps_outputs(*old(self), *self),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() >= old(self).topology.regions@.len(),
+                numbers@.len() == open.regions@.len(),
                 0 <= mi <= numbers@.len(),
             decreases numbers@.len() - mi,
         {
@@ -3263,7 +3264,22 @@ impl BufferPool {
             if (num as usize) < self.topology.regions.len()
                 && medium_eq(self.topology.regions[num as usize].tier, Medium::Device)
             {
-                let mapped = self.table_mapped_units(num);
+                let table_mapped = self.table_mapped_units(num);
+                // A region that opens unsegmented (`segments` empty, `table_mapped == 0`) with
+                // backed units still gives this session a mapped extent of those units; if a
+                // later epoch grants tail segments above them, `mapped` must retain the initial
+                // extent rather than collapsing to 0.
+                let mapped = if table_mapped > 0 {
+                    table_mapped
+                } else {
+                    let region_units = self.topology.regions[num as usize].units();
+                    let stated_units = open.regions[mi].units;
+                    if stated_units < region_units {
+                        stated_units
+                    } else {
+                        region_units
+                    }
+                };
                 let _ = self.topology.mapped.insert((client, num), mapped);
             }
             mi = mi + 1;
@@ -5800,6 +5816,12 @@ impl BufferPool {
         {
             let task = (mine[mi].0, crate::storage::RequestId(mine[mi].1));
             let is_import = self.handoffs.imports_find(task).is_some();
+            // A task still waiting for allocator page placement in `paging.placing` has never
+            // entered `outbox.started`, so no external executor knows about it or will report
+            // `Ended`. Because `close_ledgers` drops all of `client`'s `placing` entries below,
+            // leaving such a task in `workload.copies` would pin its blocks and block quiescence
+            // forever. Settle it immediately alongside worker-run tasks.
+            let unstarted_placing = self.waits_placing(task);
             let run_by_worker = if is_import {
                 false
             } else {
@@ -5829,8 +5851,22 @@ impl BufferPool {
                     None => false,
                 }
             };
-            if run_by_worker {
+            if run_by_worker || unstarted_placing {
+                let ghost pre_fin = *self;
                 let _ = self.finished(task.0, task.1, false);
+                if unstarted_placing {
+                    let ghost after_fin = *self;
+                    let _ = self.imports_remove(task);
+                    let ghost after_imp = *self;
+                    let _ = self.responses_remove(task);
+                    let ghost after_resp = *self;
+                    let _ = self.traces_remove(task);
+                    proof {
+                        super::lemma_keeps_outputs_trans(pre_fin, after_fin, after_imp);
+                        super::lemma_keeps_outputs_trans(pre_fin, after_imp, after_resp);
+                        super::lemma_keeps_outputs_trans(pre_fin, after_resp, *self);
+                    }
+                }
             } else if self.responses_remove(task).is_some() {
                 self.outbox.stopped.push_back(task);
             }

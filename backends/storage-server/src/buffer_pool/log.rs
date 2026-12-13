@@ -226,6 +226,7 @@ fn act(
             *pool = restored;
             held.gate.take(PoolGateInput::ResetQuestions);
             held.outstanding = Outstanding::default();
+            held.revoking.clear();
             held.outstanding.resume(&mut held.gate, outstanding);
         }
         Input::Open(client, open, _) => {
@@ -626,7 +627,7 @@ pub(crate) fn restore_format(
 /// # Errors
 ///
 /// Fails on an image that does not read as a pool's.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn restore(image: &[u8], limits: (u64, u64)) -> Result<(BufferPool, Held), String> {
     restore_format(image, super::FORMATS.newest(), limits)
 }

@@ -17,13 +17,17 @@ use crate::process::updates::operations::tests::Node;
 use crate::scheduler::Message;
 use testkit::LONG;
 
+/// The work `generation::kernels` hands its boundary: it runs with the capability of the thread
+/// the boundary runs it on.
+type BoundaryJob = Box<dyn FnOnce(&platform::Background) -> anyhow::Result<()> + Send>;
+
 /// The generation every rank's graphs serve, in rank order.
 fn serving(node: &Node) -> Vec<u64> {
     node.workers
         .iter()
         .map(|worker| {
             worker
-                .call("reading the generation the rank serves", |runners| {
+                .call("reading the generation the rank serves", |_, runners| {
                     Ok(runners[0].graphs().generation())
                 })
                 .unwrap()
@@ -97,8 +101,8 @@ fn modules(module: Option<registry::Module>) -> (registry::Module, Option<regist
 }
 
 /// The node with generation 2 switched to: on trial, generation 1 kept.
-fn on_trial() -> Node {
-    let node = Node::start();
+fn on_trial(background: &platform::Background) -> Node {
+    let node = Node::start(background);
     assert!(prepares(&node, 2));
     let switching = switch(
         &node.schedulers,
@@ -120,107 +124,118 @@ fn on_trial() -> Node {
 
 #[test]
 fn a_switch_moves_the_schedulers_and_every_worker_to_the_generation() {
-    let node = on_trial();
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let node = on_trial(background);
 
-    assert_eq!(node.served.kernels(), 2);
-    assert_eq!(serving(&node), [2]);
-    // Generation 1 is kept for the trial: no other update is prepared beside it.
-    assert!(!holds_one(&node));
+        assert_eq!(node.served.kernels(), 2);
+        assert_eq!(serving(&node), [2]);
+        // Generation 1 is kept for the trial: no other update is prepared beside it.
+        assert!(!holds_one(&node));
+    });
 }
 
 #[test]
 fn a_commit_leaves_the_generation_on_trial_alone() {
-    let node = on_trial();
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let node = on_trial(background);
 
-    commit(
-        &node.schedulers,
-        Some(&node.route),
-        (&node.workers, &node.binding),
-        2,
-        Some(numerics(2)),
-    )
-    .unwrap();
-    assert_eq!(node.served.kernels(), 2);
-    assert_eq!(serving(&node), [2]);
-    assert!(holds_one(&node));
-    assert!(!keeps_a_schedule(&node));
+        commit(
+            background,
+            &node.schedulers,
+            Some(&node.route),
+            (&node.workers, &node.binding),
+            2,
+            Some(numerics(2)),
+        )
+        .unwrap();
+        assert_eq!(node.served.kernels(), 2);
+        assert_eq!(serving(&node), [2]);
+        assert!(holds_one(&node));
+        assert!(!keeps_a_schedule(&node));
+    });
 }
 
 #[test]
 fn a_rollback_leaves_the_kept_generation_alone() {
-    let node = on_trial();
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let node = on_trial(background);
 
-    rollback(
-        &node.schedulers,
-        Some(&node.route),
-        (&node.workers, &node.binding),
-        &node.served,
-        ((2, 1), numerics(1)),
-        None,
-        true,
-    )
-    .unwrap();
-    assert_eq!(node.served.kernels(), 1);
-    assert_eq!(serving(&node), [1]);
-    assert!(holds_one(&node));
-    assert!(!keeps_a_schedule(&node));
+        rollback(
+            background,
+            &node.schedulers,
+            Some(&node.route),
+            (&node.workers, &node.binding),
+            &node.served,
+            (2, true),
+            (1, numerics(1), None),
+        )
+        .unwrap();
+        assert_eq!(node.served.kernels(), 1);
+        assert_eq!(serving(&node), [1]);
+        assert!(holds_one(&node));
+        assert!(!keeps_a_schedule(&node));
+    });
 }
 
 #[test]
 fn cancelling_an_unanswered_schedule_change_returns_the_live_scheduler_to_service() {
     use crate::process::control::host::{CancelSignal, EpochContext};
 
-    let node = Node::start();
-    let first = node.schedulers[0].clone();
-    let prepared =
-        super::prepare_schedules(&[first.clone(), first.clone()], &modules(None)).unwrap();
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let node = Node::start(background);
+        let first = node.schedulers[0].clone();
+        let prepared =
+            super::prepare_schedules(&[first.clone(), first.clone()], &modules(None)).unwrap();
 
-    // The second endpoint accepts the change but cannot answer. Keep the
-    // receiver alive so that cancellation, not disconnection, ends the wait.
-    let (unanswered, waiting) = crossbeam_channel::unbounded();
-    let cancel = Arc::new(CancelSignal::new().unwrap());
-    let mut context = EpochContext::default();
-    context.cancel = Some(Arc::clone(&cancel));
-    let (done, result) = crossbeam_channel::bounded(1);
-    std::thread::scope(|scope| {
-        scope.spawn(move || {
-            let _entered = context.enter();
-            done.send(super::swap_schedule(&[first, unanswered], prepared))
-                .unwrap();
+        // The second endpoint accepts the change but cannot answer. Keep the
+        // receiver alive so that cancellation, not disconnection, ends the wait.
+        let (unanswered, waiting) = crossbeam_channel::unbounded();
+        let cancel = Arc::new(CancelSignal::new().unwrap());
+        let mut context = EpochContext::default();
+        context.cancel = Some(Arc::clone(&cancel));
+        let (done, result) = crossbeam_channel::bounded(1);
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let _entered = context.enter();
+                done.send(super::swap_schedule(&[first, unanswered], prepared))
+                    .unwrap();
+            });
+            let _pending = waiting.recv_timeout(LONG).unwrap();
+            cancel.trigger();
+            let error = result.recv_timeout(LONG).unwrap().unwrap_err();
+            assert!(error.to_string().contains("cancelled"), "{error:#}");
         });
-        let _pending = waiting.recv_timeout(LONG).unwrap();
-        cancel.trigger();
-        let error = result.recv_timeout(LONG).unwrap().unwrap_err();
-        assert!(error.to_string().contains("cancelled"), "{error:#}");
-    });
 
-    assert!(!keeps_a_schedule(&node));
-    assert!(node.steps_in_a_second() > 0);
+        assert!(!keeps_a_schedule(&node));
+        assert!(node.steps_in_a_second() > 0);
+    });
 }
 
 #[test]
 fn a_schedule_a_scheduler_refuses_rolls_the_switch_back() {
-    let node = Node::start();
-    assert!(prepares(&node, 2));
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let node = Node::start(background);
+        assert!(prepares(&node, 2));
 
-    let refused = modules(Some(trapping()));
-    let failed = switch(
-        &node.schedulers,
-        Some(&node.route),
-        &node.workers,
-        &node.served,
-        (2, Box::new(drop)),
-        &refused,
-        None,
-        (numerics(1), numerics(2)),
-    );
-    assert!(failed.is_err());
+        let refused = modules(Some(trapping()));
+        let failed = switch(
+            &node.schedulers,
+            Some(&node.route),
+            &node.workers,
+            &node.served,
+            (2, Box::new(drop)),
+            &refused,
+            None,
+            (numerics(1), numerics(2)),
+        );
+        assert!(failed.is_err());
 
-    // Generation 1 serves alone, under the schedule it had, and the batches carry it.
-    assert_eq!(node.served.kernels(), 1);
-    assert_eq!(serving(&node), [1]);
-    assert!(holds_one(&node));
-    assert!(!keeps_a_schedule(&node));
+        // Generation 1 serves alone, under the schedule it had, and the batches carry it.
+        assert_eq!(node.served.kernels(), 1);
+        assert_eq!(serving(&node), [1]);
+        assert!(holds_one(&node));
+        assert!(!keeps_a_schedule(&node));
+    });
 }
 
 /// When `commit` transitions off `Numerics::trial` (`numerics.is_some()`), it must pause and
@@ -229,58 +244,61 @@ fn a_schedule_a_scheduler_refuses_rolls_the_switch_back() {
 /// before `Resume`.
 #[test]
 fn commit_with_new_numerics_switches_off_trial_before_re_enabling_publication() {
-    let node = on_trial();
-    let committed_numerics = numerics(2);
-    let (spy_tx, spy_rx) = crossbeam_channel::unbounded::<Message>();
-    let real_tx = node.schedulers[0].clone();
-    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let seen_thread = Arc::clone(&seen);
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let node = on_trial(background);
+        let committed_numerics = numerics(2);
+        let (spy_tx, spy_rx) = crossbeam_channel::unbounded::<Message>();
+        let real_tx = node.schedulers[0].clone();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_thread = Arc::clone(&seen);
 
-    let forwarder = std::thread::spawn(move || {
-        while let Ok(msg) = spy_rx.recv() {
-            let label = match &msg {
-                Message::Pause(_) => "Pause".to_owned(),
-                Message::Resume => "Resume".to_owned(),
-                Message::CommitSchedule => "CommitSchedule".to_owned(),
-                Message::Numerics(num, force_preempt, _) => {
-                    let which = if *num == committed_numerics {
-                        "committed"
-                    } else {
-                        "other"
-                    };
-                    format!("Numerics({which}, force_preempt={force_preempt})")
-                }
-                _ => "Other".to_owned(),
-            };
-            seen_thread.lock().unwrap().push(label);
-            let _ = real_tx.send(msg);
-        }
-    });
+        let forwarder = std::thread::spawn(move || {
+            while let Ok(msg) = spy_rx.recv() {
+                let label = match &msg {
+                    Message::Pause(_) => "Pause".to_owned(),
+                    Message::Resume => "Resume".to_owned(),
+                    Message::CommitSchedule => "CommitSchedule".to_owned(),
+                    Message::Numerics(num, force_preempt, _) => {
+                        let which = if *num == committed_numerics {
+                            "committed"
+                        } else {
+                            "other"
+                        };
+                        format!("Numerics({which}, force_preempt={force_preempt})")
+                    }
+                    _ => "Other".to_owned(),
+                };
+                seen_thread.lock().unwrap().push(label);
+                let _ = real_tx.send(msg);
+            }
+        });
 
-    commit(
-        &[spy_tx],
-        Some(&node.route),
-        (&node.workers, &node.binding),
-        2,
-        Some(committed_numerics),
-    )
-    .unwrap();
-    forwarder.join().unwrap();
+        commit(
+            background,
+            &[spy_tx],
+            Some(&node.route),
+            (&node.workers, &node.binding),
+            2,
+            Some(committed_numerics),
+        )
+        .unwrap();
+        forwarder.join().unwrap();
 
-    let events = seen.lock().unwrap().clone();
-    assert_eq!(
-        events,
-        vec![
-            "Pause",
-            "Numerics(committed, force_preempt=false)",
-            "CommitSchedule",
-            "Resume",
-        ],
-        "commit must drain trial batches under Pause and switch off trial numerics BEFORE \
+        let events = seen.lock().unwrap().clone();
+        assert_eq!(
+            events,
+            vec![
+                "Pause",
+                "Numerics(committed, force_preempt=false)",
+                "CommitSchedule",
+                "Resume",
+            ],
+            "commit must drain trial batches under Pause and switch off trial numerics BEFORE \
          sending CommitSchedule to re-enable publication"
-    );
-    assert_eq!(serving(&node), [2]);
-    assert!(!keeps_a_schedule(&node));
+        );
+        assert_eq!(serving(&node), [2]);
+        assert!(!keeps_a_schedule(&node));
+    });
 }
 
 /// When `switch_whole` fails mid-switch (after `SetSchedule`, `route.switch`, and
@@ -289,146 +307,150 @@ fn commit_with_new_numerics_switches_off_trial_before_re_enabling_publication() 
 /// and must invoke `Numerics(kept, force_preempt=true)` consistently with `switch`.
 #[test]
 fn switch_whole_failure_rolls_back_inside_the_same_boundary_without_resuming_half_switched() {
-    let node = Node::start();
-    assert!(prepares(&node, 2));
-    let kept_numerics = numerics(1);
-    let next_numerics = numerics(2);
-    let trial_numerics = Numerics::trial(kept_numerics, next_numerics);
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let node = Node::start(background);
+        assert!(prepares(&node, 2));
+        let kept_numerics = numerics(1);
+        let next_numerics = numerics(2);
+        let trial_numerics = Numerics::trial(kept_numerics, next_numerics);
 
-    let (proxy_tx, proxy_rx) = crossbeam_channel::unbounded::<Message>();
-    let real_tx = node.schedulers[0].clone();
-    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let seen_thread = Arc::clone(&seen);
-    let forwarder = std::thread::spawn(move || {
-        while let Ok(msg) = proxy_rx.recv() {
-            let label = match &msg {
-                Message::Prepare(_) => "Prepare".to_owned(),
-                Message::Halt(_) => "Halt".to_owned(),
-                Message::Resume => "Resume".to_owned(),
-                Message::SetSchedule(_, _) => "SetSchedule".to_owned(),
-                Message::RollbackSchedule(_) => "RollbackSchedule".to_owned(),
-                Message::SetGraphs(_, _) => "SetGraphs".to_owned(),
-                Message::Numerics(num, force_preempt, _) => {
-                    let which = if *num == trial_numerics {
-                        "trial"
-                    } else if *num == kept_numerics {
-                        "kept"
-                    } else {
-                        "other"
-                    };
-                    format!("Numerics({which}, force_preempt={force_preempt})")
-                }
-                _ => "Other".to_owned(),
-            };
-            seen_thread.lock().unwrap().push(label);
-            let _ = real_tx.send(msg);
-        }
-    });
+        let (proxy_tx, proxy_rx) = crossbeam_channel::unbounded::<Message>();
+        let real_tx = node.schedulers[0].clone();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_thread = Arc::clone(&seen);
+        let forwarder = std::thread::spawn(move || {
+            while let Ok(msg) = proxy_rx.recv() {
+                let label = match &msg {
+                    Message::Prepare(_) => "Prepare".to_owned(),
+                    Message::Halt(_) => "Halt".to_owned(),
+                    Message::Resume => "Resume".to_owned(),
+                    Message::SetSchedule(_, _) => "SetSchedule".to_owned(),
+                    Message::RollbackSchedule(_) => "RollbackSchedule".to_owned(),
+                    Message::SetGraphs(_, _) => "SetGraphs".to_owned(),
+                    Message::Numerics(num, force_preempt, _) => {
+                        let which = if *num == trial_numerics {
+                            "trial"
+                        } else if *num == kept_numerics {
+                            "kept"
+                        } else {
+                            "other"
+                        };
+                        format!("Numerics({which}, force_preempt={force_preempt})")
+                    }
+                    _ => "Other".to_owned(),
+                };
+                seen_thread.lock().unwrap().push(label);
+                let _ = real_tx.send(msg);
+            }
+        });
 
-    // Second synthetic scheduler accepts Prepare/Halt/SetSchedule/Numerics(trial), then fails
-    // on SetGraphs(next) so `switch_whole` hits a failure AFTER `route.switch(2)` already ran.
-    let (fail_tx, fail_rx) = crossbeam_channel::unbounded::<Message>();
-    let real_for_prep = node.schedulers[0].clone();
-    let failing = std::thread::spawn(move || {
-        let mut saw_set_graphs = false;
-        while let Ok(msg) = fail_rx.recv() {
-            match msg {
-                Message::Prepare(reply) => {
-                    let _ = real_for_prep.send(Message::Prepare(reply));
-                }
-                Message::Halt(reply) => {
-                    let _ = reply.send(());
-                }
-                Message::SetSchedule(_, reply) => {
-                    let _ = reply.send(Ok(()));
-                }
-                Message::RollbackSchedule(reply) => {
-                    let _ = reply.send(Ok(()));
-                }
-                Message::Numerics(_, _, reply) => {
-                    let _ = reply.send(());
-                }
-                Message::SetGraphs(_, reply) => {
-                    if !saw_set_graphs {
-                        // Drop the first `SetGraphs` reply to fail `switch_whole` right after
-                        // `route.switch` and `Numerics(trial)`.
-                        saw_set_graphs = true;
-                        drop(reply);
-                    } else {
+        // Second synthetic scheduler accepts Prepare/Halt/SetSchedule/Numerics(trial), then fails
+        // on SetGraphs(next) so `switch_whole` hits a failure AFTER `route.switch(2)` already ran.
+        let (fail_tx, fail_rx) = crossbeam_channel::unbounded::<Message>();
+        let real_for_prep = node.schedulers[0].clone();
+        let failing = std::thread::spawn(move || {
+            let mut saw_set_graphs = false;
+            while let Ok(msg) = fail_rx.recv() {
+                match msg {
+                    Message::Prepare(reply) => {
+                        let _ = real_for_prep.send(Message::Prepare(reply));
+                    }
+                    Message::Halt(reply) => {
                         let _ = reply.send(());
                     }
+                    Message::SetSchedule(_, reply) => {
+                        let _ = reply.send(Ok(()));
+                    }
+                    Message::RollbackSchedule(reply) => {
+                        let _ = reply.send(Ok(()));
+                    }
+                    Message::Numerics(_, _, reply) => {
+                        let _ = reply.send(());
+                    }
+                    Message::SetGraphs(_, reply) => {
+                        if !saw_set_graphs {
+                            // Drop the first `SetGraphs` reply to fail `switch_whole` right after
+                            // `route.switch` and `Numerics(trial)`.
+                            saw_set_graphs = true;
+                            drop(reply);
+                        } else {
+                            let _ = reply.send(());
+                        }
+                    }
+                    Message::Resume => {}
+                    _ => {}
                 }
-                Message::Resume => {}
-                _ => {}
             }
-        }
+        });
+
+        let empty_limits = || {
+            Arc::new(crate::scheduler::GraphLimits {
+                config: proto::config::SchedulerConfig::default(),
+                buckets: Vec::new(),
+                functions: Vec::new(),
+                max_logprobs: 0,
+                model: None,
+            })
+        };
+        let kept_limits = empty_limits();
+        let next_limits = empty_limits();
+        let failed = switch(
+            &[proxy_tx, fail_tx],
+            Some(&node.route),
+            &node.workers,
+            &node.served,
+            (2, Box::new(drop)),
+            &modules(None),
+            Some((&next_limits, &kept_limits)),
+            (kept_numerics, next_numerics),
+        );
+        assert!(failed.is_err(), "failing SetGraphs must fail switch_whole");
+        forwarder.join().unwrap();
+        failing.join().unwrap();
+
+        let events = seen.lock().unwrap().clone();
+        assert_eq!(
+            events.iter().filter(|e| e.as_str() == "Halt").count(),
+            1,
+            "rollback must stay inside the same single boundary: {events:?}"
+        );
+        assert_eq!(
+            events.iter().filter(|e| e.as_str() == "Resume").count(),
+            1,
+            "must never send an intermediate Resume in a half-switched state: {events:?}"
+        );
+        assert_eq!(
+            events,
+            vec![
+                "Prepare",
+                "Halt",
+                "SetSchedule",
+                "Numerics(trial, force_preempt=false)",
+                "SetGraphs",
+                "RollbackSchedule",
+                "Numerics(kept, force_preempt=true)",
+                "SetGraphs",
+                "Resume",
+            ],
+            "switch_whole rollback sequence inside one quiescent boundary"
+        );
+        assert_eq!(node.served.kernels(), 1);
+        assert_eq!(node.served.schedule(), 1);
+        assert_eq!(serving(&node), [1]);
+        assert!(holds_one(&node));
+        assert!(!keeps_a_schedule(&node));
     });
-
-    let empty_limits = || {
-        Arc::new(crate::scheduler::GraphLimits {
-            config: proto::config::SchedulerConfig::default(),
-            buckets: Vec::new(),
-            functions: Vec::new(),
-            max_logprobs: 0,
-            model: None,
-        })
-    };
-    let kept_limits = empty_limits();
-    let next_limits = empty_limits();
-    let failed = switch(
-        &[proxy_tx, fail_tx],
-        Some(&node.route),
-        &node.workers,
-        &node.served,
-        (2, Box::new(drop)),
-        &modules(None),
-        Some((&next_limits, &kept_limits)),
-        (kept_numerics, next_numerics),
-    );
-    assert!(failed.is_err(), "failing SetGraphs must fail switch_whole");
-    forwarder.join().unwrap();
-    failing.join().unwrap();
-
-    let events = seen.lock().unwrap().clone();
-    assert_eq!(
-        events.iter().filter(|e| e.as_str() == "Halt").count(),
-        1,
-        "rollback must stay inside the same single boundary: {events:?}"
-    );
-    assert_eq!(
-        events.iter().filter(|e| e.as_str() == "Resume").count(),
-        1,
-        "must never send an intermediate Resume in a half-switched state: {events:?}"
-    );
-    assert_eq!(
-        events,
-        vec![
-            "Prepare",
-            "Halt",
-            "SetSchedule",
-            "Numerics(trial, force_preempt=false)",
-            "SetGraphs",
-            "RollbackSchedule",
-            "Numerics(kept, force_preempt=true)",
-            "SetGraphs",
-            "Resume",
-        ],
-        "switch_whole rollback sequence inside one quiescent boundary"
-    );
-    assert_eq!(node.served.kernels(), 1);
-    assert_eq!(node.served.schedule(), 1);
-    assert_eq!(serving(&node), [1]);
-    assert!(holds_one(&node));
-    assert!(!keeps_a_schedule(&node));
 }
 
 #[test]
 fn boundary_reclamation_succeeds_on_meta_workers_without_blocking() {
-    let node = Node::start();
-    reclaim_local(&node.workers, &node.binding).unwrap();
-    reclaim_at_boundary(&node.schedulers, &node.workers, &node.binding).unwrap();
-    // Empty schedulers (peer process) is a no-op outside the scheduler node's boundary.
-    reclaim_at_boundary(&[], &node.workers, &node.binding).unwrap();
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let node = Node::start(background);
+        reclaim_local(background, &node.workers, &node.binding).unwrap();
+        reclaim_at_boundary(background, &node.schedulers, &node.workers, &node.binding).unwrap();
+        // Empty schedulers (peer process) is a no-op outside the scheduler node's boundary.
+        reclaim_at_boundary(background, &[], &node.workers, &node.binding).unwrap();
+    });
 }
 
 /// The module key `index` names, as a launch entry writes it.
@@ -443,7 +465,7 @@ fn entries(modules: &[u8]) -> BTreeSet<ops::LaunchRecord> {
         .map(|&index| {
             ops::LaunchRecord::new(
                 "gemm",
-                format!("gemm/{index} package {}", module(index)),
+                ops::LaunchKey::registered(format!("gemm/{index}"), "package", vec![module(index)]),
                 "",
             )
         })
@@ -588,11 +610,8 @@ impl crate::runner::Runner for SourceCheckRunner {
         )
     }
 
-    fn copy(
-        &mut self,
-        _: &[crate::storage::pool::BlockCopy],
-    ) -> platform::Event<platform::Pending, crate::worker::Result<()>> {
-        platform::Event::pending(Ok(()), Vec::new(), Vec::new())
+    fn copy(&mut self, _: &[crate::storage::pool::BlockCopy]) -> crate::runner::CopyWork {
+        crate::runner::CopyWork::immediate(platform::Event::pending(Ok(()), Vec::new(), Vec::new()))
     }
 
     fn maps(&mut self, _: u8) -> bool {
@@ -601,6 +620,7 @@ impl crate::runner::Runner for SourceCheckRunner {
 
     fn measure(
         &self,
+        _: &platform::Background,
         _: &crate::runner::GraphOptions,
         _: Option<&crate::runner::model::Model>,
         kernels: &Arc<ops::Generation>,
@@ -618,89 +638,98 @@ impl crate::runner::Runner for SourceCheckRunner {
 /// epoch's narrower source table.
 #[test]
 fn generation_measurement_exposes_new_kernel_sources_from_stated_package() {
-    let old_text = "// existing kernel source";
-    let new_text = "// newly added kernel source";
-    let old_digest = builder::digest(old_text.as_bytes());
-    let new_digest = builder::digest(new_text.as_bytes());
-    service::keep_kernel_source(&old_digest, old_text.as_bytes()).unwrap();
-    service::keep_kernel_source(&new_digest, new_text.as_bytes()).unwrap();
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let old_text = "// existing kernel source";
+        let new_text = "// newly added kernel source";
+        let old_digest = builder::digest(old_text.as_bytes());
+        let new_digest = builder::digest(new_text.as_bytes());
+        service::keep_kernel_source(&old_digest, old_text.as_bytes()).unwrap();
+        service::keep_kernel_source(&new_digest, new_text.as_bytes()).unwrap();
 
-    let serving_sources = Arc::new(ops::compute::Sources::of([(
-        "builtin-kernels",
-        "existing.cu",
-        old_text,
-    )]));
-    let kernels =
-        Arc::new(crate::modules::kernels::meta_generation(1).with_sources(serving_sources));
-    let runner = SourceCheckRunner {
-        functions: vec!["decode".to_owned()],
-        graphs: crate::runner::graphs::Graphs::meta(Arc::clone(&kernels), 0),
-        expected_pkg: "builtin-kernels",
-        expected_file: "element/residual/gated_residual_norm_cuda.cu",
-    };
-    let worker = Arc::new(
-        crate::worker::Worker::spawn(
-            None,
-            vec![Box::new(runner)],
-            kernels,
-            crate::storage::pool::PageTable::new(crate::executor::tests::GROUP, &[(0, 64)], &[0]),
-            crate::worker::Watermark::new(crate::executor::tests::GROUP, 1, Vec::new()),
-            0,
-        )
-        .unwrap(),
-    );
+        let serving_sources = Arc::new(ops::compute::Sources::of([(
+            "builtin-kernels",
+            "existing.cu",
+            old_text,
+        )]));
+        let kernels =
+            Arc::new(crate::modules::kernels::meta_generation(1).with_sources(serving_sources));
+        let runner = SourceCheckRunner {
+            functions: vec!["decode".to_owned()],
+            graphs: crate::runner::graphs::Graphs::meta(Arc::clone(&kernels), 0),
+            expected_pkg: "builtin-kernels",
+            expected_file: "element/residual/gated_residual_norm_cuda.cu",
+        };
+        let worker = Arc::new(
+            crate::worker::Worker::spawn(
+                background,
+                None,
+                vec![Box::new(runner)],
+                kernels,
+                crate::storage::pool::PageTable::new(
+                    crate::executor::tests::GROUP,
+                    &[(0, 64)],
+                    &[0],
+                ),
+                crate::worker::Watermark::new(crate::executor::tests::GROUP, 1, Vec::new()),
+                0,
+                crate::worker::WorkerTelemetry::default(),
+            )
+            .unwrap(),
+        );
 
-    let config = testkit::serving::launch().engine_config;
-    let serving_opts = config.graph_options();
-    let mut stated = serving_opts.clone();
-    Arc::make_mut(&mut stated.builtins).kernels.insert(
-        "builtin-kernels".to_owned(),
-        BTreeMap::from([
-            ("existing.cu".to_owned(), old_digest),
-            (
-                "element/residual/gated_residual_norm_cuda.cu".to_owned(),
-                new_digest,
+        let config = testkit::serving::launch().engine_config;
+        let serving_opts = config.graph_options();
+        let mut stated = serving_opts.clone();
+        Arc::make_mut(&mut stated.builtins).kernels.insert(
+            "builtin-kernels".to_owned(),
+            BTreeMap::from([
+                ("existing.cu".to_owned(), old_digest),
+                (
+                    "element/residual/gated_residual_norm_cuda.cu".to_owned(),
+                    new_digest,
+                ),
+            ]),
+        );
+        let runners = crate::runner::GraphOptions {
+            buckets: crate::runner::buckets::Buckets::new(Vec::new()),
+            candidates: stated.max_logprobs,
+            drafts: stated.num_draft_tokens,
+            rejection_sampling: (
+                stated.rejection_sample_method,
+                stated.draft_sample_method,
+                stated.synthetic_acceptance_length,
             ),
-        ]),
-    );
-    let runners = crate::runner::GraphOptions {
-        buckets: crate::runner::buckets::Buckets::new(Vec::new()),
-        candidates: stated.max_logprobs,
-        drafts: stated.num_draft_tokens,
-        rejection_sampling: (
-            stated.rejection_sample_method,
-            stated.draft_sample_method,
-            stated.synthetic_acceptance_length,
-        ),
-        drafter: stated.drafter.as_ref().map(std::path::PathBuf::from),
-        package: stated.package.clone(),
-        builtins: Arc::clone(&stated.builtins),
-    };
-    let options = Options {
-        stated,
-        runners,
-        reshapes: true,
-        recapture: false,
-        serving: serving_opts,
-    };
-    let binding = crate::process::topology::binding::WeightBinding::new(
-        Vec::new(),
-        crate::process::topology::binding::Target::of(&config, BTreeMap::new()),
-        Vec::new(),
-    );
+            drafter: stated.drafter.as_ref().map(std::path::PathBuf::from),
+            package: stated.package.clone(),
+            builtins: Arc::clone(&stated.builtins),
+        };
+        let options = Options {
+            stated,
+            runners,
+            reshapes: true,
+            recapture: false,
+            serving: serving_opts,
+        };
+        let binding = crate::process::topology::binding::WeightBinding::new(
+            Vec::new(),
+            crate::process::topology::binding::Target::of(&config, BTreeMap::new()),
+            Vec::new(),
+        );
 
-    let held = serving_kernels(&[Arc::clone(&worker)]).unwrap();
-    let sources = generation_sources(&options.stated, held.first()).unwrap();
-    let shapes = measure(
-        &[Arc::clone(&worker)],
-        &binding,
-        Some(&held),
-        &options.runners,
-        sources.as_ref(),
-    )
-    .unwrap();
-    assert_eq!(shapes.len(), 1);
-    worker.close_queue();
+        let held = serving_kernels(&[Arc::clone(&worker)]).unwrap();
+        let sources = generation_sources(&options.stated, held.first()).unwrap();
+        let shapes = measure(
+            background,
+            &[Arc::clone(&worker)],
+            &binding,
+            Some(&held),
+            &options.runners,
+            sources.as_ref(),
+        )
+        .unwrap();
+        assert_eq!(shapes.len(), 1);
+        worker.close_queue();
+    });
 }
 
 /// Scoped worker threads spawned by generation staging (`stage_modules`, `profile`,
@@ -709,53 +738,59 @@ fn generation_measurement_exposes_new_kernel_sources_from_stated_package() {
 /// build.
 #[test]
 fn generation_scoped_threads_inherit_non_meta_source_scope() {
-    let expected_build = Arc::new(builder::Build::new("sm_100a", "cuda-12.8", "triton-slot"));
-    let expected_sources = Arc::new(ops::compute::Sources::of([(
-        "builtin-kernels",
-        "slot_probe.cu",
-        "// slot source",
-    )]));
-    let scope = ops::SourceScope::with_build_and_sources(
-        Some(Arc::clone(&expected_build)),
-        Some(expected_sources),
-    );
-    let _scope_guard = scope.enter();
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let expected_build = Arc::new(builder::Build::new("sm_100a", "cuda-12.8", "triton-slot"));
+        let expected_sources = Arc::new(ops::compute::Sources::of([(
+            "builtin-kernels",
+            "slot_probe.cu",
+            "// slot source",
+        )]));
+        let scope = ops::SourceScope::with_build_and_sources(
+            Some(Arc::clone(&expected_build)),
+            Some(expected_sources),
+        );
+        let _scope_guard = scope.enter();
 
-    let observed: Vec<(Option<Arc<builder::Build>>, bool)> =
-        super::map_in_slot(0..4usize, "checking slot scope", |_rank, _item| {
-            let child_scope = ops::current_scope();
-            let build = child_scope.as_ref().and_then(ops::SourceScope::build);
-            let has_file = child_scope
-                .as_ref()
-                .is_some_and(|s| s.sources().file("builtin-kernels", "slot_probe.cu").is_ok());
-            Ok((build, has_file))
-        })
+        let observed: Vec<(Option<Arc<builder::Build>>, bool)> = super::map_in_slot(
+            background,
+            0..4usize,
+            "checking slot scope",
+            |_, _rank, _item| {
+                let child_scope = ops::current_scope();
+                let build = child_scope.as_ref().and_then(ops::SourceScope::build);
+                let has_file = child_scope
+                    .as_ref()
+                    .is_some_and(|s| s.sources().file("builtin-kernels", "slot_probe.cu").is_ok());
+                Ok((build, has_file))
+            },
+        )
         .unwrap();
 
-    assert_eq!(observed.len(), 4);
-    for (build, has_file) in observed {
-        let build = build.expect("scoped child thread must inherit parent Build");
-        assert_eq!(build.as_ref(), expected_build.as_ref());
-        assert_ne!(build.as_ref(), &builder::Build::new("meta", "meta", "meta"));
-        assert!(has_file, "scoped child thread must inherit parent sources");
-    }
+        assert_eq!(observed.len(), 4);
+        for (build, has_file) in observed {
+            let build = build.expect("scoped child thread must inherit parent Build");
+            assert_eq!(build.as_ref(), expected_build.as_ref());
+            assert_ne!(build.as_ref(), &builder::Build::new("meta", "meta", "meta"));
+            assert!(has_file, "scoped child thread must inherit parent sources");
+        }
 
-    // Named scoped helper threads (`rank-profile-*`) inherit the same slot scope too.
-    let slot_ctx = crate::process::control::host::EpochContext::current();
-    let named_build = std::thread::scope(|s| {
-        slot_ctx
-            .spawn_scoped_named(s, "gen-scope-test".to_owned(), || {
-                ops::current_scope().and_then(|sc| sc.build())
-            })
-            .unwrap()
-            .join()
-            .unwrap()
+        // Named scoped helper threads (`rank-profile-*`) inherit the same slot scope too.
+        let slot_ctx = crate::process::control::host::EpochContext::current();
+        let named_build = std::thread::scope(|s| {
+            slot_ctx
+                .spawn_scoped_named(s, "gen-scope-test".to_owned(), || {
+                    ops::current_scope().and_then(|sc| sc.build())
+                })
+                .unwrap()
+                .join()
+                .unwrap()
+        });
+        assert_eq!(named_build.as_deref(), Some(expected_build.as_ref()));
+
+        // Dropping the parent scope restores clean state on the calling thread.
+        drop(_scope_guard);
+        assert!(ops::current_scope().is_none());
     });
-    assert_eq!(named_build.as_deref(), Some(expected_build.as_ref()));
-
-    // Dropping the parent scope restores clean state on the calling thread.
-    drop(_scope_guard);
-    assert!(ops::current_scope().is_none());
 }
 
 /// Even when a generation has no uncached CUDA modules to load (`needs_load == false`),
@@ -764,58 +799,63 @@ fn generation_scoped_threads_inherit_non_meta_source_scope() {
 /// `Steady -> Preparing`.
 #[test]
 fn generation_kernels_runs_worker_prepare_inside_boundary_without_module_load() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    platform::background::run(platform::Admission::Immediate, |background| {
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let node = Node::start();
-    let markers = crate::profiling::markers::Markers::with_calibration_interval(
-        Vec::new(),
-        Arc::new(drop),
-        None,
-    )
-    .unwrap();
-    // Moving probe points forces `stage_kernels` to emit a `Plan::Kernels` preparation with zero
-    // uncached modules (`local_needs_load == false`).
-    markers.place(2, Arc::new(BTreeSet::from(["probe_point".to_owned()])));
+        let node = Node::start(background);
+        let markers = crate::profiling::markers::Markers::with_calibration_interval(
+            background,
+            Vec::new(),
+            Arc::new(drop),
+            None,
+        )
+        .unwrap();
+        // Moving probe points forces `stage_kernels` to emit a `Plan::Kernels` preparation with zero
+        // uncached modules (`local_needs_load == false`).
+        markers.place(2, Arc::new(BTreeSet::from(["probe_point".to_owned()])));
 
-    let boundary_calls = AtomicUsize::new(0);
-    let prepared_before_boundary = AtomicUsize::new(0);
-    let prepared_after_boundary = AtomicUsize::new(0);
-    let workers = &node.workers;
-    let schedulers = &node.schedulers;
-    let boundary = |job: Box<dyn FnOnce() -> anyhow::Result<()> + Send>| -> anyhow::Result<()> {
-        boundary_calls.fetch_add(1, Ordering::SeqCst);
-        if workers.iter().any(|w| w.order(2).is_some()) {
-            prepared_before_boundary.fetch_add(1, Ordering::SeqCst);
+        let boundary_calls = AtomicUsize::new(0);
+        let prepared_before_boundary = AtomicUsize::new(0);
+        let prepared_after_boundary = AtomicUsize::new(0);
+        let workers = &node.workers;
+        let schedulers = &node.schedulers;
+        let boundary = |job: BoundaryJob| -> anyhow::Result<()> {
+            boundary_calls.fetch_add(1, Ordering::SeqCst);
+            if workers.iter().any(|w| w.order(2).is_some()) {
+                prepared_before_boundary.fetch_add(1, Ordering::SeqCst);
+            }
+            let outcome =
+                crate::process::updates::epoch::at_boundary(schedulers, || job(background));
+            if workers.iter().all(|w| w.order(2).is_some()) {
+                prepared_after_boundary.fetch_add(1, Ordering::SeqCst);
+            }
+            outcome
+        };
+
+        super::kernels(
+            background,
+            &node.workers,
+            (2, None),
+            &node.binding,
+            None,
+            Some(&markers),
+            (&boundary, &|_| Ok(())),
+        )
+        .unwrap();
+
+        assert_eq!(boundary_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(prepared_before_boundary.load(Ordering::SeqCst), 0);
+        assert_eq!(prepared_after_boundary.load(Ordering::SeqCst), 1);
+        assert!(node.workers.iter().all(|w| w.order(2).is_some()));
+
+        for worker in &node.workers {
+            let rolled = worker.rollback(2).unwrap();
+            assert!(matches!(
+                rolled.wait_timeout(LONG),
+                Some(Status::Success(_))
+            ));
         }
-        let outcome = crate::process::updates::epoch::at_boundary(schedulers, job);
-        if workers.iter().all(|w| w.order(2).is_some()) {
-            prepared_after_boundary.fetch_add(1, Ordering::SeqCst);
-        }
-        outcome
-    };
-
-    super::kernels(
-        &node.workers,
-        (2, None),
-        &node.binding,
-        None,
-        Some(&markers),
-        (&boundary, &|_| Ok(())),
-    )
-    .unwrap();
-
-    assert_eq!(boundary_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(prepared_before_boundary.load(Ordering::SeqCst), 0);
-    assert_eq!(prepared_after_boundary.load(Ordering::SeqCst), 1);
-    assert!(node.workers.iter().all(|w| w.order(2).is_some()));
-
-    for worker in &node.workers {
-        let rolled = worker.rollback(2).unwrap();
-        assert!(matches!(
-            rolled.wait_timeout(LONG),
-            Some(Status::Success(_))
-        ));
-    }
+    });
 }
 
 /// The staging of a generation states whether the runners compute it in shapes of their own,
@@ -823,78 +863,83 @@ fn generation_kernels_runs_worker_prepare_inside_boundary_without_module_load() 
 /// runner's shape, and one whose options shape the runners otherwise is staged in shapes.
 #[test]
 fn a_generations_staging_states_whether_its_runners_compute_it_in_shapes_of_their_own() {
-    let node = Node::start();
-    let schedulers = &node.schedulers;
-    let boundary = |job: Box<dyn FnOnce() -> anyhow::Result<()> + Send>| -> anyhow::Result<()> {
-        crate::process::updates::epoch::at_boundary(schedulers, job)
-    };
-    let give_back = |generation: u64| {
-        for worker in &node.workers {
-            let rolled = worker.rollback(generation).unwrap();
-            assert!(matches!(
-                rolled.wait_timeout(LONG),
-                Some(Status::Success(_))
-            ));
-        }
-    };
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let node = Node::start(background);
+        let schedulers = &node.schedulers;
+        let boundary = |job: BoundaryJob| -> anyhow::Result<()> {
+            crate::process::updates::epoch::at_boundary(schedulers, || job(background))
+        };
+        let give_back = |generation: u64| {
+            for worker in &node.workers {
+                let rolled = worker.rollback(generation).unwrap();
+                assert!(matches!(
+                    rolled.wait_timeout(LONG),
+                    Some(Status::Success(_))
+                ));
+            }
+        };
 
-    // Other probe points alone: the generation captures the serving shapes' buckets again.
-    let markers = crate::profiling::markers::Markers::with_calibration_interval(
-        Vec::new(),
-        Arc::new(drop),
-        None,
-    )
-    .unwrap();
-    markers.place(2, Arc::new(BTreeSet::from(["probe_point".to_owned()])));
-    let (_, reshaped) = super::kernels(
-        &node.workers,
-        (2, None),
-        &node.binding,
-        None,
-        Some(&markers),
-        (&boundary, &|_| Ok(())),
-    )
-    .unwrap();
-    assert!(!reshaped);
-    give_back(2);
+        // Other probe points alone: the generation captures the serving shapes' buckets again.
+        let markers = crate::profiling::markers::Markers::with_calibration_interval(
+            background,
+            Vec::new(),
+            Arc::new(drop),
+            None,
+        )
+        .unwrap();
+        markers.place(2, Arc::new(BTreeSet::from(["probe_point".to_owned()])));
+        let (_, reshaped) = super::kernels(
+            background,
+            &node.workers,
+            (2, None),
+            &node.binding,
+            None,
+            Some(&markers),
+            (&boundary, &|_| Ok(())),
+        )
+        .unwrap();
+        assert!(!reshaped);
+        give_back(2);
 
-    // Other candidates: the model opens with them, so every runner's shape is measured again.
-    let config = testkit::serving::launch().engine_config;
-    let serving = config.graph_options();
-    let mut stated = serving.clone();
-    stated.max_logprobs += 1;
-    let runners = crate::runner::GraphOptions {
-        buckets: crate::runner::buckets::Buckets::new(Vec::new()),
-        candidates: stated.max_logprobs,
-        drafts: stated.num_draft_tokens,
-        rejection_sampling: (
-            stated.rejection_sample_method,
-            stated.draft_sample_method,
-            stated.synthetic_acceptance_length,
-        ),
-        drafter: stated.drafter.as_ref().map(std::path::PathBuf::from),
-        package: stated.package.clone(),
-        builtins: Arc::clone(&stated.builtins),
-    };
-    let options = Options {
-        reshapes: stated.reshapes(&serving),
-        stated,
-        runners,
-        recapture: false,
-        serving,
-    };
-    assert!(options.reshapes);
-    let (_, reshaped) = super::kernels(
-        &node.workers,
-        (3, Some(&options)),
-        &node.binding,
-        None,
-        None,
-        (&boundary, &|_| Ok(())),
-    )
-    .unwrap();
-    assert!(reshaped);
-    give_back(3);
+        // Other candidates: the model opens with them, so every runner's shape is measured again.
+        let config = testkit::serving::launch().engine_config;
+        let serving = config.graph_options();
+        let mut stated = serving.clone();
+        stated.max_logprobs += 1;
+        let runners = crate::runner::GraphOptions {
+            buckets: crate::runner::buckets::Buckets::new(Vec::new()),
+            candidates: stated.max_logprobs,
+            drafts: stated.num_draft_tokens,
+            rejection_sampling: (
+                stated.rejection_sample_method,
+                stated.draft_sample_method,
+                stated.synthetic_acceptance_length,
+            ),
+            drafter: stated.drafter.as_ref().map(std::path::PathBuf::from),
+            package: stated.package.clone(),
+            builtins: Arc::clone(&stated.builtins),
+        };
+        let options = Options {
+            reshapes: stated.reshapes(&serving),
+            stated,
+            runners,
+            recapture: false,
+            serving,
+        };
+        assert!(options.reshapes);
+        let (_, reshaped) = super::kernels(
+            background,
+            &node.workers,
+            (3, Some(&options)),
+            &node.binding,
+            None,
+            None,
+            (&boundary, &|_| Ok(())),
+        )
+        .unwrap();
+        assert!(reshaped);
+        give_back(3);
+    });
 }
 
 /// Verifies `PeerModules`' two-phase boundary coordination deterministically (no sleeps):
@@ -906,100 +951,102 @@ fn a_generations_staging_states_whether_its_runners_compute_it_in_shapes_of_thei
 ///    immediately without hanging.
 #[test]
 fn peer_modules_two_phase_combined_split_error_and_cancel() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
+    platform::background::run(platform::Admission::Immediate, |background| {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
 
-    let peer = Arc::new(super::PeerModules::default());
-    let bound = Duration::from_secs(5);
+        let peer = Arc::new(super::PeerModules::default());
+        let bound = Duration::from_secs(5);
 
-    // 1. Combined in-place flow on generation 2.
-    let combined_ran = Arc::new(AtomicBool::new(false));
-    std::thread::scope(|scope| {
-        let p = Arc::clone(&peer);
-        let ran = Arc::clone(&combined_ran);
-        let worker = scope.spawn(move || {
-            p.stage_combined_and_wait(
-                2,
-                Box::new(move || {
-                    ran.store(true, Ordering::SeqCst);
-                    Ok(())
-                }),
-            )
+        // 1. Combined in-place flow on generation 2.
+        let combined_ran = Arc::new(AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            let p = Arc::clone(&peer);
+            let ran = Arc::clone(&combined_ran);
+            let worker = scope.spawn(move || {
+                p.stage_combined_and_wait(
+                    2,
+                    Box::new(move |_| {
+                        ran.store(true, Ordering::SeqCst);
+                        Ok(())
+                    }),
+                )
+            });
+            assert!(!peer.await_staged(2).unwrap());
+            assert!(peer.await_prepare(2).unwrap());
+            assert!(!combined_ran.load(Ordering::SeqCst));
+            peer.run_prepare(background, 2).unwrap();
+            worker.join().unwrap().unwrap();
         });
-        assert!(!peer.await_staged(2).unwrap());
-        assert!(peer.await_prepare(2).unwrap());
-        assert!(!combined_ran.load(Ordering::SeqCst));
-        peer.run_prepare(2).unwrap();
-        worker.join().unwrap().unwrap();
-    });
-    assert!(combined_ran.load(Ordering::SeqCst));
+        assert!(combined_ran.load(Ordering::SeqCst));
 
-    // 2. Split two-phase flow on generation 3 (e.g., `Plan::Shapes` with uncached modules).
-    let phase1_ran = Arc::new(AtomicBool::new(false));
-    let phase2_ran = Arc::new(AtomicBool::new(false));
-    std::thread::scope(|scope| {
-        let p = Arc::clone(&peer);
-        let p1 = Arc::clone(&phase1_ran);
-        let p2 = Arc::clone(&phase2_ran);
-        let worker = scope.spawn(move || {
-            p.stage_and_wait(
-                3,
-                Box::new(move || {
-                    p1.store(true, Ordering::SeqCst);
-                    Ok(())
-                }),
-            )?;
-            p.stage_prepare_and_wait(
-                3,
-                Box::new(move || {
-                    p2.store(true, Ordering::SeqCst);
-                    Ok(())
-                }),
-            )
+        // 2. Split two-phase flow on generation 3 (e.g., `Plan::Shapes` with uncached modules).
+        let phase1_ran = Arc::new(AtomicBool::new(false));
+        let phase2_ran = Arc::new(AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            let p = Arc::clone(&peer);
+            let p1 = Arc::clone(&phase1_ran);
+            let p2 = Arc::clone(&phase2_ran);
+            let worker = scope.spawn(move || {
+                p.stage_and_wait(
+                    3,
+                    Box::new(move |_| {
+                        p1.store(true, Ordering::SeqCst);
+                        Ok(())
+                    }),
+                )?;
+                p.stage_prepare_and_wait(
+                    3,
+                    Box::new(move |_| {
+                        p2.store(true, Ordering::SeqCst);
+                        Ok(())
+                    }),
+                )
+            });
+            assert!(peer.await_staged(3).unwrap());
+            peer.run_load(background, 3).unwrap();
+            assert!(phase1_ran.load(Ordering::SeqCst));
+            assert!(!phase2_ran.load(Ordering::SeqCst));
+            assert!(peer.await_prepare(3).unwrap());
+            peer.run_prepare(background, 3).unwrap();
+            worker.join().unwrap().unwrap();
         });
-        assert!(peer.await_staged(3).unwrap());
-        peer.run_load(3).unwrap();
-        assert!(phase1_ran.load(Ordering::SeqCst));
-        assert!(!phase2_ran.load(Ordering::SeqCst));
-        assert!(peer.await_prepare(3).unwrap());
-        peer.run_prepare(3).unwrap();
-        worker.join().unwrap().unwrap();
-    });
-    assert!(phase2_ran.load(Ordering::SeqCst));
+        assert!(phase2_ran.load(Ordering::SeqCst));
 
-    // 3. Post-Phase-1 failure propagates immediately to `await_prepare`.
-    peer.finish_prepare_early(4, Err("off-boundary shape open failed".to_owned()));
-    let err = peer.await_prepare(4).unwrap_err();
-    assert!(
-        err.to_string().contains("off-boundary shape open failed"),
-        "{err:#}"
-    );
+        // 3. Post-Phase-1 failure propagates immediately to `await_prepare`.
+        peer.finish_prepare_early(4, Err("off-boundary shape open failed".to_owned()));
+        let err = peer.await_prepare(4).unwrap_err();
+        assert!(
+            err.to_string().contains("off-boundary shape open failed"),
+            "{err:#}"
+        );
 
-    // 4. Cancelling generation 5 wakes a parked combined waiter with the reason and causes
-    //    `run_prepare` to fail instead of silently succeeding after cancellation.
-    std::thread::scope(|scope| {
-        let p = Arc::clone(&peer);
-        let (staged_tx, staged_rx) = crossbeam_channel::bounded(1);
-        let worker = scope.spawn(move || {
-            let res = p.stage_combined_and_wait(5, Box::new(|| Ok(())));
-            let _ = staged_tx.send(());
-            res
+        // 4. Cancelling generation 5 wakes a parked combined waiter with the reason and causes
+        //    `run_prepare` to fail instead of silently succeeding after cancellation.
+        std::thread::scope(|scope| {
+            let p = Arc::clone(&peer);
+            let (staged_tx, staged_rx) = crossbeam_channel::bounded(1);
+            let worker = scope.spawn(move || {
+                let res = p.stage_combined_and_wait(5, Box::new(|_| Ok(())));
+                let _ = staged_tx.send(());
+                res
+            });
+            assert!(!peer.await_staged(5).unwrap());
+            assert!(peer.await_prepare(5).unwrap());
+            peer.cancel(5, "leader rolled back");
+            let _ = staged_rx.recv_timeout(bound);
+            let err = worker.join().unwrap().unwrap_err();
+            assert!(err.to_string().contains("leader rolled back"), "{err:#}");
         });
-        assert!(!peer.await_staged(5).unwrap());
-        assert!(peer.await_prepare(5).unwrap());
-        peer.cancel(5, "leader rolled back");
-        let _ = staged_rx.recv_timeout(bound);
-        let err = worker.join().unwrap().unwrap_err();
-        assert!(err.to_string().contains("leader rolled back"), "{err:#}");
-    });
-    assert!(peer.run_prepare(5).is_err());
+        assert!(peer.run_prepare(background, 5).is_err());
 
-    // 5. Multi-peer broadcast no-op: a peer that finished early without needing Phase 2 returns
-    //    `false` from `await_prepare` and treats a subsequent broadcast `run_prepare` as `Ok(())`.
-    peer.finish_early(6, Ok(()));
-    assert!(!peer.await_staged(6).unwrap());
-    assert!(!peer.await_prepare(6).unwrap());
-    peer.run_prepare(6).unwrap();
+        // 5. Multi-peer broadcast no-op: a peer that finished early without needing Phase 2 returns
+        //    `false` from `await_prepare` and treats a subsequent broadcast `run_prepare` as `Ok(())`.
+        peer.finish_early(6, Ok(()));
+        assert!(!peer.await_staged(6).unwrap());
+        assert!(!peer.await_prepare(6).unwrap());
+        peer.run_prepare(background, 6).unwrap();
+    });
 }
 
 /// Cross-node synchronized prepare regression: when a peer stages a generation ahead of the
@@ -1008,202 +1055,215 @@ fn peer_modules_two_phase_combined_split_error_and_cancel() {
 /// boundary; both execute `worker.prepare` synchronously inside that single boundary.
 #[test]
 fn generation_kernels_synchronizes_leader_and_peer_prepare_inside_one_boundary() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
+    platform::background::run(platform::Admission::Immediate, |background| {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
 
-    use crate::executor::Route;
-    use crate::executor::messages::{DataOperation, OperatedReply};
-    use crate::executor::peers::{Liveness, Remote, accept, register};
-    use crate::executor::upstream::{Operate, PeerCancelHooks, Upstream};
-    use crate::process::topology::binding::{Target, WeightBinding};
+        use crate::executor::Route;
+        use crate::executor::messages::{DataOperation, OperatedReply};
+        use crate::executor::peers::{Liveness, Remote, accept, register};
+        use crate::executor::upstream::{Operate, PeerCancelHooks, Upstream};
+        use crate::process::topology::binding::{Target, WeightBinding};
 
-    let leader = Node::start();
-    let config = testkit::serving::launch().engine_config;
-    let peer_kernels = Arc::new(crate::modules::kernels::meta_generation(1));
-    let peer_runner = SourceCheckRunner {
-        functions: vec!["decode".to_owned()],
-        graphs: crate::runner::graphs::Graphs::meta(Arc::clone(&peer_kernels), 0),
-        expected_pkg: "builtin-kernels",
-        expected_file: "unused.cu",
-    };
-    let peer_worker = Arc::new(
-        crate::worker::Worker::spawn(
-            None,
-            vec![Box::new(peer_runner)],
-            peer_kernels,
-            crate::storage::pool::PageTable::new(crate::executor::tests::GROUP, &[(0, 64)], &[0]),
-            crate::worker::Watermark::new(crate::executor::tests::GROUP, 1, Vec::new()),
-            0,
-        )
-        .unwrap(),
-    );
-    let peer_binding = Arc::new(WeightBinding::new(
-        Vec::new(),
-        Target::of(&config, BTreeMap::new()),
-        Vec::new(),
-    ));
-    let peer_modules = Arc::new(super::PeerModules::default());
-
-    let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
-    let address = listener.endpoint().to_string();
-    let op_modules = Arc::clone(&peer_modules);
-    let peer_operate: Operate = std::sync::Arc::new(move |operation| match operation {
-        DataOperation::AwaitModules { generation } => op_modules
-            .await_staged(generation)
-            .map(OperatedReply::Bool)
-            .map_err(|e| {
-                crate::executor::messages::MainProcessResponseError::non_fatal(format!("{e:#}"))
-            }),
-        DataOperation::LoadModules { generation } => op_modules
-            .run_load(generation)
-            .map(|()| OperatedReply::Unit)
-            .map_err(|e| {
-                crate::executor::messages::MainProcessResponseError::non_fatal(format!("{e:#}"))
-            }),
-        DataOperation::AwaitRoom { generation } => op_modules
-            .await_room(generation)
-            .map(OperatedReply::Room)
-            .map_err(|e| {
-                crate::executor::messages::MainProcessResponseError::non_fatal(format!("{e:#}"))
-            }),
-        DataOperation::RoomMade { generation } => op_modules
-            .room_made(generation)
-            .map(|()| OperatedReply::Unit)
-            .map_err(|e| {
-                crate::executor::messages::MainProcessResponseError::non_fatal(format!("{e:#}"))
-            }),
-        DataOperation::AwaitPrepare { generation } => op_modules
-            .await_prepare(generation)
-            .map(OperatedReply::Bool)
-            .map_err(|e| {
-                crate::executor::messages::MainProcessResponseError::non_fatal(format!("{e:#}"))
-            }),
-        DataOperation::PrepareWorkers { generation } => op_modules
-            .run_prepare(generation)
-            .map(|()| OperatedReply::Unit)
-            .map_err(|e| {
-                crate::executor::messages::MainProcessResponseError::non_fatal(format!("{e:#}"))
-            }),
-        other => Err(
-            crate::executor::messages::MainProcessResponseError::non_fatal(format!(
-                "unexpected test data operation: {other:?}"
-            )),
-        ),
-    });
-
-    let cancel_modules = Arc::clone(&peer_modules);
-    let close_modules = Arc::clone(&peer_modules);
-    let hooks = PeerCancelHooks {
-        on_cancel_prepare: Some(Arc::new(move |generation, reason| {
-            cancel_modules.cancel(generation, reason);
-        })),
-        on_disconnect: Some(Arc::new(move |reason| {
-            close_modules.close(reason);
-        })),
-    };
-    let upstream_thread = std::thread::spawn(move || {
-        let channel = register(&address, 1, 1, Duration::from_secs(5)).unwrap();
-        let route = Arc::new(Route::new(Vec::new(), Vec::new(), Vec::new()).unwrap());
-        let liveness = Liveness::new(Arc::new(|| {}));
-        Upstream::serve(channel, route, liveness, peer_operate, hooks).unwrap()
-    });
-    let (peer_rank, channel) = accept(&listener, 1, 1, Duration::from_secs(5))
-        .unwrap()
-        .pop()
-        .unwrap();
-    let remote = Remote::spawn(peer_rank, channel, Liveness::new(Arc::new(|| {}))).unwrap();
-    let upstream = upstream_thread.join().unwrap();
-
-    let leader_binding = Arc::new(WeightBinding::new(
-        Vec::new(),
-        Target::of(&config, BTreeMap::new()),
-        vec![(vec![crate::executor::tests::GROUP], Arc::clone(&remote))],
-    ));
-
-    let leader_markers = crate::profiling::markers::Markers::with_calibration_interval(
-        Vec::new(),
-        Arc::new(drop),
-        None,
-    )
-    .unwrap();
-    let peer_markers = crate::profiling::markers::Markers::with_calibration_interval(
-        Vec::new(),
-        Arc::new(drop),
-        None,
-    )
-    .unwrap();
-    leader_markers.place(2, Arc::new(BTreeSet::from(["probe_point".to_owned()])));
-    peer_markers.place(2, Arc::new(BTreeSet::from(["probe_point".to_owned()])));
-
-    let boundary_calls = AtomicUsize::new(0);
-    let peer_workers = [Arc::clone(&peer_worker)];
-    std::thread::scope(|scope| {
-        let peer_task = scope.spawn(|| {
-            let unused_boundary =
-                |_job: Box<dyn FnOnce() -> anyhow::Result<()> + Send>| -> anyhow::Result<()> {
-                    anyhow::bail!("peer must coordinate through PeerModules, not local boundary")
-                };
-            super::kernels(
-                &peer_workers,
-                (2, None),
-                &peer_binding,
-                Some(&peer_modules),
-                Some(&peer_markers),
-                (&unused_boundary, &|_| Ok(())),
+        let leader = Node::start(background);
+        let config = testkit::serving::launch().engine_config;
+        let peer_kernels = Arc::new(crate::modules::kernels::meta_generation(1));
+        let peer_runner = SourceCheckRunner {
+            functions: vec!["decode".to_owned()],
+            graphs: crate::runner::graphs::Graphs::meta(Arc::clone(&peer_kernels), 0),
+            expected_pkg: "builtin-kernels",
+            expected_file: "unused.cu",
+        };
+        let peer_worker = Arc::new(
+            crate::worker::Worker::spawn(
+                background,
+                None,
+                vec![Box::new(peer_runner)],
+                peer_kernels,
+                crate::storage::pool::PageTable::new(
+                    crate::executor::tests::GROUP,
+                    &[(0, 64)],
+                    &[0],
+                ),
+                crate::worker::Watermark::new(crate::executor::tests::GROUP, 1, Vec::new()),
+                0,
+                crate::worker::WorkerTelemetry::default(),
             )
+            .unwrap(),
+        );
+        let peer_binding = Arc::new(WeightBinding::new(
+            Vec::new(),
+            Target::of(&config, BTreeMap::new()),
+            Vec::new(),
+        ));
+        let peer_modules = Arc::new(super::PeerModules::default());
+
+        let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = listener.endpoint().to_string();
+        let op_modules = Arc::clone(&peer_modules);
+        let peer_operate: Operate =
+            std::sync::Arc::new(move |background, operation| match operation {
+            DataOperation::AwaitModules { generation } => op_modules
+                .await_staged(generation)
+                .map(OperatedReply::Bool)
+                .map_err(|e| {
+                    crate::executor::messages::MainProcessResponseError::non_fatal(format!("{e:#}"))
+                }),
+            DataOperation::LoadModules { generation } => op_modules
+                .run_load(background, generation)
+                .map(|()| OperatedReply::Unit)
+                .map_err(|e| {
+                    crate::executor::messages::MainProcessResponseError::non_fatal(format!("{e:#}"))
+                }),
+            DataOperation::AwaitRoom { generation } => op_modules
+                .await_room(generation)
+                .map(OperatedReply::Room)
+                .map_err(|e| {
+                    crate::executor::messages::MainProcessResponseError::non_fatal(format!("{e:#}"))
+                }),
+            DataOperation::RoomMade { generation } => op_modules
+                .room_made(generation)
+                .map(|()| OperatedReply::Unit)
+                .map_err(|e| {
+                    crate::executor::messages::MainProcessResponseError::non_fatal(format!("{e:#}"))
+                }),
+            DataOperation::AwaitPrepare { generation } => op_modules
+                .await_prepare(generation)
+                .map(OperatedReply::Bool)
+                .map_err(|e| {
+                    crate::executor::messages::MainProcessResponseError::non_fatal(format!("{e:#}"))
+                }),
+            DataOperation::PrepareWorkers { generation } => op_modules
+                .run_prepare(background, generation)
+                .map(|()| OperatedReply::Unit)
+                .map_err(|e| {
+                    crate::executor::messages::MainProcessResponseError::non_fatal(format!("{e:#}"))
+                }),
+            other => Err(
+                crate::executor::messages::MainProcessResponseError::non_fatal(format!(
+                    "unexpected test data operation: {other:?}"
+                )),
+            ),
         });
 
-        let leader_workers = &leader.workers;
-        let schedulers = &leader.schedulers;
-        let peer_ref = &peer_worker;
-        let boundary = |job: Box<dyn FnOnce() -> anyhow::Result<()> + Send>| -> anyhow::Result<()> {
-            boundary_calls.fetch_add(1, Ordering::SeqCst);
-            assert!(
-                leader_workers.iter().all(|w| w.order(2).is_none()),
-                "leader must not enter Preparing before quiescent boundary"
-            );
-            assert!(
-                peer_ref.order(2).is_none(),
-                "peer must not enter Preparing before quiescent boundary"
-            );
-            let outcome = crate::process::updates::epoch::at_boundary(schedulers, job);
-            assert!(
-                leader_workers.iter().all(|w| w.order(2).is_some()),
-                "leader must finish worker.prepare inside boundary"
-            );
-            assert!(
-                peer_ref.order(2).is_some(),
-                "peer must finish worker.prepare inside boundary"
-            );
-            outcome
+        let cancel_modules = Arc::clone(&peer_modules);
+        let close_modules = Arc::clone(&peer_modules);
+        let hooks = PeerCancelHooks {
+            on_cancel_prepare: Some(Arc::new(move |generation, reason| {
+                cancel_modules.cancel(generation, reason);
+            })),
+            on_disconnect: Some(Arc::new(move |reason| {
+                close_modules.close(reason);
+            })),
         };
+        let upstream_thread = std::thread::spawn(move || {
+            let channel = register(&address, 1, 1, Duration::from_secs(5)).unwrap();
+            let route = Arc::new(Route::new(Vec::new(), Vec::new(), Vec::new()).unwrap());
+            let liveness = Liveness::new(Arc::new(|| {}));
+            Upstream::serve(channel, route, liveness, peer_operate, hooks).unwrap()
+        });
+        let (peer_rank, channel) = accept(&listener, 1, 1, Duration::from_secs(5))
+            .unwrap()
+            .pop()
+            .unwrap();
+        let remote = Remote::spawn(peer_rank, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+        let upstream = upstream_thread.join().unwrap();
 
-        super::kernels(
-            &leader.workers,
-            (2, None),
-            &leader_binding,
+        let leader_binding = Arc::new(WeightBinding::new(
+            Vec::new(),
+            Target::of(&config, BTreeMap::new()),
+            vec![(vec![crate::executor::tests::GROUP], Arc::clone(&remote))],
+        ));
+
+        let leader_markers = crate::profiling::markers::Markers::with_calibration_interval(
+            background,
+            Vec::new(),
+            Arc::new(drop),
             None,
-            Some(&leader_markers),
-            (&boundary, &|_| Ok(())),
         )
         .unwrap();
-        peer_task.join().unwrap().unwrap();
+        let peer_markers = crate::profiling::markers::Markers::with_calibration_interval(
+            background,
+            Vec::new(),
+            Arc::new(drop),
+            None,
+        )
+        .unwrap();
+        leader_markers.place(2, Arc::new(BTreeSet::from(["probe_point".to_owned()])));
+        peer_markers.place(2, Arc::new(BTreeSet::from(["probe_point".to_owned()])));
+
+        let boundary_calls = AtomicUsize::new(0);
+        let peer_workers = [Arc::clone(&peer_worker)];
+        std::thread::scope(|scope| {
+            let peer_task = background.spawn_in(scope, |background| {
+                let unused_boundary = |_job: BoundaryJob| -> anyhow::Result<()> {
+                    anyhow::bail!("peer must coordinate through PeerModules, not local boundary")
+                };
+                super::kernels(
+                    background,
+                    &peer_workers,
+                    (2, None),
+                    &peer_binding,
+                    Some(&peer_modules),
+                    Some(&peer_markers),
+                    (&unused_boundary, &|_| Ok(())),
+                )
+            });
+
+            let leader_workers = &leader.workers;
+            let schedulers = &leader.schedulers;
+            let peer_ref = &peer_worker;
+            let boundary = |job: BoundaryJob| -> anyhow::Result<()> {
+                boundary_calls.fetch_add(1, Ordering::SeqCst);
+                assert!(
+                    leader_workers.iter().all(|w| w.order(2).is_none()),
+                    "leader must not enter Preparing before quiescent boundary"
+                );
+                assert!(
+                    peer_ref.order(2).is_none(),
+                    "peer must not enter Preparing before quiescent boundary"
+                );
+                let outcome =
+                    crate::process::updates::epoch::at_boundary(schedulers, || job(background));
+                assert!(
+                    leader_workers.iter().all(|w| w.order(2).is_some()),
+                    "leader must finish worker.prepare inside boundary"
+                );
+                assert!(
+                    peer_ref.order(2).is_some(),
+                    "peer must finish worker.prepare inside boundary"
+                );
+                outcome
+            };
+
+            super::kernels(
+                background,
+                &leader.workers,
+                (2, None),
+                &leader_binding,
+                None,
+                Some(&leader_markers),
+                (&boundary, &|_| Ok(())),
+            )
+            .unwrap();
+            peer_task.join().unwrap().unwrap();
+        });
+
+        assert_eq!(boundary_calls.load(Ordering::SeqCst), 1);
+        assert!(leader.workers.iter().all(|w| w.order(2).is_some()));
+        assert!(peer_worker.order(2).is_some());
+
+        for worker in leader.workers.iter().chain(std::iter::once(&peer_worker)) {
+            let rolled = worker.rollback(2).unwrap();
+            assert!(matches!(
+                rolled.wait_timeout(LONG),
+                Some(Status::Success(_))
+            ));
+        }
+        remote.close();
+        upstream.close();
+        peer_worker.close_queue();
     });
-
-    assert_eq!(boundary_calls.load(Ordering::SeqCst), 1);
-    assert!(leader.workers.iter().all(|w| w.order(2).is_some()));
-    assert!(peer_worker.order(2).is_some());
-
-    for worker in leader.workers.iter().chain(std::iter::once(&peer_worker)) {
-        let rolled = worker.rollback(2).unwrap();
-        assert!(matches!(
-            rolled.wait_timeout(LONG),
-            Some(Status::Success(_))
-        ));
-    }
-    remote.close();
-    upstream.close();
-    peer_worker.close_queue();
 }
 
 /// The shapes of a peer take room in its GPUs' quotas that only the scheduler node can make, since
@@ -1238,7 +1298,7 @@ fn the_scheduler_node_makes_a_peers_room_with_its_own_before_the_peer_raises_its
     let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
     let address = listener.endpoint().to_string();
     let op_modules = Arc::clone(&peer_modules);
-    let peer_operate: Operate = Arc::new(move |operation| {
+    let peer_operate: Operate = Arc::new(move |_, operation| {
         let reply = match operation {
             DataOperation::AwaitRoom { generation } => {
                 op_modules.await_room(generation).map(OperatedReply::Room)
@@ -1409,7 +1469,7 @@ fn peer_disconnect_unblocks_peer_modules_prepare_and_operations_immediately() {
     let address = listener.endpoint().to_string();
 
     let op_modules = Arc::clone(&peer_modules);
-    let peer_operate: Operate = std::sync::Arc::new(move |operation| match operation {
+    let peer_operate: Operate = std::sync::Arc::new(move |_, operation| match operation {
         DataOperation::AwaitModules { generation } => op_modules
             .await_staged(generation)
             .map(OperatedReply::Bool)
@@ -1450,7 +1510,7 @@ fn peer_disconnect_unblocks_peer_modules_prepare_and_operations_immediately() {
     let (staged_tx, staged_rx) = crossbeam_channel::bounded::<anyhow::Result<()>>(1);
     let prep_modules = Arc::clone(&peer_modules);
     let prep_thread = std::thread::spawn(move || {
-        let res = prep_modules.stage_combined_and_wait(2, Box::new(|| Ok(())));
+        let res = prep_modules.stage_combined_and_wait(2, Box::new(|_| Ok(())));
         let _ = staged_tx.send(res);
     });
     // Also park `peer-operations` in `AwaitModules` for generation 3 (which never stages).
@@ -1502,7 +1562,7 @@ fn leader_prepare_cancel_broadcast_and_multi_peer_fail_fast() {
         let address = listener.endpoint().to_string();
 
         let op_modules = Arc::clone(&peer_modules);
-        let peer_operate: Operate = std::sync::Arc::new(move |operation| match operation {
+        let peer_operate: Operate = std::sync::Arc::new(move |_, operation| match operation {
             DataOperation::AwaitModules { generation } => op_modules
                 .await_staged(generation)
                 .map(OperatedReply::Bool)
@@ -1565,7 +1625,7 @@ fn leader_prepare_cancel_broadcast_and_multi_peer_fail_fast() {
     let (prep_tx, prep_rx) = crossbeam_channel::bounded::<anyhow::Result<()>>(1);
     let p1 = Arc::clone(&peer1_modules);
     let prep_thread = std::thread::spawn(move || {
-        let _ = prep_tx.send(p1.stage_combined_and_wait(2, Box::new(|| Ok(()))));
+        let _ = prep_tx.send(p1.stage_combined_and_wait(2, Box::new(|_| Ok(()))));
     });
     assert!(!peer1_modules.await_staged(2).unwrap());
     let pending_op = remote1
@@ -1623,14 +1683,14 @@ fn leader_prepare_cancel_broadcast_and_multi_peer_fail_fast() {
     // (`stage_and_wait`, even after `peer-operations` already woke from `await_staged(4)`) and
     // Phase 2 (`stage_combined_and_wait`) fail immediately with the propagated reason.
     let late_phase1 = peer2_modules
-        .stage_and_wait(4, Box::new(|| Ok(())))
+        .stage_and_wait(4, Box::new(|_| Ok(())))
         .expect_err("peer 2 Phase 1 must reject cancelled generation 4 after await_staged woke");
     assert!(
         format!("{late_phase1:#}").contains("peer 1 CUDA compile error"),
         "{late_phase1:#}"
     );
     let late_peer2 = peer2_modules
-        .stage_combined_and_wait(4, Box::new(|| Ok(())))
+        .stage_combined_and_wait(4, Box::new(|_| Ok(())))
         .expect_err("peer 2 Phase 2 must reject cancelled generation 4");
     assert!(
         format!("{late_peer2:#}").contains("peer 1 CUDA compile error"),
@@ -1665,14 +1725,14 @@ fn leader_prepare_cancel_broadcast_and_multi_peer_fail_fast() {
     assert!(!leader_binding.await_peer_modules(6).unwrap());
 
     let late_combined = peer2_modules
-        .stage_combined_and_wait(5, Box::new(|| Ok(())))
+        .stage_combined_and_wait(5, Box::new(|_| Ok(())))
         .expect_err("late stage_combined_and_wait(5) must observe retained Cancelled tombstone");
     assert!(
         format!("{late_combined:#}").contains("peer 1 graph prepare failed"),
         "{late_combined:#}"
     );
     let late_prepare = peer2_modules
-        .stage_prepare_and_wait(5, Box::new(|| Ok(())))
+        .stage_prepare_and_wait(5, Box::new(|_| Ok(())))
         .expect_err("late stage_prepare_and_wait(5) must observe retained Cancelled tombstone");
     assert!(
         format!("{late_prepare:#}").contains("peer 1 graph prepare failed"),
@@ -1692,96 +1752,98 @@ fn leader_prepare_cancel_broadcast_and_multi_peer_fail_fast() {
 /// cancellation immediately instead of blocking forever in `done_rx.recv()`.
 #[test]
 fn cancel_tombstone_persists_across_await_and_run_for_late_staging_threads() {
-    use std::time::Duration;
+    platform::background::run(platform::Admission::Immediate, |background| {
+        use std::time::Duration;
 
-    let modules = Arc::new(super::PeerModules::default());
+        let modules = Arc::new(super::PeerModules::default());
 
-    // Phase 1 (`self.load`): `await_staged` wakes on cancel first, `run_load` also fails, and
-    // a subsequent `stage_and_wait` from a late prepare thread still fails immediately.
-    let (await1_tx, await1_rx) = crossbeam_channel::bounded(1);
-    let m1 = Arc::clone(&modules);
-    let await1 = std::thread::spawn(move || {
-        let _ = await1_tx.send(m1.await_staged(10));
+        // Phase 1 (`self.load`): `await_staged` wakes on cancel first, `run_load` also fails, and
+        // a subsequent `stage_and_wait` from a late prepare thread still fails immediately.
+        let (await1_tx, await1_rx) = crossbeam_channel::bounded(1);
+        let m1 = Arc::clone(&modules);
+        let await1 = std::thread::spawn(move || {
+            let _ = await1_tx.send(m1.await_staged(10));
+        });
+        modules.cancel(10, "phase 1 cancelled by leader");
+        let err_await1 = await1_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("await_staged must wake immediately on cancel")
+            .expect_err("cancelled await_staged must return Err");
+        assert!(
+            format!("{err_await1:#}").contains("phase 1 cancelled by leader"),
+            "{err_await1:#}"
+        );
+        await1.join().unwrap();
+
+        let err_run1 = modules
+            .run_load(background, 10)
+            .expect_err("run_load must fail on retained Cancelled tombstone");
+        assert!(
+            format!("{err_run1:#}").contains("phase 1 cancelled by leader"),
+            "{err_run1:#}"
+        );
+
+        let (late1_tx, late1_rx) = crossbeam_channel::bounded(1);
+        let m1_late = Arc::clone(&modules);
+        let late1 = std::thread::spawn(move || {
+            let _ = late1_tx.send(m1_late.stage_and_wait(10, Box::new(|_| Ok(()))));
+        });
+        let err_late1 = late1_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("late stage_and_wait must NOT deadlock after await_staged/run_load saw cancel")
+            .expect_err("late stage_and_wait must fail with cancel reason");
+        assert!(
+            format!("{err_late1:#}").contains("phase 1 cancelled by leader"),
+            "{err_late1:#}"
+        );
+        late1.join().unwrap();
+
+        // Phase 2 (`self.prepare`): `await_prepare` wakes on cancel first, `run_prepare` also fails,
+        // and subsequent `stage_combined_and_wait` / `stage_prepare_and_wait` both fail immediately.
+        let (await2_tx, await2_rx) = crossbeam_channel::bounded(1);
+        let m2 = Arc::clone(&modules);
+        let await2 = std::thread::spawn(move || {
+            let _ = await2_tx.send(m2.await_prepare(11));
+        });
+        modules.cancel(11, "phase 2 cancelled by leader");
+        let err_await2 = await2_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("await_prepare must wake immediately on cancel")
+            .expect_err("cancelled await_prepare must return Err");
+        assert!(
+            format!("{err_await2:#}").contains("phase 2 cancelled by leader"),
+            "{err_await2:#}"
+        );
+        await2.join().unwrap();
+
+        let err_run2 = modules
+            .run_prepare(background, 11)
+            .expect_err("run_prepare must fail on retained Cancelled tombstone");
+        assert!(
+            format!("{err_run2:#}").contains("phase 2 cancelled by leader"),
+            "{err_run2:#}"
+        );
+
+        let (late2_tx, late2_rx) = crossbeam_channel::bounded(1);
+        let m2_late = Arc::clone(&modules);
+        let late2 = std::thread::spawn(move || {
+            let combined = m2_late.stage_combined_and_wait(11, Box::new(|_| Ok(())));
+            let prepare = m2_late.stage_prepare_and_wait(11, Box::new(|_| Ok(())));
+            let _ = late2_tx.send((combined, prepare));
+        });
+        let (res_combined, res_prepare) = late2_rx.recv_timeout(Duration::from_secs(2)).expect(
+            "late Phase 2 staging must NOT deadlock after await_prepare/run_prepare saw cancel",
+        );
+        let err_combined = res_combined.expect_err("late stage_combined_and_wait must fail");
+        let err_prepare = res_prepare.expect_err("late stage_prepare_and_wait must fail");
+        assert!(
+            format!("{err_combined:#}").contains("phase 2 cancelled by leader"),
+            "{err_combined:#}"
+        );
+        assert!(
+            format!("{err_prepare:#}").contains("phase 2 cancelled by leader"),
+            "{err_prepare:#}"
+        );
+        late2.join().unwrap();
     });
-    modules.cancel(10, "phase 1 cancelled by leader");
-    let err_await1 = await1_rx
-        .recv_timeout(Duration::from_secs(2))
-        .expect("await_staged must wake immediately on cancel")
-        .expect_err("cancelled await_staged must return Err");
-    assert!(
-        format!("{err_await1:#}").contains("phase 1 cancelled by leader"),
-        "{err_await1:#}"
-    );
-    await1.join().unwrap();
-
-    let err_run1 = modules
-        .run_load(10)
-        .expect_err("run_load must fail on retained Cancelled tombstone");
-    assert!(
-        format!("{err_run1:#}").contains("phase 1 cancelled by leader"),
-        "{err_run1:#}"
-    );
-
-    let (late1_tx, late1_rx) = crossbeam_channel::bounded(1);
-    let m1_late = Arc::clone(&modules);
-    let late1 = std::thread::spawn(move || {
-        let _ = late1_tx.send(m1_late.stage_and_wait(10, Box::new(|| Ok(()))));
-    });
-    let err_late1 = late1_rx
-        .recv_timeout(Duration::from_secs(2))
-        .expect("late stage_and_wait must NOT deadlock after await_staged/run_load saw cancel")
-        .expect_err("late stage_and_wait must fail with cancel reason");
-    assert!(
-        format!("{err_late1:#}").contains("phase 1 cancelled by leader"),
-        "{err_late1:#}"
-    );
-    late1.join().unwrap();
-
-    // Phase 2 (`self.prepare`): `await_prepare` wakes on cancel first, `run_prepare` also fails,
-    // and subsequent `stage_combined_and_wait` / `stage_prepare_and_wait` both fail immediately.
-    let (await2_tx, await2_rx) = crossbeam_channel::bounded(1);
-    let m2 = Arc::clone(&modules);
-    let await2 = std::thread::spawn(move || {
-        let _ = await2_tx.send(m2.await_prepare(11));
-    });
-    modules.cancel(11, "phase 2 cancelled by leader");
-    let err_await2 = await2_rx
-        .recv_timeout(Duration::from_secs(2))
-        .expect("await_prepare must wake immediately on cancel")
-        .expect_err("cancelled await_prepare must return Err");
-    assert!(
-        format!("{err_await2:#}").contains("phase 2 cancelled by leader"),
-        "{err_await2:#}"
-    );
-    await2.join().unwrap();
-
-    let err_run2 = modules
-        .run_prepare(11)
-        .expect_err("run_prepare must fail on retained Cancelled tombstone");
-    assert!(
-        format!("{err_run2:#}").contains("phase 2 cancelled by leader"),
-        "{err_run2:#}"
-    );
-
-    let (late2_tx, late2_rx) = crossbeam_channel::bounded(1);
-    let m2_late = Arc::clone(&modules);
-    let late2 = std::thread::spawn(move || {
-        let combined = m2_late.stage_combined_and_wait(11, Box::new(|| Ok(())));
-        let prepare = m2_late.stage_prepare_and_wait(11, Box::new(|| Ok(())));
-        let _ = late2_tx.send((combined, prepare));
-    });
-    let (res_combined, res_prepare) = late2_rx.recv_timeout(Duration::from_secs(2)).expect(
-        "late Phase 2 staging must NOT deadlock after await_prepare/run_prepare saw cancel",
-    );
-    let err_combined = res_combined.expect_err("late stage_combined_and_wait must fail");
-    let err_prepare = res_prepare.expect_err("late stage_prepare_and_wait must fail");
-    assert!(
-        format!("{err_combined:#}").contains("phase 2 cancelled by leader"),
-        "{err_combined:#}"
-    );
-    assert!(
-        format!("{err_prepare:#}").contains("phase 2 cancelled by leader"),
-        "{err_prepare:#}"
-    );
-    late2.join().unwrap();
 }

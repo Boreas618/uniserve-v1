@@ -47,24 +47,6 @@ fn shown(record: &[u8]) -> String {
 }
 
 /// Replays the trace whose inputs are in the file `inputs` (the completions
-/// are beside it, [`files`]) on a new buffer pool. Each completion the pool
-/// produces is checked against the run's, in order; the pool's own check
-/// holds after every input; and each task the run started is the next the
-/// pool started. With `states`, the pool's state in the model's terms is
-/// written there after every input ([`stated`], with [`classes`]), each
-/// after the step that led to it (`step N N+1 <input>`, [`stated_input`])
-/// and after the layout of the session ([`layout`]) whenever an input may
-/// change it. The owners stated are those an `Attach` names. A run's last
-/// completions may be missing from its file when the run stopped before it
-/// wrote them; any other difference is an error.
-///
-/// Returns how many inputs of the trace it replayed, and how many of them were requests
-/// taken.
-///
-/// # Errors
-///
-/// The first difference: the input after which it arose, with the run's
-/// record and the replay's.
 /// The `completed` words the pool of the trace `inputs` acted on, each as `(time, group,
 /// value)`: the time is the real time of the first clock record after it (the end of the
 /// interval in which the pool acted on it), or of the last clock record when none follows, in
@@ -101,6 +83,21 @@ pub fn completed_words(inputs: &Path) -> Result<Vec<(u64, u8, u64)>, String> {
     Ok(words)
 }
 
+/// Replays a buffer-pool trace (`inputs` and the completions file beside it, [`files`]) on a new
+/// buffer pool. Each completion the pool produces is checked against the run's, in order; the
+/// pool's own check holds after every input; and each task the run started is the next the pool
+/// started. With `states`, the pool's state in the model's terms is written there after every
+/// input (`stated`, with `classes`), each after the step that led to it
+/// (`step N N+1 <input>`, `stated_input`) and after the layout of the session (`layout`) whenever
+/// an input may change it. The owners stated are those an `Attach` names. A run's last
+/// completions may be missing from its file when the run stopped before it wrote them; any other
+/// difference is an error.
+///
+/// Returns how many inputs of the trace it replayed, and how many of them were requests taken.
+///
+/// # Errors
+///
+/// The first difference: the input after which it arose, with the run's record and the replay's.
 pub fn replay(inputs: &Path, mut states: Option<&mut dyn Write>) -> Result<(u64, u64), String> {
     let read =
         |path: &Path| std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()));

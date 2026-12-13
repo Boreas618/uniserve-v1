@@ -70,46 +70,66 @@ fn cancelling_an_epoch_releases_outstanding_resize_waits_and_preserves_ready_rep
 
 #[test]
 fn a_drain_with_no_request_replies_at_once() {
-    let node = Node::start();
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let node = Node::start(background);
 
-    let replies = drain(
-        &node.schedulers,
-        Some(Instant::now() + Duration::from_secs(3600)),
-        false,
-        false,
-    )
-    .unwrap();
-    assert_eq!(replies.len(), 1);
-    for reply in replies {
-        // Long before the deadline: a scheduler that holds no request has nothing to end.
-        assert_eq!(reply.recv_timeout(LONG), Ok(()));
-    }
+        let replies = drain(
+            &node.schedulers,
+            Some(Instant::now() + Duration::from_secs(3600)),
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(replies.len(), 1);
+        for reply in replies {
+            // Long before the deadline: a scheduler that holds no request has nothing to end.
+            assert_eq!(reply.recv_timeout(LONG), Ok(()));
+        }
+    });
 }
 
 #[test]
 fn a_release_after_a_shrink_withdraws_only_the_segments_past_the_units() {
-    let node = Node::start();
-    let kv = node.kv();
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let node = Node::start(background);
+        let kv = node.kv();
 
-    // The region keeps 31 units past its reserved one, units 1 to 31: segments 0 and 1 hold some
-    // of them, and segments 2 and 3, from unit 32 on, none.
-    let reached = ask(&node.schedulers, |reply| Message::Resize(kv, 31, reply)).unwrap();
-    assert_eq!(reached, [31]);
+        // The region keeps 31 units past its reserved one, units 1 to 31: segments 0 and 1 hold some
+        // of them, and segments 2 and 3, from unit 32 on, none.
+        let reached = ask(&node.schedulers, |reply| Message::Resize(kv, 31, reply)).unwrap();
+        assert_eq!(reached, [31]);
 
-    let (released, bytes) = release(&node.schedulers, &node.head, &node.binding, kv, 31).unwrap();
-    assert!(
-        released.iter().all(|(_, devices)| devices.is_empty()),
-        "a rank of the meta device has no GPU"
-    );
-    assert_eq!(bytes, 2 * u64::from(SEGMENT_UNITS) * UNIT_BYTES);
-    assert_eq!(node.segments_seen(2), [segment(0), segment(1)]);
+        let (released, bytes) = release(
+            background,
+            &node.schedulers,
+            &node.head,
+            &node.binding,
+            kv,
+            31,
+        )
+        .unwrap();
+        assert!(
+            released.iter().all(|(_, devices)| devices.is_empty()),
+            "a rank of the meta device has no GPU"
+        );
+        assert_eq!(bytes, 2 * u64::from(SEGMENT_UNITS) * UNIT_BYTES);
+        assert_eq!(node.segments_seen(2), [segment(0), segment(1)]);
 
-    // A region of no unit covers none of segment 0's units past the reserved one either.
-    let reached = ask(&node.schedulers, |reply| Message::Resize(kv, 0, reply)).unwrap();
-    assert_eq!(reached, [0]);
-    let (_, bytes) = release(&node.schedulers, &node.head, &node.binding, kv, 0).unwrap();
-    assert_eq!(bytes, 2 * u64::from(SEGMENT_UNITS) * UNIT_BYTES);
-    assert!(node.segments_seen(3).is_empty());
+        // A region of no unit covers none of segment 0's units past the reserved one either.
+        let reached = ask(&node.schedulers, |reply| Message::Resize(kv, 0, reply)).unwrap();
+        assert_eq!(reached, [0]);
+        let (_, bytes) = release(
+            background,
+            &node.schedulers,
+            &node.head,
+            &node.binding,
+            kv,
+            0,
+        )
+        .unwrap();
+        assert_eq!(bytes, 2 * u64::from(SEGMENT_UNITS) * UNIT_BYTES);
+        assert!(node.segments_seen(3).is_empty());
+    })
 }
 
 /// The growth a scheduler is told its region has outstanding follows the units the region's
@@ -119,33 +139,43 @@ fn a_release_after_a_shrink_withdraws_only_the_segments_past_the_units() {
 /// serves; and with no grow running and no other epoch's memory to return, none again.
 #[test]
 fn a_region_holding_fewer_units_than_it_serves_states_its_growth_while_a_grow_runs() {
-    let node = Node::start();
-    let kv = node.kv();
-    let serves = KV_UNITS - 1;
-    let (inbox, told) = crossbeam_channel::unbounded();
-    let schedulers = [inbox];
-    let growth = |told: &crossbeam_channel::Receiver<Message>| match told.try_recv() {
-        Ok(Message::Growing(region, units)) => {
-            assert_eq!(region, kv);
-            units
-        }
-        _ => panic!("the scheduler was told no growth"),
-    };
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let node = Node::start(background);
+        let kv = node.kv();
+        let serves = KV_UNITS - 1;
+        let (inbox, told) = crossbeam_channel::unbounded();
+        let schedulers = [inbox];
+        let growth = |told: &crossbeam_channel::Receiver<Message>| match told.try_recv() {
+            Ok(Message::Growing(region, units)) => {
+                assert_eq!(region, kv);
+                units
+            }
+            _ => panic!("the scheduler was told no growth"),
+        };
 
-    // Every segment held: the region holds what it serves, and grows no further.
-    state_growth(&schedulers, &node.head, &node.binding, true).unwrap();
-    assert_eq!(growth(&told), None);
+        // Every segment held: the region holds what it serves, and grows no further.
+        state_growth(&schedulers, &node.head, &node.binding, true).unwrap();
+        assert_eq!(growth(&told), None);
 
-    // Segments 2 and 3 released: segments 0 and 1 hold units 1 to 31 of the 63 it serves.
-    let reached = ask(&node.schedulers, |reply| Message::Resize(kv, 31, reply)).unwrap();
-    assert_eq!(reached, [31]);
-    release(&node.schedulers, &node.head, &node.binding, kv, 31).unwrap();
-    state_growth(&schedulers, &node.head, &node.binding, true).unwrap();
-    assert_eq!(growth(&told), Some(serves));
+        // Segments 2 and 3 released: segments 0 and 1 hold units 1 to 31 of the 63 it serves.
+        let reached = ask(&node.schedulers, |reply| Message::Resize(kv, 31, reply)).unwrap();
+        assert_eq!(reached, [31]);
+        release(
+            background,
+            &node.schedulers,
+            &node.head,
+            &node.binding,
+            kv,
+            31,
+        )
+        .unwrap();
+        state_growth(&schedulers, &node.head, &node.binding, true).unwrap();
+        assert_eq!(growth(&told), Some(serves));
 
-    // No grow runs, and no other epoch holds memory that returns to this device-less rank.
-    state_growth(&schedulers, &node.head, &node.binding, false).unwrap();
-    assert_eq!(growth(&told), None);
+        // No grow runs, and no other epoch holds memory that returns to this device-less rank.
+        state_growth(&schedulers, &node.head, &node.binding, false).unwrap();
+        assert_eq!(growth(&told), None);
+    })
 }
 
 /// The device cache's size is no layout (`kv_cache_config.max_tokens`): an epoch of the node's
@@ -157,46 +187,64 @@ fn a_region_holding_fewer_units_than_it_serves_states_its_growth_while_a_grow_ru
 /// finds in the region: what its blocks can take.
 #[test]
 fn an_epoch_of_the_same_layout_resizes_the_shared_region_to_its_own_capacity() {
-    let node = Node::start();
-    let kv = node.kv();
-    // Every unit past the padding unit, of the whole cache and of half of it.
-    let (whole, half) = (KV_UNITS - 1, KV_UNITS / 2 - 1);
-    assert_eq!(node.units_seen(READER), whole);
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let node = Node::start(background);
+        let kv = node.kv();
+        // Every unit past the padding unit, of the whole cache and of half of it.
+        let (whole, half) = (KV_UNITS - 1, KV_UNITS / 2 - 1);
+        assert_eq!(node.units_seen(READER), whole);
 
-    let target = node.successor(2, KV_UNITS / 2);
-    assert_eq!(
-        target.kv(),
-        kv,
-        "an epoch of the same layout names the node's region"
-    );
-    promote(
-        &target.schedulers,
-        Some(&target.head),
-        &target.binding,
-        false,
-    )
-    .unwrap();
-    assert_eq!(node.units_seen(READER), half);
+        let target = node.successor(background, 2, KV_UNITS / 2);
+        assert_eq!(
+            target.kv(),
+            kv,
+            "an epoch of the same layout names the node's region"
+        );
+        promote(
+            background,
+            &target.schedulers,
+            Some(&target.head),
+            &target.binding,
+            false,
+        )
+        .unwrap();
+        assert_eq!(node.units_seen(READER), half);
 
-    // The rollback: the node serves again, at its own size, and the target goes.
-    // Both `node` and `target` map all `whole` segments (neither withdrew segments), so `node`
-    // restores `whole` immediately without exposing any unmapped segment to `target`.
-    promote(&node.schedulers, Some(&node.head), &node.binding, false).unwrap();
-    assert_eq!(node.units_seen(READER), whole);
-    drop(target);
+        // The rollback: the node serves again, at its own size, and the target goes.
+        // Both `node` and `target` map all `whole` segments (neither withdrew segments), so `node`
+        // restores `whole` immediately without exposing any unmapped segment to `target`.
+        promote(
+            background,
+            &node.schedulers,
+            Some(&node.head),
+            &node.binding,
+            false,
+        )
+        .unwrap();
+        assert_eq!(node.units_seen(READER), whole);
+        drop(target);
 
-    let shrunk = node.successor(3, KV_UNITS / 2);
-    promote(
-        &shrunk.schedulers,
-        Some(&shrunk.head),
-        &shrunk.binding,
-        false,
-    )
-    .unwrap();
-    assert_eq!(node.units_seen(READER), half);
-    let grown = node.successor(4, KV_UNITS);
-    promote(&grown.schedulers, Some(&grown.head), &grown.binding, false).unwrap();
-    assert_eq!(node.units_seen(READER), whole);
+        let shrunk = node.successor(background, 3, KV_UNITS / 2);
+        promote(
+            background,
+            &shrunk.schedulers,
+            Some(&shrunk.head),
+            &shrunk.binding,
+            false,
+        )
+        .unwrap();
+        assert_eq!(node.units_seen(READER), half);
+        let grown = node.successor(background, 4, KV_UNITS);
+        promote(
+            background,
+            &grown.schedulers,
+            Some(&grown.head),
+            &grown.binding,
+            false,
+        )
+        .unwrap();
+        assert_eq!(node.units_seen(READER), whole);
+    })
 }
 
 /// A target of the same layout that maps extra segments past a still-open predecessor's shrunk
@@ -208,60 +256,78 @@ fn an_epoch_of_the_same_layout_resizes_the_shared_region_to_its_own_capacity() {
 /// segment.
 #[test]
 fn a_rollback_promotion_shrinks_the_region_off_the_targets_own_segments() {
-    let node = Node::start();
-    let kv = node.kv();
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let node = Node::start(background);
+        let kv = node.kv();
 
-    // The node gives back segments 2 and 3 to make room for the target: segments 0 and 1 hold
-    // units 1 to 31.
-    let reached = ask(&node.schedulers, |reply| Message::Resize(kv, 31, reply)).unwrap();
-    assert_eq!(reached, [31]);
-    release(&node.schedulers, &node.head, &node.binding, kv, 31).unwrap();
-
-    // The target maps segments 0 and 1, and its ranks create segment 2 under the target's name,
-    // which its head grants; while `node` is still open, `promote` caps at `node`'s live active
-    // units (`31`) so `node` never receives allocations inside `[31..47)`.
-    let target = node.successor(2, KV_UNITS);
-    let created = storage::Segment {
-        epoch: 2,
-        ordinal: 2,
-    };
-    target
-        .head
-        .grant("kv", &[(created, 2 * SEGMENT_UNITS, SEGMENT_UNITS)])
+        // The node gives back segments 2 and 3 to make room for the target: segments 0 and 1 hold
+        // units 1 to 31.
+        let reached = ask(&node.schedulers, |reply| Message::Resize(kv, 31, reply)).unwrap();
+        assert_eq!(reached, [31]);
+        release(
+            background,
+            &node.schedulers,
+            &node.head,
+            &node.binding,
+            kv,
+            31,
+        )
         .unwrap();
-    promote(
-        &target.schedulers,
-        Some(&target.head),
-        &target.binding,
-        false,
-    )
-    .unwrap();
-    assert_eq!(node.units_seen(READER), 2 * SEGMENT_UNITS - 1);
 
-    // The rollback: the node serves again over its own segments only.
-    promote(&node.schedulers, Some(&node.head), &node.binding, false).unwrap();
-    assert_eq!(node.units_seen(READER), 2 * SEGMENT_UNITS - 1);
-
-    // The target ends without withdrawing what it granted. Its segment holds no unit of a
-    // region, so it leaves the space (the Storage Server withdraws it once nothing live holds
-    // it; here the node's head stands in), and the node grants its own segment there.
-    drop(target);
-    node.head.withdraw("kv", created).unwrap();
-    let own = storage::Segment {
-        epoch: 1,
-        ordinal: 2,
-    };
-    node.head
-        .grant("kv", &[(own, 2 * SEGMENT_UNITS, SEGMENT_UNITS)])
+        // The target maps segments 0 and 1, and its ranks create segment 2 under the target's name,
+        // which its head grants; while `node` is still open, `promote` caps at `node`'s live active
+        // units (`31`) so `node` never receives allocations inside `[31..47)`.
+        let target = node.successor(background, 2, KV_UNITS);
+        let created = storage::Segment {
+            epoch: 2,
+            ordinal: 2,
+        };
+        target
+            .head
+            .grant("kv", &[(created, 2 * SEGMENT_UNITS, SEGMENT_UNITS)])
+            .unwrap();
+        promote(
+            background,
+            &target.schedulers,
+            Some(&target.head),
+            &target.binding,
+            false,
+        )
         .unwrap();
-    assert_eq!(
-        node.segments_seen(READER),
-        [segment(0), segment(1), segment(2)]
-    );
-    // Once alone on the shared region (`sessions == 1`), `grow_regions` expands cleanly into
-    // segment 2.
-    super::grow_regions(&node.schedulers, &node.head, &node.binding).unwrap();
-    assert_eq!(node.units_seen(READER), 3 * SEGMENT_UNITS - 1);
+        assert_eq!(node.units_seen(READER), 2 * SEGMENT_UNITS - 1);
+
+        // The rollback: the node serves again over its own segments only.
+        promote(
+            background,
+            &node.schedulers,
+            Some(&node.head),
+            &node.binding,
+            false,
+        )
+        .unwrap();
+        assert_eq!(node.units_seen(READER), 2 * SEGMENT_UNITS - 1);
+
+        // The target ends without withdrawing what it granted. Its segment holds no unit of a
+        // region, so it leaves the space (the Storage Server withdraws it once nothing live holds
+        // it; here the node's head stands in), and the node grants its own segment there.
+        drop(target);
+        node.head.withdraw("kv", created).unwrap();
+        let own = storage::Segment {
+            epoch: 1,
+            ordinal: 2,
+        };
+        node.head
+            .grant("kv", &[(own, 2 * SEGMENT_UNITS, SEGMENT_UNITS)])
+            .unwrap();
+        assert_eq!(
+            node.segments_seen(READER),
+            [segment(0), segment(1), segment(2)]
+        );
+        // Once alone on the shared region (`sessions == 1`), `grow_regions` expands cleanly into
+        // segment 2.
+        super::grow_regions(background, &node.schedulers, &node.head, &node.binding).unwrap();
+        assert_eq!(node.units_seen(READER), 3 * SEGMENT_UNITS - 1);
+    })
 }
 
 /// The daemon is told of a release once per host whose devices gave memory back: this
@@ -309,26 +375,28 @@ fn a_release_is_reported_once_per_host_its_ranks_gave_memory_back_on() {
 
 #[test]
 fn unshared_kv_units_selects_only_regions_owned_solely_by_this_epoch() {
-    let node = Node::start();
-    let kv = node.kv();
-    let (open, opened) = super::session(&node.head).unwrap();
-    // Epoch 1 owns every segment of its device KV region -> resized to its mapped units.
-    assert_eq!(
-        super::unshared_kv_units(&open, &opened, 0, 1),
-        vec![(kv, KV_UNITS - 1)]
-    );
-    // Epoch 2 mapping the same region sees epoch 1's segments -> shared, never resized early.
-    assert_eq!(super::unshared_kv_units(&open, &opened, 0, 2), Vec::new());
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let node = Node::start(background);
+        let kv = node.kv();
+        let (open, opened) = super::session(&node.head).unwrap();
+        // Epoch 1 owns every segment of its device KV region -> resized to its mapped units.
+        assert_eq!(
+            super::unshared_kv_units(&open, &opened, 0, 1),
+            vec![(kv, KV_UNITS - 1)]
+        );
+        // Epoch 2 mapping the same region sees epoch 1's segments -> shared, never resized early.
+        assert_eq!(super::unshared_kv_units(&open, &opened, 0, 2), Vec::new());
 
-    // A region with no granted segments yet returns none.
-    let mut ungranted = opened;
-    for segments in &mut ungranted.segments {
-        segments.clear();
-    }
-    assert_eq!(
-        super::unshared_kv_units(&open, &ungranted, 0, 1),
-        Vec::new()
-    );
+        // A region with no granted segments yet returns none.
+        let mut ungranted = opened;
+        for segments in &mut ungranted.segments {
+            segments.clear();
+        }
+        assert_eq!(
+            super::unshared_kv_units(&open, &ungranted, 0, 1),
+            Vec::new()
+        );
+    });
 }
 
 /// When a predecessor withdraws tail segments of a shared region while a successor already holds
@@ -337,106 +405,117 @@ fn unshared_kv_units_selects_only_regions_owned_solely_by_this_epoch() {
 /// the true tail with zero gap, while capping the local table to what this engine's ranks map.
 #[test]
 fn grant_held_reconciles_against_server_table_after_predecessor_withdrawal() {
-    use crate::storage::exclusive::CacheSegment;
-    use crate::storage::pool::info::CacheTable;
+    platform::background::run(platform::Admission::Immediate, |background| {
+        use crate::storage::exclusive::CacheSegment;
+        use crate::storage::pool::info::CacheTable;
 
-    let node = Node::start();
-    let kv = node.kv();
+        let node = Node::start(background);
+        let kv = node.kv();
 
-    // Epoch 2 opens while all 4 segments (`0..4`) are granted on the Storage Server.
-    let target = node.successor(2, KV_UNITS);
-    assert_eq!(
-        target.head.session().unwrap().1.segments[0].len(),
-        4,
-        "target initially caches all 4 segments from Open"
-    );
-
-    // Epoch 1 shrinks and withdraws segments 2 and 3 from the shared region (leaving `[0, 1]` on
-    // the Storage Server while `target`'s cached `opened.segments[0]` still has stale length 4).
-    let reached = ask(&node.schedulers, |reply| Message::Resize(kv, 31, reply)).unwrap();
-    assert_eq!(reached, [31]);
-    release(&node.schedulers, &node.head, &node.binding, kv, 31).unwrap();
-    assert_eq!(node.segments_seen(READER), [segment(0), segment(1)]);
-
-    // Case A (`kv_ro` after `pre_reclaim`): target holds 3 segments (`0..3`, i.e. 1 newly created
-    // segment past server's 2) despite stale local length 4 -> must grant segment 2 (`granted=1`,
-    // never `0`) and trim local table strictly to `[0, 1, 2]`.
-    let make_table = |held: u32| CacheTable {
-        segments: (0..4)
-            .map(|ordinal| CacheSegment {
-                epoch: 1,
-                ordinal,
-                units: SEGMENT_UNITS,
-            })
-            .collect(),
-        held,
-    };
-    let granted = super::grant_held(&target.head, 0, &[Some(make_table(3))]).unwrap();
-    assert_eq!(granted, 1);
-    assert_eq!(
-        node.segments_seen(READER),
-        [segment(0), segment(1), segment(2)]
-    );
-    assert_eq!(
-        target.head.session().unwrap().1.segments[0],
-        [segment(0), segment(1), segment(2)]
-    );
-
-    // Case B (`kv_rw` after predecessor withdrew tail while successor kept all 4 local segments):
-    // Epoch 1 withdraws segment 2 again (server has `[0, 1]`), then target promotes with all 4
-    // local segments (`held = 4`) -> must re-grant `[2, 3]` contiguously with zero gap.
-    {
-        let region_name = super::session(&node.head).unwrap().0.regions[0]
-            .name
-            .clone();
-        node.head.withdraw(&region_name, segment(2).0).unwrap();
-    }
-    assert_eq!(node.segments_seen(READER), [segment(0), segment(1)]);
-    let granted = super::grant_held(&target.head, 0, &[Some(make_table(4))]).unwrap();
-    assert_eq!(granted, 2);
-    assert_eq!(
-        node.segments_seen(READER),
-        [segment(0), segment(1), segment(2), segment(3)]
-    );
-    assert_eq!(
-        target.head.session().unwrap().1.segments[0],
-        [segment(0), segment(1), segment(2), segment(3)]
-    );
-
-    // Case C (rollback safety): if another epoch's segments lie above this engine's `held`,
-    // `grant_held` grants 0 and never extends this engine's local table past `held`.
-    let granted = super::grant_held(&node.head, 0, &[Some(make_table(2))]).unwrap();
-    assert_eq!(granted, 0);
-    assert_eq!(
-        node.head.session().unwrap().1.segments[0],
-        [segment(0), segment(1)]
-    );
-
-    // Case D (under-split stated.units on rollback/grow): when `stated.units` is lower than newly
-    // granted segments (`!missing.is_empty()`), `grant_held` raises `stated.units` to cover the
-    // mapped units; when `missing.is_empty()` (e.g. an explicit `arena_bytes` shrink), it leaves
-    // `stated.units` intact.
-    {
-        let head = &target.head;
-        let region_name = super::session(head).unwrap().0.regions[0].name.clone();
-        head.withdraw(&region_name, segment(3).0).unwrap();
-        head.set_region_units(0, 31).unwrap();
-        // `missing` is empty for `held = 3`: explicit smaller `stated.units` stays 31.
+        // Epoch 2 opens while all 4 segments (`0..4`) are granted on the Storage Server.
+        let target = node.successor(background, 2, KV_UNITS);
         assert_eq!(
-            super::grant_held(head, 0, &[Some(make_table(3))]).unwrap(),
-            0
+            target.head.session().unwrap().1.segments[0].len(),
+            4,
+            "target initially caches all 4 segments from Open"
         );
-        assert_eq!(super::session(head).unwrap().0.regions[0].units, 31);
-        // Granting newly created segment 3 (`held = 4`) raises `stated.units` to 63.
+
+        // Epoch 1 shrinks and withdraws segments 2 and 3 from the shared region (leaving `[0, 1]` on
+        // the Storage Server while `target`'s cached `opened.segments[0]` still has stale length 4).
+        let reached = ask(&node.schedulers, |reply| Message::Resize(kv, 31, reply)).unwrap();
+        assert_eq!(reached, [31]);
+        release(
+            background,
+            &node.schedulers,
+            &node.head,
+            &node.binding,
+            kv,
+            31,
+        )
+        .unwrap();
+        assert_eq!(node.segments_seen(READER), [segment(0), segment(1)]);
+
+        // Case A (`kv_ro` after `pre_reclaim`): target holds 3 segments (`0..3`, i.e. 1 newly created
+        // segment past server's 2) despite stale local length 4 -> must grant segment 2 (`granted=1`,
+        // never `0`) and trim local table strictly to `[0, 1, 2]`.
+        let make_table = |held: u32| CacheTable {
+            segments: (0..4)
+                .map(|ordinal| CacheSegment {
+                    epoch: 1,
+                    ordinal,
+                    units: SEGMENT_UNITS,
+                })
+                .collect(),
+            held,
+            mapped: held,
+        };
+        let granted = super::grant_held(&target.head, 0, &[Some(make_table(3))]).unwrap();
+        assert_eq!(granted, 1);
         assert_eq!(
-            super::grant_held(head, 0, &[Some(make_table(4))]).unwrap(),
-            1
+            node.segments_seen(READER),
+            [segment(0), segment(1), segment(2)]
         );
         assert_eq!(
-            super::session(head).unwrap().0.regions[0].units,
-            KV_UNITS - 1
+            target.head.session().unwrap().1.segments[0],
+            [segment(0), segment(1), segment(2)]
         );
-    }
+
+        // Case B (`kv_rw` after predecessor withdrew tail while successor kept all 4 local segments):
+        // Epoch 1 withdraws segment 2 again (server has `[0, 1]`), then target promotes with all 4
+        // local segments (`held = 4`) -> must re-grant `[2, 3]` contiguously with zero gap.
+        {
+            let region_name = super::session(&node.head).unwrap().0.regions[0]
+                .name
+                .clone();
+            node.head.withdraw(&region_name, segment(2).0).unwrap();
+        }
+        assert_eq!(node.segments_seen(READER), [segment(0), segment(1)]);
+        let granted = super::grant_held(&target.head, 0, &[Some(make_table(4))]).unwrap();
+        assert_eq!(granted, 2);
+        assert_eq!(
+            node.segments_seen(READER),
+            [segment(0), segment(1), segment(2), segment(3)]
+        );
+        assert_eq!(
+            target.head.session().unwrap().1.segments[0],
+            [segment(0), segment(1), segment(2), segment(3)]
+        );
+
+        // Case C (rollback safety): if another epoch's segments lie above this engine's `held`,
+        // `grant_held` grants 0 and never extends this engine's local table past `held`.
+        let granted = super::grant_held(&node.head, 0, &[Some(make_table(2))]).unwrap();
+        assert_eq!(granted, 0);
+        assert_eq!(
+            node.head.session().unwrap().1.segments[0],
+            [segment(0), segment(1)]
+        );
+
+        // Case D (under-split stated.units on rollback/grow): when `stated.units` is lower than newly
+        // granted segments (`!missing.is_empty()`), `grant_held` raises `stated.units` to cover the
+        // mapped units; when `missing.is_empty()` (e.g. an explicit `arena_bytes` shrink), it leaves
+        // `stated.units` intact.
+        {
+            let head = &target.head;
+            let region_name = super::session(head).unwrap().0.regions[0].name.clone();
+            head.withdraw(&region_name, segment(3).0).unwrap();
+            head.set_region_units(0, 31).unwrap();
+            // `missing` is empty for `held = 3`: explicit smaller `stated.units` stays 31.
+            assert_eq!(
+                super::grant_held(head, 0, &[Some(make_table(3))]).unwrap(),
+                0
+            );
+            assert_eq!(super::session(head).unwrap().0.regions[0].units, 31);
+            // Granting newly created segment 3 (`held = 4`) raises `stated.units` to 63.
+            assert_eq!(
+                super::grant_held(head, 0, &[Some(make_table(4))]).unwrap(),
+                1
+            );
+            assert_eq!(
+                super::session(head).unwrap().0.regions[0].units,
+                KV_UNITS - 1
+            );
+        }
+    })
 }
 
 /// A move can still refer to the last occupied segment even after the scheduler
@@ -446,26 +525,28 @@ fn grant_held_reconciles_against_server_table_after_predecessor_withdrawal() {
 fn an_occupied_tail_keeps_its_mapping_and_gives_no_writable_capacity() {
     use super::dual_arena::withdraw_for_migration;
 
-    let node = Node::start();
-    let mapped = KV_UNITS / SEGMENT_UNITS;
-    let full = (0..mapped).map(segment).collect::<Vec<_>>();
-    let growth = withdraw_for_migration(&node.head, 0, mapped, mapped - 1).unwrap();
-    assert_eq!(growth, 0);
-    assert_eq!(node.segments_seen(READER), full);
-    assert_eq!(node.units_seen(READER), KV_UNITS - 1);
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let node = Node::start(background);
+        let mapped = KV_UNITS / SEGMENT_UNITS;
+        let full = (0..mapped).map(segment).collect::<Vec<_>>();
+        let growth = withdraw_for_migration(&node.head, 0, mapped, mapped - 1).unwrap();
+        assert_eq!(growth, 0);
+        assert_eq!(node.segments_seen(READER), full);
+        assert_eq!(node.units_seen(READER), KV_UNITS - 1);
 
-    // Releasing the final segment leaves an occupied segment immediately below it.
-    // Ask for both, as a larger writable expansion would.
-    let retained = KV_UNITS - SEGMENT_UNITS - 1;
-    let reached = ask(&node.schedulers, |reply| {
-        Message::Resize(node.kv(), retained, reply)
-    })
-    .unwrap();
-    assert_eq!(reached, [retained]);
-    let growth = withdraw_for_migration(&node.head, 0, mapped, mapped - 2).unwrap();
-    assert_eq!(growth, 1);
-    assert_eq!(node.segments_seen(READER), full[..full.len() - 1]);
-    assert_eq!(node.units_seen(READER), retained);
+        // Releasing the final segment leaves an occupied segment immediately below it.
+        // Ask for both, as a larger writable expansion would.
+        let retained = KV_UNITS - SEGMENT_UNITS - 1;
+        let reached = ask(&node.schedulers, |reply| {
+            Message::Resize(node.kv(), retained, reply)
+        })
+        .unwrap();
+        assert_eq!(reached, [retained]);
+        let growth = withdraw_for_migration(&node.head, 0, mapped, mapped - 2).unwrap();
+        assert_eq!(growth, 1);
+        assert_eq!(node.segments_seen(READER), full[..full.len() - 1]);
+        assert_eq!(node.units_seen(READER), retained);
+    });
 }
 
 /// `withdraw_from_reclaim` never punches an interior gap in the Storage Server segment table when
@@ -474,58 +555,60 @@ fn an_occupied_tail_keeps_its_mapping_and_gives_no_writable_capacity() {
 /// stops cleanly at the peer's tail.
 #[test]
 fn withdraw_from_reclaim_preserves_contiguous_server_table_below_peer_tail() {
-    let node = Node::start();
-    let kv = node.kv();
-    let target = node.successor(2, KV_UNITS);
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let node = Node::start(background);
+        let kv = node.kv();
+        let target = node.successor(background, 2, KV_UNITS);
 
-    // Shrink region to 1 segment so withdrawals are not blocked by active region units, and
-    // withdraw segment 3 from Epoch 1 so Epoch 1's local table is `[0, 1, 2]` while Epoch 2
-    // re-grants segment 3 at the tail of the Storage Server table (`[0, 1, 2, 3]`).
-    let reached = ask(&node.schedulers, |reply| Message::Resize(kv, 15, reply)).unwrap();
-    assert_eq!(reached, [15]);
-    {
-        let (from, res) = super::withdraw_from_reclaim(&node.head, 0, 3, true);
-        res.unwrap();
-        assert_eq!(from, 3);
-    }
-    {
-        let region_name = super::session(&target.head).unwrap().0.regions[0]
-            .name
-            .clone();
-        target.head.grant(&region_name, &[segment(3)]).unwrap();
-    }
-    assert_eq!(
-        node.segments_seen(READER),
-        [segment(0), segment(1), segment(2), segment(3)]
-    );
-
-    // Retained withdrawal on Epoch 1 from index 1 must NOT withdraw segment 2 out from under
-    // segment 3 (zero hole in server table).
-    {
-        let (from, res) = super::withdraw_from_reclaim(&node.head, 0, 1, true);
-        res.unwrap();
-        assert_eq!(from, 3);
-    }
-    assert_eq!(
-        node.segments_seen(READER),
-        [segment(0), segment(1), segment(2), segment(3)]
-    );
-
-    // Non-retained (process-local MutableArena) withdrawal on Epoch 1 from index 1 drops local
-    // entries `[1, 2]` so the rank frees its local VMM while keeping server table contiguous.
-    {
-        let (from, res) = super::withdraw_from_reclaim(&node.head, 0, 1, false);
-        res.unwrap();
-        assert_eq!(from, 1);
+        // Shrink region to 1 segment so withdrawals are not blocked by active region units, and
+        // withdraw segment 3 from Epoch 1 so Epoch 1's local table is `[0, 1, 2]` while Epoch 2
+        // re-grants segment 3 at the tail of the Storage Server table (`[0, 1, 2, 3]`).
+        let reached = ask(&node.schedulers, |reply| Message::Resize(kv, 15, reply)).unwrap();
+        assert_eq!(reached, [15]);
+        {
+            let (from, res) = super::withdraw_from_reclaim(&node.head, 0, 3, true);
+            res.unwrap();
+            assert_eq!(from, 3);
+        }
+        {
+            let region_name = super::session(&target.head).unwrap().0.regions[0]
+                .name
+                .clone();
+            target.head.grant(&region_name, &[segment(3)]).unwrap();
+        }
         assert_eq!(
-            super::session(&node.head).unwrap().1.segments[0],
-            [segment(0)]
+            node.segments_seen(READER),
+            [segment(0), segment(1), segment(2), segment(3)]
         );
-    }
-    assert_eq!(
-        node.segments_seen(READER),
-        [segment(0), segment(1), segment(2), segment(3)]
-    );
+
+        // Retained withdrawal on Epoch 1 from index 1 must NOT withdraw segment 2 out from under
+        // segment 3 (zero hole in server table).
+        {
+            let (from, res) = super::withdraw_from_reclaim(&node.head, 0, 1, true);
+            res.unwrap();
+            assert_eq!(from, 3);
+        }
+        assert_eq!(
+            node.segments_seen(READER),
+            [segment(0), segment(1), segment(2), segment(3)]
+        );
+
+        // Non-retained (process-local MutableArena) withdrawal on Epoch 1 from index 1 drops local
+        // entries `[1, 2]` so the rank frees its local VMM while keeping server table contiguous.
+        {
+            let (from, res) = super::withdraw_from_reclaim(&node.head, 0, 1, false);
+            res.unwrap();
+            assert_eq!(from, 1);
+            assert_eq!(
+                super::session(&node.head).unwrap().1.segments[0],
+                [segment(0)]
+            );
+        }
+        assert_eq!(
+            node.segments_seen(READER),
+            [segment(0), segment(1), segment(2), segment(3)]
+        );
+    });
 }
 
 fn dual_open(
@@ -911,6 +994,7 @@ fn grant_held_stops_at_held_unit_without_creating_segment_table_holes() {
             })
             .collect(),
         held: 4,
+        mapped: 4,
     };
 
     let mut blocked = BTreeSet::new();
@@ -1017,6 +1101,7 @@ fn grant_held_stops_at_held_unit_without_creating_segment_table_holes() {
             })
             .collect(),
         held: 5,
+        mapped: 5,
     };
     let err =
         super::grant_held_with_blocked(&head, 1, &[Some(past_limit_table)], &mut fresh_blocked)
@@ -1024,6 +1109,103 @@ fn grant_held_stops_at_held_unit_without_creating_segment_table_holes() {
     assert!(
         !super::is_unit_already_held(&err),
         "past-limit refusal must not be misclassified as already-held: {err:#}"
+    );
+}
+
+/// Regression test for `#380` (`rank-3` `01_to_tp4` `mapped=2`): `grant_held_with_blocked` must
+/// only grant segments in `[0..table.mapped]` (actually mapped in `ro_slots` in exact VA order)
+/// and never grant parked `free_slots` or `rw_slots`-borrowed handles in `[table.mapped..table.held]`.
+#[test]
+fn grant_held_grants_only_mapped_ro_slots_and_never_parked_or_borrowed_segments() {
+    use std::collections::BTreeSet;
+
+    use crate::storage::client::StorageClient;
+    use crate::storage::exclusive::CacheSegment;
+    use crate::storage::pool::info::CacheTable;
+    use testkit::serving::{DEPLOYMENT, StorageServer};
+
+    let server = StorageServer::start();
+    let mut layout = dual_open(1, "kv-rw-mapped", "kv-ro-mapped", false);
+    layout.regions[0].units = SEGMENT_UNITS - 1;
+    layout.regions[1].units = 2 * SEGMENT_UNITS - 1;
+    layout.regions[1].segments = vec![
+        (
+            storage::Segment {
+                epoch: 1,
+                ordinal: 0,
+            },
+            0,
+            SEGMENT_UNITS,
+        ),
+        (
+            storage::Segment {
+                epoch: 1,
+                ordinal: 1,
+            },
+            SEGMENT_UNITS,
+            SEGMENT_UNITS,
+        ),
+    ];
+    let head = StorageClient::connect_head(
+        &server.socket,
+        DEPLOYMENT,
+        1,
+        1,
+        server.claim(1),
+        crate::storage::client::StorageContext::default(),
+    )
+    .unwrap();
+    let _pairs = head.open(layout).unwrap();
+
+    let seg = |ordinal| storage::Segment { epoch: 1, ordinal };
+    let cseg = |ordinal| CacheSegment {
+        epoch: 1,
+        ordinal,
+        units: SEGMENT_UNITS,
+    };
+
+    // Suppose `epoch::grow` allocated `3` and `4` parked in `free_slots` while `2` was migrated
+    // to `rw_slots` and rehomed: `held = 4` (owned), `mapped = 2` (only `[0, 1]` mapped in
+    // `ro_slots`). `grant_held_with_blocked` MUST grant 0 segments and NEVER publish parked `3`/`4`.
+    let parked_only = CacheTable {
+        segments: vec![cseg(0), cseg(1), cseg(3), cseg(4)],
+        held: 4,
+        mapped: 2,
+    };
+    let mut blocked = BTreeSet::new();
+    assert_eq!(
+        super::grant_held_with_blocked(&head, 1, &[Some(parked_only)], &mut blocked).unwrap(),
+        0,
+        "parked free_slots handles past table.mapped must never be granted into BufferPool::segments"
+    );
+    assert_eq!(
+        head.server_segments("kv-ro-mapped").unwrap(),
+        vec![
+            (seg(0), 0, SEGMENT_UNITS),
+            (seg(1), SEGMENT_UNITS, SEGMENT_UNITS),
+        ],
+    );
+
+    // Once `premap_dual_buffers` routes `3` into `rw_slots` and `4` into `ro_slots[2]`,
+    // `mapped` advances to 3 with exact `ro_slots` VA order `[0, 1, 4]` (and `3` still in
+    // `[mapped..held]`). `grant_held_with_blocked` MUST grant ONLY `(1, 4)` at unit 32.
+    let after_premap = CacheTable {
+        segments: vec![cseg(0), cseg(1), cseg(4), cseg(3)],
+        held: 4,
+        mapped: 3,
+    };
+    assert_eq!(
+        super::grant_held_with_blocked(&head, 1, &[Some(after_premap)], &mut blocked).unwrap(),
+        1,
+        "only the newly mapped ro_slots[2] segment (ordinal 4) must be granted"
+    );
+    assert_eq!(
+        head.server_segments("kv-ro-mapped").unwrap(),
+        vec![
+            (seg(0), 0, SEGMENT_UNITS),
+            (seg(1), SEGMENT_UNITS, SEGMENT_UNITS),
+            (seg(4), 2 * SEGMENT_UNITS, SEGMENT_UNITS),
+        ],
     );
 }
 
@@ -1209,255 +1391,257 @@ fn dual_reclaim_info_safe_keep_owned_prevents_unbounded_mapped_slot_across_peer_
 /// without unmapping or disturbing live mapped `rw_slots` or `ro_slots`.
 #[test]
 fn release_parked_dual_segments_frees_unmapped_free_slots_without_touching_mapped() {
-    use std::collections::BTreeMap;
-    use std::sync::{Arc, Mutex};
+    platform::background::run(platform::Admission::Immediate, |background| {
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex};
 
-    use hlse_core::dual_pool::{
-        DualPool, DualPoolInput, DualPoolOutput, RetireKind, SlotHandle, Subregion,
-    };
-    use hlse_core::machine::Machine;
+        use hlse_core::dual_pool::{
+            DualPool, DualPoolInput, DualPoolOutput, RetireKind, SlotHandle, Subregion,
+        };
+        use hlse_core::machine::Machine;
 
-    use crate::executor::messages::{
-        DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply, ToPeer,
-    };
-    use crate::executor::peers::{Liveness, Remote, accept, register};
-    use crate::executor::tests::GROUP;
-    use crate::process::topology::binding::{Target, WeightBinding};
-    use crate::storage::client::StorageClient;
-    use crate::storage::pool::info::DualLayout;
-    use testkit::serving::{DEPLOYMENT, StorageServer};
+        use crate::executor::messages::{
+            DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply, ToPeer,
+        };
+        use crate::executor::peers::{Liveness, Remote, accept, register};
+        use crate::executor::tests::GROUP;
+        use crate::process::topology::binding::{Target, WeightBinding};
+        use crate::storage::client::StorageClient;
+        use crate::storage::pool::info::DualLayout;
+        use testkit::serving::{DEPLOYMENT, StorageServer};
 
-    let server = StorageServer::start();
-    let client = StorageClient::connect_head(
-        &server.socket,
-        DEPLOYMENT,
-        1,
-        1,
-        server.claim(1),
-        crate::storage::client::StorageContext::default(),
-    )
-    .unwrap();
-    let mut pairs = client
-        .open(dual_open(1, "kv-rw-park-drain", "kv-ro-park-drain", true))
+        let server = StorageServer::start();
+        let client = StorageClient::connect_head(
+            &server.socket,
+            DEPLOYMENT,
+            1,
+            1,
+            server.claim(1),
+            crate::storage::client::StorageContext::default(),
+        )
         .unwrap();
-    let mut pair = pairs.remove(0);
-    let (_, opened) = super::session(&client).unwrap();
-    let rw_num = opened.regions[0].0;
-    let ro_num = opened.regions[1].0;
-    // Shrink `kv_ro` in BufferPool to its 2 mapped segments (`ro_held == 2`), leaving the 2 parked
-    // tail segments free for immediate `withdraw_from` at drain start.
-    {
-        let mut record = Vec::new();
-        storage::runtime::Request::SetTarget {
-            arena: u32::from(ro_num),
-            bytes: u64::from(2 * SEGMENT_UNITS - 1) * UNIT_BYTES,
-        }
-        .encode(storage::runtime::RequestId(1), &mut record);
-        assert!(pair.submit(&record).unwrap());
-        loop {
-            let seen = pair.signals();
-            record.clear();
-            if pair.next_completion(&mut record).unwrap() {
-                let (_, completion) = storage::runtime::Completion::decode(&record).unwrap();
-                assert!(matches!(
-                    completion,
-                    storage::runtime::Completion::Resized { .. }
-                ));
-                break;
+        let mut pairs = client
+            .open(dual_open(1, "kv-rw-park-drain", "kv-ro-park-drain", true))
+            .unwrap();
+        let mut pair = pairs.remove(0);
+        let (_, opened) = super::session(&client).unwrap();
+        let rw_num = opened.regions[0].0;
+        let ro_num = opened.regions[1].0;
+        // Shrink `kv_ro` in BufferPool to its 2 mapped segments (`ro_held == 2`), leaving the 2 parked
+        // tail segments free for immediate `withdraw_from` at drain start.
+        {
+            let mut record = Vec::new();
+            storage::runtime::Request::SetTarget {
+                arena: u32::from(ro_num),
+                bytes: u64::from(2 * SEGMENT_UNITS - 1) * UNIT_BYTES,
             }
-            assert!(
-                pair.wait(storage::Interest::RECORDS, seen, Some(LONG))
-                    .unwrap()
+            .encode(storage::runtime::RequestId(1), &mut record);
+            assert!(pair.submit(&record).unwrap());
+            loop {
+                let seen = pair.signals();
+                record.clear();
+                if pair.next_completion(&mut record).unwrap() {
+                    let (_, completion) = storage::runtime::Completion::decode(&record).unwrap();
+                    assert!(matches!(
+                        completion,
+                        storage::runtime::Completion::Resized { .. }
+                    ));
+                    break;
+                }
+                assert!(
+                    pair.wait(storage::Interest::RECORDS, seen, Some(LONG))
+                        .unwrap()
+                );
+            }
+        }
+        let head = client;
+        let config = testkit::serving::launch().engine_config;
+
+        // Seed 4 RO segments + 4 RW segments, then park 2 RO segments and 1 RW segment into
+        // `free_slots` (`ro_held == 2`, `rw_held == 3`, `parked_owned(RO) == 2`,
+        // `parked_owned(RW) == 1`).
+        let mut pool = DualPool::new(12);
+        for id in 0..4u64 {
+            pool.take(DualPoolInput::SeedMapped {
+                subregion: Subregion::Immutable,
+                handle: SlotHandle {
+                    handle_id: id,
+                    owner: Subregion::Immutable,
+                    column: 0,
+                },
+            });
+            while pool.next().is_some() {}
+        }
+        for id in 100..104u64 {
+            pool.take(DualPoolInput::SeedMapped {
+                subregion: Subregion::Mutable,
+                handle: SlotHandle {
+                    handle_id: id,
+                    owner: Subregion::Mutable,
+                    column: 3,
+                },
+            });
+            while pool.next().is_some() {}
+        }
+        pool.take(DualPoolInput::BeginRetire {
+            kind: RetireKind::Park(Subregion::Immutable),
+            count: 2,
+        });
+        while pool.next().is_some() {}
+        pool.take(DualPoolInput::ObserveLeaseDrain);
+        pool.take(DualPoolInput::ObservePublishDrain);
+        pool.take(DualPoolInput::CompleteRetire);
+        while pool.next().is_some() {}
+        pool.take(DualPoolInput::BeginRetire {
+            kind: RetireKind::Park(Subregion::Mutable),
+            count: 1,
+        });
+        while pool.next().is_some() {}
+        pool.take(DualPoolInput::ObserveLeaseDrain);
+        pool.take(DualPoolInput::ObservePublishDrain);
+        pool.take(DualPoolInput::CompleteRetire);
+        while pool.next().is_some() {}
+        assert_eq!(pool.ro_held(), 2);
+        assert_eq!(pool.rw_held(), 3);
+        assert_eq!(pool.parked_owned(Subregion::Immutable), 2);
+        assert_eq!(pool.parked_owned(Subregion::Mutable), 1);
+
+        let peer_pool = Arc::new(Mutex::new(pool));
+        let peer_pool_bg = Arc::clone(&peer_pool);
+        let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = listener.endpoint().to_string();
+        let peer_thread = std::thread::spawn(move || {
+            let mut channel = register(&address, 1, 1, LONG).unwrap();
+            loop {
+                let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                    continue;
+                };
+                match request {
+                    MainProcessRequest::Data { operation } => {
+                        let reply = {
+                            let mut p = peer_pool_bg.lock().unwrap();
+                            match &operation {
+                                DataOperation::DualLayout { region, .. } => {
+                                    let (sub, peer_sub, peer_region, mapped, peer_mapped) =
+                                        if *region == ro_num {
+                                            (
+                                                Subregion::Immutable,
+                                                Subregion::Mutable,
+                                                rw_num,
+                                                p.ro_held() as u32,
+                                                p.rw_held() as u32,
+                                            )
+                                        } else {
+                                            (
+                                                Subregion::Mutable,
+                                                Subregion::Immutable,
+                                                ro_num,
+                                                p.rw_held() as u32,
+                                                p.ro_held() as u32,
+                                            )
+                                        };
+                                    let (borrowed_slots, aliases) = p.relocation_plan(peer_sub);
+                                    OperatedReply::DualLayout(Some(DualLayout {
+                                        peer_region,
+                                        mapped,
+                                        peer_mapped,
+                                        peer_borrowed: p.borrowed_by_peer(sub) as u32,
+                                        peer_borrowed_floor: p.peer_borrowed_floor(sub) as u32,
+                                        peer_borrowed_slots: borrowed_slots
+                                            .into_iter()
+                                            .map(|s| s as u32)
+                                            .collect(),
+                                        peer_relocation_aliases: aliases
+                                            .into_iter()
+                                            .map(|(s, d)| (s as u32, d as u32))
+                                            .collect(),
+                                        parked_owned: p.parked_owned(sub) as u32,
+                                        peer_parked_owned: p.parked_owned(peer_sub) as u32,
+                                        borrowed_tail: p.borrowed_tail_count(sub) as u32,
+                                        owned: p.owned_count(sub) as u32,
+                                        seg_units: SEGMENT_UNITS,
+                                    }))
+                                }
+                                DataOperation::ReleaseSegments {
+                                    region,
+                                    from,
+                                    bounded_mapped,
+                                    ..
+                                } => {
+                                    let sub = if *region == ro_num {
+                                        Subregion::Immutable
+                                    } else {
+                                        Subregion::Mutable
+                                    };
+                                    let bounded = bounded_mapped.unwrap_or(*from) as usize;
+                                    p.take(DualPoolInput::Detach {
+                                        subregion: sub,
+                                        keep_owned: *from as usize,
+                                        bounded_mapped: bounded,
+                                        lease_drained: true,
+                                        publish_drained: true,
+                                    });
+                                    while let Some(out) = p.next() {
+                                        assert!(
+                                            !matches!(out, DualPoolOutput::Refused { .. }),
+                                            "must not refuse parked drain release: {out:?}"
+                                        );
+                                    }
+                                    OperatedReply::Devices(vec![0])
+                                }
+                                DataOperation::Places { .. } => OperatedReply::Places(Vec::new()),
+                                other => panic!("unexpected peer operation: {other:?}"),
+                            }
+                        };
+                        channel
+                            .deliver(&FromPeer {
+                                id,
+                                response: MainProcessResponse::Operated { reply },
+                            })
+                            .unwrap();
+                    }
+                    MainProcessRequest::Close => return,
+                    other => panic!("unexpected peer request: {other:?}"),
+                }
+            }
+        });
+
+        let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+        let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+        let binding = WeightBinding::new(
+            Vec::new(),
+            Target::of(&config, BTreeMap::new()),
+            vec![(vec![GROUP], Arc::clone(&remote))],
+        );
+
+        let freed = super::release_parked_dual_segments(background, &head, &binding).unwrap();
+        assert_eq!(
+            freed.len(),
+            2,
+            "both kv_rw and kv_ro must release their completely unmapped parked handles at drain start"
+        );
+        {
+            let p = peer_pool.lock().unwrap();
+            assert_eq!(p.rw_held(), 3, "mapped kv_rw must remain untouched");
+            assert_eq!(
+                p.parked_owned(Subregion::Mutable),
+                0,
+                "all parked Mutable handles must be freed at drain start"
+            );
+            assert_eq!(p.ro_held(), 2, "mapped kv_ro must remain untouched");
+            assert_eq!(
+                p.parked_owned(Subregion::Immutable),
+                0,
+                "all parked Immutable handles must be freed at drain start"
             );
         }
-    }
-    let head = client;
-    let config = testkit::serving::launch().engine_config;
 
-    // Seed 4 RO segments + 4 RW segments, then park 2 RO segments and 1 RW segment into
-    // `free_slots` (`ro_held == 2`, `rw_held == 3`, `parked_owned(RO) == 2`,
-    // `parked_owned(RW) == 1`).
-    let mut pool = DualPool::new(12);
-    for id in 0..4u64 {
-        pool.take(DualPoolInput::SeedMapped {
-            subregion: Subregion::Immutable,
-            handle: SlotHandle {
-                handle_id: id,
-                owner: Subregion::Immutable,
-                column: 0,
-            },
-        });
-        while pool.next().is_some() {}
-    }
-    for id in 100..104u64 {
-        pool.take(DualPoolInput::SeedMapped {
-            subregion: Subregion::Mutable,
-            handle: SlotHandle {
-                handle_id: id,
-                owner: Subregion::Mutable,
-                column: 3,
-            },
-        });
-        while pool.next().is_some() {}
-    }
-    pool.take(DualPoolInput::BeginRetire {
-        kind: RetireKind::Park(Subregion::Immutable),
-        count: 2,
-    });
-    while pool.next().is_some() {}
-    pool.take(DualPoolInput::ObserveLeaseDrain);
-    pool.take(DualPoolInput::ObservePublishDrain);
-    pool.take(DualPoolInput::CompleteRetire);
-    while pool.next().is_some() {}
-    pool.take(DualPoolInput::BeginRetire {
-        kind: RetireKind::Park(Subregion::Mutable),
-        count: 1,
-    });
-    while pool.next().is_some() {}
-    pool.take(DualPoolInput::ObserveLeaseDrain);
-    pool.take(DualPoolInput::ObservePublishDrain);
-    pool.take(DualPoolInput::CompleteRetire);
-    while pool.next().is_some() {}
-    assert_eq!(pool.ro_held(), 2);
-    assert_eq!(pool.rw_held(), 3);
-    assert_eq!(pool.parked_owned(Subregion::Immutable), 2);
-    assert_eq!(pool.parked_owned(Subregion::Mutable), 1);
-
-    let peer_pool = Arc::new(Mutex::new(pool));
-    let peer_pool_bg = Arc::clone(&peer_pool);
-    let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
-    let address = listener.endpoint().to_string();
-    let peer_thread = std::thread::spawn(move || {
-        let mut channel = register(&address, 1, 1, LONG).unwrap();
-        loop {
-            let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
-                continue;
-            };
-            match request {
-                MainProcessRequest::Data { operation } => {
-                    let reply = {
-                        let mut p = peer_pool_bg.lock().unwrap();
-                        match &operation {
-                            DataOperation::DualLayout { region, .. } => {
-                                let (sub, peer_sub, peer_region, mapped, peer_mapped) =
-                                    if *region == ro_num {
-                                        (
-                                            Subregion::Immutable,
-                                            Subregion::Mutable,
-                                            rw_num,
-                                            p.ro_held() as u32,
-                                            p.rw_held() as u32,
-                                        )
-                                    } else {
-                                        (
-                                            Subregion::Mutable,
-                                            Subregion::Immutable,
-                                            ro_num,
-                                            p.rw_held() as u32,
-                                            p.ro_held() as u32,
-                                        )
-                                    };
-                                let (borrowed_slots, aliases) = p.relocation_plan(peer_sub);
-                                OperatedReply::DualLayout(Some(DualLayout {
-                                    peer_region,
-                                    mapped,
-                                    peer_mapped,
-                                    peer_borrowed: p.borrowed_by_peer(sub) as u32,
-                                    peer_borrowed_floor: p.peer_borrowed_floor(sub) as u32,
-                                    peer_borrowed_slots: borrowed_slots
-                                        .into_iter()
-                                        .map(|s| s as u32)
-                                        .collect(),
-                                    peer_relocation_aliases: aliases
-                                        .into_iter()
-                                        .map(|(s, d)| (s as u32, d as u32))
-                                        .collect(),
-                                    parked_owned: p.parked_owned(sub) as u32,
-                                    peer_parked_owned: p.parked_owned(peer_sub) as u32,
-                                    borrowed_tail: p.borrowed_tail_count(sub) as u32,
-                                    owned: p.owned_count(sub) as u32,
-                                    seg_units: SEGMENT_UNITS,
-                                }))
-                            }
-                            DataOperation::ReleaseSegments {
-                                region,
-                                from,
-                                bounded_mapped,
-                                ..
-                            } => {
-                                let sub = if *region == ro_num {
-                                    Subregion::Immutable
-                                } else {
-                                    Subregion::Mutable
-                                };
-                                let bounded = bounded_mapped.unwrap_or(*from) as usize;
-                                p.take(DualPoolInput::Detach {
-                                    subregion: sub,
-                                    keep_owned: *from as usize,
-                                    bounded_mapped: bounded,
-                                    lease_drained: true,
-                                    publish_drained: true,
-                                });
-                                while let Some(out) = p.next() {
-                                    assert!(
-                                        !matches!(out, DualPoolOutput::Refused { .. }),
-                                        "must not refuse parked drain release: {out:?}"
-                                    );
-                                }
-                                OperatedReply::Devices(vec![0])
-                            }
-                            DataOperation::Places { .. } => OperatedReply::Places(Vec::new()),
-                            other => panic!("unexpected peer operation: {other:?}"),
-                        }
-                    };
-                    channel
-                        .deliver(&FromPeer {
-                            id,
-                            response: MainProcessResponse::Operated { reply },
-                        })
-                        .unwrap();
-                }
-                MainProcessRequest::Close => return,
-                other => panic!("unexpected peer request: {other:?}"),
-            }
-        }
-    });
-
-    let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
-    let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
-    let binding = WeightBinding::new(
-        Vec::new(),
-        Target::of(&config, BTreeMap::new()),
-        vec![(vec![GROUP], Arc::clone(&remote))],
-    );
-
-    let freed = super::release_parked_dual_segments(&head, &binding).unwrap();
-    assert_eq!(
-        freed.len(),
-        2,
-        "both kv_rw and kv_ro must release their completely unmapped parked handles at drain start"
-    );
-    {
-        let p = peer_pool.lock().unwrap();
-        assert_eq!(p.rw_held(), 3, "mapped kv_rw must remain untouched");
-        assert_eq!(
-            p.parked_owned(Subregion::Mutable),
-            0,
-            "all parked Mutable handles must be freed at drain start"
-        );
-        assert_eq!(p.ro_held(), 2, "mapped kv_ro must remain untouched");
-        assert_eq!(
-            p.parked_owned(Subregion::Immutable),
-            0,
-            "all parked Immutable handles must be freed at drain start"
-        );
-    }
-
-    drop(binding);
-    remote.close();
-    peer_thread.join().unwrap();
-    drop(head);
-    drop(server);
+        drop(binding);
+        remote.close();
+        peer_thread.join().unwrap();
+        drop(head);
+        drop(server);
+    })
 }
 
 /// Regression test for `#851` (1A):
@@ -1471,225 +1655,231 @@ fn release_parked_dual_segments_frees_unmapped_free_slots_without_touching_mappe
 ///    real `column = 0` `Immutable` segments), instead cancelling locally with `donor_pinned: true`.
 #[test]
 fn ask_resizes_caps_kv_ro_to_granted_segments_and_rw_to_ro_defers_while_pool_growing() {
-    use std::collections::BTreeMap;
-    use std::sync::{Arc, Mutex};
+    platform::background::run(platform::Admission::Immediate, |background| {
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex};
 
-    use hlse_core::Machine;
-    use hlse_core::dual_pool::{DualPool, DualPoolInput, SlotHandle, Subregion};
+        use hlse_core::Machine;
+        use hlse_core::dual_pool::{DualPool, DualPoolInput, SlotHandle, Subregion};
 
-    use crate::executor::messages::{
-        DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply, ToPeer,
-    };
-    use crate::executor::peers::{Liveness, Remote, accept, register};
-    use crate::executor::tests::GROUP;
-    use crate::process::topology::binding::{Target, WeightBinding};
-    use crate::storage::client::StorageClient;
-    use crate::storage::pool::info::DualLayout;
-    use testkit::serving::{DEPLOYMENT, StorageServer};
+        use crate::executor::messages::{
+            DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply, ToPeer,
+        };
+        use crate::executor::peers::{Liveness, Remote, accept, register};
+        use crate::executor::tests::GROUP;
+        use crate::process::topology::binding::{Target, WeightBinding};
+        use crate::storage::client::StorageClient;
+        use crate::storage::pool::info::DualLayout;
+        use testkit::serving::{DEPLOYMENT, StorageServer};
 
-    let server = StorageServer::start();
-    let client = StorageClient::connect_head(
-        &server.socket,
-        DEPLOYMENT,
-        1,
-        1,
-        server.claim(1),
-        crate::storage::client::StorageContext::default(),
-    )
-    .unwrap();
-    let mut open = dual_open(1, "kv-rw-cap", "kv-ro-cap", false);
-    // Grant only 1 segment (`SEGMENT_UNITS`, usable = `SEGMENT_UNITS - 1` after reserved unit 0)
-    // to `BufferPool::segments[kv_ro]`, while the peer reports `ro_held = 2` and `rw_held = 1`
-    // (`3 * SEGMENT_UNITS < KV_UNITS - 1`).
-    open.regions[1].segments = vec![(
-        storage::Segment {
-            epoch: 1,
-            ordinal: 0,
-        },
-        0,
-        SEGMENT_UNITS,
-    )];
-    let _pairs = client.open(open).unwrap();
-    let (rw_num, ro_num, ro_reserved) = {
-        let (open, opened) = super::session(&client).unwrap();
-        (
-            opened.regions[0].0,
-            opened.regions[1].0,
-            open.regions[1].reserved,
+        let server = StorageServer::start();
+        let client = StorageClient::connect_head(
+            &server.socket,
+            DEPLOYMENT,
+            1,
+            1,
+            server.claim(1),
+            crate::storage::client::StorageContext::default(),
         )
-    };
-    let head = client;
-    let config = testkit::serving::launch().engine_config;
+        .unwrap();
+        let mut open = dual_open(1, "kv-rw-cap", "kv-ro-cap", false);
+        // Grant only 1 segment (`SEGMENT_UNITS`, usable = `SEGMENT_UNITS - 1` after reserved unit 0)
+        // to `BufferPool::segments[kv_ro]`, while the peer reports `ro_held = 2` and `rw_held = 1`
+        // (`3 * SEGMENT_UNITS < KV_UNITS - 1`).
+        open.regions[1].segments = vec![(
+            storage::Segment {
+                epoch: 1,
+                ordinal: 0,
+            },
+            0,
+            SEGMENT_UNITS,
+        )];
+        let _pairs = client.open(open).unwrap();
+        let (rw_num, ro_num, ro_reserved) = {
+            let (open, opened) = super::session(&client).unwrap();
+            (
+                opened.regions[0].0,
+                opened.regions[1].0,
+                open.regions[1].reserved,
+            )
+        };
+        let head = client;
+        let config = testkit::serving::launch().engine_config;
 
-    let mut pool = DualPool::new((KV_UNITS / SEGMENT_UNITS) as usize);
-    for id in 0..2u64 {
+        let mut pool = DualPool::new((KV_UNITS / SEGMENT_UNITS) as usize);
+        for id in 0..2u64 {
+            pool.take(DualPoolInput::SeedMapped {
+                subregion: Subregion::Immutable,
+                handle: SlotHandle {
+                    handle_id: id,
+                    owner: Subregion::Immutable,
+                    column: 0,
+                },
+            });
+            while pool.next().is_some() {}
+        }
         pool.take(DualPoolInput::SeedMapped {
-            subregion: Subregion::Immutable,
+            subregion: Subregion::Mutable,
             handle: SlotHandle {
-                handle_id: id,
-                owner: Subregion::Immutable,
-                column: 0,
+                handle_id: 100,
+                owner: Subregion::Mutable,
+                column: 3,
             },
         });
         while pool.next().is_some() {}
-    }
-    pool.take(DualPoolInput::SeedMapped {
-        subregion: Subregion::Mutable,
-        handle: SlotHandle {
-            handle_id: 100,
-            owner: Subregion::Mutable,
-            column: 3,
-        },
-    });
-    while pool.next().is_some() {}
 
-    let peer_pool = Arc::new(Mutex::new(pool));
-    let peer_pool_bg = Arc::clone(&peer_pool);
-    let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
-    let address = listener.endpoint().to_string();
-    let peer_thread = std::thread::spawn(move || {
-        let mut channel = register(&address, 1, 1, LONG).unwrap();
-        loop {
-            let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
-                continue;
-            };
-            match request {
-                MainProcessRequest::Data { operation } => {
-                    let reply = {
-                        let p = peer_pool_bg.lock().unwrap();
-                        match &operation {
-                            DataOperation::DualPoolUnits { .. } => OperatedReply::DualPool(Some((
-                                p.ro_held() as u32 * SEGMENT_UNITS,
-                                p.rw_held() as u32 * SEGMENT_UNITS,
-                                p.free_slots().len() as u32 * SEGMENT_UNITS,
-                                SEGMENT_UNITS,
-                            ))),
-                            DataOperation::DualLayout { region, .. } => {
-                                let (sub, peer_sub, peer_region, mapped, peer_mapped) =
-                                    if *region == ro_num {
-                                        (
-                                            Subregion::Immutable,
-                                            Subregion::Mutable,
-                                            rw_num,
-                                            p.ro_held() as u32,
-                                            p.rw_held() as u32,
-                                        )
-                                    } else {
-                                        (
-                                            Subregion::Mutable,
-                                            Subregion::Immutable,
-                                            ro_num,
-                                            p.rw_held() as u32,
-                                            p.ro_held() as u32,
-                                        )
-                                    };
-                                let (borrowed_slots, aliases) = p.relocation_plan(peer_sub);
-                                OperatedReply::DualLayout(Some(DualLayout {
-                                    peer_region,
-                                    mapped,
-                                    peer_mapped,
-                                    peer_borrowed: p.borrowed_by_peer(sub) as u32,
-                                    peer_borrowed_floor: p.peer_borrowed_floor(sub) as u32,
-                                    peer_borrowed_slots: borrowed_slots
-                                        .into_iter()
-                                        .map(|s| s as u32)
-                                        .collect(),
-                                    peer_relocation_aliases: aliases
-                                        .into_iter()
-                                        .map(|(s, d)| (s as u32, d as u32))
-                                        .collect(),
-                                    parked_owned: p.parked_owned(sub) as u32,
-                                    peer_parked_owned: p.parked_owned(peer_sub) as u32,
-                                    borrowed_tail: p.borrowed_tail_count(sub) as u32,
-                                    owned: p.owned_count(sub) as u32,
-                                    seg_units: SEGMENT_UNITS,
-                                }))
+        let peer_pool = Arc::new(Mutex::new(pool));
+        let peer_pool_bg = Arc::clone(&peer_pool);
+        let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = listener.endpoint().to_string();
+        let peer_thread = std::thread::spawn(move || {
+            let mut channel = register(&address, 1, 1, LONG).unwrap();
+            loop {
+                let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                    continue;
+                };
+                match request {
+                    MainProcessRequest::Data { operation } => {
+                        let reply = {
+                            let p = peer_pool_bg.lock().unwrap();
+                            match &operation {
+                                DataOperation::DualPoolUnits { .. } => {
+                                    OperatedReply::DualPool(Some((
+                                        p.ro_held() as u32 * SEGMENT_UNITS,
+                                        p.rw_held() as u32 * SEGMENT_UNITS,
+                                        p.free_slots().len() as u32 * SEGMENT_UNITS,
+                                        SEGMENT_UNITS,
+                                    )))
+                                }
+                                DataOperation::DualLayout { region, .. } => {
+                                    let (sub, peer_sub, peer_region, mapped, peer_mapped) =
+                                        if *region == ro_num {
+                                            (
+                                                Subregion::Immutable,
+                                                Subregion::Mutable,
+                                                rw_num,
+                                                p.ro_held() as u32,
+                                                p.rw_held() as u32,
+                                            )
+                                        } else {
+                                            (
+                                                Subregion::Mutable,
+                                                Subregion::Immutable,
+                                                ro_num,
+                                                p.rw_held() as u32,
+                                                p.ro_held() as u32,
+                                            )
+                                        };
+                                    let (borrowed_slots, aliases) = p.relocation_plan(peer_sub);
+                                    OperatedReply::DualLayout(Some(DualLayout {
+                                        peer_region,
+                                        mapped,
+                                        peer_mapped,
+                                        peer_borrowed: p.borrowed_by_peer(sub) as u32,
+                                        peer_borrowed_floor: p.peer_borrowed_floor(sub) as u32,
+                                        peer_borrowed_slots: borrowed_slots
+                                            .into_iter()
+                                            .map(|s| s as u32)
+                                            .collect(),
+                                        peer_relocation_aliases: aliases
+                                            .into_iter()
+                                            .map(|(s, d)| (s as u32, d as u32))
+                                            .collect(),
+                                        parked_owned: p.parked_owned(sub) as u32,
+                                        peer_parked_owned: p.parked_owned(peer_sub) as u32,
+                                        borrowed_tail: p.borrowed_tail_count(sub) as u32,
+                                        owned: p.owned_count(sub) as u32,
+                                        seg_units: SEGMENT_UNITS,
+                                    }))
+                                }
+                                DataOperation::StepChunks { .. } => {
+                                    OperatedReply::StepChunks(StepChunks::unchunked())
+                                }
+                                other => panic!(
+                                    "unexpected peer operation (must not migrate Mutable into kv_ro): {other:?}"
+                                ),
                             }
-                            DataOperation::StepChunks { .. } => {
-                                OperatedReply::StepChunks(StepChunks::unchunked())
-                            }
-                            other => panic!(
-                                "unexpected peer operation (must not migrate Mutable into kv_ro): {other:?}"
-                            ),
-                        }
-                    };
-                    channel
-                        .deliver(&FromPeer {
-                            id,
-                            response: MainProcessResponse::Operated { reply },
-                        })
-                        .unwrap();
+                        };
+                        channel
+                            .deliver(&FromPeer {
+                                id,
+                                response: MainProcessResponse::Operated { reply },
+                            })
+                            .unwrap();
+                    }
+                    MainProcessRequest::Close => return,
+                    other => panic!("unexpected peer request: {other:?}"),
                 }
-                MainProcessRequest::Close => return,
-                other => panic!("unexpected peer request: {other:?}"),
+            }
+        });
+
+        let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+        let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+        let binding = WeightBinding::new(
+            Vec::new(),
+            Target::of(&config, BTreeMap::new()),
+            vec![(vec![GROUP], Arc::clone(&remote))],
+        );
+
+        // 1. `ask_resizes` must cap `kv_ro` at its granted `SEGMENT_UNITS - ro_reserved`, NOT `ro_held`.
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let (resizing, _) =
+            super::ask_resizes(background, std::slice::from_ref(&tx), &head, &binding).unwrap();
+        let mut ro_resized_to = None;
+        while let Ok(msg) = rx.try_recv() {
+            if let Message::Resize(region, units, reply) = msg {
+                if region == ro_num {
+                    ro_resized_to = Some(units);
+                }
+                let _ = reply.send(units);
             }
         }
-    });
+        let _ = super::reached(resizing).unwrap();
+        assert_eq!(
+            ro_resized_to,
+            Some(SEGMENT_UNITS.saturating_sub(ro_reserved)),
+            "ask_resizes must cap kv_ro to granted BufferPool::segments units, never ungranted ro_held"
+        );
 
-    let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
-    let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
-    let binding = WeightBinding::new(
-        Vec::new(),
-        Target::of(&config, BTreeMap::new()),
-        vec![(vec![GROUP], Arc::clone(&remote))],
-    );
-
-    // 1. `ask_resizes` must cap `kv_ro` at its granted `SEGMENT_UNITS - ro_reserved`, NOT `ro_held`.
-    let (tx, rx) = crossbeam_channel::unbounded();
-    let (resizing, _) = super::ask_resizes(std::slice::from_ref(&tx), &head, &binding).unwrap();
-    let mut ro_resized_to = None;
-    while let Ok(msg) = rx.try_recv() {
-        if let Message::Resize(region, units, reply) = msg {
-            if region == ro_num {
-                ro_resized_to = Some(units);
+        // 2. `expand_arena(RwToRo)` while pool is below `max_dual` must defer via
+        //    `CancelExpand { donor_pinned: true }` without touching `kv_rw`.
+        super::expand_arena(
+            background,
+            &tx,
+            &head,
+            &binding,
+            false,
+            super::ExpandRequest {
+                target: ro_num,
+                donor: rw_num,
+                units: SEGMENT_UNITS,
+                flight_id: crate::scheduler::ExpandFlightId::Policy(1),
+            },
+        )
+        .unwrap();
+        let mut cancelled = None;
+        while let Ok(msg) = rx.try_recv() {
+            if let Message::CancelExpand {
+                target,
+                donor_pinned,
+                ..
+            } = msg
+            {
+                cancelled = Some((target, donor_pinned));
             }
-            let _ = reply.send(units);
         }
-    }
-    let _ = super::reached(resizing).unwrap();
-    assert_eq!(
-        ro_resized_to,
-        Some(SEGMENT_UNITS.saturating_sub(ro_reserved)),
-        "ask_resizes must cap kv_ro to granted BufferPool::segments units, never ungranted ro_held"
-    );
+        assert_eq!(
+            cancelled,
+            Some((ro_num, true)),
+            "RwToRo while grow rounds still have headroom must defer without borrowing Mutable segments"
+        );
 
-    // 2. `expand_arena(RwToRo)` while pool is below `max_dual` must defer via
-    //    `CancelExpand { donor_pinned: true }` without touching `kv_rw`.
-    super::expand_arena(
-        &tx,
-        &head,
-        &binding,
-        false,
-        super::ExpandRequest {
-            target: ro_num,
-            donor: rw_num,
-            units: SEGMENT_UNITS,
-            flight_id: crate::scheduler::ExpandFlightId::Policy(1),
-        },
-    )
-    .unwrap();
-    let mut cancelled = None;
-    while let Ok(msg) = rx.try_recv() {
-        if let Message::CancelExpand {
-            target,
-            donor_pinned,
-            ..
-        } = msg
-        {
-            cancelled = Some((target, donor_pinned));
-        }
-    }
-    assert_eq!(
-        cancelled,
-        Some((ro_num, true)),
-        "RwToRo while grow rounds still have headroom must defer without borrowing Mutable segments"
-    );
-
-    drop(binding);
-    remote.close();
-    peer_thread.join().unwrap();
-    drop(head);
-    drop(server);
+        drop(binding);
+        remote.close();
+        peer_thread.join().unwrap();
+        drop(head);
+        drop(server);
+    })
 }
 
 /// A group whose ranks all lie on a peer process bounds its `slots` region by the step-page
@@ -1700,197 +1890,200 @@ fn ask_resizes_caps_kv_ro_to_granted_segments_and_rw_to_ro_defers_while_pool_gro
 /// scheduler is told the chunks the peer maps (`Message::StepChunks`), the gap's chunk included.
 #[test]
 fn ask_resizes_bounds_a_remote_group_s_slots_by_the_chunks_its_peer_maps() {
-    use std::collections::BTreeSet;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
+    platform::background::run(platform::Admission::Immediate, |background| {
+        use std::collections::BTreeSet;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
 
-    use storage::runtime::{self, Class, Group, GroupId, Medium, Open, Region};
-    use testkit::serving::{DEPLOYMENT, StorageServer};
+        use storage::runtime::{self, Class, Group, GroupId, Medium, Open, Region};
+        use testkit::serving::{DEPLOYMENT, StorageServer};
 
-    use crate::executor::messages::{
-        DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply, ToPeer,
-    };
-    use crate::executor::peers::{Liveness, Remote, accept, register};
-    use crate::process::topology::binding::{Target, WeightBinding};
-    use crate::storage::client::StorageClient;
+        use crate::executor::messages::{
+            DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply, ToPeer,
+        };
+        use crate::executor::peers::{Liveness, Remote, accept, register};
+        use crate::process::topology::binding::{Target, WeightBinding};
+        use crate::storage::client::StorageClient;
 
-    const G_REMOTE: GroupId = GroupId(0);
-    let server = StorageServer::start();
-    let head = StorageClient::connect_head(
-        &server.socket,
-        DEPLOYMENT,
-        1,
-        1,
-        server.claim(1),
-        crate::storage::client::StorageContext::default(),
-    )
-    .expect("connect head");
+        const G_REMOTE: GroupId = GroupId(0);
+        let server = StorageServer::start();
+        let head = StorageClient::connect_head(
+            &server.socket,
+            DEPLOYMENT,
+            1,
+            1,
+            server.claim(1),
+            crate::storage::client::StorageContext::default(),
+        )
+        .expect("connect head");
 
-    let open = Open {
-        oldest: runtime::VERSIONS.oldest(),
-        newest: Some(runtime::VERSIONS.newest()),
-        epoch: 1,
-        trial: false,
-        regions: vec![
-            Region {
-                name: "kv".to_owned(),
-                tier: Medium::Device,
-                space: "kv".to_owned(),
-                unit_bytes: UNIT_BYTES,
-                part_bytes: UNIT_BYTES,
-                reserved: 0,
-                units: SEGMENT_UNITS,
-                limit: SEGMENT_UNITS,
-                segments: vec![(
-                    storage::Segment {
-                        epoch: 1,
-                        ordinal: 0,
-                    },
-                    0,
-                    SEGMENT_UNITS,
-                )],
-                memory: String::new(),
-            },
-            Region {
-                name: "slots".to_owned(),
-                tier: Medium::Device,
-                space: "slots".to_owned(),
-                unit_bytes: 256,
-                part_bytes: 256,
-                reserved: 1,
-                units: 64,
-                limit: 65,
-                segments: Vec::new(),
-                memory: String::new(),
-            },
-        ],
-        classes: vec![Class {
-            units: 1,
-            host: None,
-            tensors: [0; 32],
-            encoding: [0; 32],
-            context: None,
-            pages: Vec::new(),
-        }],
-        trajectory: 0,
-        groups: vec![Group {
-            id: G_REMOTE,
-            memory: "node-b/0".to_owned(),
-            slots: 1,
-            regions: vec![vec![0]],
-            receives: Vec::new(),
-            parts: Vec::new(),
-        }],
-        schedulers: vec![vec![G_REMOTE]],
-    };
-    let _pairs = head.open(open).expect("open session");
-    let (_, opened) = head.session().expect("session");
-    let slots_num = opened.regions[1].0;
+        let open = Open {
+            oldest: runtime::VERSIONS.oldest(),
+            newest: Some(runtime::VERSIONS.newest()),
+            epoch: 1,
+            trial: false,
+            regions: vec![
+                Region {
+                    name: "kv".to_owned(),
+                    tier: Medium::Device,
+                    space: "kv".to_owned(),
+                    unit_bytes: UNIT_BYTES,
+                    part_bytes: UNIT_BYTES,
+                    reserved: 0,
+                    units: SEGMENT_UNITS,
+                    limit: SEGMENT_UNITS,
+                    segments: vec![(
+                        storage::Segment {
+                            epoch: 1,
+                            ordinal: 0,
+                        },
+                        0,
+                        SEGMENT_UNITS,
+                    )],
+                    memory: String::new(),
+                },
+                Region {
+                    name: "slots".to_owned(),
+                    tier: Medium::Device,
+                    space: "slots".to_owned(),
+                    unit_bytes: 256,
+                    part_bytes: 256,
+                    reserved: 1,
+                    units: 64,
+                    limit: 65,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+            ],
+            classes: vec![Class {
+                units: 1,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: None,
+                pages: Vec::new(),
+            }],
+            trajectory: 0,
+            groups: vec![Group {
+                id: G_REMOTE,
+                memory: "node-b/0".to_owned(),
+                slots: 1,
+                regions: vec![vec![0]],
+                receives: Vec::new(),
+                parts: Vec::new(),
+            }],
+            schedulers: vec![vec![G_REMOTE]],
+        };
+        let _pairs = head.open(open).expect("open session");
+        let (_, opened) = head.session().expect("session");
+        let slots_num = opened.regions[1].0;
 
-    // The peer maps no chunk of eight slots at first, as once its epoch gave every chunk back
-    // to an update's other side; `GrowStepPages` maps the two its GPU quota holds.
-    let stated = |mapped: &BTreeSet<u32>| StepChunks {
-        slots_per_chunk: 8,
-        total: 8,
-        mapped: mapped.clone(),
-    };
-    let peer_chunks = Arc::new(Mutex::new(BTreeSet::new()));
-    let grow_calls = Arc::new(AtomicUsize::new(0));
-    let peer_chunks_bg = Arc::clone(&peer_chunks);
-    let grow_calls_bg = Arc::clone(&grow_calls);
+        // The peer maps no chunk of eight slots at first, as once its epoch gave every chunk back
+        // to an update's other side; `GrowStepPages` maps the two its GPU quota holds.
+        let stated = |mapped: &BTreeSet<u32>| StepChunks {
+            slots_per_chunk: 8,
+            total: 8,
+            mapped: mapped.clone(),
+        };
+        let peer_chunks = Arc::new(Mutex::new(BTreeSet::new()));
+        let grow_calls = Arc::new(AtomicUsize::new(0));
+        let peer_chunks_bg = Arc::clone(&peer_chunks);
+        let grow_calls_bg = Arc::clone(&grow_calls);
 
-    let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
-    let address = listener.endpoint().to_string();
-    let peer_thread = std::thread::spawn(move || {
-        let mut channel = register(&address, 1, 1, LONG).unwrap();
-        loop {
-            let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
-                continue;
-            };
-            match request {
-                MainProcessRequest::Data { operation } => {
-                    let reply = match operation {
-                        DataOperation::StepChunks { groups } => {
-                            assert_eq!(groups, vec![G_REMOTE]);
-                            OperatedReply::StepChunks(stated(&peer_chunks_bg.lock().unwrap()))
-                        }
-                        DataOperation::GrowStepPages => {
-                            grow_calls_bg.fetch_add(1, Ordering::AcqRel);
-                            peer_chunks_bg.lock().unwrap().extend([0, 1]);
-                            OperatedReply::Count(2)
-                        }
-                        other => panic!("unexpected peer operation: {other:?}"),
-                    };
-                    channel
-                        .deliver(&FromPeer {
-                            id,
-                            response: MainProcessResponse::Operated { reply },
-                        })
-                        .unwrap();
-                }
-                MainProcessRequest::Close => return,
-                other => panic!("unexpected peer request: {other:?}"),
-            }
-        }
-    });
-
-    let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
-    let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
-    let config = testkit::serving::launch().engine_config;
-    let binding = WeightBinding::new(
-        Vec::new(),
-        Target::of(&config, BTreeMap::new()),
-        vec![(vec![G_REMOTE], Arc::clone(&remote))],
-    );
-
-    // The `slots` resize and the chunk statements one `ask_resizes` sends the scheduler.
-    let (tx, rx) = crossbeam_channel::unbounded();
-    let resize = || {
-        let (resizing, _) = super::ask_resizes(std::slice::from_ref(&tx), &head, &binding).unwrap();
-        let mut resized_slots = None;
-        let mut statements = Vec::new();
-        while let Ok(msg) = rx.try_recv() {
-            match msg {
-                Message::Resize(region, units, reply) => {
-                    if region == slots_num {
-                        resized_slots = Some(units);
+        let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = listener.endpoint().to_string();
+        let peer_thread = std::thread::spawn(move || {
+            let mut channel = register(&address, 1, 1, LONG).unwrap();
+            loop {
+                let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                    continue;
+                };
+                match request {
+                    MainProcessRequest::Data { operation } => {
+                        let reply = match operation {
+                            DataOperation::StepChunks { groups } => {
+                                assert_eq!(groups, vec![G_REMOTE]);
+                                OperatedReply::StepChunks(stated(&peer_chunks_bg.lock().unwrap()))
+                            }
+                            DataOperation::GrowStepPages => {
+                                grow_calls_bg.fetch_add(1, Ordering::AcqRel);
+                                peer_chunks_bg.lock().unwrap().extend([0, 1]);
+                                OperatedReply::Count(2)
+                            }
+                            other => panic!("unexpected peer operation: {other:?}"),
+                        };
+                        channel
+                            .deliver(&FromPeer {
+                                id,
+                                response: MainProcessResponse::Operated { reply },
+                            })
+                            .unwrap();
                     }
-                    let _ = reply.send(units);
+                    MainProcessRequest::Close => return,
+                    other => panic!("unexpected peer request: {other:?}"),
                 }
-                Message::StepChunks(group, chunks) => statements.push((group, chunks)),
-                _ => {}
             }
-        }
-        let _ = super::reached(resizing).unwrap();
-        (resized_slots, statements)
-    };
+        });
 
-    // The peer maps no chunk: it grows once, and `slots` is bounded to the 16 slots of chunks 0
-    // and 1.
-    let (resized_slots, statements) = resize();
-    assert_eq!(grow_calls.load(Ordering::Acquire), 1);
-    assert_eq!(resized_slots, Some(16));
-    assert_eq!(
-        statements,
-        vec![(G_REMOTE, stated(&BTreeSet::from([0, 1])))]
-    );
+        let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+        let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+        let config = testkit::serving::launch().engine_config;
+        let binding = WeightBinding::new(
+            Vec::new(),
+            Target::of(&config, BTreeMap::new()),
+            vec![(vec![G_REMOTE], Arc::clone(&remote))],
+        );
 
-    // The peer maps chunks 0 to 2 and chunk 4: nothing grows, `slots` is bounded to the 24 slots
-    // before the gap, and the scheduler learns of chunk 4 too.
-    *peer_chunks.lock().unwrap() = BTreeSet::from([0, 1, 2, 4]);
-    let (resized_slots, statements) = resize();
-    assert_eq!(grow_calls.load(Ordering::Acquire), 1);
-    assert_eq!(resized_slots, Some(24));
-    assert_eq!(
-        statements,
-        vec![(G_REMOTE, stated(&BTreeSet::from([0, 1, 2, 4])))]
-    );
+        // The `slots` resize and the chunk statements one `ask_resizes` sends the scheduler.
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let resize = || {
+            let (resizing, _) =
+                super::ask_resizes(background, std::slice::from_ref(&tx), &head, &binding).unwrap();
+            let mut resized_slots = None;
+            let mut statements = Vec::new();
+            while let Ok(msg) = rx.try_recv() {
+                match msg {
+                    Message::Resize(region, units, reply) => {
+                        if region == slots_num {
+                            resized_slots = Some(units);
+                        }
+                        let _ = reply.send(units);
+                    }
+                    Message::StepChunks(group, chunks) => statements.push((group, chunks)),
+                    _ => {}
+                }
+            }
+            let _ = super::reached(resizing).unwrap();
+            (resized_slots, statements)
+        };
 
-    drop(binding);
-    remote.close();
-    peer_thread.join().unwrap();
-    drop(head);
-    drop(server);
+        // The peer maps no chunk: it grows once, and `slots` is bounded to the 16 slots of chunks 0
+        // and 1.
+        let (resized_slots, statements) = resize();
+        assert_eq!(grow_calls.load(Ordering::Acquire), 1);
+        assert_eq!(resized_slots, Some(16));
+        assert_eq!(
+            statements,
+            vec![(G_REMOTE, stated(&BTreeSet::from([0, 1])))]
+        );
+
+        // The peer maps chunks 0 to 2 and chunk 4: nothing grows, `slots` is bounded to the 24 slots
+        // before the gap, and the scheduler learns of chunk 4 too.
+        *peer_chunks.lock().unwrap() = BTreeSet::from([0, 1, 2, 4]);
+        let (resized_slots, statements) = resize();
+        assert_eq!(grow_calls.load(Ordering::Acquire), 1);
+        assert_eq!(resized_slots, Some(24));
+        assert_eq!(
+            statements,
+            vec![(G_REMOTE, stated(&BTreeSet::from([0, 1, 2, 4])))]
+        );
+
+        drop(binding);
+        remote.close();
+        peer_thread.join().unwrap();
+        drop(head);
+        drop(server);
+    })
 }
 
 /// Regression for `#2156` Item 3: `epoch::promote(..., readied = false)` (rollback / standby
@@ -1899,403 +2092,424 @@ fn ask_resizes_bounds_a_remote_group_s_slots_by_the_chunks_its_peer_maps() {
 /// partial, and MUST fail promotion without resuming if `GrowStepPages` returns a non-quota error.
 #[test]
 fn promote_unready_premaps_step_pages_on_control_thread_before_resuming_and_fails_on_error() {
-    use std::collections::BTreeMap;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
+    platform::background::run(platform::Admission::Immediate, |background| {
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
 
-    use crate::executor::messages::{
-        DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, MainProcessResponseError,
-        OperatedReply, ToPeer,
-    };
-    use crate::executor::peers::{Liveness, Remote, accept, register};
-    use crate::process::topology::binding::{Target, WeightBinding};
-    use crate::scheduler::Message;
-    use crate::storage::client::StorageClient;
-    use storage::runtime::{self, Class, Group, GroupId, Medium, Open, Region};
-    use testkit::LONG;
-    use testkit::serving::{DEPLOYMENT, StorageServer};
+        use crate::executor::messages::{
+            DataOperation, FromPeer, MainProcessRequest, MainProcessResponse,
+            MainProcessResponseError, OperatedReply, ToPeer,
+        };
+        use crate::executor::peers::{Liveness, Remote, accept, register};
+        use crate::process::topology::binding::{Target, WeightBinding};
+        use crate::scheduler::Message;
+        use crate::storage::client::StorageClient;
+        use storage::runtime::{self, Class, Group, GroupId, Medium, Open, Region};
+        use testkit::LONG;
+        use testkit::serving::{DEPLOYMENT, StorageServer};
 
-    const G_REMOTE: GroupId = GroupId(0);
-    const SEGMENT_UNITS: u32 = 8;
+        const G_REMOTE: GroupId = GroupId(0);
+        const SEGMENT_UNITS: u32 = 8;
 
-    let server = StorageServer::start();
-    let head = StorageClient::connect_head(
-        &server.socket,
-        DEPLOYMENT,
-        1,
-        1,
-        server.claim(1),
-        crate::storage::client::StorageContext::default(),
-    )
-    .expect("head");
-    let open = Open {
-        oldest: runtime::VERSIONS.oldest(),
-        newest: Some(runtime::VERSIONS.newest()),
-        epoch: 1,
-        trial: false,
-        regions: vec![
-            Region {
-                name: "kv".to_owned(),
-                tier: Medium::Device,
-                space: "kv".to_owned(),
-                unit_bytes: 1024,
-                part_bytes: 1024,
-                reserved: 1,
-                units: SEGMENT_UNITS - 1,
-                limit: SEGMENT_UNITS,
-                segments: vec![(
-                    storage::Segment {
-                        epoch: 1,
-                        ordinal: 0,
-                    },
-                    0,
-                    SEGMENT_UNITS,
-                )],
-                memory: String::new(),
-            },
-            Region {
-                name: "slots".to_owned(),
-                tier: Medium::Device,
-                space: "slots".to_owned(),
-                unit_bytes: 256,
-                part_bytes: 256,
-                reserved: 1,
-                units: 64,
-                limit: 65,
-                segments: Vec::new(),
-                memory: String::new(),
-            },
-        ],
-        classes: vec![Class {
-            units: 1,
-            host: None,
-            tensors: [0; 32],
-            encoding: [0; 32],
-            context: None,
-            pages: Vec::new(),
-        }],
-        trajectory: 0,
-        groups: vec![Group {
-            id: G_REMOTE,
-            memory: "node-b/0".to_owned(),
-            slots: 1,
-            regions: vec![vec![0]],
-            receives: Vec::new(),
-            parts: Vec::new(),
-        }],
-        schedulers: vec![vec![G_REMOTE]],
-    };
-    let _pairs = head.open(open).expect("open session");
-    let (_, opened) = head.session().expect("session");
-    let slots_num = opened.regions[1].0;
+        let server = StorageServer::start();
+        let head = StorageClient::connect_head(
+            &server.socket,
+            DEPLOYMENT,
+            1,
+            1,
+            server.claim(1),
+            crate::storage::client::StorageContext::default(),
+        )
+        .expect("head");
+        let open = Open {
+            oldest: runtime::VERSIONS.oldest(),
+            newest: Some(runtime::VERSIONS.newest()),
+            epoch: 1,
+            trial: false,
+            regions: vec![
+                Region {
+                    name: "kv".to_owned(),
+                    tier: Medium::Device,
+                    space: "kv".to_owned(),
+                    unit_bytes: 1024,
+                    part_bytes: 1024,
+                    reserved: 1,
+                    units: SEGMENT_UNITS - 1,
+                    limit: SEGMENT_UNITS,
+                    segments: vec![(
+                        storage::Segment {
+                            epoch: 1,
+                            ordinal: 0,
+                        },
+                        0,
+                        SEGMENT_UNITS,
+                    )],
+                    memory: String::new(),
+                },
+                Region {
+                    name: "slots".to_owned(),
+                    tier: Medium::Device,
+                    space: "slots".to_owned(),
+                    unit_bytes: 256,
+                    part_bytes: 256,
+                    reserved: 1,
+                    units: 64,
+                    limit: 65,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+            ],
+            classes: vec![Class {
+                units: 1,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: None,
+                pages: Vec::new(),
+            }],
+            trajectory: 0,
+            groups: vec![Group {
+                id: G_REMOTE,
+                memory: "node-b/0".to_owned(),
+                slots: 1,
+                regions: vec![vec![0]],
+                receives: Vec::new(),
+                parts: Vec::new(),
+            }],
+            schedulers: vec![vec![G_REMOTE]],
+        };
+        let _pairs = head.open(open).expect("open session");
+        let (_, opened) = head.session().expect("session");
+        let slots_num = opened.regions[1].0;
 
-    // The peer maps the first of the eight chunks of eight slots.
-    let peer_chunks = Arc::new(Mutex::new(std::collections::BTreeSet::from([0_u32])));
-    let fail_grow = Arc::new(AtomicBool::new(false));
-    let grow_calls = Arc::new(AtomicUsize::new(0));
-    let op_order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        // The peer maps the first of the eight chunks of eight slots.
+        let peer_chunks = Arc::new(Mutex::new(std::collections::BTreeSet::from([0_u32])));
+        let fail_grow = Arc::new(AtomicBool::new(false));
+        let grow_calls = Arc::new(AtomicUsize::new(0));
+        let op_order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
 
-    let peer_chunks_bg = Arc::clone(&peer_chunks);
-    let fail_grow_bg = Arc::clone(&fail_grow);
-    let grow_calls_bg = Arc::clone(&grow_calls);
-    let op_order_bg = Arc::clone(&op_order);
+        let peer_chunks_bg = Arc::clone(&peer_chunks);
+        let fail_grow_bg = Arc::clone(&fail_grow);
+        let grow_calls_bg = Arc::clone(&grow_calls);
+        let op_order_bg = Arc::clone(&op_order);
 
-    let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
-    let address = listener.endpoint().to_string();
-    let peer_thread = std::thread::spawn(move || {
-        let mut channel = register(&address, 1, 1, LONG).unwrap();
-        loop {
-            let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
-                continue;
-            };
-            match request {
-                MainProcessRequest::Data { operation } => {
-                    let response = match operation {
-                        DataOperation::RestoreGraphs => {
-                            op_order_bg.lock().unwrap().push("restore");
-                            MainProcessResponse::Operated {
-                                reply: OperatedReply::Unit,
-                            }
-                        }
-                        DataOperation::ReserveServing => {
-                            op_order_bg.lock().unwrap().push("reserve");
-                            MainProcessResponse::Operated {
-                                reply: OperatedReply::Unit,
-                            }
-                        }
-                        DataOperation::GrowStepPages => {
-                            op_order_bg.lock().unwrap().push("grow_step_pages");
-                            grow_calls_bg.fetch_add(1, Ordering::AcqRel);
-                            if fail_grow_bg.load(Ordering::Acquire) {
-                                MainProcessResponse::failed_error(
-                                    MainProcessResponseError::non_fatal(
-                                        "simulated driver failure mapping step pages",
-                                    ),
-                                    &[],
-                                    0,
-                                )
-                            } else {
-                                peer_chunks_bg.lock().unwrap().extend([1, 2]);
+        let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = listener.endpoint().to_string();
+        let peer_thread = std::thread::spawn(move || {
+            let mut channel = register(&address, 1, 1, LONG).unwrap();
+            loop {
+                let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                    continue;
+                };
+                match request {
+                    MainProcessRequest::Data { operation } => {
+                        let response = match operation {
+                            DataOperation::RestoreGraphs => {
+                                op_order_bg.lock().unwrap().push("restore");
                                 MainProcessResponse::Operated {
-                                    reply: OperatedReply::Count(2),
+                                    reply: OperatedReply::Unit,
                                 }
                             }
-                        }
-                        DataOperation::StepChunks { .. } => {
-                            op_order_bg.lock().unwrap().push("step_chunks");
-                            MainProcessResponse::Operated {
-                                reply: OperatedReply::StepChunks(StepChunks {
-                                    slots_per_chunk: 8,
-                                    total: 8,
-                                    mapped: peer_chunks_bg.lock().unwrap().clone(),
-                                }),
+                            DataOperation::ReserveServing => {
+                                op_order_bg.lock().unwrap().push("reserve");
+                                MainProcessResponse::Operated {
+                                    reply: OperatedReply::Unit,
+                                }
                             }
-                        }
-                        DataOperation::DualPoolUnits { .. } => MainProcessResponse::Operated {
-                            reply: OperatedReply::DualPool(None),
-                        },
-                        other => panic!("unexpected peer operation: {other:?}"),
-                    };
-                    channel.deliver(&FromPeer { id, response }).unwrap();
-                }
-                MainProcessRequest::Close => return,
-                other => panic!("unexpected peer request: {other:?}"),
-            }
-        }
-    });
-
-    let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
-    let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
-    let config = testkit::serving::launch().engine_config;
-    let binding = WeightBinding::new(
-        Vec::new(),
-        Target::of(&config, BTreeMap::new()),
-        vec![(vec![G_REMOTE], Arc::clone(&remote))],
-    );
-
-    // Pass 1: `readied = false` with partial step pages (`8 < 64`) MUST run `GrowStepPages` on
-    // the control thread BEFORE querying `StepChunks`, sending `Resize(slots, 24)`, and
-    // sending `Resume`.
-    let (tx, rx) = crossbeam_channel::unbounded();
-    let resized_slots = Arc::new(Mutex::new(None::<u32>));
-    let saw_resume = Arc::new(AtomicBool::new(false));
-    let resized_slots_bg = Arc::clone(&resized_slots);
-    let saw_resume_bg = Arc::clone(&saw_resume);
-    let sched = std::thread::spawn(move || {
-        while let Ok(msg) = rx.recv() {
-            match msg {
-                Message::Resize(region, units, reply) => {
-                    if region == slots_num {
-                        *resized_slots_bg.lock().unwrap() = Some(units);
+                            DataOperation::GrowStepPages => {
+                                op_order_bg.lock().unwrap().push("grow_step_pages");
+                                grow_calls_bg.fetch_add(1, Ordering::AcqRel);
+                                if fail_grow_bg.load(Ordering::Acquire) {
+                                    MainProcessResponse::failed_error(
+                                        MainProcessResponseError::non_fatal(
+                                            "simulated driver failure mapping step pages",
+                                        ),
+                                        &[],
+                                        0,
+                                    )
+                                } else {
+                                    peer_chunks_bg.lock().unwrap().extend([1, 2]);
+                                    MainProcessResponse::Operated {
+                                        reply: OperatedReply::Count(2),
+                                    }
+                                }
+                            }
+                            DataOperation::StepChunks { .. } => {
+                                op_order_bg.lock().unwrap().push("step_chunks");
+                                MainProcessResponse::Operated {
+                                    reply: OperatedReply::StepChunks(StepChunks {
+                                        slots_per_chunk: 8,
+                                        total: 8,
+                                        mapped: peer_chunks_bg.lock().unwrap().clone(),
+                                    }),
+                                }
+                            }
+                            DataOperation::DualPoolUnits { .. } => MainProcessResponse::Operated {
+                                reply: OperatedReply::DualPool(None),
+                            },
+                            other => panic!("unexpected peer operation: {other:?}"),
+                        };
+                        channel.deliver(&FromPeer { id, response }).unwrap();
                     }
-                    let _ = reply.send(units);
+                    MainProcessRequest::Close => return,
+                    other => panic!("unexpected peer request: {other:?}"),
                 }
-                Message::Resume => {
-                    saw_resume_bg.store(true, Ordering::Release);
-                }
-                _ => {}
             }
-        }
-    });
+        });
 
-    super::promote(std::slice::from_ref(&tx), Some(&head), &binding, false)
+        let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+        let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+        let config = testkit::serving::launch().engine_config;
+        let binding = WeightBinding::new(
+            Vec::new(),
+            Target::of(&config, BTreeMap::new()),
+            vec![(vec![G_REMOTE], Arc::clone(&remote))],
+        );
+
+        // Pass 1: `readied = false` with partial step pages (`8 < 64`) MUST run `GrowStepPages` on
+        // the control thread BEFORE querying `StepChunks`, sending `Resize(slots, 24)`, and
+        // sending `Resume`.
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let resized_slots = Arc::new(Mutex::new(None::<u32>));
+        let saw_resume = Arc::new(AtomicBool::new(false));
+        let resized_slots_bg = Arc::clone(&resized_slots);
+        let saw_resume_bg = Arc::clone(&saw_resume);
+        let sched = std::thread::spawn(move || {
+            while let Ok(msg) = rx.recv() {
+                match msg {
+                    Message::Resize(region, units, reply) => {
+                        if region == slots_num {
+                            *resized_slots_bg.lock().unwrap() = Some(units);
+                        }
+                        let _ = reply.send(units);
+                    }
+                    Message::Resume => {
+                        saw_resume_bg.store(true, Ordering::Release);
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        super::promote(
+            background,
+            std::slice::from_ref(&tx),
+            Some(&head),
+            &binding,
+            false,
+        )
         .expect("promote with readied=false succeeds");
-    drop(tx);
-    sched.join().unwrap();
+        drop(tx);
+        sched.join().unwrap();
 
-    assert_eq!(grow_calls.load(Ordering::Acquire), 1);
-    assert_eq!(*resized_slots.lock().unwrap(), Some(24));
-    assert!(saw_resume.load(Ordering::Acquire));
-    assert_eq!(
-        *op_order.lock().unwrap(),
-        vec!["restore", "reserve", "grow_step_pages", "step_chunks"]
-    );
+        assert_eq!(grow_calls.load(Ordering::Acquire), 1);
+        assert_eq!(*resized_slots.lock().unwrap(), Some(24));
+        assert!(saw_resume.load(Ordering::Acquire));
+        assert_eq!(
+            *op_order.lock().unwrap(),
+            vec!["restore", "reserve", "grow_step_pages", "step_chunks"]
+        );
 
-    // Pass 2: non-quota failure in `GrowStepPages` fails `promote` BEFORE sending `Resume`.
-    fail_grow.store(true, Ordering::Release);
-    let (tx2, rx2) = crossbeam_channel::unbounded();
-    let err = super::promote(std::slice::from_ref(&tx2), Some(&head), &binding, false)
+        // Pass 2: non-quota failure in `GrowStepPages` fails `promote` BEFORE sending `Resume`.
+        fail_grow.store(true, Ordering::Release);
+        let (tx2, rx2) = crossbeam_channel::unbounded();
+        let err = super::promote(
+            background,
+            std::slice::from_ref(&tx2),
+            Some(&head),
+            &binding,
+            false,
+        )
         .expect_err("non-quota step-page mapping error must fail promote");
-    assert!(
-        format!("{err:#}").contains("pre-mapping the promoted engine's step pages"),
-        "{err:#}"
-    );
-    assert!(
-        rx2.try_recv().is_err(),
-        "failed promote must never send Resize or Resume"
-    );
+        assert!(
+            format!("{err:#}").contains("pre-mapping the promoted engine's step pages"),
+            "{err:#}"
+        );
+        assert!(
+            rx2.try_recv().is_err(),
+            "failed promote must never send Resize or Resume"
+        );
 
-    drop(binding);
-    remote.close();
-    peer_thread.join().unwrap();
-    drop(head);
-    drop(server);
+        drop(binding);
+        remote.close();
+        peer_thread.join().unwrap();
+        drop(head);
+        drop(server);
+    })
 }
 
 #[test]
 fn peer_quota_defers_growth_but_a_transport_fault_surfaces() {
-    use std::collections::BTreeMap;
-    use std::sync::{Arc, Mutex};
+    platform::background::run(platform::Admission::Immediate, |background| {
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex};
 
-    use storage::runtime::{self, Class, GroupId, Medium, Open, Region};
-    use testkit::LONG;
-    use testkit::serving::{DEPLOYMENT, StorageServer};
+        use storage::runtime::{self, Class, GroupId, Medium, Open, Region};
+        use testkit::LONG;
+        use testkit::serving::{DEPLOYMENT, StorageServer};
 
-    use crate::executor::messages::{
-        DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, MainProcessResponseError,
-        OperatedReply, ToPeer,
-    };
-    use crate::executor::peers::{Liveness, Remote, accept, register};
-    use crate::process::topology::binding::{Target, WeightBinding};
-    use crate::storage::client::StorageClient;
-    use crate::storage::pool::info::{CacheTable, SegmentReach};
+        use crate::executor::messages::{
+            DataOperation, FromPeer, MainProcessRequest, MainProcessResponse,
+            MainProcessResponseError, OperatedReply, ToPeer,
+        };
+        use crate::executor::peers::{Liveness, Remote, accept, register};
+        use crate::process::topology::binding::{Target, WeightBinding};
+        use crate::storage::client::StorageClient;
+        use crate::storage::pool::info::{CacheTable, SegmentReach};
 
-    const G_REMOTE: GroupId = GroupId(0);
+        const G_REMOTE: GroupId = GroupId(0);
 
-    let server = StorageServer::start();
-    let head = StorageClient::connect_head(
-        &server.socket,
-        DEPLOYMENT,
-        1,
-        1,
-        server.claim(1),
-        crate::storage::client::StorageContext::default(),
-    )
-    .expect("head");
-    let open = Open {
-        oldest: runtime::VERSIONS.oldest(),
-        newest: Some(runtime::VERSIONS.newest()),
-        epoch: 1,
-        trial: false,
-        regions: vec![
-            Region {
-                name: "kv_cache".to_owned(),
-                tier: Medium::Device,
-                space: "kv".to_owned(),
-                unit_bytes: 1024,
-                part_bytes: 1024,
-                reserved: 1,
-                units: 15,
-                limit: 16,
-                segments: Vec::new(),
-                memory: String::new(),
-            },
-            Region {
-                name: "slots".to_owned(),
-                tier: Medium::Device,
-                space: "slots".to_owned(),
-                unit_bytes: 256,
-                part_bytes: 256,
-                reserved: 1,
-                units: 64,
-                limit: 65,
-                segments: Vec::new(),
-                memory: String::new(),
-            },
-        ],
-        classes: vec![Class {
-            units: 1,
-            host: None,
-            tensors: [0; 32],
-            encoding: [0; 32],
-            context: None,
-            pages: Vec::new(),
-        }],
-        trajectory: 0,
-        groups: vec![runtime::Group {
-            id: G_REMOTE,
-            memory: "node-b/0".to_owned(),
-            slots: 1,
-            regions: vec![vec![0]],
-            receives: Vec::new(),
-            parts: Vec::new(),
-        }],
-        schedulers: vec![vec![G_REMOTE]],
-    };
-    let _pairs = head.open(open).expect("open session");
+        let server = StorageServer::start();
+        let head = StorageClient::connect_head(
+            &server.socket,
+            DEPLOYMENT,
+            1,
+            1,
+            server.claim(1),
+            crate::storage::client::StorageContext::default(),
+        )
+        .expect("head");
+        let open = Open {
+            oldest: runtime::VERSIONS.oldest(),
+            newest: Some(runtime::VERSIONS.newest()),
+            epoch: 1,
+            trial: false,
+            regions: vec![
+                Region {
+                    name: "kv_cache".to_owned(),
+                    tier: Medium::Device,
+                    space: "kv".to_owned(),
+                    unit_bytes: 1024,
+                    part_bytes: 1024,
+                    reserved: 1,
+                    units: 15,
+                    limit: 16,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+                Region {
+                    name: "slots".to_owned(),
+                    tier: Medium::Device,
+                    space: "slots".to_owned(),
+                    unit_bytes: 256,
+                    part_bytes: 256,
+                    reserved: 1,
+                    units: 64,
+                    limit: 65,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+            ],
+            classes: vec![Class {
+                units: 1,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: None,
+                pages: Vec::new(),
+            }],
+            trajectory: 0,
+            groups: vec![runtime::Group {
+                id: G_REMOTE,
+                memory: "node-b/0".to_owned(),
+                slots: 1,
+                regions: vec![vec![0]],
+                receives: Vec::new(),
+                parts: Vec::new(),
+            }],
+            schedulers: vec![vec![G_REMOTE]],
+        };
+        let _pairs = head.open(open).expect("open session");
 
-    #[derive(Clone, Copy)]
-    enum Mode {
-        TypedQuotaOpaqueMessage,
-        UntypedStringWithQuotaAndDeferralText,
-    }
-
-    let mode = Arc::new(Mutex::new(Mode::TypedQuotaOpaqueMessage));
-    let mode_bg = Arc::clone(&mode);
-
-    let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
-    let address = listener.endpoint().to_string();
-    let peer_thread = std::thread::spawn(move || {
-        let mut channel = register(&address, 1, 1, LONG).unwrap();
-        loop {
-            let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
-                continue;
-            };
-            match request {
-                MainProcessRequest::Data { operation } => {
-                    let response = match operation {
-                        DataOperation::SegmentTables { .. } => MainProcessResponse::Operated {
-                            reply: OperatedReply::Tables(vec![Some(CacheTable {
-                                held: 0,
-                                segments: Vec::new(),
-                            })]),
-                        },
-                        DataOperation::FittingSegments { .. } => MainProcessResponse::Operated {
-                            reply: OperatedReply::Reach(Some(SegmentReach {
-                                fewest: 0,
-                                most: 0,
-                                reach: 4,
-                            })),
-                        },
-                        DataOperation::CreateSegments { .. } => {
-                            let err = match *mode_bg.lock().unwrap() {
-                                Mode::TypedQuotaOpaqueMessage => MainProcessResponseError::quota(
-                                    "room temporarily unavailable on peer GPU",
-                                ),
-                                Mode::UntypedStringWithQuotaAndDeferralText => {
-                                    MainProcessResponseError::non_fatal(
-                                        "quota Quota deferred while measurement window active derivation",
-                                    )
-                                }
-                            };
-                            MainProcessResponse::failed_error(err, &[], 0)
-                        }
-                        other => panic!("unexpected peer operation: {other:?}"),
-                    };
-                    channel.deliver(&FromPeer { id, response }).unwrap();
-                }
-                MainProcessRequest::Close => return,
-                other => panic!("unexpected peer request: {other:?}"),
-            }
+        #[derive(Clone, Copy)]
+        enum Mode {
+            TypedQuotaOpaqueMessage,
+            UntypedStringWithQuotaAndDeferralText,
         }
-    });
 
-    let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
-    let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
-    let config = crate::process::updates::program_occupancy_tests::test_engine_config();
-    let binding = WeightBinding::new(
-        Vec::new(),
-        Target::of(&config, BTreeMap::new()),
-        vec![(vec![G_REMOTE], Arc::clone(&remote))],
-    );
+        let mode = Arc::new(Mutex::new(Mode::TypedQuotaOpaqueMessage));
+        let mode_bg = Arc::clone(&mode);
 
-    // The peer's refusal carries no quota-related words.
-    let progress = super::create_fitting(&head, &binding, None, Some(4))
-        .expect("typed quota refusal yields cleanly for event-driven resumption");
-    assert_eq!(progress, 0);
+        let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = listener.endpoint().to_string();
+        let peer_thread = std::thread::spawn(move || {
+            let mut channel = register(&address, 1, 1, LONG).unwrap();
+            loop {
+                let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                    continue;
+                };
+                match request {
+                    MainProcessRequest::Data { operation } => {
+                        let response = match operation {
+                            DataOperation::SegmentTables { .. } => MainProcessResponse::Operated {
+                                reply: OperatedReply::Tables(vec![Some(CacheTable {
+                                    held: 0,
+                                    mapped: 0,
+                                    segments: Vec::new(),
+                                })]),
+                            },
+                            DataOperation::FittingSegments { .. } => {
+                                MainProcessResponse::Operated {
+                                    reply: OperatedReply::Reach(Some(SegmentReach {
+                                        fewest: 0,
+                                        most: 0,
+                                        reach: 4,
+                                    })),
+                                }
+                            }
+                            DataOperation::CreateSegments { .. } => {
+                                let err = match *mode_bg.lock().unwrap() {
+                                    Mode::TypedQuotaOpaqueMessage => {
+                                        MainProcessResponseError::quota(
+                                            "room temporarily unavailable on peer GPU",
+                                        )
+                                    }
+                                    Mode::UntypedStringWithQuotaAndDeferralText => {
+                                        MainProcessResponseError::non_fatal(
+                                            "quota Quota deferred while measurement window active derivation",
+                                        )
+                                    }
+                                };
+                                MainProcessResponse::failed_error(err, &[], 0)
+                            }
+                            other => panic!("unexpected peer operation: {other:?}"),
+                        };
+                        channel.deliver(&FromPeer { id, response }).unwrap();
+                    }
+                    MainProcessRequest::Close => return,
+                    other => panic!("unexpected peer request: {other:?}"),
+                }
+            }
+        });
 
-    // A transport fault with the same wording as a quota denial still fails the operation.
-    *mode.lock().unwrap() = Mode::UntypedStringWithQuotaAndDeferralText;
-    let err = super::create_fitting(&head, &binding, None, None)
-        .expect_err("untyped transport failure must not match quota/deferral substrings");
-    assert!(
-        format!("{err:#}").contains("deferred while measurement window"),
-        "{err:#}"
-    );
+        let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+        let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+        let config = crate::process::updates::program_occupancy_tests::test_engine_config();
+        let binding = WeightBinding::new(
+            Vec::new(),
+            Target::of(&config, BTreeMap::new()),
+            vec![(vec![G_REMOTE], Arc::clone(&remote))],
+        );
 
-    drop(binding);
-    remote.close();
-    peer_thread.join().unwrap();
-    drop(head);
-    drop(server);
+        // The peer's refusal carries no quota-related words.
+        let progress = super::create_fitting(background, &head, &binding, None, Some(4))
+            .expect("typed quota refusal yields cleanly for event-driven resumption");
+        assert_eq!(progress, 0);
+
+        // A transport fault with the same wording as a quota denial still fails the operation.
+        *mode.lock().unwrap() = Mode::UntypedStringWithQuotaAndDeferralText;
+        let err = super::create_fitting(background, &head, &binding, None, None)
+            .expect_err("untyped transport failure must not match quota/deferral substrings");
+        assert!(
+            format!("{err:#}").contains("deferred while measurement window"),
+            "{err:#}"
+        );
+
+        drop(binding);
+        remote.close();
+        peer_thread.join().unwrap();
+        drop(head);
+        drop(server);
+    })
 }
