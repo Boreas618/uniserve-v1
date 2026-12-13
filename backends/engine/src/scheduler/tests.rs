@@ -2772,7 +2772,7 @@ fn steady_state_in_place_adopted_continuation_protects_shared_prefix_from_evicti
     sched.control.take(hlse_core::serving::ControlInput::Resume);
     // Mark `cold_key`'s returning reservation settled while `kv_ro` remains full so both the
     // next refill (while held) and the final refill (after release) see `returning == 0`.
-    sched.blocks.reserve.arrived([(1, PAGE)]);
+    sched.blocks.reserve.arrived([(1, PAGE)], |_| None);
     assert_eq!(sched.serving.contexts().unheld_named_count(0, 0), 0);
 
     // Second `refill()` with zero genuinely unheld blocks must emit ZERO evictions.
@@ -3196,11 +3196,55 @@ fn shared_kv_ro_recycles_cold_unheld_blocks_during_growing_while_preserving_adop
     );
 
     // (1) Switch to shared `kv_ro` (`Message::RegionSessions(1, 2)`, same-layout S2 waiting
-    //     for predecessor retirement): proactive `refill()` (`refill_immutable`) must recycle
-    //     both cold unheld blocks immediately despite active `Message::Growing`, while keeping
-    //     all 3 in-place adopted shared prefix blocks intact.
+    //     for predecessor retirement). While `kv_rw` still holds surplus above `rw_high`,
+    //     `should_defer_ro_eviction` defers shared `kv_ro` LRU eviction so new publishes park in
+    //     `kv_rw` instead of evicting shared prefix blocks. Once `kv_rw` fills past `rw_high`
+    //     (zero surplus), proactive `refill()` (`refill_immutable`) must recycle both cold unheld
+    //     blocks immediately despite active `Message::Growing`, while keeping all 3 in-place
+    //     adopted shared prefix blocks intact.
     sched.apply(Message::RegionSessions(1, 2, 2));
     assert_eq!(sched.region_sessions(1), 2);
+    sched.refill();
+    sched.flush_evicts();
+    sched.pair.post().unwrap();
+    assert!(
+        drain_requests(&mut pool)
+            .into_iter()
+            .all(|(_, req)| !matches!(req, Request::Evict { .. })),
+        "shared kv_ro must defer eviction while kv_rw holds surplus above rw_high"
+    );
+
+    // Fill `kv_rw` (`arena 0`: 512 * PAGE) while `ro` is temporarily unshared so `step()` does
+    // not pre-evict `cold_1`/`cold_2`, then switch back to shared `kv_ro` (`RegionSessions(1, 2)`)
+    // and assert proactive `refill()` immediately recycles both cold unheld blocks once `kv_rw`
+    // has no surplus above `rw_high`.
+    sched.apply(Message::RegionSessions(1, 1, 3));
+    let rw_full_pages: Vec<Page> = (0..512u64)
+        .map(|i| Page {
+            arena: 0,
+            offset: i * PAGE,
+            bytes: PAGE,
+        })
+        .collect();
+    push_completion(
+        &mut pool,
+        RequestId(0),
+        Completion::Upcall {
+            question: 2,
+            migrate: false,
+            arena: Some(0),
+            demands: Vec::new(),
+            held: Some(rw_full_pages),
+        },
+    );
+    sched.control.take(hlse_core::serving::ControlInput::Pause);
+    sched.step();
+    sched.control.take(hlse_core::serving::ControlInput::Resume);
+    let _ = drain_requests(&mut pool);
+    assert_eq!(sched.allocator.usage(0), (512 * PAGE, 512 * PAGE));
+    sched.apply(Message::RegionSessions(1, 2, 4));
+    assert_eq!(sched.region_sessions(1), 2);
+
     sched.refill();
     sched.flush_evicts();
     sched.pair.post().unwrap();
@@ -3214,13 +3258,13 @@ fn shared_kv_ro_recycles_cold_unheld_blocks_during_growing_while_preserving_adop
     assert_eq!(
         evicts_1.iter().copied().collect::<HashSet<_>>(),
         [cold_1, cold_2].into_iter().collect::<HashSet<_>>(),
-        "shared kv_ro (`sessions >= 2`, `bytes > 0`) must recycle cold unheld blocks during Growing"
+        "shared kv_ro (`sessions >= 2`, `bytes > 0`) must recycle cold unheld blocks during Growing once kv_rw has no surplus"
     );
     sched.control.take(hlse_core::serving::ControlInput::Pause);
     sched.step();
     sched.control.take(hlse_core::serving::ControlInput::Resume);
     for _ in 0..2 {
-        sched.blocks.reserve.arrived([(1, PAGE)]);
+        sched.blocks.reserve.arrived([(1, PAGE)], |_| None);
     }
     for key in &prefix_keys {
         assert!(
@@ -3234,7 +3278,7 @@ fn shared_kv_ro_recycles_cold_unheld_blocks_during_growing_while_preserving_adop
     //     unplaced publish `Completion::Upcall` (`relieve_immutable_publish`): must recycle
     //     `cold_2` despite active `Message::Growing`, while preserving all 3 in-place adopted
     //     prefix blocks.
-    sched.apply(Message::RegionSessions(1, 1, 3));
+    sched.apply(Message::RegionSessions(1, 1, 5));
     sched.apply(Message::Relist);
     sched.control.take(hlse_core::serving::ControlInput::Pause);
     sched.step();
@@ -3259,12 +3303,12 @@ fn shared_kv_ro_recycles_cold_unheld_blocks_during_growing_while_preserving_adop
     let _ = drain_requests(&mut pool);
     assert!(sched.blocks.catalogue.id_of(&cold_2).is_some());
 
-    sched.apply(Message::RegionSessions(1, 2, 4));
+    sched.apply(Message::RegionSessions(1, 2, 6));
     push_completion(
         &mut pool,
         RequestId(0),
         Completion::Upcall {
-            question: 2,
+            question: 3,
             migrate: false,
             arena: Some(1),
             demands: vec![ro_publish_demand],
@@ -3289,7 +3333,7 @@ fn shared_kv_ro_recycles_cold_unheld_blocks_during_growing_while_preserving_adop
     sched.control.take(hlse_core::serving::ControlInput::Pause);
     sched.step();
     sched.control.take(hlse_core::serving::ControlInput::Resume);
-    sched.blocks.reserve.arrived([(1, PAGE)]);
+    sched.blocks.reserve.arrived([(1, PAGE)], |_| None);
     for key in &prefix_keys {
         assert!(
             sched.blocks.catalogue.id_of(key).is_some(),
@@ -3300,7 +3344,7 @@ fn shared_kv_ro_recycles_cold_unheld_blocks_during_growing_while_preserving_adop
     // (3) Unshared cross-layout `kv_ro` (`RegionSessions(1, 1)`) with `Message::Growing`
     //     active must STILL suppress both proactive and reactive eviction to protect seeded
     //     prefix blocks while post-switch growth is in progress.
-    sched.apply(Message::RegionSessions(1, 1, 5));
+    sched.apply(Message::RegionSessions(1, 1, 7));
     sched.apply(Message::Relist);
     sched.control.take(hlse_core::serving::ControlInput::Pause);
     sched.step();
@@ -3506,7 +3550,7 @@ fn shrinking_bound_caps_tail_evacuation_refill_to_sliding_window() {
     sched.control.take(hlse_core::serving::ControlInput::Resume);
     let _ = drain_requests(&mut pool);
     for _ in 0..wave1_demoting {
-        sched.blocks.reserve.arrived([(1, PAGE)]);
+        sched.blocks.reserve.arrived([(1, PAGE)], |_| None);
     }
     sched.refill();
     sched.flush_stores();
