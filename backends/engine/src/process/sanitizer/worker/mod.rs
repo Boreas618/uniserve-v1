@@ -364,9 +364,11 @@ fn lower_current_thread_priority() {
 }
 
 /// Builds an isolated [`EpochContext`] inheriting the host process's runtime/checkpoints/buffers
-/// while isolating `SourceScope`, `StreamScope`, `PrivateScope`, and `CancelSignal`.
+/// while isolating `SourceScope`, `StreamScope`, `PrivateScope`, `CancelSignal`, and the
+/// accounting retirement scope so sanitizer ranks never share or leak into the serving epoch's
+/// accounting scope.
 fn isolated_sanitizer_context(base: EpochContext, cancel: Arc<CancelSignal>) -> EpochContext {
-    let mut ctx = base;
+    let mut ctx = base.with_accounting_scope();
     ctx.source_scope = Some(ops::SourceScope::new());
     ctx.stream_scope = Some(platform::StreamScope::new());
     ctx.private_scope = Some(platform::private::PrivateScope::new());
@@ -400,6 +402,7 @@ pub(super) fn spawn_in_process_leader(
             lower_current_thread_priority();
             let ctx = isolated_sanitizer_context(base_ctx, Arc::clone(&worker_cancel));
             let _ctx_guard = ctx.enter();
+            let _retire_accounting = ctx.retire_accounting_on_drop(background);
             run_leader_loop(
                 background,
                 spec,
@@ -442,6 +445,7 @@ pub(super) fn spawn_in_process_member(
             lower_current_thread_priority();
             let ctx = isolated_sanitizer_context(base_ctx, Arc::clone(&worker_cancel));
             let _ctx_guard = ctx.enter();
+            let _retire_accounting = ctx.retire_accounting_on_drop(background);
             run_member_loop(background, spec, worker_cancel);
         },
     )
@@ -553,6 +557,9 @@ fn run_leader_loop(
     let mut session = match Session::load(background, &mut spec, &progress, &peers) {
         Ok(session) => session,
         Err(error) => {
+            // Retire any sanitizer rank accounting guards kept during partial/cancelled startup
+            // strictly before reporting failure so Storage Server reservations clear first.
+            EpochContext::current().retire_accounting(background);
             let _ = evt_tx.send(WorkerEvent::Failed {
                 reason: format!("{error:#}"),
                 poisoned: false,
@@ -763,6 +770,9 @@ fn run_member_loop(background: &Background, mut spec: SanitizerSpec, cancel: Arc
     let mut session = match Session::load(background, &mut spec, &progress, &peers) {
         Ok(session) => session,
         Err(error) => {
+            // Retire any sanitizer rank accounting guards kept during partial/cancelled startup
+            // strictly before notifying the leader so Storage Server reservations clear first.
+            EpochContext::current().retire_accounting(background);
             if let Some(member) = peers.as_member() {
                 member.failed(&format!("{error:#}"));
             }

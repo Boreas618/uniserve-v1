@@ -773,6 +773,21 @@ pub(crate) struct EpochContext {
     accounting: Option<Arc<Mutex<Vec<Arc<crate::storage::client::AccountingGuard>>>>>,
 }
 
+/// RAII guard that retires all [`AccountingGuard`](crate::storage::client::AccountingGuard)s
+/// collected in its [`EpochContext`] when dropped, ensuring rank accounting registrations are
+/// flushed and zeroed on every exit path (including startup cancellation, early `?` unwind, and
+/// panics) while the context's scopes remain entered.
+pub(crate) struct AccountingRetirement<'a> {
+    context: &'a EpochContext,
+    background: &'a platform::Background,
+}
+
+impl Drop for AccountingRetirement<'_> {
+    fn drop(&mut self) {
+        self.context.retire_accounting(self.background);
+    }
+}
+
 /// RAII guard restoring the calling thread's previous [`EpochContext`], [`ops::SourceScope`],
 /// [`platform::StreamScope`], and [`platform::private::PrivateScope`] on drop.
 pub(crate) struct ContextGuard {
@@ -836,25 +851,51 @@ impl EpochContext {
         )
     }
 
-    /// Initializes a fresh epoch-owned checkpoint retention slot on this context so opened
-    /// checkpoints remain live for the duration of the epoch and drop automatically on exit.
+    /// Initializes a fresh epoch-owned checkpoint retention slot and accounting retirement scope
+    /// on this context so opened checkpoints remain live for the duration of the epoch and drop
+    /// automatically on exit.
     pub(crate) fn with_checkpoint_scope(mut self) -> Self {
         self.checkpoints = Some(Arc::new(Mutex::new(Vec::new())));
+        self.with_accounting_scope()
+    }
+
+    /// Initializes a fresh accounting retirement scope on this context, detached from any
+    /// enclosing epoch's accounting scope so independent lifecycles (such as in-process sanitizer
+    /// workers and standalone `control::serve` runs) own and retire their own rank
+    /// [`AccountingGuard`](crate::storage::client::AccountingGuard)s.
+    pub(crate) fn with_accounting_scope(mut self) -> Self {
         self.accounting = Some(Arc::new(Mutex::new(Vec::new())));
         self
     }
 
-    /// Keeps `guard`, the accounting guard of one of this epoch's ranks, for the epoch's thread to
-    /// retire once the epoch ended; outside an epoch context the caller retires it itself.
-    pub(crate) fn keep_accounting(guard: &Arc<crate::storage::client::AccountingGuard>) {
+    /// Keeps `guard`, the accounting guard of one of this scope's ranks, for the owning epoch or
+    /// sanitizer worker thread to retire once every rank's storage was released.
+    ///
+    /// Returns `true` when an enclosing accounting scope took ownership of `guard`, or `false`
+    /// outside an accounting scope so the caller retires `guard` itself.
+    pub(crate) fn keep_accounting(guard: &Arc<crate::storage::client::AccountingGuard>) -> bool {
         CURRENT_CONTEXT.with(|cell| {
             if let Some(kept) = &cell.borrow().accounting {
                 lock(kept).push(Arc::clone(guard));
+                true
+            } else {
+                false
             }
-        });
+        })
     }
 
-    /// Retires the accounting guards this epoch's ranks registered, once everything that books
+    /// Returns an RAII guard that calls [`Self::retire_accounting`] with `background` on drop.
+    pub(crate) fn retire_accounting_on_drop<'a>(
+        &'a self,
+        background: &'a platform::Background,
+    ) -> AccountingRetirement<'a> {
+        AccountingRetirement {
+            context: self,
+            background,
+        }
+    }
+
+    /// Retires the accounting guards this scope's ranks registered, once everything that books
     /// device storage under them (the ranks' communicators, weights and pools) was released:
     /// each retirement waits for the release thread, then settles its device's window.
     pub(crate) fn retire_accounting(&self, background: &platform::Background) {

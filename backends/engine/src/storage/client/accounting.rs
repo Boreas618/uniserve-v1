@@ -728,6 +728,29 @@ impl AccountingGuard {
         }
     }
 
+    /// Returns whether this guard has already been retired.
+    #[cfg(test)]
+    pub(crate) fn is_retired(&self) -> bool {
+        lock(&self.registration).is_none()
+    }
+
+    /// Registers an isolated sanitizer accounting hook for `device` backed by `client` so
+    /// pure-CPU tests outside `storage::client` can verify real `AccountingGuard` retirement.
+    #[cfg(test)]
+    pub(crate) fn register_sanitizer_for_test(
+        device: DeviceId,
+        gpu: [u8; 16],
+        total: u64,
+        client: storage::Client,
+    ) -> Self {
+        let duplex = FullDuplex::from_client(client, false).expect("full duplex");
+        let backend = Arc::new(SanitizerAccounting::new(gpu, total, duplex, None));
+        let hook =
+            platform::private::register(device, Arc::clone(&backend) as Arc<dyn StorageAccounting>)
+                .expect("registering sanitizer accounting hook in isolated scope");
+        Self::sanitizer(hook, backend)
+    }
+
     fn retire_sanitizer(
         background: &Background,
         guard: platform::private::AccountingGuard,
