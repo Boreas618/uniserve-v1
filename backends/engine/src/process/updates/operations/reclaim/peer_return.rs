@@ -77,9 +77,9 @@ pub(super) fn return_peer_borrowed_segments(
     if ctx.is_cancelled() {
         return Ok(PeerReturn::Cancelled);
     }
-    // The layout read here and the parks made from it run under the structural lock; the bound
-    // on the peer's scheduler runs without it ([`epoch::return_peer_borrowed_tail`]).
-    let mut held = ctx.binding.restructuring();
+    // The layout read here and the parks made from it run under this region's group lock(s);
+    // the bound on the peer's scheduler runs without them ([`epoch::return_peer_borrowed_tail`]).
+    let mut held = ctx.binding.restructuring_groups(&candidate.groups);
     let Some(info) = ctx
         .binding
         .dual_layout(&candidate.groups, candidate.number)?
@@ -304,9 +304,8 @@ pub(super) fn release_region_tail(
     if ctx.is_cancelled() {
         return Ok(0);
     }
-    // The withdrawal, the layout read and the release made from it run under the structural lock,
-    // so no other structural operation changes the arena between them on some hosts only.
-    let _held = ctx.binding.restructuring();
+    // Check live shared segments outside the structural lock before acquiring this region's
+    // per-group lock(s) for the atomic withdrawal + host-side detach.
     let release_from = if candidate.retained {
         let live_shared = gpu_reclaim_info(ctx.head, ctx.binding, ctx.gpu)?.shared_cache_segments;
         unshared_tail_start(&candidate.table, &live_shared).max(release_from)
@@ -317,56 +316,80 @@ pub(super) fn release_region_tail(
         return Ok(0);
     }
 
-    // Snapshot per-GPU generations BEFORE `release_segments_bounded` sends `Request::Retain` so
-    // `credit_freed` never subtracts this release from a fresh residual `Event::Reclaim` emitted
-    // by the Storage Server after already accounting for the release.
-    let pre_release_gens = lock(ctx.switch_host).snapshot_gens(&candidate.touched_gpus);
-    let (from, withdrawn) = if candidate.unsegmented {
-        (release_from, Ok(()))
-    } else {
-        epoch::withdraw_from_reclaim(ctx.head, candidate.index, release_from, candidate.retained)
-    };
-    let mut released_bytes = 0u64;
-    if from < candidate.table.len() {
-        let from_u32 = u32::try_from(from).unwrap_or(u32::MAX);
-        let keep_owned = if dual_peer.is_some()
-            && let Some(info) = ctx
-                .binding
-                .dual_layout(&candidate.groups, candidate.number)?
-        {
-            let safe = info.safe_keep_owned(from_u32, bounded_mapped);
-            if safe >= info.owned {
-                return Ok(0);
-            }
-            safe
+    // The withdrawal, the layout read, and the host-side detach run under this region's group
+    // lock(s); `cuMemUnmap`, `cuMemRelease`, `Request::Retain`, and slab release run strictly
+    // after the lock is dropped so concurrent `expand_arena` or sibling GPUs never block on them.
+    let (pre_release_gens, from, withdrawn, pending_releases) = {
+        let held = ctx.binding.restructuring_groups(&candidate.groups);
+        // Snapshot per-GPU generations BEFORE `release_segments_bounded_deferred` releases keys so
+        // `credit_freed` never subtracts this release from a fresh residual `Event::Reclaim`
+        // emitted by the Storage Server after already accounting for the release.
+        let pre_release_gens = lock(ctx.switch_host).snapshot_gens(&candidate.touched_gpus);
+        let (from, withdrawn) = if candidate.unsegmented {
+            (release_from, Ok(()))
         } else {
-            from_u32
+            epoch::withdraw_from_reclaim(
+                ctx.head,
+                candidate.index,
+                release_from,
+                candidate.retained,
+            )
         };
-        match ctx.binding.release_segments_bounded(
-            background,
-            &candidate.groups,
-            candidate.number,
-            keep_owned,
-            bounded_mapped,
-        ) {
-            Ok(_) => {}
-            Err(error) if error.is_peer_borrowed() => {
-                tracing::info!(
-                    phase,
-                    gpu = %platform::DeviceUuid(ctx.gpu),
-                    region = candidate.number,
-                    from,
-                    bounded_mapped,
-                    %error,
-                    "the peer subregion maps handles of the KV tail: the reclaim leaves the \
-                     region for a later pass"
-                );
-                tally.borrowed = true;
-                candidate.leave();
-                return Ok(0);
+        let pending = if from < candidate.table.len() {
+            let from_u32 = u32::try_from(from).unwrap_or(u32::MAX);
+            let keep_owned = if dual_peer.is_some()
+                && let Some(info) = ctx
+                    .binding
+                    .dual_layout(&candidate.groups, candidate.number)?
+            {
+                let safe = info.safe_keep_owned(from_u32, bounded_mapped);
+                if safe >= info.owned {
+                    return Ok(0);
+                }
+                safe
+            } else {
+                from_u32
+            };
+            let pending = match ctx.binding.release_segments_bounded_deferred(
+                background,
+                &candidate.groups,
+                candidate.number,
+                keep_owned,
+                bounded_mapped,
+            ) {
+                Ok((_, pending)) => pending,
+                Err(error) if error.is_peer_borrowed() => {
+                    tracing::info!(
+                        phase,
+                        gpu = %platform::DeviceUuid(ctx.gpu),
+                        region = candidate.number,
+                        from,
+                        bounded_mapped,
+                        %error,
+                        "the peer subregion maps handles of the KV tail: the reclaim leaves the \
+                         region for a later pass"
+                    );
+                    tally.borrowed = true;
+                    candidate.leave();
+                    return Ok(0);
+                }
+                Err(error) => return Err(error.into()),
+            };
+            ctx.binding.place_peers(ctx.head, Some(&candidate.groups))?;
+            if let Some(peer_region) = dual_peer {
+                sync_dual_pool_capacity(ctx.binding, inbox, candidate, peer_region)?;
             }
-            Err(error) => return Err(error.into()),
-        }
+            Some(pending)
+        } else {
+            None
+        };
+        drop(held);
+        (pre_release_gens, from, withdrawn, pending)
+    };
+
+    let mut released_bytes = 0u64;
+    if let Some(pending_releases) = pending_releases {
+        pending_releases.finish()?;
         // Return any physical slabs parked back into `SlabPool`'s free list by releasing pooled
         // `kv_rw` / local segments straight to CUDA so cross-process `TransferServer` never OOMs.
         let _ = ctx
@@ -378,10 +401,6 @@ pub(super) fn release_region_tail(
                     .binding
                     .release_free_slabs_for_gpu(background, touched_gpu, u64::MAX);
             }
-        }
-        ctx.binding.place_peers(ctx.head, Some(&candidate.groups))?;
-        if let Some(peer_region) = dual_peer {
-            sync_dual_pool_capacity(ctx.binding, inbox, candidate, peer_region)?;
         }
         let region_shared = if candidate.retained {
             ctx.shared_segments

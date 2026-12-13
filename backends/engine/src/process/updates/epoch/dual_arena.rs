@@ -138,8 +138,6 @@ pub(crate) fn release_parked_dual_segments(
     head: &StorageClient,
     binding: &WeightBinding,
 ) -> Result<Vec<(Released, u64)>> {
-    // Each parked tail is read and released under the structural lock.
-    let _held = binding.restructuring();
     let regions: Vec<(usize, u8, bool, String, u64, Vec<GroupId>)> = {
         let (open, opened) = session(head)?;
         let dual_mut = dual_mutable_regions(&open);
@@ -167,7 +165,11 @@ pub(crate) fn release_parked_dual_segments(
     };
 
     let mut freed = Vec::new();
+    let mut pending_all = crate::process::topology::binding::PendingSegmentReleases::empty();
     for (index, region, unsegmented, name, part_bytes, groups) in regions {
+        // Each parked tail is read and host-detached under ONLY its own group lock(s); `cuMemRelease`
+        // and Storage Server `Request::Retain` run after releasing the structural lock.
+        let held = binding.restructuring_groups(&groups);
         let Some(info) = binding.dual_layout(&groups, region)? else {
             continue;
         };
@@ -208,7 +210,7 @@ pub(crate) fn release_parked_dual_segments(
         if actual_keep >= info.owned {
             continue;
         }
-        let devices = binding.release_segments_bounded(
+        let (devices, pending) = binding.release_segments_bounded_deferred(
             background,
             &groups,
             region,
@@ -219,6 +221,8 @@ pub(crate) fn release_parked_dual_segments(
             .dual_layout(&groups, region)?
             .map_or(0, |after| info.owned.saturating_sub(after.owned));
         binding.place_peers(head, Some(&groups))?;
+        drop(held);
+        pending_all.extend(pending);
         let released_bytes = u64::from(released_segs)
             .saturating_mul(u64::from(info.seg_units))
             .saturating_mul(part_bytes);
@@ -232,6 +236,7 @@ pub(crate) fn release_parked_dual_segments(
             freed.push((devices, released_bytes));
         }
     }
+    pending_all.finish()?;
     Ok(freed)
 }
 
@@ -457,11 +462,6 @@ pub(crate) fn expand_arena(
     reclaim_active: bool,
     request: ExpandRequest,
 ) -> Result<()> {
-    // The expansion reads the pair's layouts and moves segments across the frontier from what it
-    // read. A read-only donor shrink (`TailWait::Compact`) waits across scheduler steps while
-    // below-bound evictions and tail compaction run, so it drops the structural lock for that
-    // wait and re-validates the layout before migrating.
-    let mut held = binding.restructuring();
     let ExpandRequest {
         target,
         donor,
@@ -517,6 +517,11 @@ pub(crate) fn expand_arena(
         cancel_local(None, false);
         return Ok(());
     }
+
+    // The expansion reads this pair's layouts and moves segments across the frontier under ONLY
+    // this pair's group lock(s). A read-only donor shrink (`TailWait::Compact`) drops the lock(s)
+    // across scheduler waits and re-validates the layout before migrating.
+    let mut held = binding.restructuring_groups(&groups);
 
     let Some(DualPoolSnapshot {
         ro_units,
