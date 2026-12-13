@@ -144,7 +144,10 @@ impl Scheduler {
             fallback: fallback_instant,
         });
         self.control.take(ControlInput::BeginDrain { shrink, lend });
-        self.expand_set_draining(true);
+        // Enforce `NoExpandDuringDrain` for shrinking, lending, or deadline-bounded drains while
+        // permitting `complete: true` (`!shrink && !lend && deadline.is_none()`) drains to grow
+        // epoch-private `kv_rw` so in-flight requests finish decoding under shared `kv_ro`.
+        self.expand_set_draining(shrink || lend || deadline.is_some());
         // The session closes its admission before the drain lends any owner: the pool learns it
         // attaches no owner from now on, so once every owner it holds is lent it runs no step and
         // no longer bounds how far a newer session grows the regions they share. The request is

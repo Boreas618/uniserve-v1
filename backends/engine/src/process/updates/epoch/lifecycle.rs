@@ -516,16 +516,26 @@ pub(crate) fn ready_promotion(
         }
     }
 
-    // Each scheduler requests its own deficit after accounting for the seeded pages.
-    opening.precopied = precopy_beside(
-        background,
-        schedulers,
-        head,
-        binding,
-        &unshared_dual_rw,
-        &seeded_bytes,
-    )
-    .context("pre-copying the predecessor's running requests")?;
+    // Each scheduler requests its own deficit after accounting for the seeded pages, skipping
+    // pre-copy when live in-process predecessors carry incompatible model weights or KV dtypes
+    // (e.g. a model-file change whose blocks are numerically invalid for the target epoch).
+    if crate::process::control::host::predecessor_kv_compatible() {
+        opening.precopied = precopy_beside(
+            background,
+            schedulers,
+            head,
+            binding,
+            &unshared_dual_rw,
+            &seeded_bytes,
+        )
+        .context("pre-copying the predecessor's running requests")?;
+    } else {
+        tracing::info!(
+            deployment = %deployment,
+            epoch,
+            "skipping running-request pre-copy for weight- or kv-dtype-incompatible predecessor"
+        );
+    }
     opening.precopy_ms = elapsed_ms(began);
     Ok(opening)
 }

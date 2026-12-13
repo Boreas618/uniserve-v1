@@ -887,9 +887,15 @@ fn dual_arena_drain_suppresses_expand_arena() {
     );
 }
 
-/// Under `ExpandSingleSession`, while another open session shares `ro` (`RegionSessions(ro, 2)`),
-/// the scheduler must emit strictly zero cross-frontier `Output::ExpandArena` shifts (`free == 0`),
-/// and must resume shifting as soon as `RegionSessions(ro, 1)` restores exclusive ownership.
+/// Under `ExpandSingleSession`:
+/// 1. While both halves of the dual-arena pair are shared (`RegionSessions(ro, 2)` and
+///    `RegionSessions(rw, 2)`), the scheduler emits strictly zero `Output::ExpandArena` (`free == 0`).
+/// 2. While `ro` is shared (`RegionSessions(ro, 2)`) and `rw` is epoch-private (`RegionSessions(rw, 1)`)
+///    with `rw_mapped < pool_ceiling_units`, the scheduler may emit one non-spinning epoch-private
+///    quota `ExpandArena` for `rw` (never touching shared `ro`), and once settled by `CancelExpand`
+///    emits zero further expansions until sessions change.
+/// 3. As soon as `RegionSessions(ro, 1)` restores exclusive ownership, `rw` pressure resumes
+///    emitting cross-frontier `ExpandArena { target: rw, donor: ro }`.
 #[test]
 fn dual_arena_shared_session_blocks_cross_frontier_shift() {
     let mut harness = Deployment::tokens()
@@ -900,10 +906,11 @@ fn dual_arena_shared_session_blocks_cross_frontier_shift() {
     let rw = harness.region("kv-0");
     let ro = harness.region("kv-0-ro");
     harness.apply(Message::PoolCapacity(rw, 36, 1));
+    harness.apply(Message::RegionSessions(rw, 2, 1));
     harness.apply(Message::RegionSessions(ro, 2, 1));
 
-    // Pressure `rw` with concurrent prompts while `ro` is shared across 2 sessions: every request
-    // must still finish cleanly (via preemption) with strictly zero `ExpandArena` emitted.
+    // 1. Both halves shared: pressure `rw` with concurrent prompts; every request finishes cleanly
+    // (via preemption) with strictly zero `ExpandArena` emitted.
     let shared_start = harness.outputs().len();
     let wave1: Vec<_> = (1u64..=4)
         .map(|seq| harness.submit(token(seq, 12, 4)))
@@ -918,10 +925,65 @@ fn dual_arena_shared_session_blocks_cross_frontier_shift() {
         .collect();
     assert!(
         expands_while_shared.is_empty(),
-        "shared dual-arena session must emit zero cross-frontier ExpandArena, got: {expands_while_shared:?}"
+        "fully shared dual-arena session must emit zero ExpandArena, got: {expands_while_shared:?}"
     );
 
-    // Once exclusive ownership returns (`RegionSessions(ro, 1)`), `rw` pressure emits a
+    // 2. Shared `ro` + epoch-private `rw` (`rw_mapped = 4 < pool_ceiling_units = 36`): `rw` may
+    // emit a single non-spinning quota-backed `ExpandArena`, and once settled via `CancelExpand`
+    // emits no further expansions while `ro` stays shared.
+    harness.apply(Message::RegionSessions(rw, 1, 2));
+    let private_start = harness.outputs().len();
+    let wave_private: Vec<_> = (5u64..=8)
+        .map(|seq| harness.submit(token(seq, 12, 4)))
+        .collect();
+    let mut private_flight = None;
+    for _ in 0..400 {
+        harness.step();
+        if let Some(flight_id) = harness.outputs()[private_start..]
+            .iter()
+            .find_map(|out| match out {
+                Output::ExpandArena {
+                    target,
+                    donor,
+                    flight_id,
+                    ..
+                } if *target == rw && *donor == ro => Some(*flight_id),
+                _ => None,
+            })
+        {
+            private_flight = Some(flight_id);
+            break;
+        }
+        if wave_private
+            .iter()
+            .all(|&id| harness.terminal(id).is_some())
+        {
+            break;
+        }
+    }
+    let private_flight = private_flight
+        .expect("epoch-private rw under shared ro must emit one quota-backed ExpandArena");
+    harness.apply(Message::CancelExpand {
+        target: rw,
+        flight_id: private_flight,
+        free_units: Some((0, 2)),
+        donor_pinned: false,
+    });
+    let after_exhaust = harness.outputs().len();
+    harness.settle(600);
+    for &id in &wave_private {
+        assert!(harness.finished_with(id, FinishReason::MaxTokens));
+    }
+    let expands_after_exhaust: Vec<_> = harness.outputs()[after_exhaust..]
+        .iter()
+        .filter(|out| matches!(out, Output::ExpandArena { .. }))
+        .collect();
+    assert!(
+        expands_after_exhaust.is_empty(),
+        "exhausted private rw under shared ro must not spin ExpandArena, got: {expands_after_exhaust:?}"
+    );
+
+    // 3. Once exclusive ownership returns (`RegionSessions(ro, 1)`), `rw` pressure emits a
     // cross-frontier `ExpandArena { target: rw, donor: ro }`.
     harness.apply(Message::RegionSessions(ro, 1, 2));
     let sole_start = harness.outputs().len();

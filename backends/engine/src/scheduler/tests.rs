@@ -10011,3 +10011,91 @@ fn a_detached_owner_holds_no_page_the_pool_keeps() {
     assert!(sched.allocator.owners_past(arena, 0, &[owner]).is_empty());
     assert_eq!(sched.allocator.past_unowned_in(arena, 0, &[owner]), 1);
 }
+
+/// Regression for `#440` (`test_a_change_of_model_files_loads_the_targets_weights[rollback]`):
+/// - Under a complete non-shrinking, non-lending drain (`deadline == None, shrink == false,
+///   lend == false`) with shared `kv_ro` (`ro_sessions == 2`) and `rw_mapped + ro_mapped ==
+///   pool_ceiling_units`, `Scheduler` must still allow epoch-private `kv_rw` expansion up to
+///   `kv_rw`'s per-region ceiling (`pool_ceiling_units`), emit `Output::ExpandArena`, and report
+///   `below_reach == true` so in-flight decoding requests finish instead of failing with
+///   `cache_capacity`.
+/// - Under a shrinking or lending drain (`shrink == true` or `lend == true` or `deadline.is_some()`),
+///   `NoExpandDuringDrain` remains strictly enforced and refuses expansion.
+#[test]
+fn complete_drain_under_shared_ro_expands_private_rw_while_lending_drain_refuses() {
+    // `make_dual_scheduler` opens with `limit = 8192`: `3072 + 5120 == 8192` (`free_units == 0`).
+    let (mut sched, mut pool, out_rx) = make_dual_scheduler(3072, 5120);
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    sched.apply(Message::RegionSessions(0, 1, 1));
+    sched.apply(Message::RegionSessions(1, 2, 1));
+    assert_eq!(sched.arenas.expand.free_units(0), Some(0));
+
+    // Start a complete non-shrinking, non-lending drain (`deadline = None, shrink = false, lend = false`).
+    let (drain_tx, _drain_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Drain(
+        MigrationCause::Drain,
+        None,
+        false,
+        false,
+        drain_tx,
+    ));
+    assert!(
+        sched.serving.allows_arena_expansion(),
+        "complete non-lending drain without deadline must permit private kv_rw expansion"
+    );
+    assert!(
+        sched.can_grow_mutable_under_shared_ro(0).unwrap(),
+        "shared kv_ro with rw_mapped (3072) < pool_ceiling_units (8192) must allow private kv_rw growth"
+    );
+    assert!(
+        sched.can_grow_dual_mutable(0, 1, false).unwrap(),
+        "unified can_grow_dual_mutable must allow private kv_rw growth during complete drain"
+    );
+    while out_rx.try_recv().is_ok() {}
+    assert!(
+        sched.expand_arena(0, PAGE),
+        "complete drain under shared kv_ro must emit ExpandArena for epoch-private kv_rw"
+    );
+    let flight_id = match out_rx.try_recv() {
+        Ok(Output::ExpandArena {
+            target: 0,
+            donor: 1,
+            units,
+            flight_id,
+        }) if units > 0 => flight_id,
+        other => panic!("expected Output::ExpandArena(0, 1), got {other:?}"),
+    };
+    assert!(
+        sched.below_reach(0).unwrap(),
+        "below_reach must be true while private kv_rw expansion is in flight during complete drain"
+    );
+    // Cancel in-flight and resume so we can verify lending/shrinking drain still forbids expansion.
+    sched.apply(Message::CancelExpand {
+        target: 0,
+        flight_id,
+        free_units: Some((0, 1)),
+        donor_pinned: false,
+    });
+    sched.apply(Message::Resume);
+    // Clear exhaustion via session/capacity update, then start a lending/shrinking drain.
+    sched.apply(Message::RegionSessions(1, 2, 2));
+    let (lend_tx, _lend_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Drain(
+        MigrationCause::Drain,
+        None,
+        true,
+        true,
+        lend_tx,
+    ));
+    assert!(
+        !sched.serving.allows_arena_expansion(),
+        "lending/shrinking drain must enforce NoExpandDuringDrain"
+    );
+    assert!(!sched.can_grow_mutable_under_shared_ro(0).unwrap());
+    assert!(!sched.can_grow_dual_mutable(0, 1, true).unwrap());
+    assert!(
+        !sched.expand_arena(0, PAGE),
+        "lending/shrinking drain must refuse ExpandArena"
+    );
+}
