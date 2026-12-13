@@ -128,6 +128,18 @@ impl Captures {
             .any(|(bucket, _, _)| bucket.function == function)
     }
 
+    /// Distinct captured function names in deterministic capture order.
+    pub(super) fn captured_functions(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        for (bucket, _, _) in &self.buckets {
+            let name = bucket.function.as_ref();
+            if !names.iter().any(|existing: &String| existing == name) {
+                names.push(name.to_owned());
+            }
+        }
+        names
+    }
+
     /// The planned buckets with each bucket's record and first call index, in capture order.
     pub(super) fn planned(&self) -> Vec<(Bucket, Arc<Media>, u32)> {
         self.buckets.clone()
@@ -287,6 +299,8 @@ fn one_field(context: &ContextLayout) -> Result<&crate::storage::context::StateF
 /// owned by a [`super::MediaRunner`].
 pub(super) struct MediaCaptures {
     spec: Captures,
+    /// Distinct captured function names cached from `spec` for O(1) iteration on every call.
+    captured_functions: Vec<String>,
     /// Fixed per-context tensors lent to captured calls at the start of the media region.
     state: Vec<Option<Tensor>>,
     /// The generation of kernels each bucket's graph was captured under.
@@ -324,8 +338,10 @@ impl MediaCaptures {
                 spec.allocate_state(None)?
             }
         };
+        let captured_functions = spec.captured_functions();
         Ok(Self {
             spec,
+            captured_functions,
             state,
             captured: HashMap::new(),
             refused: BTreeSet::new(),
@@ -339,6 +355,11 @@ impl MediaCaptures {
 
     pub(super) fn captures(&self, function: &str) -> bool {
         self.spec.captures(function)
+    }
+
+    /// Distinct captured function names for this runner (e.g. `["denoise"]`).
+    pub(super) fn captured_functions(&self) -> &[String] {
+        &self.captured_functions
     }
 
     pub(super) fn planned(&self) -> Vec<(Bucket, Arc<Media>, u32)> {

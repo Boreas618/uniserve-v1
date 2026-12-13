@@ -1884,6 +1884,60 @@ impl Graphs {
         buckets
     }
 
+    /// Builds an off-worker [`PendingInstantiation`] plan for `bucket`'s chosen graph at `stamp`
+    /// when it is an uninstantiated `at_first_replay` template (`executable.renewed().is_none()`),
+    /// marking it wanted so background renewals track it as well. Returns `Ok(None)` when the
+    /// runner holds no device or the bucket's executable has already been instantiated.
+    ///
+    /// # Errors
+    ///
+    /// When cloning the graph's template handles fails.
+    pub(crate) fn plan_instantiate_bucket(
+        &self,
+        bucket: &Bucket,
+        stamp: u64,
+    ) -> Result<Option<PendingInstantiation>> {
+        let Some(cuda) = &self.device else {
+            return Ok(None);
+        };
+        self.plan_instantiate_bucket_on(bucket, stamp, cuda.stream.device())
+    }
+
+    /// As [`Self::plan_instantiate_bucket`], targeting an explicit `device` so pure-CPU unit
+    /// tests can exercise single-bucket first-replay planning without a live CUDA stream.
+    pub(super) fn plan_instantiate_bucket_on(
+        &self,
+        bucket: &Bucket,
+        stamp: u64,
+        device: platform::DeviceId,
+    ) -> Result<Option<PendingInstantiation>> {
+        let mut state = self.state.borrow_mut();
+        let Some((generation, _)) = state.chosen(bucket, Some(stamp)) else {
+            return Ok(None);
+        };
+        let key = (bucket.clone(), generation);
+        let Some(graph) = state.graphs.get_mut(&key) else {
+            return Ok(None);
+        };
+        if !graph.at_first_replay {
+            return Ok(None);
+        }
+        let Some(executable) = graph.executable.as_ref() else {
+            return Ok(None);
+        };
+        if executable.renewed().is_some() {
+            return Ok(None);
+        }
+        graph.wanted = true;
+        let cloned = executable.clone_for_instantiation()?;
+        Ok(Some(PendingInstantiation {
+            key,
+            device,
+            executable: cloned,
+            first: true,
+        }))
+    }
+
     /// Builds off-worker [`PendingInstantiation`] plans for every graph held by these graphs
     /// whose executable is not current ([`Executable::needs_refresh`]) and that is instantiated
     /// ahead of its replay: every graph but those instantiated at first replay alone
@@ -1996,6 +2050,26 @@ impl Graphs {
         }
         self.install_instantiated(done);
         Ok(())
+    }
+
+    /// Whether `bucket`'s chosen graph for `stamp` is an `install_at_first_replay` template whose
+    /// executable has never been instantiated yet. Already-instantiated buckets (including those
+    /// awaiting an asynchronous refresh after a renewal bump) return `false`.
+    pub(crate) fn needs_first_replay(&self, bucket: &Bucket, stamp: u64) -> bool {
+        self.device.is_some() && self.needs_first_replay_unconditional(bucket, stamp)
+    }
+
+    /// Device-independent core of [`Self::needs_first_replay`] for pure-CPU unit tests.
+    pub(super) fn needs_first_replay_unconditional(&self, bucket: &Bucket, stamp: u64) -> bool {
+        let state = self.state.borrow();
+        let Some((_, graph)) = state.chosen(bucket, Some(stamp)) else {
+            return false;
+        };
+        graph.at_first_replay
+            && graph
+                .executable
+                .as_ref()
+                .is_some_and(|executable| executable.renewed().is_none())
     }
 
     /// Whether a graph these graphs hold waits for the background to instantiate it
@@ -2515,6 +2589,31 @@ impl Graphs {
     pub(super) fn take_launch_meta(&self) -> (Option<u64>, Option<u64>) {
         let mut state = self.state.borrow_mut();
         (state.step.take(), state.align_step.take())
+    }
+
+    /// Marks `bucket`'s chosen `at_first_replay` graph wanted ahead of its first replay when its
+    /// executable is not current yet, so background instantiation starts during earlier calls of
+    /// the same request (e.g. `encode` before `denoise`). Calls no driver.
+    pub(crate) fn want_bucket(&self, bucket: &Bucket) {
+        let mut state = self.state.borrow_mut();
+        let Some(bid) = state.lookup_bucket(bucket) else {
+            return;
+        };
+        let Some(generation) = state.lifecycle.chosen(bid, state.stamp) else {
+            return;
+        };
+        let Some(graph) = state.graphs.get_mut(&(bucket.clone(), generation)) else {
+            return;
+        };
+        if !graph.wanted
+            && graph.at_first_replay
+            && graph
+                .executable
+                .as_ref()
+                .is_some_and(Executable::needs_refresh)
+        {
+            graph.wanted = true;
+        }
     }
 
     /// Marks `key`'s graph wanted by a step that found its executable not current, so the
