@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use anyhow::Result;
+use hlse_core::epoch::{EpochInput, EpochOutput};
 use proto::request::wire;
 
 use super::EpochLoop;
@@ -111,10 +112,14 @@ impl EpochLoop {
     /// generation that follows. Either reply hands back the target's modules for the siblings.
     pub(in crate::process) fn apply_program(&mut self, front: usize, req: wire::ApplyProgram) {
         let id = req.id;
-        if let Err(refusal) =
-            super::lifecycle::begin_program(self.lifecycle, &mut self.generations.update)
-        {
-            return self.operated(front, id, Err(anyhow::anyhow!("{refusal}")));
+        for output in self.step_control(EpochInput::BeginProgram) {
+            if let EpochOutput::ProgramRefused(reason) = output {
+                return self.operated(
+                    front,
+                    id,
+                    Err(anyhow::anyhow!(super::lifecycle::program_refused(reason))),
+                );
+            }
         }
         let Some(engine) = self.engine.as_ref() else {
             self.end_program_update();
@@ -316,8 +321,14 @@ impl EpochLoop {
         &mut self,
         replaced: (proto::config::Package, Option<proto::config::Package>),
     ) {
-        self.generations.changes += 1;
-        let changes = self.generations.changes;
+        let changes = self
+            .step_control(EpochInput::BeginKeepProgram)
+            .into_iter()
+            .find_map(|out| match out {
+                EpochOutput::KeepProgramToken { changes } => Some(changes),
+                _ => None,
+            })
+            .unwrap_or(0);
         let Some(engine) = self.engine.as_ref() else {
             return;
         };
@@ -367,7 +378,7 @@ impl EpochLoop {
             },
             move |program, proc| {
                 // A program kept is the swapped one's alternative only while nothing changed since.
-                if changes == proc.generations.changes {
+                if proc.control.is_current_changes(changes) {
                     proc.generations.kept_program = program;
                 }
             },
