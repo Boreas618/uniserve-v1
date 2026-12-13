@@ -315,6 +315,18 @@ impl MediaRunner {
         let bucket = media_bucket(function, media);
         let can_replay =
             outer_permit.is_none() && captured && self.replays(&bucket, (media, row.call))?;
+        // Issue the local inward state copy (`lent -> captures.state`) BEFORE acquiring the
+        // collective `LaunchPermit` (`GroupHold(GraphSubmit)` = `GATE Side A`). Under pipelined
+        // media replay (`queue_depth >= 2`), `cuMemcpyAsync` can stall in the stream pushbuffer
+        // for a full GPU step (~1.1 s on H3); running it outside `GATE Side A` prevents starving
+        // concurrent epoch-2 `plan_load` (`run_plan_gated` / `PlanningRegion::grow`). If
+        // consensus downgrades to `Eager`, the copy into unused `captures.state` is harmless and
+        // stream-ordered strictly ahead of eager `model.call_media`.
+        let staged = if can_replay {
+            Some(self.stage_captured_state((&pages, held), media)?)
+        } else {
+            None
+        };
         let barrier = (outer_permit.is_none() && computing.len() > 1)
             .then(|| self.captures.launch_barrier(function))
             .flatten();
@@ -333,8 +345,10 @@ impl MediaRunner {
         };
         let replayed = resolved == StepExecution::GraphLaunch;
         let finished = if replayed {
-            if let Err(error) = self.replay_with_permit(&bucket, (&pages, held), media, step_permit)
-            {
+            let staged = staged.ok_or(Error::Invariant(
+                "captured state copies were staged before GraphLaunch consensus".into(),
+            ))?;
+            if let Err(error) = self.finish_staged_replay(&bucket, staged, step_permit) {
                 if batch_id.is_some() {
                     self.graphs.abort_pending_launch(batch_id);
                 }
@@ -342,6 +356,7 @@ impl MediaRunner {
             }
             self.captures.take_finishing()
         } else {
+            drop(staged);
             if can_replay {
                 self.graphs.clear_prepared();
             }
@@ -536,6 +551,17 @@ impl MediaRunner {
             ));
         }
         let can_replay = self.replays(&bucket, (&media, row.call))?;
+        // Stage local inward state copies (`lent -> captures.state`) BEFORE `enter_consensus` so
+        // stream pushbuffer stalls in `cuMemcpyAsync` never hold `GroupHold(GraphSubmit)` (`GATE
+        // Side A`) across a GPU step and starve concurrent epoch-2 planning/loading.
+        let staged = if can_replay {
+            let held = self.slots.held(row.slot).ok_or(Error::Invariant(
+                "the slot's buffers were just allocated".into(),
+            ))?;
+            Some(self.stage_captured_state((&pages, held), &media)?)
+        } else {
+            None
+        };
 
         let requested = if can_replay {
             StepExecution::GraphLaunch
@@ -552,6 +578,7 @@ impl MediaRunner {
         };
 
         if resolved == StepExecution::Eager {
+            drop(staged);
             if can_replay {
                 self.graphs.clear_prepared();
             }
@@ -579,10 +606,10 @@ impl MediaRunner {
             return Ok(false);
         }
 
-        let held = self.slots.held(row.slot).ok_or(Error::Invariant(
-            "the slot's buffers were just allocated".into(),
+        let staged = staged.ok_or(Error::Invariant(
+            "captured state copies were staged before GraphLaunch consensus".into(),
         ))?;
-        self.replay_with_permit(&bucket, (&pages, held), &media, permit)?;
+        self.finish_staged_replay(&bucket, staged, permit)?;
         let finished = self.captures.take_finishing();
 
         let stream = self
@@ -725,13 +752,17 @@ impl MediaRunner {
         Ok(true)
     }
 
-    fn replay_with_permit(
+    /// Copies the request's live state into the fixed captured-state buffers on `self.stream`
+    /// before entering `LaunchBarrier::enter_consensus`, returning the inward recording event and
+    /// the matching outward copy descriptors.
+    ///
+    /// Keeping `super::issue(&inward, ...)` outside `GroupHold(GraphSubmit)` ensures pushbuffer
+    /// backpressure inside `cuMemcpyAsync` never holds `GATE Side A` across an entire GPU step.
+    fn stage_captured_state(
         &self,
-        bucket: &Bucket,
         (pages, held): (&[Option<Tensor>], &Held),
         media: &Media,
-        permit: Option<LaunchPermit>,
-    ) -> Result<()> {
+    ) -> Result<(Option<Event<platform::Recording>>, Vec<super::DeviceCopy>)> {
         let inward = self.captures.state_copies(
             self.slots.contexts(),
             pages,
@@ -744,6 +775,18 @@ impl MediaRunner {
             .map(|(slot, state)| (state.clone(), slot.clone()))
             .collect();
         let copied_in = super::issue(&inward, self.stream.as_ref())?;
+        Ok((copied_in, outward))
+    }
+
+    /// Launches the captured graph under `permit` (releasing `permit` immediately after
+    /// `cuGraphLaunch` inside `Graphs::replay_with_permit`), then issues the outward state copies
+    /// outside `GATE Side A`.
+    fn finish_staged_replay(
+        &self,
+        bucket: &Bucket,
+        (copied_in, outward): (Option<Event<platform::Recording>>, Vec<super::DeviceCopy>),
+        permit: Option<LaunchPermit>,
+    ) -> Result<()> {
         self.graphs.replay_with_permit(bucket, permit)?;
         let copied_out = super::issue(&outward, self.stream.as_ref())?;
         drop((copied_in, copied_out));

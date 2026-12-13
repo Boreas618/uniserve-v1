@@ -2480,3 +2480,72 @@ fn want_bucket_and_first_replay_plan_only_the_requested_deferred_bucket() {
         );
     });
 }
+
+#[test]
+fn media_pre_consensus_staging_leaves_driver_gate_open_for_concurrent_plan() {
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::{LaunchBarrier, StepExecution};
+
+    // Mirrors `MediaRunner::start_captured` / `MediaRunner::compute`: each rank performs its
+    // local inward state copy (`stage_captured_state`, which can stall in CUDA's stream
+    // pushbuffer for an entire GPU step under `queue_depth >= 2`) BEFORE calling
+    // `LaunchBarrier::enter_consensus(step, StepExecution::GraphLaunch)`.
+    //
+    // While both ranks are blocked inside pre-consensus staging, a concurrent Epoch-2
+    // `MediaRunner::plan_load` thread invoking `run_plan_gated` (`GATE.wait_side_a_idle`) and
+    // `enter_driver_op` (`PlanningRegion::grow` / `GATE Side B`) must complete immediately without
+    // being starved by `GroupHold(GraphSubmit)`.
+    let barrier = Arc::new(LaunchBarrier::new(2));
+    let staging_entered = Arc::new(Barrier::new(3));
+    let plan_done = Arc::new(Barrier::new(3));
+    let plan_completed_while_staging = Arc::new(AtomicBool::new(false));
+
+    let mut ranks = Vec::new();
+    for _ in 0..2 {
+        let barrier = Arc::clone(&barrier);
+        let staging_entered = Arc::clone(&staging_entered);
+        let plan_done = Arc::clone(&plan_done);
+        ranks.push(std::thread::spawn(move || {
+            // Phase 1: pre-consensus inward staging (holds ZERO `GATE` locks).
+            staging_entered.wait();
+            plan_done.wait();
+
+            // Phase 2: collective consensus and brief `GraphSubmit` launch permit.
+            let (permit, mode) = barrier
+                .enter_consensus(88, StepExecution::GraphLaunch)
+                .expect("consensus must succeed once staging finishes");
+            assert_eq!(mode, StepExecution::GraphLaunch);
+            drop(permit);
+        }));
+    }
+
+    let planner_entered = Arc::clone(&staging_entered);
+    let planner_done = Arc::clone(&plan_done);
+    let planner_flag = Arc::clone(&plan_completed_while_staging);
+    let planner = std::thread::spawn(move || {
+        platform::background::run(platform::Admission::Immediate, |background| {
+            // Wait until both media ranks are parked inside pre-consensus staging.
+            planner_entered.wait();
+            let ran = platform::driver_gate::run_plan_gated(true, || 42_u32);
+            assert_eq!(ran, 42);
+            let op = platform::driver_gate::enter_driver_op(background, "media_plan_grow");
+            drop(op);
+            planner_flag.store(true, Ordering::Release);
+            planner_done.wait();
+        });
+    });
+
+    planner
+        .join()
+        .expect("epoch-2 planner thread must not hang");
+    assert!(
+        plan_completed_while_staging.load(Ordering::Acquire),
+        "epoch-2 plan_load must complete while media ranks are in pre-consensus inward staging"
+    );
+    for rank in ranks {
+        rank.join()
+            .expect("media rank must finish consensus launch");
+    }
+}
