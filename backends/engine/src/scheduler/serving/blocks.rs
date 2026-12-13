@@ -182,16 +182,21 @@ impl Scheduler {
             return;
         };
         let mut in_place = self.handoff.in_place.remove(&owner);
+        let mut already_sealed = self.handoff.already_sealed.remove(&owner);
         for (context, index) in seal.blocks() {
             let Some(&class) = self.arenas.contexts.get(*context) else {
                 continue;
             };
             let at = self.position(class, *index);
-            // A block taken in place from a lent owner is already committed on the predecessor.
-            if in_place
+            // A block taken in place from a lent owner or already mounted as committed by a
+            // handoff import/follow (`BufferPool::imported`) is finalized in the pool already.
+            let skip_in_place = in_place
                 .as_mut()
-                .is_some_and(|taken| taken.remove_pos(class, at))
-            {
+                .is_some_and(|taken| taken.remove_pos(class, at));
+            let skip_imported = already_sealed
+                .as_mut()
+                .is_some_and(|sealed| sealed.remove_pos(class, at));
+            if skip_in_place || skip_imported {
                 continue;
             }
             self.pair.submit(runtime::Request::Seal {
@@ -205,6 +210,11 @@ impl Scheduler {
             && !remaining.is_empty()
         {
             self.handoff.in_place.insert(owner, remaining);
+        }
+        if let Some(remaining) = already_sealed
+            && !remaining.is_empty()
+        {
+            self.handoff.already_sealed.insert(owner, remaining);
         }
     }
 
@@ -1594,8 +1604,29 @@ impl Scheduler {
                         .collect()
                 })
                 .unwrap_or_default();
-            self.handoff.adopted.remove(&owner);
+            let writes = self
+                .requests
+                .get(&id)
+                .is_none_or(|entry| entry.binding.writes);
+            let adopted_sealed = self.handoff.adopted.remove(&owner);
             self.handoff.adoptions_done.remove(&owner);
+            if !writes {
+                let block = self.arenas.block_size.max(1);
+                let full_end = u32::try_from(top / block).unwrap_or(u32::MAX);
+                let mut sealed = adopted_sealed.unwrap_or_default();
+                for &(class, at, count) in tables {
+                    if self.arenas.overwritten.contains(&class) || count == 0 {
+                        continue;
+                    }
+                    let end = at.saturating_add(count).min(full_end);
+                    if end > at {
+                        sealed.insert_range(class, at, end - at);
+                    }
+                }
+                if !sealed.is_empty() {
+                    self.handoff.already_sealed.insert(owner, sealed);
+                }
+            }
             import.imported(Vec::new(), adopted_ranges)
         } else {
             self.count_import(None);
@@ -3221,12 +3252,14 @@ impl Scheduler {
                 self.handoff.adopted.remove(&key_owner);
                 self.handoff.adoptions_done.remove(&key_owner);
                 self.handoff.in_place.remove(&key_owner);
+                self.handoff.already_sealed.remove(&key_owner);
                 (true, false)
             }
             ImportPhase::Handoff { transfer, .. } => {
                 self.handoff.adopted.remove(&key_owner);
                 self.handoff.adoptions_done.remove(&key_owner);
                 self.handoff.in_place.remove(&key_owner);
+                self.handoff.already_sealed.remove(&key_owner);
                 (true, transfer.submitted_at.is_some())
             }
             ImportPhase::Moving { commits, stage, .. } => match stage {
