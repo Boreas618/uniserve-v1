@@ -1391,6 +1391,11 @@ impl Control {
         self.lacked.get(&request)
     }
 
+    /// Iterator over `(request, lacked_places)` across all requests currently owing shortage pages.
+    pub fn lacked_entries(&self) -> impl Iterator<Item = (RequestId, &PagePlaces)> + '_ {
+        self.lacked.iter().map(|(&req, places)| (req, places))
+    }
+
     /// Whether any group currently needs a carrier batch.
     pub fn has_pending_carriers(&self) -> bool {
         !self.pending_carriers.is_empty()

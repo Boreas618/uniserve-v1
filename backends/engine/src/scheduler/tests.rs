@@ -706,12 +706,17 @@ fn read_only_half_takes_no_writable_segment_while_a_running_request_waits_for_ro
     while outputs.try_recv().is_ok() {}
 
     // A request running on group 0 whose last step found no room for a page of the writable
-    // half (`ExecutionState::lacked`).
+    // half (`Control::lacked`).
     let waiting = hlse_core::fault::RequestId(7);
     sched.requests.homes.insert(waiting, 0);
     let mut lacked = serving::Places::default();
     lacked.add((0, PAGE, PAGE), 1);
-    sched.exec.lacked.insert(waiting, lacked);
+    sched
+        .control
+        .take(hlse_core::serving::ControlInput::SetLacked {
+            request: waiting,
+            places: lacked.to_page_places(),
+        });
 
     assert!(
         !sched.grow_immutable(1, PAGE, 0),
@@ -725,7 +730,9 @@ fn read_only_half_takes_no_writable_segment_while_a_running_request_waits_for_ro
     );
 
     // The request placed its pages.
-    sched.exec.lacked.remove(&waiting);
+    sched
+        .control
+        .take(hlse_core::serving::ControlInput::ClearLacked { request: waiting });
     assert!(
         sched.grow_immutable(1, PAGE, 0),
         "the read-only half takes the writable half's surplus once no request waits for room"

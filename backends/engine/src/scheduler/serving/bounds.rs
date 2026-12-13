@@ -1469,7 +1469,7 @@ impl Scheduler {
                     }
                     let any_active_batch = groups_of_arena.iter().any(|&(gidx, gid)| {
                         self.groups[gidx].in_flight > 0
-                            || self.exec.pending_carriers.contains_key(&gid)
+                            || self.control.pending_carrier(u32::from(gid.0)).is_some()
                     });
                     if any_active_batch {
                         self.arenas.bounds[index].compact = Some(CompactState::Probing {
@@ -1494,7 +1494,7 @@ impl Scheduler {
                     if !halted {
                         let any_active_batch = groups_of_arena.iter().any(|&(gidx, gid)| {
                             self.groups[gidx].in_flight > 0
-                                || self.exec.pending_carriers.contains_key(&gid)
+                                || self.control.pending_carrier(u32::from(gid.0)).is_some()
                         });
                         if !any_active_batch {
                             let gid = groups_of_arena[0].1;
@@ -1519,7 +1519,11 @@ impl Scheduler {
         }
 
         for gid in to_carry {
-            self.exec.mark_carrier(gid, true);
+            self.control
+                .take(hlse_core::serving::ControlInput::MarkCarrier {
+                    group: u32::from(gid.0),
+                    urgent: true,
+                });
             self.carry(gid);
         }
         if need_approach {

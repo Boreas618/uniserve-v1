@@ -2304,11 +2304,12 @@ impl Scheduler {
                 continue;
             }
             let homed = |request: &RequestId| self.requests.homes.get(request) == Some(&index);
-            let waiting = self.exec.lacked.iter().any(|(request, pages)| {
-                homed(request)
+            let waiting = self.control.lacked_entries().any(|(request, pages)| {
+                homed(&request)
                     && pages
+                        .entries
                         .iter()
-                        .any(|(&(arena, _, _), &count)| arena == rw && count > 0)
+                        .any(|&((arena, _, _), count)| arena == rw && count > 0)
             });
             if waiting || readmitting.iter().any(homed) {
                 return true;
