@@ -135,13 +135,19 @@ impl ModelRunner {
         };
 
         self.active.slots.begin()?;
-        self.active
-            .slots
-            .start(&batch.columns, &batch.new_slots, base.is_decode())?;
-        self.update_slot_rotations(&batch.new_slots, &batch.columns.rows.calls, base.stride());
-        if !masks.is_empty() {
-            self.active.slots.ban(&masks)?;
-        }
+        let staged = (|| -> Result<()> {
+            self.active
+                .slots
+                .start(&batch.columns, &batch.new_slots, base.is_decode())?;
+            self.update_slot_rotations(&batch.new_slots, &batch.columns.rows.calls, base.stride());
+            if !masks.is_empty() {
+                self.active.slots.ban(&masks)?;
+            }
+            Ok(())
+        })();
+        let finished = self.active.slots.finish();
+        staged?;
+        finished?;
         if let Some(hook) = self.page_work.as_mut() {
             hook(PageWork::BeforeReplay(laid, tables))?;
         }
@@ -1652,7 +1658,10 @@ impl ModelRunner {
                 context: Vec::new(),
             })
             .collect();
-        self.active.slots.start(columns, &new, false)
+        let started = self.active.slots.start(columns, &new, false);
+        let finished = self.active.slots.finish();
+        started?;
+        finished
     }
 
     /// Writes multiple `(slot, futures)` updates asynchronously on the runner's stream and waits
