@@ -202,6 +202,43 @@ impl<T> FifoQueue<T> {
         taken
     }
 
+    /// Pops the newest element from the back of the queue in O(1).
+    pub fn pop_back(&mut self) -> (res: Option<T>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            old(self).view().len() == 0 ==> res.is_none() && final(self).view() =~= Seq::empty(),
+            old(self).view().len() > 0 ==> res == Some(old(self).view().last())
+                && final(self).view() =~= old(self).view().drop_last(),
+    {
+        if self.head == self.slots.len() {
+            self.slots.clear();
+            self.head = 0;
+            return None;
+        }
+        let popped = self.slots.pop();
+        let taken = match popped {
+            Some(v) => v,
+            None => None,
+        };
+        let ghost post_seq = old(self).view().drop_last();
+        proof {
+            assert(taken == Some(old(self).view().last()));
+            assert(self.wf());
+            assert(self.view() =~= post_seq);
+        }
+        if self.head == self.slots.len() {
+            self.slots.clear();
+            self.head = 0;
+            proof {
+                assert(self.wf());
+                assert(self.view() =~= post_seq);
+            }
+        }
+        taken
+    }
+
     /// Clears all queued elements.
     pub fn clear(&mut self)
         requires

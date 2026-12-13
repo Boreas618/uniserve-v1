@@ -3846,47 +3846,55 @@ fn failing_import(serving_client: ClientId, owner: u64) -> Request {
     }
 }
 
-/// The allocator questions among `completions`, in order, each with the owner whose page it asks
-/// for.
-fn questions(completions: &[(Lane, (RequestId, Completion))]) -> Vec<(u64, OwnerId)> {
+/// The allocator questions among `completions`, in order, each with the owners of every demand it
+/// asks for (a coalesced `Upcall` may carry multiple demands in FIFO order).
+fn questions(completions: &[(Lane, (RequestId, Completion))]) -> Vec<(u64, Vec<OwnerId>)> {
     completions
         .iter()
         .filter_map(|(_, (_, completion))| match completion {
             Completion::Upcall {
                 question, demands, ..
-            } => Some((*question, demands[0].owner)),
+            } => Some((
+                *question,
+                demands.iter().map(|demand| demand.owner).collect(),
+            )),
             _ => None,
         })
         .collect()
 }
 
 /// Answers the lessee's questions until the pool asks no more, the first being `asked`, each
-/// with the next free page of the arena. The ledger asks one question at a time in the order the
-/// pool took the requests behind them, so the owners the questions name, which are returned with
-/// the number of imports started, are those requests in the order the pool took them.
+/// demand with the next free page of the arena. The ledger asks questions in the order the pool
+/// took the requests behind them (coalescing consecutive same-arena queued demands), so the owners
+/// across the questions, returned with the number of imports started, are those requests in the
+/// exact order the pool took them.
 fn answer_questions(
     hosted: &mut Deployment,
     serving: &mut Engine,
-    asked: Vec<(u64, OwnerId)>,
+    asked: Vec<(u64, Vec<OwnerId>)>,
 ) -> (Vec<OwnerId>, usize) {
-    let mut waiting: VecDeque<(u64, OwnerId)> = asked.into();
+    let mut waiting: VecDeque<(u64, Vec<OwnerId>)> = asked.into();
     let mut order = Vec::new();
     let mut started = 0;
     let mut number = 100;
     let mut offset = 64;
 
-    while let Some((question, owner)) = waiting.pop_front() {
-        order.push(owner);
+    while let Some((question, owners)) = waiting.pop_front() {
+        let mut offsets = Vec::with_capacity(owners.len());
+        for owner in owners {
+            order.push(owner);
+            offsets.push(Some(offset));
+            offset += 64;
+        }
         serving.submit(
             number,
             Request::Reply {
                 question,
-                offsets: vec![Some(offset)],
+                offsets,
                 moves: Vec::new(),
             },
         );
         number += 1;
-        offset += 64;
 
         loop {
             let (busy, notices) = hosted.turn(DEPLOYMENT, 1_000);
@@ -3932,7 +3940,10 @@ fn an_online_request_is_taken_before_the_imports_that_wait() {
     let completions = drain_completions(&mut serving);
     let asked = questions(&completions);
     assert_eq!(
-        asked.iter().map(|(_, owner)| *owner).collect::<Vec<_>>(),
+        asked
+            .iter()
+            .flat_map(|(_, owners)| owners.iter().copied())
+            .collect::<Vec<_>>(),
         [OwnerId(1)],
         "the first question asks for the serving step's page: {completions:?}"
     );
@@ -3962,7 +3973,10 @@ fn only_an_import_already_taken_stands_before_an_online_request() {
     assert!(busy, "the imports that wait keep the thread awake");
     let asked = questions(&drain_completions(&mut serving));
     assert_eq!(
-        asked.iter().map(|(_, owner)| *owner).collect::<Vec<_>>(),
+        asked
+            .iter()
+            .flat_map(|(_, owners)| owners.iter().copied())
+            .collect::<Vec<_>>(),
         [OwnerId(11)],
         "the turn takes the first import"
     );
