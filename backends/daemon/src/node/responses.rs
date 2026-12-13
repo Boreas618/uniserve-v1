@@ -483,11 +483,13 @@ pub(super) async fn drive_subscription(
             // An exec's pause ends the subscription while a batch is formatted too.
             let formatted = match formatting(
                 &mut pause_rx,
+                None,
                 send_format(&leader, &recorder, &conns, conn_id, &op, 0),
             )
             .await
             {
                 Formatting::Done(formatted) => formatted,
+                Formatting::Terminated => unreachable!("subscriptions do not watch WAL choices"),
                 Formatting::Paused(reply) => {
                     let _ = reply.send(None);
                     conns.close_connection(conn_id);
@@ -1223,7 +1225,13 @@ async fn run_compute_loop(
                     // No event to format: the engine formats the handler's keep-alive, a step of
                     // no events.
                     NextEvent::Idle => Vec::new(),
-                    NextEvent::Event(None) => return,
+                    NextEvent::Event(None) => {
+                        // Every choice ended without the handler finishing the response: close
+                        // the unfinished stream instead of leaving the connection open.
+                        end_unfinished(&conns, conn_id, true);
+                        recorder.requests().ended(true);
+                        return;
+                    }
                     NextEvent::Cancelled => {
                         cancelled(&mut choices, &conns);
                         return;
@@ -1241,6 +1249,14 @@ async fn run_compute_loop(
             } else {
                 std::mem::take(&mut handed)
             };
+            // If an untrusted trial rollback terminated a choice between pulling its tokens and
+            // formatting them, discard the untrusted batch and format the terminal error instead.
+            let mut wire_events = wire_events;
+            let mut batch_is_error = is_terminal_error_batch(&wire_events);
+            if !batch_is_error && let Some((choice, error)) = choices.take_termination() {
+                wire_events = vec![timed(choice, clock::now_unix_nanos(), error)];
+                batch_is_error = true;
+            }
             let op = crate::engine::client::EngineOp::FormatEvents {
                 session,
                 events: wire_events,
@@ -1248,13 +1264,30 @@ async fn run_compute_loop(
             // An exec's pause is answered while the step is formatted too: the formatting's
             // result is dropped unwritten, and the step goes to the next image as read but not
             // formatted, with the session it was formatted under, which formats it again.
+            // Likewise, an untrusted rollback termination aborts any in-flight non-error step
+            // before bytes are written so untrusted tokens never leak across engine retries.
             let formatted = match formatting(
                 &mut pause_rx,
+                (!batch_is_error).then_some(&choices),
                 send_format(&leader, &recorder, &conns, conn_id, &op, trace),
             )
             .await
             {
                 Formatting::Done(formatted) => formatted,
+                Formatting::Terminated => {
+                    let crate::engine::client::EngineOp::FormatEvents {
+                        session: kept_session,
+                        ..
+                    } = op
+                    else {
+                        unreachable!("the step's operation is a formatting of its events");
+                    };
+                    session = kept_session;
+                    if let Some((choice, error)) = choices.take_termination() {
+                        handed = vec![timed(choice, clock::now_unix_nanos(), error)];
+                    }
+                    continue;
+                }
                 Formatting::Paused(reply_tx) => {
                     let crate::engine::client::EngineOp::FormatEvents { session, events } = op
                     else {
@@ -1345,6 +1378,8 @@ async fn run_compute_loop(
             }
         }
         if collected.is_empty() {
+            end_unfinished(&conns, conn_id, false);
+            recorder.requests().ended(true);
             return;
         }
         let op = crate::engine::client::EngineOp::FormatEvents {
@@ -1360,8 +1395,9 @@ async fn run_compute_loop(
         let formatted = if artifact.is_some() {
             format.await
         } else {
-            match formatting(&mut pause_rx, format).await {
+            match formatting(&mut pause_rx, None, format).await {
                 Formatting::Done(formatted) => formatted,
+                Formatting::Terminated => unreachable!("buffered formatting disables termination"),
                 Formatting::Paused(reply_tx) => {
                     let crate::engine::client::EngineOp::FormatEvents { session, events } = op
                     else {
@@ -1373,9 +1409,14 @@ async fn run_compute_loop(
             }
         };
         if let Some(formatted) = formatted {
-            recorder.requests().ended(formatted.failed);
-            if formatted.live {
-                conns.response_ended(conn_id);
+            if formatted.finished {
+                recorder.requests().ended(formatted.failed);
+                if formatted.live {
+                    conns.response_ended(conn_id);
+                }
+            } else {
+                end_unfinished(&conns, conn_id, false);
+                recorder.requests().ended(true);
             }
         } else {
             conns.close_connection(conn_id);
@@ -1384,27 +1425,51 @@ async fn run_compute_loop(
     }
 }
 
-/// What formatting a response's bytes ended with, or the exec's pause that came first
-/// ([`formatting`]).
+/// Whether `events` already carries a terminal error or rejection that must be formatted through
+/// to the client rather than pre-empted by a WAL rollback termination.
+fn is_terminal_error_batch(events: &[proto::request::wire::TimedEvent]) -> bool {
+    use proto::request::wire::event::Kind;
+    events.iter().any(|timed| {
+        matches!(
+            timed.event.as_ref().and_then(|ev| ev.kind.as_ref()),
+            Some(Kind::Error(_) | Kind::Rejected(_))
+        )
+    })
+}
+
+/// What formatting a response's bytes ended with, or the exec's pause / WAL rollback termination
+/// that came first ([`formatting`]).
 enum Formatting {
     /// The formatting ended: what [`send_format`] returned.
     Done(Option<FormatResult>),
+    /// An untrusted trial rollback terminated an open choice before the step wrote bytes; the
+    /// formatting was dropped so the loop can format the terminal error instead.
+    Terminated,
     /// An exec's pause asks for the response's checkpoint, which it receives on this sender;
     /// the formatting was dropped, its bytes unwritten.
     Paused(tokio::sync::oneshot::Sender<Option<StreamSnapshot>>),
 }
 
-/// Awaits `format`, unless an exec's pause (`pause`) comes first: the formatting is then
-/// dropped before it wrote anything (the bytes are written only after the engine's answer,
-/// `send_format_with`), and its events can go to the next image unformatted. A pause whose
-/// sender was dropped no longer asks for anything, and the formatting goes on.
+/// Awaits `format`, unless an exec's pause (`pause`) or (when `choices` is `Some`) a WAL
+/// untrusted-rollback termination on `choices` comes first: the formatting is then dropped before
+/// it wrote anything (the bytes are written only after the engine's answer, `send_format_with`).
 async fn formatting(
     pause: &mut PauseRx,
+    choices: Option<&Choices>,
     format: impl std::future::Future<Output = Option<FormatResult>>,
 ) -> Formatting {
+    let terminated = async {
+        match choices {
+            Some(choices) => {
+                let _ = choices.terminated().await;
+            }
+            None => std::future::pending::<()>().await,
+        }
+    };
     tokio::select! {
         biased;
         Ok(reply) = &mut *pause => Formatting::Paused(reply),
+        () = terminated => Formatting::Terminated,
         formatted = format => Formatting::Done(formatted),
     }
 }
@@ -1833,5 +1898,210 @@ mod tests {
             0,
             "dropped future must release its StreamPermit in-flight slot"
         );
+    }
+
+    /// Regression test: while `run_compute_loop` is awaiting `FormatEvents` for a non-error batch
+    /// of tokens on a stalled/dying engine, an untrusted WAL rollback must abort the in-flight
+    /// formatting before writing any bytes, drop the untrusted tokens, and immediately format the
+    /// terminal `Event::Error` on the live engine.
+    #[tokio::test]
+    async fn streamed_formatting_aborts_untrusted_batch_and_emits_error_on_wal_rollback() {
+        use std::os::unix::net::UnixStream as StdUnixStream;
+        use std::path::Path;
+
+        use proto::request::wire::{self, engine_command, from_engine, operated, to_engine};
+        use service::Connection;
+        use tokio::io::AsyncReadExt;
+
+        use crate::leader::wal::TrialScope;
+
+        let (daemon_sock, engine_sock) = StdUnixStream::pair().unwrap();
+        let reader = Connection::new(daemon_sock.try_clone().unwrap()).unwrap();
+        let writer = Connection::new(daemon_sock).unwrap();
+        let mut engine_end = Connection::new(engine_sock).unwrap();
+        let client = Arc::new(
+            crate::engine::client::EngineClient::new(
+                reader,
+                writer,
+                29,
+                crate::test_support::engine_info(),
+                crate::engine::client::EngineState::Serving,
+                Box::new(|_| {}),
+                crate::engine::client::EngineProcess {
+                    engine: 29,
+                    processes: crate::engine::ProcessSocket::new(
+                        service::Endpoint::unix(Path::new("/nonexistent/test.sock")),
+                        "test".to_owned(),
+                    ),
+                    control: None,
+                },
+            )
+            .unwrap(),
+        );
+        let leader = Arc::new(crate::test_support::leader_over(
+            crate::test_support::SERVED_MODEL.to_owned(),
+            vec![Arc::clone(&client)],
+        ));
+        let wal = leader.wal();
+
+        // Fake engine:
+        // 1. Accepts the request and emits two `TextToken`s (id=10, then id=20).
+        // 2. Replies normally to the first `FormatEvents` (token 10).
+        // 3. Holds the second `FormatEvents` (token 20) unanswered until the test triggers WAL
+        //    untrusted rollback, proving that the stalled untrusted token batch is aborted and
+        //    never written, and that the subsequent `Event::Error` formatting is answered and
+        //    delivered to the client.
+        let (stalled_tx, stalled_rx) = tokio::sync::oneshot::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let engine_thread = std::thread::spawn(move || {
+            let mut stalled_tx = Some(stalled_tx);
+            let mut format_calls = 0usize;
+            while let Ok(Some(frame)) = engine_end.recv::<wire::ToEngine>(Duration::from_secs(5)) {
+                match frame.kind {
+                    Some(to_engine::Kind::Submit(sub)) => {
+                        let req_id = sub.requests[0].id;
+                        engine_end
+                            .deliver(&wire::FromEngine {
+                                kind: Some(from_engine::Kind::Accepted(wire::Accepted {
+                                    request: req_id,
+                                    scheduler: 0,
+                                    engine_request: req_id,
+                                    session: None,
+                                    owner: None,
+                                    endpoint: None,
+                                })),
+                            })
+                            .unwrap();
+                        for tok in [10u32, 20u32] {
+                            let (ev, _) = proto::request::Event::TextToken {
+                                id: tok,
+                                logprob: None,
+                            }
+                            .to_wire(proto::request::RequestId(req_id));
+                            engine_end
+                                .deliver(&wire::FromEngine {
+                                    kind: Some(from_engine::Kind::Events(wire::Events {
+                                        events: vec![ev],
+                                    })),
+                                })
+                                .unwrap();
+                        }
+                    }
+                    Some(to_engine::Kind::Engine(wire::EngineCommand {
+                        kind: Some(engine_command::Kind::FormatEvents(fmt)),
+                    })) => {
+                        format_calls += 1;
+                        let has_error = fmt.events.iter().any(|timed| {
+                            matches!(
+                                timed.event.as_ref().and_then(|e| e.kind.as_ref()),
+                                Some(wire::event::Kind::Error(_))
+                            )
+                        });
+                        if !has_error && format_calls == 2 {
+                            // Stall the untrusted second token batch; do NOT reply to it.
+                            if let Some(tx) = stalled_tx.take() {
+                                let _ = tx.send(());
+                            }
+                            continue;
+                        }
+                        let payload = if has_error {
+                            b"ERROR_FRAME\n".to_vec()
+                        } else {
+                            b"TOKEN_10\n".to_vec()
+                        };
+                        engine_end
+                            .deliver(&wire::FromEngine {
+                                kind: Some(from_engine::Kind::Operated(wire::Operated {
+                                    id: fmt.id,
+                                    error: String::new(),
+                                    reports: Some(operated::Reports::FormattedEvents(
+                                        wire::FormattedEvents {
+                                            session: fmt.session,
+                                            response: payload,
+                                            finished: has_error,
+                                            failed: has_error,
+                                            samples: Vec::new(),
+                                        },
+                                    )),
+                                })),
+                            })
+                            .unwrap();
+                        if has_error {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let _ = done_rx.recv();
+        });
+
+        let shutdown = CancellationToken::new();
+        let conns = ConnectionManager::new(64 * 1024);
+        let (conn_id, mut client_sock) = connection(&conns, &shutdown);
+        let streams = Arc::new(ActiveStreams::default());
+        let task = proto::request::wire::ComputeTask {
+            request: text_request(8),
+            session: b"session".to_vec(),
+            streamed: true,
+            ..Default::default()
+        };
+
+        let driving = Arc::clone(&leader);
+        let recorder = crate::test_support::recorder();
+        let response_conns = Arc::clone(&conns);
+        assert!(streams.spawn(None, move |pause, permit| {
+            drive_compute_request(
+                Response {
+                    conn_id,
+                    leader: driving,
+                    recorder,
+                    conns: response_conns,
+                    pause,
+                    permit,
+                },
+                task,
+                vec![(Some((0, 0)), None)],
+                None,
+                std::time::SystemTime::now(),
+            )
+        }));
+
+        // Wait until token 20 is actively stalled inside `send_format`, then trigger WAL rollback.
+        tokio::time::timeout(Duration::from_secs(3), stalled_rx)
+            .await
+            .expect("second FormatEvents call stalled")
+            .unwrap();
+        let terminated = wal.terminate_untrusted_streams(
+            33,
+            TrialScope::Epoch { epoch: 29 },
+            "rollback during FormatEvents",
+        );
+        assert_eq!(terminated.len(), 1);
+
+        // Wait for the compute task to finish formatting the terminal error frame.
+        tokio::time::timeout(Duration::from_secs(3), streams.drained())
+            .await
+            .expect("compute loop must abort stalled formatting and emit terminal error");
+
+        let mut received = String::new();
+        let mut buf = [0u8; 256];
+        while !received.contains("ERROR_FRAME\n") {
+            let n = tokio::time::timeout(Duration::from_secs(2), client_sock.read(&mut buf))
+                .await
+                .expect("client receives both first token and terminal error frame")
+                .unwrap();
+            assert!(n > 0, "unexpected EOF before ERROR_FRAME: {received:?}");
+            received.push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+        assert!(
+            received.contains("TOKEN_10\n") && received.contains("ERROR_FRAME\n"),
+            "expected first token followed immediately by terminal error frame, got {received:?}"
+        );
+
+        let _ = done_tx.send(());
+        client.detach();
+        let _ = engine_thread.join();
+        shutdown.cancel();
     }
 }

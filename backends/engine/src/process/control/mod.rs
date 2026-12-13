@@ -1116,9 +1116,7 @@ impl EpochLoop {
             Output::ScheduleRolledBack(reason) => {
                 self.schedule_rolled_back(scheduler, reason);
             }
-            Output::NumericalFault(batch, requests) => {
-                self.numerical_fault(batch, requests)
-            }
+            Output::NumericalFault(batch, requests) => self.numerical_fault(batch, requests),
             Output::Shrunk(region, units) => self.shrunk(region, units),
             Output::ExpandArena {
                 target,
@@ -1370,6 +1368,11 @@ impl EpochLoop {
             }
             self.metrics();
         }
+        // The control loop has exited and will not pump further job completions. Immediately refuse
+        // every in-flight or queued `Operated` RPC before `engine.close()` runs multi-second GPU
+        // teardown so daemon `FormatEvents` / `HandleBytes` / `Route` callers retry on a live
+        // engine in sub-milliseconds.
+        self.fail_pending_operated("the engine shut down");
         // Signal any in-flight trial bucket switcher before closing ranks so it wakes once workers
         // stop, then join its thread cleanly below after `engine.close` finishes.
         self.generations.stop_switching();
@@ -1472,6 +1475,22 @@ impl EpochLoop {
         }
     }
 
+    /// Refuses every in-flight `Operated` RPC and any unread `EngineCommand` still sitting in
+    /// `self.inbox` once the control loop has exited.
+    fn fail_pending_operated(&mut self, reason: &str) {
+        while let Ok(input) = self.inbox.1.try_recv() {
+            if let Input::Frame(front, frame, _) = input
+                && let Some(wire::to_engine::Kind::Engine(wire::EngineCommand {
+                    kind: Some(ref kind),
+                })) = frame.kind
+                && let Some(id) = operated_command_id(kind)
+            {
+                self.links.track_operated(front, id);
+            }
+        }
+        self.links.fail_pending_operated(reason);
+    }
+
     /// One command of the request interface for the whole engine.
     fn engine_command(&mut self, front: usize, command: wire::EngineCommand) {
         use engine_command::Kind;
@@ -1479,6 +1498,9 @@ impl EpochLoop {
         let Some(kind) = command.kind else {
             return;
         };
+        if let Some(id) = operated_command_id(&kind) {
+            self.links.track_operated(front, id);
+        }
         match kind {
             Kind::Shutdown(ref req) => {
                 tracing::info!(front, command = ?req, "an engine command");
@@ -1836,6 +1858,43 @@ impl EpochLoop {
             engine.observability.apply_tuning(&tuning);
         }
         self.telemetry.record_tuning(tuning);
+    }
+}
+
+/// Returns the request `id` for every `EngineCommand` variant that answers with `wire::Operated`,
+/// or `None` for fire-and-forget / callback commands. Exhaustive over `engine_command::Kind` so
+/// new commands cannot bypass shutdown RPC tracking.
+fn operated_command_id(kind: &engine_command::Kind) -> Option<u64> {
+    use engine_command::Kind;
+
+    match kind {
+        Kind::PrepareExperts(cmd) => Some(cmd.id),
+        Kind::StartExperts(cmd) => Some(cmd.id),
+        Kind::AbortExperts(cmd) => Some(cmd.id),
+        Kind::LoadAdapter(cmd) => Some(cmd.id),
+        Kind::UnloadAdapter(cmd) => Some(cmd.id),
+        Kind::ReadSpans(cmd) => Some(cmd.id),
+        Kind::HandleBytes(cmd) => Some(cmd.id),
+        Kind::FormatEvents(cmd) => Some(cmd.id),
+        Kind::Route(cmd) => Some(cmd.id),
+        Kind::RouteBatch(cmd) => Some(cmd.id),
+        Kind::Notify(cmd) => Some(cmd.id),
+        Kind::FormatJob(cmd) => Some(cmd.id),
+        Kind::ApplyProgram(cmd) => Some(cmd.id),
+        Kind::TuneControllers(cmd) => Some(cmd.id),
+        Kind::ReadTargetLost(cmd) => Some(cmd.id),
+        Kind::ReadAddedWeights(cmd) => Some(cmd.id),
+        Kind::Series(cmd) => Some(cmd.id),
+        Kind::Tune(cmd) => Some(cmd.id),
+        Kind::HoldSanitizer(cmd) => Some(cmd.id),
+        Kind::SetTransfer(cmd) => Some(cmd.id),
+        Kind::ResizeCache(cmd) => Some(cmd.id),
+        Kind::CommitExperts(cmd) => Some(cmd.id),
+        Kind::Shutdown(_)
+        | Kind::Attach(_)
+        | Kind::FetchResponse(_)
+        | Kind::MediaFetched(_)
+        | Kind::FlushCache(_) => None,
     }
 }
 
@@ -2653,5 +2712,82 @@ mod tests {
             "progress.cancelled() must disconnect when shutdown starts"
         );
         let _ = control_thread.join().unwrap();
+    }
+
+    /// Regression test: when `EpochLoop::end()` runs after the control loop exits, every
+    /// in-flight `Operated` RPC and every unread `EngineCommand` queued in `self.inbox` must be
+    /// refused immediately with `wire::Operated { error }` before teardown closes the front
+    /// socket, so daemon `FormatEvents` / `HandleBytes` / `Route` callers never hang for seconds
+    /// waiting on GPU teardown.
+    #[test]
+    fn end_immediately_refuses_in_flight_and_queued_operated_rpcs_before_teardown() {
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let (engine_requests, daemon_requests) =
+                std::os::unix::net::UnixStream::pair().unwrap();
+            let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
+            let mut main = EpochLoop::new(
+                Connection::new(engine_requests).unwrap(),
+                std::num::NonZeroU32::MIN,
+                proto::Version(proto::ENGINE_INTERFACE.newest()),
+                Connection::new(engine_process).unwrap(),
+                testkit::serving::launch(),
+            )
+            .unwrap();
+
+            // Simulate one already-dispatched in-flight `Operated` RPC (id=101) and one unread
+            // `FormatEvents` RPC (id=202) still queued in `self.inbox`.
+            main.links.track_operated(0, 101);
+            main.inbox
+                .0
+                .send(Input::Frame(
+                    0,
+                    Box::new(wire::ToEngine {
+                        kind: Some(wire::to_engine::Kind::Engine(wire::EngineCommand {
+                            kind: Some(engine_command::Kind::FormatEvents(wire::FormatEvents {
+                                id: 202,
+                                session: Vec::new(),
+                                events: Vec::new(),
+                            })),
+                        })),
+                    }),
+                    Vec::new(),
+                ))
+                .unwrap();
+
+            assert!(main.end(background, Ok(())).is_ok());
+
+            let mut daemon = Connection::new(daemon_requests).unwrap();
+            let mut refused_ids = Vec::new();
+            let mut saw_stopped = false;
+            loop {
+                match daemon.recv::<wire::FromEngine>(std::time::Duration::from_secs(2)) {
+                    Ok(Some(frame)) => match frame.kind {
+                        Some(from_engine::Kind::Operated(op)) => {
+                            assert!(
+                                !saw_stopped,
+                                "Operated refusal must arrive before EngineState::Stopped"
+                            );
+                            assert!(
+                                op.error.contains("shut down"),
+                                "expected shutdown refusal error, got {op:?}"
+                            );
+                            refused_ids.push(op.id);
+                        }
+                        Some(from_engine::Kind::State(state))
+                            if state.state == wire::EngineState::Stopped as i32 =>
+                        {
+                            saw_stopped = true;
+                        }
+                        _ => {}
+                    },
+                    Ok(None) => break,
+                    Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                    Err(err) => panic!("unexpected read error: {err}"),
+                }
+            }
+            refused_ids.sort_unstable();
+            assert_eq!(refused_ids, vec![101, 202]);
+            assert!(saw_stopped, "expected EngineState::Stopped after refusals");
+        });
     }
 }
