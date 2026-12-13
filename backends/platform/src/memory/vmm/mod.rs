@@ -7,7 +7,7 @@ mod physical;
 mod range;
 mod release;
 
-pub use dual::{DualMapping, DualParkCommit, DualView, SegmentKind};
+pub use dual::{DualMapping, DualParkCommit, DualView, LocalAllocation, SegmentKind};
 pub(super) use handle::import_descriptor;
 pub use handle::{HandleType, Protection, ShareableHandle};
 pub(crate) use handle::{OwnedAllocationHandle, ReservedAddress};
