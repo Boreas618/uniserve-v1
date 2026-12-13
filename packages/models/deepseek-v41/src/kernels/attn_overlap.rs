@@ -17,7 +17,7 @@ use hlse::kernel::Kernel;
 use hlse::tensor::Tensor;
 use hlse::{Result, register};
 
-use super::kv::{Place, SourceRows, page_stride};
+use super::kv::{KvPlacement, SourceRows, page_stride};
 use super::rope::Rotation;
 
 /// Self-authored Blackwell `sm_100a` native non-TMEM attention overlap library.
@@ -125,7 +125,7 @@ pub struct AttnOverlapCompressArgs<'a> {
     pub src_plane: &'a mut Tensor,
     pub pool_kv_plane: &'a Tensor,
     pub pool_sc_plane: &'a Tensor,
-    pub place: Place<'a>,
+    pub place: KvPlacement<'a>,
     pub source: SourceRows,
     pub eps: f32,
 }

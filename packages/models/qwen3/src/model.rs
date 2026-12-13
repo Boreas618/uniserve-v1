@@ -157,7 +157,7 @@ pub struct Qwen3 {
     rotary: Rotary,
     /// The attention layers this rank holds, the key/value heads it keeps of each (its slice of
     /// the layer's) and their width.
-    kv: (usize, Slice, usize),
+    kv: (usize, AxisRange, usize),
     /// The sequence split this rank's member holds its share of a batch's rows of.
     sequence: Split,
 }

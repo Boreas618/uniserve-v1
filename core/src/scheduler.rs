@@ -37,7 +37,7 @@
 //! out.
 //!
 //! A request's `pending` is the bound the model stated for its next step (`Forward::positions`,
-//! given as [`Input::Demand`]). A launch consumes it whole, and the request is ready again only
+//! given as [`Input::PendingPositions`]). A launch consumes it whole, and the request is ready again only
 //! once the model states the step after it, which pipelines a request's steps up to
 //! `call_window` deep. A request leaves the scheduler only by [`Input::Dropped`].
 //!
@@ -77,7 +77,7 @@
 //!
 //! let budget = Budget { tokens: 1, requests: 1, queue_depth: 1, call_window: 1 };
 //! let mut scheduler = Scheduler::new(1, budget, 2);
-//! scheduler.take(Input::Demand { request: RequestId(1), pending: 1 });
+//! scheduler.take(Input::PendingPositions { request: RequestId(1), pending: 1 });
 //! Brand::new(|own| {
 //!     let (group, _) = own.lease(vec![0_u32]).split().remove(0);
 //!     scheduler.dispatch(|_requests, _groups| vec![(group, Vec::new())]);
@@ -96,7 +96,7 @@
 //!
 //! let budget = Budget { tokens: 1, requests: 1, queue_depth: 1, call_window: 1 };
 //! let mut scheduler = Scheduler::new(1, budget, 2);
-//! scheduler.take(Input::Demand { request: RequestId(1), pending: 1 });
+//! scheduler.take(Input::PendingPositions { request: RequestId(1), pending: 1 });
 //! scheduler.dispatch(|requests, groups| {
 //!     let (group, _) = groups.split().remove(0);
 //!     let (request, _) = requests.split().remove(0);
@@ -159,7 +159,7 @@
 //!
 //! let budget = Budget { tokens: 2, requests: 1, queue_depth: 1, call_window: 1 };
 //! let mut scheduler = Scheduler::new(1, budget, 2);
-//! scheduler.take(Input::Demand { request: RequestId(1), pending: 1 });
+//! scheduler.take(Input::PendingPositions { request: RequestId(1), pending: 1 });
 //! scheduler.dispatch(all);
 //!
 //! let mut ranks = Ranks { events: VecDeque::new(), launched: Vec::new() };
@@ -429,7 +429,7 @@ impl Finished {
 pub enum Input {
     /// `Model::next` stated `pending` positions for the request's next step (`Forward::positions`),
     /// replacing what it stated before. The first `Demand` of a request registers it.
-    Demand { request: RequestId, pending: u32 },
+    PendingPositions { request: RequestId, pending: u32 },
     /// The request ended or was cancelled: the scheduler forgets it, and its steps still in flight
     /// end without it.
     Dropped { request: RequestId },
@@ -1462,7 +1462,7 @@ impl Scheduler {
     /// Next-state relation of [`Scheduler`] (`Scheduler.tla` `Next`, one action per input).
     pub(crate) open spec fn spec_sched_next(pre: Scheduler, post: Scheduler, input: Input) -> bool {
         match input {
-            Input::Demand { request, pending } => Self::spec_demand(pre, post, request, pending),
+            Input::PendingPositions { request, pending } => Self::spec_demand(pre, post, request, pending),
             Input::Dropped { request } => Self::spec_dropped(pre, post, request),
             Input::Finished(finished) => Self::spec_finished(pre, post, finished.step, finished.group),
             Input::Tick { now } => Self::spec_tick(pre, post, now),
@@ -1585,7 +1585,7 @@ impl Machine for Scheduler {
 
     fn take(&mut self, input: Input) {
         match input {
-            Input::Demand { request, pending } => self.handle_demand(request, pending),
+            Input::PendingPositions { request, pending } => self.handle_demand(request, pending),
             Input::Dropped { request } => self.handle_dropped(request),
             Input::Finished(finished) => self.handle_finished(finished.step, finished.group),
             Input::Tick { now } => self.handle_tick(now),

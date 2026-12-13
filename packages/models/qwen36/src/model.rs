@@ -58,10 +58,10 @@ pub struct Qwen36 {
     /// What the drafter's attention keeps on this rank (its slice of the key/value heads, their
     /// width and element type), when the checkpoint carries a drafter: the draft cache is
     /// declared from it whether or not the drafter is loaded.
-    draft_kv: Option<(Slice, usize, DType)>,
+    draft_kv: Option<(AxisRange, usize, DType)>,
     /// The attention layers this rank holds, the key/value heads it keeps of each (its slice of
     /// the layer's) and their width, of which `state` declares the appended context.
-    kv: (usize, Slice, usize),
+    kv: (usize, AxisRange, usize),
     /// The gated delta layers' config, their count on this rank and the tensor split, from which
     /// `state` declares their context, and the element type of their convolution windows.
     gated_delta: ((GatedDeltaConfig, usize, Split), DType),

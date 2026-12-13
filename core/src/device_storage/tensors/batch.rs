@@ -70,12 +70,12 @@ pub(crate) proof fn lemma_seq_u64_sum_mono(sizes: Seq<u64>, m: int, n: int)
 
 /// Sum of the asked sizes of the first `n` storages of `ids` in `pre`.
 #[verifier::opaque]
-pub(crate) open spec fn batch_asked_sum(pre: DeviceStorageSpec, ids: Seq<StorageId>, n: int) -> nat {
+pub(crate) open spec fn batch_asked_sum(pre: SpecDeviceStorage, ids: Seq<StorageId>, n: int) -> nat {
     seq_sum(ids.take(n), |s: StorageId| pre.storages[s].size)
 }
 
 /// Zero-length unfolding of `batch_asked_sum`.
-proof fn lemma_batch_asked_sum_zero(pre: DeviceStorageSpec, ids: Seq<StorageId>)
+proof fn lemma_batch_asked_sum_zero(pre: SpecDeviceStorage, ids: Seq<StorageId>)
     ensures
         batch_asked_sum(pre, ids, 0) == 0,
 {
@@ -84,7 +84,7 @@ proof fn lemma_batch_asked_sum_zero(pre: DeviceStorageSpec, ids: Seq<StorageId>)
 }
 
 /// Step unfolding of `batch_asked_sum` via `seq_sum`.
-proof fn lemma_batch_asked_sum_step(pre: DeviceStorageSpec, ids: Seq<StorageId>, i: int)
+proof fn lemma_batch_asked_sum_step(pre: SpecDeviceStorage, ids: Seq<StorageId>, i: int)
     requires
         0 <= i < ids.len(),
     ensures
@@ -97,7 +97,7 @@ proof fn lemma_batch_asked_sum_step(pre: DeviceStorageSpec, ids: Seq<StorageId>,
 
 /// When every observed size is at least the asked size, prefix asked sum <= prefix observed sum.
 pub(crate) proof fn lemma_batch_asked_le_obs(
-    pre: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
     ids: Seq<StorageId>,
     obs: Seq<u64>,
     n: int,
@@ -126,7 +126,7 @@ pub(crate) proof fn lemma_batch_asked_le_obs(
 
 /// Monotonicity of prefix deltas `observed - asked` when every `asked[j] <= observed[j]`.
 pub(crate) proof fn lemma_batch_delta_mono(
-    pre: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
     ids: Seq<StorageId>,
     obs: Seq<u64>,
     m: int,
@@ -158,7 +158,7 @@ pub(crate) proof fn lemma_batch_delta_mono(
 
 /// What a GPU counts is at least any single deployment's storage bytes there (when the deployment
 /// owns at least one storage `s0` there).
-pub(crate) proof fn lemma_storage_bytes_le_device_usage(pre: DeviceStorageSpec, s0: StorageId)
+pub(crate) proof fn lemma_storage_bytes_le_device_usage(pre: SpecDeviceStorage, s0: StorageId)
     requires
         pre.spec_inv(),
         pre.storages.contains_key(s0),
@@ -176,7 +176,7 @@ pub(crate) proof fn lemma_storage_bytes_le_device_usage(pre: DeviceStorageSpec, 
 /// The sum of the asked sizes of `n` distinct storages of `(d, g)` is bounded by
 /// `pre.storage_bytes(d, g)`.
 pub(crate) proof fn lemma_batch_asked_le_storage_bytes(
-    pre: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
     ids: Seq<StorageId>,
     n: int,
     d: DeploymentId,
@@ -236,7 +236,7 @@ pub(crate) open spec fn batch_entries(first: u64, sizes: Seq<u64>, i: int) -> Se
 
 /// The storages after inserting the first `i` fresh storages of a batch starting at `first`.
 pub(crate) open spec fn allocating_storages(
-    pre: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
     d: DeploymentId,
     proc_id: ProcId,
     location: LocationId,
@@ -265,7 +265,7 @@ pub(crate) open spec fn allocating_storages(
 
 /// The storages after updating the first `i` storages of `ids` to `Allocated` with sizes `obs`.
 pub(crate) open spec fn granted_storages(
-    pre: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
     holder: ProcId,
     ids: Seq<StorageId>,
     obs: Seq<u64>,
@@ -305,7 +305,7 @@ pub(crate) proof fn lemma_batch_map_index(ids: Seq<StorageId>, sizes: Seq<u64>, 
 
 /// Keys at or above `first + i` are absent from `allocating_storages(..., i)`.
 pub(crate) proof fn lemma_allocating_storages_upper(
-    pre: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
     d: DeploymentId,
     proc_id: ProcId,
     location: LocationId,
@@ -330,7 +330,7 @@ pub(crate) proof fn lemma_allocating_storages_upper(
 
 /// Pointwise characterization of `allocating_storages`.
 pub(crate) proof fn lemma_allocating_storages_lookup(
-    pre: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
     d: DeploymentId,
     proc_id: ProcId,
     location: LocationId,
@@ -366,7 +366,7 @@ pub(crate) proof fn lemma_allocating_storages_lookup(
 
 /// Pointwise characterization of `granted_storages`.
 pub(crate) proof fn lemma_granted_storages_lookup(
-    pre: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
     holder: ProcId,
     ids: Seq<StorageId>,
     obs: Seq<u64>,
@@ -401,8 +401,8 @@ pub(crate) proof fn lemma_granted_storages_lookup(
 
 /// Proves `spec_effects` for an `AllocateBatch` step.
 pub(crate) proof fn lemma_effects_allocate_batch(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     out: Seq<Output>,
     ab: AllocateBatch,
 )
@@ -461,8 +461,8 @@ pub(crate) proof fn lemma_effects_allocate_batch(
 
 /// Proves `spec_effects` for a `GrantingBatch` step.
 pub(crate) proof fn lemma_effects_granting_batch(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     out: Seq<Output>,
     gb: GrantingBatch,
 )
@@ -506,8 +506,8 @@ pub(crate) proof fn lemma_effects_granting_batch(
 
 /// Proves `spec_take` for an `AllocateBatch` step.
 pub(crate) proof fn lemma_take_allocate_batch(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     proc_id: ProcId,
     location: LocationId,
     sizes: Vec<u64>,
@@ -534,8 +534,8 @@ pub(crate) proof fn lemma_take_allocate_batch(
 
 /// Proves `spec_take` for an `AllocatedBatch` step (grant or all-or-nothing rollback).
 pub(crate) proof fn lemma_take_allocated_batch(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     ab: AllocatedBatch,
 )
     requires
@@ -571,8 +571,8 @@ pub(crate) proof fn lemma_take_allocated_batch(
 
 /// Pure spec-only finish proof for `do_allocate_batch`.
 proof fn lemma_do_allocate_batch_finish(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     proc_id: ProcId,
     d: DeploymentId,
     location: LocationId,
@@ -595,7 +595,7 @@ proof fn lemma_do_allocate_batch_finish(
         ab.storages@ == batch_entries(first, sizes@, sizes@.len() as int),
         ab.location == location,
         ab.tag == tag,
-        post == (DeviceStorageSpec {
+        post == (SpecDeviceStorage {
             storages: allocating_storages(pre, d, proc_id, location, first, sizes@, sizes@.len() as int),
             ..pre
         }),
@@ -694,8 +694,8 @@ proof fn lemma_do_allocate_batch_finish(
 
 /// Pure spec-only finish proof for the rollback branch of `do_allocated_batch`.
 proof fn lemma_do_allocated_batch_refuse_finish(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     holder: ProcId,
     ab: AllocatedBatch,
     rel: Seq<StorageId>,
@@ -712,7 +712,7 @@ proof fn lemma_do_allocated_batch_refuse_finish(
             &&& pre.storages[s].state == StorageState::Allocating(StorageHolder::Proc(holder))
         },
         rel == ab.storages@,
-        post == (DeviceStorageSpec {
+        post == (SpecDeviceStorage {
             storages: pre.storages.remove_keys(ab.storages@.to_set()),
             ..pre
         }),
@@ -754,8 +754,8 @@ proof fn lemma_do_allocated_batch_refuse_finish(
 
 /// Pure spec-only finish proof for the grant branch of `do_allocated_batch`.
 proof fn lemma_do_allocated_batch_grant_finish(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     holder: ProcId,
     owner: DeploymentId,
     location: LocationId,
@@ -783,7 +783,7 @@ proof fn lemma_do_allocated_batch_grant_finish(
             &&& pre.storages[s].location == location
             &&& pre.storages[s].size <= obs@[k] as nat
         },
-        post == (DeviceStorageSpec {
+        post == (SpecDeviceStorage {
             storages: granted_storages(pre, holder, ab.storages@, obs@, ab.storages@.len() as int),
             ..pre
         }),
@@ -873,9 +873,9 @@ proof fn lemma_do_allocated_batch_grant_finish(
 /// Single-iteration preservation step for `alloc_batch_storages`, keeping the loop's SMT
 /// context free of `spec_allocate` and `lemma_step_allocate_preserves`.
 proof fn lemma_alloc_batch_step(
-    pre: DeviceStorageSpec,
-    cur: DeviceStorageSpec,
-    next_sv: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    cur: SpecDeviceStorage,
+    next_sv: SpecDeviceStorage,
     d: DeploymentId,
     proc_id: ProcId,
     location: LocationId,
@@ -902,14 +902,14 @@ proof fn lemma_alloc_batch_step(
         forall|t: StorageId| #[trigger] pre.storages.contains_key(t) ==> t < first,
         s as int == first as int + i,
         !cur.storages.contains_key(s),
-        cur == (DeviceStorageSpec {
+        cur == (SpecDeviceStorage {
             storages: allocating_storages(pre, d, proc_id, location, first, sizes, i),
             ..pre
         }),
         cur.storage_bytes(d, location) == pre.storage_bytes(d, location) + seq_u64_sum(sizes, i),
         cur.usage(d, location) == pre.usage(d, location) + seq_u64_sum(sizes, i),
         cur.device_usage(location) == pre.device_usage(location) + seq_u64_sum(sizes, i),
-        next_sv == (DeviceStorageSpec {
+        next_sv == (SpecDeviceStorage {
             storages: cur.storages.insert(
                 s,
                 SpecStorage {
@@ -925,7 +925,7 @@ proof fn lemma_alloc_batch_step(
         }),
     ensures
         next_sv.spec_inv(),
-        next_sv == (DeviceStorageSpec {
+        next_sv == (SpecDeviceStorage {
             storages: allocating_storages(pre, d, proc_id, location, first, sizes, i + 1),
             ..pre
         }),
@@ -946,7 +946,7 @@ proof fn lemma_alloc_batch_step(
     lemma_seq_u64_sum_step(sizes, i);
     assert(seq_u64_sum(sizes, i + 1) == seq_u64_sum(sizes, i) + b as nat);
     assert(next_sv.storages =~= allocating_storages(pre, d, proc_id, location, first, sizes, i + 1));
-    assert(next_sv == (DeviceStorageSpec {
+    assert(next_sv == (SpecDeviceStorage {
         storages: allocating_storages(pre, d, proc_id, location, first, sizes, i + 1),
         ..pre
     }));
@@ -959,9 +959,9 @@ proof fn lemma_alloc_batch_step(
 /// Single-iteration preservation step for `grant_batch_storages`, keeping the loop's SMT
 /// context free of `spec_allocated` and `lemma_step_allocated_preserves`.
 proof fn lemma_grant_batch_step(
-    pre: DeviceStorageSpec,
-    cur: DeviceStorageSpec,
-    next_sv: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    cur: SpecDeviceStorage,
+    next_sv: SpecDeviceStorage,
     holder: ProcId,
     owner: DeploymentId,
     location: LocationId,
@@ -994,7 +994,7 @@ proof fn lemma_grant_batch_step(
         pre.device_room.contains_key(location) ==>
             pre.device_usage(location) - asked_total + seq_u64_sum(obs, obs.len() as int)
                 <= pre.device_room[location],
-        cur == (DeviceStorageSpec {
+        cur == (SpecDeviceStorage {
             storages: granted_storages(pre, holder, storages, obs, i),
             ..pre
         }),
@@ -1006,7 +1006,7 @@ proof fn lemma_grant_batch_step(
             == pre.device_usage(location) + seq_u64_sum(obs, i),
         cur.storages.contains_key(storages[i]),
         cur.storages[storages[i]] == pre.storages[storages[i]],
-        next_sv == (DeviceStorageSpec {
+        next_sv == (SpecDeviceStorage {
             storages: cur.storages.insert(
                 storages[i],
                 SpecStorage {
@@ -1019,7 +1019,7 @@ proof fn lemma_grant_batch_step(
         }),
     ensures
         next_sv.spec_inv(),
-        next_sv == (DeviceStorageSpec {
+        next_sv == (SpecDeviceStorage {
             storages: granted_storages(pre, holder, storages, obs, i + 1),
             ..pre
         }),
@@ -1044,7 +1044,7 @@ proof fn lemma_grant_batch_step(
     assert(batch_asked_sum(pre, storages, i + 1) == batch_asked_sum(pre, storages, i) + old_sz);
     assert(seq_u64_sum(obs, i + 1) == seq_u64_sum(obs, i) + b as nat);
     assert(next_sv.storages =~= granted_storages(pre, holder, storages, obs, i + 1));
-    assert(next_sv == (DeviceStorageSpec {
+    assert(next_sv == (SpecDeviceStorage {
         storages: granted_storages(pre, holder, storages, obs, i + 1),
         ..pre
     }));
@@ -1056,7 +1056,7 @@ proof fn lemma_grant_batch_step(
 
 /// Pure `storage_bytes` accumulation for `allocating_storages` without touching `spec_inv`.
 proof fn lemma_allocating_storage_bytes(
-    pre: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
     d: DeploymentId,
     proc_id: ProcId,
     location: LocationId,
@@ -1069,13 +1069,13 @@ proof fn lemma_allocating_storage_bytes(
         first as int + sizes.len() <= u64::MAX as int,
         forall|s: StorageId| #[trigger] pre.storages.contains_key(s) ==> s < first,
     ensures
-        (DeviceStorageSpec {
+        (SpecDeviceStorage {
             storages: allocating_storages(pre, d, proc_id, location, first, sizes, i),
             ..pre
         }).storage_bytes(d, location) == pre.storage_bytes(d, location) + seq_u64_sum(sizes, i),
     decreases i,
 {
-    let sv_i = DeviceStorageSpec {
+    let sv_i = SpecDeviceStorage {
         storages: allocating_storages(pre, d, proc_id, location, first, sizes, i),
         ..pre
     };
@@ -1091,7 +1091,7 @@ proof fn lemma_allocating_storage_bytes(
         );
     } else {
         lemma_allocating_storage_bytes(pre, d, proc_id, location, first, sizes, i - 1);
-        let sv_prev = DeviceStorageSpec {
+        let sv_prev = SpecDeviceStorage {
             storages: allocating_storages(pre, d, proc_id, location, first, sizes, i - 1),
             ..pre
         };
@@ -1115,7 +1115,7 @@ proof fn lemma_allocating_storage_bytes(
 
 /// Pure `storage_bytes` update for `granted_storages` without touching `spec_inv`.
 proof fn lemma_granted_storage_bytes(
-    pre: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
     holder: ProcId,
     owner: DeploymentId,
     location: LocationId,
@@ -1134,14 +1134,14 @@ proof fn lemma_granted_storage_bytes(
             &&& pre.storages[s].location == location
         },
     ensures
-        (DeviceStorageSpec {
+        (SpecDeviceStorage {
             storages: granted_storages(pre, holder, storages, obs, i),
             ..pre
         }).storage_bytes(owner, location) + batch_asked_sum(pre, storages, i)
             == pre.storage_bytes(owner, location) + seq_u64_sum(obs, i),
     decreases i,
 {
-    let sv_i = DeviceStorageSpec {
+    let sv_i = SpecDeviceStorage {
         storages: granted_storages(pre, holder, storages, obs, i),
         ..pre
     };
@@ -1158,7 +1158,7 @@ proof fn lemma_granted_storage_bytes(
         );
     } else {
         lemma_granted_storage_bytes(pre, holder, owner, location, storages, obs, i - 1);
-        let sv_prev = DeviceStorageSpec {
+        let sv_prev = SpecDeviceStorage {
             storages: granted_storages(pre, holder, storages, obs, i - 1),
             ..pre
         };
@@ -1190,7 +1190,7 @@ proof fn lemma_granted_storage_bytes(
 
 /// Pure spec-only induction proving `allocating_storages` preserves `spec_inv`.
 proof fn lemma_alloc_batch_preserves_inv(
-    pre: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
     d: DeploymentId,
     proc_id: ProcId,
     location: LocationId,
@@ -1215,19 +1215,19 @@ proof fn lemma_alloc_batch_preserves_inv(
         first as int + sizes.len() <= u64::MAX as int,
         forall|t: StorageId| #[trigger] pre.storages.contains_key(t) ==> t < first,
     ensures
-        (DeviceStorageSpec {
+        (SpecDeviceStorage {
             storages: allocating_storages(pre, d, proc_id, location, first, sizes, i),
             ..pre
         }).spec_inv(),
-        (DeviceStorageSpec {
+        (SpecDeviceStorage {
             storages: allocating_storages(pre, d, proc_id, location, first, sizes, i),
             ..pre
         }).storage_bytes(d, location) == pre.storage_bytes(d, location) + seq_u64_sum(sizes, i),
-        (DeviceStorageSpec {
+        (SpecDeviceStorage {
             storages: allocating_storages(pre, d, proc_id, location, first, sizes, i),
             ..pre
         }).usage(d, location) == pre.usage(d, location) + seq_u64_sum(sizes, i),
-        (DeviceStorageSpec {
+        (SpecDeviceStorage {
             storages: allocating_storages(pre, d, proc_id, location, first, sizes, i),
             ..pre
         }).device_usage(location) == pre.device_usage(location) + seq_u64_sum(sizes, i),
@@ -1235,18 +1235,18 @@ proof fn lemma_alloc_batch_preserves_inv(
 {
     if i == 0 {
         lemma_seq_u64_sum_zero(sizes);
-        let sv0 = DeviceStorageSpec {
+        let sv0 = SpecDeviceStorage {
             storages: allocating_storages(pre, d, proc_id, location, first, sizes, 0),
             ..pre
         };
         assert(sv0 == pre);
     } else {
         lemma_alloc_batch_preserves_inv(pre, d, proc_id, location, first, sizes, total, i - 1);
-        let cur = DeviceStorageSpec {
+        let cur = SpecDeviceStorage {
             storages: allocating_storages(pre, d, proc_id, location, first, sizes, i - 1),
             ..pre
         };
-        let next_sv = DeviceStorageSpec {
+        let next_sv = SpecDeviceStorage {
             storages: allocating_storages(pre, d, proc_id, location, first, sizes, i),
             ..pre
         };
@@ -1258,7 +1258,7 @@ proof fn lemma_alloc_batch_preserves_inv(
 
 /// Pure spec-only induction proving `granted_storages` preserves `spec_inv`.
 proof fn lemma_grant_batch_preserves_inv(
-    pre: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
     holder: ProcId,
     owner: DeploymentId,
     location: LocationId,
@@ -1292,21 +1292,21 @@ proof fn lemma_grant_batch_preserves_inv(
             pre.device_usage(location) - asked_total + seq_u64_sum(obs, obs.len() as int)
                 <= pre.device_room[location],
     ensures
-        (DeviceStorageSpec {
+        (SpecDeviceStorage {
             storages: granted_storages(pre, holder, storages, obs, i),
             ..pre
         }).spec_inv(),
-        (DeviceStorageSpec {
+        (SpecDeviceStorage {
             storages: granted_storages(pre, holder, storages, obs, i),
             ..pre
         }).storage_bytes(owner, location) + batch_asked_sum(pre, storages, i)
             == pre.storage_bytes(owner, location) + seq_u64_sum(obs, i),
-        (DeviceStorageSpec {
+        (SpecDeviceStorage {
             storages: granted_storages(pre, holder, storages, obs, i),
             ..pre
         }).usage(owner, location) + batch_asked_sum(pre, storages, i)
             == pre.usage(owner, location) + seq_u64_sum(obs, i),
-        (DeviceStorageSpec {
+        (SpecDeviceStorage {
             storages: granted_storages(pre, holder, storages, obs, i),
             ..pre
         }).device_usage(location) + batch_asked_sum(pre, storages, i)
@@ -1316,18 +1316,18 @@ proof fn lemma_grant_batch_preserves_inv(
     if i == 0 {
         lemma_batch_asked_sum_zero(pre, storages);
         lemma_seq_u64_sum_zero(obs);
-        let sv0 = DeviceStorageSpec {
+        let sv0 = SpecDeviceStorage {
             storages: granted_storages(pre, holder, storages, obs, 0),
             ..pre
         };
         assert(sv0 == pre);
     } else {
         lemma_grant_batch_preserves_inv(pre, holder, owner, location, storages, obs, asked_total, i - 1);
-        let cur = DeviceStorageSpec {
+        let cur = SpecDeviceStorage {
             storages: granted_storages(pre, holder, storages, obs, i - 1),
             ..pre
         };
-        let next_sv = DeviceStorageSpec {
+        let next_sv = SpecDeviceStorage {
             storages: granted_storages(pre, holder, storages, obs, i),
             ..pre
         };
@@ -1413,7 +1413,7 @@ impl DeviceStorage {
             final(self).wf_struct(),
             final(self).queued() == old(self).queued(),
             entries@ == batch_entries(old(self).next_storage, sizes@, sizes@.len() as int),
-            final(self).spec_view() == (DeviceStorageSpec {
+            final(self).spec_view() == (SpecDeviceStorage {
                 storages: allocating_storages(
                     old(self).spec_view(),
                     d,
@@ -1446,7 +1446,7 @@ impl DeviceStorage {
                 self.next_storage as int == first as int + i as int,
                 forall|s: StorageId| #[trigger] pre.storages.contains_key(s) ==> s < first,
                 entries@ == batch_entries(first, sizes@, i as int),
-                self.spec_view() == (DeviceStorageSpec {
+                self.spec_view() == (SpecDeviceStorage {
                     storages: allocating_storages(pre, d, proc_id, location, first, sizes@, i as int),
                     ..pre
                 }),
@@ -1491,8 +1491,8 @@ impl DeviceStorage {
                 };
                 assert(next_sv.storages =~= cur.storages.insert(s, st));
                 assert(next_sv.storages =~= allocating_storages(pre, d, proc_id, location, first, sizes@, i as int + 1));
-                assert(next_sv == (DeviceStorageSpec { storages: next_sv.storages, ..cur }));
-                assert(next_sv == (DeviceStorageSpec {
+                assert(next_sv == (SpecDeviceStorage { storages: next_sv.storages, ..cur }));
+                assert(next_sv == (SpecDeviceStorage {
                     storages: allocating_storages(pre, d, proc_id, location, first, sizes@, i as int + 1),
                     ..pre
                 }));
@@ -1859,7 +1859,7 @@ impl DeviceStorage {
             final(self).spec_view().spec_inv(),
             final(self).queued() == old(self).queued(),
             freed@ == storages@,
-            final(self).spec_view() == (DeviceStorageSpec {
+            final(self).spec_view() == (SpecDeviceStorage {
                 storages: old(self).spec_view().storages.remove_keys(storages@.to_set()),
                 ..old(self).spec_view()
             }),
@@ -1885,7 +1885,7 @@ impl DeviceStorage {
                     &&& pre.storages[s].state == StorageState::Allocating(StorageHolder::Proc(_holder))
                 },
                 freed@ == storages@.subrange(0, i as int),
-                self.spec_view() == (DeviceStorageSpec {
+                self.spec_view() == (SpecDeviceStorage {
                     storages: pre.storages.remove_keys(storages@.subrange(0, i as int).to_set()),
                     ..pre
                 }),
@@ -1910,7 +1910,7 @@ impl DeviceStorage {
             proof {
                 let next_sv = self.spec_view();
                 assert(next_sv.storages =~= cur.storages.remove(s));
-                assert(next_sv == (DeviceStorageSpec { storages: next_sv.storages, ..cur }));
+                assert(next_sv == (SpecDeviceStorage { storages: next_sv.storages, ..cur }));
                 assert(spec_unallocate(cur, next_sv, s));
                 lemma_step_unallocate_preserves(cur, next_sv, s);
                 assert(storages@.subrange(0, i as int + 1) =~= storages@.subrange(0, i as int).push(s));
@@ -1958,7 +1958,7 @@ impl DeviceStorage {
             final(self).wf_struct(),
             final(self).queued() == old(self).queued(),
             granted@ == Seq::new(storages@.len(), |k: int| (storages@[k], obs@[k])),
-            final(self).spec_view() == (DeviceStorageSpec {
+            final(self).spec_view() == (SpecDeviceStorage {
                 storages: granted_storages(
                     old(self).spec_view(),
                     holder,
@@ -1998,7 +1998,7 @@ impl DeviceStorage {
                 pre.storage_bytes(_owner, _location) - _asked_total + obs_total <= u64::MAX,
                 members_view(self.indexes.members) =~= pre_members,
                 granted@ == Seq::new(i as nat, |k: int| (storages@[k], obs@[k])),
-                self.spec_view() == (DeviceStorageSpec {
+                self.spec_view() == (SpecDeviceStorage {
                     storages: granted_storages(pre, holder, storages@, obs@, i as int),
                     ..pre
                 }),
@@ -2040,8 +2040,8 @@ impl DeviceStorage {
                 };
                 assert(next_sv.storages =~= cur.storages.insert(s, st));
                 assert(next_sv.storages =~= granted_storages(pre, holder, storages@, obs@, i as int + 1));
-                assert(next_sv == (DeviceStorageSpec { storages: next_sv.storages, ..cur }));
-                assert(next_sv == (DeviceStorageSpec {
+                assert(next_sv == (SpecDeviceStorage { storages: next_sv.storages, ..cur }));
+                assert(next_sv == (SpecDeviceStorage {
                     storages: granted_storages(pre, holder, storages@, obs@, i as int + 1),
                     ..pre
                 }));

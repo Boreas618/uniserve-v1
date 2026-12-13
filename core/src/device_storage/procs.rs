@@ -567,7 +567,7 @@ impl DeviceStorage {
             nv > 0,
         ensures
             final(self).wf_struct(),
-            final(self).spec_view() == (DeviceStorageSpec {
+            final(self).spec_view() == (SpecDeviceStorage {
                 limits: old(self).spec_view().limits.insert((d, gpu, ep), nv as nat),
                 ..old(self).spec_view()
             }),
@@ -666,9 +666,9 @@ impl DeviceStorage {
 
     /// Proves a `Reserve` step's invariant and effects from pure spec states.
     proof fn lemma_do_reserve_step(
-        pre_s: DeviceStorageSpec,
-        cand_spec: DeviceStorageSpec,
-        post_s: DeviceStorageSpec,
+        pre_s: SpecDeviceStorage,
+        cand_spec: SpecDeviceStorage,
+        post_s: SpecDeviceStorage,
         proc_id: ProcId,
         d: DeploymentId,
         gpu: LocationId,
@@ -690,7 +690,7 @@ impl DeviceStorage {
             cand_spec.fits(d, gpu),
             cand_spec.outside_fits(d, gpu),
             cand_spec.device_fits(gpu),
-            post_s == (DeviceStorageSpec {
+            post_s == (SpecDeviceStorage {
                 limits: cand_spec.limits,
                 procs: cand_spec.procs,
                 lost: cand_spec.lost,
@@ -756,7 +756,7 @@ impl DeviceStorage {
         lim_ov: Option<(EpochId, u64)>,
         proc_ov: Option<&(usize, SlotMap)>,
         lost_ov: Option<&(usize, SlotMap)>,
-        cand_spec: Ghost<DeviceStorageSpec>,
+        cand_spec: Ghost<SpecDeviceStorage>,
     ) -> (res: Option<Refusal>)
         requires
             self.wf_struct(),
@@ -767,7 +767,7 @@ impl DeviceStorage {
             },
             Self::proc_ov_wf(self.procs@, Self::ov_view(proc_ov)),
             Self::lost_ov_wf(self.lost@, Self::ov_view(lost_ov)),
-            cand_spec@ == (DeviceStorageSpec {
+            cand_spec@ == (SpecDeviceStorage {
                 limits: match lim_ov {
                     Some((ep, nv)) => self.spec_view().limits.insert((d, gpu, ep), nv as nat),
                     None => self.spec_view().limits,
@@ -843,7 +843,7 @@ impl DeviceStorage {
         ensures
             final(self).wf_struct(),
             final(self).queued() == old(self).queued(),
-            final(self).spec_view() == (DeviceStorageSpec {
+            final(self).spec_view() == (SpecDeviceStorage {
                 limits: match lim_ov {
                     Some((ov_ep, nv)) => old(self).spec_view().limits.insert((retainer.0, gpu, ov_ep), nv as nat),
                     None => old(self).spec_view().limits,
@@ -908,7 +908,7 @@ impl DeviceStorage {
             vec_set_remove(&mut self.weights_only, (d, ep));
         }
         proof {
-            assert(self.spec_view() =~~= DeviceStorageSpec {
+            assert(self.spec_view() =~~= SpecDeviceStorage {
                 limits: self.spec_view().limits,
                 procs: self.spec_view().procs,
                 lost: self.spec_view().lost,
@@ -973,7 +973,7 @@ impl DeviceStorage {
             None => None,
         };
 
-        let ghost cand_spec = DeviceStorageSpec {
+        let ghost cand_spec = SpecDeviceStorage {
             limits: match lim_ov {
                 Some((ov_ep, nv)) => self.spec_view().limits.insert((d, gpu, ov_ep), nv as nat),
                 None => self.spec_view().limits,
@@ -1049,8 +1049,8 @@ impl DeviceStorage {
 
     /// Proves a `TransferServerReserve` step's invariant and effects from pure spec states.
     proof fn lemma_do_ts_reserve_step(
-        pre_s: DeviceStorageSpec,
-        post_s: DeviceStorageSpec,
+        pre_s: SpecDeviceStorage,
+        post_s: SpecDeviceStorage,
         gpu: LocationId,
         g_items: Map<ItemId, nat>,
         out: Seq<Output>,
@@ -1058,7 +1058,7 @@ impl DeviceStorage {
         requires
             pre_s.spec_inv(),
             post_s.ts_res == apply_slot_updates(pre_s.ts_res, gpu, g_items),
-            post_s == (DeviceStorageSpec { ts_res: post_s.ts_res, ..pre_s }),
+            post_s == (SpecDeviceStorage { ts_res: post_s.ts_res, ..pre_s }),
             forall|d: DeploymentId| post_s.fits(d, gpu),
             post_s.device_fits(gpu),
             responses_only(out),
@@ -1137,7 +1137,7 @@ impl DeviceStorage {
     /// in a single pass over `dev_map`.
     fn aggregate_gpu_workers(
         dev_map: &DenseMap<(DeploymentId, (ScopeId, EpochId, ItemId)), u64>,
-        _cand_spec: Ghost<DeviceStorageSpec>,
+        _cand_spec: Ghost<SpecDeviceStorage>,
         _gpu: LocationId,
     ) -> (res: (DenseMap<DeploymentId, Option<u64>>, Option<u64>))
         requires
@@ -1331,8 +1331,8 @@ impl DeviceStorage {
     }
 
     proof fn lemma_ts_dep_fits_from_parts(
-        pre_s: DeviceStorageSpec,
-        cand_spec: DeviceStorageSpec,
+        pre_s: SpecDeviceStorage,
+        cand_spec: SpecDeviceStorage,
         d: DeploymentId,
         gpu: LocationId,
         sb: u64,
@@ -1373,8 +1373,8 @@ impl DeviceStorage {
 
     proof fn lemma_ts_all_deps_fit(
         deps: Seq<(DeploymentId, DeploymentState)>,
-        pre_s: DeviceStorageSpec,
-        cand_spec: DeviceStorageSpec,
+        pre_s: SpecDeviceStorage,
+        cand_spec: SpecDeviceStorage,
         gpu: LocationId,
     )
         requires
@@ -1406,13 +1406,13 @@ impl DeviceStorage {
         &self,
         gpu: LocationId,
         ts1: &SlotMap,
-        cand_spec: Ghost<DeviceStorageSpec>,
+        cand_spec: Ghost<SpecDeviceStorage>,
     ) -> (res: Option<Refusal>)
         requires
             self.wf_struct(),
             self.spec_view().spec_inv(),
             slot_map_wf(ts1@),
-            cand_spec@ == (DeviceStorageSpec {
+            cand_spec@ == (SpecDeviceStorage {
                 ts_res: slot_map_view(ts1@),
                 ..self.spec_view()
             }),
@@ -1529,7 +1529,7 @@ impl DeviceStorage {
         let ts1 = Self::apply_slot_vec(&self.ts_reservations, gpu, &items);
 
         let ghost res1_map = slot_map_view(ts1@);
-        let ghost cand_spec = DeviceStorageSpec {
+        let ghost cand_spec = SpecDeviceStorage {
             ts_res: res1_map,
             ..self.spec_view()
         };
@@ -1620,7 +1620,7 @@ impl DeviceStorage {
             lemma_kv_dom_finite(self.devices.device_room@);
             assert(room_view(self.devices.device_room@) =~= pre_s.device_room.insert(gpu, bytes as nat));
             let post_s = self.spec_view();
-            assert(post_s =~~= DeviceStorageSpec { device_room: pre_s.device_room.insert(gpu, bytes as nat), ..pre_s });
+            assert(post_s =~~= SpecDeviceStorage { device_room: pre_s.device_room.insert(gpu, bytes as nat), ..pre_s });
             assert(spec_calibrate(pre_s, post_s, gpu, bytes as nat));
             lemma_step_calibrate_preserves(pre_s, post_s, gpu, bytes as nat);
         }
@@ -1677,7 +1677,7 @@ impl DeviceStorage {
         }
         proof {
             let post_s = self.spec_view();
-            assert(post_s =~~= DeviceStorageSpec {
+            assert(post_s =~~= SpecDeviceStorage {
                 outside_limits: if bytes == 0 {
                     pre_s.outside_limits.remove((deployment, gpu))
                 } else {
@@ -1735,7 +1735,7 @@ impl DeviceStorage {
             epoch,
             claim,
             alive: true,
-            shoot: ShootState::None,
+            shoot: RevocationState::None,
             reservations: Vec::new(),
         };
         let ghost pre_procs = self.procs@;
@@ -1755,7 +1755,7 @@ impl DeviceStorage {
                     epoch,
                     claim: claim as nat,
                     alive: true,
-                    shoot: ShootState::None,
+                    shoot: RevocationState::None,
                     reservations: Map::empty(),
                 },
             ));
@@ -1840,7 +1840,7 @@ impl DeviceStorage {
             old(self).spec_view().spec_inv(),
         ensures
             final(self).wf_struct(),
-            final(self).spec_view() == (DeviceStorageSpec {
+            final(self).spec_view() == (SpecDeviceStorage {
                 storages: spec_drop_allocated(old(self).spec_view().storages, p),
                 ..old(self).spec_view()
             }),
@@ -1878,7 +1878,7 @@ impl DeviceStorage {
                 seq_unique(pend@),
                 pre == old(self).spec_view(),
                 pre.spec_inv(),
-                self.spec_view() == (DeviceStorageSpec { storages: self.spec_view().storages, ..pre }),
+                self.spec_view() == (SpecDeviceStorage { storages: self.spec_view().storages, ..pre }),
                 forall|s: StorageId| #[trigger] self.spec_view().storages.contains_key(s) <==> (
                     pre.storages.contains_key(s) && !(
                         pre.storages[s].state == StorageState::Allocated(StorageHolder::Proc(p))
@@ -1981,7 +1981,7 @@ impl DeviceStorage {
             let pre = old(self).spec_view();
             let post = self.spec_view();
             assert(spec_close_proc(mid, post, proc_id));
-            assert(mid == (DeviceStorageSpec { storages: spec_drop_allocated(pre.storages, proc_id), ..pre }));
+            assert(mid == (SpecDeviceStorage { storages: spec_drop_allocated(pre.storages, proc_id), ..pre }));
             assert(spec_disconnect_proc(pre, post, proc_id));
             lemma_step_disconnect_preserves(pre, post, proc_id);
             assert(post.storages == mid.storages);
@@ -2028,17 +2028,17 @@ impl DeviceStorage {
                 return;
             }
         };
-        if !matches!(self.procs[idx].1.shoot, ShootState::Killing) {
+        if !matches!(self.procs[idx].1.shoot, RevocationState::Killing) {
             self.refuse(Refusal::Unanswered);
             return;
         }
         if !f.exited {
-            self.procs[idx].1.shoot = ShootState::Failed;
+            self.procs[idx].1.shoot = RevocationState::Failed;
             proof {
                 lemma_kv_field_update(old(self).procs@, self.procs@, idx as int);
                 let pre = old(self).spec_view();
                 let post = self.spec_view();
-                assert(post.procs =~= pre.procs.insert(p, SpecProc { shoot: ShootState::Failed, ..pre.procs[p] }));
+                assert(post.procs =~= pre.procs.insert(p, SpecProc { shoot: RevocationState::Failed, ..pre.procs[p] }));
                 assert(spec_shoot_failed(pre, post, p));
                 lemma_step_shoot_failed_preserves(pre, post, p);
                 lemma_effects_quiet(pre, post, appended(old(self).queued(), self.queued()));
@@ -2046,15 +2046,15 @@ impl DeviceStorage {
             return;
         }
         self.procs[idx].1.alive = false;
-        self.procs[idx].1.shoot = ShootState::Done;
-        let ghost mid = DeviceStorageSpec {
+        self.procs[idx].1.shoot = RevocationState::Done;
+        let ghost mid = SpecDeviceStorage {
             procs: old(self).spec_view().procs.insert(p, SpecProc { alive: false, ..old(self).spec_view().procs[p] }),
             ..old(self).spec_view()
         };
         proof {
             lemma_kv_field_update(old(self).procs@, self.procs@, idx as int);
             assert(spec_proc_died(old(self).spec_view(), mid, p));
-            assert(self.spec_view().procs =~= mid.procs.insert(p, SpecProc { shoot: ShootState::Done, ..mid.procs[p] }));
+            assert(self.spec_view().procs =~= mid.procs.insert(p, SpecProc { shoot: RevocationState::Done, ..mid.procs[p] }));
         }
         let ghost after_procs = self.spec_view();
         // Every tensor that names the process stops naming it.
@@ -2067,7 +2067,7 @@ impl DeviceStorage {
                 seq_unique(ids@),
                 forall|x: TensorId| #[trigger] ids@.contains(x) <==> (
                     after_procs.tensors.contains_key(x) && tensor_refers(after_procs.tensors[x], p)),
-                self.spec_view() == (DeviceStorageSpec { tensors: self.spec_view().tensors, ..after_procs }),
+                self.spec_view() == (SpecDeviceStorage { tensors: self.spec_view().tensors, ..after_procs }),
                 self.spec_view().tensors.dom() == after_procs.tensors.dom(),
                 forall|x: TensorId| #[trigger] self.spec_view().tensors.contains_key(x) ==>
                     self.spec_view().tensors[x] == (if exists|m: int| 0 <= m < i && ids@[m] == x {
@@ -2192,7 +2192,7 @@ impl DeviceStorage {
                 assert(pre.procs.contains_key(p) && pre.procs[p] == self.procs@[i as int].1.spec_view());
             }
             let closed = matches!(self.procs[i].1.lifecycle, ProcLifecycle::Closed);
-            let killing = matches!(self.procs[i].1.shoot, ShootState::Killing);
+            let killing = matches!(self.procs[i].1.shoot, RevocationState::Killing);
             if closed && !killing && !self.refers_any(p) {
                 proof {
                     forgotten = forgotten.insert(p);
@@ -2397,7 +2397,7 @@ impl DeviceStorage {
             lemma_kv_dom_finite(self.heads@);
             assert(post.procs =~= pre.procs.remove_keys(forgotten));
             assert(post.heads =~= pre.heads.remove_keys(gone_heads));
-            assert(post == (DeviceStorageSpec { procs: post.procs, heads: post.heads, ..pre }));
+            assert(post == (SpecDeviceStorage { procs: post.procs, heads: post.heads, ..pre }));
             assert(spec_prune(pre, post, forgotten, gone_heads));
             lemma_step_prune_preserves(pre, post, forgotten, gone_heads);
             assert(appended(old(self).queued(), self.queued()) =~= Seq::<Output>::empty());

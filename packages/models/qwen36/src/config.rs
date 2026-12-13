@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use hlse::context::Slice;
+use hlse::context::AxisRange;
 use hlse::mesh::{DeviceMesh, Split};
 use hlse::prelude::{DType, Result};
 use layers::nn::{
@@ -102,7 +102,7 @@ impl TextConfig {
     }
 
     /// The key/value heads a rank the mesh `mesh` places holds of an attention layer.
-    pub fn kv_heads(&self, mesh: &DeviceMesh) -> Slice {
+    pub fn kv_heads(&self, mesh: &DeviceMesh) -> AxisRange {
         self.attention.kv_slice_or_empty(mesh.tensor)
     }
 
@@ -113,7 +113,7 @@ impl TextConfig {
         &self,
         layers: Range<usize>,
         mesh: &DeviceMesh,
-    ) -> (usize, Slice, usize) {
+    ) -> (usize, AxisRange, usize) {
         (
             self.layers_of(layers, LayerType::FullAttention),
             self.kv_heads(mesh),

@@ -29,7 +29,7 @@ broadcast use {
 };
 
 /// Whether every tensor `sources` names is held, read-only when `shared`, and retained by `ret`.
-pub(crate) open spec fn sources_held(s: DeviceStorageSpec, sources: Set<TensorId>, ret: Retainer, shared: bool) -> bool {
+pub(crate) open spec fn sources_held(s: SpecDeviceStorage, sources: Set<TensorId>, ret: Retainer, shared: bool) -> bool {
     forall|x: TensorId| #[trigger] sources.contains(x) ==> {
         &&& s.tensors.contains_key(x)
         &&& shared ==> s.tensors[x].access == TensorAccess::Shared
@@ -40,8 +40,8 @@ pub(crate) open spec fn sources_held(s: DeviceStorageSpec, sources: Set<TensorId
 /// A derivation of `key` at `location` from `sources` into storage `s` is the step a `Derive`
 /// names.
 pub(crate) proof fn lemma_take_derive(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     proc_id: ProcId,
     s: StorageId,
     key: TensorKey,
@@ -70,7 +70,7 @@ pub(crate) proof fn lemma_take_derive(
 
 /// A step that creates storage `dv.storage` for a derivation, frees none and starts no fence,
 /// answered by its derivation alone, makes the effects it states.
-pub(crate) proof fn lemma_effects_derive(pre: DeviceStorageSpec, post: DeviceStorageSpec, out: Seq<Output>, dv: Derive)
+pub(crate) proof fn lemma_effects_derive(pre: SpecDeviceStorage, post: SpecDeviceStorage, out: Seq<Output>, dv: Derive)
     requires
         !pre.storages.contains_key(dv.storage),
         post.storages.contains_key(dv.storage),
@@ -101,11 +101,11 @@ pub(crate) proof fn lemma_effects_derive(pre: DeviceStorageSpec, post: DeviceSto
 
 /// A storage's derivation taken out of its record changes nothing the invariant or a quota
 /// reads: the storage keeps its location, owner, size and lifecycle.
-pub(crate) proof fn lemma_derivation_taken(pre: DeviceStorageSpec, mid: DeviceStorageSpec, s: StorageId)
+pub(crate) proof fn lemma_derivation_taken(pre: SpecDeviceStorage, mid: SpecDeviceStorage, s: StorageId)
     requires
         pre.spec_inv(),
         pre.storages.contains_key(s),
-        mid == (DeviceStorageSpec {
+        mid == (SpecDeviceStorage {
             storages: pre.storages.insert(s, SpecStorage { derive: None, ..pre.storages[s] }),
             ..pre
         }),
@@ -157,8 +157,8 @@ pub(crate) proof fn lemma_derivation_taken(pre: DeviceStorageSpec, mid: DeviceSt
 
 /// Proves a `Derive` step's invariant, effects, and `spec_take` from pure spec states.
 proof fn lemma_do_derive_step(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     proc_id: ProcId,
     d: DeploymentId,
     s: StorageId,
@@ -186,7 +186,7 @@ proof fn lemma_do_derive_step(
                 ==> pre.usage(d, location) + bytes <= pre.limits[(d, location, e)],
         pre.device_room.contains_key(location) ==>
             pre.device_usage(location) + bytes <= pre.device_room[location],
-        post == (DeviceStorageSpec {
+        post == (SpecDeviceStorage {
             storages: pre.storages.insert(s, SpecStorage {
                 location,
                 size: bytes as nat,
@@ -236,8 +236,8 @@ proof fn lemma_do_derive_step(
 
 /// Proves that publishing a derivation keeps its quota and calibrated GPU room.
 proof fn lemma_publish_derived_fits(
-    mid: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    mid: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     s: StorageId,
     holder: ProcId,
     owner: DeploymentId,
@@ -260,7 +260,7 @@ proof fn lemma_publish_derived_fits(
                     <= mid.limits[(owner, location, e)],
         mid.device_room.contains_key(location) ==>
             mid.device_usage(location) - size + observed <= mid.device_room[location],
-        post == (DeviceStorageSpec {
+        post == (SpecDeviceStorage {
             tensors: mid.tensors.insert((key, location), spec_derived_tensor(mid, s, holder, len as nat)),
             storages: mid.storages.insert(
                 s,
@@ -273,7 +273,7 @@ proof fn lemma_publish_derived_fits(
         post.device_fits(location),
 {
     let st = SpecStorage { size: observed as nat, state: StorageState::Retained, ..mid.storages[s] };
-    let stored = DeviceStorageSpec { storages: post.storages, ..mid };
+    let stored = SpecDeviceStorage { storages: post.storages, ..mid };
     lemma_storage_fits(mid, stored, s, st, size as nat);
     lemma_usage_frame(mid, post, owner, location);
     lemma_usage_storages(mid, stored, owner, location);
@@ -458,7 +458,7 @@ impl DeviceStorage {
                 derive: Some((key, len as nat, srcs)),
             };
             assert(post.storages =~= pre.storages.insert(s, st));
-            assert(post == (DeviceStorageSpec { storages: post.storages, ..pre }));
+            assert(post == (SpecDeviceStorage { storages: post.storages, ..pre }));
             lemma_do_derive_step(pre, post, proc_id, d, s, key, location, bytes, len, given_sources, given_meta, tag, q0, self.queued());
         }
     }
@@ -552,7 +552,7 @@ impl DeviceStorage {
             old(self).spec_view().storages[s].pending(),
         ensures
             final(self).wf_struct(),
-            final(self).spec_view() == (DeviceStorageSpec {
+            final(self).spec_view() == (SpecDeviceStorage {
                 storages: old(self).spec_view().storages.remove(s),
                 ..old(self).spec_view()
             }),
@@ -623,7 +623,7 @@ impl DeviceStorage {
                     <= old(self).spec_view().device_room[storage_spec.1],
         ensures
             final(self).wf_struct(),
-            final(self).spec_view() == (DeviceStorageSpec {
+            final(self).spec_view() == (SpecDeviceStorage {
                 tensors: old(self).spec_view().tensors.insert(
                     (derivation.key, storage_spec.1),
                     spec_derived_tensor(old(self).spec_view(), s, holder, derivation.len as nat),
@@ -688,7 +688,7 @@ impl DeviceStorage {
             let st = SpecStorage { size: observed as nat, state: StorageState::Retained, ..mid.storages[s] };
             assert(post.storages =~= mid.storages.insert(s, st));
             assert(post.tensors =~= mid.tensors.insert(x, spec_derived_tensor(mid, s, holder, len as nat)));
-            assert(post == (DeviceStorageSpec { tensors: post.tensors, storages: post.storages, ..mid }));
+            assert(post == (SpecDeviceStorage { tensors: post.tensors, storages: post.storages, ..mid }));
             lemma_publish_derived_fits(mid, post, s, holder, owner, location, _size, observed, x.0, len);
         }
     }
@@ -743,7 +743,7 @@ impl DeviceStorage {
             assert(pre.storages[s].derive == Some((derivation.key, derivation.len as nat, srcs)));
             assert(derivation.len as nat <= pre.storages[s].size);
             assert(mid.storages =~= pre.storages.insert(s, SpecStorage { derive: None, ..pre.storages[s] }));
-            assert(mid == (DeviceStorageSpec { storages: mid.storages, ..pre }));
+            assert(mid == (SpecDeviceStorage { storages: mid.storages, ..pre }));
             lemma_derivation_taken(pre, mid, s);
             lemma_storage_device_member(mid, s);
         }
@@ -755,7 +755,7 @@ impl DeviceStorage {
                 proof {
                     let post = self.spec_view();
                     assert(post.storages =~= pre.storages.remove(s));
-                    assert(post == (DeviceStorageSpec { storages: post.storages, ..pre }));
+                    assert(post == (SpecDeviceStorage { storages: post.storages, ..pre }));
                     assert(spec_derived(pre, post, s, observed_nat));
                     lemma_step_derived_preserves(pre, post, s, observed_nat);
                     let rel = seq![s];
@@ -787,7 +787,7 @@ impl DeviceStorage {
                     let st = SpecStorage { size: observed as nat, state: StorageState::Retained, derive: None, ..pre.storages[s] };
                     assert(post.storages =~= pre.storages.insert(s, st));
                     assert(post.tensors =~= pre.tensors.insert((key, location), spec_derived_tensor(pre, s, holder, len)));
-                    assert(post == (DeviceStorageSpec { tensors: post.tensors, storages: post.storages, ..pre }));
+                    assert(post == (SpecDeviceStorage { tensors: post.tensors, storages: post.storages, ..pre }));
                     assert(spec_derive_ok(pre, s, observed as nat));
                     assert(spec_derived(pre, post, s, Some(observed as nat)));
                     lemma_step_derived_preserves(pre, post, s, Some(observed as nat));

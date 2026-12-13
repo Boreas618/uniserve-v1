@@ -283,7 +283,7 @@ impl DeviceStorage {
             forall|x: TensorId| #[trigger] ids@.contains(x) ==> old(self).spec_view().tensors.contains_key(x),
         ensures
             final(self).wf_struct(),
-            final(self).spec_view() == (DeviceStorageSpec {
+            final(self).spec_view() == (SpecDeviceStorage {
                 tensors: updated(old(self).spec_view().tensors, ids@.to_set(), *upd),
                 ..old(self).spec_view()
             }),
@@ -303,7 +303,7 @@ impl DeviceStorage {
                 seq_unique(ids@),
                 forall|x: TensorId| #[trigger] ids@.contains(x) ==> pre.tensors.contains_key(x),
                 pre == old(self).spec_view(),
-                self.spec_view() == (DeviceStorageSpec {
+                self.spec_view() == (SpecDeviceStorage {
                     tensors: updated(pre.tensors, ids@.subrange(0, i as int).to_set(), *upd),
                     ..pre
                 }),
@@ -505,10 +505,10 @@ impl DeviceStorage {
 
 
 /// Changing only the storages changes a quota by its storage bytes alone.
-pub(crate) proof fn lemma_usage_storages(pre: DeviceStorageSpec, post: DeviceStorageSpec, d: DeploymentId, g: LocationId)
+pub(crate) proof fn lemma_usage_storages(pre: SpecDeviceStorage, post: SpecDeviceStorage, d: DeploymentId, g: LocationId)
     requires
         pre.spec_inv(),
-        post == (DeviceStorageSpec { storages: post.storages, ..pre }),
+        post == (SpecDeviceStorage { storages: post.storages, ..pre }),
     ensures
         post.usage(d, g) + pre.storage_bytes(d, g) == pre.usage(d, g) + post.storage_bytes(d, g),
         post.worker_bytes(d, g) == pre.worker_bytes(d, g),
@@ -521,11 +521,11 @@ pub(crate) proof fn lemma_usage_storages(pre: DeviceStorageSpec, post: DeviceSto
 
 /// Whether `id` is an exclusive tensor whose writer, another process than `p`, is not out yet:
 /// its writer is a member of `WriteVictims(p, found)` once `found` holds `id`.
-pub(crate) open spec fn blocks_write(s: DeviceStorageSpec, p: ProcId, id: TensorId) -> bool {
+pub(crate) open spec fn blocks_write(s: SpecDeviceStorage, p: ProcId, id: TensorId) -> bool {
     &&& s.tensors.contains_key(id)
     &&& s.tensors[id].access == TensorAccess::Private
     &&& match s.tensors[id].writer {
-        Some(w) => w != p && !(s.procs.contains_key(w) && s.procs[w].shoot == ShootState::Done),
+        Some(w) => w != p && !(s.procs.contains_key(w) && s.procs[w].shoot == RevocationState::Done),
         None => false,
     }
 }
@@ -539,7 +539,7 @@ pub(crate) open spec fn writer_id(t: SpecTensor) -> ProcId {
 }
 
 /// `WriteVictims(p, found)` holds exactly the writers of the tensors of `found` that block `p`.
-pub(crate) proof fn lemma_write_victims_member(s: DeviceStorageSpec, p: ProcId, found: Set<TensorId>, q: ProcId)
+pub(crate) proof fn lemma_write_victims_member(s: SpecDeviceStorage, p: ProcId, found: Set<TensorId>, q: ProcId)
     ensures
         s.write_victims(p, found).contains(q) <==> exists|id: TensorId|
             #[trigger] found.contains(id) && blocks_write(s, p, id) && writer_id(s.tensors[id]) == q,
@@ -548,7 +548,7 @@ pub(crate) proof fn lemma_write_victims_member(s: DeviceStorageSpec, p: ProcId, 
         s.tensors.contains_key(id)
         && s.tensors[id].access == TensorAccess::Private
         && match s.tensors[id].writer {
-            Some(w) => w != p && !(s.procs.contains_key(w) && s.procs[w].shoot == ShootState::Done),
+            Some(w) => w != p && !(s.procs.contains_key(w) && s.procs[w].shoot == RevocationState::Done),
             None => false,
         });
     let writer = |id: (TensorKey, LocationId)| match s.tensors[id].writer {
@@ -565,21 +565,21 @@ pub(crate) proof fn lemma_write_victims_member(s: DeviceStorageSpec, p: ProcId, 
 
 /// Whether the writer of `id`, another process than `p`, is not out yet: its writer is a member
 /// of `PromoteVictims(p, ids)` once `ids` holds `id`.
-pub(crate) open spec fn blocks_promote(s: DeviceStorageSpec, p: ProcId, id: TensorId) -> bool {
+pub(crate) open spec fn blocks_promote(s: SpecDeviceStorage, p: ProcId, id: TensorId) -> bool {
     match s.tensors[id].writer {
-        Some(w) => w != p && !(s.procs.contains_key(w) && s.procs[w].shoot == ShootState::Done),
+        Some(w) => w != p && !(s.procs.contains_key(w) && s.procs[w].shoot == RevocationState::Done),
         None => false,
     }
 }
 
 /// `PromoteVictims(p, ids)` holds exactly the writers of the tensors of `ids` that block `p`.
-pub(crate) proof fn lemma_promote_victims_member(s: DeviceStorageSpec, p: ProcId, ids: Set<TensorId>, q: ProcId)
+pub(crate) proof fn lemma_promote_victims_member(s: SpecDeviceStorage, p: ProcId, ids: Set<TensorId>, q: ProcId)
     ensures
         spec_promote_victims(s, p, ids).contains(q) <==> exists|id: TensorId|
             #[trigger] ids.contains(id) && blocks_promote(s, p, id) && writer_id(s.tensors[id]) == q,
 {
     let blocked = ids.filter(|id: (TensorKey, LocationId)| match s.tensors[id].writer {
-        Some(w) => w != p && !(s.procs.contains_key(w) && s.procs[w].shoot == ShootState::Done),
+        Some(w) => w != p && !(s.procs.contains_key(w) && s.procs[w].shoot == RevocationState::Done),
         None => false,
     });
     let writer = |id: (TensorKey, LocationId)| match s.tensors[id].writer {
@@ -608,8 +608,8 @@ pub(crate) proof fn lemma_seq_index<A>(s: Seq<A>, x: A) -> (m: int)
 
 /// An allocation of storage `s` is the step an `Allocate` names.
 pub(crate) proof fn lemma_take_allocate(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     proc_id: ProcId,
     s: StorageId,
     location: LocationId,
@@ -634,8 +634,8 @@ pub(crate) proof fn lemma_take_allocate(
 
 /// A promotion of the copies `ids` the input names, or its wait, is the step a `Promote` names.
 pub(crate) proof fn lemma_take_promote(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     proc_id: ProcId,
     keys: Vec<TensorKey>,
     ids: Set<TensorId>,
@@ -659,7 +659,7 @@ pub(crate) proof fn lemma_take_promote(
 }
 
 /// A storage's owner counts at least its size at its location.
-pub(crate) proof fn lemma_storage_bytes_member(pre: DeviceStorageSpec, s: StorageId)
+pub(crate) proof fn lemma_storage_bytes_member(pre: SpecDeviceStorage, s: StorageId)
     requires
         pre.storages.contains_key(s),
     ensures
@@ -695,10 +695,10 @@ pub(crate) proof fn lemma_pending_empty(m: DeviceStorage, s: StorageId)
 /// Storage `s` (new, or of `old_size` bytes before) takes record `st`, every other part of the
 /// state kept: its owner's storage bytes and the GPU's device usage at its location change by
 /// the difference, and both its quota and the GPU's room hold when admitted.
-pub(crate) proof fn lemma_storage_fits(pre: DeviceStorageSpec, post: DeviceStorageSpec, s: StorageId, st: SpecStorage, old_size: nat)
+pub(crate) proof fn lemma_storage_fits(pre: SpecDeviceStorage, post: SpecDeviceStorage, s: StorageId, st: SpecStorage, old_size: nat)
     requires
         pre.spec_inv(),
-        post == (DeviceStorageSpec { storages: post.storages, ..pre }),
+        post == (SpecDeviceStorage { storages: post.storages, ..pre }),
         post.storages == pre.storages.insert(s, st),
         pre.storages.contains_key(s) ==> (
             pre.storages[s].size == old_size
@@ -743,7 +743,7 @@ pub(crate) proof fn lemma_storage_fits(pre: DeviceStorageSpec, post: DeviceStora
 
 /// A step that creates storage `a.storage` for a worker, frees none and starts no fence,
 /// answered by its allocation alone, makes the effects it states.
-pub(crate) proof fn lemma_effects_allocate(pre: DeviceStorageSpec, post: DeviceStorageSpec, out: Seq<Output>, a: Allocate)
+pub(crate) proof fn lemma_effects_allocate(pre: SpecDeviceStorage, post: SpecDeviceStorage, out: Seq<Output>, a: Allocate)
     requires
         !pre.storages.contains_key(a.storage),
         post.storages.contains_key(a.storage),
@@ -775,7 +775,7 @@ pub(crate) proof fn lemma_effects_allocate(pre: DeviceStorageSpec, post: DeviceS
 
 /// A step that completes the allocation `g.storage` for its worker, frees and creates none and
 /// starts no fence, answered by its grant alone, makes the effects it states.
-pub(crate) proof fn lemma_effects_granting(pre: DeviceStorageSpec, post: DeviceStorageSpec, out: Seq<Output>, g: Granting)
+pub(crate) proof fn lemma_effects_granting(pre: SpecDeviceStorage, post: SpecDeviceStorage, out: Seq<Output>, g: Granting)
     requires
         pre.storages.contains_key(g.storage),
         post.storages.contains_key(g.storage),
@@ -800,7 +800,7 @@ pub(crate) proof fn lemma_effects_granting(pre: DeviceStorageSpec, post: DeviceS
 
 /// A step that changes tensors alone, answered by a mapping of tensors and storages it holds,
 /// makes the effects it states.
-pub(crate) proof fn lemma_effects_grant(pre: DeviceStorageSpec, post: DeviceStorageSpec, out: Seq<Output>, g: Grant)
+pub(crate) proof fn lemma_effects_grant(pre: SpecDeviceStorage, post: SpecDeviceStorage, out: Seq<Output>, g: Grant)
     requires
         forall|a: int| 0 <= a < g.tensors@.len() ==> {
             let t = #[trigger] g.tensors@[a];
@@ -829,8 +829,8 @@ pub(crate) proof fn lemma_effects_grant(pre: DeviceStorageSpec, post: DeviceStor
 
 /// Proves an allocation step's invariant, effects, and `spec_take` from pure spec states.
 proof fn lemma_do_allocate_step(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     proc_id: ProcId,
     d: DeploymentId,
     s: StorageId,
@@ -851,7 +851,7 @@ proof fn lemma_do_allocate_step(
                 ==> pre.usage(d, location) + bytes <= pre.limits[(d, location, e)],
         pre.device_room.contains_key(location) ==>
             pre.device_usage(location) + bytes <= pre.device_room[location],
-        post == (DeviceStorageSpec {
+        post == (SpecDeviceStorage {
             storages: pre.storages.insert(s, SpecStorage {
                 location,
                 size: bytes as nat,
@@ -985,15 +985,15 @@ impl DeviceStorage {
                 derive: None,
             };
             assert(post.storages =~= pre.storages.insert(s, st));
-            assert(post == (DeviceStorageSpec { storages: post.storages, ..pre }));
+            assert(post == (SpecDeviceStorage { storages: post.storages, ..pre }));
             lemma_do_allocate_step(pre, post, proc_id, d, s, location, bytes, tag, q0, self.queued());
         }
     }
 
     /// Proves the refusal (unallocate) branch of `do_allocated` from pure spec states.
     proof fn lemma_do_allocated_refuse(
-        pre: DeviceStorageSpec,
-        post: DeviceStorageSpec,
+        pre: SpecDeviceStorage,
+        post: SpecDeviceStorage,
         s: StorageId,
         holder: ProcId,
         rel: Seq<StorageId>,
@@ -1006,7 +1006,7 @@ impl DeviceStorage {
             forall|id: (TensorKey, LocationId)|
                 #[trigger] pre.tensors.contains_key(id) ==> pre.tensors[id].storage != s,
             post.storages == pre.storages.remove(s),
-            post == (DeviceStorageSpec { storages: post.storages, ..pre }),
+            post == (SpecDeviceStorage { storages: post.storages, ..pre }),
             rel == seq![s],
             out.len() == 2,
             out[0] is Refused,
@@ -1033,8 +1033,8 @@ impl DeviceStorage {
 
     /// Proves the grant branch of `do_allocated` from pure spec states.
     proof fn lemma_do_allocated_grant(
-        pre: DeviceStorageSpec,
-        post: DeviceStorageSpec,
+        pre: SpecDeviceStorage,
+        post: SpecDeviceStorage,
         s: StorageId,
         holder: ProcId,
         owner: DeploymentId,
@@ -1067,7 +1067,7 @@ impl DeviceStorage {
                     ..pre.storages[s]
                 },
             ),
-            post == (DeviceStorageSpec { storages: post.storages, ..pre }),
+            post == (SpecDeviceStorage { storages: post.storages, ..pre }),
             q1 == q0.push(Output::Granting(Granting { storage: s, location, bytes: observed })),
         ensures
             post.spec_inv(),
@@ -1139,7 +1139,7 @@ impl DeviceStorage {
                 proof {
                     let post = self.spec_view();
                     assert(post.storages =~= pre.storages.remove(s));
-                    assert(post == (DeviceStorageSpec { storages: post.storages, ..pre }));
+                    assert(post == (SpecDeviceStorage { storages: post.storages, ..pre }));
                     assert(rel =~= seq![s]);
                     Self::lemma_do_allocated_refuse(pre, post, s, holder, rel, appended(q0, self.queued()));
                 }
@@ -1158,7 +1158,7 @@ impl DeviceStorage {
                     let post = self.spec_view();
                     let st = SpecStorage { size: observed as nat, state: StorageState::Allocated(StorageHolder::Proc(holder)), ..pre.storages[s] };
                     assert(post.storages =~= pre.storages.insert(s, st));
-                    assert(post == (DeviceStorageSpec { storages: post.storages, ..pre }));
+                    assert(post == (SpecDeviceStorage { storages: post.storages, ..pre }));
                     Self::lemma_do_allocated_grant(pre, post, s, holder, owner, location, size, observed, q0, self.queued());
                 }
             }
@@ -1286,7 +1286,7 @@ impl DeviceStorage {
             let victim = match w {
                 Some(w) if w != p => {
                     let done = match self.find_proc(w) {
-                        Some(idx) => matches!(self.procs[idx].1.shoot, ShootState::Done),
+                        Some(idx) => matches!(self.procs[idx].1.shoot, RevocationState::Done),
                         None => false,
                     };
                     if done { None } else { Some(w) }
@@ -1435,8 +1435,8 @@ impl DeviceStorage {
                     };
                     assert(post.procs =~= Map::new(
                         pre.procs.dom(),
-                        |q: ProcId| if vs.contains(q) && pre.procs[q].shoot == ShootState::None {
-                            SpecProc { shoot: ShootState::Killing, ..pre.procs[q] }
+                        |q: ProcId| if vs.contains(q) && pre.procs[q].shoot == RevocationState::None {
+                            SpecProc { shoot: RevocationState::Killing, ..pre.procs[q] }
                         } else {
                             pre.procs[q]
                         }));
@@ -1652,7 +1652,7 @@ impl DeviceStorage {
             assert(mid.tensors =~= spec_retain_listed(pre.tensors, ret, found@.to_set()));
             assert(found@.to_set().subset_of(spec_get_found(pre, proc_id, found@.to_set())));
             lemma_retain_listed_tensor_inv(pre, proc_id, found@.to_set());
-            assert(mid == (DeviceStorageSpec { tensors: spec_retain_listed(pre.tensors, ret, found@.to_set()), ..pre }));
+            assert(mid == (SpecDeviceStorage { tensors: spec_retain_listed(pre.tensors, ret, found@.to_set()), ..pre }));
         }
         let sel = Selector::Retain { ret, listed };
         let mut released: Vec<StorageId> = Vec::new();
@@ -2034,8 +2034,8 @@ impl DeviceStorage {
                 };
                 assert(post.procs =~= Map::new(
                     pre.procs.dom(),
-                    |q: ProcId| if vs.contains(q) && pre.procs[q].shoot == ShootState::None {
-                        SpecProc { shoot: ShootState::Killing, ..pre.procs[q] }
+                    |q: ProcId| if vs.contains(q) && pre.procs[q].shoot == RevocationState::None {
+                        SpecProc { shoot: RevocationState::Killing, ..pre.procs[q] }
                     } else {
                         pre.procs[q]
                     }));
@@ -2107,7 +2107,7 @@ impl DeviceStorage {
             let victim = match w {
                 Some(w) if w != p => {
                     let done = match self.find_proc(w) {
-                        Some(idx) => matches!(self.procs[idx].1.shoot, ShootState::Done),
+                        Some(idx) => matches!(self.procs[idx].1.shoot, RevocationState::Done),
                         None => false,
                     };
                     if done { None } else { Some(w) }

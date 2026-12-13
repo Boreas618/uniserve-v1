@@ -1058,7 +1058,7 @@ impl Server {
 
     /// What the ledger counts on `gpu` across every deployment and the Transfer Server, and its
     /// calibrated room, if the server has seen `gpu`.
-    pub fn device_usage(&self, gpu: [u8; 16]) -> Option<hlse_core::device_storage::Device> {
+    pub fn device_usage(&self, gpu: [u8; 16]) -> Option<hlse_core::device_storage::DeviceUsage> {
         let location = self.store.names.find_gpu(&gpu)?;
         Some(self.store.ledger().device(location))
     }

@@ -22,7 +22,7 @@ use layers::ops::KEYS;
 use layers::prelude::*;
 use layers::quantization::Quantization;
 
-use crate::attention::Placement;
+use crate::attention::AttentionMetadata;
 use crate::config::{LayerType, TextConfig};
 use crate::fused::{FUSED_STEP_TOKENS, IndexedAttentionBlock};
 use crate::layer::{DecoderLayer, LayerContexts};
@@ -227,7 +227,7 @@ impl Mtp {
         }
 
         let coordinates = rope.coordinates(pass.positions)?;
-        let placement = Placement {
+        let placement = AttentionMetadata {
             lengths: pass.lengths,
             offsets: pass.offsets,
             queries: pass.queries,

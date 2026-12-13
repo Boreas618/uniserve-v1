@@ -147,7 +147,10 @@ pub fn draft_cache(context: Context, drafts: usize) -> Context {
 
 /// The draft cache of a drafter whose one attention layer keeps `kv` (the rank's slice of the
 /// key/value heads, their width and element type): [`draft_cache`] over its keys and values.
-pub fn draft_context((kv_heads, head_dim, dtype): (Slice, usize, DType), drafts: usize) -> Context {
+pub fn draft_context(
+    (kv_heads, head_dim, dtype): (AxisRange, usize, DType),
+    drafts: usize,
+) -> Context {
     draft_cache(attention_context(1, kv_heads, head_dim, dtype), drafts)
 }
 

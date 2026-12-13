@@ -43,7 +43,7 @@ use hlse::model::Proposal;
 use hlse::progress::Drafting;
 use serde::Deserialize;
 
-use super::attention::{Attention, Heads, Placement, attention_context, kv_split};
+use super::attention::{Attention, AttentionMetadata, Heads, attention_context, kv_split};
 use super::embedding::Embedding;
 use super::head::Head;
 use super::linear::{Linear, Partial};
@@ -601,7 +601,7 @@ impl Drafter {
     /// drafts, zero among them, so the cache's layout is the same for every count and a kernel
     /// generation that starts drafting finds it laid out.
     pub fn context(config: &Config, split: Split, dtype: DType, drafts: usize) -> Context {
-        let heads = Slice::of(split, config.num_key_value_heads);
+        let heads = AxisRange::of(split, config.num_key_value_heads);
         attention_context(config.num_hidden_layers, heads, config.head_dim, dtype)
             .ahead(drafts)
             .draft()
@@ -861,7 +861,7 @@ impl Drafter {
 
         let mut hidden: Option<Partial> = None;
         let slots = self.slots(context, 0, &positions, &queries)?;
-        let placement = Placement {
+        let placement = AttentionMetadata {
             lengths: &lengths,
             offsets: &offsets,
             queries: &queries,

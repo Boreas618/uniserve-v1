@@ -1325,11 +1325,11 @@ impl Serving {
             return;
         }
         let ghost before = *self;
-        self.scheduler.take(SchedInput::Demand { request, pending });
+        self.scheduler.take(SchedInput::PendingPositions { request, pending });
         let ghost taken = self.scheduler;
         let _ = self.drain_scheduler();
         proof {
-            crate::scheduler::lemma_sched_step(before.scheduler, taken, SchedInput::Demand { request, pending });
+            crate::scheduler::lemma_sched_step(before.scheduler, taken, SchedInput::PendingPositions { request, pending });
             assert forall|x: RequestId| x != request implies #[trigger] self.spec_scheduled(x) == before.spec_scheduled(x) by {};
             lemma_sched_frame(before, *self, slot as int, request);
             lemma_except(before, Set::empty(), slot as int);
