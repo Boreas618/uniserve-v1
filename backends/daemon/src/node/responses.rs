@@ -24,6 +24,9 @@ type PauseTx = tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<Option<
 pub(super) type PauseRx =
     tokio::sync::oneshot::Receiver<tokio::sync::oneshot::Sender<Option<StreamSnapshot>>>;
 
+/// Error message sent in HTTP 504 responses when a request expires before its response head leaves.
+pub(super) const HEAD_TIMEOUT_MESSAGE: &str = "Request timed out before response head was sent";
+
 /// Resumes in this image a response an exec that did not happen had checkpointed.
 pub(crate) type Resume = Arc<dyn Fn(&Arc<ActiveStreams>, StreamSnapshot) + Send + Sync>;
 
@@ -778,7 +781,7 @@ pub(super) async fn drive_compute_request(
         let response = conns.host_responses().format_error(
             504,
             "request_timeout",
-            "Request timed out before response head was sent",
+            HEAD_TIMEOUT_MESSAGE,
             None,
             true,
         );
@@ -1129,7 +1132,7 @@ async fn run_compute_loop(
         let response = conns.host_responses().format_error(
             504,
             "request_timeout",
-            "Request timed out before response head was sent",
+            HEAD_TIMEOUT_MESSAGE,
             None,
             true,
         );

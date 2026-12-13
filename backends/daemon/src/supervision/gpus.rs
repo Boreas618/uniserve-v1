@@ -11,7 +11,7 @@
 //! holder, which they do only while its lock is held. The kernel releases the locks when the
 //! process ends, however it ends, so a claim never outlives its daemon's process. An exec hands
 //! the file's descriptor to the daemon's next image, which goes on holding the claims
-//! ([`Gpus::hand_over`], [`Gpus::adopt`]).
+//! ([`Gpus::checkpoint_in_place`], [`service::Checkpointable::restore`]).
 //!
 //! A daemon holds a GPU for as long as its deployment uses it on the node, and releases it once
 //! nothing of the deployment is left there ([`Gpus::release`]), so a deployment that an update
@@ -309,11 +309,20 @@ impl Gpus {
                 return Err(Refusal::NeedsRecovery(NeedsRecovery { gpu, action }));
             }
         }
+        let mut newly_claimed = Vec::new();
         for &gpu in gpus {
             if self.held.contains(&gpu) {
                 continue;
             }
-            if !lock(&self.file, gpu)? {
+            let locked = match lock(&self.file, gpu) {
+                Ok(locked) => locked,
+                Err(error) => {
+                    self.rollback_claims(&newly_claimed);
+                    return Err(Refusal::Io(error));
+                }
+            };
+            if !locked {
+                self.rollback_claims(&newly_claimed);
                 return Err(Refusal::Held(Held {
                     gpu,
                     holder: self.named(gpu)?,
@@ -321,11 +330,27 @@ impl Gpus {
             }
             let mut slot = self.holder.as_bytes().to_vec();
             slot.resize(SLOT as usize, 0);
-            self.file.write_all_at(&slot, offset(gpu))?;
+            if let Err(error) = self.file.write_all_at(&slot, offset(gpu)) {
+                let _ = unlock(&self.file, gpu);
+                self.rollback_claims(&newly_claimed);
+                return Err(Refusal::Io(error));
+            }
             self.held.insert(gpu);
+            newly_claimed.push(gpu);
             tracing::info!(gpu, "claimed a GPU for the deployment");
         }
         Ok(())
+    }
+
+    /// Releases GPUs claimed earlier in the same [`Self::claim_with`] call when a later GPU in the
+    /// batch cannot be claimed, leaving `self.held` unchanged on failure.
+    fn rollback_claims(&mut self, claimed: &[u32]) {
+        for &gpu in claimed {
+            self.held.remove(&gpu);
+            if let Err(error) = unlock(&self.file, gpu) {
+                tracing::warn!(gpu, %error, "rolling back a partial GPU claim failed");
+            }
+        }
     }
 
     /// Inspects the registration file at `path` for each physical ordinal in `gpus`, returning
@@ -715,7 +740,9 @@ impl Devices {
 fn nvidia_minor_for_uuid(gpus_dir: &Path, uuid: &str) -> Option<u32> {
     let entries = std::fs::read_dir(gpus_dir).ok()?;
     for entry in entries.flatten() {
-        let info = std::fs::read_to_string(entry.path().join("information")).ok()?;
+        let Ok(info) = std::fs::read_to_string(entry.path().join("information")) else {
+            continue;
+        };
         if let Some(minor) = parse_nvidia_info_minor(&info, uuid) {
             return Some(minor);
         }
@@ -761,9 +788,9 @@ mod tests {
         assert_eq!(held.gpu, 1);
         assert!(held.holder.contains("deployment first"), "{}", held.holder);
         assert!(held.to_string().contains("deployment first"), "{held}");
-        // The GPU before the held one was claimed.
-        assert_eq!(second.held(), &BTreeSet::from([2]));
-        assert!(matches!(first.claim(&[2]), Err(Refusal::Held(_))));
+        // Atomic rollback: the GPU before the held one was released on failure.
+        assert!(second.held().is_empty());
+        first.claim(&[2]).unwrap();
     }
 
     /// A claim held by another process is refused, and ends when that process exits.

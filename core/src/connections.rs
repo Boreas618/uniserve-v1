@@ -326,7 +326,6 @@ pub enum ConnectionFault {
 /// response bytes a handler returned, an engine that was lost or attached) and what the daemon
 /// asks (a take, an accept call, an exec), each checked against the machine's state.
 #[derive(Debug, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 pub enum Input {
     /// The OS backend asks to take one connection from listener `l`'s backlog (`Take(l)`): it
     /// takes it only once the machine answers with a [`Grant`], which settles with the
@@ -405,7 +404,6 @@ pub enum Input {
 
 /// A connection taken under a granted take; only [`Grant::accepted`] makes one.
 #[derive(Debug, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 pub struct Accepting {
     listener: ListenerId,
     connection: ConnId,
@@ -413,14 +411,12 @@ pub struct Accepting {
 
 /// A dialed connection that reached its peer; only [`Dial::established`] makes one.
 #[derive(Debug, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 pub struct Establishing {
     connection: ConnId,
 }
 
 /// A handler call that needs more bytes; only [`Call::need_more`] makes one.
 #[derive(Debug, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 pub struct NeedMore {
     connection: ConnId,
     generation: EngineGen,
@@ -428,7 +424,6 @@ pub struct NeedMore {
 
 /// A handler call that consumed `consumed` bytes; only [`Call::commit`] makes one.
 #[derive(Debug, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 pub struct Commit {
     connection: ConnId,
     generation: EngineGen,
@@ -437,7 +432,6 @@ pub struct Commit {
 
 /// Bytes a socket wrote from a [`Write`]; only [`Write::wrote`] makes one.
 #[derive(Debug, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 pub struct Written {
     connection: ConnId,
     offset: usize,
@@ -446,7 +440,6 @@ pub struct Written {
 
 /// A [`Write`] the socket failed; only [`Write::failed`] makes one.
 #[derive(Debug, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 pub struct WriteFailed {
     connection: ConnId,
 }
@@ -512,7 +505,6 @@ pub enum Output {
 /// A take of one connection from a listener's backlog; settling it consumes it.
 #[must_use]
 #[derive(Debug, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 pub struct Grant {
     listener: ListenerId,
 }
@@ -527,7 +519,6 @@ pub struct Accepted {
 /// A dial the machine asks of the OS backend; settling it consumes it.
 #[must_use]
 #[derive(Debug, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 pub struct Dial {
     address: String,
 }
@@ -584,7 +575,6 @@ pub struct Close {
 /// The machine held for an exec's handover; reporting the exec's failure consumes it.
 #[must_use]
 #[derive(Debug, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 pub struct Handover {
     exec_count: u64,
 }
@@ -593,7 +583,6 @@ pub struct Handover {
 /// adoption consumes it.
 #[must_use]
 #[derive(Debug, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 pub struct Resumed {
     exec_count: u64,
 }

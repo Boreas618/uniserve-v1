@@ -2,13 +2,13 @@
 //! packages (`hlse::stats`) read fresh buckets without resending unchanged history.
 //!
 //! Each connected engine tracks the last table write generation it successfully received. On each
-//! [`PERIOD`] tick, only fine buckets modified strictly after that generation (including late
-//! reports that folded into an earlier bucket within [`RESENT`]) are serialized and pushed; idle
-//! ticks skip locking the stats table altogether.
+//! fine-bucket tick (derived from [`Stats::fine_width_duration`]), only fine buckets modified
+//! strictly after that generation (including late reports that folded into an earlier bucket
+//! within [`RESENT_BUCKETS`] fine buckets) are serialized and pushed; idle ticks skip locking the
+//! stats table altogether.
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 use proto::request::wire;
 use tokio_util::sync::CancellationToken;
@@ -18,23 +18,22 @@ use crate::engine::client::EngineOp;
 use crate::leader::Leader;
 use crate::observation::Stats;
 
-/// How often dirty buckets are flushed to engines: the width of the store's fine tier.
-const PERIOD: Duration = Duration::from_secs(1);
+/// Number of fine buckets covered when catching up late-arriving writes and hydrating a newly
+/// connected engine.
+const RESENT_BUCKETS: u32 = 5;
 
-/// Maximum lookback span for late-arriving writes and initial hydration of a newly connected
-/// engine.
-const RESENT: Duration = Duration::from_secs(5);
-
-/// Returns `(current_generation, dirty_metrics)` for fine buckets within [`RESENT`] written
-/// strictly after `since_generation`.
+/// Returns `(current_generation, dirty_metrics)` for fine buckets within `RESENT_BUCKETS` fine
+/// bucket widths written strictly after `since_generation`.
 pub(crate) fn recent_since(stats: &Stats, since_generation: u64) -> (u64, Vec<wire::SeriesMetric>) {
-    stats.dirty_since(RESENT, since_generation)
+    let resent = stats.fine_width_duration().saturating_mul(RESENT_BUCKETS);
+    stats.dirty_since(resent, since_generation)
 }
 
 /// Incrementally hands each engine of `leader`'s replicas only the series buckets dirtied since
 /// its last successful delivery until `stop`.
 pub(crate) async fn run(leader: Arc<Leader>, stats: Stats, stop: CancellationToken) {
-    let mut ticks = tokio::time::interval(PERIOD);
+    let period = stats.fine_width_duration();
+    let mut ticks = tokio::time::interval(period);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut synced: HashMap<usize, u64> = HashMap::new();
 
@@ -78,7 +77,7 @@ pub(crate) async fn run(leader: Arc<Leader>, stats: Stats, stop: CancellationTok
                 key,
                 target_gen,
                 tokio::spawn(async move {
-                    tokio::time::timeout(PERIOD, client.operate(EngineOp::Series(payload))).await
+                    tokio::time::timeout(period, client.operate(EngineOp::Series(payload))).await
                 }),
             ));
         }
@@ -99,7 +98,7 @@ pub(crate) async fn run(leader: Arc<Leader>, stats: Stats, stop: CancellationTok
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
-    use std::time::SystemTime;
+    use std::time::{Duration, SystemTime};
 
     use crate::observation::{Clock, Labels, Retention, Store};
 

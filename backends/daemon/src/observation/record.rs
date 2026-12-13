@@ -2,9 +2,9 @@
 //! processes entered, and which revision it runs.
 //!
 //! Each engine target writes into its own partition (`target_id > 0`) inside the observation
-//! [`Store`] with `epoch` attached to every series. Retiring an engine is an O(1) partition
-//! removal with zero cross-epoch counter inheritance, zero retired carries, and zero `+1ns`
-//! timestamp staleness hacks.
+//! [`Store`] with `epoch` attached to every series. Retiring an engine removes its live
+//! partition in O(1) while preserving cumulative counter offsets on the deployment so monotonic
+//! totals continue across epoch switches and restarts without resetting to zero.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};

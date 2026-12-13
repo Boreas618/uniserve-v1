@@ -31,6 +31,7 @@ daemon.workspace = true
 # The engine process, which the `engine` command serves and a node's daemon starts from this
 # executable's own image.
 engine.workspace = true
+hlse-core.workspace = true
 mimalloc.workspace = true
 # The C allocator of every process of the executable (`main.rs`).
 tikv-jemalloc-sys.workspace = true

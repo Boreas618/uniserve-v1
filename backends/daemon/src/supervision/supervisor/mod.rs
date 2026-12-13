@@ -858,6 +858,7 @@ impl Supervisor {
             };
             process.epochs[pos].state = EpochState::Stopping {
                 report: asker,
+                explicit: true,
                 reason: Some(reason.clone()),
                 reported_exit: None,
                 started: now,
@@ -949,8 +950,8 @@ impl Supervisor {
         inherit_lifeline(&mut command, shell.lifeline());
         command.session();
         for reservation in &spawn.inherit {
-            if let Some(held) = self.reservations.remove(reservation) {
-                command.inherit_owned(OwnedFd::from(held.listener));
+            if let Some(held) = self.reservations.get(reservation) {
+                command.inherit(held.listener.as_fd());
             }
         }
 
@@ -969,6 +970,9 @@ impl Supervisor {
         };
         let child = Child::spawn(shell, image_fd, command, records)
             .map_err(|error| format!("spawning {}: {error}", program.display()))?;
+        for reservation in &spawn.inherit {
+            self.reservations.remove(reservation);
+        }
         Ok((child, daemon_control, build))
     }
 
@@ -1087,7 +1091,8 @@ impl Supervisor {
                         stop_generations.push(epoch_key.generation);
                         process.epochs[idx].state = EpochState::Stopping {
                             report: asker,
-                            reason: Some(String::new()),
+                            explicit: true,
+                            reason: None,
                             reported_exit: None,
                             started: now,
                         };
@@ -1180,6 +1185,7 @@ impl Supervisor {
                         let gen_id = process.epochs[idx].key.generation;
                         process.epochs[idx].state = EpochState::Stopping {
                             report,
+                            explicit: true,
                             reason: Some(reason.to_owned()),
                             reported_exit: None,
                             started: now,
@@ -1230,7 +1236,8 @@ impl Supervisor {
                 if epoch.is_running() {
                     epoch.state = EpochState::Stopping {
                         report: epoch.key.asker,
-                        reason: Some(String::new()),
+                        explicit: true,
+                        reason: None,
                         reported_exit: None,
                         started: now,
                     };
@@ -1466,6 +1473,7 @@ impl Supervisor {
                 match epoch.state {
                     EpochState::Stopping {
                         report,
+                        explicit,
                         reason,
                         reported_exit,
                         ..
@@ -1474,7 +1482,7 @@ impl Supervisor {
                             RetireReason::StickyGpuFault | RetireReason::ControlChannelBroken => {
                                 drain_reason
                             }
-                            _ if reason.is_some() => RetireReason::Stopped,
+                            _ if explicit || reason.is_some() => RetireReason::Stopped,
                             _ if reported_exit.is_some() => RetireReason::EpochExited,
                             other => other,
                         };
@@ -1650,21 +1658,28 @@ impl Supervisor {
                     if ack.error.is_empty() {
                         if cancelled {
                             let (report, reason) = match cancel_stop {
-                                Some(stop_asker) => (stop_asker, String::new()),
+                                Some(stop_asker) => (stop_asker, None),
                                 None => (
                                     key.asker,
-                                    "the connection that asked for its launch closed".to_owned(),
+                                    Some(
+                                        "the connection that asked for its launch closed"
+                                            .to_owned(),
+                                    ),
                                 ),
                             };
                             if let Some(process) = self.processes.get_mut(&process_id) {
-                                process.send_stop_epoch(key.generation, &reason);
+                                process.send_stop_epoch(
+                                    key.generation,
+                                    reason.as_deref().unwrap_or(""),
+                                );
                                 process.epochs.push(Epoch {
                                     key,
                                     epoch: storage_epoch,
                                     gpus,
                                     state: EpochState::Stopping {
                                         report,
-                                        reason: Some(reason),
+                                        explicit: true,
+                                        reason,
                                         reported_exit: None,
                                         started: now,
                                     },
@@ -1753,10 +1768,19 @@ impl Supervisor {
                             if !exited.sticky_fault && has_other_live {
                                 let epoch = process.epochs.swap_remove(pos);
                                 let (report, reason, retire_reason) = match epoch.state {
-                                    EpochState::Stopping { report, reason, .. } => (
+                                    EpochState::Stopping {
+                                        report,
+                                        explicit,
+                                        reason,
+                                        ..
+                                    } => (
                                         report,
                                         reason.unwrap_or_else(|| exited.reason.clone()),
-                                        RetireReason::Stopped,
+                                        if explicit {
+                                            RetireReason::Stopped
+                                        } else {
+                                            RetireReason::EpochExited
+                                        },
                                     ),
                                     EpochState::Running | EpochState::Spawning { .. } => (
                                         epoch.key.asker,
@@ -1769,6 +1793,7 @@ impl Supervisor {
                                 let report = process.epochs[pos].key.asker;
                                 process.epochs[pos].state = EpochState::Stopping {
                                     report,
+                                    explicit: false,
                                     reason: None,
                                     reported_exit: Some((exited.code, exited.reason.clone())),
                                     started: now,
@@ -1787,10 +1812,11 @@ impl Supervisor {
                             } else if process.epochs.iter().any(|epoch| {
                                 matches!(
                                     epoch.state,
-                                    EpochState::Stopping {
-                                        reason: Some(_),
-                                        ..
-                                    }
+                                    EpochState::Stopping { explicit: true, .. }
+                                        | EpochState::Stopping {
+                                            reason: Some(_),
+                                            ..
+                                        }
                                 )
                             }) {
                                 RetireReason::Stopped
@@ -1891,6 +1917,7 @@ impl Supervisor {
                     &mut process.epochs[idx].state,
                     EpochState::Stopping {
                         report: key.asker,
+                        explicit: false,
                         reason: Some(reason.clone()),
                         reported_exit: None,
                         started: now,
@@ -2423,12 +2450,17 @@ impl ::service::Checkpointable for Supervisor {
                 .into_iter()
                 .map(|epoch_snap: EpochSnapshot| {
                     let state = match epoch_snap.stopping {
-                        Some((report, reason)) => EpochState::Stopping {
-                            report,
-                            reason,
-                            reported_exit: None,
-                            started: now,
-                        },
+                        Some((report, reason)) => {
+                            let explicit = epoch_snap.explicit_stop || reason.is_some();
+                            let reason = reason.filter(|r| !r.is_empty());
+                            EpochState::Stopping {
+                                report,
+                                explicit,
+                                reason,
+                                reported_exit: None,
+                                started: now,
+                            }
+                        }
                         None => EpochState::Running,
                     };
                     Epoch {

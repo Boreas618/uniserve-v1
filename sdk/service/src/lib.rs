@@ -255,7 +255,7 @@ pub fn warn_slow_loop(
     }
 }
 
-/// Rate-limited slow-operation sink compatible with `platform::SlowOpSink` for Layer 1 CUDA
+/// Rate-limited slow-operation warning sink for lower-level driver and runtime hooks.
 /// driver FFI calls and `driver_gate` contention attribution.
 pub fn warn_slow_op(op: &'static str, wall_us: u64, holder: &str, caller: &Location<'static>) {
     static LAST_NS: AtomicU64 = AtomicU64::new(0);

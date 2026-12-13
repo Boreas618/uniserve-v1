@@ -11,9 +11,8 @@
 //! ([`read`]) and carries it in the process's exit report.
 //!
 //! The file is bounded on both sides: a process states at most [`LIMIT`] bytes, and the daemon
-//! reads no more whatever the process wrote. A process its supervisor passed no file (one started
-//! by a daemon that predates the variable) states nothing, and a process that ignores the
-//! variable leaves the file empty, so either side may be of another build.
+//! reads no more whatever the process wrote. A process started without an inherited file states
+//! nothing, and a process that leaves the file empty reports no extra exit reason.
 
 use std::fs::File;
 use std::io;

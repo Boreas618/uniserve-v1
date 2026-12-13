@@ -207,55 +207,62 @@ fn c1_c2_c3_replay_trace_holds_invariants_at_every_step() {
     let mut obs_delivered: BTreeMap<ConnId, Vec<u8>> = BTreeMap::new();
     let mut obs_responded: BTreeMap<ConnId, Vec<u8>> = BTreeMap::new();
     let mut obs_written: BTreeMap<ConnId, Vec<u8>> = BTreeMap::new();
-    let mut trace = Vec::new();
+    let mut expected_outputs = Vec::new();
 
-    let inputs = vec![
-        Input::Take { listener: 1 },
-        recorded::accept(1, 1),
-        Input::Read {
-            connection: 1,
-            bytes: b"GET /health HTTP/1.1\r\n\r\n".to_vec(),
-        },
-        Input::AcceptStart {
-            connection: 1,
-            len: 24,
-        },
-        Input::LoseEngine,
-        Input::RestartEngine,
-        Input::AcceptStart {
-            connection: 1,
-            len: 24,
-        },
-        recorded::commit(1, 1, 24),
-        Input::Respond {
-            connection: 1,
-            generation: 1,
-            bytes: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
-        },
-        Input::StopIntake,
-        Input::DaemonExecStart,
-        recorded::exec_finish(1),
-        recorded::written(1, 0, 40),
-        Input::Close { connection: 1 },
-    ];
+    let make_inputs = || {
+        vec![
+            Input::Take { listener: 1 },
+            recorded::accept(1, 1),
+            Input::Read {
+                connection: 1,
+                bytes: b"GET /health HTTP/1.1\r\n\r\n".to_vec(),
+            },
+            Input::AcceptStart {
+                connection: 1,
+                len: 24,
+            },
+            Input::LoseEngine,
+            Input::RestartEngine,
+            Input::AcceptStart {
+                connection: 1,
+                len: 24,
+            },
+            recorded::commit(1, 1, 24),
+            Input::Respond {
+                connection: 1,
+                generation: 1,
+                bytes: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+            },
+            Input::StopIntake,
+            Input::DaemonExecStart,
+            recorded::exec_finish(1),
+            recorded::written(1, 0, 40),
+            Input::Close { connection: 1 },
+        ]
+    };
 
-    for input in inputs {
-        machine.take(input.clone());
+    for input in make_inputs() {
+        let obs = match &input {
+            Input::Read { connection, bytes } => Some((true, *connection, bytes.clone())),
+            Input::Respond {
+                connection, bytes, ..
+            } => Some((false, *connection, bytes.clone())),
+            _ => None,
+        };
+        machine.take(input);
         let outputs = drain(&mut machine);
         let refused = outputs.iter().any(|o| matches!(o, Output::Fault(_)));
-        if !refused {
-            match &input {
-                Input::Read { connection, bytes } => obs_read
-                    .entry(*connection)
+        if !refused && let Some((is_read, connection, bytes)) = obs {
+            if is_read {
+                obs_read
+                    .entry(connection)
                     .or_default()
-                    .extend_from_slice(bytes),
-                Input::Respond {
-                    connection, bytes, ..
-                } => obs_responded
-                    .entry(*connection)
+                    .extend_from_slice(&bytes);
+            } else {
+                obs_responded
+                    .entry(connection)
                     .or_default()
-                    .extend_from_slice(bytes),
-                _ => {}
+                    .extend_from_slice(&bytes);
             }
         }
         for out in &outputs {
@@ -291,13 +298,14 @@ fn c1_c2_c3_replay_trace_holds_invariants_at_every_step() {
                 obs_responded.get(&1).map(Vec::as_slice).unwrap_or(&[])
             );
         }
-        trace.push((input, outputs));
+        expected_outputs.push(outputs);
     }
 
     assert_eq!(machine.live_count(), 0);
     assert_eq!(machine.state(1), ConnState::Closed);
 
     let mut replayed = Connections::new(initial_listeners);
+    let trace: Vec<_> = make_inputs().into_iter().zip(expected_outputs).collect();
     assert_eq!(replay(&mut replayed, trace), Ok(()));
 }
 
