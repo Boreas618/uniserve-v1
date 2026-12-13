@@ -641,13 +641,32 @@ impl Updater {
             None => None,
         };
         match found {
-            Some((_, true)) => {
+            Some((index, true)) => {
+                let mut newly_exited_host: Option<String> = None;
+                let mut growing: Vec<Node> = Vec::new();
+                let no_cont = self.continuation.is_none();
                 if let Some(mut u) = self.active.take() {
                     if let ActiveForm::Epoch(mut t) = u.form {
+                        let was_exited = u64_vec_contains(&t.targets_exited, launch);
                         u64_set_insert_sorted(&mut t.targets_exited, launch);
+                        let siblings_remain = !(Self::all_targets_gone(&t) && t.relaunching.len() == 0);
+                        if stage_eq(u.stage, Stage::Switching)
+                            && u.back
+                            && no_cont
+                            && !was_exited
+                            && siblings_remain
+                        {
+                            newly_exited_host = Some(clone_string(&t.targets[index].host));
+                            growing = clone_nodes(u.nodes.as_slice());
+                        }
                         u.form = ActiveForm::Epoch(t);
                     }
                     self.active = Some(u);
+                }
+                if let Some(target_host) = newly_exited_host {
+                    let mut hvec: Vec<String> = Vec::new();
+                    hvec.push(target_host);
+                    self.emit_grow_on(hvec.as_slice(), growing.as_slice());
                 }
                 proof { self.lemma_wf_implies_spec_inv(); }
             }

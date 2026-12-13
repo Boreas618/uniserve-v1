@@ -661,8 +661,9 @@ LEMMA ProgressRollbackR ==
         BY <3>1, <3>2, <3>3
     <2> DEFINE leaving == Filter(u.targets, LAMBDA t : t.launch \notin u.tstaying)
                staying == Filter(u.targets, LAMBDA t : t.launch \in u.tstaying)
+               toStop == Filter(leaving, LAMBDA t : t.launch \notin u.texited)
                retire == IF u.tstaying = {} THEN U(w1).retire \cup {u.te} ELSE U(w1).retire
-               w2 == StopAll(SetU(w1, "retire", {}), leaving)
+               w2 == StopAll(SetU(w1, "retire", {}), toStop)
                kept == IF u.tstaying = {} THEN << >>
                        ELSE ClaimSteps(Sorted(Hosts(u)), u.te, staying, {}, leaving, Cardinality(PreviousEpochs(u)))
                steps == RetireSteps(w2, retire) \o kept
@@ -672,6 +673,10 @@ LEMMA ProgressRollbackR ==
       <3> HIDE DEF u
       <3> QED
         BY ONLY <1>2, FilterSeq, IsaM("blast")
+    <2>2b. IsSeq(toStop)
+      <3> HIDE DEF leaving, u
+      <3> QED
+        BY ONLY <2>2a, FilterSeq, IsaM("blast")
     <2>2. /\ WorldR(w2, b) /\ U(w2).targets = u.targets /\ w2.d.active /\ U(w2).form = "epoch"
           /\ w2.d.cont = w.d.cont /\ U(w2).back /\ U(w2).trelaunchDue = u.trelaunchDue /\ U(w2).phase = "switching"
           /\ U(w2).tdraining /\ U(w2).tstaying = u.tstaying /\ U(w2).texited = u.texited
@@ -684,7 +689,7 @@ LEMMA ProgressRollbackR ==
         BY DEF UFields
       <3> HIDE DEF w1
       <3> QED
-        BY <2>1, <2>2a, <3>1, <3>2, StopAllR
+        BY <2>1, <2>2b, <3>1, <3>2, StopAllR
     <2>3. FinishOK(f) /\ f.k = "rollback"
       BY NoFinishOK DEF FinishOK, FFields, NoFinish
     \* The claims with a target serving on keep its scopes on every host of the update, of which
@@ -731,9 +736,9 @@ LEMMA ProgressRollbackR ==
     \* Targets that neither left nor serve on, or one being started again: the rollback waits.
     <2>6. ~(TargetsGone(U(w1)) = DOMAIN u.targets /\ U(w1).trelaunchDue = {}) => WorldR(w1, b)
       BY <2>1
-    <2> HIDE DEF w1, w2, f, steps, stopped, leaving, staying, retire, kept
+    <2> HIDE DEF w1, w2, f, steps, stopped, leaving, staying, toStop, retire, kept
     <2> QED
-      BY <1>0, <2>5, <2>6 DEF ProgressRollback, w1, w2, f, steps, stopped, leaving, staying, retire, kept
+      BY <1>0, <2>5, <2>6 DEF ProgressRollback, w1, w2, f, steps, stopped, leaving, staying, toStop, retire, kept
   <1> QED
     BY <1>0, <1>3, <1>4 DEF ProgressRollback
 
@@ -1370,14 +1375,24 @@ LEMMA ProveExitR ==
   ASSUME NEW b, NEW w, WorldR(w, b), NEW launch, Dead(launch)
   PROVE  WorldR(ProveExit(w, launch), b)
   <1> DEFINE u == U(w)
+             t == IF u.form = "epoch" THEN FirstIndex(u.targets, LAMBDA x : x.launch = launch) ELSE 0
+             w1 == SetU(w, "texited", u.texited \cup {launch})
   <1>0. EpochOn(w.d) => \A l \in u.texited : Dead(l)
     BY DEF WorldR, RollD, DeadOK, U
-  <1>1. WorldR(SetU(w, "texited", u.texited \cup {launch}), b)
+  <1>1. WorldR(w1, b) /\ w1.d.active = w.d.active
     BY <1>0, SetUTexitedR
+  <1>1a. u.phase = "switching" => WorldR(GrowOn(w1, {u.targets[t].host}, u.nodes), b)
+    <2>1. IsSeq(u.nodes)
+      BY WorldFactsR
+    <2>2. u.phase = "switching" => w1.d.active
+      BY <1>1 DEF WorldR, RollD, BaseOK, U
+    <2> QED
+      BY <1>1, <2>1, <2>2, GrowOnR
   <1>2. WorldR(SetU(w, "prevExited", u.prevExited \cup {FirstIndex(u.nodes, LAMBDA x : x.launch = launch)}), b)
     BY SetUPrevExitedR
+  <1> HIDE DEF t, w1
   <1> QED
-    BY <1>1, <1>2 DEF ProveExit
+    BY <1>1, <1>1a, <1>2 DEF ProveExit, t, w1
 
 LEMMA RelaunchTargetR ==
   ASSUME NEW b, NEW w, WorldR(w, b), NEW j, NEW launch, j \in DOMAIN U(w).targets,
@@ -1481,12 +1496,14 @@ LEMMA ExitR ==
   <1>4. i # 0 /\ at.target =>
           LET w1 == SetU(SetU(w, "tleft", u.tleft \cup {i}), "texited", u.texited \cup {launch})
           IN /\ WorldR(w1, b)
+             /\ (u.phase = "switching" => WorldR(GrowOn(w1, {u.targets[i].host}, u.nodes), b))
              /\ (u.phase \in {"switching", "trial"} => WorldR(RollBack(FailsUntrusted(w1), i), b))
              /\ (u.phase = "preparing" => WorldR(Abandon(AbandonsUntrusted(w1)), b))
              /\ (u.phase = "trial" \/ (u.phase = "switching" /\ ~u.back) => WorldR(RelaunchTarget(w1, i, launch), b))
     <2> SUFFICES ASSUME i # 0, at.target
                  PROVE  LET w1 == SetU(SetU(w, "tleft", u.tleft \cup {i}), "texited", u.texited \cup {launch})
                         IN /\ WorldR(w1, b)
+                           /\ (u.phase = "switching" => WorldR(GrowOn(w1, {u.targets[i].host}, u.nodes), b))
                            /\ (u.phase \in {"switching", "trial"} => WorldR(RollBack(FailsUntrusted(w1), i), b))
                            /\ (u.phase = "preparing" => WorldR(Abandon(AbandonsUntrusted(w1)), b))
                            /\ (u.phase = "trial" \/ (u.phase = "switching" /\ ~u.back) => WorldR(RelaunchTarget(w1, i, launch), b))
@@ -1538,8 +1555,13 @@ LEMMA ExitR ==
         BY <3>1 DEF WorldR, RollD, BaseOK, KindsOK, GensOK, DueOK, PhaseOK, SafeOK, DeadOK, CommitOK, U
     <2>7. u.phase \in {"switching", "trial"} => WorldR(RollBack(FailsUntrusted(w1), i), b)
       BY <1>c, <2>0, <2>2, <2>3, FailsUntrustedR, RollBackR DEF U
+    <2>8. u.phase = "switching" => WorldR(GrowOn(w1, {u.targets[i].host}, u.nodes), b)
+      <3>1. u.phase = "switching" => w1.d.active
+        BY <2>2 DEF WorldR, RollD, BaseOK, U
+      <3> QED
+        BY <1>0, <2>2, <3>1, GrowOnR
     <2> QED
-      BY <1>c, <2>2, <2>4, <2>5, <2>6, <2>7, RelaunchTargetR
+      BY <1>c, <2>2, <2>4, <2>5, <2>6, <2>7, <2>8, RelaunchTargetR
   <1>5. LET w1 == SetU(w, "prevExited", u.prevExited \cup {i})
             w3 == SetU(w1, "drained", u.drained \ {i})
         IN /\ WorldR(w1, b) /\ WorldR(SetU(w1, "drained", u.drained \cup {i}), b) /\ WorldR(w3, b)
@@ -2194,8 +2216,8 @@ LEMMA TargetRelaunchedR ==
           /\ SetU(w1, "targets", v).d.cont = w.d.cont
           /\ U(SetU(w1, "targets", v)) = [U(w1) EXCEPT !.targets = v]
       BY <1>1, <1>a, <1>b, <2>1, <2>2, <2>3, SetUTargetsRelaunchR
-    <2>5. WorldR(w2, b) /\ WorldR(SetU(w2, "tleft", u.tleft \ {j}), b)
-      BY <2>4, SetUR DEF UFields, SeqUFields, TrackedU
+    <2>5. WorldR(w2, b) /\ WorldR(Stop(w2, L), b) /\ WorldR(SetU(w2, "tleft", u.tleft \ {j}), b)
+      BY <2>4, SetUR, StopR DEF UFields, SeqUFields, TrackedU
     <2> HIDE DEF w1, w2, v
     <2> QED
       BY <1>0, <1>2, <2>5, ProgressR, SettleR DEF TargetRelaunched, w1, w2, v, L

@@ -530,8 +530,9 @@ ProgressRollback(w) ==
                     \* and release those of the ones that left, after the previous epochs'.
                     ELSE LET leaving == Filter(u.targets, LAMBDA t : t.launch \notin u.tstaying)
                              staying == Filter(u.targets, LAMBDA t : t.launch \in u.tstaying)
+                             toStop == Filter(leaving, LAMBDA t : t.launch \notin u.texited)
                              retire == IF u.tstaying = {} THEN U(w1).retire \cup {u.te} ELSE U(w1).retire
-                             w2 == StopAll(SetU(w1, "retire", {}), leaving)
+                             w2 == StopAll(SetU(w1, "retire", {}), toStop)
                              kept == IF u.tstaying = {} THEN << >>
                                      ELSE ClaimSteps(Sorted(Hosts(u)), u.te, staying, {}, leaving,
                                                      Cardinality(PreviousEpochs(u)))
@@ -830,9 +831,19 @@ TargetReport(w, j, r) ==
        \* A rollback's target leaves once it drained, or once the daemon accounts that it holds no
        \* request any more (`handed_back`): every request it ran ended or generates where it
        \* continues, so nothing waits on the target's own drain, which may wait on what only the
-       \* target's end releases.
+       \* target's end releases. Stopping a target that leaves while sibling targets still serve or
+       \* before every previous engine serves again frees its host's memory immediately instead of
+       \* waiting on sibling lends that depend on that room; when this leave ends the wait,
+       \* `ProgressRollback` stops all unproven leaving targets in the same step.
        ELSE IF u.phase = "switching" /\ u.back /\ r.k \in {"drained", "handed_back"}
-            THEN SetU(w, "tleft", u.tleft \cup {j})
+            THEN IF t.launch \in u.tstaying THEN w
+                 ELSE LET w1 == SetU(w, "tleft", u.tleft \cup {j})
+                          u1 == U(w1)
+                          endsWait == u1.acked = DOMAIN u1.nodes
+                                      /\ TargetsGone(u1) = DOMAIN u1.targets
+                                      /\ u1.trelaunchDue = {}
+                      IN IF j \notin u.tleft /\ t.launch \notin u.texited /\ ~endsWait
+                         THEN Stop(w1, t.launch) ELSE w1
        \* A target that drains for a rollback released memory on a host: the previous engines
        \* there grow into it, their request slots' step pages first (`ReleaseSteps`).
        ELSE IF u.phase = "switching" /\ u.back /\ r.k = "shrunk"
@@ -894,12 +905,20 @@ RelaunchTarget(w, j, launch) ==
        ELSE Ask(SetU(SetU(w, "trelaunchDue", u.trelaunchDue \cup {j}), "tlost", u.tlost \cup {j}),
                 [k |-> "relaunch", ticket |-> Ticket(w), launch |-> launch])
 
-\* `prove_exit`: the engine of `launch` was proven ended: its node reaped it.
+\* `prove_exit`: the engine of `launch` was proven ended: its node reaped it. During an epoch
+\* rollback before claims begin, a target's first proven exit freed its host's memory while sibling
+\* targets may still wait on that room: grow the previous engines on its host at once.
 ProveExit(w, launch) ==
     LET u == U(w)
         t == IF u.form = "epoch" THEN FirstIndex(u.targets, LAMBDA x : x.launch = launch) ELSE 0
         i == FirstIndex(u.nodes, LAMBDA x : x.launch = launch)
-    IN IF t # 0 THEN SetU(w, "texited", u.texited \cup {launch})
+    IN IF t # 0
+       THEN LET w1 == SetU(w, "texited", u.texited \cup {launch})
+                siblingsRemain == ~(TargetsGone(U(w1)) = DOMAIN u.targets /\ u.trelaunchDue = {})
+            IN IF u.phase = "switching" /\ u.back /\ w.d.cont.k = "none"
+                  /\ launch \notin u.texited /\ siblingsRemain
+               THEN GrowOn(w1, {u.targets[t].host}, u.nodes)
+               ELSE w1
        ELSE IF i = 0 \/ u.form # "epoch" THEN w
        ELSE SetU(w, "prevExited", u.prevExited \cup {i})
 
@@ -921,14 +940,20 @@ Exit(w, host, launch) ==
                  ELSE IF u.phase = "switching" /\ u.back THEN SetU(w, "acked", u.acked \cup {i})
                  ELSE IF u.phase \in {"switching", "trial"} THEN RollBack(FailsUntrusted(w), i) ELSE w
        ELSE IF at.target
-            \* Its node reaped it: the target is proven ended.
+            \* Its node reaped it: the target is proven ended. During an epoch rollback before
+            \* claims begin, its first proven exit freed its host's memory while sibling targets may
+            \* still wait on that room: grow the previous engines on its host at once.
             THEN LET w1 == SetU(SetU(w, "tleft", u.tleft \cup {i}), "texited", u.texited \cup {launch})
+                     siblingsRemain == ~(TargetsGone(U(w1)) = DOMAIN u.targets /\ u.trelaunchDue = {})
                  \* Lost once the switch began, on its way to the trial or on it, a target is started
                  \* again in its place when the plan relaunches lost targets, the controllers reading
                  \* the loss; otherwise the update rolls back at once, waiting for no start.
                  IN IF u.phase = "preparing" THEN Abandon(AbandonsUntrusted(w1))
                     ELSE IF u.phase = "trial" \/ (u.phase = "switching" /\ ~u.back)
                     THEN IF u.relaunch THEN RelaunchTarget(w1, i, launch) ELSE RollBack(FailsUntrusted(w1), i)
+                    ELSE IF u.phase = "switching" /\ u.back /\ w.d.cont.k = "none"
+                            /\ launch \notin u.texited /\ siblingsRemain
+                    THEN GrowOn(w1, {u.targets[i].host}, u.nodes)
                     ELSE w1
        ELSE LET w1 == SetU(w, "prevExited", u.prevExited \cup {i})
                 \* A previous engine that exited serves no request: it counts as drained.
@@ -1322,7 +1347,15 @@ TargetRelaunched(w, j, previous, outcome) ==
                                    [u.targets[k] EXCEPT !.launch = IF k = j THEN launch ELSE @,
                                                         !.head = IF @ = previous THEN launch ELSE @]]
                 w2 == SetU(SetU(w1, "targets", targets), "tlost", u.tlost \ {j})
-            IN Settle(Progress(IF u.back THEN w2 ELSE SetU(w2, "tleft", u.tleft \ {j})))
+                u2 == U(w2)
+                endsWait == u2.acked = DOMAIN u2.nodes
+                            /\ TargetsGone(u2) = DOMAIN u2.targets
+                            /\ u2.trelaunchDue = {}
+                w3 == IF u.back
+                      THEN IF launch \notin u2.tstaying /\ launch \notin u2.texited /\ ~endsWait
+                           THEN Stop(w2, launch) ELSE w2
+                      ELSE SetU(w2, "tleft", u.tleft \ {j})
+            IN Settle(Progress(w3))
        ELSE IF u.back \/ "RelaunchFailedServes" \in Hazards THEN Settle(Progress(w1))
        ELSE Settle(RollBack(FailsUntrusted(w1), 0))
 
