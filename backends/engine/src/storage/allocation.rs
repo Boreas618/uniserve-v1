@@ -11,17 +11,17 @@
 //! (`ops::external`). The tensor holds the storage's lease ([`Storage::lease`]), and so does a
 //! graph captured over it, so the storage is released only once both are gone.
 
+use std::any::Any;
 use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use platform::private::{self, PrivateAllocation, PrivateReservation};
-use platform::reclaim::Completion;
 use platform::runtime::{DeviceRuntime, EpochId, SlabLease};
 use platform::{
     Background, DeviceAllocation, DeviceId, DeviceRange, DualMapping, DualView, HostRegistration,
-    Lease, LocalAllocation, PeerMapping, PhysicalAllocation, Protection, Quiet, ReadWrite, Reclaim,
-    SegmentKind,
+    Lease, LocalAllocation, PeerMapping, PendingRelease, PhysicalAllocation, Protection, Quiet,
+    ReadWrite, Reclaim, SegmentKind, StreamFence,
 };
 use storage::Key;
 use tensor::{DType, Shape, Tensor};
@@ -227,34 +227,67 @@ unsafe fn register_host_slice(
     Ok(registration)
 }
 
-/// Waits until the storage behind every completion of `released` is back at the driver and the
-/// Storage Server's ledger no longer counts the private reservations those releases ended.
+/// Linear proof token authorizing one VMM unmap, park, or range-migration call on a specific
+/// [`Storage`].
+///
+/// Constructed exclusively by [`Storage::prepare_unmap`] or [`Storage::prepare_unmap_range`]
+/// AFTER:
+/// 1. verifying that the caller's [`StreamFence`] covers this storage's exact [`DeviceId`], and
+/// 2. detaching all matching `DeviceBufferRegistry` registrations and draining every in-flight
+///    in-process `LocalCopy` lease outside all mutexes.
+///
+/// Consumed linearly by [`Storage::release_segments`], [`Storage::park_range`], or
+/// [`Storage::move_segments_range`], making un-fenced or un-drained `cuMemUnmap` unrepresentable
+/// at compile time.
+#[must_use = "consume PreparedUnmap in Storage::release_segments, park_range, or move_segments_range"]
+pub(crate) struct PreparedUnmap<'a> {
+    storage: &'a Storage,
+    fence: &'a StreamFence,
+    indices: Vec<usize>,
+    contiguous_range: Option<(usize, usize)>,
+}
+
+impl<'a> PreparedUnmap<'a> {
+    fn verify_owner(&self, storage: &Storage) -> Result<()> {
+        if !std::ptr::eq(self.storage, storage) {
+            return Err(Error::Invariant(
+                "PreparedUnmap permit does not belong to target Storage".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn into_range(self, storage: &Storage) -> Result<(usize, usize, &'a StreamFence)> {
+        self.verify_owner(storage)?;
+        let (start, count) = self.contiguous_range.ok_or_else(|| {
+            Error::Invariant(
+                "range VMM operation requires a contiguous PreparedUnmap from prepare_unmap_range"
+                    .into(),
+            )
+        })?;
+        Ok((start, count, self.fence))
+    }
+}
+
+/// Waits until the storage behind `pending` is back at the driver (`cuMemRelease` completed on
+/// `cuda-reclaim`) and the Storage Server's ledger no longer counts any private reservations those
+/// releases ended, then returns the guarded payload `T`.
 ///
 /// A give-back is stated to the Storage Server (a retention ended, a storage freed, a reclaim
-/// reported) only after this returns: the Storage Server grants the bytes a statement frees to
-/// whoever waits for them, and that process's `cuMemCreate` fails while this process still holds
-/// a handle of the same storage. The release thread signals each completion, and the
+/// reported) only with the payload returned here: the Storage Server grants the bytes a statement
+/// frees to whoever waits for them, and that process's `cuMemCreate` fails while this process
+/// still holds a handle of the same storage. The release thread signals each completion, and the
 /// private-accounting thread acknowledges the lowered reservations, so nothing here polls.
 /// Callers run off the threads that serve inference steps.
 ///
 /// # Errors
 ///
 /// A release's own failure, or that the release thread is gone: the storage is still allocated,
-/// and the caller does not state it as given back.
-pub(crate) fn await_returned(
-    background: &Background,
-    released: impl IntoIterator<Item = Completion>,
-) -> Result<()> {
-    let mut outcome = Ok(());
-    for completion in released {
-        // Every completion is awaited even after a failure, so no release of this give-back is
-        // still running when the caller handles the error.
-        outcome = outcome.and(completion.wait(background));
-    }
-    outcome?;
-
+/// and the caller does not receive `T` to state it as given back.
+pub(crate) fn await_returned<T>(background: &Background, pending: PendingRelease<T>) -> Result<T> {
+    let payload = pending.wait(background)?;
     private::flush_releases(background);
-    Ok(())
+    Ok(payload)
 }
 
 pub(crate) fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
@@ -893,29 +926,65 @@ impl Storage {
         drop(regs);
     }
 
-    /// Detaches `DeviceBufferRegistry` registrations for `indices` and blocks OUTSIDE all storage
-    /// and registry mutexes until every in-flight in-process copy referencing them has completed
-    /// (`CopyTicket::wait()` + lease drop).
-    ///
-    /// Called unconditionally by [`Self::release_segments`], [`Self::park_range`], and
-    /// [`Self::move_segments_range`] before `cuMemUnmap`, and may also be called ahead of a paced
-    /// chunk gate so waiting on an active copy never holds that gate.
-    pub(crate) fn prepare_unmap_segments(
-        &self,
-        indices: &[usize],
+    /// Verifies `fence` matches this storage's device, detaches `DeviceBufferRegistry`
+    /// registrations for `indices`, blocks OUTSIDE all storage and registry mutexes until every
+    /// in-flight in-process copy referencing them has completed (`CopyTicket::wait()` + lease
+    /// drop), and returns a linear [`PreparedUnmap`] permit authorizing VMM unmap/park/move.
+    pub(crate) fn prepare_unmap<'a>(
+        &'a self,
+        indices: Vec<usize>,
         remove_bindings: bool,
-    ) -> Result<()> {
-        if indices.is_empty() {
-            return Ok(());
-        }
+        fence: &'a StreamFence,
+    ) -> Result<PreparedUnmap<'a>> {
+        self.prepare_unmap_inner(indices, None, remove_bindings, fence)
+    }
+
+    /// Like [`Self::prepare_unmap`] for a contiguous segment range `[start, start + count)`,
+    /// producing a linear [`PreparedUnmap`] permit accepted by [`Self::park_range`] and
+    /// [`Self::move_segments_range`].
+    pub(crate) fn prepare_unmap_range<'a>(
+        &'a self,
+        start: usize,
+        count: usize,
+        remove_bindings: bool,
+        fence: &'a StreamFence,
+    ) -> Result<PreparedUnmap<'a>> {
+        let indices: Vec<usize> = (start..start.saturating_add(count)).collect();
+        self.prepare_unmap_inner(indices, Some((start, count)), remove_bindings, fence)
+    }
+
+    fn prepare_unmap_inner<'a>(
+        &'a self,
+        indices: Vec<usize>,
+        contiguous_range: Option<(usize, usize)>,
+        remove_bindings: bool,
+        fence: &'a StreamFence,
+    ) -> Result<PreparedUnmap<'a>> {
         let (regs, dropped_bindings, cancel) = match &self.kind {
             Kind::Segmented {
-                mapping, cancel, ..
+                device,
+                mapping,
+                cancel,
+                ..
             } => {
+                if fence.device() != *device {
+                    return Err(Error::Invalid(format!(
+                        "StreamFence for {} cannot authorize VMM unmap on storage device {device}",
+                        fence.device(),
+                    )));
+                }
+                if indices.is_empty() {
+                    return Ok(PreparedUnmap {
+                        storage: self,
+                        fence,
+                        indices,
+                        contiguous_range,
+                    });
+                }
                 let mut guard = lock(mapping);
                 let mut regs = Vec::new();
                 let mut dropped = Vec::new();
-                for &idx in indices {
+                for &idx in &indices {
                     if let Some(payload) = guard.payload_mut(idx) {
                         if remove_bindings {
                             if let Some(mut binding) = payload.buffer.take() {
@@ -933,7 +1002,9 @@ impl Storage {
                 }
                 (regs, dropped, cancel.as_deref())
             }
-            _ => return Ok(()),
+            _ => {
+                return Err(Error::Invariant("the storage is not segmented".into()));
+            }
         };
         drop(dropped_bindings);
         let count = regs.len();
@@ -946,7 +1017,12 @@ impl Storage {
                 "drained active in-process LocalCopy leases before VMM unmap"
             );
         }
-        Ok(())
+        Ok(PreparedUnmap {
+            storage: self,
+            fence,
+            indices,
+            contiguous_range,
+        })
     }
 
     fn reregister_moved_slots(self: &Arc<Self>, pending: Vec<PendingReregister>) {
@@ -1220,37 +1296,43 @@ impl Storage {
         }
     }
 
-    /// Unmaps every segment in `indices` in one context entry, then releases their physical
-    /// handles and drops detached [`SegmentPayload`]s outside the mapping mutex.
+    /// Unmaps every segment authorized by `permit` in one context entry, then releases their
+    /// physical handles and retires detached [`SegmentPayload`]s onto `cuda-reclaim` outside the
+    /// mapping mutex.
     ///
-    /// First detaches every matching `DeviceBufferRegistry` registration and drains all in-flight
-    /// in-process `LocalCopy` leases OUTSIDE all locks so no concurrent copy can access unmapping
-    /// virtual addresses.
+    /// Consumes a [`PreparedUnmap`] minted by [`Self::prepare_unmap`], guaranteeing at compile
+    /// time that both GPU stream work (`StreamFence`) and in-process `LocalCopy` leases have
+    /// already drained before `cuMemUnmap`.
     ///
-    /// The handles are released on the release thread. The returned [`Completion`] ends once the
-    /// driver has them back: a caller that goes on to state the give-back to the Storage Server
-    /// passes it to [`await_returned`] first.
+    /// The handles are released on the release thread. The returned [`PendingRelease`] resolves
+    /// once the driver has them back: a caller that goes on to state the give-back to the Storage
+    /// Server passes it to [`await_returned`] first.
     pub(crate) fn release_segments(
         &self,
         reclaim: &Reclaim,
-        indices: &[usize],
-    ) -> Result<Completion> {
-        self.prepare_unmap_segments(indices, true)?;
-        let (mut released, payloads) = match &self.kind {
-            Kind::Segmented { mapping, .. } => {
-                lock(mapping).take_release_segments_with_payloads(reclaim, indices)?
-            }
-            _ => return Err(Error::Invariant("the storage is not segmented".into())),
-        };
+        permit: PreparedUnmap<'_>,
+    ) -> Result<PendingRelease<()>> {
+        permit.verify_owner(self)?;
+        if permit.indices.is_empty() {
+            return Ok(PendingRelease::ready(()));
+        }
+        let (mut released, payloads) =
+            match &self.kind {
+                Kind::Segmented { mapping, .. } => lock(mapping)
+                    .take_release_segments_with_payloads(reclaim, permit.fence, &permit.indices)?,
+                _ => return Err(Error::Invariant("the storage is not segmented".into())),
+            };
         for mut payload in payloads {
             payload.retire(&mut released);
         }
         Ok(released.release()?)
     }
 
-    /// Executes a verified [`hlse_core::dual_pool::DualPoolOutput`] VMM remap (`MapFree`,
-    /// `MoveRange`, or `ParkRange`) directly outside `Mutex<KvStorage>`.
-    pub(crate) fn apply_dual_pool_output(
+    /// Executes a verified [`hlse_core::dual_pool::DualPoolOutput::MapFree`] VMM mapping outside
+    /// `Mutex<KvStorage>`. Only parked (already-fenced) handles are mapped here; retiring outputs
+    /// (`MoveRange` / `ParkRange`) are refused and must pass through
+    /// [`Self::apply_dual_retire_output`] with a [`StreamFence`].
+    pub(crate) fn apply_dual_map_free(
         self: &Arc<Self>,
         background: &Background,
         output: &hlse_core::dual_pool::DualPoolOutput,
@@ -1262,48 +1344,69 @@ impl Storage {
                 parked_indices,
                 ..
             } => self.map_parked_indices(background, *dst_start, parked_indices),
+            other => Err(Error::Invariant(format!(
+                "DualPoolOutput {other:?} is not a MapFree VMM operation"
+            ))),
+        }
+    }
+
+    /// Executes a verified retiring [`hlse_core::dual_pool::DualPoolOutput`] (`MoveRange` or
+    /// `ParkRange`) outside `Mutex<KvStorage>`, draining all in-process `LocalCopy` leases and
+    /// verifying `fence` before issuing `cuMemUnmap`.
+    pub(crate) fn apply_dual_retire_output(
+        self: &Arc<Self>,
+        background: &Background,
+        output: &hlse_core::dual_pool::DualPoolOutput,
+        fence: &StreamFence,
+    ) -> Result<()> {
+        use hlse_core::dual_pool::DualPoolOutput;
+        match output {
             DualPoolOutput::MoveRange {
                 src_start,
                 dst_start,
                 count,
                 ..
-            } => self.move_segments_range(background, *src_start, *dst_start, *count),
+            } => {
+                let permit = self.prepare_unmap_range(*src_start, *count, false, fence)?;
+                self.move_segments_range(background, permit, *dst_start)
+            }
             DualPoolOutput::ParkRange {
                 src_start,
                 count,
                 push_front,
                 ..
-            } => self.park_range(background, *src_start, *count, *push_front, true),
+            } => {
+                let permit = self.prepare_unmap_range(*src_start, *count, false, fence)?;
+                self.park_range(background, permit, *push_front, true)
+            }
             other => Err(Error::Invariant(format!(
-                "DualPoolOutput {other:?} is not a VMM remap operation"
+                "DualPoolOutput {other:?} is not a retiring VMM remap operation"
             ))),
         }
     }
 
-    /// Migrates `count` contiguous mapped segments `[src_start, src_start + count)` directly into
-    /// unmapped segments `[dst_start, dst_start + count)` in LIFO tail order in one batched VMM
-    /// call.
+    /// Migrates the contiguous mapped segments authorized by `permit` directly into unmapped
+    /// segments `[dst_start, dst_start + count)` in LIFO tail order in one batched VMM call.
     ///
-    /// Detaches and drains all in-flight `LocalCopy` leases referencing `[src_start, src_start +
-    /// count)` BEFORE `cuMemUnmap`, then re-registers moved handles (or surviving intact handles
-    /// on failure) at their exact slot virtual addresses outside the mapping mutex.
+    /// Consumes a contiguous [`PreparedUnmap`] minted by [`Self::prepare_unmap_range`], then
+    /// retires any orphaned handles and detached payloads together onto `cuda-reclaim` before
+    /// re-registering moved handles (or surviving intact handles on failure) at their exact slot
+    /// virtual addresses outside the mapping mutex.
     pub(crate) fn move_segments_range(
         self: &Arc<Self>,
         background: &Background,
-        src_start: usize,
+        permit: PreparedUnmap<'_>,
         dst_start: usize,
-        count: usize,
     ) -> Result<()> {
+        let (src_start, count, fence) = permit.into_range(self)?;
         if count == 0 {
             return Ok(());
         }
-        let src_indices: Vec<usize> = (src_start..src_start.saturating_add(count)).collect();
-        self.prepare_unmap_segments(&src_indices, false)?;
-        let (commit, pending) = match &self.kind {
+        let (mut commit, pending) = match &self.kind {
             Kind::Segmented { mapping, .. } => {
                 let mut guard = lock(mapping);
-                let commit =
-                    guard.move_segments_range_commit(background, src_start, dst_start, count);
+                let commit = guard
+                    .move_segments_range_commit(background, fence, src_start, dst_start, count);
                 let reregister_indices: Vec<usize> = if commit.result.is_ok() {
                     (dst_start..dst_start.saturating_add(count)).collect()
                 } else {
@@ -1318,39 +1421,42 @@ impl Storage {
                 ));
             }
         };
-        // Release orphaned `DualMapping` handles FIRST so slab-backed segments stay refcount >= 1
-        // in `SlabPool`, then drop detached caller payloads (`SlabLease`, `PrivateReservation`,
-        // `SegmentBufferBinding`) outside the mapping mutex, and re-register moved or intact slots.
-        let _ = commit.orphaned.release();
-        drop(commit.detached_payloads);
+        // Retire every detached payload (`SlabLease` + `PrivateReservation`) into
+        // `commit.orphaned` BEFORE queuing release so private reservations lower strictly after
+        // `cuMemRelease` returns physical HBM on `cuda-reclaim`.
+        for mut payload in commit.detached_payloads {
+            payload.retire(&mut commit.orphaned);
+        }
+        if let Ok(released) = commit.orphaned.release() {
+            released.into_detached();
+        }
         self.reregister_moved_slots(pending);
         Ok(commit.result?)
     }
 
-    /// Unmaps `count` contiguous mapped segments `[start, start + count)` in one batched VMM call
-    /// and parks their physical handles (with their [`SegmentPayload`]s) in the [`DualMapping`]
+    /// Unmaps the contiguous mapped segments authorized by `permit` in one batched VMM call and
+    /// parks their physical handles (with their [`SegmentPayload`]s) in the [`DualMapping`]
     /// shared free pool.
     ///
-    /// Detaches and drains all in-flight `LocalCopy` leases referencing `[start, start + count)`
-    /// BEFORE `cuMemUnmap`, preserving each handle's `(key, gpu)` metadata on the parked entry so
+    /// Consumes a contiguous [`PreparedUnmap`] minted by [`Self::prepare_unmap_range`],
+    /// preserving each handle's `(key, gpu)` metadata on the parked entry so
     /// [`Self::map_parked_indices`] can re-register it at its next mapped VA slot.
     pub(crate) fn park_range(
         self: &Arc<Self>,
         background: &Background,
-        start: usize,
-        count: usize,
+        permit: PreparedUnmap<'_>,
         front: bool,
         reverse: bool,
     ) -> Result<()> {
+        let (start, count, fence) = permit.into_range(self)?;
         if count == 0 {
             return Ok(());
         }
-        let indices: Vec<usize> = (start..start.saturating_add(count)).collect();
-        self.prepare_unmap_segments(&indices, false)?;
-        let (commit, pending) = match &self.kind {
+        let (mut commit, pending) = match &self.kind {
             Kind::Segmented { mapping, .. } => {
                 let mut guard = lock(mapping);
-                let commit = guard.park_range_commit(background, start, count, front, reverse);
+                let commit =
+                    guard.park_range_commit(background, fence, start, count, front, reverse);
                 let pending = if commit.result.is_ok() {
                     Vec::new()
                 } else {
@@ -1364,11 +1470,15 @@ impl Storage {
                 ));
             }
         };
-        // Release orphaned `DualMapping` handles FIRST so slab-backed segments stay refcount >= 1
-        // in `SlabPool`, then drop detached caller payloads outside the mapping mutex, and restore
-        // `DeviceBufferRegistry` registrations on any slots that stayed fully mapped.
-        let _ = commit.orphaned.release();
-        drop(commit.detached_payloads);
+        // Retire every detached payload (`SlabLease` + `PrivateReservation`) into
+        // `commit.orphaned` BEFORE queuing release so private reservations lower strictly after
+        // `cuMemRelease` returns physical HBM on `cuda-reclaim`.
+        for mut payload in commit.detached_payloads {
+            payload.retire(&mut commit.orphaned);
+        }
+        if let Ok(released) = commit.orphaned.release() {
+            released.into_detached();
+        }
         self.reregister_moved_slots(pending);
         Ok(commit.result?)
     }
@@ -1414,10 +1524,14 @@ impl Storage {
     }
 
     /// Releases up to `count` parked physical handles from the [`DualMapping`] shared free pool
-    /// (`front = false` pops from the back first) outside the mapping mutex and returns how many
-    /// handles were released, with the [`Completion`] of their return to the driver.
-    pub(crate) fn release_parked(&self, count: usize, front: bool) -> Result<(usize, Completion)> {
-        let (released, batch, payloads) = match &self.kind {
+    /// (`front = false` pops from the back first) outside the mapping mutex and returns a linear
+    /// [`PendingRelease`] yielding how many handles were released once `cuMemRelease` finishes.
+    pub(crate) fn release_parked(
+        &self,
+        count: usize,
+        front: bool,
+    ) -> Result<PendingRelease<usize>> {
+        let (released, mut batch, payloads) = match &self.kind {
             Kind::Segmented { mapping, .. } => {
                 lock(mapping).take_release_parked_with_payloads(count, front)
             }
@@ -1427,16 +1541,20 @@ impl Storage {
                 ));
             }
         };
-        let res = batch.release();
-        drop(payloads);
-        Ok((released, res?))
+        for mut payload in payloads {
+            payload.retire(&mut batch);
+        }
+        Ok(batch.release_with(released)?)
     }
 
     /// Releases parked physical handles at the given indices in the [`DualMapping`] shared free
-    /// pool outside the mapping mutex and returns how many handles were released, with the
-    /// [`Completion`] of their return to the driver.
-    pub(crate) fn release_parked_indices(&self, indices: &[usize]) -> Result<(usize, Completion)> {
-        let (released, batch, payloads) = match &self.kind {
+    /// pool outside the mapping mutex and returns a linear [`PendingRelease`] yielding how many
+    /// handles were released once `cuMemRelease` finishes.
+    pub(crate) fn release_parked_indices(
+        &self,
+        indices: &[usize],
+    ) -> Result<PendingRelease<usize>> {
+        let (released, mut batch, payloads) = match &self.kind {
             Kind::Segmented { mapping, .. } => {
                 lock(mapping).take_release_parked_indices_with_payloads(indices)
             }
@@ -1446,9 +1564,10 @@ impl Storage {
                 ));
             }
         };
-        let res = batch.release();
-        drop(payloads);
-        Ok((released, res?))
+        for mut payload in payloads {
+            payload.retire(&mut batch);
+        }
+        Ok(batch.release_with(released)?)
     }
 
     /// Base-private `Lease<ReadWrite>` corresponding to kernel-range span
@@ -1461,11 +1580,29 @@ impl Storage {
         kernel_offset: u64,
         bytes: u64,
     ) -> Result<Lease<ReadWrite>> {
+        // SAFETY: `Arc<Self>` keeps `DualMapping` and both of its VA reservations alive until
+        // every write lease drops.
+        unsafe { self.write_lease_at_owned(Arc::clone(self), kernel_offset, bytes) }
+    }
+
+    /// Base-private `Lease<ReadWrite>` backed by a caller-supplied owner (such as an `Extent`
+    /// launch lease holding `Arc<Storage>`), so `Extent::wait_ro_returned` automatically tracks
+    /// every write alias lease targeting `ImmutableArena`.
+    ///
+    /// # Safety
+    ///
+    /// `owner` must keep this [`Storage`] alive for at least as long as any clone of `owner`
+    /// exists.
+    pub(crate) unsafe fn write_lease_at_owned<T: Any + Send + Sync>(
+        &self,
+        owner: Arc<T>,
+        kernel_offset: u64,
+        bytes: u64,
+    ) -> Result<Lease<ReadWrite>> {
         match &self.kind {
             Kind::Segmented { view, .. } => {
-                // SAFETY: `Arc<Self>` keeps `DualMapping` and both of its VA reservations alive
-                // until every write lease drops.
-                Ok(unsafe { view.write_lease_at_with(Arc::clone(self), kernel_offset, bytes) }?)
+                // SAFETY: caller guarantees `owner` keeps `self` (and its `DualMapping`) alive.
+                Ok(unsafe { view.write_lease_at_with(owner, kernel_offset, bytes) }?)
             }
             _ => Err(Error::State(
                 "the storage has no base-private dual write alias",

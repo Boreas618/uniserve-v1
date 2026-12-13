@@ -940,7 +940,11 @@ impl Arena {
         background: &platform::Background,
     ) -> Result<(u32, u32)> {
         let (storage, op) = self.prepare_complete_dual_retire()?;
-        if let Err(error) = storage.apply_dual_pool_output(background, &op) {
+        let device = storage.device().ok_or(Error::State(
+            "dual-arena retire storage holds no CUDA device",
+        ))?;
+        let fence = platform::StreamFence::fence_device(background, device)?;
+        if let Err(error) = storage.apply_dual_retire_output(background, &op, &fence) {
             if !error.is_partial_unmap() {
                 self.cancel_dual_retire();
             }

@@ -12,7 +12,7 @@ use super::handle::{
 };
 use super::physical::PhysicalAllocation;
 use super::range::{VirtualRange, create_local_allocation, grant_devices};
-use super::release::{ReleasedItem, ReleasedSegments, defer_backing};
+use super::release::{PendingRelease, ReleasedItem, ReleasedSegments, StreamFence, defer_backing};
 use crate::driver::{Driver, driver};
 use crate::regions::{Region, RegionAccess, region_access};
 use crate::{
@@ -1024,6 +1024,7 @@ impl<P> DualSlotTable<P> {
             ReleasedSegments {
                 unmap_result,
                 items,
+                deferred_payloads: Vec::new(),
             },
             payloads,
         )
@@ -1069,6 +1070,7 @@ impl<P> DualSlotTable<P> {
                 orphaned: ReleasedSegments {
                     unmap_result: Ok(()),
                     items,
+                    deferred_payloads: Vec::new(),
                 },
                 detached_payloads,
                 detached_indices,
@@ -1490,6 +1492,7 @@ impl<P> DualSlotTable<P> {
             ReleasedSegments {
                 unmap_result: Ok(()),
                 items,
+                deferred_payloads: Vec::new(),
             },
             payloads,
         )
@@ -1531,6 +1534,7 @@ impl<P> DualSlotTable<P> {
             ReleasedSegments {
                 unmap_result: Ok(()),
                 items,
+                deferred_payloads: Vec::new(),
             },
             payloads,
         )
@@ -2199,20 +2203,41 @@ impl<P: Send + 'static> DualMapping<P> {
         Ok(())
     }
 
+    fn check_fence(&self, fence: &StreamFence) -> Result<()> {
+        check_fence_device(self.table.device, fence)
+    }
+
     /// Unmaps segment `index` from `kernel_range` (and `rw_range` if [`SegmentKind::DualReadOnly`])
-    /// and synchronously releases its physical handle if unshared.
-    pub fn release_segment(&mut self, reclaim: &Reclaim, index: usize) -> Result<()> {
-        self.release_segments(reclaim, &[index])
+    /// and queues its physical handle for asynchronous release on `cuda-reclaim`, returning a
+    /// linear [`PendingRelease`] that resolves once `cuMemRelease` completes.
+    ///
+    /// Requires a [`StreamFence`] for [`Self::device`] proving all GPU stream accesses to the
+    /// retiring segment have completed (or never started).
+    pub fn release_segment(
+        &mut self,
+        reclaim: &Reclaim,
+        fence: &StreamFence,
+        index: usize,
+    ) -> Result<PendingRelease<()>> {
+        self.release_segments(reclaim, fence, &[index])
     }
 
     /// Unmaps every mapped segment in `indices` in one context entry using per-segment
-    /// `cuMemUnmap` calls per alias and releases their physical handles synchronously. Unmapped or
-    /// [`SegmentKind::Guard`] segments in `indices` are no-ops once bounds are checked.
-    pub fn release_segments(&mut self, reclaim: &Reclaim, indices: &[usize]) -> Result<()> {
-        let (released, payloads) = self.take_release_segments_with_payloads(reclaim, indices)?;
-        let res = released.release();
-        drop(payloads);
-        res.map(drop)
+    /// `cuMemUnmap` calls per alias and queues their physical handles for asynchronous release on
+    /// `cuda-reclaim`, returning a linear [`PendingRelease`]. Unmapped or [`SegmentKind::Guard`]
+    /// segments in `indices` are no-ops once bounds and `fence` are checked.
+    pub fn release_segments(
+        &mut self,
+        reclaim: &Reclaim,
+        fence: &StreamFence,
+        indices: &[usize],
+    ) -> Result<PendingRelease<()>> {
+        let (mut released, payloads) =
+            self.take_release_segments_with_payloads(reclaim, fence, indices)?;
+        if !payloads.is_empty() {
+            released.defer_payload(payloads);
+        }
+        released.release()
     }
 
     /// Unmaps every mapped segment in `indices` in one context entry using per-segment
@@ -2221,9 +2246,11 @@ impl<P: Send + 'static> DualMapping<P> {
     pub fn take_release_segments(
         &mut self,
         reclaim: &Reclaim,
+        fence: &StreamFence,
         indices: &[usize],
     ) -> Result<ReleasedSegments> {
-        let (released, _payloads) = self.take_release_segments_with_payloads(reclaim, indices)?;
+        let (released, _payloads) =
+            self.take_release_segments_with_payloads(reclaim, fence, indices)?;
         Ok(released)
     }
 
@@ -2232,8 +2259,10 @@ impl<P: Send + 'static> DualMapping<P> {
     pub fn take_release_segments_with_payloads(
         &mut self,
         reclaim: &Reclaim,
+        fence: &StreamFence,
         indices: &[usize],
     ) -> Result<(ReleasedSegments, Vec<P>)> {
+        self.check_fence(fence)?;
         let plan = self.table.prepare_unmap_release(indices)?;
         let outcome = plan.execute(reclaim);
         Ok(self.table.commit_unmap_release(outcome))
@@ -2244,19 +2273,26 @@ impl<P: Send + 'static> DualMapping<P> {
     /// entry and per-segment `cuMemUnmap` and `cuMemSetAccess` calls per alias (zero physical HBM
     /// allocation/deallocation churn).
     ///
-    /// On a destination mapping or access-grant failure, restores all physical handles (and their
-    /// caller payloads) back to `[src_start, src_start + count)` so handles are never silently
-    /// dropped.
+    /// Requires a [`StreamFence`] for [`Self::device`] proving all GPU stream accesses to the
+    /// source range have completed. On a destination mapping or access-grant failure, restores all
+    /// physical handles (and their caller payloads) back to `[src_start, src_start + count)` so
+    /// handles are never silently dropped.
     pub fn move_segments_range(
         &mut self,
         background: &Background,
+        fence: &StreamFence,
         src_start: usize,
         dst_start: usize,
         count: usize,
     ) -> Result<()> {
-        let commit = self.move_segments_range_commit(background, src_start, dst_start, count);
-        let _ = commit.orphaned.release();
-        drop(commit.detached_payloads);
+        let mut commit =
+            self.move_segments_range_commit(background, fence, src_start, dst_start, count);
+        if !commit.detached_payloads.is_empty() {
+            commit.orphaned.defer_payload(commit.detached_payloads);
+        }
+        if let Ok(pending) = commit.orphaned.release() {
+            pending.into_detached();
+        }
         commit.result
     }
 
@@ -2266,11 +2302,15 @@ impl<P: Send + 'static> DualMapping<P> {
     pub fn move_segments_range_commit(
         &mut self,
         background: &Background,
+        fence: &StreamFence,
         src_start: usize,
         dst_start: usize,
         count: usize,
     ) -> DualParkCommit<P> {
-        let plan = match self.table.prepare_move_range(src_start, dst_start, count) {
+        let plan = match self
+            .check_fence(fence)
+            .and_then(|()| self.table.prepare_move_range(src_start, dst_start, count))
+        {
             Ok(plan) => plan,
             Err(error) => {
                 let intact_indices: Vec<usize> = (src_start..src_start.saturating_add(count))
@@ -2293,9 +2333,16 @@ impl<P: Send + 'static> DualMapping<P> {
     /// Migrates the physical backing of mapped segment `from` directly into unmapped segment `to`
     /// of identical byte length without freeing or reallocating physical GPU memory.
     ///
-    /// The caller has drained all device accesses to `from` before calling.
-    pub fn move_segment(&mut self, background: &Background, from: usize, to: usize) -> Result<()> {
-        self.move_segments_range(background, from, to, 1)
+    /// Requires a [`StreamFence`] for [`Self::device`] proving all device accesses to `from` have
+    /// completed before unmapping.
+    pub fn move_segment(
+        &mut self,
+        background: &Background,
+        fence: &StreamFence,
+        from: usize,
+        to: usize,
+    ) -> Result<()> {
+        self.move_segments_range(background, fence, from, to, 1)
     }
 
     /// Unmaps `count` contiguous mapped segments `[start, start + count)` in one context entry
@@ -2307,14 +2354,19 @@ impl<P: Send + 'static> DualMapping<P> {
     pub fn park_range(
         &mut self,
         background: &Background,
+        fence: &StreamFence,
         start: usize,
         count: usize,
         front: bool,
         reverse: bool,
     ) -> Result<()> {
-        let commit = self.park_range_commit(background, start, count, front, reverse);
-        let _ = commit.orphaned.release();
-        drop(commit.detached_payloads);
+        let mut commit = self.park_range_commit(background, fence, start, count, front, reverse);
+        if !commit.detached_payloads.is_empty() {
+            commit.orphaned.defer_payload(commit.detached_payloads);
+        }
+        if let Ok(pending) = commit.orphaned.release() {
+            pending.into_detached();
+        }
         commit.result
     }
 
@@ -2324,12 +2376,16 @@ impl<P: Send + 'static> DualMapping<P> {
     pub fn park_range_commit(
         &mut self,
         background: &Background,
+        fence: &StreamFence,
         start: usize,
         count: usize,
         front: bool,
         reverse: bool,
     ) -> DualParkCommit<P> {
-        let plan = match self.table.prepare_unmap_park(start, count) {
+        let plan = match self
+            .check_fence(fence)
+            .and_then(|()| self.table.prepare_unmap_park(start, count))
+        {
             Ok(plan) => plan,
             Err(error) => {
                 let intact_indices: Vec<usize> = (start..start.saturating_add(count))
@@ -2355,6 +2411,7 @@ impl<P: Send + 'static> DualMapping<P> {
     /// with per-segment `cuMemSetAccess` calls per alias, preserving the relative order of all
     /// remaining parked handles.
     ///
+    /// Every handle in `self.parked` was already fenced before entering via [`Self::park_range`].
     /// On any mapping or access-grant failure, every selected handle and its caller payload are
     /// restored to their exact pre-call position in `self.parked`.
     pub fn map_parked_indices(
@@ -2369,12 +2426,14 @@ impl<P: Send + 'static> DualMapping<P> {
     }
 
     /// Releases up to `count` parked physical handles from the shared free pool (`front = false`
-    /// pops from the back first) and returns how many handles were released.
-    pub fn release_parked(&mut self, count: usize, front: bool) -> Result<usize> {
-        let (n, batch, payloads) = self.take_release_parked_with_payloads(count, front);
-        let res = batch.release();
-        drop(payloads);
-        res.map(|_| n)
+    /// pops from the back first) and returns a [`PendingRelease`] yielding how many handles were
+    /// released once `cuMemRelease` finishes on `cuda-reclaim`.
+    pub fn release_parked(&mut self, count: usize, front: bool) -> Result<PendingRelease<usize>> {
+        let (n, mut batch, payloads) = self.take_release_parked_with_payloads(count, front);
+        if !payloads.is_empty() {
+            batch.defer_payload(payloads);
+        }
+        batch.release_with(n)
     }
 
     /// Detaches up to `count` parked physical handles from the shared free pool (`front = false`
@@ -2396,13 +2455,15 @@ impl<P: Send + 'static> DualMapping<P> {
     }
 
     /// Releases parked physical handles at the given indices in `self.parked` (deduplicated and
-    /// removed in descending index order so indices stay stable) and returns how many handles were
-    /// released.
-    pub fn release_parked_indices(&mut self, indices: &[usize]) -> Result<usize> {
-        let (released, batch, payloads) = self.take_release_parked_indices_with_payloads(indices);
-        let res = batch.release();
-        drop(payloads);
-        res.map(|_| released)
+    /// removed in descending index order so indices stay stable) and returns a [`PendingRelease`]
+    /// yielding how many handles were released once `cuMemRelease` finishes on `cuda-reclaim`.
+    pub fn release_parked_indices(&mut self, indices: &[usize]) -> Result<PendingRelease<usize>> {
+        let (released, mut batch, payloads) =
+            self.take_release_parked_indices_with_payloads(indices);
+        if !payloads.is_empty() {
+            batch.defer_payload(payloads);
+        }
+        batch.release_with(released)
     }
 
     /// Detaches parked physical handles at the given indices in `self.parked` (deduplicated and
@@ -2542,6 +2603,17 @@ impl<P: Send + 'static> DualMapping<P> {
                 .write_lease_at_with(owner, kernel_offset, bytes)
         }
     }
+}
+
+/// Verifies that `fence` authorizes VMM unmap/park/move operations on `expected` device.
+fn check_fence_device(expected: DeviceId, fence: &StreamFence) -> Result<()> {
+    if fence.device() != expected {
+        return Err(Error::invalid(format!(
+            "StreamFence for {} cannot authorize VMM unmap on {expected}",
+            fence.device(),
+        )));
+    }
+    Ok(())
 }
 
 /// Standalone transactional batch mapper over pre-validated `(DualSlotTarget, PendingMap<P>)`
@@ -3283,6 +3355,7 @@ impl<P> DualMovePlan<P> {
                     orphaned: ReleasedSegments {
                         unmap_result: Ok(()),
                         items: orphaned,
+                        deferred_payloads: Vec::new(),
                     },
                     detached_payloads,
                     surviving,
@@ -3365,6 +3438,7 @@ impl<P> DualMovePlan<P> {
                             ReleasedSegments {
                                 unmap_result: Ok(()),
                                 items,
+                                deferred_payloads: Vec::new(),
                             },
                             payloads,
                         )
@@ -4205,6 +4279,7 @@ mod tests {
                         backing: s0.backing,
                         reservation: s0.reservation,
                     }],
+                    deferred_payloads: Vec::new(),
                 },
                 detached_payloads: s0.payload.into_iter().collect(),
                 surviving: vec![(s1, true, true), (s2, true, false)],
@@ -4251,6 +4326,7 @@ mod tests {
                 orphaned: ReleasedSegments {
                     unmap_result: Ok(()),
                     items,
+                    deferred_payloads: Vec::new(),
                 },
                 detached_payloads: payloads,
                 error: Error::invalid("dst map and rollback remap both failed"),
@@ -4703,5 +4779,14 @@ mod tests {
             );
             reclaim::quarantine(ext_k);
         })
+    }
+
+    #[test]
+    fn check_fence_device_accepts_matching_device_and_rejects_mismatch() {
+        let dev0 = StreamFence::unexposed(DeviceId(0));
+        assert!(check_fence_device(DeviceId(0), &dev0).is_ok());
+        let err = check_fence_device(DeviceId(1), &dev0)
+            .expect_err("wrong-device StreamFence must be refused");
+        assert!(matches!(err, Error::InvalidArgument { .. }), "{err:?}");
     }
 }

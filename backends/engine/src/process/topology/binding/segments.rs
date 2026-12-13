@@ -1618,7 +1618,7 @@ impl WeightBinding {
                     },
                     |(storage, _, _, output)| {
                         platform::reclaim::relaxed(|| {
-                            storage.apply_dual_pool_output(background, output)
+                            storage.apply_dual_map_free(background, output)
                         })?;
                         Ok(())
                     },
@@ -1738,9 +1738,7 @@ impl WeightBinding {
                     guard.prepare_map_free(subregion, count)
                 },
                 |(storage, _, _, output)| {
-                    platform::reclaim::relaxed(|| {
-                        storage.apply_dual_pool_output(background, output)
-                    })?;
+                    platform::reclaim::relaxed(|| storage.apply_dual_map_free(background, output))?;
                     Ok(())
                 },
                 |guard, (_, target, requested, output)| {
@@ -2009,9 +2007,7 @@ impl WeightBinding {
                     guard.prepare_unpark(subregion, count)
                 },
                 |(storage, _, _, output)| {
-                    platform::reclaim::relaxed(|| {
-                        storage.apply_dual_pool_output(background, output)
-                    })?;
+                    platform::reclaim::relaxed(|| storage.apply_dual_map_free(background, output))?;
                     Ok(())
                 },
                 |guard, (_, target, indices, _)| {
@@ -2459,9 +2455,11 @@ impl WeightBinding {
                             for event in pending {
                                 event.wait()?;
                             }
-                            stream.synchronize()?;
-                            let (chunks, released_bytes) =
-                                platform::reclaim::relaxed(|| handle.release_all(background))?;
+                            let fence =
+                                platform::StreamFence::synchronize_stream(background, &stream)?;
+                            let (chunks, released_bytes) = platform::reclaim::relaxed(|| {
+                                handle.release_all(background, &fence)
+                            })?;
                             if chunks > 0 {
                                 let guard = lock(&cache);
                                 publish(gauge.as_deref(), &guard);
@@ -3328,7 +3326,15 @@ fn finish_dual_retire(
             }
         },
         |(storage, output)| {
-            platform::reclaim::relaxed(|| storage.apply_dual_pool_output(background, output))?;
+            let device = storage.device().ok_or(Error::State(
+                "dual-arena retire storage holds no CUDA device",
+            ))?;
+            // Fence every non-capturing stream of `device` in the active `StreamScope` off the
+            // serving worker thread before issuing `move_segments_range` / `park_range`.
+            let fence = platform::StreamFence::fence_device(background, device)?;
+            platform::reclaim::relaxed(|| {
+                storage.apply_dual_retire_output(background, output, &fence)
+            })?;
             Ok(())
         },
         |guard, _work| {

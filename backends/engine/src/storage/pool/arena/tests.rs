@@ -691,7 +691,8 @@ fn chunked_step_pages_bounds_and_extent_advance_monotonically() {
             platform::Admission::Immediate,
             move |background| {
                 started_bg.wait();
-                let res = release_handle.release_all(background);
+                let fence = platform::StreamFence::unexposed(platform::DeviceId(0));
+                let res = release_handle.release_all(background, &fence);
                 let _ = done_tx.send(res);
             },
         )
@@ -721,7 +722,8 @@ fn chunked_step_pages_bounds_and_extent_advance_monotonically() {
             "released chunk 0 must be rejected until demand-mapped again"
         );
         // Repeat release is an idempotent no-op.
-        assert_eq!(handle.release_all(background).unwrap(), (0, 0));
+        let fence = platform::StreamFence::unexposed(platform::DeviceId(0));
+        assert_eq!(handle.release_all(background, &fence).unwrap(), (0, 0));
 
         // Re-mapping off the hot path after rollback restores access monotonically.
         assert_eq!(handle.map_to(background, 2, None).unwrap(), 2);
@@ -1094,7 +1096,8 @@ fn step_release_all_drops_gate_while_waiting_for_in_flight_leases() {
             platform::Admission::Immediate,
             move |background| {
                 started_bg.wait();
-                handle_bg.release_all(background)
+                let fence = platform::StreamFence::unexposed(platform::DeviceId(0));
+                handle_bg.release_all(background, &fence)
             },
         )
         .expect("the operating system starts a thread");
@@ -1797,4 +1800,34 @@ fn extent_cancellation_uses_explicit_signal_and_ignores_unrelated_tls_context() 
         .expect("lease drop must wake waiter")
         .expect("unrelated TLS cancel must not fail an uncancellable extent");
     t2.join().unwrap();
+}
+
+/// Verifies that [`Extent::write_lease_at`] enforces the live `ImmutableArena` `ro_bytes` bound
+/// and refuses writes once the retiring tail has been shrunk (closing the `Arena::write_lease_at`
+/// Extent bypass).
+#[test]
+fn extent_write_lease_at_enforces_live_ro_extent_bound() {
+    let extent = Extent::new(128, None, None);
+    // Without backing device storage, `write_lease_at` refuses cleanly before minting a lease.
+    let no_storage = extent
+        .write_lease_at(0, 64)
+        .expect_err("meta extent without storage must refuse write_lease_at");
+    assert!(
+        matches!(no_storage, crate::error::Error::State(_)),
+        "{no_storage:?}"
+    );
+
+    // Shrinking `ro_bytes` rejects ranges past the new bound and still tracks live RO leases
+    // acquired prior to the shrink until dropped.
+    let prior_lease = extent.lease().expect("pre-shrink lease");
+    extent.set_ro(64);
+    assert!(
+        !extent.is_ro_returned(64),
+        "prior lease reaching 128 must keep ro_live past 64 non-empty"
+    );
+    drop(prior_lease);
+    assert!(
+        extent.is_ro_returned(64),
+        "dropping prior lease must mark ImmutableArena drained past 64"
+    );
 }

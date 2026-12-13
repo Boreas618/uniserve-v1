@@ -1069,6 +1069,25 @@ pub(crate) mod output {
             read.tokens[logit] < vocabulary && drawable
         };
         if chosen.iter().any(|&(_, logit)| !sampled(logit)) {
+            let faulted_logits: Vec<(usize, usize, u32, Option<i32>)> = chosen
+                .iter()
+                .filter(|&&(_, logit)| !sampled(logit))
+                .map(|&(row, logit)| {
+                    (
+                        row,
+                        logit,
+                        read.tokens[logit],
+                        read.valid.and_then(|v| v.get(logit).copied()),
+                    )
+                })
+                .collect();
+            tracing::error!(
+                slot = call.slot,
+                stride,
+                vocabulary,
+                ?faulted_logits,
+                "commit observed NumericalFault on sampled logits"
+            );
             return failed(ErrorCode::NumericalFault);
         }
 

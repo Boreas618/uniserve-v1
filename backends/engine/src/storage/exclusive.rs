@@ -17,7 +17,7 @@
 
 use std::sync::Arc;
 
-use platform::{Background, DeviceId, SegmentKind};
+use platform::{Background, DeviceId, SegmentKind, StreamFence};
 use serde::{Deserialize, Serialize};
 use storage::Key;
 
@@ -203,13 +203,16 @@ pub trait ExclusiveStorage {
 
     /// Gives back the storage of the parts `segments` of the storage taken for `config`: they
     /// are unmapped here at once, and their storage is freed once no other process maps it.
-    /// The caller has retired every device access to them.
+    ///
+    /// Requires a [`StreamFence`] proving all GPU stream accesses to `segments` have completed
+    /// (or never started).
     fn release_segments(
         &self,
         background: &Background,
         config: &SegmentedConfig<'_>,
         storage: &Storage,
         segments: &[usize],
+        fence: &StreamFence,
     ) -> Result<()>;
 
     /// Unmaps and releases the mapped parts `segments`, and drops the retained Storage Server keys
@@ -226,8 +229,9 @@ pub trait ExclusiveStorage {
         storage: &Storage,
         segments: &[usize],
         _key_parts: &[usize],
+        fence: &StreamFence,
     ) -> Result<()> {
-        self.release_segments(background, config, storage, segments)
+        self.release_segments(background, config, storage, segments, fence)
     }
 
     /// Gives back the storage of the parts `segments` across all `(config, storage)` planes
@@ -238,9 +242,10 @@ pub trait ExclusiveStorage {
         background: &Background,
         releases: &[(&SegmentedConfig<'_>, &Storage)],
         segments: &[usize],
+        fence: &StreamFence,
     ) -> Result<()> {
         for &(config, storage) in releases {
-            self.release_segments(background, config, storage, segments)?;
+            self.release_segments(background, config, storage, segments, fence)?;
         }
         Ok(())
     }
@@ -381,10 +386,15 @@ impl ExclusiveStorage for LocalStorage {
         _config: &SegmentedConfig<'_>,
         storage: &Storage,
         segments: &[usize],
+        fence: &StreamFence,
     ) -> Result<()> {
         // No Storage Server hears of a process-local give-back, so nothing waits for the
         // handles' return to the driver.
-        storage.release_segments(background, segments).map(drop)
+        let permit = storage.prepare_unmap(segments.to_vec(), true, fence)?;
+        storage
+            .release_segments(background, permit)?
+            .into_detached();
+        Ok(())
     }
 
     fn restore_segments(
