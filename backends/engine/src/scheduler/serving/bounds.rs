@@ -85,6 +85,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Instant;
 
 use crossbeam_channel::Sender;
+use hlse_core::Machine as _;
 use proto::request::RequestId;
 use storage::Key;
 use storage::runtime::{self, OwnerId};
@@ -878,9 +879,9 @@ impl Scheduler {
     }
 
     /// Whether `id` is currently marked to yield — either by shortage/import relief
-    /// (`exec.yielding`) or by an active yielding [`Bound`].
+    /// (`Control::is_yielding`) or by an active yielding [`Bound`].
     pub(super) fn is_yielding(&self, id: RequestId) -> bool {
-        self.exec.yielding.contains(&id)
+        self.control.is_yielding(id)
             || self
                 .arenas
                 .bounds
@@ -890,7 +891,7 @@ impl Scheduler {
 
     /// Whether any request is currently marked to yield (shortage/import or active bound).
     pub(super) fn has_yielding(&self) -> bool {
-        !self.exec.yielding.is_empty()
+        self.control.has_yielding()
             || self
                 .arenas
                 .bounds
@@ -901,7 +902,7 @@ impl Scheduler {
     /// All requests currently marked to yield (shortage/import and active bounds), sorted and
     /// deduplicated for deterministic preemption order.
     pub(super) fn all_yielding(&self) -> Vec<RequestId> {
-        let mut yielding: Vec<RequestId> = self.exec.yielding.iter().copied().collect();
+        let mut yielding: Vec<RequestId> = self.control.yielding_requests().to_vec();
         for bound in &self.arenas.bounds {
             yielding.extend(bound.yielding.iter().copied());
         }
@@ -910,9 +911,10 @@ impl Scheduler {
         yielding
     }
 
-    /// Clears `id`'s yielding mark from both `exec.yielding` and every active [`Bound`].
+    /// Clears `id`'s yielding mark from both `Control` and every active [`Bound`].
     pub(super) fn remove_yielding(&mut self, id: RequestId) {
-        self.exec.yielding.remove(&id);
+        self.control
+            .take(hlse_core::serving::ControlInput::ClearYielding { request: id });
         for bound in &mut self.arenas.bounds {
             bound.yielding.remove(&id);
         }
@@ -2125,7 +2127,7 @@ mod tests {
                  stamped={:?}, submitted_left={}, stopped={}, view={:?}, bounds_len={}",
                 stamped.lock().unwrap(),
                 submitted.lock().unwrap().len(),
-                sched.lifecycle.stopped,
+                sched.control.is_stopped(),
                 sched.serving.view(proto::request::RequestId(req_id)),
                 sched.arenas.bounds.len(),
             );
@@ -3125,7 +3127,7 @@ mod tests {
         });
         assert!(sched.is_yielding(req_id));
         assert!(sched.has_yielding());
-        assert!(!sched.exec.yielding.contains(&req_id));
+        assert!(!sched.control.is_yielding(req_id));
 
         // Expiring the bound drops its yielding marks automatically.
         clock.advance(Duration::from_secs(10));
