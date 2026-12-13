@@ -883,3 +883,294 @@ async fn route_wakes_at_starvation_timeout_without_stats_or_completion_events() 
     leader.shutdown().await.expect("shutdown leader");
     engine_thread.join().unwrap();
 }
+
+/// Regression for live `#675`: when a serving engine fails while `Replica::following == true`
+/// (e.g. a promoted previous-epoch engine stalls during rollback before `ClaimRollback` finishes,
+/// causing `watch_engine` to exit with "the engine ended under an epoch update, which owns it"),
+/// `Replica::leave_update(true)` must synchronously evict the dead client from `hold` (so no
+/// caller ever observes a dead launch handle) and immediately resume the replica's single
+/// loss-recovery pipeline.
+#[tokio::test]
+async fn leave_update_evicts_and_recovers_engine_failed_under_epoch_update() {
+    use crate::engine::client::{EngineClient, EngineProcess};
+    use crate::engine::hold::GateTarget;
+    use proto::request::wire::{self, from_engine};
+
+    let stops = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let supervision = {
+        let stops = Arc::clone(&stops);
+        crate::test_support::Supervision::serve(move |engine| {
+            service::lock(&stops).push(engine);
+            Ok(())
+        })
+    };
+    let make_client = |engine_id: u64, host: &str| {
+        let (daemon, link) = std::os::unix::net::UnixStream::pair().unwrap();
+        let reader = service::Connection::new(daemon).unwrap();
+        let writer = reader.writer().unwrap();
+        let client = EngineClient::new(
+            reader,
+            writer,
+            45,
+            crate::test_support::engine_info(),
+            EngineState::Serving,
+            Box::new(|_| {}),
+            EngineProcess {
+                engine: engine_id,
+                processes: supervision.processes.clone(),
+                control: None,
+            },
+        )
+        .unwrap()
+        .on_host(host);
+        (client, service::Connection::new(link).unwrap())
+    };
+
+    let (leader_raw, mut leader_link) = make_client(131, "rank-0");
+    let (peer_raw, _peer_link) = make_client(132, "rank-1");
+    let world = Arc::new(leader_raw.with_peers(vec![peer_raw]));
+    let engine = leader_over("leave-update-dead-engine".into(), vec![Arc::clone(&world)]);
+    let replica = Arc::clone(&engine.replicas()[0]);
+    let mut hold_targets = replica.hold.targets();
+
+    // Place replica under an epoch update (e.g. rollback routed back to previous epoch 45).
+    replica.enter_update(Some(Arc::clone(&world)), false);
+
+    // Engine 131 stalls and fails while `following == true`; `watch_engine` sees `following` and
+    // exits without touching `hold`.
+    let mut state_watch = world.state_watches().remove(0).1;
+    leader_link
+        .deliver(&wire::FromEngine {
+            kind: Some(from_engine::Kind::State(wire::State {
+                state: wire::EngineState::Failed as i32,
+                info: None,
+                error: "prefill batch 7662 stalled 150000 ms".to_owned(),
+                stage: String::new(),
+                fault: None,
+            })),
+        })
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if matches!(*state_watch.borrow_and_update(), EngineState::Failed(_)) {
+                break;
+            }
+            state_watch.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("engine state watch must observe Failed");
+    // Give the original `watch_engine` task a turn to wake on `Failed`, observe `following == true`,
+    // and return.
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert!(
+        replica.client().is_some(),
+        "while following == true, watch_engine must yield ownership to the epoch update"
+    );
+
+    // Update finishes and releases the replica: dead engine 131 must be evicted synchronously from
+    // `hold` (no caller ever sees dead launch 131) and loss recovery must terminate [131, 132]
+    // and settle `hold` out of Holding.
+    replica.leave_update(true);
+    assert!(
+        replica.client().is_none(),
+        "leave_update(true) must evict a dead engine synchronously before returning"
+    );
+
+    let closed_reason = tokio::time::timeout(std::time::Duration::from_secs(10), async move {
+        loop {
+            if let GateTarget::Closed(reason) = hold_targets.borrow_and_update().clone() {
+                return reason;
+            }
+            hold_targets.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("leave_update recovery must settle the dead replica promptly");
+    assert!(
+        closed_reason.contains("prefill batch 7662 stalled 150000 ms"),
+        "{closed_reason}"
+    );
+    let mut stopped = service::lock(&stops).clone();
+    stopped.sort_unstable();
+    assert_eq!(
+        stopped,
+        vec![131, 132],
+        "both scheduler head and peer must be terminated during post-update recovery"
+    );
+}
+
+/// Multi-host peer failure while `Replica::following == true` (head stays `Serving`, peer enters
+/// `Failed`): `leave_update(true)` must inspect every rank's watch in `state_watches()`, evict
+/// the broken world synchronously, and terminate both ranks.
+#[tokio::test]
+async fn leave_update_evicts_and_recovers_multi_host_peer_failed_under_epoch_update() {
+    use crate::engine::client::{EngineClient, EngineProcess};
+    use crate::engine::hold::GateTarget;
+    use proto::request::wire::{self, from_engine};
+
+    let stops = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let supervision = {
+        let stops = Arc::clone(&stops);
+        crate::test_support::Supervision::serve(move |engine| {
+            service::lock(&stops).push(engine);
+            Ok(())
+        })
+    };
+    let make_client = |engine_id: u64, host: &str| {
+        let (daemon, link) = std::os::unix::net::UnixStream::pair().unwrap();
+        let reader = service::Connection::new(daemon).unwrap();
+        let writer = reader.writer().unwrap();
+        let client = EngineClient::new(
+            reader,
+            writer,
+            45,
+            crate::test_support::engine_info(),
+            EngineState::Serving,
+            Box::new(|_| {}),
+            EngineProcess {
+                engine: engine_id,
+                processes: supervision.processes.clone(),
+                control: None,
+            },
+        )
+        .unwrap()
+        .on_host(host);
+        (client, service::Connection::new(link).unwrap())
+    };
+
+    let (leader_raw, _leader_link) = make_client(141, "rank-0");
+    let (peer_raw, mut peer_link) = make_client(142, "rank-1");
+    let world = Arc::new(leader_raw.with_peers(vec![peer_raw]));
+    let engine = leader_over("leave-update-peer-dead".into(), vec![Arc::clone(&world)]);
+    let replica = Arc::clone(&engine.replicas()[0]);
+    let mut hold_targets = replica.hold.targets();
+
+    replica.enter_update(Some(Arc::clone(&world)), false);
+
+    let mut peer_watch = world.state_watches().remove(1).1;
+    peer_link
+        .deliver(&wire::FromEngine {
+            kind: Some(from_engine::Kind::State(wire::State {
+                state: wire::EngineState::Failed as i32,
+                info: None,
+                error: "peer rank-1 stalled during rollback".to_owned(),
+                stage: String::new(),
+                fault: None,
+            })),
+        })
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if matches!(*peer_watch.borrow_and_update(), EngineState::Failed(_)) {
+                break;
+            }
+            peer_watch.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("peer watch must observe Failed");
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    replica.leave_update(true);
+    assert!(
+        replica.client().is_none(),
+        "leave_update(true) must evict a world whose peer failed while following"
+    );
+
+    let closed_reason = tokio::time::timeout(std::time::Duration::from_secs(10), async move {
+        loop {
+            if let GateTarget::Closed(reason) = hold_targets.borrow_and_update().clone() {
+                return reason;
+            }
+            hold_targets.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("leave_update recovery must settle peer-failed replica promptly");
+    assert!(
+        closed_reason.contains("peer rank-1 stalled during rollback"),
+        "{closed_reason}"
+    );
+    let mut stopped = service::lock(&stops).clone();
+    stopped.sort_unstable();
+    assert_eq!(stopped, vec![141, 142]);
+}
+
+/// A healthy engine crossing `enter_update` -> `leave_update(true)` stays serving on `hold`, and
+/// its original `watch_engine` task remains active to recover any subsequent failure.
+#[tokio::test]
+async fn leave_update_preserves_healthy_engine_and_watcher() {
+    use crate::engine::client::{EngineClient, EngineProcess};
+    use crate::engine::hold::GateTarget;
+    use proto::request::wire::{self, from_engine};
+
+    let stops = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let supervision = {
+        let stops = Arc::clone(&stops);
+        crate::test_support::Supervision::serve(move |engine| {
+            service::lock(&stops).push(engine);
+            Ok(())
+        })
+    };
+    let (daemon, link) = std::os::unix::net::UnixStream::pair().unwrap();
+    let reader = service::Connection::new(daemon).unwrap();
+    let writer = reader.writer().unwrap();
+    let client = Arc::new(
+        EngineClient::new(
+            reader,
+            writer,
+            45,
+            crate::test_support::engine_info(),
+            EngineState::Serving,
+            Box::new(|_| {}),
+            EngineProcess {
+                engine: 151,
+                processes: supervision.processes.clone(),
+                control: None,
+            },
+        )
+        .unwrap()
+        .on_host("rank-0"),
+    );
+    let mut link = service::Connection::new(link).unwrap();
+    let engine = leader_over("leave-update-healthy".into(), vec![Arc::clone(&client)]);
+    let replica = Arc::clone(&engine.replicas()[0]);
+    let mut hold_targets = replica.hold.targets();
+
+    replica.enter_update(Some(Arc::clone(&client)), false);
+    replica.leave_update(true);
+    assert!(
+        replica
+            .client()
+            .is_some_and(|current| Arc::ptr_eq(&current, &client)),
+        "leave_update(true) must keep a healthy serving engine on hold"
+    );
+
+    // A later failure after `leave_update(true)` must still be caught by `watch_engine`.
+    link.deliver(&wire::FromEngine {
+        kind: Some(from_engine::Kind::State(wire::State {
+            state: wire::EngineState::Failed as i32,
+            info: None,
+            error: "post-update fault".to_owned(),
+            stage: String::new(),
+            fault: None,
+        })),
+    })
+    .unwrap();
+    let closed_reason = tokio::time::timeout(std::time::Duration::from_secs(10), async move {
+        loop {
+            if let GateTarget::Closed(reason) = hold_targets.borrow_and_update().clone() {
+                return reason;
+            }
+            hold_targets.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("original watch_engine must still react after healthy leave_update");
+    assert!(
+        closed_reason.contains("post-update fault"),
+        "{closed_reason}"
+    );
+    assert_eq!(*service::lock(&stops), vec![151]);
+}
