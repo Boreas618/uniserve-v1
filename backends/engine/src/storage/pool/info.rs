@@ -11,8 +11,14 @@ pub(crate) use crate::storage::exclusive::CacheSegment;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CacheTable {
     pub segments: Vec<CacheSegment>,
-    /// The segments `[0, held)` that exist; the others were given back.
+    /// The segments `[0, held)` owned by this subregion; `[held..]` remain unallocated (used for
+    /// capacity/quota budgeting in `fitting_segments`, `grow_segments`, and `whole`).
     pub held: u32,
+    /// The leading segments `[0, mapped)` actually mapped in this subregion's VMM VA space in
+    /// exact slot order. For dual-arena `Immutable` (`kv_ro`), parked `free_slots` and
+    /// `rw_slots`-borrowed handles reside in `[mapped, held)` and must never be granted into
+    /// `BufferPool::segments`.
+    pub mapped: u32,
 }
 
 /// What the ranks of one KV region hold of their arenas and have room for, every count of

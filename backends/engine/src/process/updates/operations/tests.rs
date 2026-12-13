@@ -1077,6 +1077,10 @@ fn reclaim_returns_peer_borrowed_handles_before_detaching_kv_ro_and_passes_bound
                                         Subregion::Mutable
                                     };
                                     let owned = p.owned_count(sub) as u32;
+                                    let mapped = match sub {
+                                        Subregion::Immutable => (p.ro_held() as u32).min(owned),
+                                        Subregion::Mutable => (p.rw_held() as u32).min(owned),
+                                    };
                                     let segments = (0..owned)
                                         .map(|ord| crate::storage::pool::info::CacheSegment {
                                             epoch: 1,
@@ -1088,6 +1092,7 @@ fn reclaim_returns_peer_borrowed_handles_before_detaching_kv_ro_and_passes_bound
                                         crate::storage::pool::info::CacheTable {
                                             segments,
                                             held: owned,
+                                            mapped,
                                         },
                                     )])
                                 }
@@ -1553,6 +1558,7 @@ fn reclaim_ignores_foreign_gpu_without_reporting_exhausted_while_reporting_owned
                                             units: 4,
                                         }],
                                         held: 1,
+                                        mapped: 1,
                                     },
                                 )])
                             }
@@ -1848,6 +1854,10 @@ fn reclaim_defers_without_bounding_writable_peer_when_running_reach_covers_borro
                                         Subregion::Mutable
                                     };
                                     let owned = p.owned_count(sub) as u32;
+                                    let mapped = match sub {
+                                        Subregion::Immutable => (p.ro_held() as u32).min(owned),
+                                        Subregion::Mutable => (p.rw_held() as u32).min(owned),
+                                    };
                                     let segments = (0..owned)
                                         .map(|ord| crate::storage::pool::info::CacheSegment {
                                             epoch: 1,
@@ -1859,6 +1869,7 @@ fn reclaim_defers_without_bounding_writable_peer_when_running_reach_covers_borro
                                         crate::storage::pool::info::CacheTable {
                                             segments,
                                             held: owned,
+                                            mapped,
                                         },
                                     )])
                                 }
@@ -2131,6 +2142,10 @@ fn reclaim_clears_buried_peer_borrowed_handles_in_one_pass_and_restores_writable
                                         Subregion::Mutable
                                     };
                                     let owned = p.owned_count(sub) as u32;
+                                    let mapped = match sub {
+                                        Subregion::Immutable => (p.ro_held() as u32).min(owned),
+                                        Subregion::Mutable => (p.rw_held() as u32).min(owned),
+                                    };
                                     let segments = (0..owned)
                                         .map(|ord| crate::storage::pool::info::CacheSegment {
                                             epoch: 1,
@@ -2142,6 +2157,7 @@ fn reclaim_clears_buried_peer_borrowed_handles_in_one_pass_and_restores_writable
                                         crate::storage::pool::info::CacheTable {
                                             segments,
                                             held: owned,
+                                            mapped,
                                         },
                                     )])
                                 }
@@ -2625,6 +2641,10 @@ fn switch_reclaim_rehomes_live_borrowed_handles_under_single_session_without_sta
                                         Subregion::Mutable
                                     };
                                     let owned = p.owned_count(sub) as u32;
+                                    let mapped = match sub {
+                                        Subregion::Immutable => (p.ro_held() as u32).min(owned),
+                                        Subregion::Mutable => (p.rw_held() as u32).min(owned),
+                                    };
                                     let segments = (0..owned)
                                         .map(|ord| crate::storage::pool::info::CacheSegment {
                                             epoch: 1,
@@ -2636,6 +2656,7 @@ fn switch_reclaim_rehomes_live_borrowed_handles_under_single_session_without_sta
                                         crate::storage::pool::info::CacheTable {
                                             segments,
                                             held: owned,
+                                            mapped,
                                         },
                                     )])
                                 }

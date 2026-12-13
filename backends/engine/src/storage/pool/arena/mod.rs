@@ -827,12 +827,13 @@ impl Arena {
 
     /// The segments and held count of a specific subregion (`Some(Subregion)` in `"always"` mode,
     /// `None` in single-arena mode) for `segment_table`: in `"always"` mode derives each
-    /// sub-arena's table slice and owned count directly from [`DualPool`] so `create_fitting` /
-    /// `whole` conserve exact physical HBM (`ro + rw == N`).
+    /// sub-arena's table slice, owned count, and mapped count directly from [`DualPool`] so
+    /// `create_fitting` / `whole` conserve exact physical HBM (`ro + rw == N`) while
+    /// `grant_held_with_blocked` / `sync_mapped_tables` operate strictly on mapped VA segments.
     pub(crate) fn subregion_segments(
         &self,
         subregion: Option<Subregion>,
-    ) -> Option<(std::borrow::Cow<'_, [CacheSegment]>, u32)> {
+    ) -> Option<(std::borrow::Cow<'_, [CacheSegment]>, u32, u32)> {
         use std::borrow::Cow;
 
         let segments = self.device.as_ref()?.segments.as_ref()?;
@@ -843,9 +844,10 @@ impl Arena {
                     &segments.segments,
                     segments.own_epoch,
                 );
-                let held =
-                    (dual.pool.owned_count(Subregion::Immutable) as u32).min(table.len() as u32);
-                Some((Cow::Owned(table), held))
+                let len = table.len() as u32;
+                let held = (dual.pool.owned_count(Subregion::Immutable) as u32).min(len);
+                let mapped = dual.mapped_immutable_count().min(held);
+                Some((Cow::Owned(table), held, mapped))
             }
             (Some(dual), Some(Subregion::Mutable)) => {
                 let table = dual.table_segments_for(
@@ -853,15 +855,19 @@ impl Arena {
                     &segments.segments,
                     segments.own_epoch,
                 );
-                let held =
-                    (dual.pool.owned_count(Subregion::Mutable) as u32).min(table.len() as u32);
-                Some((Cow::Owned(table), held))
+                let len = table.len() as u32;
+                let held = (dual.pool.owned_count(Subregion::Mutable) as u32).min(len);
+                let mapped = (dual.pool.rw_held() as u32).min(len);
+                Some((Cow::Owned(table), held, mapped))
             }
-            (Some(dual), None) => Some((
-                Cow::Borrowed(&segments.segments),
-                dual.pool.total_held() as u32,
-            )),
-            (None, _) => Some((Cow::Borrowed(&segments.segments), segments.range.mapped())),
+            (Some(dual), None) => {
+                let total = dual.pool.total_held() as u32;
+                Some((Cow::Borrowed(&segments.segments), total, total))
+            }
+            (None, _) => {
+                let mapped = segments.range.mapped();
+                Some((Cow::Borrowed(&segments.segments), mapped, mapped))
+            }
         }
     }
 
