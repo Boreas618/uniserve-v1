@@ -227,6 +227,30 @@ pub enum DeviceInput {
     GiveBack { unit: usize },
     /// The buffer pool maps arena unit `unit` again for a new holder.
     Grow { unit: usize },
+    /// Drops point `point` from live executable state without altering `Device.tla` history.
+    ForgetPoint { point: usize },
+    /// Dynamically registers a fresh rank (with reported batch `0`); its number is `ranks_len()`
+    /// before the step, or refused with [`Rule::Capacity`] at capacity.
+    AddRank,
+    /// Dynamically registers a fresh writable range (`direct` or page); its number is
+    /// `ranges_len()` before the step, or refused with [`Rule::Capacity`] at capacity.
+    AddRange { direct: bool },
+    /// Dynamically registers a hardware read-only alias range (`direct` or page); its number is
+    /// `ranges_len()` before the step, or refused with [`Rule::Capacity`] at capacity.
+    AddReadOnlyRange { direct: bool },
+    /// Dynamically registers a permanently unmapped `GuardPage` boundary range; its number is
+    /// `ranges_len()` before the step, or refused with [`Rule::Capacity`] at capacity.
+    AddGuardRange,
+    /// Dynamically registers a fresh held arena unit; its number is `units_len()` before the step,
+    /// or refused with [`Rule::Capacity`] at capacity.
+    AddUnit,
+    /// Dynamically registers a fresh empty device-table entry owned by `stream`; its number is
+    /// `entries_len()` before the step, or refused with [`Rule::Capacity`] if `stream` is out of
+    /// bounds or at capacity.
+    AddEntry { stream: usize },
+    /// Dynamically registers a fresh empty stream; its number is `streams_len()` before the step,
+    /// or refused with [`Rule::Capacity`] at capacity.
+    AddStream,
 }
 
 /// What the machine states: an input it refused, with the rule it broke.
