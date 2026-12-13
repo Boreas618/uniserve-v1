@@ -14,6 +14,7 @@ use crate::storage::{OwnerId, RequestId};
 use super::BufferPool;
 #[cfg(verus_keep_ghost)]
 use super::invariants::*;
+use super::invariants::{read_set_map_add_bids, read_set_map_sub_bids};
 use super::lends;
 #[cfg(verus_keep_ghost)]
 use super::proofs::*;
@@ -1352,11 +1353,152 @@ impl BufferPool {
             final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
     {
         let ghost pre_borrows = self.handoffs.borrows.vals_spec();
+        let ghost pre_read_sets = self.read_sets.borrow_counts;
+        let ghost pre_overflowed = self.read_sets.borrow_overflowed;
+        let ghost pre_recheck = self.read_sets.held_ends_recheck;
         let ghost pre_gh = self._ghost_held@;
         let ghost ins_held = held;
+        proof {
+            reveal(read_sets_inv_fields);
+            reveal(read_sets_sound);
+            reveal(held_ends_sound);
+        }
+        read_set_map_add_bids(
+            &self.store.blocks,
+            &held,
+            &mut self.read_sets.borrow_counts,
+            &mut self.read_sets.borrow_overflowed,
+        );
+        let ghost mid_read_sets = self.read_sets.borrow_counts;
+        let ghost mid_overflowed = self.read_sets.borrow_overflowed;
         let res = self.handoffs.borrows.insert(key, held);
+        if let Some(ref prev) = res {
+            proof {
+                reveal(crate::collections::dense_insert_vals_spec);
+                reveal(read_sets_sound);
+                let idx = choose|idx: int|
+                    0 <= idx < pre_borrows.len()
+                    && old(self).handoffs.borrows.keys_spec()[idx] == key
+                    && pre_borrows[idx] == *prev
+                    && self.handoffs.borrows.vals_spec() =~= pre_borrows.update(idx, ins_held);
+                if !mid_overflowed {
+                    assert(!pre_overflowed);
+                    assert forall|s: BlockId|
+                        #[trigger] read_set_map_count(self.read_sets.borrow_counts, s)
+                            >= bid_list_set_count(self.store.blocks@, prev@, s)
+                    by {
+                        assert(read_set_map_count(pre_read_sets, s)
+                            == seq_sum(pre_borrows, f_bid_list_set_count(self.store.blocks@, s)));
+                        lemma_seq_sum_at(pre_borrows, idx, f_bid_list_set_count(self.store.blocks@, s));
+                    };
+                }
+            }
+            read_set_map_sub_bids(
+                &self.store.blocks,
+                prev,
+                &mut self.read_sets.borrow_counts,
+                self.read_sets.borrow_overflowed,
+                &self.read_sets.held_end_sets,
+                &mut self.read_sets.held_ends_recheck,
+            );
+        }
         proof {
             reveal(crate::collections::dense_insert_vals_spec);
+            reveal(read_sets_inv_fields);
+            reveal(read_sets_sound);
+            reveal(held_ends_sound);
+            if !res.is_some() {
+                assert forall|set: BlockId|
+                    seq_sum(self.handoffs.borrows.vals_spec(), f_bid_list_set_count(self.store.blocks@, set))
+                        == seq_sum(pre_borrows, f_bid_list_set_count(self.store.blocks@, set))
+                            + bid_list_set_count(self.store.blocks@, ins_held@, set)
+                by {
+                    lemma_seq_sum_push(pre_borrows, ins_held, f_bid_list_set_count(self.store.blocks@, set));
+                };
+                if !self.read_sets.borrow_overflowed {
+                    assert(!pre_overflowed);
+                    assert forall|set: BlockId|
+                        #[trigger] read_set_map_count(self.read_sets.borrow_counts, set)
+                            == seq_sum(self.handoffs.borrows.vals_spec(), f_bid_list_set_count(self.store.blocks@, set))
+                    by {
+                        assert(read_set_map_count(pre_read_sets, set)
+                            == seq_sum(pre_borrows, f_bid_list_set_count(self.store.blocks@, set)));
+                    };
+                }
+                if !self.read_sets.held_ends_recheck {
+                    assert forall|i: int| 0 <= i < self.paging.held_ends@.len() implies {
+                        let e = #[trigger] self.paging.held_ends@[i];
+                        &&& self.paging.ledgers.dom_spec().contains(e.ledger)
+                        &&& match self.paging.ledgers.map_view()[e.ledger].spec_flight_set(e.id) {
+                            Some(set) => {
+                                &&& self.read_sets.held_end_sets.dom_spec().contains(set)
+                                &&& (seq_sum(self.workload.copies.vals_spec(), f_copy_list_read_set_count(self.store.blocks@, set)) > 0
+                                    || seq_sum(self.handoffs.borrows.vals_spec(), f_bid_list_set_count(self.store.blocks@, set)) > 0)
+                            }
+                            None => false,
+                        }
+                    } by {
+                        let e = self.paging.held_ends@[i];
+                        if let Some(set) = self.paging.ledgers.map_view()[e.ledger].spec_flight_set(e.id) {
+                            assert(seq_sum(self.handoffs.borrows.vals_spec(), f_bid_list_set_count(self.store.blocks@, set))
+                                >= seq_sum(pre_borrows, f_bid_list_set_count(self.store.blocks@, set)));
+                        }
+                    };
+                }
+            } else {
+                let prev = res.unwrap();
+                let idx = choose|idx: int|
+                    0 <= idx < pre_borrows.len()
+                    && old(self).handoffs.borrows.keys_spec()[idx] == key
+                    && pre_borrows[idx] == prev
+                    && self.handoffs.borrows.vals_spec() =~= pre_borrows.update(idx, ins_held);
+                assert forall|set: BlockId|
+                    seq_sum(self.handoffs.borrows.vals_spec(), f_bid_list_set_count(self.store.blocks@, set))
+                        + bid_list_set_count(self.store.blocks@, prev@, set)
+                        == seq_sum(pre_borrows, f_bid_list_set_count(self.store.blocks@, set))
+                            + bid_list_set_count(self.store.blocks@, ins_held@, set)
+                by {
+                    lemma_seq_sum_update(pre_borrows, idx, ins_held, f_bid_list_set_count(self.store.blocks@, set));
+                };
+                if !self.read_sets.borrow_overflowed {
+                    assert(!mid_overflowed && !pre_overflowed);
+                    assert forall|set: BlockId|
+                        #[trigger] read_set_map_count(self.read_sets.borrow_counts, set)
+                            == seq_sum(self.handoffs.borrows.vals_spec(), f_bid_list_set_count(self.store.blocks@, set))
+                    by {
+                        assert(read_set_map_count(pre_read_sets, set)
+                            == seq_sum(pre_borrows, f_bid_list_set_count(self.store.blocks@, set)));
+                        assert(read_set_map_count(mid_read_sets, set)
+                            == read_set_map_count(pre_read_sets, set)
+                                + bid_list_set_count(self.store.blocks@, ins_held@, set));
+                    };
+                }
+                if !self.read_sets.held_ends_recheck {
+                    assert(!pre_recheck && !mid_overflowed && !pre_overflowed);
+                    assert forall|i: int| 0 <= i < self.paging.held_ends@.len() implies {
+                        let e = #[trigger] self.paging.held_ends@[i];
+                        &&& self.paging.ledgers.dom_spec().contains(e.ledger)
+                        &&& match self.paging.ledgers.map_view()[e.ledger].spec_flight_set(e.id) {
+                            Some(set) => {
+                                &&& self.read_sets.held_end_sets.dom_spec().contains(set)
+                                &&& (seq_sum(self.workload.copies.vals_spec(), f_copy_list_read_set_count(self.store.blocks@, set)) > 0
+                                    || seq_sum(self.handoffs.borrows.vals_spec(), f_bid_list_set_count(self.store.blocks@, set)) > 0)
+                            }
+                            None => false,
+                        }
+                    } by {
+                        let e = self.paging.held_ends@[i];
+                        if let Some(set) = self.paging.ledgers.map_view()[e.ledger].spec_flight_set(e.id) {
+                            assert(self.read_sets.held_end_sets.dom_spec().contains(set));
+                            if seq_sum(pre_borrows, f_bid_list_set_count(self.store.blocks@, set)) > 0 {
+                                assert(read_set_map_count(pre_read_sets, set) > 0);
+                                assert(read_set_map_count(mid_read_sets, set) > 0);
+                                assert(read_set_map_count(self.read_sets.borrow_counts, set) > 0);
+                            }
+                        }
+                    };
+                }
+            }
             let sub_gh = held_map_sub(pre_gh, |b: BlockId| bid_seq_count(ins_held@, b));
             self._ghost_held = Ghost(if res.is_some() {
                 let prev = res.unwrap();
@@ -1481,10 +1623,58 @@ impl BufferPool {
             final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
     {
         let ghost pre_borrows = self.handoffs.borrows.vals_spec();
+        let ghost pre_read_sets = self.read_sets.borrow_counts;
+        let ghost pre_overflowed = self.read_sets.borrow_overflowed;
+        let ghost pre_recheck = self.read_sets.held_ends_recheck;
         let ghost pre_gh = self._ghost_held@;
         let res = self.handoffs.borrows.remove(&key);
+        if let Some(ref blks) = res {
+            proof {
+                reveal(crate::collections::dense_remove_vals_spec);
+                reveal(read_sets_inv_fields);
+                reveal(read_sets_sound);
+                reveal(held_ends_sound);
+                let idx = choose|idx: int|
+                    0 <= idx < pre_borrows.len()
+                    && old(self).handoffs.borrows.keys_spec()[idx] == key
+                    && pre_borrows[idx] == *blks
+                    && self.handoffs.borrows.vals_spec() =~= if idx == pre_borrows.len() - 1 {
+                        pre_borrows.drop_last()
+                    } else {
+                        pre_borrows.update(idx, pre_borrows.last()).drop_last()
+                    };
+                if !self.read_sets.borrow_overflowed {
+                    assert forall|s: BlockId|
+                        #[trigger] read_set_map_count(self.read_sets.borrow_counts, s)
+                            >= bid_list_set_count(self.store.blocks@, blks@, s)
+                    by {
+                        assert(read_set_map_count(self.read_sets.borrow_counts, s)
+                            == seq_sum(pre_borrows, f_bid_list_set_count(self.store.blocks@, s)));
+                        lemma_seq_sum_at(pre_borrows, idx, f_bid_list_set_count(self.store.blocks@, s));
+                    };
+                }
+            }
+            read_set_map_sub_bids(
+                &self.store.blocks,
+                blks,
+                &mut self.read_sets.borrow_counts,
+                self.read_sets.borrow_overflowed,
+                &self.read_sets.held_end_sets,
+                &mut self.read_sets.held_ends_recheck,
+            );
+            if self.handoffs.borrows.len() == 0 && self.read_sets.borrow_overflowed {
+                self.read_sets.borrow_counts = DenseMap::new();
+                self.read_sets.borrow_overflowed = false;
+                proof {
+                    reveal(read_set_map_pos);
+                }
+            }
+        }
         proof {
             reveal(crate::collections::dense_remove_vals_spec);
+            reveal(read_sets_inv_fields);
+            reveal(read_sets_sound);
+            reveal(held_ends_sound);
             old(self).handoffs.borrows.lemma_wf_lens();
             if res.is_some() {
                 let blks = res.unwrap();
@@ -1497,6 +1687,57 @@ impl BufferPool {
                     } else {
                         pre_borrows.update(idx, pre_borrows.last()).drop_last()
                     };
+                assert forall|set: BlockId|
+                    seq_sum(self.handoffs.borrows.vals_spec(), f_bid_list_set_count(self.store.blocks@, set))
+                        + bid_list_set_count(self.store.blocks@, blks@, set)
+                        == seq_sum(pre_borrows, f_bid_list_set_count(self.store.blocks@, set))
+                by {
+                    lemma_seq_sum_swap_remove(pre_borrows, idx, f_bid_list_set_count(self.store.blocks@, set));
+                };
+                if !self.read_sets.borrow_overflowed {
+                    if pre_overflowed {
+                        self.handoffs.borrows.lemma_wf_lens();
+                        assert(self.handoffs.borrows.vals_spec().len() == 0);
+                        assert forall|set: BlockId|
+                            #[trigger] read_set_map_count(self.read_sets.borrow_counts, set)
+                                == seq_sum(self.handoffs.borrows.vals_spec(), f_bid_list_set_count(self.store.blocks@, set))
+                        by {
+                            assert(self.read_sets.borrow_counts.dom_spec() =~= Set::empty());
+                        };
+                    } else {
+                        assert forall|set: BlockId|
+                            #[trigger] read_set_map_count(self.read_sets.borrow_counts, set)
+                                == seq_sum(self.handoffs.borrows.vals_spec(), f_bid_list_set_count(self.store.blocks@, set))
+                        by {
+                            assert(read_set_map_count(pre_read_sets, set)
+                                == seq_sum(pre_borrows, f_bid_list_set_count(self.store.blocks@, set)));
+                        };
+                    }
+                }
+                if !self.read_sets.held_ends_recheck {
+                    assert(!pre_recheck && !pre_overflowed);
+                    assert forall|i: int| 0 <= i < self.paging.held_ends@.len() implies {
+                        let e = #[trigger] self.paging.held_ends@[i];
+                        &&& self.paging.ledgers.dom_spec().contains(e.ledger)
+                        &&& match self.paging.ledgers.map_view()[e.ledger].spec_flight_set(e.id) {
+                            Some(set) => {
+                                &&& self.read_sets.held_end_sets.dom_spec().contains(set)
+                                &&& (seq_sum(self.workload.copies.vals_spec(), f_copy_list_read_set_count(self.store.blocks@, set)) > 0
+                                    || seq_sum(self.handoffs.borrows.vals_spec(), f_bid_list_set_count(self.store.blocks@, set)) > 0)
+                            }
+                            None => false,
+                        }
+                    } by {
+                        let e = self.paging.held_ends@[i];
+                        if let Some(set) = self.paging.ledgers.map_view()[e.ledger].spec_flight_set(e.id) {
+                            assert(self.read_sets.held_end_sets.dom_spec().contains(set));
+                            if seq_sum(pre_borrows, f_bid_list_set_count(self.store.blocks@, set)) > 0 {
+                                assert(read_set_map_count(pre_read_sets, set) > 0);
+                                assert(read_set_map_count(self.read_sets.borrow_counts, set) > 0);
+                            }
+                        }
+                    };
+                }
                 self._ghost_held = Ghost(held_map_add(pre_gh, |b: BlockId| bid_seq_count(blks@, b)));
                 assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
                     self.store.blocks@,
@@ -1602,8 +1843,20 @@ impl BufferPool {
             None => return,
         };
         let ghost pre_borrows = self.handoffs.borrows.vals_spec();
+        let ghost pre_read_sets = self.read_sets.borrow_counts;
+        let ghost pre_overflowed = self.read_sets.borrow_overflowed;
         let ghost pre_gh = self._ghost_held@;
         let ghost pre_entry = pre_borrows[idx as int];
+        proof {
+            reveal(read_sets_inv_fields);
+            reveal(read_sets_sound);
+        }
+        read_set_map_add_bids(
+            &self.store.blocks,
+            &extra,
+            &mut self.read_sets.borrow_counts,
+            &mut self.read_sets.borrow_overflowed,
+        );
         let mut held: Vec<BlockId> = Vec::new();
         self.handoffs.borrows.swap_val(idx, &mut held);
         let mut i: usize = 0;
@@ -1670,6 +1923,52 @@ impl BufferPool {
                 self._ghost_priv@,
                 self._ghost_commit@,
             );
+            reveal(read_sets_inv_fields);
+            reveal(read_sets_sound);
+            reveal(held_ends_sound);
+            assert forall|set: BlockId|
+                seq_sum(self.handoffs.borrows.vals_spec(), f_bid_list_set_count(self.store.blocks@, set))
+                    == seq_sum(pre_borrows, f_bid_list_set_count(self.store.blocks@, set))
+                        + bid_list_set_count(self.store.blocks@, extra@, set)
+            by {
+                lemma_seq_sum_concat(pre_entry@, extra@, f_block_set_weight(self.store.blocks@, set));
+                lemma_seq_sum_update(
+                    pre_borrows,
+                    idx as int,
+                    new_entry,
+                    f_bid_list_set_count(self.store.blocks@, set),
+                );
+            };
+            if !self.read_sets.borrow_overflowed {
+                assert(!pre_overflowed);
+                assert forall|set: BlockId|
+                    #[trigger] read_set_map_count(self.read_sets.borrow_counts, set)
+                        == seq_sum(self.handoffs.borrows.vals_spec(), f_bid_list_set_count(self.store.blocks@, set))
+                by {
+                    assert(read_set_map_count(pre_read_sets, set)
+                        == seq_sum(pre_borrows, f_bid_list_set_count(self.store.blocks@, set)));
+                };
+            }
+            if !self.read_sets.held_ends_recheck {
+                assert forall|i: int| 0 <= i < self.paging.held_ends@.len() implies {
+                    let e = #[trigger] self.paging.held_ends@[i];
+                    &&& self.paging.ledgers.dom_spec().contains(e.ledger)
+                    &&& match self.paging.ledgers.map_view()[e.ledger].spec_flight_set(e.id) {
+                        Some(set) => {
+                            &&& self.read_sets.held_end_sets.dom_spec().contains(set)
+                            &&& (seq_sum(self.workload.copies.vals_spec(), f_copy_list_read_set_count(self.store.blocks@, set)) > 0
+                                || seq_sum(self.handoffs.borrows.vals_spec(), f_bid_list_set_count(self.store.blocks@, set)) > 0)
+                        }
+                        None => false,
+                    }
+                } by {
+                    let e = self.paging.held_ends@[i];
+                    if let Some(set) = self.paging.ledgers.map_view()[e.ledger].spec_flight_set(e.id) {
+                        assert(seq_sum(self.handoffs.borrows.vals_spec(), f_bid_list_set_count(self.store.blocks@, set))
+                            >= seq_sum(pre_borrows, f_bid_list_set_count(self.store.blocks@, set)));
+                    }
+                };
+            }
         }
     }
 

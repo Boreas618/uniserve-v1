@@ -2933,6 +2933,7 @@ impl BufferPool {
                 asked: FifoQueue::new(),
                 responses_out: FifoQueue::new(),
             },
+            read_sets: super::ReadSets::new(),
             _ghost_held: Ghost(super::held_empty()),
             _ghost_priv: Ghost(super::held_empty()),
             _ghost_commit: Ghost(super::held_empty()),
@@ -2942,6 +2943,7 @@ impl BufferPool {
             reveal(super::pending_maintenance_wf);
             reveal(super::dirty_ledgers_wf);
             reveal(super::topology::spaces_numbered);
+            reveal(super::read_set_map_pos);
             assert(pool.state() == snap_state);
             assert(pool.struct_inv());
             assert(super::ghost_held_empty_map(pool._ghost_held@));
@@ -2956,8 +2958,173 @@ impl BufferPool {
             reveal(super::extents_unheld_sound);
             lemma_same_state(pool, restored);
         }
+        pool.rebuild_read_sets();
         pool.sync_all_unheld_flags();
         Ok(pool)
+    }
+
+    /// Rebuilds the derived O(1) read-set refcount indices (`Workload::copy_read_sets` and
+    /// `Handoffs::borrow_read_sets`) and held-end recheck gate from `workload.copies`,
+    /// `handoffs.borrows`, `paging.held_ends`, and `store.blocks` during [`Self::from_snapshot`],
+    /// establishing [`Self::inv`] without altering [`Self::state`].
+    fn rebuild_read_sets(&mut self)
+        requires
+            old(self).struct_inv(),
+            old(self).refs_balanced(),
+            super::regions_covered(old(self).topology.regions@, old(self).store.blocks@),
+            old(self).roles_inv(),
+            super::extents_unheld_sound(
+                old(self).paging.ledgers.map_view(),
+                old(self).paging.places.map_view(),
+                old(self).store.blocks@,
+                old(self).store.cache.vals_spec(),
+                old(self).handoffs.imported_by_block.dom_spec(),
+            ),
+            super::ghost_held_empty_map(old(self)._ghost_held@),
+            super::ghost_held_empty_map(old(self)._ghost_priv@),
+            super::ghost_held_empty_map(old(self)._ghost_commit@),
+            old(self).closing_idle(),
+        ensures
+            final(self).inv(),
+            super::ghost_held_empty_map(final(self)._ghost_held@),
+            super::ghost_held_empty_map(final(self)._ghost_priv@),
+            super::ghost_held_empty_map(final(self)._ghost_commit@),
+            final(self).closing_idle(),
+            final(self).state() == old(self).state(),
+    {
+        let mut copy_read_sets: DenseMap<BlockId, u64> = DenseMap::new();
+        let mut copy_overflowed = false;
+        proof {
+            reveal(super::read_set_map_pos);
+            self.workload.copies.lemma_wf_lens();
+            self.handoffs.borrows.lemma_wf_lens();
+        }
+        let cn = self.workload.copies.len();
+        let mut ti: usize = 0;
+        while ti < cn
+            invariant
+                self.workload.copies.wf(),
+                cn == self.workload.copies.vals_spec().len(),
+                cn == self.workload.copies.keys_spec().len(),
+                0 <= ti <= cn,
+                copy_read_sets.wf(),
+                super::read_set_map_pos(copy_read_sets),
+                !copy_overflowed ==> forall|s: BlockId|
+                    #[trigger] super::read_set_map_count(copy_read_sets, s)
+                        == crate::collections::seq_sum(
+                            self.workload.copies.vals_spec().subrange(0, ti as int),
+                            super::f_copy_list_read_set_count(self.store.blocks@, s),
+                        ),
+            decreases cn - ti,
+        {
+            let ghost pre_map = copy_read_sets;
+            let cs = self.workload.copies.val_at(ti);
+            super::invariants::read_set_map_add_copies(
+                &self.store.blocks,
+                cs,
+                &mut copy_read_sets,
+                &mut copy_overflowed,
+            );
+            proof {
+                if !copy_overflowed {
+                    let sub_pre = self.workload.copies.vals_spec().subrange(0, ti as int);
+                    let sub_post = self.workload.copies.vals_spec().subrange(0, ti as int + 1);
+                    assert(sub_post =~= sub_pre.push(self.workload.copies.vals_spec()[ti as int]));
+                    assert forall|s: BlockId|
+                        #[trigger] super::read_set_map_count(copy_read_sets, s)
+                            == crate::collections::seq_sum(
+                                sub_post,
+                                super::f_copy_list_read_set_count(self.store.blocks@, s),
+                            )
+                    by {
+                        crate::collections::lemma_seq_sum_push(
+                            sub_pre,
+                            self.workload.copies.vals_spec()[ti as int],
+                            super::f_copy_list_read_set_count(self.store.blocks@, s),
+                        );
+                        assert(super::read_set_map_count(pre_map, s)
+                            == crate::collections::seq_sum(
+                                sub_pre,
+                                super::f_copy_list_read_set_count(self.store.blocks@, s),
+                            ));
+                    };
+                }
+            }
+            ti = ti + 1;
+        }
+
+        let mut borrow_read_sets: DenseMap<BlockId, u64> = DenseMap::new();
+        let mut borrow_overflowed = false;
+        let bn = self.handoffs.borrows.len();
+        let mut bi: usize = 0;
+        while bi < bn
+            invariant
+                self.handoffs.borrows.wf(),
+                bn == self.handoffs.borrows.vals_spec().len(),
+                bn == self.handoffs.borrows.keys_spec().len(),
+                0 <= bi <= bn,
+                borrow_read_sets.wf(),
+                super::read_set_map_pos(borrow_read_sets),
+                !borrow_overflowed ==> forall|s: BlockId|
+                    #[trigger] super::read_set_map_count(borrow_read_sets, s)
+                        == crate::collections::seq_sum(
+                            self.handoffs.borrows.vals_spec().subrange(0, bi as int),
+                            super::f_bid_list_set_count(self.store.blocks@, s),
+                        ),
+            decreases bn - bi,
+        {
+            let ghost pre_map = borrow_read_sets;
+            let blks = self.handoffs.borrows.val_at(bi);
+            super::invariants::read_set_map_add_bids(
+                &self.store.blocks,
+                blks,
+                &mut borrow_read_sets,
+                &mut borrow_overflowed,
+            );
+            proof {
+                if !borrow_overflowed {
+                    let sub_pre = self.handoffs.borrows.vals_spec().subrange(0, bi as int);
+                    let sub_post = self.handoffs.borrows.vals_spec().subrange(0, bi as int + 1);
+                    assert(sub_post =~= sub_pre.push(self.handoffs.borrows.vals_spec()[bi as int]));
+                    assert forall|s: BlockId|
+                        #[trigger] super::read_set_map_count(borrow_read_sets, s)
+                            == crate::collections::seq_sum(
+                                sub_post,
+                                super::f_bid_list_set_count(self.store.blocks@, s),
+                            )
+                    by {
+                        crate::collections::lemma_seq_sum_push(
+                            sub_pre,
+                            self.handoffs.borrows.vals_spec()[bi as int],
+                            super::f_bid_list_set_count(self.store.blocks@, s),
+                        );
+                        assert(super::read_set_map_count(pre_map, s)
+                            == crate::collections::seq_sum(
+                                sub_pre,
+                                super::f_bid_list_set_count(self.store.blocks@, s),
+                            ));
+                    };
+                }
+            }
+            bi = bi + 1;
+        }
+
+        self.read_sets = super::ReadSets {
+            copy_counts: copy_read_sets,
+            copy_overflowed,
+            borrow_counts: borrow_read_sets,
+            borrow_overflowed,
+            held_end_sets: DenseMap::new(),
+            held_ends_recheck: self.paging.held_ends.len() > 0,
+        };
+        proof {
+            assert(self.workload.copies.vals_spec().subrange(0, cn as int) =~= self.workload.copies.vals_spec());
+            assert(self.handoffs.borrows.vals_spec().subrange(0, bn as int) =~= self.handoffs.borrows.vals_spec());
+            reveal(super::read_sets_inv_fields);
+            reveal(super::read_sets_sound);
+            reveal(super::held_ends_sound);
+            lemma_same_state(*old(self), *self);
+        }
     }
 }
 

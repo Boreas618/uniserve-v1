@@ -754,7 +754,8 @@ impl BufferPool {
     {
         if id < self.store.blocks.len() {
             self.clear_block_unheld(id);
-            let ghost pre_blocks = self.store.blocks@;
+            let ghost pre_blocks_vec = self.store.blocks;
+        let ghost pre_blocks = self.store.blocks@;
             let ghost pre_gh = self._ghost_held@;
             let mut slot = self.store.blocks[id].take();
             let ghost mut retained = false;
@@ -768,6 +769,15 @@ impl BufferPool {
             self.store.blocks.set(id, slot);
             proof {
                 lemma_free_blocks_same_slots(self.store.free_blocks@, pre_blocks, self.store.blocks@);
+                lemma_read_sets_inv_blocks_same_set(
+                    pre_blocks_vec,
+                    self.store.blocks,
+                    self.workload.copies,
+                    self.handoffs.borrows,
+                    self.paging.held_ends,
+                    self.paging.ledgers,
+                    self.read_sets,
+                );
                 if retained {
                     reveal(extents_unheld_sound);
                     lemma_regions_covered_same_runs(self.topology.regions@, pre_blocks, self.store.blocks@);
@@ -895,7 +905,8 @@ impl BufferPool {
             },
     {
         if id < self.store.blocks.len() {
-            let ghost pre_blocks = self.store.blocks@;
+            let ghost pre_blocks_vec = self.store.blocks;
+        let ghost pre_blocks = self.store.blocks@;
             let mut slot = self.store.blocks[id].take();
             if let Some(mut b) = slot {
                 b.owned = sat_add_u32(b.owned, 1);
@@ -912,6 +923,15 @@ impl BufferPool {
                     self.store.blocks@,
                     self.store.cache.vals_spec(),
                     self.handoffs.imported_by_block.dom_spec(),
+                );
+                lemma_read_sets_inv_blocks_same_set(
+                    pre_blocks_vec,
+                    self.store.blocks,
+                    self.workload.copies,
+                    self.handoffs.borrows,
+                    self.paging.held_ends,
+                    self.paging.ledgers,
+                    self.read_sets,
                 );
                 assert forall|bid: BlockId| #[trigger] block_refs_ok_fields(
                     self.store.blocks@,
@@ -1006,7 +1026,8 @@ impl BufferPool {
             },
     {
         if id < self.store.blocks.len() {
-            let ghost pre_blocks = self.store.blocks@;
+            let ghost pre_blocks_vec = self.store.blocks;
+        let ghost pre_blocks = self.store.blocks@;
             let mut slot: Option<Block> = None;
             self.store.blocks.set_and_swap(id, &mut slot);
             if let Some(mut b) = slot {
@@ -1026,6 +1047,15 @@ impl BufferPool {
                     self.store.blocks@,
                     self.store.cache.vals_spec(),
                     self.handoffs.imported_by_block.dom_spec(),
+                );
+                lemma_read_sets_inv_blocks_same_set(
+                    pre_blocks_vec,
+                    self.store.blocks,
+                    self.workload.copies,
+                    self.handoffs.borrows,
+                    self.paging.held_ends,
+                    self.paging.ledgers,
+                    self.read_sets,
                 );
                 assert forall|bid: BlockId| #[trigger] block_refs_ok_fields(
                     self.store.blocks@,
@@ -1129,7 +1159,8 @@ impl BufferPool {
                 ==> final(self).store.blocks@[id as int].unwrap().valid == valid,
     {
         if id < self.store.blocks.len() {
-            let ghost pre_blocks = self.store.blocks@;
+            let ghost pre_blocks_vec = self.store.blocks;
+        let ghost pre_blocks = self.store.blocks@;
             let mut slot = self.store.blocks[id].take();
             if let Some(mut b) = slot {
                 b.valid = valid;
@@ -1146,6 +1177,15 @@ impl BufferPool {
                     self.store.blocks@,
                     self.store.cache.vals_spec(),
                     self.handoffs.imported_by_block.dom_spec(),
+                );
+                lemma_read_sets_inv_blocks_same_set(
+                    pre_blocks_vec,
+                    self.store.blocks,
+                    self.workload.copies,
+                    self.handoffs.borrows,
+                    self.paging.held_ends,
+                    self.paging.ledgers,
+                    self.read_sets,
                 );
                 assert forall|bid: BlockId| #[trigger] block_refs_ok_fields(
                     self.store.blocks@,
@@ -1419,6 +1459,7 @@ impl BufferPool {
                 final(self).store.cache.vals_spec(),
                 final(self).handoffs.imported_by_block.dom_spec(),
             ),
+            old(self).read_sets_inv() ==> final(self).read_sets_inv(),
             final(self)._ghost_held@ == old(self)._ghost_held@,
             final(self)._ghost_priv@ == old(self)._ghost_priv@,
             final(self)._ghost_commit@ == old(self)._ghost_commit@,
@@ -1450,7 +1491,8 @@ impl BufferPool {
             },
     {
         if id < self.store.blocks.len() {
-            let ghost pre_blocks = self.store.blocks@;
+            let ghost pre_blocks_vec = self.store.blocks;
+        let ghost pre_blocks = self.store.blocks@;
             let mut slot = self.store.blocks[id].take();
             if let Some(mut b) = slot {
                 b.cached = cached;
@@ -1527,6 +1569,17 @@ impl BufferPool {
                         self.handoffs.imported_by_block.dom_spec(),
                     );
                 }
+                if old(self).read_sets_inv() {
+                    lemma_read_sets_inv_blocks_same_set(
+                        pre_blocks_vec,
+                        self.store.blocks,
+                        self.workload.copies,
+                        self.handoffs.borrows,
+                        self.paging.held_ends,
+                        self.paging.ledgers,
+                        self.read_sets,
+                    );
+                }
             }
         }
         proof {
@@ -1563,6 +1616,7 @@ impl BufferPool {
                 final(self).store.cache.vals_spec(),
                 final(self).handoffs.imported_by_block.dom_spec(),
             ),
+            old(self).read_sets_inv() ==> final(self).read_sets_inv(),
             final(self)._ghost_held@ == old(self)._ghost_held@,
             final(self)._ghost_priv@ == old(self)._ghost_priv@,
             final(self)._ghost_commit@ == old(self)._ghost_commit@,
@@ -1600,7 +1654,8 @@ impl BufferPool {
             },
     {
         if id < self.store.blocks.len() {
-            let ghost pre_blocks = self.store.blocks@;
+            let ghost pre_blocks_vec = self.store.blocks;
+        let ghost pre_blocks = self.store.blocks@;
             let mut slot = self.store.blocks[id].take();
             if let Some(mut b) = slot {
                 b.committed = true;
@@ -1676,6 +1731,17 @@ impl BufferPool {
                         self.handoffs.imported_by_block.dom_spec(),
                     );
                 }
+                if old(self).read_sets_inv() {
+                    lemma_read_sets_inv_blocks_same_set(
+                        pre_blocks_vec,
+                        self.store.blocks,
+                        self.workload.copies,
+                        self.handoffs.borrows,
+                        self.paging.held_ends,
+                        self.paging.ledgers,
+                        self.read_sets,
+                    );
+                }
             }
         }
         proof {
@@ -1710,6 +1776,7 @@ impl BufferPool {
                 final(self).store.cache.vals_spec(),
                 final(self).handoffs.imported_by_block.dom_spec(),
             ),
+            old(self).read_sets_inv() ==> final(self).read_sets_inv(),
             final(self)._ghost_held@ == old(self)._ghost_held@,
             final(self)._ghost_priv@ == old(self)._ghost_priv@,
             final(self)._ghost_commit@ == old(self)._ghost_commit@,
@@ -1740,7 +1807,8 @@ impl BufferPool {
             },
     {
         if id < self.store.blocks.len() {
-            let ghost pre_blocks = self.store.blocks@;
+            let ghost pre_blocks_vec = self.store.blocks;
+        let ghost pre_blocks = self.store.blocks@;
             let mut slot = self.store.blocks[id].take();
             if let Some(mut b) = slot {
                 b.owned = owned;
@@ -1817,6 +1885,17 @@ impl BufferPool {
                         self.handoffs.imported_by_block.dom_spec(),
                     );
                 }
+                if old(self).read_sets_inv() {
+                    lemma_read_sets_inv_blocks_same_set(
+                        pre_blocks_vec,
+                        self.store.blocks,
+                        self.workload.copies,
+                        self.handoffs.borrows,
+                        self.paging.held_ends,
+                        self.paging.ledgers,
+                        self.read_sets,
+                    );
+                }
             }
         }
         proof {
@@ -1840,6 +1919,7 @@ impl BufferPool {
             regions_covered(old(self).topology.regions@, old(self).store.blocks@)
                 ==> regions_covered(final(self).topology.regions@, final(self).store.blocks@),
             old(self).roles_inv() ==> final(self).roles_inv(),
+            old(self).read_sets_inv() ==> final(self).read_sets_inv(),
             final(self)._ghost_held@ == old(self)._ghost_held@,
             final(self)._ghost_priv@ == old(self)._ghost_priv@,
             final(self)._ghost_commit@ == old(self)._ghost_commit@,
@@ -1871,7 +1951,8 @@ impl BufferPool {
             },
     {
         if id < self.store.blocks.len() {
-            let ghost pre_blocks = self.store.blocks@;
+            let ghost pre_blocks_vec = self.store.blocks;
+        let ghost pre_blocks = self.store.blocks@;
             let mut slot = self.store.blocks[id].take();
             if let Some(mut b) = slot {
                 b.refs = refs;
@@ -1903,6 +1984,17 @@ impl BufferPool {
                         self.topology.sessions.map_view(),
                     );
                 }
+                if old(self).read_sets_inv() {
+                    lemma_read_sets_inv_blocks_same_set(
+                        pre_blocks_vec,
+                        self.store.blocks,
+                        self.workload.copies,
+                        self.handoffs.borrows,
+                        self.paging.held_ends,
+                        self.paging.ledgers,
+                        self.read_sets,
+                    );
+                }
             }
         }
         proof {
@@ -1928,6 +2020,7 @@ impl BufferPool {
                 old(self).store.cache.vals_spec(),
                 old(self).handoffs.imported_by_block.dom_spec(),
             ),
+            old(self).read_sets_inv(),
             block.wf(old(self).topology.regions@),
             forall|b2: int, k1: int, k2: int|
                 0 <= b2 < old(self).store.blocks@.len()
@@ -2003,6 +2096,29 @@ impl BufferPool {
                 self.store.blocks@,
                 self.store.cache.vals_spec(),
                 self.handoffs.imported_by_block.dom_spec(),
+            );
+            assert(block_refs_ok_fields(
+                old_blocks,
+                pre_gh,
+                self.store.cache.vals_spec(),
+                self.workload.owners.vals_spec(),
+                self.workload.groups.vals_spec(),
+                self.store.holds.vals_spec(),
+                self.handoffs.borrows.vals_spec(),
+                self.paging.placing.vals_spec(),
+                self.workload.copies.vals_spec(),
+                self.handoffs.imported_sources.vals_spec(),
+                id,
+            ));
+            lemma_read_sets_inv_blocks_unreferenced(
+                old(self).store.blocks,
+                self.store.blocks,
+                id,
+                self.workload.copies,
+                self.handoffs.borrows,
+                self.paging.held_ends,
+                self.paging.ledgers,
+                self.read_sets,
             );
             assert(regions_covered(self.topology.regions@, self.store.blocks@)) by {
                 assert forall|r: int, u: int|
@@ -2505,6 +2621,15 @@ impl BufferPool {
                 self.store.cache.vals_spec(),
                 self.handoffs.imported_by_block.dom_spec(),
             );
+            lemma_read_sets_inv_blocks_same_set(
+                old(self).store.blocks,
+                self.store.blocks,
+                self.workload.copies,
+                self.handoffs.borrows,
+                self.paging.held_ends,
+                self.paging.ledgers,
+                self.read_sets,
+            );
             assert(run.unit_set().subset_of(old_regions[r_idx as int].free_set()));
             assert(regions_covered(self.topology.regions@, self.store.blocks@)) by {
                 assert forall|r: int, u: int|
@@ -2875,7 +3000,8 @@ impl BufferPool {
             return;
         }
         if refs > 1 {
-            let ghost pre_blocks = self.store.blocks@;
+            let ghost pre_blocks_vec = self.store.blocks;
+        let ghost pre_blocks = self.store.blocks@;
             let ghost pre_gh = self._ghost_held@;
             self.set_block_refs(id, refs - 1);
             proof {
@@ -3007,6 +3133,7 @@ impl BufferPool {
                 final(self).store.blocks@[b] == old(self).store.blocks@[b],
     {
         self.clear_block_unheld(id);
+        let ghost pre_blocks_vec = self.store.blocks;
         let ghost pre_blocks = self.store.blocks@;
         let ghost pre_gh = self._ghost_held@;
         proof {
@@ -3034,6 +3161,16 @@ impl BufferPool {
             lemma_free_blocks_reclaim(pre_free, pre_blocks, id);
             assert(self.store.blocks@ =~= pre_blocks.update(id as int, None));
             reveal(extents_unheld_sound);
+            lemma_read_sets_inv_blocks_unreferenced(
+                pre_blocks_vec,
+                self.store.blocks,
+                id,
+                self.workload.copies,
+                self.handoffs.borrows,
+                self.paging.held_ends,
+                self.paging.ledgers,
+                self.read_sets,
+            );
             self._ghost_held = Ghost(held_dec(pre_gh, id, 1));
             assert forall|bid: BlockId| #[trigger] block_refs_ok_fields(
                 self.store.blocks@,
