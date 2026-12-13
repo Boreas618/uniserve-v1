@@ -1440,16 +1440,17 @@ pub(crate) fn spawn_workers(
         .count();
     let union_barrier = (union_local > 1).then(|| Arc::new(LaunchBarrier::new(union_local as u32)));
 
-    // One launch barrier per `(GroupId, function)` whose captured model-parallel calls run on
-    // multiple local media ranks, so every local rank finishes lazy `cuGraphInstantiateWithFlags`
-    // and enters `cuGraphLaunch` together under `platform::driver_gate` instead of stranding a
-    // peer inside a spinning collective kernel.
+    // One launch barrier per `(GroupId, function)` whose model-parallel `Placement::Every` calls
+    // (both captured such as `denoise` and eager-only such as `encode`) run on multiple local
+    // media ranks, so every local rank finishes pre-step `driver_gate` work (such as page-locked
+    // staging allocation) and unanimously agrees on `GraphLaunch` vs `Eager` via
+    // `LaunchBarrier::enter_consensus` before acquiring `GroupHold` and entering collectives.
     let media_barriers =
         media_launch_barriers(ranks.iter().zip(&placed).filter_map(|(rank, &(group, _))| {
             let Loaded::Text(text) = &rank.loaded;
             text.media
                 .as_ref()
-                .map(|media| (group, media.captured_every_functions()))
+                .map(|media| (group, media.collective_every_functions()))
         }));
 
     let mut workers = Vec::with_capacity(ranks.len());
@@ -1466,7 +1467,7 @@ pub(crate) fn spawn_workers(
             let immutable = immutable_regions(opened, group);
             let runners: Vec<Box<dyn Runner>> = match text.media.take() {
                 Some(mut media) => {
-                    for function in media.captured_every_functions() {
+                    for function in media.collective_every_functions() {
                         if let Some(barrier) = media_barriers.get(&(*id, function.clone())) {
                             media.set_function_launch_barrier(function, Arc::clone(barrier));
                         }
@@ -1774,8 +1775,9 @@ fn join(group: &mut Capacity, rank: &Capacity) {
     group.call_window = group.call_window.max(rank.call_window);
 }
 
-/// Builds one [`LaunchBarrier`] per `(GroupId, function)` served as a captured model-parallel
-/// media call on more than one local rank in this process.
+/// Builds one [`LaunchBarrier`] per `(GroupId, function)` served as a model-parallel
+/// `Placement::Every` media call (captured or eager-only) on more than one local rank in this
+/// process.
 fn media_launch_barriers<I>(
     ranks: I,
 ) -> std::collections::HashMap<(GroupId, String), Arc<LaunchBarrier>>
@@ -1800,19 +1802,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn media_launch_barriers_scope_to_local_captured_every_ranks_per_group_and_function() {
+    fn media_launch_barriers_scope_to_local_collective_every_ranks_per_group_and_function() {
         let barriers = media_launch_barriers([
-            // Whole-group 2-rank media group on GroupId(0): both ranks capture `denoise`.
-            (GroupId(0), vec!["denoise".to_owned()]),
-            (GroupId(0), vec!["denoise".to_owned()]),
+            // Whole-group 2-rank media group on GroupId(0): both ranks run captured `denoise` and
+            // eager-only `encode`.
+            (GroupId(0), vec!["denoise".to_owned(), "encode".to_owned()]),
+            (GroupId(0), vec!["denoise".to_owned(), "encode".to_owned()]),
             // Split-block 2-rank group on GroupId(1): only rank 1 runs `denoise` (`count == 1`).
             (GroupId(1), Vec::new()),
             (GroupId(1), vec!["denoise".to_owned()]),
             // Two-host partial local subset (4 local ranks of an 8-rank group) on GroupId(2).
-            (GroupId(2), vec!["denoise".to_owned()]),
-            (GroupId(2), vec!["denoise".to_owned()]),
-            (GroupId(2), vec!["denoise".to_owned()]),
-            (GroupId(2), vec!["denoise".to_owned()]),
+            (GroupId(2), vec!["denoise".to_owned(), "encode".to_owned()]),
+            (GroupId(2), vec!["denoise".to_owned(), "encode".to_owned()]),
+            (GroupId(2), vec!["denoise".to_owned(), "encode".to_owned()]),
+            (GroupId(2), vec!["denoise".to_owned(), "encode".to_owned()]),
             // Separate 2-rank replica on GroupId(3): must get its own distinct barrier.
             (GroupId(3), vec!["denoise".to_owned()]),
             (GroupId(3), vec!["denoise".to_owned()]),
@@ -1821,14 +1824,19 @@ mod tests {
         // Split-block single-rank function gets no barrier.
         assert!(!barriers.contains_key(&(GroupId(1), "denoise".to_owned())));
 
-        // GroupId(0) and GroupId(3) each get an independent 2-party barrier.
+        // GroupId(0) gets independent 2-party barriers for both captured `denoise` and eager-only
+        // `encode`, distinct from GroupId(3)'s barrier.
         let g0 = barriers
             .get(&(GroupId(0), "denoise".to_owned()))
             .expect("2-rank whole-group denoise gets a barrier");
+        let g0_encode = barriers
+            .get(&(GroupId(0), "encode".to_owned()))
+            .expect("2-rank eager-only encode gets a barrier");
         let g3 = barriers
             .get(&(GroupId(3), "denoise".to_owned()))
             .expect("second 2-rank replica gets its own barrier");
         assert!(!Arc::ptr_eq(g0, g3));
+        assert!(!Arc::ptr_eq(g0, g0_encode));
 
         let g0_peer = Arc::clone(g0);
         let t = std::thread::spawn(move || g0_peer.enter(4).is_ok());
