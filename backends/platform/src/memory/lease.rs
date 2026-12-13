@@ -113,6 +113,42 @@ pub enum Memory {
     PageLocked,
 }
 
+/// Cached `PermissionMap` region span `(start, end)` for an active coalescing run:
+/// - `None`: region for the run's base address has not been queried yet;
+/// - `Some(None)`: no active `PermissionMap` region covers the run's base address;
+/// - `Some(Some((start, end)))`: active `PermissionMap` region `[start, end)` covers the run.
+///
+/// Valid only within a single coalescing pass while the run's live [`Lease`] pins its backing
+/// owner (preventing unmap or rebind of that region).
+pub(crate) type CachedRegionBounds = Option<Option<(u64, u64)>>;
+
+/// Verifies that `[base_addr, merged_end)` and `next_addr` (`base_addr <= next_addr <= merged_end`)
+/// belong to the exact same `PermissionMap` region (or both lie outside any tracked region),
+/// querying [`crate::regions`] at most once per coalescing run.
+fn same_permission_region(
+    base_addr: u64,
+    next_addr: u64,
+    merged_end: u64,
+    device_hint: Option<DeviceId>,
+    cache: &mut CachedRegionBounds,
+) -> bool {
+    let lookup = |addr: u64| match device_hint {
+        Some(device) => crate::regions::lookup_hint(device, addr),
+        None => crate::regions::lookup(addr),
+    };
+    let bounds = *cache.get_or_insert_with(|| {
+        lookup(base_addr).map(|(start, bytes, _)| (start, start.saturating_add(bytes)))
+    });
+    match bounds {
+        // `PermissionMap` regions are pairwise disjoint half-open intervals `[start, end)`.
+        // Since `start <= base_addr <= next_addr`, requiring `next_addr < region_end` and
+        // `merged_end <= region_end` guarantees `next_addr` and the entire merged range lie
+        // inside the exact same region without a second lookup.
+        Some((_start, region_end)) => next_addr < region_end && merged_end <= region_end,
+        None => lookup(next_addr).is_none(),
+    }
+}
+
 /// Grants a trace/ledger lease id for `range` when it spans non-empty non-zero addresses and
 /// tracing or the live ledger is active.
 fn grant_traced(range: DeviceRange) -> Option<Arc<crate::trace::TraceId>> {
@@ -156,13 +192,14 @@ impl CopyDst {
     }
 
     /// Merges two adjacent contiguous destinations `[A, B)` and `[B, C)` sharing the same backing
-    /// owner, memory kind, and [`crate::regions`] `PermissionMap` region into `[A, C)`.
-    pub(crate) fn merge_contiguous(&self, next: &Self) -> Option<Self> {
+    /// owner, memory kind, and [`crate::regions`] `PermissionMap` region into `[A, C)`, reusing
+    /// `region_cache` across a coalescing run.
+    pub(crate) fn merge_contiguous_cached(
+        &self,
+        next: &Self,
+        region_cache: &mut CachedRegionBounds,
+    ) -> Option<Self> {
         if !Arc::ptr_eq(&self.owner, &next.owner) || self.memory != next.memory {
-            return None;
-        }
-        let self_region = crate::regions::lookup(self.address());
-        if self_region != crate::regions::lookup(next.address()) {
             return None;
         }
         let end = self.address().checked_add(self.bytes())?;
@@ -171,9 +208,13 @@ impl CopyDst {
         }
         let combined = self.range.bytes().checked_add(next.range.bytes())?;
         let merged_end = self.address().checked_add(combined as u64)?;
-        if let Some((start, bytes, _)) = self_region
-            && merged_end > start.saturating_add(bytes)
-        {
+        if !same_permission_region(
+            self.address(),
+            next.address(),
+            merged_end,
+            None,
+            region_cache,
+        ) {
             return None;
         }
         Some(Self {
@@ -366,7 +407,19 @@ impl<A: Access> Lease<A> {
     /// Refuses to merge across distinct `PermissionMap` regions (such as adjacent `DualMapping`
     /// segments that share one owner `Arc` but hold independent `Region`s and `TraceId`s) so each
     /// region retains its own live trace lease and `DeviceLedger` permission check.
+    #[cfg(test)]
     pub(crate) fn merge_contiguous(&self, next: &Self) -> Option<Self> {
+        self.merge_contiguous_cached(next, None, &mut None)
+    }
+
+    /// Like [`Self::merge_contiguous`], checking `device_hint` first and reusing `region_cache`
+    /// across a coalescing run.
+    pub(crate) fn merge_contiguous_cached(
+        &self,
+        next: &Self,
+        device_hint: Option<DeviceId>,
+        region_cache: &mut CachedRegionBounds,
+    ) -> Option<Self> {
         if self.reservation
             || next.reservation
             || self.id() != next.id()
@@ -376,19 +429,19 @@ impl<A: Access> Lease<A> {
         {
             return None;
         }
-        let self_region = crate::regions::lookup(self.raw_address());
-        if self_region != crate::regions::lookup(next.raw_address()) {
-            return None;
-        }
         let end = self.raw_address().checked_add(self.bytes())?;
         if end != next.raw_address() {
             return None;
         }
         let combined = self.range.bytes().checked_add(next.range.bytes())?;
         let merged_end = self.raw_address().checked_add(combined as u64)?;
-        if let Some((start, bytes, _)) = self_region
-            && merged_end > start.saturating_add(bytes)
-        {
+        if !same_permission_region(
+            self.raw_address(),
+            next.raw_address(),
+            merged_end,
+            device_hint,
+            region_cache,
+        ) {
             return None;
         }
         Some(Self {
@@ -410,7 +463,20 @@ impl<A: Access> Lease<A> {
     ///
     /// Refuses to extend across distinct `PermissionMap` regions so `extend_same_owner` can never
     /// bridge an intermediate guard page or drop a second segment's `TraceId` / permission check.
+    #[cfg(test)]
     pub(crate) fn extend_same_owner(&self, next: &Self, total_bytes: usize) -> Option<Self> {
+        self.extend_same_owner_cached(next, total_bytes, None, &mut None)
+    }
+
+    /// Like [`Self::extend_same_owner`], checking `device_hint` first and reusing `region_cache`
+    /// across a coalescing run.
+    pub(crate) fn extend_same_owner_cached(
+        &self,
+        next: &Self,
+        total_bytes: usize,
+        device_hint: Option<DeviceId>,
+        region_cache: &mut CachedRegionBounds,
+    ) -> Option<Self> {
         if self.reservation
             || next.reservation
             || self.id() != next.id()
@@ -420,18 +486,18 @@ impl<A: Access> Lease<A> {
         {
             return None;
         }
-        let self_region = crate::regions::lookup(self.raw_address());
-        if self_region != crate::regions::lookup(next.raw_address()) {
-            return None;
-        }
         let merged_end = self.raw_address().checked_add(total_bytes as u64)?;
         let next_end = next.raw_address().checked_add(next.bytes())?;
         if next.raw_address() < self.raw_address() || next_end != merged_end {
             return None;
         }
-        if let Some((start, bytes, _)) = self_region
-            && merged_end > start.saturating_add(bytes)
-        {
+        if !same_permission_region(
+            self.raw_address(),
+            next.raw_address(),
+            merged_end,
+            device_hint,
+            region_cache,
+        ) {
             return None;
         }
         Some(Self {

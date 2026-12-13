@@ -154,16 +154,36 @@ pub(crate) fn coalesce_pitched<A: Access>(
     });
 
     let mut merged: Vec<(DeviceId, DeviceId, Pitched<A>)> = Vec::with_capacity(active.len());
+    // Per-run `PermissionMap` bounds for `merged.last()`, valid for the duration of this pass
+    // because the leases in `merged` pin their backing owners and prevent unmap/rebind.
+    let mut prev_src_region: crate::memory::lease::CachedRegionBounds = None;
+    let mut prev_dst_region: crate::memory::lease::CachedRegionBounds = None;
     for (src_dev, dst_dev, next) in active {
         if let Some((prev_src, prev_dst, prev)) = merged.last_mut()
             && *prev_dst == dst_dev
             && *prev_src == src_dev
         {
             if prev.is_linear() && next.is_linear() {
-                if let (Some(merged_src), Some(merged_dst)) = (
-                    prev.source.merge_contiguous(&next.source),
-                    prev.destination.merge_contiguous(&next.destination),
-                ) && let Some(combined) = prev.total_bytes().checked_add(next.total_bytes())
+                let contiguous = prev
+                    .src_address()
+                    .checked_add(prev.source.bytes())
+                    .is_some_and(|end| end == next.src_address())
+                    && prev
+                        .dst_address()
+                        .checked_add(prev.destination.bytes())
+                        .is_some_and(|end| end == next.dst_address());
+                if contiguous
+                    && let Some(combined) = prev.total_bytes().checked_add(next.total_bytes())
+                    && let Some(merged_src) = prev.source.merge_contiguous_cached(
+                        &next.source,
+                        Some(src_dev),
+                        &mut prev_src_region,
+                    )
+                    && let Some(merged_dst) = prev.destination.merge_contiguous_cached(
+                        &next.destination,
+                        Some(dst_dev),
+                        &mut prev_dst_region,
+                    )
                 {
                     *prev = Pitched {
                         destination: merged_dst,
@@ -202,10 +222,17 @@ pub(crate) fn coalesce_pitched<A: Access>(
                     && let Some(dst_span) = (rows - 1)
                         .checked_mul(prev.destination_pitch)
                         .and_then(|v| v.checked_add(prev.width))
-                    && let (Some(merged_src), Some(merged_dst)) = (
-                        prev.source.extend_same_owner(&next.source, src_span),
-                        prev.destination
-                            .extend_same_owner(&next.destination, dst_span),
+                    && let Some(merged_src) = prev.source.extend_same_owner_cached(
+                        &next.source,
+                        src_span,
+                        Some(src_dev),
+                        &mut prev_src_region,
+                    )
+                    && let Some(merged_dst) = prev.destination.extend_same_owner_cached(
+                        &next.destination,
+                        dst_span,
+                        Some(dst_dev),
+                        &mut prev_dst_region,
                     )
                 {
                     prev.source = merged_src;
@@ -217,6 +244,8 @@ pub(crate) fn coalesce_pitched<A: Access>(
                 }
             }
         }
+        prev_src_region = None;
+        prev_dst_region = None;
         merged.push((src_dev, dst_dev, next));
     }
     Ok(merged)
