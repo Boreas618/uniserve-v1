@@ -5365,8 +5365,18 @@ fn a_target_replays_under_the_speculative_decoding_its_reference_states() {
         assert_eq!(tally.non_finite_rows, 0, "{case}");
         assert_eq!(tally.expected_rows, rows, "{case}");
         assert_eq!(tally.diverged_rows, 0, "{case}");
-        assert_eq!(tally.js.len(), rows, "{case}");
+        if reference_drafts > 0 {
+            assert!(
+                tally.rejected_draft_rows > 0,
+                "{case}: doubly-rejected drafts must be accounted in rejected_draft_rows"
+            );
+        } else {
+            assert_eq!(tally.rejected_draft_rows, 0, "{case}");
+        }
+        assert!(!tally.js.is_empty(), "{case}");
+        assert_eq!(tally.js.len() + tally.rejected_draft_rows, rows, "{case}");
         assert!(tally.js.iter().all(|&js| js == 0.0), "{case}");
+        assert!(tally.is_exact_zero_match(false), "{case}");
 
         // A reference that states no speculative decoding is replayed under the target's own:
         // aligned by step order, compared when both ran the same steps and refused otherwise.
@@ -5774,21 +5784,24 @@ fn gate_metrics_records_top3_distinct_worst_rows_and_percentiles_with_speculativ
     shape.drafts = 3;
     let plan = CalibratedPlan::build(&batch, &shape, 16).expect("speculative plan");
 
-    // Build identical reference and candidate speculative outputs with `stride = 4`:
-    // - Prefill commits length 4 on both slots.
-    // - `followup decode 1`: slot 1 accepts only 1 token (`lengths = 5`, so `t_in_stride = 1..3`
-    //   are rejected drafts) while slot 2 accepts all 4 tokens (`lengths = 8`).
-    // - Inject 3 distinct divergences on `followup decode 1`:
-    //   1. slot 1, `t_in_stride = 2` (rejected draft, `t >= accepted_len = 1`): huge JS (> 0.30)
-    //   2. slot 2, `t_in_stride = 1` (accepted draft, `t < accepted_len = 4`): medium JS
-    //   3. slot 1, `t_in_stride = 0` (committed root, `t < accepted_len = 1`): small JS
-    //   Every other row has exact 0.0 JS so p50 == 0.0 while worst_rows captures all 3 distinct
-    //   rows even after merging across 2 identical TP ranks.
+    // Build identical reference and candidate speculative outputs with `stride = 4` across all
+    // slots in `plan.full` (4 placements):
+    // - Prefill commits length 4 on every slot.
+    // - `followup decode 1`: slot 1 accepts only 1 token (`delta = 1`, so `t_in_stride = 1..3`
+    //   are doubly-rejected drafts) while slots 2..=4 accept all 4 tokens (`delta = 4`).
+    // - Inject 5 perturbations on `followup decode 1`:
+    //   0. slot 1, `t_in_stride = 2` (doubly-rejected draft, `t >= max(1, 1)`): huge JS (> 0.30)
+    //      that MUST be excluded from JSD / `worst_rows` and counted in `rejected_draft_rows`.
+    //   1. slot 2, `t_in_stride = 1` (accepted draft, `t < 4`): largest active JS (with flip)
+    //   2. slot 2, `t_in_stride = 2` (accepted draft, `t < 4`): 2nd largest active JS
+    //   3. slot 1, `t_in_stride = 0` (committed root, `t < 1`): 3rd largest active JS
+    //   4. slot 2, `t_in_stride = 3` (accepted draft, `t < 4`): 4th smaller active JS (>5% of
+    //      active rows so `p95 > 0`, while `worst_rows` truncates strictly to top 3).
     let vocab = 8_usize;
     let base_logits = [4.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
     let make_suite = |perturb: bool| -> SuiteOutputs {
         let mut steps = Vec::with_capacity(plan.full.steps.len());
-        let mut prev_len = [0_u32; 2];
+        let mut prev_len: BTreeMap<u32, u32> = BTreeMap::new();
         let mut decode_idx = 0_usize;
         for step in &plan.full.steps {
             let bucket = &plan.full.buckets[step.bucket];
@@ -5805,26 +5818,30 @@ fn gate_metrics_records_top3_distinct_worst_rows_and_percentiles_with_speculativ
             for (row_idx, &(slot, token)) in row_inputs.iter().enumerate() {
                 let mut row_logits = base_logits;
                 if perturb && bucket.is_decode() && decode_idx == 0 {
-                    // Row layout for 2 slots x stride 4: slot 1 -> rows 0..4, slot 2 -> rows 4..8.
+                    // Row layout for 4 slots x stride 4: slot 1 -> 0..4, slot 2 -> 4..8.
                     match row_idx {
                         2 => {
-                            // slot 1, t_in_stride = 2 (rejected draft): strong argmax flip.
+                            // slot 1, t_in_stride = 2 (doubly-rejected draft): must NOT be scored.
                             row_logits[0] = 0.0;
                             row_logits[1] = 4.0;
                         }
                         5 => {
-                            // slot 2, t_in_stride = 1 (accepted draft): moderate shift.
+                            // slot 2, t_in_stride = 1 (accepted draft): #1 active divergence.
                             row_logits[0] = 2.0;
                             row_logits[1] = 2.5;
                         }
+                        6 => {
+                            // slot 2, t_in_stride = 2 (accepted draft): #2 active divergence.
+                            row_logits[0] = 2.8;
+                            row_logits[1] = 1.6;
+                        }
                         0 => {
-                            // slot 1, t_in_stride = 0 (committed root): mild shift.
+                            // slot 1, t_in_stride = 0 (committed root): #3 active divergence.
                             row_logits[0] = 3.2;
                             row_logits[1] = 1.0;
                         }
-                        3 => {
-                            // slot 1, t_in_stride = 3: 4th smaller shift (>5% of rows so p95 > 0,
-                            // while `worst_rows` truncates strictly to the top 3).
+                        7 => {
+                            // slot 2, t_in_stride = 3 (accepted draft): #4 smaller active shift.
                             row_logits[0] = 3.7;
                             row_logits[1] = 0.5;
                         }
@@ -5846,21 +5863,26 @@ fn gate_metrics_records_top3_distinct_worst_rows_and_percentiles_with_speculativ
                     .map_or(0, |(idx, _)| idx as u32);
                 chosen.push(argmax);
             }
-            let lengths = if !bucket.is_decode() {
-                prev_len = [4, 4];
-                vec![4, 4]
-            } else {
-                let delta = if decode_idx == 0 { [1, 4] } else { [4, 4] };
-                prev_len[0] += delta[0];
-                prev_len[1] += delta[1];
+            let mut lengths = Vec::with_capacity(step.columns.slots.len());
+            for &slot_i32 in &step.columns.slots {
+                let slot = slot_i32 as u32;
+                let next_len = if !bucket.is_decode() {
+                    4
+                } else {
+                    let delta = if decode_idx == 0 && slot == 1 { 1 } else { 4 };
+                    prev_len.get(&slot).copied().unwrap_or(4) + delta
+                };
+                prev_len.insert(slot, next_len);
+                lengths.push(next_len);
+            }
+            if bucket.is_decode() {
                 decode_idx += 1;
-                vec![prev_len[0], prev_len[1]]
-            };
+            }
             steps.push(StepOutputs {
                 rows: active,
                 chosen,
                 logits,
-                futures: vec![vec![0; 4]; 2],
+                futures: vec![vec![0; 4]; step.columns.slots.len()],
                 lengths,
                 scored: true,
                 places,
@@ -5874,7 +5896,7 @@ fn gate_metrics_records_top3_distinct_worst_rows_and_percentiles_with_speculativ
     let candidate = make_suite(true);
 
     // Evaluate across 2 TP ranks and merge across 2 hosts to verify per-row deduplication keeps 3
-    // distinct `(slot, pos, t_in_stride)` rows rather than repeating the #1 row across ranks.
+    // distinct active `(slot, pos, t_in_stride)` rows rather than repeating #1 across ranks.
     let mut host0 = GateTally::of_refs(
         &plan.full,
         &[Some(&reference), Some(&reference)],
@@ -5888,8 +5910,14 @@ fn gate_metrics_records_top3_distinct_worst_rows_and_percentiles_with_speculativ
     host0.merge(host1);
 
     let metrics = host0.into_metrics(CalibrationBaseline::default(), 2.0);
+    // 3 rejected draft positions on slot 1 x 4 ranks across 2 hosts = 12 rejected draft rows.
+    assert_eq!(metrics.rejected_draft_rows, 12);
+    assert_eq!(
+        metrics.rows + metrics.diverged_rows + metrics.rejected_draft_rows,
+        metrics.expected_rows
+    );
     assert_eq!(metrics.worst_rows.len(), 3);
-    assert_eq!(metrics.js_p50, 0.0, "bulk rows are exact zero");
+    assert_eq!(metrics.js_p50, 0.0, "bulk active rows are exact zero");
     assert!(
         metrics.js_p95 > 0.0 && metrics.js_p95 < metrics.d_max,
         "p95={} must sit strictly below single-row spike d_max={}",
@@ -5897,22 +5925,27 @@ fn gate_metrics_records_top3_distinct_worst_rows_and_percentiles_with_speculativ
         metrics.d_max
     );
 
-    // #1: slot 1, t_in_stride = 2, accepted_len = Some(1) -> rejected draft (`t >= accepted_len`).
+    // #1: slot 2, t_in_stride = 1, accepted_len = Some(4) (doubly-rejected slot 1 t=2 excluded).
     let r0 = &metrics.worst_rows[0];
     assert_eq!(
         (r0.slot, r0.pos, r0.t_in_stride, r0.accepted_len),
-        (1, 7, 2, Some(1))
+        (2, 6, 1, Some(4))
     );
     assert!(r0.flipped);
     assert!((r0.js - metrics.d_max).abs() < 1e-12);
+    assert!(
+        metrics.d_max < 0.25,
+        "doubly-rejected draft spike (>0.30) must not leak into d_max={}",
+        metrics.d_max
+    );
 
-    // #2: slot 2, t_in_stride = 1, accepted_len = Some(4) -> committed/accepted draft.
+    // #2: slot 2, t_in_stride = 2, accepted_len = Some(4).
     let r1 = &metrics.worst_rows[1];
     assert_eq!(
         (r1.slot, r1.pos, r1.t_in_stride, r1.accepted_len),
-        (2, 6, 1, Some(4))
+        (2, 7, 2, Some(4))
     );
-    assert!(r1.flipped);
+    assert!(!r1.flipped);
     assert!(r0.js > r1.js && r1.js > 0.0);
 
     // #3: slot 1, t_in_stride = 0, accepted_len = Some(1) -> committed root token.
@@ -5925,7 +5958,391 @@ fn gate_metrics_records_top3_distinct_worst_rows_and_percentiles_with_speculativ
     assert!(r1.js > r2.js && r2.js > 0.0);
 
     let formatted = metrics.format_worst_rows();
-    assert!(formatted.contains("slot=1 pos=7 t_in_stride=2 accepted_len=1"));
     assert!(formatted.contains("slot=2 pos=6 t_in_stride=1 accepted_len=4"));
+    assert!(formatted.contains("slot=2 pos=7 t_in_stride=2 accepted_len=4"));
     assert!(formatted.contains("slot=1 pos=5 t_in_stride=0 accepted_len=1"));
+}
+
+/// Builds a deterministic speculative (`stride = 4`) [`SuiteOutputs`] for `plan` with explicit
+/// per-step slot accepted lengths (`1..=stride`) and optional per-row logit customizer
+/// `customize(decode_step_idx, slot, t_in_stride, logits)`.
+fn build_speculative_test_suite(
+    plan: &ReplayPlan,
+    vocab: usize,
+    with_places: bool,
+    accepted_for: impl Fn(usize, u32) -> u32,
+    customize: impl Fn(usize, u32, u32, &mut [f32]),
+) -> SuiteOutputs {
+    let mut steps = Vec::with_capacity(plan.steps.len());
+    let mut prev_len: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut decode_idx = 0_usize;
+
+    for step in &plan.steps {
+        let bucket = &plan.buckets[step.bucket];
+        let active = step.active_logits_rows(bucket);
+        if !step.scored {
+            steps.push(StepOutputs::default());
+            continue;
+        }
+        let mut logits = Vec::with_capacity(active * vocab);
+        let mut places = Vec::with_capacity(if with_places { active } else { 0 });
+        let mut inputs = Vec::with_capacity(if with_places { active } else { 0 });
+        let mut chosen = Vec::with_capacity(active);
+        let mut slot_offsets: BTreeMap<u32, u32> = BTreeMap::new();
+        for &(slot, token) in &step.logits_inputs(bucket) {
+            let t_in_stride = if bucket.is_decode() {
+                let entry = slot_offsets.entry(slot).or_insert(0);
+                let cur = *entry;
+                *entry += 1;
+                cur
+            } else {
+                0
+            };
+            let mut row = vec![0.0_f32; vocab];
+            row[0] = 4.0;
+            if bucket.is_decode() {
+                customize(decode_idx, slot, t_in_stride, &mut row);
+            }
+            let argmax = row
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                .map_or(0, |(idx, _)| idx as u32);
+            chosen.push(argmax);
+            logits.extend_from_slice(&row);
+            if with_places {
+                let pos = step.columns.rows.positions[token] as u32 + 1;
+                places.push(super::replay::RowPlace {
+                    slot,
+                    position: pos,
+                    context: u64::from(slot) * 10_000 + u64::from(pos),
+                });
+                inputs.push(token as u32);
+            }
+        }
+        let mut lengths = Vec::with_capacity(step.columns.slots.len());
+        for &slot_i32 in &step.columns.slots {
+            let slot = slot_i32 as u32;
+            let next_len = if !bucket.is_decode() {
+                step.columns
+                    .rows
+                    .calls
+                    .iter()
+                    .find(|c| c.slot == slot)
+                    .map_or(4, |c| {
+                        let last_tok =
+                            step.columns.rows.query_offsets[c.rows.end as usize] as usize - 1;
+                        step.columns.rows.positions[last_tok] as u32 + 1
+                    })
+            } else {
+                let base = prev_len.get(&slot).copied().unwrap_or_else(|| {
+                    step.columns
+                        .rows
+                        .calls
+                        .iter()
+                        .find(|c| c.slot == slot)
+                        .map_or(4, |c| {
+                            let first_tok =
+                                step.columns.rows.query_offsets[c.rows.start as usize] as usize;
+                            step.columns.rows.positions[first_tok] as u32
+                        })
+                });
+                base + accepted_for(decode_idx, slot)
+            };
+            prev_len.insert(slot, next_len);
+            lengths.push(next_len);
+        }
+        if bucket.is_decode() {
+            decode_idx += 1;
+        }
+        steps.push(StepOutputs {
+            rows: active,
+            chosen,
+            logits,
+            futures: vec![vec![0; 4]; step.columns.slots.len()],
+            lengths,
+            scored: true,
+            places,
+            inputs,
+        });
+    }
+    SuiteOutputs { steps }
+}
+
+#[test]
+fn doubly_rejected_speculative_drafts_are_excluded_from_jsd_and_b2_calibration() {
+    let batch = ReplayBatch {
+        seq: 21,
+        rows: (0..4_u64)
+            .map(|i| {
+                let toks: Vec<u32> = (0..8).map(|t| (i as u32 * 3 + t) % 15 + 1).collect();
+                sample_row(i + 1, &[], &toks, &[], ReplayKind::Prefill)
+            })
+            .collect(),
+    };
+    let mut shape = test_shape(8);
+    shape.drafts = 3;
+    let plan = CalibratedPlan::build(&batch, &shape, 16).expect("speculative plan");
+    let vocab = 8_usize;
+    // Slot 1 accepts 1 token on every decode step (`t = 1..3` rejected); slots 2..=4 accept 2
+    // tokens (`t = 2..3` rejected).
+    let accepted_for = |_d: usize, slot: u32| if slot == 1 { 1 } else { 2 };
+
+    let golden_full =
+        build_speculative_test_suite(&plan.full, vocab, true, accepted_for, |_, _, _, _| {});
+
+    // B/2 halves carry tiny natural noise on active tokens (`t < accepted_len`) AND a huge 0.36+
+    // JSD argmax-flip spike strictly on doubly-rejected draft positions (`t >= accepted_len`).
+    let cal_tally = calibrate(
+        &plan,
+        &[Some(golden_full.clone())],
+        &[],
+        |half, _forced, _phase| {
+            let half_out = build_speculative_test_suite(
+                half,
+                vocab,
+                true,
+                accepted_for,
+                |decode_idx, slot, t_in_stride, row| {
+                    let k = accepted_for(decode_idx, slot);
+                    if t_in_stride >= k {
+                        // Catastrophic spike on doubly-rejected draft: must NOT inflate B/2!
+                        row[0] = 0.0;
+                        row[1] = 4.5;
+                    } else if decode_idx == 0 && t_in_stride == 0 {
+                        // Benign natural FP noise (~0.002 nats) on committed root token.
+                        row[1] = 0.35;
+                    }
+                },
+            );
+            Ok::<_, anyhow::Error>(vec![Some(half_out)])
+        },
+    )
+    .expect("B/2 calibration");
+
+    // 4 followups * (3 rejected on slot 1 + 3*2 rejected on slots 2..4) = 36 rejected drafts per
+    // bisection; 2 bisections = 72 rejected draft rows.
+    assert_eq!(cal_tally.rows.rejected_draft_rows, 2 * 36);
+    assert_eq!(cal_tally.rows.non_finite_rows, 0);
+    assert_eq!(
+        cal_tally.rows.js.len() + cal_tally.rows.diverged_rows + cal_tally.rows.rejected_draft_rows,
+        cal_tally.rows.expected_rows
+    );
+    let cal = cal_tally.into_calibration();
+    assert!(
+        cal.eps_nat_max > 0.0 && cal.eps_nat_max < 0.01,
+        "B/2 calibration must stay tight on active tokens instead of inflating to rejected-draft \
+         spike: eps_nat_max={}",
+        cal.eps_nat_max
+    );
+
+    // Candidate with identical natural noise on active tokens + massive 0.36+ spike strictly on
+    // doubly-rejected draft positions (`t >= max(k_ref, k_cand)`) must be Admitted under alpha=2.0.
+    let good_cand = build_speculative_test_suite(
+        &plan.full,
+        vocab,
+        true,
+        accepted_for,
+        |decode_idx, slot, t_in_stride, row| {
+            let k = accepted_for(decode_idx, slot);
+            if t_in_stride >= k {
+                row[0] = 0.0;
+                row[1] = 5.0;
+            } else if decode_idx == 0 && t_in_stride == 0 {
+                row[1] = 0.35;
+            }
+        },
+    );
+    let good_tally = GateTally::of_refs(&plan.full, &[Some(&golden_full)], &[Some(&good_cand)]);
+    assert_eq!(good_tally.rejected_draft_rows, 36);
+    assert_eq!(good_tally.flips, 0);
+    assert_eq!(
+        good_tally.js.len() + good_tally.diverged_rows + good_tally.rejected_draft_rows,
+        good_tally.expected_rows
+    );
+    let good_metrics = good_tally.into_metrics(cal, 2.0);
+    assert_eq!(evaluate_gate(&good_metrics, 2.0), Verdict::Admitted);
+    assert!(good_metrics.d_max < 0.01);
+
+    // Because B/2 calibration was NOT inflated by rejected-draft spikes, a real ~0.05-nat bug on a
+    // committed token (`t = 0 < k`) is now strictly REFUSED under alpha = 2.0!
+    let bad_cand = build_speculative_test_suite(
+        &plan.full,
+        vocab,
+        true,
+        accepted_for,
+        |decode_idx, slot, t_in_stride, row| {
+            if decode_idx == 0 && slot == 1 && t_in_stride == 0 {
+                row[0] = 2.4;
+                row[1] = 2.0;
+            }
+        },
+    );
+    let bad_metrics = GateTally::of_refs(&plan.full, &[Some(&golden_full)], &[Some(&bad_cand)])
+        .into_metrics(cal, 2.0);
+    assert!(
+        matches!(evaluate_gate(&bad_metrics, 2.0), Verdict::Refused(_)),
+        "tightened B/2 bound ({}) must catch real committed-token divergence ({})",
+        bad_metrics.max_bound,
+        bad_metrics.d_max
+    );
+}
+
+#[test]
+fn single_side_speculative_acceptance_mismatch_is_scored_and_gated() {
+    let batch = ReplayBatch {
+        seq: 22,
+        rows: (0..4_u64)
+            .map(|i| {
+                let toks: Vec<u32> = (0..8).map(|t| (i as u32 * 5 + t) % 15 + 1).collect();
+                sample_row(i + 1, &[], &toks, &[], ReplayKind::Prefill)
+            })
+            .collect(),
+    };
+    let mut shape = test_shape(8);
+    shape.drafts = 3;
+    let plan = CalibratedPlan::build(&batch, &shape, 16).expect("speculative plan");
+    let vocab = 8_usize;
+
+    // Test both placed-row (`with_places = true`) and legacy step-order (`with_places = false`),
+    // and both mismatch directions `(k_ref = 1, k_cand = 3)` and `(k_ref = 3, k_cand = 1)`.
+    for with_places in [true, false] {
+        for (k_ref_slot1, k_cand_slot1) in [(1_u32, 3_u32), (3_u32, 1_u32)] {
+            let ref_suite = build_speculative_test_suite(
+                &plan.full,
+                vocab,
+                with_places,
+                |d, slot| if d == 0 && slot == 1 { k_ref_slot1 } else { 4 },
+                |_, _, _, _| {},
+            );
+            let cand_suite = build_speculative_test_suite(
+                &plan.full,
+                vocab,
+                with_places,
+                |d, slot| if d == 0 && slot == 1 { k_cand_slot1 } else { 4 },
+                |d, slot, t_in_stride, row| {
+                    if d == 0 && slot == 1 {
+                        if t_in_stride == 2 {
+                            // Active on the side with k = 3 (`t = 2 < max(1, 3)`): MUST be scored!
+                            row[0] = 0.0;
+                            row[1] = 4.5;
+                        } else if t_in_stride == 3 {
+                            // Rejected by BOTH sides (`t = 3 >= max(1, 3)`): MUST be excluded!
+                            row[0] = 0.0;
+                            row[2] = 6.0;
+                        }
+                    }
+                },
+            );
+
+            let tally = GateTally::of_refs(&plan.full, &[Some(&ref_suite)], &[Some(&cand_suite)]);
+            assert_eq!(
+                tally.rejected_draft_rows, 1,
+                "only slot 1 t=3 is doubly rejected (with_places={with_places}, \
+                 k_ref={k_ref_slot1}, k_cand={k_cand_slot1})"
+            );
+            assert_eq!(tally.non_finite_rows, 0);
+            assert_eq!(
+                tally.js.len() + tally.diverged_rows + tally.rejected_draft_rows,
+                tally.expected_rows
+            );
+            let metrics = tally.into_metrics(CalibrationBaseline::default(), 2.0);
+            assert!(
+                metrics.d_max > 0.25,
+                "single-side accepted position t=2 must be scored and caught (d_max={})",
+                metrics.d_max
+            );
+            assert_eq!(metrics.flips, 1);
+            assert_eq!(metrics.worst_rows[0].slot, 1);
+            assert_eq!(metrics.worst_rows[0].t_in_stride, 2);
+            assert_eq!(metrics.worst_rows[0].accepted_len, Some(3));
+            assert!(matches!(evaluate_gate(&metrics, 2.0), Verdict::Refused(_)));
+        }
+    }
+}
+
+#[test]
+fn non_finite_logits_in_rejected_speculative_draft_still_refuses_hard_gate() {
+    let batch = ReplayBatch {
+        seq: 23,
+        rows: (0..4_u64)
+            .map(|i| {
+                let toks: Vec<u32> = (0..8).map(|t| (i as u32 * 7 + t) % 15 + 1).collect();
+                sample_row(i + 1, &[], &toks, &[], ReplayKind::Prefill)
+            })
+            .collect(),
+    };
+    let mut shape = test_shape(8);
+    shape.drafts = 3;
+    let plan = CalibratedPlan::build(&batch, &shape, 16).expect("speculative plan");
+    let vocab = 8_usize;
+    let accepted_for = |d: usize, slot: u32| if d == 0 && slot == 1 { 1 } else { 4 };
+
+    let clean_ref =
+        build_speculative_test_suite(&plan.full, vocab, true, accepted_for, |_, _, _, _| {});
+
+    // 1. Candidate has NaN or +Inf strictly inside a doubly-rejected draft (`slot 1, t = 2 >= 1`).
+    for bad_value in [f32::NAN, f32::INFINITY] {
+        for with_places in [true, false] {
+            let ref_suite = build_speculative_test_suite(
+                &plan.full,
+                vocab,
+                with_places,
+                accepted_for,
+                |_, _, _, _| {},
+            );
+            let bad_cand = build_speculative_test_suite(
+                &plan.full,
+                vocab,
+                with_places,
+                accepted_for,
+                |d, slot, t_in_stride, row| {
+                    if d == 0 && slot == 1 && t_in_stride == 2 {
+                        row[3] = bad_value;
+                    }
+                },
+            );
+            let tally = GateTally::of_refs(&plan.full, &[Some(&ref_suite)], &[Some(&bad_cand)]);
+            assert_eq!(tally.non_finite_rows, 1);
+            // Slot 1 had 3 rejected drafts (t=1,2,3): t=1,3 are finite rejected, t=2 is non-finite.
+            assert_eq!(tally.rejected_draft_rows, 2);
+            let metrics = tally.into_metrics(CalibrationBaseline::default(), 2.0);
+            assert!(metrics.d_max.is_nan());
+            assert!(metrics.d_mean.is_nan());
+            assert_eq!(metrics.worst_rows[0].slot, 1);
+            assert_eq!(metrics.worst_rows[0].t_in_stride, 2);
+            assert_eq!(metrics.worst_rows[0].accepted_len, Some(1));
+            assert!(metrics.worst_rows[0].js.is_nan());
+            match evaluate_gate(&metrics, 2.0) {
+                Verdict::Refused(reason) => assert!(
+                    reason.contains("non-finite"),
+                    "unexpected refusal reason: {reason}"
+                ),
+                Verdict::Admitted => {
+                    panic!("non-finite logit {bad_value} in rejected draft must be refused")
+                }
+            }
+        }
+    }
+
+    // 2. NaN in a doubly-rejected draft during B/2 self-calibration also invalidates calibration.
+    let bad_cal = calibrate(&plan, &[Some(clean_ref)], &[], |half, _forced, _phase| {
+        let out = build_speculative_test_suite(
+            half,
+            vocab,
+            true,
+            accepted_for,
+            |d, slot, t_in_stride, row| {
+                if d == 0 && slot == 1 && t_in_stride == 2 {
+                    row[1] = f32::NAN;
+                }
+            },
+        );
+        Ok::<_, anyhow::Error>(vec![Some(out)])
+    })
+    .expect("calibrate returns tally")
+    .into_calibration();
+    assert!(bad_cal.non_finite_rows >= 1);
+    assert!(bad_cal.eps_nat_max.is_nan());
+    assert!(bad_cal.eps_nat_mean.is_nan());
 }

@@ -138,6 +138,12 @@ pub(crate) struct GateMetrics {
     pub(crate) draft_mismatches: usize,
     /// Scored rows skipped after speculative verification committed a different length.
     pub(crate) diverged_rows: usize,
+    /// Speculative draft rows rejected by BOTH reference and candidate
+    /// (`t_in_stride >= max(k_ref, k_cand)`). Checked for finite logits (`NaN`/`Inf`) under the
+    /// hard gate, but excluded from JSD / `l_inf` / argmax-flip scoring and `B/2` self-calibration
+    /// because neither side reads or commits them.
+    #[serde(default)]
+    pub(crate) rejected_draft_rows: usize,
     /// Number of rows with any non-finite logit (must be 0).
     pub(crate) non_finite_rows: usize,
     /// Number of bystander `PoisonPool` bytes tampered with (must be 0).
@@ -204,6 +210,7 @@ impl GateMetrics {
             context,
             rows = self.rows,
             diverged_rows = self.diverged_rows,
+            rejected_draft_rows = self.rejected_draft_rows,
             d_max = self.d_max,
             d_mean = self.d_mean,
             js_p50 = self.js_p50,
@@ -240,13 +247,26 @@ struct RowScratch {
 /// A pair of logits rows a tally compares: the reference's, then the candidate's.
 type RowPair<'a> = (&'a [f32], &'a [f32]);
 
-/// Per-row coordinates tracked alongside [`RowPair`] to populate [`WorstRow`] diagnostics.
+/// Per-row coordinates tracked alongside [`RowPair`] to populate [`WorstRow`] diagnostics and
+/// distinguish active verification positions (`t_in_stride < max(k_ref, k_cand)`) from
+/// doubly-rejected speculative draft slots.
 #[derive(Clone, Copy)]
 struct RowMeta {
     slot: u32,
     pos: u32,
     t_in_stride: u32,
     accepted_len: Option<u32>,
+    /// True strictly when BOTH reference and candidate rejected this speculative draft slot
+    /// (`t_in_stride >= max(k_ref, k_cand)`). Checked for finite logits under the hard gate, but
+    /// excluded from JSD / `l_inf` / argmax-flip scoring and `B/2` self-calibration.
+    rejected_draft: bool,
+}
+
+/// Result of evaluating one `(reference, candidate)` logits row pair in parallel.
+enum RowOutcome {
+    Scored { rel: f64, comparison: RowComparison },
+    RejectedFinite,
+    NonFinite,
 }
 
 /// Returns `(slot, plan_position_1based, t_in_stride)` for every active logits row emitted by
@@ -318,7 +338,9 @@ fn step_slot_accepted_lengths(
             .get(&slot)
             .copied()
             .or_else(|| first_slot_position(step, slot));
-        if let Some(delta) = prev.and_then(|prev| cur_len.checked_sub(prev)) {
+        if let Some(delta) = prev.and_then(|prev| cur_len.checked_sub(prev))
+            && delta > 0
+        {
             accepted.insert(slot, delta);
         }
     }
@@ -338,9 +360,78 @@ fn record_slot_lengths(
     }
 }
 
+/// One reference logits row indexed by `(slot, position)` in [`placed_rows`].
+struct PlacedRow<'a> {
+    context: u64,
+    logits: &'a [f32],
+    /// Committed token count (`1..=stride`) of the reference's speculative verification step for
+    /// this row's slot, when known from advancing `StepOutputs::lengths`.
+    accepted_len: Option<u32>,
+    /// Whether the reference actively verified/committed this position (`false` strictly for
+    /// rejected speculative draft slots `t_in_stride >= accepted_len`).
+    active: bool,
+}
+
 /// A reference's logits rows by slot and absolute position: for each, every context the
-/// reference computed it in, with the row ([`placed_rows`]).
-type PlacedRows<'a> = BTreeMap<(u32, u32), Vec<(u64, &'a [f32])>>;
+/// reference computed it in, with the row and its speculative activity ([`placed_rows`]).
+type PlacedRows<'a> = BTreeMap<(u32, u32), Vec<PlacedRow<'a>>>;
+
+/// Combines reference and candidate accepted lengths for a speculative step, taking the larger so
+/// any position committed by EITHER side is actively scored.
+fn combined_accepted_len(k_ref: Option<u32>, k_cand: Option<u32>) -> Option<u32> {
+    match (k_ref, k_cand) {
+        (Some(r), Some(c)) => Some(r.max(c)),
+        (Some(r), None) => Some(r),
+        (None, Some(c)) => Some(c),
+        (None, None) => None,
+    }
+}
+
+/// Computes per-row `(accepted_len, active)` for `step.places` from `step.lengths` and
+/// `prev_lengths`, updating `prev_lengths` in place.
+///
+/// Each distinct slot in `step.places` occupies a contiguous slice of `group_len` rows
+/// (`group_len == 1` for prefill or non-speculative decode; `group_len == stride > 1` for
+/// speculative verification) in exact `step.columns.slots` order matching `step.lengths`. When
+/// `step.lengths` is empty or does not match the slot runs, every row is treated as active.
+fn ref_step_row_activity(
+    step: &StepOutputs,
+    prev_lengths: &mut BTreeMap<u32, u32>,
+) -> Vec<(Option<u32>, bool)> {
+    let mut activity = vec![(None, true); step.places.len()];
+    if step.places.is_empty() || step.lengths.is_empty() {
+        return activity;
+    }
+
+    let mut groups: Vec<(u32, usize, usize, u32)> = Vec::new();
+    for (idx, place) in step.places.iter().enumerate() {
+        match groups.last_mut() {
+            Some(last) if last.0 == place.slot => last.2 += 1,
+            _ => groups.push((place.slot, idx, 1, place.position)),
+        }
+    }
+    if groups.len() != step.lengths.len() {
+        return activity;
+    }
+
+    for (&(slot, start, len, first_pos), &cur_len) in groups.iter().zip(&step.lengths) {
+        let prev = prev_lengths
+            .get(&slot)
+            .copied()
+            .or_else(|| first_pos.checked_sub(1));
+        if len > 1
+            && let Some(delta) = prev.and_then(|p| cur_len.checked_sub(p))
+            && delta > 0
+        {
+            for offset in 0..len {
+                let active = (offset as u32) < delta;
+                activity[start + offset] = (Some(delta), active);
+            }
+        }
+        prev_lengths.insert(slot, cur_len);
+    }
+    activity
+}
 
 /// One scored step of a gate tally, in `(rank, step)` order: malformed, or its compared rows, a
 /// range of the tally's row comparisons.
@@ -384,12 +475,13 @@ fn by_step_order<'a>(
         return;
     }
     let mut diverged = BTreeSet::new();
-    let mut prev_lengths = BTreeMap::new();
+    let mut prev_ref_lengths = BTreeMap::new();
+    let mut prev_cand_lengths = BTreeMap::new();
     let mut scored_cursor = 0_usize;
     for (index, step) in plan.steps.iter().enumerate() {
         let next = &candidate.steps[index];
         if !step.scored {
-            record_slot_lengths(step, next, &mut prev_lengths);
+            record_slot_lengths(step, next, &mut prev_cand_lengths);
             continue;
         }
         let kept = ref_scored[scored_cursor];
@@ -403,7 +495,8 @@ fn by_step_order<'a>(
                 label: other_steps.into(),
                 kind: StepKind::Malformed,
             });
-            record_slot_lengths(step, next, &mut prev_lengths);
+            record_slot_lengths(step, kept, &mut prev_ref_lengths);
+            record_slot_lengths(step, next, &mut prev_cand_lengths);
             continue;
         }
         let valid_shape = expected_rows > 0
@@ -417,14 +510,16 @@ fn by_step_order<'a>(
                 label: step.label.clone(),
                 kind: StepKind::Malformed,
             });
-            record_slot_lengths(step, next, &mut prev_lengths);
+            record_slot_lengths(step, kept, &mut prev_ref_lengths);
+            record_slot_lengths(step, next, &mut prev_cand_lengths);
             continue;
         }
         let width = kept.logits.len() / expected_rows;
 
         let slots = step.logits_slots(bucket);
         let coords = step_row_coords(step, bucket);
-        let accepted = step_slot_accepted_lengths(step, bucket, next, &prev_lengths);
+        let ref_accepted = step_slot_accepted_lengths(step, bucket, kept, &prev_ref_lengths);
+        let cand_accepted = step_slot_accepted_lengths(step, bucket, next, &prev_cand_lengths);
         let compared = |row: usize| slots.get(row).is_none_or(|slot| !diverged.contains(slot));
         let rows: Vec<usize> = (0..kept.rows).filter(|&row| compared(row)).collect();
         tally.diverged_rows += kept.rows - rows.len();
@@ -438,11 +533,16 @@ fn by_step_order<'a>(
                 .get(row_idx)
                 .copied()
                 .unwrap_or_else(|| (slots.get(row_idx).copied().unwrap_or(0), 0, 0));
+            let k_ref = ref_accepted.get(&slot).copied();
+            let k_cand = cand_accepted.get(&slot).copied();
+            let ref_active = k_ref.is_none_or(|k| t_in_stride < k);
+            let cand_active = k_cand.is_none_or(|k| t_in_stride < k);
             row_meta.push(RowMeta {
                 slot,
                 pos,
                 t_in_stride,
-                accepted_len: accepted.get(&slot).copied(),
+                accepted_len: combined_accepted_len(k_ref, k_cand),
+                rejected_draft: !ref_active && !cand_active,
             });
         }
         step_works.push(StepWork {
@@ -454,11 +554,13 @@ fn by_step_order<'a>(
             },
         });
 
-        // Count draft mismatches on speculative deployments when compared rows agree.
+        // Count draft mismatches on speculative deployments when active compared rows agree.
         let step_slots = &step.columns.slots[..];
         let alike = rows
             .iter()
-            .all(|&row| kept.chosen.get(row) == next.chosen.get(row));
+            .zip(&row_meta[start..start + rows.len()])
+            .filter(|(_, meta)| !meta.rejected_draft)
+            .all(|(&row, _)| kept.chosen.get(row) == next.chosen.get(row));
         if alike {
             tally.draft_mismatches += step_slots
                 .iter()
@@ -481,18 +583,25 @@ fn by_step_order<'a>(
                 diverged.insert(*slot as u32);
             }
         }
-        record_slot_lengths(step, next, &mut prev_lengths);
+        record_slot_lengths(step, kept, &mut prev_ref_lengths);
+        record_slot_lengths(step, next, &mut prev_cand_lengths);
     }
 }
 
-/// The logits rows of `steps` (a reference's scored steps) by what each predicts
-/// ([`RowPlace`](super::replay::RowPlace)): for each slot
-/// and absolute position, every context the reference computed it in, with its logits row.
-/// `None` when a step states no place for some of its rows, or logits that its rows do not
+/// The logits rows of `steps` (all steps of a reference suite, tracking speculative lengths across
+/// unscored and scored steps while indexing scored rows) by what each predicts
+/// ([`RowPlace`](super::replay::RowPlace)): for each slot and absolute position, every context the
+/// reference computed it in, with its logits row and speculative activity.
+/// `None` when a scored step states no place for some of its rows, or logits that its rows do not
 /// divide.
-fn placed_rows<'a>(steps: &[&'a StepOutputs]) -> Option<PlacedRows<'a>> {
+fn placed_rows<'a>(steps: &'a [StepOutputs]) -> Option<PlacedRows<'a>> {
     let mut rows = PlacedRows::new();
+    let mut prev_lengths = BTreeMap::new();
     for step in steps {
+        let activity = ref_step_row_activity(step, &mut prev_lengths);
+        if !step.scored {
+            continue;
+        }
         if step.rows == 0
             || step.places.len() != step.rows
             || step.logits.is_empty()
@@ -501,13 +610,34 @@ fn placed_rows<'a>(steps: &[&'a StepOutputs]) -> Option<PlacedRows<'a>> {
             return None;
         }
         let width = step.logits.len() / step.rows;
-        for (place, logits) in step.places.iter().zip(step.logits.chunks_exact(width)) {
+        for ((place, logits), (accepted_len, active)) in step
+            .places
+            .iter()
+            .zip(step.logits.chunks_exact(width))
+            .zip(activity)
+        {
             rows.entry((place.slot, place.position))
                 .or_default()
-                .push((place.context, logits));
+                .push(PlacedRow {
+                    context: place.context,
+                    logits,
+                    accepted_len,
+                    active,
+                });
         }
     }
     Some(rows)
+}
+
+/// Checks that both rows in a doubly-rejected speculative draft pair have identical non-empty
+/// vocabulary width and 100% finite logits (hard-gate check without softmax/JSD work).
+fn check_finite_pair(reference: &[f32], candidate: &[f32]) -> bool {
+    !reference.is_empty()
+        && reference.len() == candidate.len()
+        && reference
+            .iter()
+            .zip(candidate)
+            .all(|(&k, &n)| k.is_finite() && n.is_finite())
 }
 
 fn eval_row(
@@ -652,6 +782,9 @@ pub(crate) struct GateTally {
     pub(crate) flips: usize,
     pub(crate) draft_mismatches: usize,
     pub(crate) diverged_rows: usize,
+    /// Speculative draft rows rejected by both reference and candidate (finiteness-checked only).
+    #[serde(default)]
+    pub(crate) rejected_draft_rows: usize,
     pub(crate) expected_rows: usize,
     pub(crate) non_finite_rows: usize,
     pub(crate) suite_mismatch: bool,
@@ -745,7 +878,7 @@ impl GateTally {
                 );
                 continue;
             }
-            let Some(kept_rows) = placed_rows(&ref_scored) else {
+            let Some(kept_rows) = placed_rows(&reference.steps) else {
                 step_works.push(StepWork {
                     index: 0,
                     label: "reference rows whose places or logits its rows do not match".into(),
@@ -796,23 +929,35 @@ impl GateTally {
                         continue;
                     };
                     tally.expected_rows += 1;
-                    let meta = RowMeta {
-                        slot: place.slot,
-                        pos: place.position,
-                        t_in_stride: coords.get(row).map_or(0, |&(_, _, t)| t),
-                        accepted_len: accepted.get(&place.slot).copied(),
-                    };
-                    match kept.iter().find(|(context, _)| *context == place.context) {
-                        Some(&(_, logits)) if logits.len() == width => {
+                    let t_in_stride = coords.get(row).map_or(0, |&(_, _, t)| t);
+                    let cand_accepted = accepted.get(&place.slot).copied();
+                    let cand_active = cand_accepted.is_none_or(|k| t_in_stride < k);
+                    match kept.iter().find(|row_ref| row_ref.context == place.context) {
+                        Some(row_ref) if row_ref.logits.len() == width => {
                             let lo = row * width;
-                            row_tasks.push((logits, &next.logits[lo..lo + width]));
-                            row_meta.push(meta);
+                            row_tasks.push((row_ref.logits, &next.logits[lo..lo + width]));
+                            row_meta.push(RowMeta {
+                                slot: place.slot,
+                                pos: place.position,
+                                t_in_stride,
+                                accepted_len: combined_accepted_len(
+                                    row_ref.accepted_len,
+                                    cand_accepted,
+                                ),
+                                rejected_draft: !row_ref.active && !cand_active,
+                            });
                             compared += 1;
                         }
                         Some(_) => {
                             // The same prediction with logits of another width: malformed.
                             row_tasks.push((&[], &next.logits[row * width..(row + 1) * width]));
-                            row_meta.push(meta);
+                            row_meta.push(RowMeta {
+                                slot: place.slot,
+                                pos: place.position,
+                                t_in_stride,
+                                accepted_len: cand_accepted,
+                                rejected_draft: false,
+                            });
                             compared += 1;
                         }
                         None => tally.diverged_rows += 1,
@@ -851,9 +996,25 @@ impl GateTally {
             }
         }
 
-        // Evaluate all compared logits rows in parallel across bounded host threads.
+        // Evaluate all compared logits rows in parallel across bounded host threads: active
+        // positions run full JSD / L1 / argmax evaluation, while doubly-rejected speculative draft
+        // slots run the hard-gate finiteness and width check without polluting JSD or B/2 noise.
         let total_rows = row_tasks.len();
-        let row_results: Vec<(f64, Option<RowComparison>)> = if total_rows == 0 {
+        let eval_task = |(kept, next): RowPair<'_>, meta: RowMeta, scratch: &mut RowScratch| {
+            if meta.rejected_draft {
+                if check_finite_pair(kept, next) {
+                    RowOutcome::RejectedFinite
+                } else {
+                    RowOutcome::NonFinite
+                }
+            } else {
+                match eval_row(kept, next, scratch) {
+                    (rel, Some(comparison)) => RowOutcome::Scored { rel, comparison },
+                    (_, None) => RowOutcome::NonFinite,
+                }
+            }
+        };
+        let row_results: Vec<RowOutcome> = if total_rows == 0 {
             Vec::new()
         } else {
             let threads = std::thread::available_parallelism()
@@ -863,19 +1024,22 @@ impl GateTally {
                 let mut scratch = RowScratch::default();
                 row_tasks
                     .iter()
-                    .map(|&(kept, next)| eval_row(kept, next, &mut scratch))
+                    .zip(&row_meta)
+                    .map(|(&pair, &meta)| eval_task(pair, meta, &mut scratch))
                     .collect()
             } else {
                 let chunk_size = total_rows.div_ceil(threads);
-                let chunks: Vec<Vec<(f64, Option<RowComparison>)>> = std::thread::scope(|scope| {
+                let chunks: Vec<Vec<RowOutcome>> = std::thread::scope(|scope| {
                     let handles: Vec<_> = row_tasks
                         .chunks(chunk_size)
-                        .map(|chunk| {
+                        .zip(row_meta.chunks(chunk_size))
+                        .map(|(task_chunk, meta_chunk)| {
                             scope.spawn(move || {
                                 let mut scratch = RowScratch::default();
-                                chunk
+                                task_chunk
                                     .iter()
-                                    .map(|&(kept, next)| eval_row(kept, next, &mut scratch))
+                                    .zip(meta_chunk)
+                                    .map(|(&pair, &meta)| eval_task(pair, meta, &mut scratch))
                                     .collect::<Vec<_>>()
                             })
                         })
@@ -910,13 +1074,16 @@ impl GateTally {
                 StepKind::Rows { start, len } => {
                     let mut step_max_js = 0.0_f64;
                     let mut step_non_finite = false;
-                    for (&meta, &(rel, row)) in row_meta[start..start + len]
+                    for (&meta, outcome) in row_meta[start..start + len]
                         .iter()
                         .zip(&row_results[start..start + len])
                     {
-                        tally.l_inf = combine(tally.l_inf, rel);
-                        match row {
-                            Some(row) => {
+                        match *outcome {
+                            RowOutcome::Scored {
+                                rel,
+                                comparison: row,
+                            } => {
+                                tally.l_inf = combine(tally.l_inf, rel);
                                 tally.js.push(row.js);
                                 tally.l1.push(row.l1);
                                 tally.flips += usize::from(row.flipped);
@@ -934,7 +1101,10 @@ impl GateTally {
                                     });
                                 }
                             }
-                            None => {
+                            RowOutcome::RejectedFinite => {
+                                tally.rejected_draft_rows += 1;
+                            }
+                            RowOutcome::NonFinite => {
                                 tally.non_finite_rows += 1;
                                 tally.l_inf = f64::NAN;
                                 step_non_finite = true;
@@ -1094,6 +1264,7 @@ impl GateTally {
         self.flips += later.flips;
         self.draft_mismatches += later.draft_mismatches;
         self.diverged_rows += later.diverged_rows;
+        self.rejected_draft_rows += later.rejected_draft_rows;
         self.expected_rows += later.expected_rows;
         self.non_finite_rows += later.non_finite_rows;
         self.suite_mismatch |= later.suite_mismatch;
@@ -1111,8 +1282,8 @@ impl GateTally {
     /// so `LazySkipOnNonZeroDiff` is enforced by `hlse-core`.
     pub(crate) fn is_exact_zero_match(&self, reordered: bool) -> bool {
         let all_zero = self.js.iter().all(|&js| js == 0.0);
-        let incomplete_coverage =
-            self.expected_rows > 0 && self.js.len() + self.diverged_rows < self.expected_rows;
+        let incomplete_coverage = self.expected_rows > 0
+            && self.js.len() + self.diverged_rows + self.rejected_draft_rows < self.expected_rows;
         let summary = hlse_core::sanitizer::ReplayTallySummary {
             rows: self.js.len() as u64,
             d_max_zero: all_zero,
@@ -1141,8 +1312,9 @@ impl GateTally {
         placements: usize,
     ) -> CalibrationBaseline {
         let rows = self.js.len();
-        let incomplete =
-            rows == 0 || (self.expected_rows > 0 && rows + self.diverged_rows < self.expected_rows);
+        let incomplete = rows == 0
+            || (self.expected_rows > 0
+                && rows + self.diverged_rows + self.rejected_draft_rows < self.expected_rows);
         let invalid = self.non_finite_rows > 0 || self.suite_mismatch || incomplete;
         let (eps_nat_max, eps_nat_mean) = if invalid {
             (f64::NAN, f64::NAN)
@@ -1172,8 +1344,9 @@ impl GateTally {
         tolerance: f64,
     ) -> GateMetrics {
         let rows = self.js.len();
-        let incomplete =
-            rows == 0 || (self.expected_rows > 0 && rows + self.diverged_rows < self.expected_rows);
+        let incomplete = rows == 0
+            || (self.expected_rows > 0
+                && rows + self.diverged_rows + self.rejected_draft_rows < self.expected_rows);
         let (d_max, d_mean, l1_mean, js_p50, js_p95) =
             if self.non_finite_rows > 0 || self.suite_mismatch || incomplete {
                 (f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN)
@@ -1211,6 +1384,7 @@ impl GateTally {
             flips: self.flips,
             draft_mismatches: self.draft_mismatches,
             diverged_rows: self.diverged_rows,
+            rejected_draft_rows: self.rejected_draft_rows,
             non_finite_rows: self.non_finite_rows,
             poison_tampered_bytes: self.poison_tampered_bytes,
             poison_tampering: self.poison_tampering,
@@ -1316,11 +1490,13 @@ pub(crate) fn evaluate_gate(metrics: &GateMetrics, tolerance: f64) -> Verdict {
     if metrics.rows == 0 {
         failed.push("no scored logits rows were produced".to_owned());
     } else if metrics.expected_rows > 0
-        && metrics.rows + metrics.diverged_rows < metrics.expected_rows
+        && metrics.rows + metrics.diverged_rows + metrics.rejected_draft_rows
+            < metrics.expected_rows
     {
         failed.push(format!(
-            "incomplete replay coverage: compared {} (+ {} diverged) of {} expected scored rows",
-            metrics.rows, metrics.diverged_rows, metrics.expected_rows
+            "incomplete replay coverage: compared {} (+ {} diverged, {} rejected drafts) of {} \
+             expected scored rows",
+            metrics.rows, metrics.diverged_rows, metrics.rejected_draft_rows, metrics.expected_rows
         ));
     }
     if !failed.is_empty() {
