@@ -15,10 +15,14 @@
 //! - **Placing.** An exposure's ranges each take a place of their bytes in the staging of the
 //!   peer on the range's end (a GPU, or host storage): a READ's ranges are copied into their
 //!   places before the exposure is reported, so the peer reads a copy of them as they were then.
-//! - **Release.** A place returns to its staging when its exposure ends. A peer's staging grows
-//!   by whole chunks as its live exposures need, bounded by `peer_staging_bytes` when configured
-//!   unless one exposure needs more, and ends when its connection ends and no exposure holds it: its registrations are undone, then
-//!   its storage released.
+//!   Concurrent exposures from the same peer share the live staging and pack into its existing
+//!   chunks where they fit; new chunks are allocated on demand as live exposures need.
+//! - **Release.** A place returns to its chunk when its exposure ends or rolls back. The instant
+//!   all places carved from a chunk have returned (`live_places == 0`), the chunk is removed from
+//!   the staging and dropped outside the staging lock: its RDMA registration is undone, its
+//!   mapping and physical backing are released, deferred CUDA teardown flushes before
+//!   `StorageTag::Staging` lowers back to 0, and its GPU context hold ends. No idle chunk and no
+//!   permanent GPU hold remain between exposures.
 //!
 //! The bytes a place holds before a copy into it are whatever the staging held: a peer reads
 //! only the places of its own exposures, so it reads nothing of another peer.
@@ -41,35 +45,52 @@ pub(crate) fn alignment() -> u64 {
 }
 
 /// What a staging's new chunk is made of: the end it lies at, the GPU of device storage with
-/// every GPU that can address it and the hold on it, and how this process makes storage there.
+/// every GPU that can address it (without pinning a permanent [`Hold`]), and how live GPU
+/// sessions drop entries for a chunk's mapping on teardown.
 pub(super) struct Origin {
     pub(super) end: LinkEnd,
-    pub(super) device: Option<(DeviceId, Vec<DeviceId>, Hold)>,
+    pub(super) device: Option<(DeviceId, Vec<DeviceId>)>,
     pub(super) on_drop: Arc<dyn Fn(u64) + Send + Sync>,
 }
 
-/// The staging of one peer connection on one end, for one transport.
+/// The staging of one peer connection on one end, for one transport, while at least one exposure
+/// uses it.
 pub(super) struct Staging {
     transport: Transport,
     origin: Origin,
     state: Mutex<Vec<Chunk>>,
 }
 
-/// One chunk of a staging: storage this process created, registered with the agent of the
-/// staging's transport, and the free byte ranges of it, in the order of their offsets.
+/// One live chunk of a staging: storage this process created, registered with the agent of the
+/// staging's transport, the free byte ranges of it in offset order, and the count of outstanding
+/// places carved from it. When `live_places` returns to 0, the chunk is removed and dropped
+/// immediately outside `Staging::state`.
 struct Chunk {
     storage: Arc<Storage>,
     free: Vec<(u64, u64)>,
+    live_places: usize,
 }
 
-/// A chunk's storage. Fields drop in order: the mapping first, whose last reference undoes its
-/// registration and unmaps it, then the reservation of device storage in the GPU's quotas, which
-/// ends once the storage is free, then the hold on its GPU, which keeps the GPU's session, in
-/// which the device storage is mapped and registered, open until then.
-struct Storage {
+/// Physical backing and quota/context ownership of one staging chunk.
+///
+/// Fields drop strictly in declaration order on both normal teardown and any early error inside
+/// [`Staging::create`]:
+/// 1. `mapping` first, whose last reference invokes `on_drop` (`Contexts::forget`), undoing its
+///    RDMA registration before unmapping its device `PeerMapping` and closing its descriptor;
+/// 2. `_reserved` second, queuing `Release::Staging` on `hlse-transfer-release`, which flushes
+///    deferred CUDA unmap/release (`platform::reclaim::flush`) before lowering
+///    `StorageTag::Staging`;
+/// 3. `_hold` last, keeping the GPU's session open until then and enqueuing any deferred
+///    `Release::Session` strictly behind `Release::Staging` on the same FIFO release queue.
+struct ChunkBacking {
     mapping: Arc<Mapping>,
     _reserved: Option<StagingReservation>,
     _hold: Option<Hold>,
+}
+
+/// A chunk's storage: its drop-ordered [`ChunkBacking`], local copy reach, and transport handle.
+struct Storage {
+    backing: ChunkBacking,
     /// Where this process's copies reach the storage.
     reach: Reach,
     /// The registration, which a peer's operations name.
@@ -84,10 +105,14 @@ enum Reach {
     Host,
 }
 
-/// A place of an exposure in its peer's staging. Dropping it returns its bytes to the staging.
+/// A place of an exposure in its peer's staging. Dropping it returns its bytes to its chunk and
+/// immediately releases the chunk if no other place remains in it.
+///
+/// `storage` is declared before `staging` so any final chunk teardown completes before the
+/// enclosing `Staging` shell drops.
 pub(super) struct Place {
-    staging: Arc<Staging>,
     storage: Arc<Storage>,
+    staging: Arc<Staging>,
     offset: u64,
     bytes: u64,
     /// Set by [`release_places`] when its bytes were already returned under a batched staging lock.
@@ -112,7 +137,10 @@ impl Place {
                 self.bytes
             ));
         }
-        self.storage.mapping.host_ptr(self.offset, bytes, write)
+        self.storage
+            .backing
+            .mapping
+            .host_ptr(self.offset, bytes, write)
     }
 
     /// A lease of the place's first `bytes` bytes, device storage of its chunk, which shares the
@@ -141,22 +169,57 @@ impl Drop for Place {
     }
 }
 
-/// Returns every place already carved in a failing `place_many` batch back to its chunk's free
-/// list while holding `Staging::state`.
-fn rollback_allocated(chunks: &mut [Chunk], allocated: Vec<(Arc<Storage>, u64, u64)>) {
-    for (storage, offset, prev_bytes) in allocated {
-        let prev_wanted = prev_bytes.next_multiple_of(alignment());
-        if let Some(chunk) = chunks
-            .iter_mut()
-            .find(|chunk| Arc::ptr_eq(&chunk.storage, &storage))
-        {
-            give(&mut chunk.free, offset, prev_wanted);
-        }
+/// Returns one carved range `[offset, offset + wanted)` back to its chunk inside `chunks`.
+/// When that returns the chunk's final live place (`live_places == 0`), removes and returns the
+/// emptied [`Chunk`] so the caller drops it outside `Staging::state`.
+fn return_to_chunk(
+    chunks: &mut Vec<Chunk>,
+    storage: &Arc<Storage>,
+    offset: u64,
+    wanted: u64,
+) -> Option<Chunk> {
+    let index = chunks
+        .iter()
+        .position(|chunk| Arc::ptr_eq(&chunk.storage, storage))?;
+    let chunk = &mut chunks[index];
+    give(&mut chunk.free, offset, wanted);
+    debug_assert!(
+        chunk.live_places > 0,
+        "staging chunk live_places underflow on place return"
+    );
+    chunk.live_places = chunk.live_places.saturating_sub(1);
+    if chunk.live_places == 0 {
+        debug_assert_eq!(
+            chunk.free,
+            vec![(0, chunk.storage.backing.mapping.bytes())],
+            "emptied staging chunk must coalesce to its entire byte range"
+        );
+        Some(chunks.swap_remove(index))
+    } else {
+        None
     }
 }
 
+/// Returns every place already carved in a failing `place_many` batch back to its chunk while
+/// holding `Staging::state`, collecting every chunk that became completely idle to drop outside
+/// the lock.
+fn rollback_allocated(
+    chunks: &mut Vec<Chunk>,
+    allocated: &[(Arc<Storage>, u64, u64)],
+) -> Vec<Chunk> {
+    let mut emptied = Vec::new();
+    for (storage, offset, prev_bytes) in allocated {
+        let prev_wanted = prev_bytes.next_multiple_of(alignment());
+        if let Some(chunk) = return_to_chunk(chunks, storage, *offset, prev_wanted) {
+            emptied.push(chunk);
+        }
+    }
+    emptied
+}
+
 /// Returns every place in `places` to its owning [`Staging`], taking each staging's lock once
-/// across all places that belong to it rather than once per place.
+/// across all places that belong to it rather than once per place, and dropping any chunks that
+/// become idle outside every staging lock.
 pub(super) fn release_places(mut places: Vec<Place>) {
     if places.len() <= 1 {
         drop(places);
@@ -167,6 +230,7 @@ pub(super) fn release_places(mut places: Vec<Place>) {
         let key = Arc::as_ptr(&place.staging) as usize;
         by_staging.entry(key).or_default().push(index);
     }
+    let mut emptied = Vec::new();
     for indices in by_staging.into_values() {
         let staging = Arc::clone(&places[indices[0]].staging);
         let mut chunks = ::service::lock(&staging.state);
@@ -176,15 +240,16 @@ pub(super) fn release_places(mut places: Vec<Place>) {
                 continue;
             }
             let wanted = place.bytes.next_multiple_of(alignment());
-            if let Some(chunk) = chunks
-                .iter_mut()
-                .find(|chunk| Arc::ptr_eq(&chunk.storage, &place.storage))
+            if let Some(chunk) = return_to_chunk(&mut chunks, &place.storage, place.offset, wanted)
             {
-                give(&mut chunk.free, place.offset, wanted);
+                emptied.push(chunk);
             }
             place.released = true;
         }
     }
+    // Drop emptied chunk descriptors and then `places` outside every `Staging::state` lock so
+    // RDMA deregistration and `Contexts::forget` never run under a staging mutex.
+    drop(emptied);
     drop(places);
 }
 
@@ -200,22 +265,30 @@ impl Staging {
     /// Allocates one place per entry in `sizes`, creating new chunks outside `self.state` so
     /// concurrent chunk creation, quota RPCs, and RDMA registration never block place release or
     /// allocation on existing chunks. On error, rolls back every place reserved earlier in the
-    /// batch so nothing leaks in the staging.
+    /// batch and immediately drops any chunk that becomes idle outside `self.state`.
     pub(super) fn place_many(
         self: &Arc<Self>,
         background: &Background,
+        hold: Option<&Hold>,
         sizes: &[u64],
         mut register: impl FnMut(Transport, &Mapping, Option<&Hold>) -> Result<RegionHandle, String>,
     ) -> Result<Vec<Place>, String> {
         if sizes.is_empty() {
             return Ok(Vec::new());
         }
+        let align = alignment();
+        for &bytes in sizes {
+            if bytes.checked_next_multiple_of(align).is_none() {
+                return Err(format!("a staging place of {bytes} bytes overflows"));
+            }
+        }
         let mut allocated: Vec<(Arc<Storage>, u64, u64)> = Vec::with_capacity(sizes.len());
         let mut chunks = ::service::lock(&self.state);
         for (idx, &bytes) in sizes.iter().enumerate() {
-            let wanted = bytes.next_multiple_of(alignment());
+            let wanted = bytes.next_multiple_of(align);
             let found = chunks.iter_mut().find_map(|chunk| {
                 let offset = take(&mut chunk.free, wanted)?;
+                chunk.live_places += 1;
                 Some((Arc::clone(&chunk.storage), offset))
             });
             match found {
@@ -227,26 +300,33 @@ impl Staging {
                     // registration so other helpers can return or take places on existing chunks.
                     let remaining: u64 = sizes[idx..]
                         .iter()
-                        .map(|b| b.next_multiple_of(alignment()))
+                        .map(|b| b.checked_next_multiple_of(align).unwrap_or(u64::MAX))
                         .fold(0u64, u64::saturating_add);
                     drop(chunks);
                     let created =
-                        match self.create(background, remaining.max(wanted), &mut register) {
+                        match self.create(background, remaining.max(wanted), hold, &mut register) {
                             Ok(storage) => Arc::new(storage),
                             Err(error) => {
-                                let mut chunks = ::service::lock(&self.state);
-                                rollback_allocated(&mut chunks, allocated);
+                                let emptied = {
+                                    let mut chunks = ::service::lock(&self.state);
+                                    rollback_allocated(&mut chunks, &allocated)
+                                };
+                                drop(emptied);
+                                drop(allocated);
                                 return Err(error);
                             }
                         };
-                    let mut free = vec![(0, created.mapping.bytes())];
+                    let mut free = vec![(0, created.backing.mapping.bytes())];
                     let Some(offset) = take(&mut free, wanted) else {
-                        {
+                        let emptied = {
                             let mut chunks = ::service::lock(&self.state);
-                            rollback_allocated(&mut chunks, allocated);
-                        }
-                        // Drop `created` outside `self.state`: its mapping's last reference
-                        // undoes its registration, which takes the agent's locks.
+                            rollback_allocated(&mut chunks, &allocated)
+                        };
+                        // Drop emptied chunks, rolled-back allocations, and `created` outside
+                        // `self.state`: a mapping's last reference undoes its RDMA registration,
+                        // which takes the transport agent's locks.
+                        drop(emptied);
+                        drop(allocated);
                         drop(created);
                         return Err("a new staging chunk holds no place".into());
                     };
@@ -254,6 +334,7 @@ impl Staging {
                     chunks.push(Chunk {
                         storage: Arc::clone(&created),
                         free,
+                        live_places: 1,
                     });
                     allocated.push((created, offset, bytes));
                 }
@@ -268,24 +349,23 @@ impl Staging {
 
     fn made(self: &Arc<Self>, storage: &Arc<Storage>, offset: u64, bytes: u64) -> Place {
         Place {
-            staging: Arc::clone(self),
             storage: Arc::clone(storage),
+            staging: Arc::clone(self),
             offset,
             bytes,
             released: false,
         }
     }
 
-    /// Returns a place's bytes to its chunk, merged with the free ranges beside them.
+    /// Returns a place's bytes to its chunk, merged with adjacent free ranges, and immediately
+    /// drops the chunk outside `self.state` if no live place remains in it.
     fn give_back(&self, storage: &Arc<Storage>, offset: u64, bytes: u64) {
         let wanted = bytes.next_multiple_of(alignment());
-        let mut chunks = ::service::lock(&self.state);
-        if let Some(chunk) = chunks
-            .iter_mut()
-            .find(|chunk| Arc::ptr_eq(&chunk.storage, storage))
-        {
-            give(&mut chunk.free, offset, wanted);
-        }
+        let emptied = {
+            let mut chunks = ::service::lock(&self.state);
+            return_to_chunk(&mut chunks, storage, offset, wanted)
+        };
+        drop(emptied);
     }
 
     /// Creates `bytes` of writable storage at the staging's end and registers it with its
@@ -294,6 +374,7 @@ impl Staging {
         &self,
         background: &Background,
         bytes: u64,
+        hold: Option<&Hold>,
         register: impl FnOnce(Transport, &Mapping, Option<&Hold>) -> Result<RegionHandle, String>,
     ) -> Result<Storage, String> {
         let Origin {
@@ -301,26 +382,37 @@ impl Staging {
             device,
             on_drop,
         } = &self.origin;
-        let (mapping, reserved, hold) = match device {
-            Some((device, readers, hold)) => {
+        let backing = match device {
+            Some((device, readers)) => {
+                let hold = hold.ok_or_else(|| {
+                    "a device staging chunk requires an active GPU context hold".to_owned()
+                })?;
                 // Device storage counts in the GPU's quotas at its whole size, reserved before
                 // it is created.
                 let granularity = platform::PhysicalAllocation::granularity(background, *device)
                     .map_err(|error| format!("the device storage granularity: {error}"))?;
-                let bytes = bytes.next_multiple_of(granularity as u64);
+                let bytes = bytes
+                    .checked_next_multiple_of(granularity as u64)
+                    .ok_or_else(|| format!("a staging chunk of {bytes} bytes overflows"))?;
                 let reserved = hold.reserve_staging(bytes)?;
                 // A staging is copied and registered by this process alone and never exposed by
                 // a fabric handle: its creating handle goes, and this process's import of the
                 // descriptor keeps the storage.
-                let (descriptor, bytes, _) = super::device_storage(background, *device, bytes)?;
+                let (descriptor, actual_bytes, _) =
+                    super::device_storage(background, *device, bytes)?;
+                debug_assert_eq!(actual_bytes, bytes);
                 let mapping = Mapping::created(
                     end.clone(),
-                    bytes,
+                    actual_bytes,
                     descriptor,
                     Some((*device, readers.clone())),
                     Arc::clone(on_drop),
                 );
-                (mapping, Some(reserved), Some(hold.clone()))
+                ChunkBacking {
+                    mapping: Arc::new(mapping),
+                    _reserved: Some(reserved),
+                    _hold: Some(hold.clone()),
+                }
             }
             None => {
                 let (descriptor, bytes) =
@@ -328,31 +420,33 @@ impl Staging {
                         .map_err(|error| format!("creating host storage for a staging: {error}"))?;
                 let mapping =
                     Mapping::created(end.clone(), bytes, descriptor, None, Arc::clone(on_drop));
-                (mapping, None, None)
+                ChunkBacking {
+                    mapping: Arc::new(mapping),
+                    _reserved: None,
+                    _hold: None,
+                }
             }
         };
-        let region = register(self.transport, &mapping, hold.as_ref())?;
-        let reach = match &hold {
+        let region = register(self.transport, &backing.mapping, backing._hold.as_ref())?;
+        let reach = match &backing._hold {
             Some(hold) => Reach::Device(
                 hold.session(background)?
-                    .device_range(background, &mapping)?,
+                    .device_range(background, &backing.mapping)?,
             ),
             None => {
                 // Fault and cache the host mapping before the staging chunk is published.
-                let _ = mapping.host_address()?;
+                let _ = backing.mapping.host_address()?;
                 Reach::Host
             }
         };
         tracing::info!(
             ?end,
-            bytes = mapping.bytes(),
+            bytes = backing.mapping.bytes(),
             transport = ?self.transport,
             "registered a peer's staging"
         );
         Ok(Storage {
-            mapping: Arc::new(mapping),
-            _reserved: reserved,
-            _hold: hold,
+            backing,
             reach,
             region,
         })
@@ -548,14 +642,20 @@ mod tests {
     }
 
     #[test]
-    fn place_many_and_release_places_coalesce_free_list_and_roll_back_on_error() {
+    fn place_many_and_release_places_drop_idle_chunks_and_roll_back_on_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         platform::background::run(platform::Admission::Immediate, |background| {
+            let dropped_mappings = Arc::new(AtomicUsize::new(0));
+            let dropped_hook = Arc::clone(&dropped_mappings);
             let staging = Arc::new(Staging::new(
                 Transport::Mooncake,
                 Origin {
                     end: LinkEnd::Host,
                     device: None,
-                    on_drop: Arc::new(|_| {}),
+                    on_drop: Arc::new(move |_| {
+                        dropped_hook.fetch_add(1, Ordering::AcqRel);
+                    }),
                 },
             ));
 
@@ -566,7 +666,9 @@ mod tests {
             // Allocate 64 page-aligned places in a single lock, verify disjointness and contiguity.
             let align = alignment();
             let sizes = vec![align; 64];
-            let places = staging.place_many(background, &sizes, dummy_reg).unwrap();
+            let mut places = staging
+                .place_many(background, None, &sizes, dummy_reg)
+                .unwrap();
             assert_eq!(places.len(), 64);
             for (i, place) in places.iter().enumerate() {
                 assert_eq!(place.offset, i as u64 * align);
@@ -574,7 +676,12 @@ mod tests {
             }
             let (chunk_bytes, free_after_alloc) = {
                 let state = ::service::lock(&staging.state);
-                (state[0].storage.mapping.bytes(), state[0].free.clone())
+                assert_eq!(state.len(), 1);
+                assert_eq!(state[0].live_places, 64);
+                (
+                    state[0].storage.backing.mapping.bytes(),
+                    state[0].free.clone(),
+                )
             };
             let expected_free = if chunk_bytes > 64 * align {
                 vec![(64 * align, chunk_bytes - 64 * align)]
@@ -583,25 +690,100 @@ mod tests {
             };
             assert_eq!(free_after_alloc, expected_free);
 
-            // Batch release returns all 64 places in one lock, coalescing back to the whole chunk.
-            release_places(places);
-            let free_after_release = ::service::lock(&staging.state)[0].free.clone();
-            assert_eq!(free_after_release, vec![(0, chunk_bytes)]);
+            // Releasing 63 of 64 places keeps the chunk alive and coalesces the freed range.
+            let tail = places.split_off(1);
+            release_places(tail);
+            {
+                let state = ::service::lock(&staging.state);
+                assert_eq!(state.len(), 1);
+                assert_eq!(state[0].live_places, 1);
+                assert_eq!(state[0].free, vec![(align, chunk_bytes - align)]);
+            }
+            assert_eq!(dropped_mappings.load(Ordering::Acquire), 0);
 
-            // A failing registration when a second chunk is needed rolls back earlier batch places.
+            // A failing registration when a second chunk is needed drops the failed chunk's
+            // mapping immediately and rolls back earlier batch places into chunk 0 without
+            // disturbing the still-live first place.
             let fail_on_new_chunk = |_: Transport, _: &Mapping, _: Option<&Hold>| {
                 Err("simulated registration failure".to_owned())
             };
             let err = staging
-                .place_many(background, &[align, chunk_bytes + align], fail_on_new_chunk)
+                .place_many(
+                    background,
+                    None,
+                    &[align, chunk_bytes + align],
+                    fail_on_new_chunk,
+                )
                 .err()
                 .unwrap();
             assert!(err.contains("simulated registration failure"), "{err}");
-            assert_eq!(
-                ::service::lock(&staging.state)[0].free,
-                vec![(0, chunk_bytes)],
-                "first place in failed batch must be rolled back"
+            assert_eq!(dropped_mappings.load(Ordering::Acquire), 1);
+            {
+                let state = ::service::lock(&staging.state);
+                assert_eq!(state.len(), 1);
+                assert_eq!(state[0].live_places, 1);
+                assert_eq!(
+                    state[0].free,
+                    vec![(align, chunk_bytes - align)],
+                    "first place in failed batch must be rolled back"
+                );
+            }
+
+            // Dropping the final live place immediately removes and drops chunk 0.
+            release_places(places);
+            assert!(
+                ::service::lock(&staging.state).is_empty(),
+                "emptied chunk must be removed immediately"
             );
+            assert_eq!(dropped_mappings.load(Ordering::Acquire), 2);
+
+            // Overflowing sizes are rejected upfront without creating any chunk.
+            let overflow_err = staging
+                .place_many(background, None, &[align, u64::MAX], dummy_reg)
+                .err()
+                .unwrap();
+            assert!(overflow_err.contains("overflows"), "{overflow_err}");
+            assert!(::service::lock(&staging.state).is_empty());
+            assert_eq!(dropped_mappings.load(Ordering::Acquire), 2);
+
+            // Mid-batch rollback when a chunk's only other live place drops while chunk 2 is being
+            // created: rolling back batch place 0 makes chunk 0 completely idle and drops it
+            // immediately outside `self.state`.
+            let peer_places = staging
+                .place_many(background, None, &[align, align], dummy_reg)
+                .unwrap();
+            let chunk_bytes = ::service::lock(&staging.state)[0]
+                .storage
+                .backing
+                .mapping
+                .bytes();
+            let mut peer_places = peer_places;
+            let free_slot = peer_places.split_off(1);
+            release_places(free_slot);
+            let mut peer_places = Some(peer_places);
+            let err = staging
+                .place_many(
+                    background,
+                    None,
+                    &[align, chunk_bytes + align],
+                    |_, _, _| {
+                        // Drop the concurrent exposure's remaining place while batch 2 is outside
+                        // `staging.state` creating chunk 2, then fail chunk 2's registration.
+                        if let Some(held) = peer_places.take() {
+                            release_places(held);
+                        }
+                        Err("chunk 2 registration failed".to_owned())
+                    },
+                )
+                .err()
+                .unwrap();
+            assert!(err.contains("chunk 2 registration failed"), "{err}");
+            assert!(
+                ::service::lock(&staging.state).is_empty(),
+                "rollback of batch place 0 must immediately drop now-idle chunk 0"
+            );
+            // Both chunk 0 (emptied by rollback) and failed chunk 2's mapping must have dropped.
+            assert_eq!(dropped_mappings.load(Ordering::Acquire), 4);
         });
     }
 
@@ -625,8 +807,14 @@ mod tests {
 
             // Pre-populate chunk 0 and hold one place in it.
             let align = alignment();
-            let held_places = staging.place_many(background, &[align], dummy_reg).unwrap();
-            let chunk0_bytes = ::service::lock(&staging.state)[0].storage.mapping.bytes();
+            let held_places = staging
+                .place_many(background, None, &[align], dummy_reg)
+                .unwrap();
+            let chunk0_bytes = ::service::lock(&staging.state)[0]
+                .storage
+                .backing
+                .mapping
+                .bytes();
 
             // Helper 1 requests a place larger than chunk 0 so it must create a new chunk. It pauses
             // inside `register` until released by the main test thread.
@@ -639,6 +827,7 @@ mod tests {
                 move |background| {
                     staging_bg.place_many(
                         background,
+                        None,
                         &[chunk0_bytes + align],
                         move |_, mapping, _| {
                             in_create_tx.send(()).unwrap();
@@ -670,6 +859,236 @@ mod tests {
             release_outcome.expect(
                 "Staging::place_many held staging.state lock across chunk creation/registration",
             );
+            assert!(
+                ::service::lock(&staging.state).is_empty(),
+                "all staging chunks must drop once all places return"
+            );
         });
+    }
+
+    /// Simulates 200 consecutive updates with varying exposure sizes, overlapping concurrent
+    /// exposures, and mid-batch aborts on one persistent peer connection: every completed or
+    /// aborted exposure returns chunk count to 0 with 1:1 drop parity and lets `Weak<Staging>`
+    /// expire cleanly.
+    #[test]
+    fn repeated_exposures_with_varying_sizes_never_accumulate_chunks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let created_chunks = Arc::new(AtomicUsize::new(0));
+            let dropped_chunks = Arc::new(AtomicUsize::new(0));
+            let align = alignment();
+
+            let mut weak_staging = std::sync::Weak::<Staging>::new();
+            for round in 0u64..200 {
+                let staging = weak_staging.upgrade().unwrap_or_else(|| {
+                    let dropped = Arc::clone(&dropped_chunks);
+                    let fresh = Arc::new(Staging::new(
+                        Transport::Mooncake,
+                        Origin {
+                            end: LinkEnd::Host,
+                            device: None,
+                            on_drop: Arc::new(move |_| {
+                                dropped.fetch_add(1, Ordering::AcqRel);
+                            }),
+                        },
+                    ));
+                    weak_staging = Arc::downgrade(&fresh);
+                    fresh
+                });
+
+                let count = ((round % 8) + 1) as usize;
+                let size_a = ((round % 16) + 1) * align;
+                let sizes_a = vec![size_a; count];
+                let reg_created = Arc::clone(&created_chunks);
+                let places_a = staging
+                    .place_many(background, None, &sizes_a, move |_, mapping, _| {
+                        reg_created.fetch_add(1, Ordering::AcqRel);
+                        Ok(RegionHandle::Mooncake(mapping.host_address()?))
+                    })
+                    .unwrap();
+
+                // Every 5th round overlaps a second concurrent exposure that forces a second chunk
+                // and releases out of order.
+                if round % 5 == 0 {
+                    let size_b = ((round % 7) + 17) * align;
+                    let reg_created_b = Arc::clone(&created_chunks);
+                    let places_b = staging
+                        .place_many(background, None, &[size_b], move |_, mapping, _| {
+                            reg_created_b.fetch_add(1, Ordering::AcqRel);
+                            Ok(RegionHandle::Mooncake(mapping.host_address()?))
+                        })
+                        .unwrap();
+                    release_places(places_a);
+                    release_places(places_b);
+                } else {
+                    release_places(places_a);
+                }
+
+                // Every 10th round aborts a registration mid-batch.
+                if round % 10 == 0 {
+                    let err = staging
+                        .place_many(background, None, &[align * 4], |_, _, _| {
+                            Err("aborted exposure".to_owned())
+                        })
+                        .err()
+                        .unwrap();
+                    assert!(err.contains("aborted exposure"));
+                    // Failed registration dropped the transient mapping too, so count it as created
+                    // to keep 1:1 accounting exact.
+                    created_chunks.fetch_add(1, Ordering::AcqRel);
+                }
+
+                assert!(
+                    ::service::lock(&staging.state).is_empty(),
+                    "round {round} left idle staging chunks pinned"
+                );
+                drop(staging);
+                assert!(
+                    weak_staging.upgrade().is_none(),
+                    "round {round} left strong Staging reference alive after exposure ended"
+                );
+            }
+
+            assert!(created_chunks.load(Ordering::Acquire) >= 200);
+            assert_eq!(
+                dropped_chunks.load(Ordering::Acquire),
+                created_chunks.load(Ordering::Acquire),
+                "every created staging chunk mapping must have been dropped"
+            );
+        });
+    }
+
+    /// Verifies Axiom 2 drop ordering on [`ChunkBacking`]: dropping a device staging chunk invokes
+    /// `Mapping::on_drop` (`Contexts::forget`) synchronously BEFORE `StagingReservation` emits
+    /// `ReleaseStaging` on `hlse-transfer-release`, which in turn runs BEFORE any deferred
+    /// `TransferContext` session release (`WindowBegin` / `WindowEnd(0)`), returning both
+    /// `StorageTag::Staging` and `StorageTag::TransferContext` to 0.
+    #[test]
+    fn chunk_backing_drops_mapping_before_releasing_staging_quota_and_context_hold() {
+        use std::sync::mpsc;
+
+        use ::storage::protocol::StorageTag;
+
+        use super::super::StagingQuotas;
+        use super::super::contexts::{Contexts, GpuContext, Reservation, Reservations};
+
+        let (_reader, writer) = rustix::pipe::pipe_with(
+            rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK,
+        )
+        .unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let gpu0 = [42u8; 16];
+        let contexts = Contexts::new(
+            vec![GpuContext {
+                device: DeviceId(0),
+                uuid: gpu0,
+                total: 8 << 30,
+                context_bytes: 512 << 20,
+                read_only_registration: false,
+            }],
+            Reservations {
+                sender,
+                wake: Arc::new(writer),
+            },
+        )
+        .unwrap();
+
+        let mut quotas = StagingQuotas::default();
+        let next_req = std::cell::Cell::new(1u64);
+        let ledger_staging = std::cell::Cell::new(0u64);
+        let mut submit = |_gpu: [u8; 16], _total: u64, bytes: u64, _expect_reply: bool| {
+            let id = next_req.get();
+            next_req.set(id + 1);
+            ledger_staging.set(bytes);
+            Ok::<u64, ()>(id)
+        };
+
+        let hold = contexts.hold(DeviceId(0)).unwrap();
+        let reserve_hold = hold.clone();
+        let chunk_bytes = 64 << 20;
+        let reserve_thread =
+            std::thread::spawn(move || reserve_hold.reserve_staging(chunk_bytes).unwrap());
+
+        match receiver
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("expected ReserveStaging RPC")
+        {
+            Reservation::ReserveStaging {
+                gpu,
+                total,
+                bytes,
+                response,
+            } => {
+                assert_eq!((gpu, bytes), (gpu0, chunk_bytes));
+                quotas
+                    .reserve(gpu, total, bytes, response, &mut submit)
+                    .unwrap();
+                assert_eq!(ledger_staging.get(), chunk_bytes);
+                quotas.on_reply(1, Ok(()), &mut submit).unwrap();
+            }
+            _ => panic!("expected ReserveStaging"),
+        }
+        let reserved = reserve_thread.join().unwrap();
+
+        // Arm an explicit context release while the chunk holds `Hold`; it must wait until the
+        // chunk drops.
+        contexts.request_release(DeviceId(0));
+
+        let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let on_drop_events = Arc::clone(&events);
+        let (fd, _) =
+            crate::memory::shared_memory("test-chunk-backing", 4096, None, false).unwrap();
+        let mapping = Mapping::created(
+            LinkEnd::Host,
+            4096,
+            fd,
+            None,
+            Arc::new(move |_| {
+                ::service::lock(&on_drop_events).push("mapping_forget");
+            }),
+        );
+        let backing = ChunkBacking {
+            mapping: Arc::new(mapping),
+            _reserved: Some(reserved),
+            _hold: Some(hold),
+        };
+
+        // Dropping `ChunkBacking` must fire `mapping_forget` synchronously first, then enqueue
+        // `ReleaseStaging` on `hlse-transfer-release` returning the ledger to exact 0.
+        drop(backing);
+        assert_eq!(
+            ::service::lock(&events).as_slice(),
+            &["mapping_forget"],
+            "Mapping::on_drop must run synchronously before ReleaseStaging settles"
+        );
+
+        match receiver
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("expected ReleaseStaging after ChunkBacking drop")
+        {
+            Reservation::ReleaseStaging { gpu, total, bytes } => {
+                assert_eq!((gpu, bytes), (gpu0, chunk_bytes));
+                quotas.release(gpu, total, bytes, &mut submit).unwrap();
+                assert_eq!(
+                    ledger_staging.get(),
+                    0,
+                    "StorageTag::Staging ledger must settle back to 0"
+                );
+            }
+            other => {
+                let tag = match other {
+                    Reservation::Quota { item, .. } => Some(item),
+                    Reservation::WindowEnd { tag, .. } => Some(tag),
+                    _ => None,
+                };
+                panic!(
+                    "expected ReleaseStaging before any other release RPC (saw tag={tag:?}, expected {:?})",
+                    StorageTag::Staging
+                );
+            }
+        }
+
+        drop(contexts);
     }
 }

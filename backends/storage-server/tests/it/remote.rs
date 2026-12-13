@@ -621,7 +621,9 @@ mod device {
                     hlse::kv::Transport::Nixl,
                 )
                 .unwrap();
-            // The staging's first chunk is reserved in the GPU's quota.
+            // The staging's chunk is reserved in the GPU's quota while the exposure is live, and
+            // released immediately back to 0 once the exposure ends even while the peer connection
+            // stays open.
             let staged = reserved(&mut head, ::storage::StorageTag::Staging);
             assert!(
                 staged >= granularity as u64,
@@ -629,10 +631,31 @@ mod device {
             );
             assert!(reserved(&mut head, ::storage::StorageTag::TransferContext) > 0);
             peer.unexpose(exposure).unwrap();
-            assert_eq!(reserved(&mut head, ::storage::StorageTag::Staging), staged);
 
-            // Once the peer's connection ends, its staging is released promptly; once the source
-            // worker and its live device storage also retire, the GPU context is released as well.
+            let deadline = Instant::now() + std::time::Duration::from_secs(30);
+            while reserved(&mut head, ::storage::StorageTag::Staging) > 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "the quota still reserves the peer's staging after unexpose"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+
+            // A second live exposure whose peer disconnects without unexposing also releases its
+            // staging back to 0, and once the source worker and its live device storage retire,
+            // the GPU context is released as well.
+            let (_, _, _) = peer
+                .expose(
+                    "model".into(),
+                    vec![Extent {
+                        region: tensor_region(1),
+                        offset: 0,
+                        bytes: granularity as u64,
+                    }],
+                    hlse::kv::Transport::Nixl,
+                )
+                .unwrap();
+            assert!(reserved(&mut head, ::storage::StorageTag::Staging) >= granularity as u64);
             drop(peer);
             let mut source = Some((_source, source_worker));
             let deadline = Instant::now() + std::time::Duration::from_secs(30);
