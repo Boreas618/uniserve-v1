@@ -798,7 +798,12 @@ impl Scheduler {
             // `id`'s own held pages and without pooling a dual-arena partner `kv_ro` or unmapped
             // `free_pool` segments, whose expansion is already tracked by `growing`).
             let free_holds = self.room_holds(&step);
-            if alone && !growing && !self.returning_for_group(index) && !free_holds {
+            if alone
+                && !growing
+                && !self.bounded(index)
+                && !self.returning_for_group(index)
+                && !free_holds
+            {
                 if decoding {
                     self.end_at_capacity(id);
                 } else {
@@ -2097,6 +2102,61 @@ impl Scheduler {
             }
         }
         Ok(false)
+    }
+
+    /// Whether worker group `index` already has an asynchronous event-driven room transition in
+    /// flight whose completion will issue `Input::WakeShortage`:
+    /// - pages returning from evictions or releases (`returning_for_group`),
+    /// - an active `Message::Bound` constraining one of its context arenas (`bounded`),
+    /// - an active dual-arena expansion (`is_pair_expanding`),
+    /// - an explicit `Message::Growing(_, Some(bytes))` growth ceiling not yet reached, or
+    /// - an in-flight `Request::SetTarget` resize on one of its context arenas (`resizing`).
+    ///
+    /// Passed to `Input::ResolveShortageStall` so shortage-deferred requests stay parked while
+    /// awaiting these transitions instead of waking on every scheduler tick and spinning
+    /// `BufferPool` `Allocate`/`Migrate` requests.
+    pub(super) fn group_room_pending(&self, index: usize) -> bool {
+        if self.returning_for_group(index) || self.bounded(index) {
+            return true;
+        }
+        let Some(group) = self.groups.get(index) else {
+            return false;
+        };
+        for &class in &self.arenas.contexts {
+            for &region in group.regions(class) {
+                let arena = self.arena(region);
+                if self.resizing(arena) {
+                    return true;
+                }
+                if let Some((rw, ro)) = self.dual_pair(arena) {
+                    if self.arenas.is_pair_expanding(rw) {
+                        return true;
+                    }
+                    let growing = self
+                        .arenas
+                        .growth
+                        .get(&rw)
+                        .copied()
+                        .unwrap_or(0)
+                        .max(self.arenas.growth.get(&ro).copied().unwrap_or(0));
+                    let mapped = self
+                        .allocator
+                        .bytes(rw)
+                        .saturating_add(self.allocator.bytes(ro));
+                    if mapped < growing {
+                        return true;
+                    }
+                } else if self
+                    .arenas
+                    .growth
+                    .get(&arena)
+                    .is_some_and(|&growing| self.allocator.bytes(arena) < growing)
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Preempts request `id`: the machine takes every position it holds back (its cells

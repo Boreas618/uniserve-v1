@@ -780,6 +780,12 @@ impl Sessions {
         calibration: &CopyCosts,
     ) -> Option<Dispatch> {
         let running = self.in_flight.running.get_mut(&number)?;
+        if running.stopped {
+            // The pool already cancelled this task while `Request::Borrow` was in flight:
+            // skip planning/peer calibration and release the borrow cleanly right away.
+            self.end_pool_task(number, false);
+            return None;
+        }
         let session = running.session.clone();
         let task = running.task;
         if let Some(clock) = running.import.as_mut() {
@@ -1253,12 +1259,13 @@ impl Sessions {
         lent: std::result::Result<Lent, String>,
     ) {
         let key = (deployment.clone(), task);
-        let Some(state) = self.in_flight.remote_follows.get_mut(&key) else {
-            return;
-        };
         let lent = match lent {
             Ok(lent) => lent,
             Err(error) => {
+                // `follow_at` already exited without opening a remote borrow and no batch
+                // transfer can have started yet: remove the dead `RemoteFollowState` immediately
+                // so `SessionsInFlight` never retains an orphaned entry.
+                let _ = self.in_flight.remote_follows.remove(&key);
                 tracing::debug!(
                     deployment,
                     endpoint,
@@ -1269,6 +1276,9 @@ impl Sessions {
                     .send(move |pools| pools.follow_remote_ended(&deployment, task));
                 return;
             }
+        };
+        let Some(state) = self.in_flight.remote_follows.get_mut(&key) else {
+            return;
         };
         state.here = here.clone();
         state.source = sources_of(lent.ranks, &endpoint, here.as_deref());
@@ -2668,5 +2678,50 @@ mod tests {
             err.contains("host kv 1") && err.contains("class 0"),
             "unexpected error: {err}"
         );
+    }
+
+    /// Regression: when `follow_at` fails to open a cross-host follow (`Err`),
+    /// `follow_remote_started` immediately removes the dead `RemoteFollowState` from
+    /// `SessionsInFlight::remote_follows` so `Sessions::prove_empty()` is never blocked, and
+    /// `Sessions::in_flight_summary()` reports the exact non-empty sub-field while active.
+    #[test]
+    fn follow_remote_started_error_clears_remote_follows_immediately() {
+        use storage::runtime::RequestId;
+
+        let mut sessions = Sessions::new(&storage::ServerSettings::default()).unwrap();
+        let task = ((1, 0), RequestId(42));
+        let (stop, _stopped) = hosts::Stop::new().unwrap();
+        sessions.in_flight.remote_follows.insert(
+            ("model".to_owned(), task),
+            RemoteFollowState {
+                endpoint: "127.0.0.1:9000".to_owned(),
+                here: None,
+                source: BTreeMap::new(),
+                pages: BTreeMap::new(),
+                stop,
+                stop_requested: false,
+            },
+        );
+        assert!(sessions.prove_empty().is_none());
+        assert_eq!(
+            sessions.in_flight_summary().as_deref(),
+            Some("sessions(remote_follows=1)")
+        );
+
+        sessions.follow_remote_started(
+            "model".to_owned(),
+            task,
+            ("127.0.0.1:9000".to_owned(), None),
+            Err("no running owner stands to follow".to_owned()),
+        );
+        assert!(
+            sessions.prove_empty().is_some(),
+            "failed follow open must remove the dead RemoteFollowState immediately"
+        );
+        assert_eq!(sessions.in_flight_summary(), None);
+
+        // A late `StopFollowRemote` notice is idempotent.
+        sessions.stop_follow_remote("model".to_owned(), task);
+        assert!(sessions.prove_empty().is_some());
     }
 }

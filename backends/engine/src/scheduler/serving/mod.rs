@@ -1714,6 +1714,7 @@ impl Scheduler {
         // named an owner whose lend its importer had returned already, which `Returned` told.
         if self.handoff.standing.remove(&owner).is_some() {
             self.slot_row_freed();
+            self.note_standing_lend_ended(owner);
         }
         self.lend_ended(owner);
         // The pool freed the owner's pages or published them as cached blocks: none is the
@@ -2118,6 +2119,7 @@ impl Scheduler {
                         self.hand_lent(id, None);
                         self.take(lend.refused());
                         self.perform();
+                        self.note_standing_lend_ended(*owner);
                         if self.handoff.lending.is_empty() && self.serving.drained() {
                             self.give_back();
                         }
@@ -2144,6 +2146,7 @@ impl Scheduler {
                         .homes
                         .get(&id)
                         .map(|&home| self.lend_root(home));
+                    let mut entered_standing = false;
                     if let Some(entry) = self.requests.get_mut(&id) {
                         let lent = proto::request::Lend {
                             endpoint: self.policy.config.storage.clone(),
@@ -2158,10 +2161,20 @@ impl Scheduler {
                         // owner): the row counts on its group until then, so that no owner is
                         // attached to a row the pool has not freed.
                         if let Some(&home) = self.requests.homes.get(&id) {
-                            self.handoff.standing.insert(*owner, home);
+                            self.handoff.standing.insert(
+                                *owner,
+                                super::handoff::StandingLend {
+                                    home,
+                                    drain: lend.drains(),
+                                },
+                            );
+                            entered_standing = true;
                         }
                     }
                     self.note_lent(id, *owner);
+                    if !entered_standing {
+                        self.note_standing_lend_ended(*owner);
+                    }
                     tracing::info!(
                         request = id.0,
                         owner = owner.0,
@@ -2214,6 +2227,7 @@ impl Scheduler {
                     self.hand_lent(id, None);
                     self.take(lend.refused());
                     self.perform();
+                    self.note_standing_lend_ended(*owner);
                     if self.handoff.lending.is_empty() && self.serving.drained() {
                         self.give_back();
                     }
@@ -2577,6 +2591,7 @@ impl Scheduler {
                 // The lent owner's slot row is free at the pool.
                 self.handoff.standing.remove(&owner);
                 self.slot_row_freed();
+                self.note_standing_lend_ended(owner);
                 self.lend_ended(owner);
                 self.allocator.forget_owner(owner);
                 Ok(Vec::new())

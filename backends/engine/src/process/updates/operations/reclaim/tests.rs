@@ -917,6 +917,7 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
                                         units: rw_running_reach,
                                         reach: rw_running_reach,
                                         requests: 2,
+                                        lends: 0,
                                     });
                                 }
                             } else {
@@ -927,6 +928,7 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
                                     units: ro_reach,
                                     reach: ro_reach,
                                     requests: ro_held_requests,
+                                    lends: 0,
                                 });
                             }
                         }
@@ -2958,6 +2960,7 @@ fn a_tail_whose_reservation_is_refused_demotes_and_preempts_nothing() {
             immediately_free_bytes: 0,
             unpinned_tail_bytes: 0,
             releasable_bytes: 0,
+            has_standing_lends: false,
         };
         let tail = crate::scheduler::TailState {
             reach: 32,
@@ -3209,4 +3212,382 @@ fn build_switch_host_plans_holds_the_scales_of_an_e4m3_class_after_its_pages() {
         u64::from(plan.attachment.region.limit),
         (1 << 30) / (2 * part)
     );
+}
+
+/// Regression for `#879`/`#884` (`dp4tp2-2p2d` Prefill premature `exhausted=true`):
+/// when Stage 1 (`yields: false`) on retained `kv_ro` receives
+/// `Bounded::Held { requests: 0, lends: 1, .. }` because an active same-epoch P/D handoff lend
+/// pins the tail segment while `running == 0`:
+/// 1. `reclaim_gpu` MUST NOT declare `exhausted = true` prematurely; it MUST defer `kv_ro` to
+///    Stage 2 with `yields == true` and release the tail segment once Stage 2 reaches `Reached`.
+/// 2. If Stage 2's one-shot yielding wait STILL returns `Bounded::Held { requests: 0, lends: 0 }`
+///    (external non-waitable pin), `reclaim_gpu` MUST report `exhausted = true` without spinning.
+#[test]
+fn stage1_standing_handoff_lends_defer_to_stage2_yielding_bound_and_reclaim_tail() {
+    platform::background::run(platform::Admission::Immediate, |background| {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+        use storage::runtime::{self, Class, GroupId, Medium, Open, Region};
+        use testkit::LONG;
+        use testkit::serving::{DEPLOYMENT, StorageServer};
+
+        use crate::executor::messages::{
+            DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply, ToPeer,
+        };
+        use crate::executor::peers::{Liveness, Remote, accept, register};
+        use crate::process::topology::binding::{Room, Target, WeightBinding};
+        use crate::scheduler::{BoundMode, Bounded, Message, TailState};
+        use crate::storage::client::StorageClient;
+        use crate::storage::pool::info::{CacheSegment, CacheTable};
+
+        const SEG_UNITS: u32 = 16;
+        const UNIT_BYTES: u64 = 4096;
+        const GROUP: GroupId = GroupId(0);
+        let gpu = [0xA8_u8; 16];
+
+        let run_scenario = |stage2_reaches: bool, gpu_free: u64| {
+            let server = StorageServer::start();
+            let head = StorageClient::connect_head(
+                &server.socket,
+                DEPLOYMENT,
+                1,
+                1,
+                server.claim(1),
+                crate::storage::client::StorageContext::default(),
+            )
+            .expect("connect head");
+
+            let region = |name: &str, segs: u32| Region {
+                name: name.to_owned(),
+                tier: Medium::Device,
+                space: name.to_owned(),
+                unit_bytes: UNIT_BYTES,
+                part_bytes: UNIT_BYTES,
+                reserved: 1,
+                units: segs * SEG_UNITS - 1,
+                limit: segs * SEG_UNITS,
+                segments: (0..segs)
+                    .map(|ord| {
+                        (
+                            storage::Segment {
+                                epoch: 1,
+                                ordinal: ord,
+                            },
+                            ord * SEG_UNITS,
+                            SEG_UNITS,
+                        )
+                    })
+                    .collect(),
+                memory: String::new(),
+            };
+            let class = Class {
+                units: 1,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: None,
+                pages: vec![(UNIT_BYTES, UNIT_BYTES)],
+            };
+            let mut pairs = head
+                .open(Open {
+                    oldest: runtime::VERSIONS.oldest(),
+                    newest: Some(runtime::VERSIONS.newest()),
+                    epoch: 1,
+                    trial: false,
+                    regions: vec![region("kv_rw", 2), region("kv_ro", 2)],
+                    classes: vec![class],
+                    trajectory: 0,
+                    groups: vec![runtime::Group {
+                        id: GROUP,
+                        memory: "g0".to_owned(),
+                        slots: 1,
+                        regions: vec![vec![0, 1]],
+                        receives: Vec::new(),
+                        parts: Vec::new(),
+                    }],
+                    schedulers: vec![vec![GROUP]],
+                })
+                .expect("open dual");
+            let mut pair = pairs.remove(0);
+            let (_, opened) = head.session().expect("session");
+            let rw_num = opened.regions[0].0;
+            let ro_num = opened.regions[1].0;
+            let config = testkit::serving::launch().engine_config;
+
+            let rw_owned = Arc::new(AtomicU32::new(2));
+            let ro_owned = Arc::new(AtomicU32::new(2));
+            let rw_owned_bg = Arc::clone(&rw_owned);
+            let ro_owned_bg = Arc::clone(&ro_owned);
+            let reported = Arc::new(Mutex::new(Vec::<bool>::new()));
+            let reported_bg = Arc::clone(&reported);
+
+            let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+            let address = listener.endpoint().to_string();
+            let peer_thread = std::thread::spawn(move || {
+                let mut channel = register(&address, 1, 1, LONG).expect("register peer");
+                loop {
+                    let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                        continue;
+                    };
+                    match request {
+                        MainProcessRequest::Data { operation } => {
+                            let reply = match &operation {
+                                DataOperation::DeviceRooms { .. } => {
+                                    OperatedReply::DeviceRooms(vec![(
+                                        gpu,
+                                        Room {
+                                            quota: 0,
+                                            free: gpu_free,
+                                            elsewhere: 0,
+                                            quota_deficit: 0,
+                                        },
+                                        UNIT_BYTES,
+                                    )])
+                                }
+                                DataOperation::SegmentTables { region, .. } => {
+                                    let count = if *region == rw_num {
+                                        rw_owned_bg.load(Ordering::Acquire)
+                                    } else {
+                                        ro_owned_bg.load(Ordering::Acquire)
+                                    };
+                                    let segments = (0..count)
+                                        .map(|ord| CacheSegment {
+                                            epoch: 1,
+                                            ordinal: ord,
+                                            units: SEG_UNITS,
+                                        })
+                                        .collect();
+                                    OperatedReply::Tables(vec![Some(CacheTable {
+                                        segments,
+                                        held: count,
+                                        mapped: count,
+                                    })])
+                                }
+                                DataOperation::ReleaseSegments { region, from, .. } => {
+                                    if *region == rw_num {
+                                        rw_owned_bg.fetch_min(*from, Ordering::AcqRel);
+                                    } else {
+                                        ro_owned_bg.fetch_min(*from, Ordering::AcqRel);
+                                    }
+                                    OperatedReply::Devices(Vec::new())
+                                }
+                                DataOperation::DualLayout { .. } => OperatedReply::DualLayout(None),
+                                DataOperation::ReclaimGpuInfo { .. } => {
+                                    OperatedReply::ReclaimGpuInfo(
+                                        crate::storage::client::ReclaimGpuInfo::default(),
+                                    )
+                                }
+                                DataOperation::Places { .. } => OperatedReply::Places(Vec::new()),
+                                DataOperation::ReportReclaimed { exhausted, .. } => {
+                                    lock(&reported_bg).push(*exhausted);
+                                    OperatedReply::Unit
+                                }
+                                other => panic!("unexpected peer operation: {other:?}"),
+                            };
+                            channel
+                                .deliver(&FromPeer {
+                                    id,
+                                    response: MainProcessResponse::Operated { reply },
+                                })
+                                .expect("deliver peer reply");
+                        }
+                        MainProcessRequest::Close => return,
+                        other => panic!("unexpected peer request: {other:?}"),
+                    }
+                }
+            });
+
+            let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+            let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+            let binding = WeightBinding::new(
+                Vec::new(),
+                Target::of(&config, BTreeMap::new()),
+                vec![(vec![GROUP], Arc::clone(&remote))],
+            );
+
+            let ro_modes_log = Arc::new(Mutex::new(Vec::<(bool, bool)>::new()));
+            let ro_modes_bg = Arc::clone(&ro_modes_log);
+            let ro_calls = Arc::new(AtomicUsize::new(0));
+            let ro_calls_bg = Arc::clone(&ro_calls);
+            let (tx, rx) = crossbeam_channel::unbounded::<Message>();
+            let sched_thread = std::thread::spawn(move || {
+                let mut record = Vec::new();
+                let mut next_id = 1u64;
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        Message::InspectTail(region, _kept, reply) => {
+                            let (reach, running_reach, past_running) = if region == rw_num {
+                                // `kv_rw` is pinned by active decode so only `kv_ro` can satisfy
+                                // the reclaim request.
+                                (2 * SEG_UNITS - 1, 2 * SEG_UNITS - 1, 1)
+                            } else {
+                                // `kv_ro` has zero running requests (`running_reach == 0`).
+                                (2 * SEG_UNITS - 1, 0, 0)
+                            };
+                            let _ = reply.send(TailState {
+                                reach,
+                                running_reach,
+                                past_unowned: 0,
+                                past_running,
+                                pending_demand: 0,
+                            });
+                        }
+                        Message::TailPages(region, _, reply) => {
+                            let _ = reply.send(no_tail_blocks(region));
+                        }
+                        Message::Bound(region, kept, deadline, mode, reply) => {
+                            assert_eq!(deadline, None);
+                            let (yields, await_lends) = match mode {
+                                BoundMode::Reclaim {
+                                    yields,
+                                    await_lends,
+                                    ..
+                                } => (yields, await_lends),
+                                other => panic!("unexpected BoundMode: {other:?}"),
+                            };
+                            if region == ro_num {
+                                lock(&ro_modes_bg).push((yields, await_lends));
+                                let call = ro_calls_bg.fetch_add(1, Ordering::AcqRel);
+                                if call == 0 {
+                                    // Stage 1: zero running requests, 1 active P/D handoff lend.
+                                    let _ = reply.send(Bounded::Held {
+                                        units: 2 * SEG_UNITS - 1,
+                                        reach: 2 * SEG_UNITS - 1,
+                                        requests: 0,
+                                        lends: 1,
+                                    });
+                                } else if stage2_reaches {
+                                    // Stage 2: one-shot standing lend returned -> shrink region in
+                                    // the real StorageServer so `withdraw_from_reclaim` releases
+                                    // the tail segment cleanly.
+                                    record.clear();
+                                    runtime::Request::SetTarget {
+                                        arena: u32::from(region),
+                                        bytes: u64::from(kept) * UNIT_BYTES,
+                                    }
+                                    .encode(runtime::RequestId(next_id), &mut record);
+                                    next_id += 1;
+                                    assert!(pair.submit(&record).unwrap());
+                                    let reached = loop {
+                                        let seen = pair.signals();
+                                        record.clear();
+                                        if pair.next_completion(&mut record).unwrap() {
+                                            let (_, completion) =
+                                                runtime::Completion::decode(&record).unwrap();
+                                            if let runtime::Completion::Resized { bytes } =
+                                                completion
+                                            {
+                                                break u32::try_from(bytes / UNIT_BYTES).unwrap();
+                                            }
+                                        } else {
+                                            assert!(
+                                                pair.wait(
+                                                    storage::Interest::RECORDS,
+                                                    seen,
+                                                    Some(LONG),
+                                                )
+                                                .unwrap()
+                                            );
+                                        }
+                                    };
+                                    let _ = reply.send(Bounded::Reached(reached));
+                                } else {
+                                    // Stage 2: external pin still held after one-shot wait.
+                                    let _ = reply.send(Bounded::Held {
+                                        units: 2 * SEG_UNITS - 1,
+                                        reach: 2 * SEG_UNITS - 1,
+                                        requests: 0,
+                                        lends: 0,
+                                    });
+                                }
+                            } else {
+                                let _ = reply.send(Bounded::Held {
+                                    units: 2 * SEG_UNITS - 1,
+                                    reach: 2 * SEG_UNITS - 1,
+                                    requests: 1,
+                                    lends: 0,
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            let switch_host = Mutex::new(ReclaimState::default());
+            let bytes = u64::from(SEG_UNITS) * UNIT_BYTES;
+            reclaim_gpu(
+                background,
+                std::slice::from_ref(&tx),
+                &head,
+                &binding,
+                &switch_host,
+                &config,
+                (gpu, bytes),
+            )
+            .expect("reclaim succeeds");
+
+            drop(tx);
+            sched_thread.join().expect("scheduler thread joined");
+            drop(binding);
+            remote.close();
+            peer_thread.join().expect("peer thread joined");
+
+            let reports = lock(&reported).clone();
+            let modes = lock(&ro_modes_log).clone();
+            (reports, modes, ro_owned.load(Ordering::Acquire))
+        };
+
+        let seg_bytes = u64::from(SEG_UNITS) * UNIT_BYTES;
+
+        // Scenario 1: GPU has physical VRAM headroom (`free >= seg_bytes`, even when deployment
+        // `quota == 0` because a successor filled the quota): Stage 1 reports `requests: 0,
+        // lends: 1`, Stage 2 passes `(yields: false, await_lends: true)` and reaches `kept`,
+        // releasing 1 segment of `kv_ro` without premature exhaustion.
+        let (reports1, modes1, ro_rem1) = run_scenario(true, seg_bytes);
+        assert_eq!(
+            modes1,
+            vec![(false, false), (false, true)],
+            "Stage 1 with standing lends and GPU headroom must defer to Stage 2 (await_lends=true)"
+        );
+        assert_eq!(
+            ro_rem1, 1,
+            "kv_ro must release its tail segment after Stage 2 reaches target"
+        );
+        assert_eq!(
+            reports1,
+            vec![false],
+            "reclaim must report exhausted=false after Stage 2 releases kv_ro tail"
+        );
+
+        // Scenario 2: Stage 2's one-shot wait still sees an external pin (`requests: 0, lends: 0`):
+        // must report `exhausted = true` cleanly with zero spin.
+        let (reports2, modes2, ro_rem2) = run_scenario(false, seg_bytes);
+        assert_eq!(modes2, vec![(false, false), (false, true)]);
+        assert_eq!(ro_rem2, 2);
+        assert_eq!(
+            reports2,
+            vec![true],
+            "post-wait still-held external pin must report exhausted=true without spinning"
+        );
+
+        // Scenario 3 (99.9%-full GPU boundary): `free < seg_bytes` and `freed_bytes == 0`:
+        // Stage 2 must NOT await standing lends (`await_lends == false` -> skipped with zero
+        // Stage-2 bound on `kv_ro`) to prevent AB-BA deadlock with `TransferServer::Staging`
+        // physical-VRAM shortfall, reporting `exhausted = true` immediately.
+        let (reports3, modes3, ro_rem3) = run_scenario(true, seg_bytes - 1);
+        assert_eq!(
+            modes3,
+            vec![(false, false)],
+            "99.9%-full GPU with freed_bytes == 0 must never issue Stage-2 await_lends bound"
+        );
+        assert_eq!(ro_rem3, 2);
+        assert_eq!(
+            reports3,
+            vec![true],
+            "99.9%-full GPU boundary must report exhausted=true immediately without deadlock"
+        );
+    });
 }

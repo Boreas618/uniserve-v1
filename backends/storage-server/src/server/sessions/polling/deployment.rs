@@ -33,6 +33,9 @@ use crate::buffer_pool::{
 };
 use crate::server::holders::Holders;
 
+/// `(region_number, active_units, pool_limit_units)` returned by [`Deployment::attach_host`].
+pub(super) type AttachedHost = (u8, u32, u32);
+
 /// The bytes of each ring of a queue pair. The largest record a ring takes
 /// is a little less; a scheduler keeps room for everything outstanding.
 ///
@@ -641,7 +644,10 @@ impl Deployment {
 
     /// Takes the completions the pool produced, and what it asked its queue pairs' allocators,
     /// into their queue pairs' pending records, in order ([`Carry::carry`]); the trace keeps them.
-    /// Returns any [`Notice::RegionCapLifted`] emitted by the pool.
+    /// Returns every main-loop [`Notice`] emitted by the pool (`RegionCapLifted`, `FollowRemote`,
+    /// `StopFollowRemote`, `FollowBatch`, `FollowEnded`), which callers MUST forward to
+    /// [`super::Pools::notify`] so no remote-follow or peer-event lifecycle transition is lost.
+    #[must_use = "dropped pool notices (such as StopFollowRemote or FollowEnded) leak main-loop session state"]
     pub(super) fn deliver(&mut self, deployment: &str) -> Vec<Notice> {
         let mut produced = Vec::new();
         let mut cap_lifts = Vec::new();
@@ -946,10 +952,12 @@ impl Deployment {
     /// Drains any queued bounded maintenance work to completion through recorded
     /// `Input::StepMaintenance(usize::MAX)` steps and delivers resulting outputs to queue pairs so
     /// snapshot/trace/boundary operations observe a quiescent maintenance queue without mutating
-    /// the pool behind an active handover log or trace.
-    fn drain_maintenance(&mut self, deployment: &str) {
+    /// the pool behind an active handover log or trace. Returns all emitted main-loop notices.
+    #[must_use = "dropped pool notices leak main-loop session state"]
+    fn drain_maintenance(&mut self, deployment: &str) -> Vec<Notice> {
+        let mut notices = Vec::new();
         if self.pool.has_pending_maintenance() {
-            let _ = self.deliver(deployment);
+            notices.extend(self.deliver(deployment));
             while self.pool.has_pending_maintenance() {
                 self.watch
                     .acted(deployment, || Input::StepMaintenance(usize::MAX));
@@ -957,9 +965,10 @@ impl Deployment {
                     &mut self.pool,
                     PoolInput::StepMaintenance { budget: usize::MAX },
                 );
-                let _ = self.deliver(deployment);
+                notices.extend(self.deliver(deployment));
             }
         }
+        notices
     }
 
     /// The notice that starts a task: the epoch of its session, what it
@@ -1942,9 +1951,10 @@ impl Deployment {
         &mut self,
         deployment: &str,
         format: u32,
+        notices: &mut Vec<Notice>,
     ) -> io::Result<Option<Vec<u8>>> {
-        self.drain_maintenance(deployment);
-        self.deliver(deployment);
+        notices.extend(self.drain_maintenance(deployment));
+        notices.extend(self.deliver(deployment));
         let Some(image) = crate::buffer_pool::serde_image::to_vec(&self.pool, format)
             .map_err(io::Error::other)?
         else {
@@ -2007,13 +2017,15 @@ impl Deployment {
     }
 
     /// Starts recording this pool's trace in `trace` from its current image after delivering
-    /// pending completions to its queue pairs.
-    pub(super) fn rewatch(&mut self, deployment: &str, trace: Option<&Path>) {
+    /// pending completions to its queue pairs. Returns any emitted main-loop notices.
+    #[must_use = "dropped pool notices leak main-loop session state"]
+    pub(super) fn rewatch(&mut self, deployment: &str, trace: Option<&Path>) -> Vec<Notice> {
         // A trace starts from the pool's image, which is made once any pending maintenance and
         // outputs for the queue pairs were drained.
-        self.drain_maintenance(deployment);
-        self.deliver(deployment);
+        let mut notices = self.drain_maintenance(deployment);
+        notices.extend(self.deliver(deployment));
         self.watch = Watch::new(deployment, &self.pool, trace);
+        notices
     }
 
     /// Whether any live queue pair has an unblocked request waiting at the front of its deferred
@@ -2466,9 +2478,10 @@ impl Deployment {
     }
 
     /// Retires the host region `region` of this deployment's pool ([`BufferPool::retire_region`]).
-    pub(super) fn retire_region(&mut self, deployment: &str, region: &str) -> bool {
+    /// Returns `(retired, notices)`.
+    pub(super) fn retire_region(&mut self, deployment: &str, region: &str) -> (bool, Vec<Notice>) {
         let Some(number) = self.pool.region_number(region) else {
-            return true;
+            return (true, Vec::new());
         };
         let retired = match log::step(
             &mut self.pool,
@@ -2483,7 +2496,7 @@ impl Deployment {
         self.watch
             .acted(deployment, || Input::RetireRegion(region.to_owned(), 0));
         // Evictions in a device arena would ask its allocator; a host region's give back units.
-        self.deliver(deployment);
+        let notices = self.deliver(deployment);
         self.regions.take(RegionBookInput::RecordRetire {
             region: region.to_owned(),
             retired,
@@ -2494,17 +2507,17 @@ impl Deployment {
             retired,
             "a host region no session names retires"
         );
-        retired
+        (retired, notices)
     }
 
     /// Attaches a temporary switch host region to open session `client`
-    /// ([`BufferPool::attach_host`]), returning `(region_number, active_units, pool_limit_units)`.
+    /// ([`BufferPool::attach_host`]), returning `((region_number, active_units, pool_limit_units), notices)`.
     pub(super) fn attach_host(
         &mut self,
         deployment: &str,
         client: ClientId,
         attach: &storage::runtime::HostAttachment,
-    ) -> Result<(u8, u32, u32), String> {
+    ) -> Result<(AttachedHost, Vec<Notice>), String> {
         let attached = match log::step(
             &mut self.pool,
             PoolInput::AttachHost {
@@ -2521,7 +2534,7 @@ impl Deployment {
         self.regions.take(RegionBookInput::ReopenRegions {
             regions: vec![attach.region.name.clone()],
         });
-        self.deliver(deployment);
+        let notices = self.deliver(deployment);
         tracing::info!(
             deployment,
             session = client,
@@ -2531,7 +2544,7 @@ impl Deployment {
             limit,
             "attached a temporary host region to an open session"
         );
-        Ok((attached.0, attached.1, limit))
+        Ok(((attached.0, attached.1, limit), notices))
     }
 
     /// Reserves `units` free units of host region `region` for the stores of one reclaim of open
@@ -2539,14 +2552,14 @@ impl Deployment {
     /// the units the reservation lacks are at most `grow`, the units this host admitted, the
     /// region first grows by exactly them ([`BufferPool::grow_host`]) and the reservation is asked
     /// again: in one turn of the pool, so no store that names no reservation takes the grown
-    /// units first. Returns the pool's answer and the region's active units after it.
+    /// units first. Returns `((reserved, active_units), notices)`.
     pub(super) fn reserve_host(
         &mut self,
         deployment: &str,
         client: ClientId,
         region: &str,
         (units, grow): (u32, u32),
-    ) -> Result<(Reserved, u32), String> {
+    ) -> Result<((Reserved, u32), Vec<Notice>), String> {
         let number = self
             .pool
             .region_number(region)
@@ -2603,7 +2616,7 @@ impl Deployment {
             }
         }
         let active = self.pool.units_of(number);
-        self.deliver(deployment);
+        let notices = self.deliver(deployment);
         tracing::info!(
             deployment,
             session = client,
@@ -2614,17 +2627,17 @@ impl Deployment {
             active,
             "reserved host region units for a reclaim's stores"
         );
-        Ok((reserved, active))
+        Ok(((reserved, active), notices))
     }
 
     /// Ends reservation `reservation` of open session `client` ([`BufferPool::end_reservation`]),
-    /// returning the units it still held; `None` when it ended already.
+    /// returning `(left_units, notices)`; `left_units` is `None` when it ended already.
     pub(super) fn end_reservation(
         &mut self,
         deployment: &str,
         client: ClientId,
         reservation: u64,
-    ) -> Option<u32> {
+    ) -> (Option<u32>, Vec<Notice>) {
         let left = match log::step(
             &mut self.pool,
             PoolInput::EndReservation {
@@ -2639,7 +2652,7 @@ impl Deployment {
         };
         self.watch
             .acted(deployment, || Input::EndReservation(client, reservation));
-        self.deliver(deployment);
+        let notices = self.deliver(deployment);
         tracing::info!(
             deployment,
             session = client,
@@ -2647,19 +2660,19 @@ impl Deployment {
             ?left,
             "ended a reservation of host region units"
         );
-        left
+        (left, notices)
     }
 
     /// Detaches host region `region` from open session `client` ([`BufferPool::detach_host`]).
-    /// Returns `(retired, unnamed)`.
+    /// Returns `((retired, unnamed), notices)`.
     pub(super) fn detach_host(
         &mut self,
         deployment: &str,
         client: ClientId,
         region: &str,
-    ) -> (bool, bool) {
+    ) -> ((bool, bool), Vec<Notice>) {
         let Some(number) = self.pool.region_number(region) else {
-            return (true, true);
+            return ((true, true), Vec::new());
         };
         let (retired, unnamed) = match log::step(
             &mut self.pool,
@@ -2675,7 +2688,7 @@ impl Deployment {
         self.watch.acted(deployment, || {
             Input::DetachHost(client, region.to_owned(), 0)
         });
-        self.deliver(deployment);
+        let notices = self.deliver(deployment);
         if unnamed {
             self.regions.take(RegionBookInput::RecordRetire {
                 region: region.to_owned(),
@@ -2690,7 +2703,7 @@ impl Deployment {
             unnamed,
             "detached a host region from an open session"
         );
-        (retired, unnamed)
+        ((retired, unnamed), notices)
     }
 
     /// Collects [`Notice::HostRegionRetired`] notices for each retiring host region that is now
@@ -3091,9 +3104,10 @@ impl Deployment {
         &mut self,
         deployment: &str,
         descriptors: &mut Vec<OwnedFd>,
+        notices: &mut Vec<Notice>,
     ) -> io::Result<Boundary> {
-        self.drain_maintenance(deployment);
-        self.deliver(deployment);
+        notices.extend(self.drain_maintenance(deployment));
+        notices.extend(self.deliver(deployment));
         let records = self.close_log(deployment)?;
         let mut queues = Vec::with_capacity(self.queues.len());
         for (queue, served) in &self.queues {
