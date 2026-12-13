@@ -149,9 +149,11 @@
 //! runs any batch launched there before it: a lost rank or a trapped function stops the group's
 //! stream, so the batches behind the lost one do not run).
 
+pub mod control;
 mod frames;
 mod links;
 mod ops;
+pub use control::{Control, ControlInput, ControlOutput, Halt, PagePlaces, PageSize};
 pub use ops::{
     Answer, ShortageContext, cache_role_reclaimable, plan_shortage_relief,
     reclaim_unheld_after_preempt_allowed,

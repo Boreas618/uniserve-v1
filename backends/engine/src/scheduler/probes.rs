@@ -60,7 +60,7 @@ impl Scheduler {
             .map(|group| Group::new(usize::from(group.id().0), 0, Vec::new()))
             .collect();
 
-        let mut closed = Closed::new(Function::new(PICK, false), start, end, self.exec.step);
+        let mut closed = Closed::new(Function::new(PICK, false), start, end, self.control.step());
         closed.records = running
             .iter()
             .chain(&waiting)
@@ -269,7 +269,7 @@ impl Scheduler {
             Function::new(crate::probes::BLOCK_EVENT, false),
             now,
             now,
-            self.exec.step,
+            self.control.step(),
         );
         closed.record = event.record(self.policy.ordinal, self.blocks.kv_events.as_ref());
         probing.close(closed);

@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::mpsc;
 
 use crossbeam_channel::Sender;
+use hlse_core::Machine as _;
 use hlse_core::contexts::{Chained, ContextDecl};
 use storage::Key;
 use storage::runtime::{self, Completion, OwnerId};
@@ -312,7 +313,11 @@ impl Scheduler {
                 .group_of(owner)
                 .and_then(|group| self.group_index(group));
             if let Some(home) = home {
-                self.exec.detaching.insert(owner, home);
+                self.control
+                    .take(hlse_core::serving::ControlInput::StartDetach {
+                        owner: owner.0,
+                        home,
+                    });
                 self.pair.submit(runtime::Request::Detach {
                     owner,
                     after: Vec::new(),
@@ -458,7 +463,11 @@ impl Scheduler {
             return false;
         }
         if let Some(group) = carrier_group {
-            self.exec.pending_carriers.insert(group, true);
+            self.control
+                .take(hlse_core::serving::ControlInput::MarkCarrier {
+                    group: u32::from(group.0),
+                    urgent: true,
+                });
         }
         if let Some((owner, class, at, keys)) = follow_up_pin {
             self.pair.submit(runtime::Request::Pin {
@@ -497,7 +506,11 @@ impl Scheduler {
         ordered.sort_by_key(|state| state.owner.0);
         for state in ordered {
             if state.failed {
-                self.exec.detaching.insert(state.owner, state.home);
+                self.control
+                    .take(hlse_core::serving::ControlInput::StartDetach {
+                        owner: state.owner.0,
+                        home: state.home,
+                    });
                 self.pair.submit(runtime::Request::Detach {
                     owner: state.owner,
                     after: Vec::new(),
@@ -530,7 +543,11 @@ impl Scheduler {
         // owner immediately so no predecessor `groups[home].held` slot or buffer-pool pin leaks.
         if pin.reply.send(ready).is_err() {
             for (owner, home) in ready_owners {
-                self.exec.detaching.insert(owner, home);
+                self.control
+                    .take(hlse_core::serving::ControlInput::StartDetach {
+                        owner: owner.0,
+                        home,
+                    });
                 self.pair.submit(runtime::Request::Detach {
                     owner,
                     after: Vec::new(),
@@ -542,7 +559,11 @@ impl Scheduler {
     pub(super) fn abort_prefix_pin(&mut self, pin: PrefixPin) {
         if let PrefixPinPhase::Pinning { owners, .. } = pin.phase {
             for (_, state) in owners {
-                self.exec.detaching.insert(state.owner, state.home);
+                self.control
+                    .take(hlse_core::serving::ControlInput::StartDetach {
+                        owner: state.owner.0,
+                        home: state.home,
+                    });
                 self.pair.submit(runtime::Request::Detach {
                     owner: state.owner,
                     after: Vec::new(),

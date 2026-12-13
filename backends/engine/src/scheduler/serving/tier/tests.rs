@@ -5,6 +5,7 @@ use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use hlse_core::Machine as _;
 use hlse_core::contexts::KeyForm;
 use proto::config::{DeviceKind, KvCacheConfig, SchedulerConfig, WorkerGroupConfig};
 use proto::request::{
@@ -1129,8 +1130,8 @@ fn background_store_copy_piggybacks_on_active_decode_and_carries_when_idle() {
         "background Store copy must piggyback while in_flight > 0 instead of launching an empty carrier"
     );
     assert_eq!(
-        sched.exec.pending_carriers.get(&GroupId(0)),
-        Some(&false),
+        sched.control.pending_carrier(0),
+        Some(false),
         "pending_carriers must stay non-urgent while waiting for next real batch or idle"
     );
 
@@ -1145,7 +1146,7 @@ fn background_store_copy_piggybacks_on_active_decode_and_carries_when_idle() {
         "idle group must immediately launch one empty carrier batch for pending Store copy"
     );
     assert_eq!(batches[0].shape.rows, 0);
-    assert!(!sched.exec.pending_carriers.contains_key(&GroupId(0)));
+    assert!(sched.control.pending_carrier(0).is_none());
 }
 
 fn chain_for_prompt(sched: &Scheduler, prompt: &[u32]) -> hlse_core::contexts::Chained {
@@ -1208,7 +1209,7 @@ fn register_adopted_continuations(
     let mut commits_answered = 0usize;
     for _ in 0..20 {
         if imported == continuations.len() {
-            sched.lifecycle.paused = true;
+            sched.control.take(hlse_core::serving::ControlInput::Pause);
         }
         sched.step();
         flush_stamped(sched, stamped);
@@ -1392,7 +1393,7 @@ fn non_boundary_shared_prefix_snapshot_anchored_and_preserved_across_eviction() 
 
     // (2) Observable hit check: a brand-new arrival sharing `shared_prefix` matches and loads
     //     the surviving `snap_shared_k2` and `app_shared[0..2]` (32 tokens hit instead of 0).
-    sched.lifecycle.paused = false;
+    sched.control.take(hlse_core::serving::ControlInput::Resume);
     sched.apply(Message::AddRequest(
         gen_request(12, prompt_c.clone()),
         NonZeroU32::new(16).unwrap(),
@@ -2310,9 +2311,9 @@ fn bounded_immutable_evicts_cross_class_whole_cell_when_tail_class_has_no_unheld
             held: Some(held_pages),
         },
     );
-    sched.lifecycle.paused = true;
+    sched.control.take(hlse_core::serving::ControlInput::Pause);
     sched.step();
-    sched.lifecycle.paused = false;
+    sched.control.take(hlse_core::serving::ControlInput::Resume);
     let _ = drain_requests(&mut pool);
 
     // Activate shrinking bound on `kv_ro` (`8 -> 4` cells): Class 1 has 1 live page past `bound`
@@ -3522,9 +3523,9 @@ fn host_load_protects_resident_prefix_from_publish_eviction_and_expands_ro() {
             held: Some(held_ro),
         },
     );
-    sched.lifecycle.paused = true;
+    sched.control.take(hlse_core::serving::ControlInput::Pause);
     sched.step();
-    sched.lifecycle.paused = false;
+    sched.control.take(hlse_core::serving::ControlInput::Resume);
     let _ = drain_requests(&mut pool);
     while out_rx.try_recv().is_ok() {}
 

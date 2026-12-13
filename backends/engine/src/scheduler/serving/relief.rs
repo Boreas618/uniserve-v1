@@ -6,12 +6,13 @@ use std::collections::{HashMap, HashSet};
 use hlse::allocator::Vacancy;
 use hlse::request::Request as View;
 use hlse::schedule::{Block, BlockId, Shortage};
+use hlse_core::Machine as _;
 use hlse_core::serving::{
     ArenaRole, Input, ReliefCandidate, ShortageContext, cache_role_reclaimable,
     plan_shortage_relief, reclaim_unheld_after_preempt_allowed,
 };
 use proto::request::{FinishReason, RequestId};
-use storage::runtime::{self, OwnerId};
+use storage::runtime;
 
 use super::super::Scheduler;
 use super::Loading;
@@ -532,7 +533,11 @@ impl Scheduler {
         };
         // The group owes these pages to the request until its next reservation is placed; no
         // preempted request resumes into them meanwhile ([`Scheduler::readmit`]).
-        self.exec.lacked.insert(id, step.clone());
+        self.control
+            .take(hlse_core::serving::ControlInput::SetLacked {
+                request: id,
+                places: step.to_page_places(),
+            });
         // The step's pages plus the exact unplaced page demand of any other currently scheduled
         // batches on this group, and the room the allocator holds for them now and once its moves
         // ended, each counted up to them.
@@ -1031,7 +1036,8 @@ impl Scheduler {
                 Ok(victims) => victims,
                 Err(fault) => return self.schedule_failed(fault),
             };
-        self.exec.shortages.insert(index);
+        self.control
+            .take(hlse_core::serving::ControlInput::RecordShortage { group: index });
 
         let mut evicted = false;
         let mut preempted = false;
@@ -1081,7 +1087,8 @@ impl Scheduler {
                             newly_freed.add_all(places, 1);
                             preempted = true;
                         } else {
-                            self.exec.yielding.insert(request);
+                            self.control
+                                .take(hlse_core::serving::ControlInput::MarkYielding { request });
                             yielding = true;
                         }
                         // The short request giving way itself needs no room any more.
@@ -1235,7 +1242,7 @@ impl Scheduler {
         let is_overwritten = self.arenas.overwritten.contains(&class);
         let mut blocks: u64 = 0;
 
-        for grow in self.exec.growing.values() {
+        for grow in self.control.growing_values() {
             if grow.group() as usize != index {
                 continue;
             }
@@ -1332,7 +1339,7 @@ impl Scheduler {
                 blocks = blocks.saturating_add(step_publish(row.request, row.base, top));
             }
         }
-        for grow in self.exec.growing.values() {
+        for grow in self.control.growing_values() {
             if grow.group() as usize != index {
                 continue;
             }
@@ -1559,7 +1566,8 @@ impl Scheduler {
             self.preempt(request);
             if let (Some(home), Some(places)) = (home, places) {
                 self.adjust_credited(home, request, &places, &Places::default());
-                self.exec.shortages.insert(home);
+                self.control
+                    .take(hlse_core::serving::ControlInput::RecordShortage { group: home });
                 self.reclaim_unheld(home);
             }
         }
@@ -1605,22 +1613,24 @@ impl Scheduler {
                 self.preempt(req);
                 preempted_any = true;
             } else {
-                self.exec.yielding.insert(req);
+                self.control
+                    .take(hlse_core::serving::ControlInput::MarkYielding { request: req });
             }
         }
         if preempted_any {
             let group_index = index;
-            self.exec.shortages.insert(group_index);
+            self.control
+                .take(hlse_core::serving::ControlInput::RecordShortage { group: group_index });
             self.reclaim_unheld(group_index);
             self.perform();
             self.flush_evicts();
         }
     }
 
-    /// Updates the pending-relief credit ([`Scheduler::credited`]) of every unanswered reservation
-    /// of another request on group `index` after a shortage or yielding preemption freed `added`
-    /// places and claimed `consumed` places for its own retry: each waiting reservation receives
-    /// `(credit + added).saturating_sub(consumed)` per page size.
+    /// Updates the pending-relief credit ([`hlse_core::serving::Control`]) of every unanswered
+    /// reservation of another request on group `index` after a shortage or yielding preemption
+    /// freed `added` places and claimed `consumed` places for its own retry: each waiting
+    /// reservation receives `(credit + added).saturating_sub(consumed)` per page size.
     fn adjust_credited(
         &mut self,
         index: usize,
@@ -1628,18 +1638,16 @@ impl Scheduler {
         added: &Places,
         consumed: &Places,
     ) {
-        let waiting: Vec<OwnerId> = self
-            .exec
-            .growing
-            .iter()
-            .filter(|(_, grow)| grow.group() as usize == index && grow.request() != exclude)
-            .map(|(owner, _)| *owner)
-            .collect();
-        for owner in waiting {
-            let credit = self.exec.credited.entry(owner).or_default();
-            credit.add_all(added, 1);
-            *credit = credit.beyond(consumed);
-        }
+        let Ok(group) = u32::try_from(index) else {
+            return;
+        };
+        self.control
+            .take(hlse_core::serving::ControlInput::AdjustCredited {
+                group,
+                exclude,
+                added: added.to_page_places(),
+                consumed: consumed.to_page_places(),
+            });
     }
 
     /// Ends request `id` where the cache is full (`FinishReason::CacheCapacity`), its committed
@@ -1797,7 +1805,7 @@ impl Scheduler {
             || self.pair.owes()
             || self.pair.evicting()
             || self.pair.has_moves()
-            || !self.exec.pending_carriers.is_empty()
+            || self.control.has_pending_carriers()
             || !self.blocks.evicts.pending_evicts.is_empty()
             || !self.blocks.evicts.kept.is_empty()
             || !self.tier.eviction_demotes.is_empty()
@@ -2069,7 +2077,7 @@ impl Scheduler {
             // request in a step that preempted): the published blocks no request holds give way
             // to the short request's pages first (a short `Grow` reclaims them,
             // [`Scheduler::relieve`]).
-            if self.exec.shortages.contains(&home) {
+            if self.control.has_shortage(home) {
                 blocked_groups.insert(home);
                 continue;
             }
@@ -2116,7 +2124,8 @@ impl Scheduler {
             );
             // Its records of a short step end with the preemption: what it owes from here is
             // counted from its record ([`Scheduler::resume_fits`]).
-            self.exec.lacked.remove(&id);
+            self.control
+                .take(hlse_core::serving::ControlInput::ClearLacked { request: id });
             self.take(Input::Resume { request: id });
             self.perform();
         }
@@ -2207,8 +2216,8 @@ impl Scheduler {
                 continue;
             }
             running = true;
-            if let Some(owed) = self.exec.lacked.get(&request) {
-                wanted.add_all(owed, 1);
+            if let Some(owed) = self.control.lacked(request) {
+                wanted.add_all(&Places::from_page_places(owed), 1);
             }
             // The positions it reserved: none while it is being admitted or resumed (it is not
             // running yet, so the machine states no view of it).
@@ -2241,7 +2250,7 @@ impl Scheduler {
                     .all(|&class| entry.binding.strays.contains(&(class, 0)))
                     || entry
                         .owner
-                        .is_some_and(|(owner, _)| self.exec.growing.contains_key(&owner))
+                        .is_some_and(|(owner, _)| self.control.growing_contains(owner.0))
             });
             // `needs_places` at no position counts only the overwritten contexts' pages, so
             // what lies beyond them is the appended contexts' blocks through `reserved`.
@@ -2405,9 +2414,9 @@ impl Scheduler {
             })
             .sum();
         let growing: usize = self
-            .exec
-            .growing
-            .values()
+            .control
+            .growing_values()
+            .iter()
             .filter(|grow| grow.group() as usize == index)
             .map(|grow| {
                 let (base, top) = grow.positions();

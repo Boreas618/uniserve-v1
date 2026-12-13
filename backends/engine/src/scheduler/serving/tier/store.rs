@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use crossbeam_channel::Sender;
+use hlse_core::Machine as _;
 use hlse_core::serving::{Input, Store};
 use storage::Key;
 use storage::runtime::{self, Completion, GroupId};
@@ -40,7 +41,11 @@ impl Scheduler {
                 self.tier
                     .load_copies
                     .insert(number.0, (*group, *owner, *class, *at));
-                self.exec.pending_carriers.insert(*group, true);
+                self.control
+                    .take(hlse_core::serving::ControlInput::MarkCarrier {
+                        group: u32::from(group.0),
+                        urgent: true,
+                    });
             }
             (
                 Some(runtime::Request::Load {
@@ -116,9 +121,17 @@ impl Scheduler {
                 // next real decode batch while `in_flight > 0` and still launch an immediate empty
                 // carrier whenever the group is idle (`in_flight == 0`).
                 if !self.tier.has_host_class(class) {
-                    self.exec.pending_carriers.insert(*group, true);
+                    self.control
+                        .take(hlse_core::serving::ControlInput::MarkCarrier {
+                            group: u32::from(group.0),
+                            urgent: true,
+                        });
                 } else {
-                    self.exec.pending_carriers.entry(*group).or_insert(false);
+                    self.control
+                        .take(hlse_core::serving::ControlInput::MarkCarrier {
+                            group: u32::from(group.0),
+                            urgent: false,
+                        });
                 }
             }
             // Answered at once, the store copied nothing but the keys it names.

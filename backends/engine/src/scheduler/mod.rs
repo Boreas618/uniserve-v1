@@ -66,7 +66,7 @@ use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use hlse_core::Machine as _;
 use hlse_core::dual_pool::ExpandInput;
 use hlse_core::scheduler::Budget as CoreBudget;
-use hlse_core::serving::{Input, Serving, ServingConfig};
+use hlse_core::serving::{Control, ControlInput, Input, Serving, ServingConfig};
 use proto::config::{SchedulerConfig, Tuning, WorkerGroupConfig};
 use proto::request::{Event, FinishReason, GenerationLimits, MigrationCause, RequestId};
 use storage::queue::Lane;
@@ -401,12 +401,14 @@ pub struct Scheduler {
     handoff: HandoffState,
     /// Outbox-ordered output channel, statistics, warning rate-limiters, and probes.
     obs: Observability,
-    /// Pause boundaries, stopped flag, and active draining state.
+    /// Pause boundaries and active drain delivery handles (zero protocol state).
     lifecycle: LifecycleState,
 
     groups: Vec<WorkerGroup>,
     /// The serving machine: every decision of the requests' lives.
     serving: Serving,
+    /// Verified scheduler lifecycle, drain-completion, and execution-tracking state machine.
+    control: Control,
     /// What the machine's inputs cost (`cost`).
     ledger: cost::Ledger,
     /// The chain values of the waiting requests' prompts, hashed beside this thread.
@@ -717,6 +719,10 @@ impl Scheduler {
             precopy_targets: Vec::new(),
             options_dirty: true,
         };
+        let states_admission = layout
+            .versions()
+            .and_then(|offered| opened.agreed_version(offered))
+            .is_some_and(|agreed| agreed >= runtime::ADMISSION);
         let mut scheduler = Self {
             policy,
             requests: RequestRegistry::default(),
@@ -726,15 +732,10 @@ impl Scheduler {
             tier: TierState::new(hosted),
             handoff: HandoffState::new(opened.transports.clone(), opened.session),
             obs: Observability::new(output, published, store, probing),
-            lifecycle: LifecycleState {
-                states_admission: layout
-                    .versions()
-                    .and_then(|offered| opened.agreed_version(offered))
-                    .is_some_and(|agreed| agreed >= runtime::ADMISSION),
-                ..LifecycleState::default()
-            },
+            lifecycle: LifecycleState::default(),
             groups: workers,
             serving,
+            control: Control::new(states_admission),
             ledger: cost::Ledger::default(),
             chains: chains::Chains::new(),
             pair: Pair::new(queue, arena_groups, shapes),
@@ -875,7 +876,7 @@ impl Scheduler {
             {
                 handled = true;
                 self.dispatch_or_coalesce(&mut coalesced, number, request, completion);
-                if self.lifecycle.stopped {
+                if self.control.is_stopped() {
                     return Ok(if done(self) {
                         queue::WaitOutcome::Ready
                     } else {
@@ -884,7 +885,7 @@ impl Scheduler {
                 }
             }
             coalesced.flush(self);
-            if self.lifecycle.stopped {
+            if self.control.is_stopped() {
                 return Ok(if done(self) {
                     queue::WaitOutcome::Ready
                 } else {
@@ -924,7 +925,7 @@ impl Scheduler {
         };
 
         let mut ready = false;
-        while !self.lifecycle.stopped {
+        while !self.control.is_stopped() {
             let first = if ready {
                 match inbox.try_recv() {
                     Ok(message) => Some(message),
@@ -992,7 +993,7 @@ impl Scheduler {
                         ),
                     );
                 }
-                if self.lifecycle.stopped {
+                if self.control.is_stopped() {
                     return;
                 }
             }
@@ -1021,14 +1022,14 @@ impl Scheduler {
             ready = formed
                 || idle_moves
                 || ready_demote
-                || (!self.lifecycle.stopped && !self.pair.arm(self.interest(), self.seen));
+                || (!self.control.is_stopped() && !self.pair.arm(self.interest(), self.seen));
         }
     }
 
     /// Applies one message of the inbox. A stopped scheduler takes none; a reply whose receiver
     /// has gone is dropped.
     pub fn apply(&mut self, message: Message) {
-        if self.lifecycle.stopped {
+        if self.control.is_stopped() {
             return;
         }
         match message {
@@ -1053,14 +1054,11 @@ impl Scheduler {
             Message::Submit(requests) => self.pair.stamped(requests),
             Message::Failed(error) => self.fail(error),
             Message::Pause(reply) => {
-                self.lifecycle.paused = true;
+                self.control.take(ControlInput::Pause);
                 self.lifecycle.boundary.push(reply);
             }
             Message::Halt(reply) => {
-                self.lifecycle.paused = true;
-                if self.lifecycle.halt == lifecycle::Halt::None {
-                    self.lifecycle.halt = lifecycle::Halt::Asked;
-                }
+                self.control.take(ControlInput::Halt);
                 self.lifecycle.boundary.push(reply);
             }
             Message::Resume => self.resume(),
@@ -1085,20 +1083,20 @@ impl Scheduler {
                     // untrusted rollback preempts the request, which gives them up unpublished.
                     // The writable room one trial's blocks need comes from the dual-arena
                     // expansion, in which the read-only arena's unheld blocks yield to it.
-                    self.lifecycle.generation_trial = true;
+                    self.control.take(ControlInput::BeginGenerationTrial);
                     self.take(Input::SetPublishing { publishing: false });
                     self.perform();
                 }
                 let _ = reply.send(switched);
             }
             Message::RollbackSchedule(reply) => {
-                self.lifecycle.generation_trial = false;
+                self.control.take(ControlInput::EndGenerationTrial);
                 self.take(Input::SetPublishing { publishing: true });
                 self.perform();
                 let _ = reply.send(self.schedule.rollback());
             }
             Message::CommitSchedule => {
-                self.lifecycle.generation_trial = false;
+                self.control.take(ControlInput::EndGenerationTrial);
                 self.take(Input::SetPublishing { publishing: true });
                 self.perform();
                 service::logging::timed("commit", || self.schedule.commit());
@@ -1278,7 +1276,7 @@ impl Scheduler {
             && !rollback_pages.is_empty()
         {
             self.handle_freed(rollback_pages);
-            if self.lifecycle.stopped {
+            if self.control.is_stopped() {
                 return;
             }
         }
@@ -1317,7 +1315,7 @@ impl Scheduler {
             }
             (request, completion) => {
                 coalesced.flush(self);
-                if self.lifecycle.stopped {
+                if self.control.is_stopped() {
                     return;
                 }
                 self.dispatch_completion(number, request, completion);
@@ -1327,7 +1325,7 @@ impl Scheduler {
 
     /// One step after the messages, which waits for nothing. Returns `true` when it formed a batch.
     pub fn step(&mut self) -> bool {
-        if self.lifecycle.stopped {
+        if self.control.is_stopped() {
             return false;
         }
         let tuning = self.policy.tuning.load_full();
@@ -1391,12 +1389,12 @@ impl Scheduler {
             let applied = service::span::now();
             self.dispatch_or_coalesce(&mut coalesced, number, request, completion);
             spans::completion(number.0, read, applied);
-            if self.lifecycle.stopped {
+            if self.control.is_stopped() {
                 return false;
             }
         }
         coalesced.flush(self);
-        if self.lifecycle.stopped {
+        if self.control.is_stopped() {
             return false;
         }
         if saw_hold_shrink_progress {
@@ -1420,20 +1418,23 @@ impl Scheduler {
         self.give_back();
 
         self.pair.flush(self.executor.as_ref());
-        let pending_carriers = &self.exec.pending_carriers;
+        let control = &self.control;
         let moving = self.pair.start_moves(
             self.executor.as_ref(),
             self.policy.budget.copy_budget,
-            |group| !pending_carriers.contains_key(&group),
+            |group| control.pending_carrier(u32::from(group.0)).is_none(),
         );
         for group in moving {
-            self.exec.mark_carrier(group, false);
+            self.control.take(ControlInput::MarkCarrier {
+                group: u32::from(group.0),
+                urgent: false,
+            });
         }
 
         let submitted = self.submitted();
         self.release_stale_holders();
-        if !self.lifecycle.paused {
-            self.exec.step += 1;
+        if !self.control.is_paused() {
+            self.control.take(ControlInput::AdvanceStep);
             self.preempt_yielding();
             self.start_loads();
             self.admit();
@@ -1444,20 +1445,20 @@ impl Scheduler {
             {
                 self.close_pick(start);
             }
-            self.exec.shortages.clear();
+            self.control.take(ControlInput::ClearShortages);
             self.defer_withheld();
         }
         let formed = self.submitted() > submitted;
 
         // A halted scheduler submits nothing between its reply and its `Resume`: the moves that
         // wait keep their groups marked, and are carried out by the first step after it.
-        let halted = self.lifecycle.halt == lifecycle::Halt::Granted;
+        let halted = self.control.is_halted();
         let carry_groups: Vec<runtime::GroupId> = self
-            .exec
-            .pending_carriers
-            .iter()
+            .control
+            .pending_carriers()
             .filter(|_| !halted)
-            .filter_map(|(&group, &urgent_copy)| {
+            .filter_map(|(group_raw, urgent_copy)| {
+                let group = runtime::GroupId(u8::try_from(group_raw).ok()?);
                 let index = self.group_index(group)?;
                 let group_state = &self.groups[index];
                 let depth =
@@ -1880,7 +1881,7 @@ impl Scheduler {
     /// Whether any idle group has a pool-initiated move waiting for a carrier step.
     pub(super) fn has_idle_moves(&self) -> bool {
         self.pair.moving_groups().any(|group| {
-            !self.exec.pending_carriers.contains_key(&group)
+            self.control.pending_carrier(u32::from(group.0)).is_none()
                 && self.group_index(group).is_some_and(|index| {
                     self.groups[index].in_flight == 0 && self.groups[index].queued.is_empty()
                 })
@@ -1902,7 +1903,7 @@ impl CoalescedCompletions {
             self.empty_freed = false;
             sched.handle_freed(&pages);
         }
-        if std::mem::take(&mut self.release_done) && !sched.lifecycle.stopped {
+        if std::mem::take(&mut self.release_done) && !sched.control.is_stopped() {
             sched.load_room();
             sched.handle_release_done();
         }

@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
+use hlse_core::Machine as _;
 use hlse_core::serving::{Input, Map, Publish, Reclaim, Release};
 use proto::request::RequestId;
 use storage::Key;
@@ -19,7 +20,7 @@ impl Scheduler {
     /// `Publish`: a `Commit` of each block under its key, the block's identity learned once every
     /// commit is answered.
     pub(super) fn publish(&mut self, publish: Publish) {
-        if self.lifecycle.generation_trial {
+        if self.control.is_generation_trial() {
             self.take(publish.learned(Vec::new()));
             return;
         }
@@ -647,7 +648,7 @@ impl Scheduler {
         // If a shortage already marked this request to give way and every submitted pin/clone has
         // answered, preempt it immediately without waiting for other owners' commits.
         if self.blocks.pins.has_pending_for(id) {
-            if self.exec.yielding.contains(&id) && !self.has_in_flight_pins(id) {
+            if self.control.is_yielding(id) && !self.has_in_flight_pins(id) {
                 self.preempt_yielding();
             }
             return;
@@ -657,7 +658,7 @@ impl Scheduler {
             None => return,
         };
         if missing.is_empty() {
-            if self.exec.yielding.contains(&id) && !self.has_in_flight_pins(id) {
+            if self.control.is_yielding(id) && !self.has_in_flight_pins(id) {
                 self.preempt_yielding();
                 return;
             }
@@ -697,7 +698,8 @@ impl Scheduler {
         if let Some(entry) = self.requests.get_mut(&id) {
             entry.binding.admission.missed = true;
         }
-        self.exec.yielding.remove(&id);
+        self.control
+            .take(hlse_core::serving::ControlInput::ClearYielding { request: id });
         let spans = self.blocks.unpinned.entry(owner).or_default();
         spans.extend(
             missing
@@ -1120,26 +1122,26 @@ impl Scheduler {
         }
         !self.blocks.publishes.is_empty()
             || self.pair.has_moves()
-            || !self.exec.pending_carriers.is_empty()
+            || self.control.has_pending_carriers()
             || self.groups.iter().any(|group| group.in_flight > 0)
     }
 
     /// Submits any `Output::Lend`s deferred during a same-layout dual-arena drain once pending
     /// `kv_rw -> kv_ro` publish promotions finish.
     pub(in crate::scheduler) fn flush_deferred_lends(&mut self) {
-        let ready = self
-            .lifecycle
-            .draining
-            .as_ref()
-            .is_some_and(|drain| !drain.deferred_lends.is_empty())
-            && !self.has_pending_dual_promotions();
+        let ready =
+            !self.control.drain_deferred_lends_is_empty() && !self.has_pending_dual_promotions();
         if !ready {
             return;
         }
-        let Some(drain) = self.lifecycle.draining.as_mut() else {
-            return;
-        };
-        let deferred = std::mem::take(&mut drain.deferred_lends);
+        self.control
+            .take(hlse_core::serving::ControlInput::FlushDeferredLends);
+        let mut deferred = Vec::new();
+        while let Some(out) = self.control.next() {
+            if let hlse_core::serving::ControlOutput::SubmitLend(lend) = out {
+                deferred.push(lend);
+            }
+        }
         for lend in deferred {
             self.submit_lend(lend);
         }
@@ -1154,20 +1156,21 @@ impl Scheduler {
         // `Request::Lend` strictly until pending `kv_rw -> kv_ro` publish promotions settle so
         // newly committed GDN checkpoints and KV blocks land in shared `kv_ro` before the
         // successor runs `Request::Take`.
-        if lend.drains()
-            && self
-                .lifecycle
-                .draining
-                .as_ref()
-                .is_some_and(|drain| drain.lend && !drain.shrink)
-            && self.has_pending_dual_promotions()
-        {
-            if let Some(drain) = self.lifecycle.draining.as_mut() {
-                drain.deferred_lends.push(lend);
+        let defer_for_promotions = self.has_pending_dual_promotions();
+        self.control
+            .take(hlse_core::serving::ControlInput::SubmitOrDeferLend {
+                lend,
+                defer_for_promotions,
+            });
+        let mut ready = Vec::new();
+        while let Some(out) = self.control.next() {
+            if let hlse_core::serving::ControlOutput::SubmitLend(lend) = out {
+                ready.push(lend);
             }
-            return;
         }
-        self.submit_lend(lend);
+        for lend in ready {
+            self.submit_lend(lend);
+        }
     }
 
     fn submit_lend(&mut self, lend: hlse_core::serving::Lend) {
@@ -1851,7 +1854,7 @@ impl Scheduler {
             })
         });
         Ok(zero_in_flight
-            && self.exec.detaching.is_empty()
+            && self.control.detaching_is_empty()
             && !self.pair.has_moves()
             && !self.pair.evicting()
             && self.blocks.evicts.pending_evicts.is_empty()
@@ -2115,7 +2118,7 @@ impl Scheduler {
             } else {
                 false
             };
-            let never = exceeds_numbered || self.lifecycle.draining.is_some();
+            let never = exceeds_numbered || self.control.is_draining();
             if never {
                 if is_move {
                     tracing::warn!(
@@ -2660,7 +2663,11 @@ impl Scheduler {
         // A request holding zero computed positions needs no lend or import: swap owners directly.
         if tables.is_empty() {
             let new_owner = self.alloc_owner();
-            self.exec.detaching.insert(from, from_home);
+            self.control
+                .take(hlse_core::serving::ControlInput::StartDetach {
+                    owner: from.0,
+                    home: from_home,
+                });
             self.pair.submit(runtime::Request::Detach {
                 owner: from,
                 after: Vec::new(),
@@ -2795,7 +2802,11 @@ impl Scheduler {
         self.pair.lent(from);
         // The old owner, now lent, holds its slot row on `from_home` until the import lands (or
         // an explicit `Detach` cleans it up on failure or cancellation).
-        self.exec.detaching.insert(from, from_home);
+        self.control
+            .take(hlse_core::serving::ControlInput::StartDetach {
+                owner: from.0,
+                home: from_home,
+            });
         // If an intra-group streaming follower on target group `to` already followed `from` and
         // finished (its follow was closed by `Lend`), adopt its already-attached owner and omit
         // every block it already holds from the final move `Import`.
