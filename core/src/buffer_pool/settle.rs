@@ -350,6 +350,7 @@ impl BufferPool {
                 < groups_deferred_weight(old(self).workload.groups.vals_spec()) + after_in@.len() + 1,
             super::borrows_preserved(*old(self), *final(self)),
             super::live_copies_preserved_except_finish(*old(self), *final(self), work),
+            super::closed_sessions_placing_clean(*old(self), *final(self)),
     {
         let ghost orig_work = work;
         let mut after = after_in;
@@ -875,6 +876,7 @@ impl BufferPool {
                 <= groups_deferred_weight(old(self).workload.groups.vals_spec()) + 1,
             super::borrows_preserved(*old(self), *final(self)),
             super::live_copies_preserved(*old(self), *final(self)),
+            super::closed_sessions_placing_clean(*old(self), *final(self)),
     {
         let to = match &work {
             Deferred::Replicate { to, .. } => *to,
@@ -882,6 +884,7 @@ impl BufferPool {
                 self.drop_deferred(work);
                 proof {
                     super::lemma_reclaim_frame_preserves(*old(self), *self);
+                    super::lemma_reclaim_frame_closed_placing(*old(self), *self);
                 }
                 return;
             }
@@ -1111,6 +1114,7 @@ impl BufferPool {
             self.drop_deferred(work);
             proof {
                 super::lemma_reclaim_frame_preserves(*old(self), *self);
+                super::lemma_reclaim_frame_closed_placing(*old(self), *self);
             }
         }
     }
@@ -1256,6 +1260,7 @@ impl BufferPool {
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             super::borrows_preserved(*old(self), *final(self)),
             super::live_copies_preserved(*old(self), *final(self)),
+            super::closed_sessions_placing_clean(*old(self), *final(self)),
     {
         self.settle_loop();
         let ghost after_loop = *self;
@@ -1263,11 +1268,14 @@ impl BufferPool {
         let ghost after_ret = *self;
         proof {
             super::lemma_reclaim_frame_preserves(after_loop, after_ret);
+            super::lemma_reclaim_frame_closed_placing(after_loop, after_ret);
+            super::lemma_closed_sessions_placing_clean_trans(*old(self), after_loop, after_ret);
             super::lemma_borrows_preserved_trans(*old(self), after_loop, after_ret);
             super::lemma_live_copies_preserved_trans(*old(self), after_loop, after_ret);
         }
         self.advance_all_follows();
         proof {
+            super::lemma_closed_sessions_placing_clean_trans(*old(self), after_ret, *self);
             super::lemma_borrows_preserved_trans(*old(self), after_ret, *self);
             super::lemma_live_copies_preserved_trans(*old(self), after_ret, *self);
         }
@@ -1286,12 +1294,14 @@ impl BufferPool {
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             super::borrows_preserved(*old(self), *final(self)),
             super::live_copies_preserved(*old(self), *final(self)),
+            super::closed_sessions_placing_clean(*old(self), *final(self)),
     {
         let ghost orig_gh = self._ghost_held@;
         let ghost orig_gp = self._ghost_priv@;
         let ghost orig_gc = self._ghost_commit@;
         proof {
             super::lemma_preserved_refl(*self);
+            super::lemma_closed_sessions_placing_clean_refl(*self);
         }
         let mut keep_going = true;
         while keep_going
@@ -1305,6 +1315,7 @@ impl BufferPool {
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
                 super::borrows_preserved(*old(self), *self),
                 super::live_copies_preserved(*old(self), *self),
+                super::closed_sessions_placing_clean(*old(self), *self),
             decreases groups_deferred_weight(self.workload.groups.vals_spec()), if keep_going { 1int } else { 0int },
         {
             let ghost iter_start = *self;
@@ -1371,6 +1382,7 @@ impl BufferPool {
                     self.store.blocks@ == iter_start.store.blocks@,
                     self.workload.copies == iter_start.workload.copies,
                     self.paging.placing == iter_start.paging.placing,
+                    self.topology.sessions == iter_start.topology.sessions,
                     forall|t: (QueueId, RequestId)| #[trigger] super::copy_task_live(iter_start, t) ==>
                         !super::task_has_deferred_finish(self.workload.groups, t),
                     forall|t: (QueueId, RequestId), k: int|
@@ -1409,6 +1421,7 @@ impl BufferPool {
                         self.store.blocks@ == iter_start.store.blocks@,
                         self.workload.copies == iter_start.workload.copies,
                         self.paging.placing == iter_start.paging.placing,
+                        self.topology.sessions == iter_start.topology.sessions,
                         forall|t: (QueueId, RequestId)| #[trigger] super::copy_task_live(iter_start, t) ==>
                             !super::task_has_deferred_finish(self.workload.groups, t),
                         forall|t: (QueueId, RequestId), k: int|
@@ -1692,6 +1705,7 @@ impl BufferPool {
                     ),
                     super::borrows_preserved(iter_start, *self),
                     super::live_copies_preserved(iter_start, *self),
+                    super::closed_sessions_placing_clean(iter_start, *self),
                     forall|t: (QueueId, RequestId), k: int|
                         #[trigger] super::copy_task_live(iter_start, t) && 0 <= k < due.view().len() ==>
                             !super::deferred_is_finish_for((#[trigger] due.view()[k]).1, t),
@@ -1764,6 +1778,11 @@ impl BufferPool {
                         // The stamp of one group is reached: on to the next.
                         self.defer(client, rest, work);
                         proof {
+                            super::lemma_closed_sessions_placing_clean_trans(
+                                iter_start,
+                                before_step,
+                                *self,
+                            );
                             super::lemma_borrows_preserved_trans(iter_start, before_step, *self);
                             super::lemma_live_copies_preserved_step_except_finish(
                                 iter_start,
@@ -1783,6 +1802,16 @@ impl BufferPool {
                                         assert(keeps_pending_commits(before_step, mid_step));
                                         assert(keeps_pending_commits(mid_step, *self));
                                     };
+                                    super::lemma_closed_sessions_placing_clean_trans(
+                                        before_step,
+                                        mid_step,
+                                        *self,
+                                    );
+                                    super::lemma_closed_sessions_placing_clean_trans(
+                                        iter_start,
+                                        before_step,
+                                        *self,
+                                    );
                                     super::lemma_borrows_preserved_trans(before_step, mid_step, *self);
                                     super::lemma_borrows_preserved_trans(iter_start, before_step, *self);
                                     super::lemma_live_copies_except_finish_trans(
@@ -1801,6 +1830,11 @@ impl BufferPool {
                             }
                             None => {
                                 proof {
+                                    super::lemma_closed_sessions_placing_clean_trans(
+                                        iter_start,
+                                        before_step,
+                                        *self,
+                                    );
                                     super::lemma_borrows_preserved_trans(iter_start, before_step, *self);
                                     super::lemma_live_copies_preserved_step_except_finish(
                                         iter_start,
@@ -1839,6 +1873,7 @@ impl BufferPool {
                 }
             }
             proof {
+                super::lemma_closed_sessions_placing_clean_trans(*old(self), iter_start, *self);
                 super::lemma_borrows_preserved_trans(*old(self), iter_start, *self);
                 super::lemma_live_copies_preserved_trans(*old(self), iter_start, *self);
             }
@@ -1889,6 +1924,7 @@ impl BufferPool {
             },
             super::borrows_preserved(*old(self), *final(self)),
             super::live_copies_preserved_except_finish(*old(self), *final(self), work),
+            super::closed_sessions_placing_clean(*old(self), *final(self)),
     {
         let ghost orig_work = work;
         let ghost pre_gh = self._ghost_held@;
@@ -1903,6 +1939,7 @@ impl BufferPool {
                         keeps_pending_commits(*old(self), *self),
                         keeps_outputs(*old(self), *self),
                         super::reclaim_frame(*old(self), *self),
+                        self.topology.sessions == old(self).topology.sessions,
                         self.workload.now == old(self).workload.now,
                         self.topology.regions@.len() == old(self).topology.regions@.len(),
                         self.workload.groups == old(self).workload.groups,
@@ -1945,6 +1982,7 @@ impl BufferPool {
                 proof {
                     assert(blocks@.subrange(0, blocks@.len() as int) =~= blocks@);
                     super::lemma_reclaim_frame_preserves(*old(self), *self);
+                    super::lemma_reclaim_frame_closed_placing(*old(self), *self);
                 }
                 None
             }
@@ -1963,6 +2001,7 @@ impl BufferPool {
                 self.complete(queue, request, completion);
                 proof {
                     super::lemma_reclaim_frame_preserves(*old(self), *self);
+                    super::lemma_reclaim_frame_closed_placing(*old(self), *self);
                 }
                 None
             }
@@ -1999,6 +2038,7 @@ impl BufferPool {
                 self.lent(queue, request, owner, lease);
                 proof {
                     super::lemma_reclaim_frame_preserves(*old(self), *self);
+                    super::lemma_reclaim_frame_closed_placing(*old(self), *self);
                 }
                 None
             }
@@ -2068,6 +2108,7 @@ impl BufferPool {
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             final(self).workload.groups == old(self).workload.groups,
+            final(self).topology.sessions == old(self).topology.sessions,
             super::reclaim_frame(*old(self), *final(self)),
     {
         let region = self.store.region(block);
@@ -2247,6 +2288,7 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).topology.sessions == old(self).topology.sessions,
             final(self).workload.groups == old(self).workload.groups,
             final(self).handoffs.borrows == old(self).handoffs.borrows,
             final(self).paging.placing == old(self).paging.placing,

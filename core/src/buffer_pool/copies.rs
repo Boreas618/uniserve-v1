@@ -453,6 +453,7 @@ impl BufferPool {
             super::keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).topology.sessions == old(self).topology.sessions,
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
             final(self).store.cache == old(self).store.cache,
@@ -586,6 +587,7 @@ impl BufferPool {
             final(self).workload.copies == old(self).workload.copies,
             final(self).handoffs.borrows == old(self).handoffs.borrows,
             final(self).paging.placing == old(self).paging.placing,
+            final(self).topology.sessions == old(self).topology.sessions,
             super::blocks_runs_monotone_free(old(self).store.blocks@, final(self).store.blocks@),
             final(self).store.blocks@.len() == old(self).store.blocks@.len(),
             forall|b: BlockId| #[trigger] held_at(final(self)._ghost_held@, b) >= 1 ==> {
@@ -662,6 +664,7 @@ impl BufferPool {
                 self.workload.copies == old(self).workload.copies,
                 self.handoffs.borrows == old(self).handoffs.borrows,
                 self.paging.placing == old(self).paging.placing,
+                self.topology.sessions == old(self).topology.sessions,
                 super::blocks_runs_monotone_free(old(self).store.blocks@, self.store.blocks@),
                 self.store.blocks@.len() == old(self).store.blocks@.len(),
                 0 <= r <= copy.reads@.len(),
@@ -1971,6 +1974,7 @@ impl BufferPool {
 
     /// The copies of a load: one per source, in order, each writing the device block it fills or
     /// the next of `blocks`, and holding the host copy it reads.
+    #[verifier::spinoff_prover]
     fn load_copies(
         &mut self,
         sources: &Vec<(Key, BlockId, Option<BlockId>)>,
@@ -3556,6 +3560,7 @@ impl BufferPool {
             final(self).workload.groups == old(self).workload.groups,
             final(self).handoffs.borrows == old(self).handoffs.borrows,
             final(self).paging.placing == old(self).paging.placing,
+            final(self).topology.sessions == old(self).topology.sessions,
             super::blocks_runs_monotone_free(old(self).store.blocks@, final(self).store.blocks@),
             final(self).workload.copies.map_view() =~= old(self).workload.copies.map_view().remove((queue, copy)),
     {
@@ -3671,6 +3676,7 @@ impl BufferPool {
                 self.workload.groups == old(self).workload.groups,
                 self.handoffs.borrows == old(self).handoffs.borrows,
                 self.paging.placing == old(self).paging.placing,
+                self.topology.sessions == old(self).topology.sessions,
                 super::blocks_runs_monotone_free(old(self).store.blocks@, self.store.blocks@),
                 self.workload.copies.map_view() =~= old(self).workload.copies.map_view().remove((queue, copy)),
                 forall|b: BlockId| #[trigger] held_at(old(self)._ghost_priv@, b) <= held_at(old(self)._ghost_held@, b),
@@ -3880,6 +3886,7 @@ impl BufferPool {
             final(self).workload.copies == old(self).workload.copies,
             final(self).handoffs.borrows == old(self).handoffs.borrows,
             final(self).paging.placing == old(self).paging.placing,
+            final(self).topology.sessions == old(self).topology.sessions,
             super::blocks_runs_monotone_free(old(self).store.blocks@, final(self).store.blocks@),
             final(self).store.blocks@.len() == old(self).store.blocks@.len(),
             forall|b: BlockId| b != cp.write ==>
@@ -4122,6 +4129,7 @@ impl BufferPool {
             final(self).workload.copies == old(self).workload.copies,
             final(self).handoffs.borrows == old(self).handoffs.borrows,
             final(self).paging.placing == old(self).paging.placing,
+            final(self).topology.sessions == old(self).topology.sessions,
             super::blocks_runs_monotone_free(old(self).store.blocks@, final(self).store.blocks@),
             final(self).store.blocks@.len() == old(self).store.blocks@.len(),
             forall|b: BlockId| b != held.block_id_spec() ==>

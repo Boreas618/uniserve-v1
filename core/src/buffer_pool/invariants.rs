@@ -3649,6 +3649,123 @@ pub(crate) open spec fn task_is_placing(
             && placing.vals_spec()[i].request == task.1
 }
 
+/// Whether `placing` currently holds any pending page-placement entry for session `client`.
+pub(crate) open spec fn client_is_placing(
+    placing: DenseMap<u64, Placing>,
+    client: ClientId,
+) -> bool {
+    exists|i: int|
+        0 <= i < placing.vals_spec().len()
+            && (#[trigger] placing.vals_spec()[i]).queue.0 == client
+}
+
+/// Frame preserved for closed sessions: `topology.sessions` is unchanged and no pending
+/// `paging.placing` entry is created for any closed session `c`.
+pub(crate) open spec fn closed_sessions_placing_clean(pre: BufferPool, post: BufferPool) -> bool {
+    &&& post.topology.sessions == pre.topology.sessions
+    &&& forall|c: ClientId|
+        !pre.topology.sessions.dom_spec().contains(c)
+            && !client_is_placing(pre.paging.placing, c)
+            ==> !#[trigger] client_is_placing(post.paging.placing, c)
+}
+
+pub(crate) proof fn lemma_closed_sessions_placing_clean_refl(s: BufferPool)
+    ensures
+        closed_sessions_placing_clean(s, s),
+{
+}
+
+pub(crate) proof fn lemma_closed_sessions_placing_clean_trans(
+    a: BufferPool,
+    b: BufferPool,
+    c: BufferPool,
+)
+    requires
+        closed_sessions_placing_clean(a, b),
+        closed_sessions_placing_clean(b, c),
+    ensures
+        closed_sessions_placing_clean(a, c),
+{
+}
+
+pub(crate) proof fn lemma_reclaim_frame_closed_placing(pre: BufferPool, post: BufferPool)
+    requires
+        post.topology.sessions == pre.topology.sessions,
+        reclaim_frame(pre, post),
+    ensures
+        closed_sessions_placing_clean(pre, post),
+{
+    assert forall|c: ClientId|
+        !pre.topology.sessions.dom_spec().contains(c)
+            && !client_is_placing(pre.paging.placing, c)
+        implies !#[trigger] client_is_placing(post.paging.placing, c)
+    by {
+        lemma_client_not_placing_from_tasks(pre.paging.placing, post.paging.placing, c);
+    };
+}
+
+/// Frame preserved across eviction, settlement, and maintenance for every closed session `c`:
+/// `topology.sessions` is unchanged, no pending `paging.placing` entry is created for `c`, and
+/// no new `workload.copies` task is created for `c`.
+pub(crate) open spec fn closed_sessions_clean_frame(pre: BufferPool, post: BufferPool) -> bool {
+    &&& post.topology.sessions == pre.topology.sessions
+    &&& forall|c: ClientId|
+        !pre.topology.sessions.dom_spec().contains(c)
+            && !client_is_placing(pre.paging.placing, c)
+            ==> !#[trigger] client_is_placing(post.paging.placing, c)
+    &&& forall|t: (QueueId, RequestId)|
+        !pre.topology.sessions.dom_spec().contains(t.0.0)
+            && (#[trigger] post.workload.copies.dom_spec().contains(t))
+            ==> (pre.workload.copies.dom_spec().contains(t)
+                && post.workload.copies.map_view()[t] == pre.workload.copies.map_view()[t])
+}
+
+pub(crate) proof fn lemma_closed_sessions_clean_frame_refl(s: BufferPool)
+    ensures
+        closed_sessions_clean_frame(s, s),
+{
+}
+
+pub(crate) proof fn lemma_closed_sessions_clean_frame_trans(
+    a: BufferPool,
+    b: BufferPool,
+    c: BufferPool,
+)
+    requires
+        closed_sessions_clean_frame(a, b),
+        closed_sessions_clean_frame(b, c),
+    ensures
+        closed_sessions_clean_frame(a, c),
+{
+}
+
+pub(crate) proof fn lemma_client_not_placing_from_tasks(
+    pre: DenseMap<u64, Placing>,
+    post: DenseMap<u64, Placing>,
+    client: ClientId,
+)
+    requires
+        !client_is_placing(pre, client),
+        forall|t: (QueueId, RequestId)|
+            #[trigger] task_is_placing(post, t) ==> task_is_placing(pre, t),
+    ensures
+        !client_is_placing(post, client),
+{
+    if client_is_placing(post, client) {
+        let i = choose|i: int|
+            0 <= i < post.vals_spec().len()
+                && (#[trigger] post.vals_spec()[i]).queue.0 == client;
+        let t = (post.vals_spec()[i].queue, post.vals_spec()[i].request);
+        assert(task_is_placing(post, t));
+        assert(task_is_placing(pre, t));
+        let j = choose|j: int|
+            0 <= j < pre.vals_spec().len()
+                && (#[trigger] pre.vals_spec()[j]).queue == t.0
+                && pre.vals_spec()[j].request == t.1;
+        assert(pre.vals_spec()[j].queue.0 == client);
+    }
+}
+
 /// Whether `task` has a queued `Deferred::Finish` awaiting stamps in `groups`.
 pub(crate) open spec fn task_has_deferred_finish(
     groups: DenseMap<(ClientId, GroupId), Group>,

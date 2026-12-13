@@ -588,6 +588,10 @@ pub open(crate) spec fn spec_step_frame(
             &&& peer >= super::lends::REVOKING
                 ==> super::borrows_unchanged_frame(pre, post)
         }
+        Input::Close { client, .. } => {
+            &&& !post.topology.sessions.dom_spec().contains(client)
+            &&& !super::client_is_placing(post.paging.placing, client)
+        }
         Input::Tick(_)
         | Input::Lost { .. }
         | Input::GiveBack { .. }
@@ -600,7 +604,8 @@ pub open(crate) spec fn spec_step_frame(
 }
 
 /// Outbox-only updates (`respond`, `ask_revocations`) leave `store`, `workload`, `handoffs`,
-/// and `paging` untouched and therefore preserve `spec_step_frame`.
+/// and `paging` untouched and therefore preserve `spec_step_frame` for every input other than
+/// `Close` (which never emits via `respond` or `ask_revocations`).
 proof fn lemma_outbox_preserves_step_frame(
     pre: BufferPool,
     mid: BufferPool,
@@ -608,6 +613,7 @@ proof fn lemma_outbox_preserves_step_frame(
     input: Input,
 )
     requires
+        !(input is Close),
         post.store == mid.store,
         post.workload == mid.workload,
         post.handoffs == mid.handoffs,
@@ -625,6 +631,7 @@ proof fn lemma_other_input_step_frame(pre: BufferPool, post: BufferPool, input: 
         !(input is BorrowerGone
             || input is Revoked
             || input is ReleaseBorrows
+            || input is Close
             || input is Tick
             || input is Lost
             || input is GiveBack
@@ -659,6 +666,10 @@ proof fn lemma_framed_input_step_frame(pre: BufferPool, post: BufferPool, input:
                     ==> super::borrow_released_frame(pre, post, (peer, lend.0, lend.1))
                 &&& peer >= super::lends::REVOKING
                     ==> super::borrows_unchanged_frame(pre, post)
+            }
+            Input::Close { client, .. } => {
+                &&& !post.topology.sessions.dom_spec().contains(client)
+                &&& !super::client_is_placing(post.paging.placing, client)
             }
             Input::Tick(_)
             | Input::Lost { .. }
@@ -704,7 +715,7 @@ impl Machine for BufferPool {
             }
             Input::Close { client, budget } => {
                 self.end_budgeted(client, budget);
-                proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
+                proof { lemma_framed_input_step_frame(pre_pool, *self, orig_input); }
             }
             Input::Request {
                 queue,
