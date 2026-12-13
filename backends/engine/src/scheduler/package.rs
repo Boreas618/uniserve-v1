@@ -973,6 +973,11 @@ impl Scheduler {
         let view = self.serving.view(id);
         let count = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
         let prompt = count(entry.prompt.len());
+        // Tokens already generated on a predecessor epoch before this continuation migrated here.
+        // Including them keeps `Request::generated()` continuous across epoch switches so schedule
+        // policies classify resumed decode continuations as `Decode` rather than starving them
+        // behind multi-chunk `Prefill` prompts until their first local token lands.
+        let prior_generated = entry.input.generated_token_ids.len();
         // A preempted request holds no position: admitted again, it computes its whole record,
         // the tokens it generated included, before it samples on. Derived directly from `Serving`
         // (admitted, not ended, not currently running) rather than a duplicated host set.
@@ -985,10 +990,14 @@ impl Scheduler {
             (Some(view), _) => (
                 count(view.computed),
                 count(view.in_flight),
-                count(view.generated),
+                count(view.generated.saturating_add(prior_generated)),
             ),
-            (None, Some(record)) => (0, 0, count(record.generated.len())),
-            (None, None) => (0, 0, 0),
+            (None, Some(record)) => (
+                0,
+                0,
+                count(record.generated.len().saturating_add(prior_generated)),
+            ),
+            (None, None) => (0, 0, count(prior_generated)),
         };
         let pending = match (view, record) {
             (Some(_), _) => self.serving.stated(id).unwrap_or(0),

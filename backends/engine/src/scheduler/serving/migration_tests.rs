@@ -2466,3 +2466,181 @@ fn cross_layout_import_suppresses_redundant_seal_but_seals_newly_decoded_block()
         "newly decoded block 3 (reaching 64 tokens) must still emit Request::Seal without re-sealing 0..3"
     );
 }
+
+/// Regression for migrated decoding continuations starving behind multi-chunk fresh prefills:
+/// `Scheduler::request_fields` must include `entry.input.generated_token_ids.len()` in
+/// `Fields::generated` so `Fcfs` (`Role::of`) classifies a resumed decoding continuation as
+/// `Decode` even before it emits its first token on the new epoch, interleaving its decode turn
+/// instead of queuing it behind every chunk of an earlier prompt.
+#[test]
+fn migrated_decode_continuation_reports_prior_generated_and_interleaves_with_chunked_prefill() {
+    let mut fix = TwoGroupFixture::new_attention_only(Some(Duration::from_secs(30)));
+    let root = fix.sched.lend_root_for_test(0);
+
+    let add_fresh_prompt = |fix: &mut TwoGroupFixture, id: u64, base: u32| {
+        fix.sched.apply(Message::AddRequest(
+            Request::Generation(Box::new(GenerationRequest {
+                request_id: RequestId(id),
+                prompt_token_ids: (base..base + 192).collect(),
+                multimodal_inputs: Default::default(),
+                sampling: SamplingParams::default(),
+                max_und_tokens: 8,
+                priority: 0,
+                cache: CachePolicy::default(),
+                generated_token_ids: Vec::new(),
+                adapter: 0,
+                transfer: false,
+                lend: None,
+                extras: Default::default(),
+                trace: 0,
+            })),
+            std::num::NonZeroU32::new(64).expect("nonzero window"),
+            Vec::new(),
+        ));
+    };
+
+    // Enqueue two 192-token fresh prompts (one per group) plus one migrated decoding continuation
+    // (prompt 32 + 3 prior generated tokens, 34 lent positions -> 1 pending decode token) that
+    // lands on group 0 beside prompt 1. All three enter on the first step; answering their
+    // `Attach` and `Import` completions together makes prompt 1 and continuation 3 runnable on
+    // group 0 at the same step.
+    add_fresh_prompt(&mut fix, 1, 100);
+    add_fresh_prompt(&mut fix, 2, 400);
+    fix.sched.apply(Message::AddRequest(
+        Request::Generation(Box::new(GenerationRequest {
+            request_id: RequestId(3),
+            prompt_token_ids: (700..732).collect(),
+            multimodal_inputs: Default::default(),
+            sampling: SamplingParams::default(),
+            max_und_tokens: 8,
+            priority: 0,
+            cache: CachePolicy::default(),
+            generated_token_ids: vec![900, 901, 902],
+            adapter: 0,
+            transfer: false,
+            lend: Some(proto::request::Lend {
+                endpoint: Some("10.0.0.2:9000".to_owned()),
+                session: 99,
+                owner: 703,
+                tokens: 34,
+                root: Some(root),
+            }),
+            extras: Default::default(),
+            trace: 0,
+        })),
+        std::num::NonZeroU32::new(64).expect("nonzero window"),
+        Vec::new(),
+    ));
+
+    // Step once to submit Attach/Import for all three requests, then answer them together.
+    fix.sched.step();
+    for (pid, req) in fix.drain_pool_requests() {
+        match req {
+            PoolRequest::Attach { group, .. } => {
+                let g = group.0 as usize;
+                let slot = fix.next_slot[g];
+                fix.next_slot[g] += 1;
+                fix.push_completion(pid, Completion::Attached { slot });
+            }
+            PoolRequest::Import { .. } => {
+                fix.push_completion(pid, Completion::Imported { pages: Vec::new() });
+            }
+            PoolRequest::Grow { items, .. } => {
+                for (o, reaches) in items {
+                    let through = reaches.iter().map(|&(_, t)| t).max().unwrap_or(0);
+                    fix.push_completion(
+                        pid,
+                        Completion::Place {
+                            owner: o,
+                            blocks: Vec::new(),
+                            through,
+                        },
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    assert_eq!(fix.sched.requests.homes.get(&RequestId(1)), Some(&0));
+    assert_eq!(fix.sched.requests.homes.get(&RequestId(3)), Some(&0));
+
+    // Run at most two group-0 batches: Fcfs opens with one 64-token prefill chunk of request 1
+    // (leaving 128 prompt tokens uncomputed) and must then immediately schedule request 3's
+    // decode turn rather than running request 1's remaining two prefill chunks first.
+    let mut g0_batches: Vec<(String, Vec<RequestId>)> = Vec::new();
+    for _ in 0..16 {
+        fix.sched.step();
+        for (pid, req) in fix.drain_pool_requests() {
+            if let PoolRequest::Grow { items, .. } = req {
+                for (o, reaches) in items {
+                    let through = reaches.iter().map(|&(_, t)| t).max().unwrap_or(0);
+                    fix.push_completion(
+                        pid,
+                        Completion::Place {
+                            owner: o,
+                            blocks: Vec::new(),
+                            through,
+                        },
+                    );
+                }
+            }
+        }
+        let submitted = fix.take_batches();
+        for batch in submitted {
+            let req_ids = batch.requests.clone();
+            if batch.group == GroupId(0) {
+                g0_batches.push((batch.function.to_string(), req_ids));
+            }
+            let calls = batch
+                .requests
+                .iter()
+                .enumerate()
+                .map(|(i, _)| {
+                    let samples = batch.columns.rows.logits_rows.get(i).copied().unwrap_or(-1) >= 0;
+                    let span = batch
+                        .columns
+                        .rows
+                        .query_offsets
+                        .get(i + 1)
+                        .zip(batch.columns.rows.query_offsets.get(i))
+                        .map_or(1, |(&end, &start)| (end - start).max(1) as u32);
+                    CallOutput {
+                        status: CallStatus::Ok,
+                        error_code: None,
+                        error_message: None,
+                        tokens: if samples { vec![903] } else { Vec::new() },
+                        committed: span,
+                        token_logprobs: Vec::new(),
+                        prompt_logprobs: Vec::new(),
+                        media_output: None,
+                    }
+                })
+                .collect();
+            fix.sched.apply(Message::Output(
+                batch,
+                Ok(BatchOutput {
+                    calls,
+                    timing: TimingCounters::default(),
+                    forward_stats: None,
+                }),
+            ));
+        }
+        if g0_batches.len() >= 2 {
+            break;
+        }
+    }
+
+    assert_eq!(
+        g0_batches.len(),
+        2,
+        "expected two group-0 batches, got {g0_batches:?}"
+    );
+    assert_eq!(g0_batches[0].0, "prefill");
+    assert_eq!(g0_batches[0].1, vec![RequestId(1)]);
+    assert_eq!(
+        g0_batches[1].0, "decode",
+        "second group-0 batch must interleave migrated continuation decode instead of starving it behind chunked prefill: {g0_batches:?}"
+    );
+    assert_eq!(g0_batches[1].1, vec![RequestId(3)]);
+}
