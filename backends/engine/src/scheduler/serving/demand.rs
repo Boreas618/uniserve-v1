@@ -29,12 +29,16 @@ impl Scheduler {
         })
     }
 
+    /// Whether `arena`, or the read-only partner a dual arena's writable half takes its bytes
+    /// from, currently has an unanswered cross-epoch [`Output::Demand`].
+    pub(super) fn arena_demanding(&self, arena: u32) -> bool {
+        self.arenas.demands.contains_key(&self.demand_arena(arena))
+    }
+
     /// Whether an arena of `needs` (bytes by arena number), or the read-only partner a dual
     /// arena's writable half takes its bytes from, has a demand without an answer.
     pub(super) fn demanding(&self, needs: &HashMap<u32, u64>) -> bool {
-        needs
-            .keys()
-            .any(|&arena| self.arenas.demands.contains_key(&self.demand_arena(arena)))
+        needs.keys().any(|&arena| self.arena_demanding(arena))
     }
 
     /// The arena a demand for bytes of `arena` asks for. The writable half of a dual arena is
