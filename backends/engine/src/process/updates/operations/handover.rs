@@ -132,16 +132,23 @@ enum CompactionSlot {
     /// A concurrent release finished or an earlier compaction aborted before reaching `kept`;
     /// re-read region state under `_serial` without marking the region already compacted.
     Retry,
+    /// A wire-later `Event::LiftReclaim` superseded this GPU's `DescribeRelease` while waiting.
+    Cancelled,
 }
 
 /// Per-region gate serializing conflicting tail operations (`DemoteUnheld` / `Bound`) on the same
-/// region while keeping `releasing_locks` (`_serial`) completely unheld across slow host/GPU I/O.
+/// region while keeping `releasing_locks` (`_serial`) completely unheld across slow host/GPU I/O,
+/// and tracking in-flight deferred release RPCs (`finishing`) plus per-GPU wire-order lift
+/// cancellation (`wire_seq` / `lifted_seq`).
 ///
-/// Lock order is strictly acyclic:
-/// - `describe_release` drops `_serial` before entering [`Self::begin_compaction`] and drops the
-///   returned guard before re-acquiring `_serial`.
+/// Lock order is strictly acyclic (`RegionTailGate::state` is a pure leaf mutex):
+/// - `describe_release` drops `_serial` before entering [`Self::wait_finishing_unless`] or
+///   [`Self::begin_compaction`] and drops the returned guard before re-acquiring `_serial`.
 /// - `release` acquires [`Self::begin_releasing`] atomically for all its target regions BEFORE
-///   acquiring `_serial`.
+///   acquiring `_serial`, transitions to [`RegionFinishGuard`] via
+///   [`RegionTailGuard::into_finishing`] after dropping `_serial`, drops its own
+///   [`RegionFinishGuard`] after `pending_releases.finish()`, and calls [`Self::wait_finishing`]
+///   with no locks held before reporting `CommandDone`.
 #[derive(Default)]
 struct RegionTailGate {
     state: Mutex<RegionTailState>,
@@ -151,9 +158,32 @@ struct RegionTailGate {
 #[derive(Default)]
 struct RegionTailState {
     ops: HashMap<u8, RegionTailOp>,
+    /// Count of in-flight deferred release batches (`pending_releases.finish()`) per region whose
+    /// segments have left the local table (`RegionTailOp::Releasing` already released) but whose
+    /// Storage Server release RPCs have not yet completed.
+    finishing: HashMap<u8, usize>,
     /// Generation counter + `(kept, succeeded)` of the most recent finished compaction per region.
     last_compaction: HashMap<u8, (u64, u32, bool)>,
     next_gen: u64,
+    /// Monotonic wire-arrival sequence shared across `DescribeRelease` and `LiftReclaim` events
+    /// processed by `EpochLoop` in strict per-GPU FIFO order.
+    wire_seq: u64,
+    /// Highest `wire_seq` at which `Event::LiftReclaim` arrived for each GPU.
+    lifted_seq: HashMap<[u8; 16], u64>,
+}
+
+impl RegionTailState {
+    fn is_lifted_after(&self, gpu: [u8; 16], describe_seq: u64) -> bool {
+        self.lifted_seq
+            .get(&gpu)
+            .is_some_and(|&lifted| lifted > describe_seq)
+    }
+
+    fn any_finishing(&self, regions: &[u8]) -> bool {
+        regions
+            .iter()
+            .any(|region| self.finishing.get(region).copied().unwrap_or(0) > 0)
+    }
 }
 
 /// RAII release guard for active entries registered in [`RegionTailGate`].
@@ -164,11 +194,74 @@ struct RegionTailGuard {
     succeeded: bool,
 }
 
+/// RAII guard keeping `RegionTailState::finishing` incremented for every region with detached
+/// segments currently running `pending_releases.finish()` outside `RegionTailOp::Releasing` and
+/// `_serial`.
+struct RegionFinishGuard {
+    gate: Arc<RegionTailGate>,
+    regions: Vec<u8>,
+}
+
+impl Drop for RegionFinishGuard {
+    fn drop(&mut self) {
+        if self.regions.is_empty() {
+            return;
+        }
+        let mut state = self
+            .gate
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for &region in &self.regions {
+            if let Some(count) = state.finishing.get_mut(&region) {
+                if *count <= 1 {
+                    state.finishing.remove(&region);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+        self.gate.done.notify_all();
+    }
+}
+
 impl RegionTailGuard {
     /// Marks a compaction guard as having completed successfully so waiting sibling GPUs with
     /// `kept >= active_kept` coalesce without running duplicate compaction.
     fn mark_done(&mut self) {
         self.succeeded = true;
+    }
+
+    /// Atomically releases `RegionTailOp::Releasing` for this guard's regions and registers
+    /// `finishing` counts for `finishing_regions` under a single mutex acquisition, leaving zero
+    /// window where a sibling GPU can observe detached segments without seeing the in-flight
+    /// deferred release barrier.
+    fn into_finishing(mut self, finishing_regions: &[u8]) -> RegionFinishGuard {
+        let releasing = std::mem::take(&mut self.regions);
+        let unique_finishing: Vec<u8> = finishing_regions
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if !releasing.is_empty() || !unique_finishing.is_empty() {
+            let mut state = self
+                .gate
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for region in releasing {
+                state.ops.remove(&region);
+            }
+            for &region in &unique_finishing {
+                *state.finishing.entry(region).or_insert(0) += 1;
+            }
+            self.gate.done.notify_all();
+        }
+        RegionFinishGuard {
+            gate: Arc::clone(&self.gate),
+            regions: unique_finishing,
+        }
     }
 }
 
@@ -197,14 +290,110 @@ impl Drop for RegionTailGuard {
 }
 
 impl RegionTailGate {
-    /// Claims exclusive tail compaction of `region` down to `kept` units, or coalesces behind an
-    /// already running compaction / release on `region`.
-    fn begin_compaction(self: &Arc<Self>, region: u8, kept: u32) -> CompactionSlot {
+    /// Stamps a newly arrived `Event::DescribeRelease` with a monotonic wire-order sequence.
+    fn record_describe(&self) -> u64 {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.wire_seq = state.wire_seq.saturating_add(1);
+        state.wire_seq
+    }
+
+    /// Records a wire-ordered `Event::LiftReclaim` for `gpu` and wakes any `describe_release`
+    /// parked on this gate so superseded compactions or finishing waits exit immediately.
+    fn record_lift(&self, gpu: [u8; 16]) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.wire_seq = state.wire_seq.saturating_add(1);
+        let seq = state.wire_seq;
+        state.lifted_seq.insert(gpu, seq);
+        self.done.notify_all();
+    }
+
+    /// Whether a wire-later `Event::LiftReclaim` arrived for `gpu` after `describe_seq`.
+    fn is_lifted_after(&self, gpu: [u8; 16], describe_seq: u64) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.is_lifted_after(gpu, describe_seq)
+    }
+
+    /// Fast check for whether any region in `regions` has an in-flight deferred release batch.
+    fn any_finishing(&self, regions: &[u8]) -> bool {
+        if regions.is_empty() {
+            return false;
+        }
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.any_finishing(regions)
+    }
+
+    /// Blocks until every region in `regions` has finished its in-flight deferred release RPCs.
+    /// Must be called with no `RegionTailGuard`, `RegionFinishGuard`, or `_serial` held.
+    fn wait_finishing(&self, regions: &[u8]) {
+        if regions.is_empty() {
+            return;
+        }
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while state.any_finishing(regions) {
+            state = self
+                .done
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    /// Blocks until every region in `regions` has finished its in-flight deferred release RPCs,
+    /// returning `false` immediately if a wire-later `Event::LiftReclaim` superseded `cancel`.
+    fn wait_finishing_unless(&self, regions: &[u8], cancel: Option<([u8; 16], u64)>) -> bool {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         loop {
+            if let Some((gpu, seq)) = cancel
+                && state.is_lifted_after(gpu, seq)
+            {
+                return false;
+            }
+            if !state.any_finishing(regions) {
+                return true;
+            }
+            state = self
+                .done
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    /// Claims exclusive tail compaction of `region` down to `kept` units, coalesces behind an
+    /// already running compaction / release on `region`, or returns [`CompactionSlot::Cancelled`]
+    /// if a wire-later `Event::LiftReclaim` superseded `cancel`.
+    fn begin_compaction(
+        self: &Arc<Self>,
+        region: u8,
+        kept: u32,
+        cancel: Option<([u8; 16], u64)>,
+    ) -> CompactionSlot {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if let Some((gpu, seq)) = cancel
+                && state.is_lifted_after(gpu, seq)
+            {
+                return CompactionSlot::Cancelled;
+            }
             match state.ops.get(&region).copied() {
                 Some(RegionTailOp::Compacting { .. }) => {
                     let prev_gen = state.last_compaction.get(&region).map(|&(g, _, _)| g);
@@ -212,10 +401,20 @@ impl RegionTailGate {
                         state.ops.get(&region),
                         Some(RegionTailOp::Compacting { .. })
                     ) {
+                        if let Some((gpu, seq)) = cancel
+                            && state.is_lifted_after(gpu, seq)
+                        {
+                            return CompactionSlot::Cancelled;
+                        }
                         state = self
                             .done
                             .wait(state)
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    if let Some((gpu, seq)) = cancel
+                        && state.is_lifted_after(gpu, seq)
+                    {
+                        return CompactionSlot::Cancelled;
                     }
                     if let Some(&(generation, completed_kept, succeeded)) =
                         state.last_compaction.get(&region)
@@ -228,10 +427,20 @@ impl RegionTailGate {
                 }
                 Some(RegionTailOp::Releasing) => {
                     while matches!(state.ops.get(&region), Some(RegionTailOp::Releasing)) {
+                        if let Some((gpu, seq)) = cancel
+                            && state.is_lifted_after(gpu, seq)
+                        {
+                            return CompactionSlot::Cancelled;
+                        }
                         state = self
                             .done
                             .wait(state)
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    if let Some((gpu, seq)) = cancel
+                        && state.is_lifted_after(gpu, seq)
+                    {
+                        return CompactionSlot::Cancelled;
                     }
                     return CompactionSlot::Retry;
                 }
@@ -291,6 +500,18 @@ impl Plans {
     /// Whether any GPU on this epoch has an active or in-flight handover release plan.
     pub(crate) fn is_active(&self) -> bool {
         !self.active.is_empty() || !self.gpus.is_empty()
+    }
+
+    /// Stamps an arriving `Event::DescribeRelease` in per-GPU wire order so a wire-later
+    /// `Event::LiftReclaim` can cancel it without waiting behind slow compaction or host offload.
+    pub(crate) fn record_describe(&self) -> u64 {
+        self.tail_gate.record_describe()
+    }
+
+    /// Records an arriving `Event::LiftReclaim` for `gpu` in wire order and wakes any superseded
+    /// `describe_release` parked on `tail_gate`.
+    pub(crate) fn record_lift(&self, gpu: [u8; 16]) {
+        self.tail_gate.record_lift(gpu);
     }
 
     /// Test helper: marks `gpu` as having an active handover plan.
@@ -997,7 +1218,23 @@ fn fence(parts: &Parts<'_>, region: &Region, segment: usize) -> Result<()> {
 /// # Errors
 ///
 /// A scheduler that stopped, or the Storage Server's refusal of a query or of the plan.
-pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> Result<()> {
+pub(crate) fn describe_release(
+    parts: &Parts<'_>,
+    gpu: [u8; 16],
+    need: u64,
+    describe_seq: Option<u64>,
+) -> Result<()> {
+    let tail_gate = Arc::clone(&lock(parts.plans).tail_gate);
+    let cancel = describe_seq.map(|seq| (gpu, seq));
+    let is_lifted = || describe_seq.is_some_and(|seq| tail_gate.is_lifted_after(gpu, seq));
+    if is_lifted() {
+        tracing::info!(
+            gpu = %platform::DeviceUuid(gpu),
+            need,
+            "skipping superseded describe_release after wire-later LiftReclaim"
+        );
+        return report_plan(parts, gpu, Vec::new(), false, Vec::new());
+    }
     // Physical memory the process keeps parked for reuse holds no object of any plan: it goes
     // back to the driver at once.
     let parked = parts
@@ -1006,7 +1243,6 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
     // Mark this GPU active before reading regions so concurrent `GrowRound` and `ExpandArena`
     // jobs pause and never append segments behind the stated release plan.
     let mut active_guard = ActivePlanGuard::enter(parts.plans, gpu);
-    let tail_gate = Arc::clone(&lock(parts.plans).tail_gate);
     let serial = releasing_locks(parts, gpu);
     // Track regions already compacted by this `describe_release` invocation so a pinned
     // (`Bounded::Held`) tail falls through cleanly to holder reporting without looping.
@@ -1028,9 +1264,37 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
         // serialize its plan, fences, and releases. Slow host demotion and GPU tail compaction
         // execute outside `_serial` under `tail_gate` so sibling GPUs never stall on this lock.
         let _serial: Vec<_> = serial.iter().map(|mutex| lock(mutex)).collect();
+        if is_lifted() {
+            drop(_serial);
+            drop(active_guard);
+            tracing::info!(
+                gpu = %platform::DeviceUuid(gpu),
+                need,
+                "aborted describe_release before planning after wire-later LiftReclaim"
+            );
+            return report_plan(parts, gpu, Vec::new(), false, Vec::new());
+        }
         // A dual arena's writable half that maps no page past its floor gives its borrowed handles
         // back before the plan is read: no request holds that return.
         let regions = regions_on(parts, gpu)?;
+        let region_numbers: Vec<u8> = regions.iter().map(|region| region.number).collect();
+        if tail_gate.any_finishing(&region_numbers) {
+            // A sibling GPU detached tail segments of a shared region and is still committing its
+            // Storage Server release RPCs. Wait outside `_serial` so we never plan an obsolete
+            // shortfall against the remaining tail before those freed bytes are booked (or exit
+            // immediately if the Storage Server lifts this GPU's demand once the release lands).
+            drop(_serial);
+            if !tail_gate.wait_finishing_unless(&region_numbers, cancel) {
+                drop(active_guard);
+                tracing::info!(
+                    gpu = %platform::DeviceUuid(gpu),
+                    need,
+                    "aborted describe_release while waiting for shared-region release commit after wire-later LiftReclaim"
+                );
+                return report_plan(parts, gpu, Vec::new(), false, Vec::new());
+            }
+            continue;
+        }
         let mut returned = false;
         for region in &regions {
             returned |= return_unheld(parts, region)?;
@@ -1172,12 +1436,34 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
             // Drop `_serial` before multi-second switch-host demotion and GPU tail compaction;
             // `tail_gate` coalesces sibling GPUs of the same region without holding `_serial`.
             drop(_serial);
-            match tail_gate.begin_compaction(number, kept) {
+            match tail_gate.begin_compaction(number, kept, cancel) {
+                CompactionSlot::Cancelled => {
+                    drop(active_guard);
+                    tracing::info!(
+                        gpu = %platform::DeviceUuid(gpu),
+                        region = number,
+                        need,
+                        "aborted describe_release compaction wait after wire-later LiftReclaim"
+                    );
+                    return report_plan(parts, gpu, Vec::new(), false, Vec::new());
+                }
                 CompactionSlot::Run(mut tail_guard) => {
                     // Preserve unheld cached blocks past `kept` in switch host memory before
                     // `BoundMode::Compact` submits `SetTarget`, matching `release_segments` so
                     // `BufferPool::evict_past` drops no unheld prefix cache.
-                    demote_unheld(parts, gpu, (scheduler, number, &name), kept)?;
+                    if !demote_unheld(parts, gpu, (scheduler, number, &name), kept, &is_lifted)?
+                        || is_lifted()
+                    {
+                        drop(tail_guard);
+                        drop(active_guard);
+                        tracing::info!(
+                            gpu = %platform::DeviceUuid(gpu),
+                            region = number,
+                            need,
+                            "aborted describe_release tail demotion after wire-later LiftReclaim"
+                        );
+                        return report_plan(parts, gpu, Vec::new(), false, Vec::new());
+                    }
                     let inbox = parts
                         .schedulers
                         .get(scheduler)
@@ -1197,9 +1483,18 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
                     compacted_regions.insert(number);
                 }
                 CompactionSlot::Coalesced => {
+                    if is_lifted() {
+                        drop(active_guard);
+                        return report_plan(parts, gpu, Vec::new(), false, Vec::new());
+                    }
                     compacted_regions.insert(number);
                 }
-                CompactionSlot::Retry => {}
+                CompactionSlot::Retry => {
+                    if is_lifted() {
+                        drop(active_guard);
+                        return report_plan(parts, gpu, Vec::new(), false, Vec::new());
+                    }
+                }
             }
             continue;
         }
@@ -1437,6 +1732,16 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
     }
 
     // Each region's fence stands at its lowest segment any GPU's plan holds: a region spans the
+    if is_lifted() {
+        drop(_serial);
+        drop(active_guard);
+        tracing::info!(
+            gpu = %platform::DeviceUuid(gpu),
+            need,
+            "aborted describe_release before plan commit after wire-later LiftReclaim"
+        );
+        return report_plan(parts, gpu, Vec::new(), false, Vec::new());
+    }
     // GPUs of its ranks, and each GPU's plan lists the same segments. A region of which no plan
     // took anything is not fenced.
     let mut plans = lock(parts.plans);
@@ -1630,6 +1935,7 @@ pub(crate) fn release(
     }
 
     let mut pending_releases = crate::process::topology::binding::PendingSegmentReleases::empty();
+    let mut detached_regions: Vec<u8> = Vec::new();
     let release_outcome: Result<u64> = (|| {
         let serial = releasing_locks(parts, gpu);
         let _serial: Vec<_> = serial.iter().map(|mutex| lock(mutex)).collect();
@@ -1663,6 +1969,7 @@ pub(crate) fn release(
             }
             let (region_freed, pending) = detach_release_tail(parts, gpu, region, from)?;
             freed = freed.saturating_add(region_freed);
+            detached_regions.push(*number);
             pending_releases.extend(pending);
         }
         {
@@ -1677,21 +1984,28 @@ pub(crate) fn release(
         Ok(freed)
     })();
 
-    // Release `tail_guard` strictly before deferred 900+ ms VMM teardown and network `command_done`
-    // RPCs: every withdrawn segment has already left the region table and scheduler.
-    drop(tail_guard);
+    // Atomically release `RegionTailOp::Releasing` and register `finishing` on every region whose
+    // segments are in `pending_releases`: every withdrawn segment has left the region table and
+    // scheduler, while sibling GPUs sharing those regions must wait for `pending_releases.finish()`
+    // to commit the Storage Server release RPCs before reporting `CommandDone` or replanning.
+    let finish_guard = tail_guard.into_finishing(&detached_regions);
 
     // Execute deferred `cuMemUnmap`, `cuMemRelease`, Storage Server retention release, and free
-    // slab teardown strictly after dropping `tail_guard`, `WeightBinding::restructure`, and
-    // `releasing_locks` (`_serial`) so sibling GPU handlers sharing a multi-GPU group (e.g.
-    // TP4/TEP4) never serialize behind 900+ ms VMM teardown, while still completing before
-    // `command_done` reports the freed memory to the Storage Server.
+    // slab teardown strictly after dropping `RegionTailOp::Releasing`, `WeightBinding::restructure`,
+    // and `releasing_locks` (`_serial`) so sibling GPU handlers sharing a multi-GPU group (e.g.
+    // TP4/TEP4) never serialize behind 900+ ms VMM teardown, while still completing before any
+    // GPU sharing these regions reports `command_done` to the Storage Server.
     let finish_outcome = pending_releases.finish();
     let _ = parts
         .binding
         .release_free_slabs_for_gpu(parts.background, gpu, u64::MAX);
+    drop(finish_guard);
     let freed = release_outcome?;
     finish_outcome?;
+
+    // Wait for any sibling GPU's already-detached release on the same shared region(s) to finish
+    // committing its Storage Server release RPCs before reporting `command_done(freed = 0)`.
+    tail_gate.wait_finishing(&release_regions);
 
     tracing::info!(
         gpu = %platform::DeviceUuid(gpu),
@@ -1720,11 +2034,13 @@ fn prepare_release_tail(
         .get(region.scheduler)
         .ok_or_else(|| stopped(region.scheduler))?;
     let kept = region.kept_units(from);
+    let never = || false;
     demote_unheld(
         parts,
         gpu,
         (region.scheduler, region.number, &region.name),
         kept,
+        &never,
     )?;
 
     let bounded = ask_one(inbox, region.scheduler, |reply| {
@@ -2056,12 +2372,14 @@ fn empty_writable_tail(parts: &Parts<'_>, gpu: [u8; 16], region: &Region) -> Res
         reply,
     })?;
     if !pages.offsets.is_empty() {
+        let never = || false;
         demote_pages(
             parts,
             gpu,
             (writable.scheduler, writable.region, &writable.name),
             pages,
             format!("in borrowed slots of region {}", writable.region),
+            &never,
         )?;
         let cleared = ask_one(inbox, writable.scheduler, |reply| {
             Message::WaitRelocateClear {
@@ -2088,12 +2406,18 @@ fn empty_writable_tail(parts: &Parts<'_>, gpu: [u8; 16], region: &Region) -> Res
 /// memory, so the shrink that releases them drops none: resolves the tail's pages to blocks by
 /// address, counts the host copies they need (`Message::TailDemand`), grows the switch's host
 /// regions by exactly that and has the scheduler store and evict them (`Message::DemoteUnheld`).
+///
+/// Returns `Ok(false)` if `is_cancelled()` fires before `Message::DemoteUnheld` is submitted.
 fn demote_unheld(
     parts: &Parts<'_>,
     gpu: [u8; 16],
     (scheduler, number, name): (usize, u8, &str),
     kept: u32,
-) -> Result<()> {
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<bool> {
+    if is_cancelled() {
+        return Ok(false);
+    }
     let inbox = parts
         .schedulers
         .get(scheduler)
@@ -2102,7 +2426,7 @@ fn demote_unheld(
         Message::TailPages(number, kept, reply)
     })?;
     if pages.offsets.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
     demote_pages(
         parts,
@@ -2110,18 +2434,25 @@ fn demote_unheld(
         (scheduler, number, name),
         pages,
         format!("past unit {kept} of region {number}"),
+        is_cancelled,
     )
 }
 
 /// Resolves `pages` of region `number` (`name`) to cached blocks, grows the switch's host regions
 /// for their unheld demand, and stores and evicts them via `Message::DemoteUnheld`.
+///
+/// Returns `Ok(false)` if `is_cancelled()` fires before `Message::DemoteUnheld` is submitted.
 fn demote_pages(
     parts: &Parts<'_>,
     gpu: [u8; 16],
     (scheduler, number, name): (usize, u8, &str),
     pages: storage::protocol::TailPages,
     where_desc: String,
-) -> Result<()> {
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<bool> {
+    if is_cancelled() {
+        return Ok(false);
+    }
     let inbox = parts
         .schedulers
         .get(scheduler)
@@ -2129,7 +2460,10 @@ fn demote_pages(
     let blocks: Arc<[storage::protocol::CachedBlock]> =
         parts.head.cached_blocks(name, pages)?.into();
     if blocks.is_empty() {
-        return Ok(());
+        return Ok(true);
+    }
+    if is_cancelled() {
+        return Ok(false);
     }
     // Count every unhosted live block in the fenced tail (`include_held = true`) so blocks held
     // by active running requests when `TailDemand` scans—which may drop to `holder_count == 0`
@@ -2139,7 +2473,14 @@ fn demote_pages(
     let demand = ask_one(inbox, scheduler, |reply| {
         Message::TailDemand(Arc::clone(&blocks), true, reply)
     })?;
-    let reservations = reserve_host(parts, gpu, &demand)?;
+    if is_cancelled() {
+        return Ok(false);
+    }
+    let reservations = reserve_host(parts, gpu, &demand, is_cancelled)?;
+    if is_cancelled() {
+        drop(reservations);
+        return Ok(false);
+    }
     let demoted = ask_one(inbox, scheduler, |reply| {
         Message::DemoteUnheld(
             number,
@@ -2152,7 +2493,7 @@ fn demote_pages(
     if let Some(failure) = &demoted.unkept {
         bail!("the host could not keep the cached blocks no request holds {where_desc}: {failure}");
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Reserves in each class's switch-time host region the exact `units[class]` the hand over or
@@ -2162,12 +2503,12 @@ fn reserve_host<'a>(
     parts: &Parts<'a>,
     gpu: [u8; 16],
     units: &[u32],
+    is_cancelled: &dyn Fn() -> bool,
 ) -> Result<HostReservations<'a>> {
-    if units.iter().all(|&count| count == 0) {
+    if units.iter().all(|&count| count == 0) || is_cancelled() {
         return Ok(HostReservations::none(parts.head));
     }
     let info = reclaim::gpu_reclaim_info(parts.head, parts.binding, gpu)?;
-    let never = || false;
     let host = HostContext {
         background: parts.background,
         schedulers: parts.schedulers,
@@ -2177,7 +2518,7 @@ fn reserve_host<'a>(
         config: parts.config,
         gpu,
         host_link_bps: info.host_link_bytes_per_second,
-        is_cancelled: &never,
+        is_cancelled,
     };
     match reserve_switch_host_for(&host, units)? {
         Ok(reservations) => Ok(reservations),
@@ -2239,7 +2580,8 @@ pub(crate) fn hand(
             Handed::Failed(reason) => return Err(anyhow!(reason)),
             Handed::Lent { units } => units,
         };
-        let reservations = match reserve_host(parts, gpu, &units) {
+        let never = || false;
+        let reservations = match reserve_host(parts, gpu, &units, &never) {
             Ok(reservations) => reservations,
             Err(error) => {
                 let reason = format!("{error:#}");
@@ -2587,7 +2929,7 @@ mod tests {
         let gate = Arc::new(RegionTailGate::default());
 
         // Thread A claims compaction of region 1 down to 100 units.
-        let mut guard_a = match gate.begin_compaction(1, 100) {
+        let mut guard_a = match gate.begin_compaction(1, 100, None) {
             CompactionSlot::Run(g) => g,
             _ => panic!("first compaction on idle region must run"),
         };
@@ -2598,7 +2940,10 @@ mod tests {
         let (b_tx, b_rx) = crossbeam_channel::bounded(1);
         let handle_b = std::thread::spawn(move || {
             let _ = b_started_tx.send(());
-            let coalesced = matches!(gate_b.begin_compaction(1, 120), CompactionSlot::Coalesced);
+            let coalesced = matches!(
+                gate_b.begin_compaction(1, 120, None),
+                CompactionSlot::Coalesced
+            );
             let _ = b_tx.send(coalesced);
         });
 
@@ -2635,7 +2980,7 @@ mod tests {
         handle_d.join().unwrap();
 
         // Aborted compaction (dropped without `mark_done()`): waiting sibling must run, not coalesce.
-        let aborted = match gate.begin_compaction(2, 50) {
+        let aborted = match gate.begin_compaction(2, 50, None) {
             CompactionSlot::Run(g) => g,
             _ => panic!("expected Run on idle region 2"),
         };
@@ -2644,7 +2989,10 @@ mod tests {
         let (r_tx, r_rx) = crossbeam_channel::bounded(1);
         let handle_retry = std::thread::spawn(move || {
             let _ = r_started_tx.send(());
-            let ran = matches!(gate_retry.begin_compaction(2, 50), CompactionSlot::Run(_));
+            let ran = matches!(
+                gate_retry.begin_compaction(2, 50, None),
+                CompactionSlot::Run(_)
+            );
             let _ = r_tx.send(ran);
         });
         r_started_rx.recv().unwrap();
@@ -2653,5 +3001,141 @@ mod tests {
         drop(aborted);
         assert!(r_rx.recv().unwrap());
         handle_retry.join().unwrap();
+    }
+
+    /// A primary GPU releasing a shared region drops `RegionTailOp::Releasing` via
+    /// `into_finishing` before running `pending_releases.finish()` (so sibling GPUs can enter
+    /// `begin_releasing` without stalling behind VMM teardown), while keeping `finishing[region]`
+    /// raised so the partner GPU blocks in `wait_finishing` before reporting `CommandDone(freed=0)`.
+    /// Disjoint regions never wait on an unrelated region's finishing barrier.
+    #[test]
+    fn region_tail_gate_finish_barrier_blocks_shared_region_command_done_without_blocking_disjoint_regions()
+     {
+        let gate = Arc::new(RegionTailGate::default());
+
+        // Primary GPU acquires `RegionTailOp::Releasing` on shared region 6, detaches its tail,
+        // and atomically transitions to `RegionFinishGuard` before `pending_releases.finish()`.
+        let primary_tail = gate.begin_releasing(&[6]);
+        let primary_finish = primary_tail.into_finishing(&[6]);
+        assert!(gate.any_finishing(&[6]));
+        assert!(!gate.any_finishing(&[10]));
+
+        // Partner GPU on the same shared region 6 must NOT block in `begin_releasing` (local table
+        // is already shrunk), detaches nothing, transitions cleanly, and then blocks in
+        // `wait_finishing(&[6])` strictly until `primary_finish` drops.
+        let gate_partner = Arc::clone(&gate);
+        let (partner_entered_wait_tx, partner_entered_wait_rx) = crossbeam_channel::bounded(1);
+        let (partner_done_tx, partner_done_rx) = crossbeam_channel::bounded(1);
+        let partner = std::thread::spawn(move || {
+            let partner_tail = gate_partner.begin_releasing(&[6]);
+            let partner_finish = partner_tail.into_finishing(&[]);
+            drop(partner_finish);
+            let _ = partner_entered_wait_tx.send(());
+            gate_partner.wait_finishing(&[6]);
+            let _ = partner_done_tx.send(());
+        });
+
+        partner_entered_wait_rx.recv().unwrap();
+        // A disjoint replica releasing region 10 must complete `wait_finishing` immediately.
+        gate.wait_finishing(&[10]);
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(
+            partner_done_rx.try_recv().is_err(),
+            "partner GPU must wait for primary's pending_releases.finish() before CommandDone"
+        );
+
+        // Once primary finishes its Storage Server release RPCs and drops `primary_finish`,
+        // partner unblocks immediately and `any_finishing(&[6])` clears.
+        drop(primary_finish);
+        partner_done_rx.recv().unwrap();
+        partner.join().unwrap();
+        assert!(!gate.any_finishing(&[6]));
+    }
+
+    /// A wire-later `Event::LiftReclaim` wakes and cancels a superseded `DescribeRelease` parked
+    /// in either `wait_finishing_unless` or `begin_compaction` without disturbing other GPUs,
+    /// while a subsequent `DescribeRelease` stamped after the lift proceeds normally.
+    #[test]
+    fn region_tail_gate_wire_lift_cancels_waiting_describe_release_and_allows_subsequent_describe()
+    {
+        let gate = Arc::new(RegionTailGate::default());
+        let gpu_a = [0xAA_u8; 16];
+        let gpu_b = [0xBB_u8; 16];
+
+        let seq_before = gate.record_describe();
+        assert!(!gate.is_lifted_after(gpu_a, seq_before));
+
+        // Hold a finishing barrier on region 6 and an active compaction on region 7.
+        let finish_guard = gate.begin_releasing(&[6]).into_finishing(&[6]);
+        let compact_guard = match gate.begin_compaction(7, 10, None) {
+            CompactionSlot::Run(g) => g,
+            _ => panic!("expected Run on idle region 7"),
+        };
+
+        let gate_w1 = Arc::clone(&gate);
+        let (w1_start_tx, w1_start_rx) = crossbeam_channel::bounded(1);
+        let (w1_tx, w1_rx) = crossbeam_channel::bounded(1);
+        let w1 = std::thread::spawn(move || {
+            let _ = w1_start_tx.send(());
+            let proceeded = gate_w1.wait_finishing_unless(&[6], Some((gpu_a, seq_before)));
+            let _ = w1_tx.send(proceeded);
+        });
+
+        let gate_w2 = Arc::clone(&gate);
+        let (w2_start_tx, w2_start_rx) = crossbeam_channel::bounded(1);
+        let (w2_tx, w2_rx) = crossbeam_channel::bounded(1);
+        let w2 = std::thread::spawn(move || {
+            let _ = w2_start_tx.send(());
+            let cancelled = matches!(
+                gate_w2.begin_compaction(7, 10, Some((gpu_a, seq_before))),
+                CompactionSlot::Cancelled
+            );
+            let _ = w2_tx.send(cancelled);
+        });
+
+        let gate_w3 = Arc::clone(&gate);
+        let (w3_start_tx, w3_start_rx) = crossbeam_channel::bounded(1);
+        let (w3_tx, w3_rx) = crossbeam_channel::bounded(1);
+        let w3 = std::thread::spawn(move || {
+            let _ = w3_start_tx.send(());
+            let proceeded = gate_w3.wait_finishing_unless(&[6], Some((gpu_b, seq_before)));
+            let _ = w3_tx.send(proceeded);
+        });
+
+        w1_start_rx.recv().unwrap();
+        w2_start_rx.recv().unwrap();
+        w3_start_rx.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(w1_rx.try_recv().is_err());
+        assert!(w2_rx.try_recv().is_err());
+        assert!(w3_rx.try_recv().is_err());
+
+        // Lift `gpu_a`: W1 and W2 must wake and cancel immediately even while guards stay held;
+        // `gpu_b` (W3) must remain blocked until `finish_guard` drops.
+        gate.record_lift(gpu_a);
+        assert!(gate.is_lifted_after(gpu_a, seq_before));
+        assert!(!w1_rx.recv().unwrap(), "gpu_a wait_finishing must cancel");
+        assert!(w2_rx.recv().unwrap(), "gpu_a begin_compaction must cancel");
+        w1.join().unwrap();
+        w2.join().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(
+            w3_rx.try_recv().is_err(),
+            "lifting gpu_a must not cancel unrelated gpu_b"
+        );
+
+        drop(finish_guard);
+        drop(compact_guard);
+        assert!(
+            w3_rx.recv().unwrap(),
+            "gpu_b must proceed once finish_guard drops"
+        );
+        w3.join().unwrap();
+
+        // A new DescribeRelease arriving strictly after the lift is not superseded.
+        let seq_after = gate.record_describe();
+        assert!(!gate.is_lifted_after(gpu_a, seq_after));
+        assert!(gate.wait_finishing_unless(&[6], Some((gpu_a, seq_after))));
     }
 }

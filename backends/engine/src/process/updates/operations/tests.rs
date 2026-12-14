@@ -3473,7 +3473,8 @@ fn a_read_only_tail_is_held_by_the_writable_floor_and_released_after_its_hand_ov
 
         // The plan of one segment's bytes lists the read-only half's tail segment, held by the
         // request whose page lies past the writable half's floor; nothing was given back yet.
-        handover::describe_release(&parts, gpu, u64::from(SEGMENT_UNITS) * UNIT_BYTES).unwrap();
+        handover::describe_release(&parts, gpu, u64::from(SEGMENT_UNITS) * UNIT_BYTES, None)
+            .unwrap();
         let (steps, lends) = stated.lock().unwrap().pop().expect("the plan is stated");
         // Of the two standing lends, the plan names the holder of its object; the other lend is
         // listed apart, for the Storage Server to hand over before it refuses for retirement.
@@ -3830,7 +3831,7 @@ fn describe_release_and_release_reclaim_private_kv_rw_tail_when_kv_ro_is_fully_s
         // Request 2 segments worth of room: `kv_ro` is 100% shared, so the plan must list `kv_rw`
         // tail segments 3 and 2 (NOT `objects = 0`) and keep `kv_rw`'s fence standing.
         let need = 2 * u64::from(SEGMENT_UNITS) * UNIT_BYTES;
-        handover::describe_release(&parts, gpu, need).unwrap();
+        handover::describe_release(&parts, gpu, need, None).unwrap();
         let (steps, complete, _) = stated.lock().unwrap().pop().expect("the plan is stated");
         assert_eq!(steps.len(), 2, "expected 2 kv_rw tail segments: {steps:?}");
         assert!(
@@ -4083,7 +4084,7 @@ fn describe_release_prefers_unshared_kv_ro_over_private_kv_rw_when_ro_covers_nee
             plans: &plans,
         };
         let need = 2 * u64::from(SEGMENT_UNITS) * UNIT_BYTES;
-        handover::describe_release(&parts, gpu, need).unwrap();
+        handover::describe_release(&parts, gpu, need, None).unwrap();
     });
 
     let steps = stated.lock().unwrap().pop().expect("the plan is stated");
@@ -4096,6 +4097,269 @@ fn describe_release_prefers_unshared_kv_ro_over_private_kv_rw_when_ro_covers_nee
         !rw_queried.load(Ordering::SeqCst),
         "kv_rw must not be queried for TailPages/Holders when kv_ro covers need"
     );
+
+    drop(tx);
+    scheduler.join().unwrap();
+    drop(binding);
+    remote.close();
+    peer_thread.join().unwrap();
+    drop(head);
+    drop(server);
+}
+
+/// A `DescribeRelease` superseded by a wire-later `Event::LiftReclaim` must immediately send an
+/// empty `ReleasePlan` (satisfying `HandoverBook::stale_describes`) without sending any scheduler
+/// `Fence` / `Holders` / `DemoteUnheld` / `Bound` messages or activating `Plans`, while a later
+/// `DescribeRelease` stamped after the lift runs normally.
+#[test]
+fn describe_release_superseded_by_wire_later_lift_short_circuits_with_empty_plan() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use hlse_core::Machine;
+    use hlse_core::dual_pool::{DualPool, DualPoolInput, SlotHandle, Subregion};
+    use storage::protocol::ReleaseStep;
+
+    use super::handover::{self, Parts, Plans};
+    use crate::executor::messages::{
+        DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply, ToPeer,
+    };
+    use crate::executor::peers::{Liveness, Remote, accept, register};
+    use crate::scheduler::SegmentHolders;
+    use crate::storage::pool::info::{CacheSegment, CacheTable, DualLayout};
+
+    let server = StorageServer::start();
+    let head = head(&server, 1);
+    let _pairs = head.open(two_region_dual_open(1)).unwrap();
+    let (_, opened) = head.session().unwrap();
+    let rw_num = opened.regions[0].0;
+    let ro_num = opened.regions[1].0;
+    let config = testkit::serving::launch().engine_config;
+    let gpu = [0x96_u8; 16];
+
+    let mut pool = DualPool::new(12);
+    for (sub, start) in [(Subregion::Immutable, 0u64), (Subregion::Mutable, 100u64)] {
+        for id in start..start + 4 {
+            pool.take(DualPoolInput::SeedMapped {
+                subregion: sub,
+                handle: SlotHandle {
+                    handle_id: id,
+                    owner: sub,
+                    column: if sub == Subregion::Immutable { 0 } else { 3 },
+                },
+            });
+            while pool.next().is_some() {}
+        }
+    }
+
+    type StatedPlan = (Vec<ReleaseStep>, bool, usize);
+
+    let peer_pool = Arc::new(Mutex::new(pool));
+    let peer_pool_bg = Arc::clone(&peer_pool);
+    let stated: Arc<Mutex<Vec<StatedPlan>>> = Arc::default();
+    let stated_bg = Arc::clone(&stated);
+
+    let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = listener.endpoint().to_string();
+    let peer_thread = std::thread::spawn(move || {
+        let mut channel = register(&address, 1, 1, LONG).unwrap();
+        loop {
+            let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                continue;
+            };
+            let operation = match request {
+                MainProcessRequest::Data { operation } => operation,
+                MainProcessRequest::Close => return,
+                other => panic!("unexpected peer request: {other:?}"),
+            };
+            let p = peer_pool_bg.lock().unwrap();
+            let subregion = |region: u8| {
+                if region == ro_num {
+                    Subregion::Immutable
+                } else {
+                    Subregion::Mutable
+                }
+            };
+            let reply = match &operation {
+                DataOperation::DeviceRooms { .. } => OperatedReply::DeviceRooms(vec![(
+                    gpu,
+                    crate::process::topology::binding::Room {
+                        quota: 1 << 30,
+                        free: 1 << 30,
+                        elsewhere: 0,
+                        quota_deficit: 0,
+                    },
+                    UNIT_BYTES,
+                )]),
+                DataOperation::SegmentTables { region, .. } => {
+                    let sub = subregion(*region);
+                    let mapped = match sub {
+                        Subregion::Immutable => p.ro_held() as u32,
+                        Subregion::Mutable => p.rw_held() as u32,
+                    };
+                    let segments = (0..mapped)
+                        .map(|ordinal| CacheSegment {
+                            epoch: 1,
+                            ordinal,
+                            units: SEGMENT_UNITS,
+                        })
+                        .collect();
+                    OperatedReply::Tables(vec![Some(CacheTable {
+                        segments,
+                        held: p.owned_count(sub) as u32,
+                        mapped,
+                    })])
+                }
+                DataOperation::DualLayout { region, .. } => {
+                    let sub = subregion(*region);
+                    let peer_sub = subregion(if *region == ro_num { rw_num } else { ro_num });
+                    let (mapped, peer_mapped, peer_region) = if sub == Subregion::Immutable {
+                        (p.ro_held(), p.rw_held(), rw_num)
+                    } else {
+                        (p.rw_held(), p.ro_held(), ro_num)
+                    };
+                    let (borrowed_slots, aliases) = p.relocation_plan(peer_sub);
+                    OperatedReply::DualLayout(Some(DualLayout {
+                        peer_region,
+                        mapped: mapped as u32,
+                        peer_mapped: peer_mapped as u32,
+                        peer_borrowed: p.borrowed_by_peer(sub) as u32,
+                        peer_borrowed_floor: p.peer_borrowed_floor(sub) as u32,
+                        peer_borrowed_slots: borrowed_slots.into_iter().map(|s| s as u32).collect(),
+                        peer_relocation_aliases: aliases
+                            .into_iter()
+                            .map(|(s, d)| (s as u32, d as u32))
+                            .collect(),
+                        parked_owned: p.parked_owned(sub) as u32,
+                        peer_parked_owned: p.parked_owned(peer_sub) as u32,
+                        borrowed_tail: p.borrowed_tail_count(sub) as u32,
+                        owned: p.owned_count(sub) as u32,
+                        seg_units: SEGMENT_UNITS,
+                    }))
+                }
+                DataOperation::ReclaimGpuInfo { .. } => {
+                    OperatedReply::ReclaimGpuInfo(crate::storage::client::ReclaimGpuInfo::default())
+                }
+                DataOperation::ReportReleasePlan {
+                    steps,
+                    complete,
+                    lends,
+                    ..
+                } => {
+                    stated_bg
+                        .lock()
+                        .unwrap()
+                        .push((steps.clone(), *complete, lends.len()));
+                    OperatedReply::Unit
+                }
+                other => panic!("unexpected peer operation: {other:?}"),
+            };
+            drop(p);
+            channel
+                .deliver(&FromPeer {
+                    id,
+                    response: MainProcessResponse::Operated { reply },
+                })
+                .unwrap();
+        }
+    });
+
+    let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+    let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+    let binding = WeightBinding::new(
+        Vec::new(),
+        Target::of(&config, BTreeMap::new()),
+        vec![(vec![GROUP], Arc::clone(&remote))],
+    );
+    binding.record_peer_gpu(1, gpu);
+
+    let scheduler_msgs = Arc::new(AtomicUsize::new(0));
+    let scheduler_msgs_bg = Arc::clone(&scheduler_msgs);
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let scheduler = std::thread::spawn(move || {
+        while let Ok(message) = rx.recv() {
+            scheduler_msgs_bg.fetch_add(1, Ordering::SeqCst);
+            match message {
+                Message::TailPages(region, _, reply) => {
+                    let _ = reply.send(storage::protocol::TailPages {
+                        arena: u32::from(region),
+                        groups: vec![GROUP],
+                        offsets: Vec::new(),
+                    });
+                }
+                Message::Holders(_, starts, _, reply) => {
+                    let _ = reply.send(vec![SegmentHolders::default(); starts.len()]);
+                }
+                Message::Lends(reply) => {
+                    let _ = reply.send(Vec::new());
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let switch_host = Mutex::new(super::reclaim::ReclaimState::default());
+    let plans = Mutex::new(Plans::default());
+    let need = 2 * u64::from(SEGMENT_UNITS) * UNIT_BYTES;
+
+    // 1. DescribeRelease arrives (`seq1`), then LiftReclaim arrives strictly later in wire order.
+    let seq1 = plans.lock().unwrap().record_describe();
+    plans.lock().unwrap().record_lift(gpu);
+
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let parts = Parts {
+            background,
+            schedulers: std::slice::from_ref(&tx),
+            head: &head,
+            binding: &binding,
+            switch_host: &switch_host,
+            config: &config,
+            plans: &plans,
+        };
+        handover::describe_release(&parts, gpu, need, Some(seq1)).unwrap();
+    });
+
+    let (steps, complete, lends) = stated
+        .lock()
+        .unwrap()
+        .pop()
+        .expect("superseded describe_release must still reply with empty ReleasePlan");
+    assert!(steps.is_empty());
+    assert!(!complete);
+    assert_eq!(lends, 0);
+    assert_eq!(
+        scheduler_msgs.load(Ordering::SeqCst),
+        0,
+        "superseded describe_release must send zero scheduler messages"
+    );
+    assert!(
+        !plans.lock().unwrap().is_active(),
+        "superseded describe_release must not leave Plans active"
+    );
+
+    // 2. A fresh DescribeRelease arriving strictly after the lift (`seq2`) runs normally.
+    let seq2 = plans.lock().unwrap().record_describe();
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let parts = Parts {
+            background,
+            schedulers: std::slice::from_ref(&tx),
+            head: &head,
+            binding: &binding,
+            switch_host: &switch_host,
+            config: &config,
+            plans: &plans,
+        };
+        handover::describe_release(&parts, gpu, need, Some(seq2)).unwrap();
+    });
+
+    let (steps, _, _) = stated
+        .lock()
+        .unwrap()
+        .pop()
+        .expect("fresh describe_release after lift must state its plan");
+    assert_eq!(steps.len(), 2);
+    assert!(steps.iter().all(|s| s.chain == Some(u64::from(ro_num))));
+    assert!(plans.lock().unwrap().is_active());
 
     drop(tx);
     scheduler.join().unwrap();
