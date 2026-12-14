@@ -1496,6 +1496,9 @@ impl Scheduler {
                     coalesced.freed.extend(pages);
                 }
             }
+            (None, runtime::Completion::Undone { pages }) => {
+                coalesced.undone.extend(pages);
+            }
             (Some(runtime::Request::Release { owner, after, .. }), runtime::Completion::Done) => {
                 self.note_bound_deferred_retire_for_owner(owner, &after);
                 coalesced.released_owners.push(owner);
@@ -2148,6 +2151,7 @@ impl Scheduler {
 
 #[derive(Default)]
 struct CoalescedCompletions {
+    undone: Vec<runtime::Page>,
     freed: Vec<runtime::Page>,
     empty_freed: bool,
     released_owners: Vec<storage::runtime::OwnerId>,
@@ -2155,6 +2159,10 @@ struct CoalescedCompletions {
 
 impl CoalescedCompletions {
     fn flush(&mut self, sched: &mut Scheduler) {
+        if !self.undone.is_empty() {
+            let pages = std::mem::take(&mut self.undone);
+            sched.handle_undone(&pages);
+        }
         if !self.freed.is_empty() || self.empty_freed {
             let pages = std::mem::take(&mut self.freed);
             self.empty_freed = false;

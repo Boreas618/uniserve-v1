@@ -1012,7 +1012,9 @@ mod tests {
                         }));
                     }
                     asked @ Completion::Upcall { .. } => self.questions.push(asked),
-                    Completion::Freed { .. } | Completion::Fixed { .. } => {}
+                    Completion::Freed { .. }
+                    | Completion::Undone { .. }
+                    | Completion::Fixed { .. } => {}
                     Completion::Returned { owner } => self.returned.push(owner),
                     completion => read.push((id.0, completion)),
                 }

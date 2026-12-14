@@ -682,6 +682,7 @@ impl PageTable {
                     self.carried.freed(pages);
                     Ok(())
                 }
+                Completion::Undone { .. } => Ok(()),
                 other => Err(Error::Invalid(format!(
                     "request {}: {other:?} responds to a request, and none is given",
                     id.0

@@ -235,6 +235,7 @@ fn arena_records_round_trip() {
             after: vec![(GroupId(0), 3), (GroupId(1), 2)],
         },
         Completion::Freed { pages: vec![page] },
+        Completion::Undone { pages: vec![page] },
         Completion::Fixed {
             pages: vec![page, page],
             fixed: true,

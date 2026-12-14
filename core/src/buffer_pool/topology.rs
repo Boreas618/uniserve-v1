@@ -103,6 +103,10 @@ pub(crate) struct Topology {
     /// `Completion::Repoint` (`>= crate::storage::REPOINT`). Sessions absent from this list fall
     /// back to R4 private duplicate retention on `Duplicate` commits.
     pub(crate) repoint_sessions: Vec<ClientId>,
+    /// The open sessions whose negotiated runtime protocol version distinguishes unused tentative
+    /// allocation rollbacks (`Completion::Undone`, `>= crate::storage::UNDONE`) from genuinely
+    /// freed held pages (`Completion::Freed`).
+    pub(crate) undone_sessions: Vec<ClientId>,
 }
 
 impl Topology {
@@ -138,6 +142,7 @@ impl Topology {
             res.trial.dom_spec() =~= Set::empty(),
             res.admission_closed@ == Seq::<ClientId>::empty(),
             res.repoint_sessions@ == Seq::<ClientId>::empty(),
+            res.undone_sessions@ == Seq::<ClientId>::empty(),
     {
         proof {
             reveal(spaces_numbered);
@@ -156,6 +161,7 @@ impl Topology {
             issued: 0,
             admission_closed: Vec::new(),
             repoint_sessions: Vec::new(),
+            undone_sessions: Vec::new(),
         }
     }
 
@@ -201,6 +207,7 @@ impl Topology {
             final(self).trial == old(self).trial,
             final(self).issued == old(self).issued,
             final(self).repoint_sessions == old(self).repoint_sessions,
+            final(self).undone_sessions == old(self).undone_sessions,
     {
         if !self.admission_closed_contains(client) {
             proof {
@@ -229,6 +236,7 @@ impl Topology {
             final(self).trial == old(self).trial,
             final(self).issued == old(self).issued,
             final(self).repoint_sessions == old(self).repoint_sessions,
+            final(self).undone_sessions == old(self).undone_sessions,
     {
         let mut kept: Vec<ClientId> = Vec::new();
         let mut i: usize = 0;
@@ -300,6 +308,7 @@ impl Topology {
             final(self).trial == old(self).trial,
             final(self).issued == old(self).issued,
             final(self).admission_closed == old(self).admission_closed,
+            final(self).undone_sessions == old(self).undone_sessions,
     {
         if !self.repoint_supported(client) {
             proof {
@@ -328,6 +337,7 @@ impl Topology {
             final(self).trial == old(self).trial,
             final(self).issued == old(self).issued,
             final(self).admission_closed == old(self).admission_closed,
+            final(self).undone_sessions == old(self).undone_sessions,
     {
         let mut kept: Vec<ClientId> = Vec::new();
         let mut i: usize = 0;
@@ -355,6 +365,107 @@ impl Topology {
                 =~= self.repoint_sessions@);
         }
         self.repoint_sessions = kept;
+    }
+
+    /// Whether session `client` negotiated a protocol version that supports `Completion::Undone`.
+    pub(crate) fn undone_supported(&self, client: ClientId) -> (res: bool)
+        ensures
+            res == self.undone_sessions@.contains(client),
+    {
+        let mut i: usize = 0;
+        while i < self.undone_sessions.len()
+            invariant
+                0 <= i <= self.undone_sessions@.len(),
+                forall|j: int| 0 <= j < i ==> self.undone_sessions@[j] != client,
+            decreases self.undone_sessions@.len() - i,
+        {
+            if self.undone_sessions[i] == client {
+                proof {
+                    assert(self.undone_sessions@[i as int] == client);
+                }
+                return true;
+            }
+            i = i + 1;
+        }
+        false
+    }
+
+    /// Marks session `client` as supporting `Completion::Undone`.
+    pub(crate) fn enable_undone(&mut self, client: ClientId)
+        ensures
+            final(self).undone_sessions@.contains(client),
+            forall|other: ClientId| other != client ==>
+                (final(self).undone_sessions@.contains(other)
+                    == old(self).undone_sessions@.contains(other)),
+            final(self).regions == old(self).regions,
+            final(self).spaces == old(self).spaces,
+            final(self).memories == old(self).memories,
+            final(self).quota == old(self).quota,
+            final(self).segments == old(self).segments,
+            final(self).dual_borrowed == old(self).dual_borrowed,
+            final(self).mapped == old(self).mapped,
+            final(self).classes == old(self).classes,
+            final(self).sessions == old(self).sessions,
+            final(self).trial == old(self).trial,
+            final(self).issued == old(self).issued,
+            final(self).admission_closed == old(self).admission_closed,
+            final(self).repoint_sessions == old(self).repoint_sessions,
+    {
+        if !self.undone_supported(client) {
+            proof {
+                lemma_push_contains_exactly(self.undone_sessions@, client);
+            }
+            self.undone_sessions.push(client);
+        }
+    }
+
+    /// Removes session `client` from `undone_sessions` on session close.
+    pub(crate) fn disable_undone(&mut self, client: ClientId)
+        ensures
+            !final(self).undone_sessions@.contains(client),
+            forall|other: ClientId| other != client ==>
+                (final(self).undone_sessions@.contains(other)
+                    == old(self).undone_sessions@.contains(other)),
+            final(self).regions == old(self).regions,
+            final(self).spaces == old(self).spaces,
+            final(self).memories == old(self).memories,
+            final(self).quota == old(self).quota,
+            final(self).segments == old(self).segments,
+            final(self).dual_borrowed == old(self).dual_borrowed,
+            final(self).mapped == old(self).mapped,
+            final(self).classes == old(self).classes,
+            final(self).sessions == old(self).sessions,
+            final(self).trial == old(self).trial,
+            final(self).issued == old(self).issued,
+            final(self).admission_closed == old(self).admission_closed,
+            final(self).repoint_sessions == old(self).repoint_sessions,
+    {
+        let mut kept: Vec<ClientId> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.undone_sessions.len()
+            invariant
+                0 <= i <= self.undone_sessions@.len(),
+                forall|c: ClientId| kept@.contains(c) <==>
+                    (c != client && self.undone_sessions@.subrange(0, i as int).contains(c)),
+            decreases self.undone_sessions@.len() - i,
+        {
+            let c = self.undone_sessions[i];
+            proof {
+                assert(self.undone_sessions@.subrange(0, i as int + 1)
+                    =~= self.undone_sessions@.subrange(0, i as int).push(c));
+                lemma_push_contains_exactly(self.undone_sessions@.subrange(0, i as int), c);
+                lemma_push_contains_exactly(kept@, c);
+            }
+            if c != client {
+                kept.push(c);
+            }
+            i = i + 1;
+        }
+        proof {
+            assert(self.undone_sessions@.subrange(0, self.undone_sessions@.len() as int)
+                =~= self.undone_sessions@);
+        }
+        self.undone_sessions = kept;
     }
 
     pub(crate) fn classes_find(&self, client: ClientId) -> (res: Option<usize>)

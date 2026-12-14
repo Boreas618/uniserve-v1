@@ -494,8 +494,8 @@ impl TableOrder {
         self.last += 1;
 
         match completion {
-            // No batch reads what a `Freed` changes: the translations of places pages left.
-            Completion::Freed { .. } => {}
+            // No batch reads what a `Freed` or `Undone` changes: the translations of places pages left.
+            Completion::Freed { .. } | Completion::Undone { .. } => {}
             Completion::Copy { .. } | Completion::Move { .. } | Completion::Repoint { .. } => {
                 self.every = self.last
             }

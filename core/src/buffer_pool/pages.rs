@@ -2008,7 +2008,8 @@ impl BufferPool {
             final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
-        let may_free_held = !matches!(input, arena::Input::Answered(_));
+        let may_free_held = !matches!(input, arena::Input::Answered(_))
+            && !matches!(&input, arena::Input::Finished(f) if !f.ok());
         let may_end_flight = matches!(&input, arena::Input::Finished(_));
         let ghost pre_ledgers_map = self.paging.ledgers;
         let ghost pre_ledgers = self.paging.ledgers.map_view();
@@ -2299,13 +2300,15 @@ impl BufferPool {
     /// Translates `outputs` drained from ledger `queue` into backend [`Output`]s (queued via
     /// [`Self::ask`]) and internal pool [`Effect`]s in original FIFO order in O(N) time.
     ///
-    /// `may_free_held` is `false` for [`arena::Input::Answered`]: per `emitted_one`, an
-    /// `Answered` step never releases pre-step held bytes (it only returns unused offsets from
-    /// its own allocation answer, such as an unstarted cross-ledger publish whose source set is
-    /// fixed by another open epoch). Forwarding [`Output::Freed`] to the lessee still returns
-    /// those offsets to the backend allocator, but omitting [`Effect::Freed`] prevents returning
-    /// an unused answer from self-triggering `retry_unpublished` in an infinite
-    /// `Allocate`/`Answered`/`Deallocate` livelock.
+    /// `may_free_held` is `false` for [`arena::Input::Answered`] and failed moves
+    /// (`arena::Input::Finished` with `!ok`): per `emitted_one`, neither releases pre-step held
+    /// bytes (each only returns unused tentative offsets from its own allocation answer or failed
+    /// move destination). For sessions supporting [`crate::storage::UNDONE`], those unused offsets
+    /// leave as unsolicited [`Completion::Undone`] completions (`RequestId(0)`) on
+    /// `outbox.completions` strictly ahead of any ensuing [`Completion::Shortage`] or `Migrate`
+    /// upcall, restoring pre-upcall free offsets in exact causal order without releasing held
+    /// capacity or triggering `Effect::Freed` / `Input::WakeShortage`. Legacy sessions fall back
+    /// to [`Output::Freed`].
     fn drain_ledger_outputs(
         &mut self,
         queue: LedgerId,
@@ -2322,6 +2325,12 @@ impl BufferPool {
             final(self)._ghost_priv@ == old(self)._ghost_priv@,
             final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
+            (!may_free_held && old(self).topology.undone_sessions@.contains(lessee.0)) ==>
+                forall|j: int| old(self).outbox.asked@.len() <= j < final(self).outbox.asked@.len() ==>
+                    match #[trigger] final(self).outbox.asked@[j] {
+                        Output::Freed { queue: q, .. } => q != lessee,
+                        _ => true,
+                    },
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@ == old(self).topology.regions@,
             final(self).workload.groups == old(self).workload.groups,
@@ -2340,11 +2349,20 @@ impl BufferPool {
     {
         let mut effects: Vec<Effect> = Vec::new();
         let tag_arena = self.upcall_arena(queue, lessee, first_arena);
+        let emit_undone = !may_free_held && self.topology.undone_supported(lessee.0);
         let mut forward: Vec<Output> = Vec::new();
+        let mut undone_batches: Vec<Vec<Page>> = Vec::new();
         super::util::vec_reverse(&mut outputs);
         while outputs.len() > 0
             invariant
                 self.topology.sessions.wf(),
+                self.topology.undone_sessions@ == old(self).topology.undone_sessions@,
+                emit_undone == (!may_free_held && old(self).topology.undone_sessions@.contains(lessee.0)),
+                emit_undone ==> forall|j: int| 0 <= j < forward@.len() ==>
+                    match #[trigger] forward@[j] {
+                        Output::Freed { queue: q, .. } => q != lessee,
+                        _ => true,
+                    },
             decreases outputs@.len(),
         {
             let item = match outputs.pop() {
@@ -2404,8 +2422,12 @@ impl BufferPool {
                                 if freed.len() > 0 {
                                     effects.push(Effect::Freed { freed });
                                 }
+                                forward.push(Output::Freed { queue: lessee, pages });
+                            } else if emit_undone {
+                                undone_batches.push(pages);
+                            } else {
+                                forward.push(Output::Freed { queue: lessee, pages });
                             }
-                            forward.push(Output::Freed { queue: lessee, pages });
                         },
                     }
                 }
@@ -2432,6 +2454,32 @@ impl BufferPool {
                 }
             }
         }
+        super::util::vec_reverse(&mut undone_batches);
+        while undone_batches.len() > 0
+            invariant
+                self.inv(),
+                self._ghost_held@ == old(self)._ghost_held@,
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
+                keeps_outputs(*old(self), *self),
+                self.outbox.asked@ == old(self).outbox.asked@,
+                self.topology == old(self).topology,
+                self.workload.now == old(self).workload.now,
+                self.workload.groups == old(self).workload.groups,
+                self.workload.copies == old(self).workload.copies,
+                self.workload.owners == old(self).workload.owners,
+                self.handoffs.imports == old(self).handoffs.imports,
+                self.handoffs.imported_sources == old(self).handoffs.imported_sources,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                self.handoffs.lends == old(self).handoffs.lends,
+                self.paging.placing == old(self).paging.placing,
+                self.store == old(self).store,
+            decreases undone_batches@.len(),
+        {
+            if let Some(pages) = undone_batches.pop() {
+                self.complete(lessee, RequestId(0), Completion::Undone { pages });
+            }
+        }
         self.ask(forward);
         effects
     }
@@ -2446,6 +2494,8 @@ impl BufferPool {
             final(self)._ghost_priv@ == old(self)._ghost_priv@,
             final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
+            forall|j: int| old(self).outbox.asked@.len() <= j < final(self).outbox.asked@.len() ==>
+                outputs@.contains(#[trigger] final(self).outbox.asked@[j]),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@ == old(self).topology.regions@,
             final(self).workload.groups == old(self).workload.groups,
@@ -2462,8 +2512,15 @@ impl BufferPool {
             final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
+        let ghost orig_outputs = outputs@;
         let mut rest = outputs;
         super::util::vec_reverse(&mut rest);
+        proof {
+            assert forall|k: int| 0 <= k < rest@.len() implies orig_outputs.contains(rest@[k]) by {
+                let idx = orig_outputs.len() - 1 - k;
+                assert(rest@[k] == orig_outputs[idx]);
+            };
+        }
         while rest.len() > 0
             invariant
                 self.inv(),
@@ -2471,6 +2528,9 @@ impl BufferPool {
                 self._ghost_priv@ == old(self)._ghost_priv@,
                 self._ghost_commit@ == old(self)._ghost_commit@,
                 keeps_outputs(*old(self), *self),
+                forall|j: int| old(self).outbox.asked@.len() <= j < self.outbox.asked@.len() ==>
+                    orig_outputs.contains(#[trigger] self.outbox.asked@[j]),
+                forall|k: int| 0 <= k < rest@.len() ==> orig_outputs.contains(rest@[k]),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@ == old(self).topology.regions@,
                 self.workload.groups == old(self).workload.groups,
@@ -2485,7 +2545,11 @@ impl BufferPool {
                 self.store.blocks@ == old(self).store.blocks@,
             decreases rest@.len(),
         {
+            let ghost pre_len = rest@.len();
             if let Some(output) = rest.pop() {
+                proof {
+                    assert(orig_outputs.contains(output));
+                }
                 self.outbox.asked.push_back(output);
             }
         }
@@ -8650,9 +8714,17 @@ impl BufferPool {
         let effects = self.ledger_take(answer.ledger, answer.input);
         self.apply(effects);
         if answer.vacated.len() > 0 {
-            let mut freed: Vec<Output> = Vec::new();
-            freed.push(Output::Freed { queue: answer.owner, pages: answer.vacated });
-            self.ask(freed);
+            if self.topology.undone_supported(answer.owner.0) {
+                self.complete(
+                    answer.owner,
+                    RequestId(0),
+                    Completion::Undone { pages: answer.vacated },
+                );
+            } else {
+                let mut freed: Vec<Output> = Vec::new();
+                freed.push(Output::Freed { queue: answer.owner, pages: answer.vacated });
+                self.ask(freed);
+            }
         }
         self.settle();
     }

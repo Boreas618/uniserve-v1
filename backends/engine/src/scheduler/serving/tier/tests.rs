@@ -8114,3 +8114,188 @@ fn alone_shortage_with_unclaimable_free_pool_under_draining_ends_without_spin() 
     );
     assert_eq!(sched.serving.shortage_waiting(), 0);
 }
+
+/// Regression for `#1127`: when a `Grow` shortage returns unused tentative allocation pages via
+/// `Completion::Undone` right after `Completion::Shortage` while an unanswered cross-epoch
+/// `Output::Demand` keeps `group_room_pending(0) == true` (or while `hold_shrink` bounds
+/// expansion), `Scheduler::handle_undone` MUST:
+/// 1. reclaim the undone tentative pages back into `self.allocator` (zero page leak),
+/// 2. NOT emit `Input::WakeShortage`, so parked requests stay quietly in `DeferShortage` with
+///    zero `Grow` spin across repeated `step()` ticks, and
+/// 3. wake deterministically once `Message::Answered` (or genuine `Completion::Freed`) arrives.
+#[test]
+fn grow_shortage_with_undone_tentative_pages_parks_without_spin_and_reclaims_allocator() {
+    const SEG_UNITS: u32 = 4;
+    let (mut sched, mut pool, _out_rx, _submitted) =
+        make_dual_host_tier_scheduler_capturing(SEG_UNITS);
+    finish_listing(&mut sched, &mut pool, Vec::new());
+
+    // Simulate an unanswered cross-epoch `Output::Demand` on `kv_ro` (arena 1) so
+    // `arena_demanding(0) == true` and `group_room_pending(0) == true`, and mark `kv_ro` shared
+    // across two epochs (`ro_sessions == 2`) so `kv_rw` cannot expand from `kv_ro`.
+    sched.apply(Message::RegionSessions(1, 2, 2));
+    sched.arenas.demands.insert(1, PAGE);
+    assert!(sched.arena_demanding(0));
+    assert!(sched.group_room_pending(0));
+
+    // Occupy 3 of the 4 pages in `kv_rw` (arena 0), leaving 1 page (`offset = 3 * PAGE`) that a
+    // tentative `Allocate` upcall allocates and then returns via `Completion::Undone`.
+    let held_rw: Vec<Page> = (0..3u64)
+        .map(|i| Page {
+            arena: 0,
+            offset: i * PAGE,
+            bytes: PAGE,
+        })
+        .collect();
+    push_completion(
+        &mut pool,
+        PoolRequestId(0),
+        Completion::Upcall {
+            question: 1,
+            migrate: false,
+            arena: Some(0),
+            demands: Vec::new(),
+            held: Some(held_rw),
+        },
+    );
+    sched.step();
+    let _ = drain_requests(&mut pool);
+    let (used_before, cap_before) = sched.allocator.usage(0);
+    assert_eq!(used_before, 3 * PAGE);
+    assert_eq!(cap_before, u64::from(SEG_UNITS) * PAGE);
+
+    // Admit two requests so `live[0] == 2 > 1` (`shared == true` in `ResolveShortageStall`).
+    for id in [1u64, 2u64] {
+        sched.apply(Message::AddRequest(
+            gen_request(id, (1..=64).collect()),
+            NonZeroU32::new(64).unwrap(),
+            Vec::new(),
+        ));
+    }
+    sched.step();
+
+    // Drive `Attach` -> `Grow`, then reply with:
+    //   1. `Upcall::Allocate` taking the remaining free page (`offset = 3 * PAGE`) tentatively,
+    //   2. `Completion::Shortage` for every item in `Grow`, followed immediately by
+    //   3. `Completion::Undone` returning that exact tentative page (`offset = 3 * PAGE`).
+    let mut saw_grow = false;
+    for _ in 0..6 {
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                PoolRequest::Attach { owner, .. } => {
+                    push_completion(
+                        &mut pool,
+                        id,
+                        Completion::Attached {
+                            slot: (owner.0 - 1) as u32,
+                        },
+                    );
+                }
+                PoolRequest::Grow { items, .. } => {
+                    saw_grow = true;
+                    // Allocate the last free page (`3 * PAGE`) in the allocator just as an
+                    // `Allocate` upcall does before failing on the second class.
+                    push_completion(
+                        &mut pool,
+                        PoolRequestId(0),
+                        Completion::Upcall {
+                            question: 2,
+                            migrate: false,
+                            arena: Some(0),
+                            demands: vec![storage::runtime::Demand {
+                                owner: items[0].0,
+                                context: 0,
+                                position: 0,
+                                arena: 0,
+                                bytes: PAGE,
+                                align: PAGE,
+                                optional: false,
+                                copy_of: None,
+                            }],
+                            held: None,
+                        },
+                    );
+                    sched.step();
+                    let _ = drain_requests(&mut pool);
+                    assert_eq!(
+                        sched.allocator.usage(0).0,
+                        4 * PAGE,
+                        "tentative Allocate must consume the remaining free page in allocator"
+                    );
+
+                    // Deliver `Completion::Shortage` for every item, then `Completion::Undone`
+                    // returning the tentative page (exact `Deployment::deliver` ordering).
+                    for (owner, _) in items {
+                        push_completion(
+                            &mut pool,
+                            id,
+                            Completion::Shortage {
+                                owner: Some(owner),
+                                rollback_pages: Vec::new(),
+                            },
+                        );
+                    }
+                    push_completion(
+                        &mut pool,
+                        PoolRequestId(0),
+                        Completion::Undone {
+                            pages: vec![Page {
+                                arena: 0,
+                                offset: 3 * PAGE,
+                                bytes: PAGE,
+                            }],
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+        sched.step();
+        if saw_grow {
+            break;
+        }
+    }
+    assert!(saw_grow, "must observe initial Grow");
+
+    // 1. Allocator MUST have reclaimed the undone tentative page (zero leak!).
+    assert_eq!(
+        sched.allocator.usage(0).0,
+        used_before,
+        "Completion::Undone must return tentative pages to the allocator without leaking"
+    );
+
+    // 2. Requests MUST stay parked in `DeferShortage` across repeated steps with ZERO `Grow` spin.
+    assert!(
+        sched.serving.shortage_waiting() > 0,
+        "shortage requests must park in DeferShortage while arena_demanding(0) is true"
+    );
+    let _ = drain_requests(&mut pool);
+    for tick in 0..20 {
+        sched.step();
+        let reqs = drain_requests(&mut pool);
+        let grows = reqs
+            .iter()
+            .filter(|(_, r)| matches!(r, PoolRequest::Grow { .. }))
+            .count();
+        assert_eq!(
+            grows, 0,
+            "tick {tick}: Completion::Undone must NOT wake DeferShortage or spin Grow: {reqs:?}"
+        );
+        assert!(
+            sched.serving.shortage_waiting() > 0,
+            "tick {tick}: requests must remain parked until real room event arrives"
+        );
+    }
+
+    // 3. Delivering `Message::Answered` clears `arena_demanding(0)` and deterministically wakes
+    // `DeferShortage` on the next step.
+    sched.apply(Message::Answered {
+        region: 1,
+        refusal: None,
+    });
+    assert_eq!(
+        sched.serving.shortage_waiting(),
+        0,
+        "Message::Answered must deterministically wake shortage-parked requests"
+    );
+}

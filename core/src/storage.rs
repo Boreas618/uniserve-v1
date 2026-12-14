@@ -369,15 +369,18 @@ impl Versions {
 /// 26 adds private block finalization (`Request::Seal`, record 34, [`SEAL`]): marks a private
 /// block committed without publishing it into the shared prefix cache, so cross-layout
 /// continuations (`no_write = true`) expose their full blocks to `Owners`, `Follow`, and `Take`.
+/// 27 adds `Completion::Undone` (record 35, [`UNDONE`]): returns unused tentative pages from a
+/// failed or unstarted allocation answer (or failed move destination) without falsely signaling
+/// that previously held capacity was freed.
 pub exec const VERSIONS: Versions
     ensures
         VERSIONS.wf(),
         VERSIONS.spec_oldest() == 21,
-        VERSIONS.spec_newest() == 26,
+        VERSIONS.spec_newest() == 27,
 {
     Versions {
         oldest: 21,
-        newest: 26,
+        newest: 27,
     }
 }
 
@@ -389,6 +392,10 @@ pub const REPOINT: u32 = 25;
 
 /// The version of the buffer-pool runtime interface that adds `Request::Seal`.
 pub const SEAL: u32 = 26;
+
+/// The version of the buffer-pool runtime interface that distinguishes unused tentative allocation
+/// rollbacks (`Completion::Undone`) from genuinely freed held pages (`Completion::Freed`).
+pub const UNDONE: u32 = 27;
 
 /// Error decoding a queue-pair wire record.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1260,8 +1267,15 @@ pub enum Completion {
         to: Page,
         after: Stamps,
     },
-    /// Places the queue pair's allocator learns are free (`Allocator::deallocate`).
+    /// Places the queue pair's allocator learns are free (`Allocator::deallocate`) because
+    /// previously held blocks or pages were released.
     Freed {
+        pages: Vec<Page>,
+    },
+    /// Unused tentative pages returned from a failed or unstarted allocation answer (or failed
+    /// move destination) that were never committed (`Allocator::deallocate`). Returning them
+    /// restores pre-upcall free offsets without releasing any previously held capacity.
+    Undone {
         pages: Vec<Page>,
     },
     /// A request's pages found no room once the allocator migrated, or a region no units: the
