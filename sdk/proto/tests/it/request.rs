@@ -350,6 +350,7 @@ fn step_values_come_back_from_their_command() {
             timeout: Duration::from_secs(120),
             replay_tokens: NonZeroUsize::new(4096).unwrap(),
             tolerance: 2.5,
+            gpu_budget_fraction: 0.25,
         },
         nvtx_ranges: true,
         kernel_records: Some(std::path::PathBuf::from("/var/tmp/kernel-records")),

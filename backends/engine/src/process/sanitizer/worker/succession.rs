@@ -303,6 +303,7 @@ impl Session<'_> {
             .iter_mut()
             .map(|rank| rank.golden_outputs.take())
             .collect();
+        let gpu_budget_fraction = self.gpu_budget_fraction;
         let ranks = &mut self.ranks;
         let replayed = calibrate(&self.plan, &pinned_full, &further, |plan, forced, phase| {
             peers.check_cancelled()?;
@@ -315,6 +316,7 @@ impl Session<'_> {
                 ReplayRun {
                     phase,
                     verify_poison: false,
+                    gpu_budget_fraction,
                 },
                 peers,
             )
@@ -412,6 +414,7 @@ impl Session<'_> {
     ) -> std::result::Result<(Duration, CalibrationBaseline), Failure> {
         let began = Instant::now();
         let background = self.background;
+        let gpu_budget_fraction = self.gpu_budget_fraction;
         let ranks = &mut self.ranks;
         let tally =
             calibrate_forced_pinned(&self.plan, forced_full, teacher, |plan, forced, phase| {
@@ -425,6 +428,7 @@ impl Session<'_> {
                     ReplayRun {
                         phase,
                         verify_poison: false,
+                        gpu_budget_fraction,
                     },
                     peers,
                 )
@@ -733,6 +737,7 @@ impl Session<'_> {
                     ReplayRun {
                         phase: "succeed_cross_epoch",
                         verify_poison: true,
+                        gpu_budget_fraction: self.gpu_budget_fraction,
                     },
                     peers,
                 )
@@ -1160,6 +1165,7 @@ impl Session<'_> {
                     ReplayRun {
                         phase: "succeed_predecessor_steps",
                         verify_poison: true,
+                        gpu_budget_fraction: session.gpu_budget_fraction,
                     },
                     peers,
                 )?;

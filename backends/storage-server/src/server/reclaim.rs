@@ -1706,6 +1706,7 @@ impl Server {
                 WindowOwner::TransferServer => Caller::Host,
             };
             let targets = self.reclaim_targets(location, caller, true);
+            let no_engine_targets = targets.is_empty();
             self.step_reclaim(ReclaimInput::SetOverrun {
                 owner,
                 gpu: location,
@@ -1713,7 +1714,14 @@ impl Server {
                 bytes: overrun,
                 targets,
             });
-            self.arm_transfer_context_release(location, overrun);
+            // Only tear down the Transfer Server's CUDA primary context when no reclaimable
+            // engine epoch targets exist to cover the overrun (or later after all engine targets
+            // exhaust). Releasing the Transfer Server context while engine KV reclaim is already
+            // in flight causes unnecessary 200-500ms primary-context teardown/re-retain stalls
+            // during live updates.
+            if no_engine_targets {
+                self.arm_transfer_context_release(location, overrun);
+            }
         } else {
             self.clear_overrun(owner, location, iid);
         }
@@ -1877,7 +1885,32 @@ impl Server {
             gpu: location,
             exhausted,
         });
+        if exhausted {
+            self.arm_transfer_context_release_if_overrun_unreclaimable(location);
+        }
         Ok(Handling::ok(Response::ReclaimNoted))
+    }
+
+    /// Fallback after engine reclaim targets exhaust on `location`: if a physical overrun still
+    /// stands and no remaining engine reclaim target can cover it, arm Transfer Server context
+    /// release so its primary context memory is yielded as a last resort.
+    pub(super) fn arm_transfer_context_release_if_overrun_unreclaimable(
+        &mut self,
+        location: LocationId,
+    ) {
+        let overrun = self.reclaim.overrun_on(location);
+        if overrun == 0 {
+            return;
+        }
+        let has_engine_demand = self
+            .reclaim
+            .queue
+            .demands()
+            .iter()
+            .any(|demand| demand.gpu == location);
+        if !has_engine_demand {
+            self.arm_transfer_context_release(location, overrun);
+        }
     }
 
     /// Handles [`Request::ReclaimFailed`]: the head's pass on `gpu` failed with `reason`, so it
@@ -3001,6 +3034,7 @@ impl Server {
             gpu: location,
             eligible_heads,
         });
+        self.arm_transfer_context_release_if_overrun_unreclaimable(location);
     }
 
     /// Ledger-accounted bytes on `location` (ledger device usage + unabsorbed overruns, excluding

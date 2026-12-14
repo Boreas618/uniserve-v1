@@ -42,7 +42,7 @@
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::panic::Location;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -51,8 +51,9 @@ use crate::lock;
 /// The steps one launcher has in flight.
 #[derive(Default)]
 struct Flights {
-    /// The serial and the predicted end of each step issued and not yet ended, in issue order.
-    steps: VecDeque<(u64, Instant)>,
+    /// The serial, issue instant, and predicted end of each step issued and not yet ended, in
+    /// issue order.
+    steps: VecDeque<(u64, Instant, Instant)>,
     /// Whether a step ended and none was issued since: the launcher's next launch is imminent.
     refilling: bool,
     /// The steps the launcher issued so far.
@@ -62,7 +63,7 @@ struct Flights {
 impl Flights {
     /// The instant the launcher is predicted to have ended every step it has in flight.
     fn empties(&self) -> Option<Instant> {
-        self.steps.iter().map(|&(_, end)| end).max()
+        self.steps.iter().map(|&(_, _, end)| end).max()
     }
 
     /// The predicted instant of the launcher's next launch at `now`: the end of its oldest step,
@@ -71,7 +72,7 @@ impl Flights {
         if self.refilling {
             return Some(now);
         }
-        self.steps.iter().map(|&(_, end)| end).min()
+        self.steps.iter().map(|&(_, _, end)| end).min()
     }
 }
 
@@ -100,13 +101,15 @@ impl Schedule {
 
     /// Decides the module's rule at `now` for a call predicted to take `cost` (unmeasured for
     /// `None`), which arrived when the launchers had issued `arrival`, on the thread of launcher
-    /// `own`.
+    /// `own`, given any unpaid overrun `(debt, deadline)` accrued by previous calls on this
+    /// `StepSlack`.
     fn decide(
         &self,
         now: Instant,
         cost: Option<Duration>,
         arrival: &[(u64, u64)],
         own: Option<u64>,
+        debt: Option<(Duration, Instant)>,
     ) -> Decision {
         let launching = own
             .and_then(|id| self.launchers.get(&id))
@@ -115,6 +118,7 @@ impl Schedule {
             return Decision::Enter;
         }
 
+        let mut has_other_launcher = false;
         let mut fits = true;
         let mut each_issued = true;
         let mut until: Option<Instant> = None;
@@ -123,6 +127,7 @@ impl Schedule {
             if Some(id) == own {
                 continue;
             }
+            has_other_launcher = true;
             // A launcher protects its next launch until its steps are predicted to have ended.
             let Some(empties) = flights.empties().filter(|&empties| empties > now) else {
                 continue;
@@ -142,21 +147,73 @@ impl Schedule {
             until = Some(until.map_or(empties, |earliest| earliest.min(empties)));
         }
 
+        let active_debt_deadline = debt
+            .filter(|&(rem, deadline)| !rem.is_zero() && now < deadline)
+            .map(|(_, deadline)| deadline);
+
+        // If another online launcher still exists and this duty-budgeted slack still owes
+        // serving-time debt from an over-budget call, hold back calls that do not strictly fit in
+        // active slack (including across brief inter-step gaps between `Step::drop` and the next
+        // `Launcher::issue`) until online steps pay the debt or the bounded wall-clock `deadline`
+        // elapses.
+        if has_other_launcher && let Some(deadline) = active_debt_deadline {
+            match until {
+                Some(empties) if !fits => return Decision::Wait(empties.min(deadline)),
+                None => return Decision::Wait(deadline),
+                Some(_) => {}
+            }
+        }
+
         match until {
             Some(until) if !fits && !each_issued => Decision::Wait(until),
             _ => Decision::Enter,
         }
+    }
+
+    /// Minimum remaining slack across all active other launchers at `now`, or `None` when no other
+    /// launcher currently has a step predicted to still be running.
+    fn min_slack(&self, now: Instant, own: Option<u64>) -> Option<Duration> {
+        let mut min: Option<Duration> = None;
+        for (&id, flights) in &self.launchers {
+            if Some(id) == own {
+                continue;
+            }
+            if !flights.empties().is_some_and(|empties| empties > now) {
+                continue;
+            }
+            let slack = flights
+                .launches_next(now)
+                .map_or(Duration::ZERO, |next| next.saturating_duration_since(now));
+            min = Some(min.map_or(slack, |prev| prev.min(slack)));
+        }
+        min
     }
 }
 
 /// A call site of a driver call, by which its measured duration is kept.
 pub(crate) type Site = (&'static str, u32, u32);
 
+/// Admission metadata passed from [`admit`] to [`entered`] so [`Admitted::left`] can record the
+/// call site's measured duration and, when a duty-budgeted [`StepSlack`] overran live serving
+/// slack, accrue proportional serving-time debt.
+#[derive(Clone, Copy)]
+pub(crate) struct AdmittedSite {
+    site: Site,
+    slack_id: u64,
+    duty_fraction: Option<f64>,
+    available_slack: Option<Duration>,
+}
+
 #[derive(Default)]
 struct State {
     schedule: Schedule,
     /// The last duration each call site's admitted call held the gate for.
     costs: HashMap<Site, Duration>,
+    /// Unpaid `(accrued_at, debt, deadline)` serving-time debt per duty-budgeted `StepSlack` ID;
+    /// paid down only by completed online step time elapsed strictly after `accrued_at` in
+    /// [`Step::drop`], and bounded in wall-clock time by `deadline` so an idle launcher never
+    /// stalls a background thread indefinitely.
+    debts: HashMap<u64, (Instant, Duration, Instant)>,
     /// Latest instant through which in-flight step predictions have already been shifted by a
     /// completed driver call, preventing concurrent calls from double-counting overlap.
     shifted_through: Option<Instant>,
@@ -176,6 +233,13 @@ static SLACK: Slack = Slack {
 
 static NEXT_LAUNCHER: AtomicU64 = AtomicU64::new(1);
 static NEXT_STEP: AtomicU64 = AtomicU64::new(1);
+static NEXT_SLACK: AtomicU64 = AtomicU64::new(1);
+static IN_FLIGHT_STEPS: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns whether any online serving launcher currently has a step in flight on a device.
+pub fn any_in_flight() -> bool {
+    IN_FLIGHT_STEPS.load(Ordering::Acquire) > 0
+}
 
 thread_local! {
     /// The launcher whose steps the calling thread issues.
@@ -223,10 +287,11 @@ impl Launcher {
         let serial = NEXT_STEP.fetch_add(1, Ordering::Relaxed);
         let now = Instant::now();
         let end = end.map_or(now, |end| end.max(now));
+        IN_FLIGHT_STEPS.fetch_add(1, Ordering::Release);
 
         with_state(true, |state| {
             if let Some(flights) = state.schedule.launchers.get_mut(&self.id) {
-                flights.steps.push_back((serial, end));
+                flights.steps.push_back((serial, now, end));
                 flights.refilling = false;
                 flights.issued += 1;
             }
@@ -235,6 +300,7 @@ impl Launcher {
         Step {
             launcher: self.id,
             serial,
+            issued_at: now,
         }
     }
 }
@@ -258,18 +324,34 @@ impl Drop for Launcher {
 pub struct Step {
     launcher: u64,
     serial: u64,
+    issued_at: Instant,
 }
 
 impl Drop for Step {
     fn drop(&mut self) {
+        IN_FLIGHT_STEPS.fetch_sub(1, Ordering::Release);
+        let now = Instant::now();
         with_state(true, |state| {
             let Some(flights) = state.schedule.launchers.get_mut(&self.launcher) else {
                 return;
             };
-            flights.steps.retain(|&(serial, _)| serial != self.serial);
+            flights
+                .steps
+                .retain(|&(serial, _, _)| serial != self.serial);
             // The launcher refills its pipeline now; with nothing left in flight it protects
             // nothing, and the calls enter freely.
             flights.refilling = !flights.steps.is_empty();
+            // Credit only the portion of this completed online step that executed after the debt
+            // was accrued so a step that was stalled by an over-budget call never cancels the debt
+            // that very call just created.
+            state.debts.retain(|_, (accrued_at, debt, deadline)| {
+                if now >= *deadline {
+                    return false;
+                }
+                let credit = now.saturating_duration_since(self.issued_at.max(*accrued_at));
+                *debt = debt.saturating_sub(credit);
+                !debt.is_zero()
+            });
         });
     }
 }
@@ -281,20 +363,47 @@ impl Drop for Step {
 /// serves, [`Self::stop`] lets their calls enter as any other thread's.
 #[derive(Clone, Debug)]
 pub struct StepSlack {
+    id: u64,
     yields: Arc<AtomicBool>,
+    /// Optional explicit duty-cycle budget fraction `f in (0.0, 1.0)` bounding how much online
+    /// step time repeated over-budget background driver calls may consume.
+    duty_fraction: Option<f64>,
 }
 
 impl StepSlack {
     /// Step slack whose threads' calls yield to online steps.
     pub fn new() -> Self {
         Self {
+            id: NEXT_SLACK.fetch_add(1, Ordering::Relaxed),
             yields: Arc::new(AtomicBool::new(true)),
+            duty_fraction: None,
+        }
+    }
+
+    /// Step slack whose threads' calls yield to online steps and pace consecutive over-budget
+    /// driver calls by measured overrun debt so background calls consume at most `fraction` of
+    /// live serving time (`fraction` in `(0.0, 1.0)`). Values `>= 1.0` behave like [`Self::new`].
+    pub fn with_duty_fraction(fraction: f64) -> Self {
+        let duty_fraction =
+            (fraction.is_finite() && fraction > 0.0 && fraction < 1.0).then_some(fraction);
+        Self {
+            id: NEXT_SLACK.fetch_add(1, Ordering::Relaxed),
+            yields: Arc::new(AtomicBool::new(true)),
+            duty_fraction,
         }
     }
 
     /// The threads launch online steps themselves from now on: their calls no longer wait here.
     pub fn stop(&self) {
         self.yields.store(false, Ordering::Release);
+        with_state(true, |state| {
+            state.debts.remove(&self.id);
+        });
+    }
+
+    /// Whether background work holding this slack currently yields to online steps.
+    pub fn is_yielding(&self) -> bool {
+        self.yields.load(Ordering::Acquire)
     }
 }
 
@@ -306,7 +415,7 @@ impl Default for StepSlack {
 
 /// A call admitted under a step slack, timed from its entry into the gate.
 pub(crate) struct Admitted {
-    site: Site,
+    site: AdmittedSite,
     entered: Instant,
 }
 
@@ -319,7 +428,33 @@ impl Admitted {
         let now = Instant::now();
         let held = now.saturating_duration_since(self.entered);
         with_state(false, |state| {
-            state.costs.insert(self.site, held);
+            state.costs.insert(self.site.site, held);
+            if let (Some(fraction), Some(slack)) =
+                (self.site.duty_fraction, self.site.available_slack)
+            {
+                let overrun = held.saturating_sub(slack);
+                if !overrun.is_zero() {
+                    let ratio = (1.0 - fraction) / fraction;
+                    let added =
+                        Duration::from_secs_f64((overrun.as_secs_f64() * ratio).min(3600.0));
+                    if !added.is_zero() {
+                        let entry = state.debts.entry(self.site.slack_id).or_insert((
+                            now,
+                            Duration::ZERO,
+                            now,
+                        ));
+                        let remaining = if now < entry.2 {
+                            entry.1.min(entry.2.saturating_duration_since(now))
+                        } else {
+                            Duration::ZERO
+                        };
+                        let total = remaining.saturating_add(added);
+                        entry.0 = entry.0.max(now);
+                        entry.1 = total;
+                        entry.2 = now + total;
+                    }
+                }
+            }
             let window_start = state
                 .shifted_through
                 .map_or(self.entered, |prev| prev.max(self.entered));
@@ -327,7 +462,7 @@ impl Admitted {
             if !delta.is_zero() {
                 state.shifted_through = Some(now);
                 for flights in state.schedule.launchers.values_mut() {
-                    for &mut (_, ref mut end) in &mut flights.steps {
+                    for &mut (_, _, ref mut end) in &mut flights.steps {
                         if *end >= window_start {
                             *end += delta;
                         }
@@ -339,12 +474,13 @@ impl Admitted {
 }
 
 /// Holds a driver call of `caller` back until the module's rule admits it, when `slack` yields.
-/// Returns the site to time the call by, or `None` for a call that does not yield, which takes
-/// no lock.
-pub(crate) fn admit(slack: Option<&StepSlack>, caller: &'static Location<'static>) -> Option<Site> {
-    if !slack.is_some_and(|slack| slack.yields.load(Ordering::Acquire)) {
-        return None;
-    }
+/// Returns the site metadata to time the call by, or `None` for a call that does not yield, which
+/// takes no lock.
+pub(crate) fn admit(
+    slack: Option<&StepSlack>,
+    caller: &'static Location<'static>,
+) -> Option<AdmittedSite> {
+    let slack = slack.filter(|slack| slack.yields.load(Ordering::Acquire))?;
 
     let site = (caller.file(), caller.line(), caller.column());
     let own = OWN.get();
@@ -356,10 +492,26 @@ pub(crate) fn admit(slack: Option<&StepSlack>, caller: &'static Location<'static
     };
 
     loop {
+        if !slack.yields.load(Ordering::Acquire) {
+            return None;
+        }
         let now = Instant::now();
         let state = guard.get_or_insert_with(State::default);
-        let Decision::Wait(until) = state.schedule.decide(now, cost, &arrival, own) else {
-            return Some(site);
+        let debt = state
+            .debts
+            .get(&slack.id)
+            .map(|&(_, debt, deadline)| (debt, deadline));
+        let Decision::Wait(until) = state.schedule.decide(now, cost, &arrival, own, debt) else {
+            let available_slack = state.schedule.min_slack(now, own);
+            if available_slack.is_none() {
+                state.debts.remove(&slack.id);
+            }
+            return Some(AdmittedSite {
+                site,
+                slack_id: slack.id,
+                duty_fraction: slack.duty_fraction,
+                available_slack,
+            });
         };
 
         state.waiting += 1;
@@ -375,7 +527,7 @@ pub(crate) fn admit(slack: Option<&StepSlack>, caller: &'static Location<'static
 }
 
 /// Starts timing a call admitted for `site`, as it enters the gate.
-pub(crate) fn entered(site: Site) -> Admitted {
+pub(crate) fn entered(site: AdmittedSite) -> Admitted {
     Admitted {
         site,
         entered: Instant::now(),
@@ -648,5 +800,62 @@ mod tests {
             .recv_timeout(MARGIN)
             .expect("second call enters once the stalled step completes and next step issues");
         caller.join().expect("caller joins");
+    }
+
+    #[test]
+    fn duty_budgeted_slack_paces_consecutive_over_budget_calls_and_clears_when_idle() {
+        let _serial = serial();
+        let launcher = Launcher::new();
+        // Duty fraction 0.25 => ratio (1 - 0.25) / 0.25 = 3.0: an overrun of ~80ms requires ~240ms
+        // of completed online step time before the next over-budget call enters.
+        let slack = StepSlack::with_duty_fraction(0.25);
+        let slack_bg = slack.clone();
+
+        // Put an active 200ms step in flight BEFORE spawning `caller` so `_first` parks behind it,
+        // then issue a short 40ms `step2` BEFORE dropping `step1` so `_first` enters with
+        // `available_slack <= 40ms` and its 120ms hold overruns by ~80ms (~240ms debt at f=0.25).
+        let step1 = issue(&launcher, Instant::now() + Duration::from_millis(200));
+        let (first_done_tx, first_done_rx) = mpsc::channel();
+        let (second_entered_tx, second_entered_rx) = mpsc::channel();
+        let caller = background::spawn(
+            thread::Builder::new(),
+            Admission::Slack(slack_bg),
+            move |background| {
+                let _first = call(background, Duration::from_millis(120));
+                let _ = first_done_tx.send(());
+                let second = call(background, Duration::ZERO);
+                let _ = second_entered_tx.send(second);
+            },
+        )
+        .expect("caller starts");
+
+        thread::sleep(Duration::from_millis(15));
+        let step2 = issue(&launcher, Instant::now() + Duration::from_millis(40));
+        drop(step1);
+        first_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first call finishes");
+
+        // Start a fresh 40ms step while `step2` ends: `second` (predicted ~120ms > 40ms) does not
+        // fit in `step3`'s slack and debt (~240ms) is still unpaid, so the second over-budget call
+        // must NOT enter immediately behind `step3` (even across the gap between `drop(step2)` and
+        // `issue(step3)`).
+        drop(step2);
+        let step3 = issue(&launcher, Instant::now() + Duration::from_millis(40));
+        assert!(
+            second_entered_rx
+                .recv_timeout(Duration::from_millis(120))
+                .is_err(),
+            "second over-budget call must wait while serving-time debt is unpaid"
+        );
+
+        // Once the launcher drops (epoch idle/ended), debt clears and the second call enters
+        // immediately without waiting out the remainder of the deadline.
+        drop(step3);
+        drop(launcher);
+        second_entered_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("second call enters immediately once launcher exits");
+        caller.join().expect("caller ends");
     }
 }

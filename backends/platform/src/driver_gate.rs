@@ -760,9 +760,20 @@ pub(crate) fn enter_graph_driver<T>(
 /// Attempts to enter stream capture (Tier 1 Side A, re-entrant on the same thread; mutually
 /// exclusive with planning and eager group holds). A capture ends in a graph that is instantiated
 /// before it replays, so only background work captures ([`Background`]).
+///
+/// When `background` yields to online steps ([`crate::Admission::Slack`]), an outermost capture
+/// awaits step slack strictly before acquiring `CAPTURE_PLAN_GATE` (holding no locks during the
+/// wait, preserving the five-rank acyclic lock order verified in `core/src/graph_lease/gate.rs`).
 #[track_caller]
-pub fn try_enter_capture(_background: &Background) -> Result<CaptureGuard, GateError> {
+pub fn try_enter_capture(background: &Background) -> Result<CaptureGuard, GateError> {
     let caller = Location::caller();
+    let mut probe = LOCK_STATE.get();
+    let outer = lock_flag(&mut probe, ThreadLockInput::EnterCapture)?;
+    let site = if outer {
+        await_step_slack_at(background, caller)
+    } else {
+        None
+    };
     let mut ts = LOCK_STATE.get();
     let outer = lock_flag(&mut ts, ThreadLockInput::EnterCapture)?;
     let token = outer.then(|| {
@@ -776,7 +787,8 @@ pub fn try_enter_capture(_background: &Background) -> Result<CaptureGuard, GateE
         )
     });
     LOCK_STATE.set(ts);
-    Ok(GateGuard::new(token, None))
+    let admitted = site.map(crate::step_slack::entered);
+    Ok(GateGuard::new(token, admitted))
 }
 
 /// Enters stream capture (re-entrant on the same thread; mutually exclusive with planning).
@@ -940,14 +952,14 @@ pub fn try_enter_capture_nccl(tag: &'static str) -> Result<DriverOpGuard, GateEr
 /// A caller that serializes its driver calls under a lock of its own waits here *before* it
 /// takes that lock, so a thread that waits for slack never keeps another thread's call out.
 #[track_caller]
-pub(crate) fn await_step_slack(reclaim: &Reclaim) -> Option<crate::step_slack::Site> {
+pub(crate) fn await_step_slack(reclaim: &Reclaim) -> Option<crate::step_slack::AdmittedSite> {
     await_step_slack_at(reclaim, Location::caller())
 }
 
 fn await_step_slack_at(
     reclaim: &Reclaim,
     caller: &'static Location<'static>,
-) -> Option<crate::step_slack::Site> {
+) -> Option<crate::step_slack::AdmittedSite> {
     // A call nested in another holds the gate already: only the outermost one is admitted.
     if LOCK_STATE.get().driver_op_depth() > 0 {
         return None;
@@ -960,7 +972,7 @@ fn await_step_slack_at(
 pub(crate) fn enter_driver_op_admitted(
     _reclaim: &Reclaim,
     tag: &'static str,
-    site: Option<crate::step_slack::Site>,
+    site: Option<crate::step_slack::AdmittedSite>,
 ) -> DriverOpGuard {
     try_enter_driver_op_at(tag, Location::caller(), site)
         .unwrap_or_else(|err| panic!("driver-op `{tag}` violated lock order: {err:?}"))
@@ -969,7 +981,7 @@ pub(crate) fn enter_driver_op_admitted(
 fn try_enter_driver_op_at(
     tag: &'static str,
     caller: &'static Location<'static>,
-    site: Option<crate::step_slack::Site>,
+    site: Option<crate::step_slack::AdmittedSite>,
 ) -> Result<DriverOpGuard, GateError> {
     let mut ts = LOCK_STATE.get();
     let outer = lock_flag(&mut ts, ThreadLockInput::EnterDriverOp)?;

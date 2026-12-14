@@ -1316,6 +1316,7 @@ mod tests {
             timeout: Duration::from_secs(90),
             replay_tokens: positive(2048),
             tolerance: 3.25,
+            gpu_budget_fraction: 0.25,
         };
         target.profiling.nvtx_ranges = true;
         target.profiling.kernel_records = Some(std::path::PathBuf::from("/tmp/records"));

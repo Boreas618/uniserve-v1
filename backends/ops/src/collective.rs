@@ -193,6 +193,26 @@ impl DeferredSymmetric {
             reservation,
         }
     }
+
+    /// Reconstructs a deferred symmetric reservation bound to `heap` (used when replaying a
+    /// cached immutable rank profile onto a new epoch's communicator).
+    pub fn for_heap(heap: SymmetricHeap, name: String, reservation: Reservation) -> Self {
+        Self {
+            heap,
+            name,
+            reservation,
+        }
+    }
+
+    /// Communicator team identifier of the heap this reservation targets.
+    pub fn team_id(&self) -> usize {
+        self.heap.team_id()
+    }
+
+    /// Canonical `(name, reservation)` descriptor independent of any specific epoch's heap handle.
+    pub fn spec(&self) -> (String, Reservation) {
+        (self.name.clone(), self.reservation)
+    }
 }
 
 /// Computes the exact deduplicated granularity-aligned symmetric buffer demand in bytes per

@@ -632,7 +632,7 @@ impl Default for WorkerConfig {
 
 /// Pre-switch colocated sanitizer configuration (`sanitizer_config`).
 ///
-/// Four domain-level controls that take effect at the engines' next step (`Tuning`). Internal
+/// Five domain-level controls that take effect at the engines' next step (`Tuning`). Internal
 /// sanitizer invariants (`D = 4` teacher-forced decode steps, `0x7FC0_0000` poison fill,
 /// `eps_min = 1e-4`, and the `0.25` catastrophic ceiling) remain engine-internal. No option bounds
 /// the sanitizer's device memory: it reserves exactly what each verification needs, and the
@@ -655,6 +655,11 @@ pub struct SanitizerConfig {
     /// default `2.0`).
     #[reload(step)]
     pub tolerance: f64,
+    /// Maximum fraction of GPU time in `(0.0, 1.0]` that colocated background verification and
+    /// graph instantiation may consume while overlapping live serving steps
+    /// (`sanitizer_config.gpu_budget_fraction`, default `0.10`).
+    #[reload(step)]
+    pub gpu_budget_fraction: f64,
 }
 
 /// Default wall-clock duration of one sanitizer verification pass (`sanitizer_config.timeout`).
@@ -666,6 +671,10 @@ pub const DEFAULT_SANITIZER_REPLAY_TOKENS: usize = 8192;
 /// Default matched-sample `B/2` self-calibrated JSD multiplier (`sanitizer_config.tolerance`).
 pub const DEFAULT_SANITIZER_TOLERANCE: f64 = 2.0;
 
+/// Default maximum fraction of live GPU time (`(0.0, 1.0]`) background verification / graph
+/// instantiation may consume while overlapping active serving (`sanitizer_config.gpu_budget_fraction`).
+pub const DEFAULT_SANITIZER_GPU_BUDGET_FRACTION: f64 = 0.10;
+
 impl Default for SanitizerConfig {
     fn default() -> Self {
         Self {
@@ -673,6 +682,7 @@ impl Default for SanitizerConfig {
             timeout: DEFAULT_SANITIZER_TIMEOUT,
             replay_tokens: positive(DEFAULT_SANITIZER_REPLAY_TOKENS),
             tolerance: DEFAULT_SANITIZER_TOLERANCE,
+            gpu_budget_fraction: DEFAULT_SANITIZER_GPU_BUDGET_FRACTION,
         }
     }
 }
@@ -689,6 +699,15 @@ impl SanitizerConfig {
                 self.tolerance
             ));
         }
+        if !self.gpu_budget_fraction.is_finite()
+            || self.gpu_budget_fraction <= 0.0
+            || self.gpu_budget_fraction > 1.0
+        {
+            return Err(format!(
+                "`sanitizer_config.gpu_budget_fraction` of {}: must be in (0.0, 1.0]",
+                self.gpu_budget_fraction
+            ));
+        }
         Ok(())
     }
 
@@ -699,6 +718,7 @@ impl SanitizerConfig {
             timeout_ms: u64::try_from(self.timeout.as_millis()).unwrap_or(u64::MAX),
             replay_tokens: u64::try_from(self.replay_tokens.get()).unwrap_or(u64::MAX),
             tolerance: self.tolerance,
+            gpu_budget_fraction: Some(self.gpu_budget_fraction),
         }
     }
 
@@ -711,6 +731,9 @@ impl SanitizerConfig {
                 .ok()
                 .and_then(NonZeroUsize::new)?,
             tolerance: wire.tolerance,
+            gpu_budget_fraction: wire
+                .gpu_budget_fraction
+                .unwrap_or(DEFAULT_SANITIZER_GPU_BUDGET_FRACTION),
         };
         config.validate().ok()?;
         Some(config)

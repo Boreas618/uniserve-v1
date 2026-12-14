@@ -41,15 +41,16 @@
 //!    ([`SanitizerSlotRegistry::withdraw_unclaimed`]).
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use platform::driver_gate::{GroupHold, GroupMember, GroupMode};
 use platform::{CudaEvent, DeviceId, EventFlags, Stream};
 use service::lock;
 
 use crate::error::{Error, Result};
-use crate::process::control::host::{LaunchPermit, RemapGate};
+use crate::process::control::host::{CancelSignal, LaunchPermit, RemapGate};
 
 /// The host-shared driver-gate hold of one multi-rank sanitizer step, taken under the borrower's
 /// remap gate first.
@@ -241,10 +242,38 @@ enum TokenHoldState {
     Assigned,
 }
 
+/// Per-device measured-GPU-time duty-cycle ledger bounding the fraction of live serving GPU time
+/// consumed by colocated sanitizer steps (`sanitizer_config.gpu_budget_fraction`).
+///
+/// When live serving is active (`platform::step_slack::any_in_flight()` or a serving step completed
+/// since the previous sanitizer step), a completed sanitizer step of GPU duration `T_san` accrues
+/// `T_san * (1 - f) / f` of serving-time debt on that device. Live serving steps pay down the debt
+/// on completion (`record_serving_step`), while the wall-clock `deadline = now + debt` bounds any
+/// single wait so the sanitizer never stalls if serving goes idle mid-wait. When serving is already
+/// idle (zero serving steps in flight or observed), no debt is accrued and the sanitizer runs at
+/// full speed.
+struct DeviceDuty {
+    debt: Duration,
+    deadline: Instant,
+    serving_observed: bool,
+}
+
+impl Default for DeviceDuty {
+    fn default() -> Self {
+        Self {
+            debt: Duration::ZERO,
+            deadline: Instant::now(),
+            serving_observed: false,
+        }
+    }
+}
+
 #[derive(Default)]
 struct RegistryState {
     entries: HashMap<(DeviceId, u64), SlotEntry>,
     token_holds: HashMap<u64, TokenHoldState>,
+    duty: HashMap<DeviceId, DeviceDuty>,
+    last_step_events: HashMap<DeviceId, (Arc<CudaEvent>, Arc<CudaEvent>)>,
 }
 
 impl RegistryState {
@@ -269,6 +298,9 @@ pub(crate) struct SanitizerSlotRegistry {
     /// token)`, and a route keys its prepare barriers by token.
     identity: u64,
     next_count: AtomicU64,
+    /// Number of active sanitizer replay sessions tracking live serving duty cycles. When zero,
+    /// [`Self::record_serving_step`] returns after a single relaxed atomic load without locking.
+    duty_sessions: AtomicUsize,
     state: Mutex<RegistryState>,
     changed: Condvar,
 }
@@ -285,6 +317,7 @@ impl Default for SanitizerSlotRegistry {
         Self {
             identity: random >> TOKEN_COUNT_BITS,
             next_count: AtomicU64::new(1),
+            duty_sessions: AtomicUsize::new(0),
             state: Mutex::new(RegistryState::default()),
             changed: Condvar::new(),
         }
@@ -304,14 +337,25 @@ fn unique_streams(streams: &[Stream]) -> Vec<&Stream> {
 }
 
 /// Runs `action.launch` under `hold` (joining the step's host-shared [`StepHold`] when provided, or
-/// taking a launch permit and entering a standalone hold), then unconditionally records `E_post` on
-/// `l_stream` strictly BEFORE returning `(result, post_event)` so callers can enqueue
-/// `H_r.wait_event(&E_post)` only after `cuEventRecord(E_post, L_r)` has completed.
+/// taking a launch permit and entering a standalone hold), records timing events `E_start` and
+/// `E_post` bracketing the launch on `l_stream`, and returns `(result, post_event, timing_pair)`
+/// strictly AFTER `cuEventRecord(E_post, L_r)` has completed so callers can enqueue
+/// `H_r.wait_event(&E_post)` safely.
+type StepTimingEvents = (Arc<CudaEvent>, Arc<CudaEvent>);
+
 fn run_launch_and_record_post(
     action: SanitizerSlotAction,
     hold: Option<Arc<StepHold>>,
-) -> (Result<()>, Option<Arc<CudaEvent>>) {
+) -> (Result<()>, Option<Arc<CudaEvent>>, Option<StepTimingEvents>) {
     let l_stream = action.stream;
+    let timing_flags = EventFlags {
+        timing: true,
+        ..EventFlags::default()
+    };
+    let start_event = l_stream.as_ref().and_then(|stream| {
+        let ev = Arc::new(CudaEvent::new(timing_flags));
+        ev.record(stream).ok().map(|()| ev)
+    });
     let launch_result = launch_under(
         hold.as_deref(),
         action.gate.as_ref(),
@@ -320,17 +364,20 @@ fn run_launch_and_record_post(
     );
     drop(hold);
     let Some(l_stream) = l_stream else {
-        return (launch_result, None);
+        return (launch_result, None, None);
     };
-    let post = Arc::new(CudaEvent::new(EventFlags::default()));
+    let post = Arc::new(CudaEvent::new(timing_flags));
     match post.record(&l_stream) {
-        Ok(()) => (launch_result, Some(post)),
+        Ok(()) => {
+            let timing = start_event.map(|start| (start, Arc::clone(&post)));
+            (launch_result, Some(post), timing)
+        }
         Err(error) => {
             let result = match launch_result {
                 Ok(()) => Err(Error::from(error)),
                 Err(existing) => Err(existing),
             };
-            (result, None)
+            (result, None, None)
         }
     }
 }
@@ -354,6 +401,7 @@ impl Drop for LaunchCompletionGuard<'_> {
                 Err(Error::Invariant(
                     "serving worker unwound before completing sanitizer slot launch".into(),
                 )),
+                None,
                 None,
             );
         }
@@ -703,6 +751,15 @@ impl SanitizerSlotRegistry {
                 notify = true;
             }
         }
+        // Clear pending duty-cycle debt across closing routes so a sanitizer never lingers behind
+        // a departing epoch during handover.
+        if !state.duty.is_empty() {
+            for duty in state.duty.values_mut() {
+                duty.debt = Duration::ZERO;
+                duty.serving_observed = false;
+            }
+            notify = true;
+        }
         if notify {
             self.changed.notify_all();
         }
@@ -852,8 +909,8 @@ impl SanitizerSlotRegistry {
                 token,
                 finished: false,
             };
-            let (launch_result, post) = run_launch_and_record_post(action, hold);
-            self.finish_launch(device, token, launch_result, post.clone());
+            let (launch_result, post, timing) = run_launch_and_record_post(action, hold);
+            self.finish_launch(device, token, launch_result, post.clone(), timing);
             guard.finished = true;
             post
         } else {
@@ -1027,8 +1084,12 @@ impl SanitizerSlotRegistry {
         token: u64,
         result: Result<()>,
         post_event: Option<Arc<CudaEvent>>,
+        timing_events: Option<StepTimingEvents>,
     ) {
         let mut state = lock(&self.state);
+        if let Some(timing) = timing_events {
+            state.last_step_events.insert(device, timing);
+        }
         if let Some(entry) = state.entries.get_mut(&(device, token)) {
             entry.pending_post_fencers = entry.pending_post_fencers.saturating_sub(1);
             entry.post_event = post_event;
@@ -1114,5 +1175,209 @@ impl SanitizerSlotRegistry {
             state.remove_entry(device, token);
             self.changed.notify_all();
         }
+    }
+
+    /// Activates duty-cycle tracking for an active sanitizer replay session.
+    pub(crate) fn enter_duty_tracking(&self) {
+        self.duty_sessions.fetch_add(1, Ordering::Release);
+    }
+
+    /// Deactivates duty-cycle tracking when a sanitizer replay session finishes.
+    pub(crate) fn leave_duty_tracking(&self) {
+        if self.duty_sessions.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let mut state = lock(&self.state);
+            state.duty.clear();
+            state.last_step_events.clear();
+            self.changed.notify_all();
+        }
+    }
+
+    /// Wakes any sanitizer threads waiting in [`Self::wait_duty_budget`] (for example on cancel).
+    pub(crate) fn notify_duty_waiters(&self) {
+        self.changed.notify_all();
+    }
+
+    /// Credits a completed live serving step of duration `elapsed` on `device` against any pending
+    /// sanitizer duty-cycle debt. Performs only a single relaxed atomic load when no sanitizer
+    /// replay session is active.
+    pub(crate) fn record_serving_step(&self, device: DeviceId, elapsed: Duration) {
+        if self.duty_sessions.load(Ordering::Relaxed) == 0 || elapsed.is_zero() {
+            return;
+        }
+        let mut state = lock(&self.state);
+        let duty = state.duty.entry(device).or_default();
+        duty.serving_observed = true;
+        if !duty.debt.is_zero() {
+            duty.debt = duty.debt.saturating_sub(elapsed);
+            if duty.debt.is_zero() {
+                self.changed.notify_all();
+            }
+        }
+    }
+
+    /// Settles the GPU execution time of the sanitizer step just completed on `device` (preferring
+    /// exact `CudaEvent::elapsed_ms` recorded on `l_stream` around the launch, falling back to
+    /// `fallback_elapsed` when event timing is unavailable) and accrues duty-cycle debt under
+    /// `budget_fraction` when live serving is active on `device`.
+    pub(crate) fn record_completed_step_duty(
+        &self,
+        device: DeviceId,
+        budget_fraction: f64,
+        fallback_elapsed: Duration,
+    ) {
+        let timing = {
+            let mut state = lock(&self.state);
+            state.last_step_events.remove(&device)
+        };
+        let gpu_elapsed = timing
+            .and_then(|(start, end)| start.elapsed_ms(&end).ok())
+            .filter(|ms| ms.is_finite() && *ms >= 0.0)
+            .map_or(fallback_elapsed, |ms| {
+                Duration::from_secs_f64(f64::from(ms) / 1000.0)
+            });
+        self.record_sanitizer_step(device, gpu_elapsed, budget_fraction);
+    }
+
+    /// Accrues `gpu_elapsed * (1 - budget_fraction) / budget_fraction` of serving-time debt on
+    /// `device` when live serving is actively running on it. When live serving is idle (no online
+    /// step in flight and no serving step observed since the previous sanitizer step), accrues
+    /// zero debt so offline/idle sanitization runs at full speed.
+    pub(crate) fn record_sanitizer_step(
+        &self,
+        device: DeviceId,
+        gpu_elapsed: Duration,
+        budget_fraction: f64,
+    ) {
+        if gpu_elapsed.is_zero() || !(budget_fraction > 0.0 && budget_fraction < 1.0) {
+            return;
+        }
+        let mut state = lock(&self.state);
+        let duty = state.duty.entry(device).or_default();
+        let serving_active = platform::step_slack::any_in_flight() || duty.serving_observed;
+        duty.serving_observed = false;
+        if !serving_active {
+            duty.debt = Duration::ZERO;
+            return;
+        }
+        let ratio = (1.0 - budget_fraction) / budget_fraction;
+        let added = Duration::from_secs_f64((gpu_elapsed.as_secs_f64() * ratio).max(0.0));
+        let now = Instant::now();
+        let remaining = if now < duty.deadline {
+            duty.debt.min(duty.deadline.saturating_duration_since(now))
+        } else {
+            Duration::ZERO
+        };
+        let total = remaining.saturating_add(added);
+        duty.debt = total;
+        duty.deadline = now + total;
+    }
+
+    /// Waits until pending sanitizer GPU duty-cycle debt on `devices` has been paid down by live
+    /// serving steps (or bounded wall-clock elapsed time) before admitting the next overlapping
+    /// `Job::SanitizerSlot`. Returns immediately on cancellation or when no debt is owed.
+    pub(crate) fn wait_duty_budget(
+        &self,
+        devices: &[DeviceId],
+        cancel: &CancelSignal,
+    ) -> Result<()> {
+        let mut state = lock(&self.state);
+        loop {
+            if cancel.is_cancelled() {
+                return Err(Error::Invalid("sanitizer replay cancelled".into()));
+            }
+            let now = Instant::now();
+            let mut max_wait = Duration::ZERO;
+            for &device in devices {
+                if let Some(duty) = state.duty.get_mut(&device) {
+                    if now >= duty.deadline {
+                        duty.debt = Duration::ZERO;
+                    } else if !duty.debt.is_zero() {
+                        let wall_left = duty.deadline.saturating_duration_since(now);
+                        let wait = duty.debt.min(wall_left);
+                        if wait > max_wait {
+                            max_wait = wait;
+                        }
+                    }
+                }
+            }
+            if max_wait.is_zero() {
+                return Ok(());
+            }
+            let (next, _) = self
+                .changed
+                .wait_timeout(state, max_wait)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state = next;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use platform::DeviceId;
+
+    use super::SanitizerSlotRegistry;
+    use crate::process::control::host::CancelSignal;
+
+    #[test]
+    fn duty_ledger_paces_under_active_serving_and_skips_when_idle() {
+        let registry = Arc::new(SanitizerSlotRegistry::default());
+        let cancel = Arc::new(CancelSignal::default());
+        let device = DeviceId(0);
+        registry.enter_duty_tracking();
+
+        // Idle server (no serving steps observed or in flight): zero debt, zero wait.
+        registry.record_sanitizer_step(device, Duration::from_millis(20), 0.10);
+        let began = Instant::now();
+        registry
+            .wait_duty_budget(&[device], &cancel)
+            .expect("idle duty wait must succeed");
+        assert!(began.elapsed() < Duration::from_millis(20));
+
+        // Active serving observed: 10ms sanitizer step at f=0.10 accrues 90ms serving debt.
+        registry.record_serving_step(device, Duration::from_millis(5));
+        registry.record_sanitizer_step(device, Duration::from_millis(10), 0.10);
+
+        // Serving steps pay down the 90ms debt on another thread before wall-clock deadline.
+        let payer = Arc::clone(&registry);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            payer.record_serving_step(device, Duration::from_millis(50));
+            payer.record_serving_step(device, Duration::from_millis(50));
+        });
+        let wait_began = Instant::now();
+        registry
+            .wait_duty_budget(&[device], &cancel)
+            .expect("duty wait must complete once serving pays debt");
+        let waited = wait_began.elapsed();
+        handle.join().unwrap();
+        assert!(
+            waited >= Duration::from_millis(10) && waited < Duration::from_millis(75),
+            "expected serving paydown wake around 15ms before 90ms deadline, waited {waited:?}"
+        );
+
+        // Cancellation wakes an active duty wait immediately.
+        registry.record_serving_step(device, Duration::from_millis(5));
+        registry.record_sanitizer_step(device, Duration::from_millis(50), 0.10);
+        let waiter_reg = Arc::clone(&registry);
+        let waiter_cancel = Arc::clone(&cancel);
+        let cancel_handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            waiter_cancel.trigger();
+            waiter_reg.notify_duty_waiters();
+        });
+        let cancel_began = Instant::now();
+        let err = registry.wait_duty_budget(&[device], &cancel);
+        cancel_handle.join().unwrap();
+        assert!(err.is_err(), "cancelled duty wait must return error");
+        assert!(
+            cancel_began.elapsed() < Duration::from_millis(150),
+            "cancel must wake duty wait promptly instead of waiting 450ms"
+        );
+
+        registry.leave_duty_tracking();
     }
 }

@@ -58,6 +58,9 @@ pub(super) struct Session<'a> {
     pub(super) batches: Vec<ReplayBatch>,
     /// Token budget of the batches one calibration replays (`sanitizer_config.replay_tokens`).
     pub(super) replay_tokens: usize,
+    /// Maximum GPU duty-cycle fraction while overlapping live serving
+    /// (`sanitizer_config.gpu_budget_fraction`).
+    pub(super) gpu_budget_fraction: f64,
     pub(super) plan: CalibratedPlan,
     pub(super) shape: ReplayShape,
     pub(super) page: u32,
@@ -218,6 +221,7 @@ impl<'a> Session<'a> {
             ranks,
             batches: spec.batches.clone(),
             replay_tokens: spec.replay_tokens,
+            gpu_budget_fraction: spec.launch.engine_config.sanitizer.gpu_budget_fraction,
             plan,
             shape,
             page,
@@ -547,6 +551,7 @@ impl<'a> Session<'a> {
             ReplayRun {
                 phase: "candidate_full",
                 verify_poison: true,
+                gpu_budget_fraction: self.gpu_budget_fraction,
             },
             peers,
         )
@@ -870,6 +875,7 @@ fn size_and_warm_golden(
         ReplayRun {
             phase: "golden_full",
             verify_poison: true,
+            gpu_budget_fraction: spec.launch.engine_config.sanitizer.gpu_budget_fraction,
         },
         peers,
     )?;
