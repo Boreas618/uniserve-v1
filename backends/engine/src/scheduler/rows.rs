@@ -156,24 +156,16 @@ impl Scheduler {
     /// the step now: below the reach of every later step's reservation, some of which may not
     /// be placed yet, and within what the step's own placement covered (`base + bound`).
     ///
-    /// Reads `RequestRecord::computed()` when `Serving::view()` returns `None` because an earlier
-    /// step just ended the request (`entry.ended.is_some()` via `FinishReason::Length`/`Stop` or
-    /// cancellation) while this launched row was still waiting in `groups[index].queued`:
-    /// `Contexts::commit` on that ending step already released blocks past
-    /// `computed + remaining_bounds` ahead of this batch, so falling back to stale `row.base`
-    /// would write into a released block (`commit.rs:1287` missing entry).
+    /// Reads `Serving::committed()` so both running requests and requests that just ended
+    /// (`entry.ended.is_some()`, e.g., `End::Stopped` on `max_tokens`/EOS or cancellation) while
+    /// this launched row was still waiting in `groups[index].queued` restate from the exact
+    /// position `Contexts` committed, published read-only, and kept/released blocks around.
+    /// Reading `Requests::rec_pos` instead would pull the row back into a published read-only
+    /// block whenever a multi-token speculative step hit a stop fact before its last token;
+    /// falling back to stale `row.base` would write into a trailing block `Contexts::commit`
+    /// released after draft rejection.
     fn continued_start(&self, row: &LaunchRow, step: Option<u64>) -> usize {
-        let computed = self
-            .serving
-            .view(row.request)
-            .map(|view| view.computed)
-            .or_else(|| {
-                self.serving
-                    .requests()
-                    .get(row.request)
-                    .map(hlse_core::requests::RequestRecord::computed)
-            });
-        let Some(computed) = computed else {
+        let Some(computed) = self.serving.committed(row.request) else {
             return row.base;
         };
         let before = self.exec.pending_bound_for(row.request, step);

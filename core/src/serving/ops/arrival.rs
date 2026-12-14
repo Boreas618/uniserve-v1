@@ -446,6 +446,7 @@ impl Serving {
             is_continuation: import.is_some(),
             import_submitted: false,
             import_top,
+            committed: 0,
         }));
         let _ = self.ids.insert(request, slot);
         self.emit(Output::Admit(Admit { request }));
@@ -609,6 +610,7 @@ impl Serving {
             is_continuation: false,
             import_submitted: false,
             import_top: 0,
+            committed: 0,
         }));
         let _ = self.ids.insert(request, slot);
         self.emit(Output::Admit(Admit { request }));

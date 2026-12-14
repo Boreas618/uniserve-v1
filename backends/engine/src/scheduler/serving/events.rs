@@ -1689,4 +1689,273 @@ mod tests {
         assert_eq!(batch.columns.rows.seq_lens, vec![16]);
         assert_eq!(batch.columns.draws[0].position, 16);
     }
+
+    /// Regression for `commit.rs:1287` writing a read-only published block on a queued speculative
+    /// verify step after `End::Stopped` (`max_tokens` / EOS hit before the last committed token):
+    /// when `step 1` commits `m = 8` (`block_size = 4`, filling & publishing block 1 `4..8`
+    /// read-only AND rejecting 1 draft to release block 3 `12..16`), while `max_tokens` stops at
+    /// `stop_idx = 1` (`Requests::rec_pos = 7`, inside read-only block 1), `Scheduler::restate`
+    /// must read `Serving::committed()` (`8`) — NOT `Requests::rec_pos` (`7`, read-only block 1)
+    /// and NOT stale `row.base` (`9`, released block 3 at pos 12) — placing `step 2` on `[8..12)`.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "unit test drives Serving::dispatch directly without a schedule package"
+    )]
+    fn restate_uses_context_committed_after_stop_truncation_avoids_published_readonly_block() {
+        use std::collections::BTreeMap;
+        use std::num::NonZeroU32;
+
+        use hlse_core::contexts::{ContextDecl, Kind, NewRequest};
+        use hlse_core::key::Key;
+        use hlse_core::machine::Machine;
+        use hlse_core::requests::Stop;
+        use hlse_core::scheduler::Budget;
+        use hlse_core::serving::{
+            Arrival, Input as ServingInput, LaunchRow, Output as ServingOutput, RowOutcome,
+            Serving, ServingConfig,
+        };
+
+        let (mut sched, _pool, _submitted, _out_rx) = make_scheduler();
+        let id = proto::request::RequestId(78);
+        let prompt: Vec<u32> = (1..=5).collect();
+        sched.requests.insert(
+            id,
+            super::Entry::new(
+                test_generation_request(id, prompt.clone(), 3),
+                1,
+                sched.clock.now(),
+                4,
+                false,
+            ),
+        );
+
+        let mut serving = Serving::try_new(ServingConfig {
+            groups: 1,
+            budget: Budget {
+                tokens: 64,
+                requests: 8,
+                queue_depth: 2,
+                call_window: 2,
+            },
+            stall: 1000,
+            block_size: 4,
+            max_len: 64,
+            max_bound: 16,
+            decls: vec![ContextDecl::new("kv", Kind::Append, 0, false)],
+            snapshots: Vec::new(),
+            computation: Key([2; 32]),
+        })
+        .expect("valid serving config");
+
+        let drain_serving = |s: &mut Serving| {
+            let mut out = Vec::new();
+            while let Some(item) = s.next() {
+                out.push(item);
+            }
+            out
+        };
+        let dispatch_one = |s: &mut Serving, tokens: u32| {
+            s.dispatch(|requests, groups| {
+                let Some((group, _)) = groups.split().into_iter().next() else {
+                    return Vec::new();
+                };
+                let work = requests
+                    .split()
+                    .into_iter()
+                    .map(|(pick, _)| (pick, NonZeroU32::new(tokens).expect("non-zero tokens")))
+                    .collect();
+                vec![(group, work)]
+            });
+        };
+
+        serving.take(ServingInput::Arrived(Arrival {
+            request: id,
+            seed: 0,
+            stop: Stop {
+                max_tokens: 3,
+                min_tokens: 0,
+                eos: vec![999],
+                ignore_eos: false,
+            },
+            context: NewRequest {
+                home: 0,
+                prompt,
+                inputs: Vec::new(),
+                salt: Vec::new(),
+                skip_reading_prefix_cache: false,
+                no_write: false,
+                chain: None,
+            },
+            continues: false,
+            import: None,
+        }));
+        for item in drain_serving(&mut serving) {
+            if let ServingOutput::Next(n) = item {
+                serving.take(n.answer(Some((0, 5))));
+            }
+        }
+        let _ = drain_serving(&mut serving);
+
+        // Prefill (0..5) -> emits gen #1 (`computed = 5`).
+        dispatch_one(&mut serving, 5);
+        let mut prefill_launch = None;
+        for item in drain_serving(&mut serving) {
+            match item {
+                ServingOutput::Grow(g) => {
+                    serving.take(g.placed());
+                    for post in drain_serving(&mut serving) {
+                        match post {
+                            ServingOutput::Launch(l) => prefill_launch = Some(l),
+                            ServingOutput::Next(n) => serving.take(n.answer(Some((1, 4)))),
+                            _ => {}
+                        }
+                    }
+                }
+                ServingOutput::Launch(l) => prefill_launch = Some(l),
+                ServingOutput::Next(n) => serving.take(n.answer(Some((1, 4)))),
+                _ => {}
+            }
+        }
+        let prefill_launch = prefill_launch.expect("prefill launch");
+        serving.take(prefill_launch.finished(vec![RowOutcome::Done {
+            tokens: vec![101],
+            named: BTreeMap::new(),
+        }]));
+        for item in drain_serving(&mut serving) {
+            if let ServingOutput::Next(n) = item {
+                serving.take(n.answer(Some((1, 4))));
+            }
+        }
+
+        // Speculative verify step 1 (`base = 5, bound = 4`, `5..9`).
+        dispatch_one(&mut serving, 4);
+        let mut step1_launch = None;
+        for item in drain_serving(&mut serving) {
+            match item {
+                ServingOutput::Grow(g) => {
+                    serving.take(g.placed());
+                    for post in drain_serving(&mut serving) {
+                        match post {
+                            ServingOutput::Launch(l) => step1_launch = Some(l),
+                            ServingOutput::Next(n) => serving.take(n.answer(Some((1, 4)))),
+                            _ => {}
+                        }
+                    }
+                }
+                ServingOutput::Launch(l) => step1_launch = Some(l),
+                ServingOutput::Next(n) => serving.take(n.answer(Some((1, 4)))),
+                _ => {}
+            }
+        }
+        let step1_launch = step1_launch.expect("verify step 1 launch");
+        for item in drain_serving(&mut serving) {
+            if let ServingOutput::Next(n) = item {
+                serving.take(n.answer(Some((1, 4))));
+            }
+        }
+
+        // Pipelined verify step 2 (`base = 9, bound = 4`, `9..13`, crossing block 3 at pos 12).
+        dispatch_one(&mut serving, 4);
+        let mut step2_launch = None;
+        for item in drain_serving(&mut serving) {
+            match item {
+                ServingOutput::Grow(g) => {
+                    serving.take(g.placed());
+                    for post in drain_serving(&mut serving) {
+                        if let ServingOutput::Launch(l) = post {
+                            step2_launch = Some(l);
+                        }
+                    }
+                }
+                ServingOutput::Launch(l) => step2_launch = Some(l),
+                _ => {}
+            }
+        }
+        let step2_launch = step2_launch.expect("verify step 2 launch");
+        let step2_num = step2_launch.step();
+        let step2_row: LaunchRow = step2_launch.rows()[0].clone();
+        assert_eq!(step2_row.base, 9);
+        assert_eq!(step2_row.bound, 4);
+
+        // Step 1 commits 3 tokens (`5..8`, `m = 8`):
+        // - publishes block 1 (`4..8`) read-only,
+        // - releases trailing block 3 (`12..16`),
+        // - hits `max_tokens = 3` on `stop_idx = 1` -> `Requests::rec_pos = 7` (inside read-only
+        //   block 1!).
+        serving.take(step1_launch.finished(vec![RowOutcome::Done {
+            tokens: vec![102, 103, 104],
+            named: BTreeMap::new(),
+        }]));
+        let step1_outs = drain_serving(&mut serving);
+        assert!(
+            step1_outs.iter().any(|o| matches!(
+                o,
+                ServingOutput::Publish(p) if p.blocks().iter().any(|&(c, k, _)| c == 0 && k == 1)
+            )),
+            "step 1 must publish filled block 1 read-only: {step1_outs:?}"
+        );
+        assert!(
+            step1_outs
+                .iter()
+                .any(|o| matches!(o, ServingOutput::Release(r) if r.cells().contains(&(0, 3)))),
+            "step 1 rejecting 1 draft must release trailing block 3: {step1_outs:?}"
+        );
+        assert_eq!(serving.requests().get(id).map(|r| r.computed()), Some(7));
+        assert_eq!(serving.committed(id), Some(8));
+
+        sched.serving = serving;
+        let mut batch = ScheduleOutput {
+            id: BatchId(100),
+            group: GroupId(0),
+            function: Cow::Borrowed("verify"),
+            kernels: 1,
+            schedule: 1,
+            revision: 1,
+            copy_budget: 0,
+            shape: Shape {
+                function: Cow::Borrowed("verify"),
+                mode: StepMode::DECODE_GREEDY,
+                rows: 1,
+                tokens: 4,
+                extent: BatchExtent::None,
+            },
+            requests: vec![id],
+            columns: Columns {
+                rows: crate::batch::Rows {
+                    calls: vec![crate::batch::Row {
+                        slot: 0,
+                        function: Cow::Borrowed("verify"),
+                        cache_group: 0,
+                        rows: 0..1,
+                    }],
+                    query_offsets: vec![0, 4],
+                    cache_positions: vec![9, 10, 11, 12],
+                    positions: vec![9, 10, 11, 12],
+                    seq_lens: vec![13],
+                    ..crate::batch::Rows::default()
+                },
+                input_ids: vec![0, 1, 2, 3],
+                draws: vec![crate::batch::philox::DrawAddress {
+                    key: 1,
+                    position: 13,
+                }],
+                ..Columns::default()
+            },
+            media: Vec::new(),
+            new_slots: Vec::new(),
+        };
+
+        sched.restate(&mut batch, step2_num, &[step2_row]);
+
+        assert_eq!(
+            batch.columns.rows.cache_positions,
+            vec![8, 9, 10, 11],
+            "restate must place queued post-stop verify step on writable block 2 [8..12), \
+             neither read-only block 1 (pos 7) nor released block 3 (pos 12)"
+        );
+        assert_eq!(batch.columns.rows.positions, vec![8, 9, 10, 11]);
+        assert_eq!(batch.columns.rows.seq_lens, vec![12]);
+        assert_eq!(batch.columns.draws[0].position, 12);
+    }
 }
