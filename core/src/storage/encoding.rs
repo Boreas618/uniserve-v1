@@ -618,6 +618,7 @@ pub open spec fn spec_encode_completion(id: RequestId, comp: Completion) -> Seq<
                 + spec_encode_stamps(after@)
         }
         Completion::Freed { pages } => seq![25u8] + spec_encode_pages(pages@),
+        Completion::Undone { pages } => seq![35u8] + spec_encode_pages(pages@),
         Completion::Shortage { owner, rollback_pages } => {
             seq![26u8] + spec_encode_opt_owner(owner) + spec_encode_pages(rollback_pages@)
         }
@@ -736,6 +737,7 @@ pub open spec fn spec_completion_wire_valid(comp: Completion) -> bool {
         Completion::Imported { pages }
         | Completion::Replicated { pages }
         | Completion::Freed { pages }
+        | Completion::Undone { pages }
         | Completion::Fixed { pages, .. } => pages@.len() <= u32::MAX,
         Completion::Followed { blocks, pages, .. } => {
             blocks@.len() <= u32::MAX && pages@.len() <= u32::MAX

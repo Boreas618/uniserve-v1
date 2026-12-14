@@ -751,6 +751,11 @@ impl Completion {
             }
             Self::Followed {.. } => self.encode_followed(id, record),
             Self::Repoint {.. } => self.encode_repoint(id, record),
+            Self::Undone { pages } => {
+                push_u64_le(record, id.0);
+                record.push(35);
+                push_pages(record, pages.as_slice());
+            }
         }
     }
 
@@ -1519,11 +1524,19 @@ impl Completion {
             Self::decode_followed(Ghost(id), &mut reader)?
         } else if tag == 34 {
             Self::decode_repoint(Ghost(id), &mut reader)?
+        } else if tag == 35 {
+            let ghost rem = reader.rem();
+            let pages = reader.pages()?;
+            proof {
+                assert(spec_u64_to_le_bytes(id.0) + seq![tag] + rem
+                    =~= spec_encode_completion(id, Self::Undone { pages }) + reader.rem());
+            }
+            Self::Undone { pages }
         } else {
             return Err(wire_err_u8(
                 "completion variant ",
                 tag,
-                " is of no version this build speaks (26)",
+                " is of no version this build speaks (27)",
             ));
         };
         reader.end()?;

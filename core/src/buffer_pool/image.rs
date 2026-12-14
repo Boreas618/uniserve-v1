@@ -93,7 +93,10 @@ use super::{blocks_disjoint, free_blocks_wf};
 /// Format 29 ([`TRANSFERS`]) states the lends transferred to their importing sessions
 /// (`Snapshot::transfers`), which no older format can state: a pool with a transfer standing
 /// writes no image of an older format until the transfer ends.
-pub const FORMATS: crate::storage::Versions = crate::storage::Versions::new(21, 29);
+///
+/// Format 30 ([`UNDONE_SNAPSHOT`]) states the open sessions supporting `Completion::Undone`
+/// (`Snapshot::undone_sessions`). An older format leaves it out (`Snapshot::express`).
+pub const FORMATS: crate::storage::Versions = crate::storage::Versions::new(21, 30);
 
 /// The first image format that names every block by the pool's own number and states the pool's
 /// free block list ([`Snapshot::block_numbers`], [`Snapshot::free_blocks`]).
@@ -187,10 +190,14 @@ pub struct Snapshot {
     pub(crate) repoint_sessions: Option<Vec<ClientId>>,
     /// The lends transferred to their importing sessions, by the lender's name. `None` in an
     /// image of a format before [`TRANSFERS`], which has no such field: the field is then left out
-    /// of the encoding, and a pool restored from it has no transfer ([`Snapshot::express`]). It is
-    /// the last field, so an image an earlier build wrote reads with it absent.
+    /// of the encoding, and a pool restored from it has no transfer ([`Snapshot::express`]).
     #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default, skip_serializing_if = "Option::is_none"))]
     pub(crate) transfers: Option<Vec<((ClientId, OwnerId), Transfer)>>,
+    /// The sessions whose negotiated protocol supports `Completion::Undone`; `None` in an image
+    /// of a format before [`UNDONE_SNAPSHOT`]. It is the last field, so an image an earlier build
+    /// wrote reads with it absent.
+    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default, skip_serializing_if = "Option::is_none"))]
+    pub(crate) undone_sessions: Option<Vec<ClientId>>,
 }
 
 // -------------------------------------------------------------------------
@@ -279,6 +286,7 @@ pub(crate) ghost struct PoolState {
     pub(crate) held_ends: Seq<HeldEnd>,
     pub(crate) admission_closed: Seq<ClientId>,
     pub(crate) repoint_sessions: Seq<ClientId>,
+    pub(crate) undone_sessions: Seq<ClientId>,
 }
 
 /// The move ends an image's optional list states: none when the image's format has no such list.
@@ -501,6 +509,7 @@ impl Snapshot {
             held_ends: held_ends_state(self.held_ends),
             admission_closed: closed_sessions(self.admission_closed),
             repoint_sessions: closed_sessions(self.repoint_sessions),
+            undone_sessions: closed_sessions(self.undone_sessions),
         }
     }
 }
@@ -552,6 +561,7 @@ impl BufferPool {
             held_ends: self.paging.held_ends@,
             admission_closed: self.topology.admission_closed@,
             repoint_sessions: self.topology.repoint_sessions@,
+            undone_sessions: self.topology.undone_sessions@,
         }
     }
 
@@ -608,6 +618,7 @@ impl BufferPool {
         &&& self.paging.held_ends == other.paging.held_ends
         &&& self.topology.admission_closed@ == other.topology.admission_closed@
         &&& self.topology.repoint_sessions@ == other.topology.repoint_sessions@
+        &&& self.topology.undone_sessions@ == other.topology.undone_sessions@
     }
 }
 
@@ -2728,6 +2739,7 @@ impl BufferPool {
             free_blocks: raw_free_blocks,
             admission_closed: raw_admission_closed,
             repoint_sessions: raw_repoint_sessions,
+            undone_sessions: raw_undone_sessions,
         } = snapshot;
 
         if raw_regions.len() > 255 {
@@ -2860,6 +2872,10 @@ impl BufferPool {
             None => Vec::new(),
         };
         let repoint_sessions: Vec<ClientId> = match raw_repoint_sessions {
+            Some(sessions) => sessions,
+            None => Vec::new(),
+        };
+        let undone_sessions: Vec<ClientId> = match raw_undone_sessions {
             Some(sessions) => sessions,
             None => Vec::new(),
         };
@@ -3037,6 +3053,7 @@ impl BufferPool {
                 issued,
                 admission_closed,
                 repoint_sessions,
+                undone_sessions,
             },
             workload: super::workload::Workload {
                 owners,
@@ -3752,6 +3769,7 @@ impl BufferPool {
             .collect();
         let admission_closed = Some(self.topology.admission_closed.clone());
         let repoint_sessions = Some(self.topology.repoint_sessions.clone());
+        let undone_sessions = Some(self.topology.undone_sessions.clone());
 
         let mut unpublished: Vec<(UnpublishedKey, UnpublishedItem)> =
             Vec::with_capacity(self.paging.unpublished.len());
@@ -3877,6 +3895,7 @@ impl BufferPool {
             admission_closed,
             repoint_sessions,
             transfers: Some(transfers),
+            undone_sessions,
         })
     }
 
@@ -3925,6 +3944,10 @@ const REPOINT_SNAPSHOT: u32 = 28;
 /// The first image format that states the lends transferred to their importing sessions
 /// (`Snapshot::transfers`).
 pub(crate) const TRANSFERS: u32 = 29;
+
+/// The first image format that states the sessions supporting `Completion::Undone`
+/// (`Snapshot::undone_sessions`).
+const UNDONE_SNAPSHOT: u32 = 30;
 
 impl Snapshot {
     /// Makes this snapshot, which states the pool in the newest of [`FORMATS`], the snapshot of
@@ -4067,6 +4090,9 @@ impl Snapshot {
                 ledger.repoints = None;
             }
             self.repoint_sessions = None;
+        }
+        if format < UNDONE_SNAPSHOT {
+            self.undone_sessions = None;
         }
         Ok(())
     }

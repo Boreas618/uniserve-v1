@@ -260,7 +260,8 @@ pub enum Output {
     Migrate(Migrate),
     /// A move to carry out, which the backend holds until its end ([`Completion::Move`]).
     Move(Move),
-    /// Places the allocator of queue pair `queue` learns are free ([`Completion::Freed`]).
+    /// Places the allocator of queue pair `queue` learns are free ([`Completion::Freed`]) because
+    /// previously held blocks or pages were released.
     Freed { queue: QueueId, pages: Vec<Page> },
     /// Places of the allocator of queue pair `queue` whose blocks another queue pair's tables
     /// name, which no move may leave (`fixed`), or which may move again (`!fixed`)

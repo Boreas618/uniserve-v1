@@ -5849,8 +5849,14 @@ fn dual_arena_retry_unpublished_defers_while_rw_compaction_in_flight() {
     }
 
     // First verify that if the compaction fails (`ok = false`), the deferred unpublished entry
-    // remains queued and can be compacted again cleanly without losing block B.
+    // remains queued, its unused destination page returns via `Completion::Undone` (never
+    // `Output::Freed`), and it can be compacted again cleanly without losing block B.
     crate::machine::Machine::take(&mut pool, compact_mv.finished(false, vec![]));
+    assert_eq!(
+        pool.next_completion(),
+        Some((q1, RequestId(0), Completion::Undone { pages: vec![p2] })),
+        "failed compaction move must return its unused destination via Completion::Undone"
+    );
     while pool.next_asked().is_some() {}
 
     // Start a second compaction `p1 -> p2` and finish it with `ok = true` -> repointed clears
@@ -6924,8 +6930,8 @@ fn dual_arena_per_page_publish_pin_keeps_sibling_class_movable_and_restores_v17_
     const STATE: u8 = 2;
     assert_eq!(
         crate::buffer_pool::FORMATS,
-        crate::storage::Versions::new(21, 29),
-        "snapshot formats must be v21 through v29 (zero-copy repoint + transferred lends)"
+        crate::storage::Versions::new(21, 30),
+        "snapshot formats must be v21 through v30 (zero-copy repoint + transferred lends + undone sessions)"
     );
 
     let mut layout = paged_layout(vec![stated(
@@ -8347,21 +8353,29 @@ fn dual_arena_unstarted_publish_deallocate_does_not_spin_after_rollback_lease() 
     let alloc = next_allocate(&mut pool).expect("STATE pos 1 publish asks kv_ro");
 
     // Answering with a free offset cannot start the move while `set` is fixed by Epoch 2: the
-    // unused destination offset must be returned via `Output::Freed` and MUST NOT immediately
-    // emit another `Output::Allocate` (which would ping-pong pos 0 <-> pos 1 forever!).
+    // unused destination offset must be returned via `Completion::Undone` (never `Output::Freed`)
+    // and MUST NOT immediately emit another `Output::Allocate` (which would ping-pong pos 0 <->
+    // pos 1 forever!).
     {
         crate::machine::Machine::take(&mut pool, alloc.answer(vec![Some(PAGE)]));
-        let mut returned = false;
+        let mut returned_undone = false;
+        while let Some((queue, id, comp)) = pool.next_completion() {
+            if queue == q1
+                && id == RequestId(0)
+                && let Completion::Undone { pages } = comp
+                && pages
+                    .iter()
+                    .any(|p| p.arena == u32::from(ro_num) && p.offset == PAGE)
+            {
+                returned_undone = true;
+            }
+        }
+        let mut unexpected_freed = 0usize;
         let mut follow_up_allocs = 0usize;
         while let Some(out) = pool.next_asked() {
             match out {
-                Output::Freed { queue, pages } if queue == q1 => {
-                    if pages
-                        .iter()
-                        .any(|p| p.arena == u32::from(ro_num) && p.offset == PAGE)
-                    {
-                        returned = true;
-                    }
+                Output::Freed { queue, .. } if queue == q1 => {
+                    unexpected_freed += 1;
                 }
                 Output::Allocate(_) => {
                     follow_up_allocs += 1;
@@ -8370,8 +8384,12 @@ fn dual_arena_unstarted_publish_deallocate_does_not_spin_after_rollback_lease() 
             }
         }
         assert!(
-            returned,
-            "the unused destination offset of an unstarted publish must be returned to the allocator"
+            returned_undone,
+            "the unused destination offset of an unstarted publish must be returned via Completion::Undone"
+        );
+        assert_eq!(
+            unexpected_freed, 0,
+            "returning an unused publish offset must not emit Output::Freed on v27 sessions"
         );
         assert_eq!(
             follow_up_allocs, 0,
@@ -10080,4 +10098,216 @@ fn load_returns_loaded_without_copy_when_rehomed_block_is_resident_in_ro() {
         "rehomed kv_ro hit must not allocate kv_rw pages or launch a host copy"
     );
     pool.check().unwrap();
+}
+
+/// Regression for `#1127`: when a multi-class `Request::Grow` partially allocates a smaller page
+/// class (`Some(small)`) while a larger page class has zero free slots (`None`), `BufferPool`
+/// returns the unused tentative `small` pages via `Output::Undone` (never `Output::Freed`) on
+/// both the pre-`Migrate` and post-`Migrate` `Allocate` answers for v27 sessions, preserves
+/// `undone_sessions` across format 30 snapshots (dropping cleanly on `express(29)`), and falls
+/// back to `Output::Freed` for legacy v26 sessions.
+#[test]
+fn partial_allocate_shortage_emits_undone_not_freed_and_legacy_v26_falls_back() {
+    const PAGE_LARGE: u64 = PAGE;
+    const PAGE_SMALL: u64 = PAGE / 2;
+
+    let make_layout = |newest: u32| {
+        let mut layout = paged_layout(vec![stated(
+            0,
+            "process a",
+            1,
+            vec![vec![0], vec![3], vec![0]],
+        )]);
+        layout.oldest = crate::storage::VERSIONS.oldest();
+        layout.newest = Some(newest);
+        layout.classes[0].pages = vec![(PAGE_LARGE, PAGE_LARGE)];
+        layout.classes.push(Class {
+            units: 1,
+            host: None,
+            tensors: [2; 32],
+            encoding: [0; 32],
+            context: Some(Context::Appended { positions: 1 }),
+            pages: vec![(PAGE_SMALL, PAGE_SMALL)],
+        });
+        layout
+    };
+
+    // 1. v27 session (`UNDONE`): both partial `Allocate` answers must emit `Output::Undone` and
+    // ZERO `Output::Freed`, and snapshot format 30 preserves `undone_sessions`.
+    let mut pool = BufferPool::new((1000, 1000));
+    let q = (SERVING, 0);
+    let opened = pool
+        .admit(SERVING, &make_layout(crate::storage::UNDONE))
+        .expect("v27 session admits");
+    let rw_num = opened[0].0;
+    let snap30 = pool.snapshot().expect("format 30 snapshot");
+    let mut snap29 = snap30.clone();
+    snap29
+        .express(29)
+        .expect("express format 29 drops undone_sessions");
+    assert!(snap29.undone_sessions.is_none());
+    let (mut pool, _) = BufferPool::resume(snap30).expect("resume format 30 snapshot");
+
+    pool.take(
+        q,
+        RequestId(1),
+        Request::SetTarget {
+            arena: u32::from(rw_num),
+            bytes: PAGE_LARGE * 4,
+        },
+    );
+    let _ = pool.next_completion();
+    pool.take(
+        q,
+        RequestId(2),
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    assert!(matches!(
+        pool.next_completion(),
+        Some((_, _, Completion::Attached { .. }))
+    ));
+    pool.take(
+        q,
+        RequestId(3),
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, 1), (2, 1)])],
+        },
+    );
+
+    // Allocate #1: large class fails (`None`), small class tentatively allocates (`Some(0)`).
+    let alloc1 = next_allocate(&mut pool).expect("first Allocate upcall");
+    assert_eq!(alloc1.demands().len(), 2);
+    crate::machine::Machine::take(&mut pool, alloc1.answer(vec![None, Some(0)]));
+    let mut undone1 = Vec::new();
+    while let Some((cq, id, comp)) = pool.next_completion() {
+        if cq == q
+            && id == RequestId(0)
+            && let Completion::Undone { pages } = comp
+        {
+            undone1.extend(pages);
+        }
+    }
+    let mut freed1 = Vec::new();
+    let mut migrate = None;
+    while let Some(out) = pool.next_asked() {
+        match out {
+            Output::Freed { queue, pages } if queue == q => freed1.extend(pages),
+            Output::Migrate(m) => migrate = Some(m),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        undone1.len(),
+        1,
+        "first partial Allocate must return unused small page via Completion::Undone"
+    );
+    assert_eq!(undone1[0].bytes, PAGE_SMALL);
+    assert!(
+        freed1.is_empty(),
+        "first partial Allocate must NOT emit Output::Freed"
+    );
+
+    // Migrate replies with zero moves -> Allocate #2 -> same partial failure -> Undone strictly
+    // BEFORE Shortage (so the scheduler allocator reclaims tentative pages before relieve/import_shortage!).
+    let mig = migrate.expect("Migrate upcall after first partial Allocate");
+    crate::machine::Machine::take(&mut pool, mig.answer(Vec::new()));
+    let alloc2 = next_allocate(&mut pool).expect("second Allocate upcall after Migrate");
+    crate::machine::Machine::take(&mut pool, alloc2.answer(vec![None, Some(0)]));
+
+    let first_comp = pool
+        .next_completion()
+        .expect("Undone must precede Shortage");
+    assert!(
+        matches!(
+            &first_comp,
+            (cq, RequestId(0), Completion::Undone { pages })
+                if *cq == q && pages.len() == 1 && pages[0].bytes == PAGE_SMALL
+        ),
+        "Completion::Undone must be emitted strictly before Completion::Shortage: {first_comp:?}"
+    );
+    let second_comp = pool.next_completion().expect("Shortage completion");
+    assert!(
+        matches!(
+            second_comp,
+            (cq, RequestId(3), Completion::Shortage { owner: Some(OwnerId(1)), .. }) if cq == q
+        ),
+        "Grow must complete with Shortage after Undone: {second_comp:?}"
+    );
+    let mut freed2 = Vec::new();
+    while let Some(out) = pool.next_asked() {
+        if let Output::Freed { queue, pages } = out
+            && queue == q
+        {
+            freed2.extend(pages);
+        }
+    }
+    assert!(
+        freed2.is_empty(),
+        "second partial Allocate must NOT emit Output::Freed"
+    );
+    pool.check().unwrap();
+
+    // 2. Legacy v26 session falls back cleanly to `Output::Freed` (never emits tag 35 `Undone`).
+    let mut legacy = BufferPool::new((1000, 1000));
+    let opened_legacy = legacy
+        .admit(SERVING, &make_layout(crate::storage::SEAL))
+        .expect("v26 session admits");
+    let legacy_rw = opened_legacy[0].0;
+    legacy.take(
+        q,
+        RequestId(1),
+        Request::SetTarget {
+            arena: u32::from(legacy_rw),
+            bytes: PAGE_LARGE * 4,
+        },
+    );
+    let _ = legacy.next_completion();
+    legacy.take(
+        q,
+        RequestId(2),
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    let _ = legacy.next_completion();
+    legacy.take(
+        q,
+        RequestId(3),
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, 1), (2, 1)])],
+        },
+    );
+    let legacy_alloc = next_allocate(&mut legacy).expect("legacy Allocate upcall");
+    crate::machine::Machine::take(&mut legacy, legacy_alloc.answer(vec![None, Some(0)]));
+    let mut legacy_undone = 0usize;
+    while let Some((_, _, comp)) = legacy.next_completion() {
+        if matches!(comp, Completion::Undone { .. }) {
+            legacy_undone += 1;
+        }
+    }
+    let mut legacy_freed = 0usize;
+    while let Some(out) = legacy.next_asked() {
+        if let Output::Freed { queue, pages } = out
+            && queue == q
+        {
+            legacy_freed += pages.len();
+        }
+    }
+    assert_eq!(
+        legacy_undone, 0,
+        "v26 session must never receive Completion::Undone"
+    );
+    assert_eq!(
+        legacy_freed, 1,
+        "v26 session must fall back to Output::Freed"
+    );
+    legacy.check().unwrap();
 }

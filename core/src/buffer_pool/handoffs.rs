@@ -1320,10 +1320,11 @@ impl BufferPool {
         requires
             old(self).inv(),
         ensures
-            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).topology == old(self).topology,
             final(self).handoffs.imports == old(self).handoffs.imports,
             final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
             final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).handoffs.lends == old(self).handoffs.lends,
             final(self).paging.placing == old(self).paging.placing,
             final(self).inv(),
             final(self)._ghost_held@ == old(self)._ghost_held@,
@@ -1331,11 +1332,10 @@ impl BufferPool {
             final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
-            final(self).topology.regions@ == old(self).topology.regions@,
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
             final(self).workload.copies == old(self).workload.copies,
-            final(self).store.blocks@ == old(self).store.blocks@,
+            final(self).store == old(self).store,
             final(self).outbox.completions == old(self).outbox.completions,
             final(self).outbox.asked == old(self).outbox.asked,
     {

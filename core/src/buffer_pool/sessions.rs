@@ -3494,6 +3494,9 @@ impl BufferPool {
         if open.oldest <= peer_newest && peer_newest >= crate::storage::REPOINT {
             self.topology.enable_repoint(client);
         }
+        if open.oldest <= peer_newest && peer_newest >= crate::storage::UNDONE {
+            self.topology.enable_undone(client);
+        }
         self.open_ledgers(client, open, numbers.as_slice());
 
         let ghost pre_mapped_regions = self.topology.regions@;
@@ -6671,6 +6674,7 @@ impl BufferPool {
         self.mapped_remove_client(client);
         self.topology.open_admission(client);
         self.topology.disable_repoint(client);
+        self.topology.disable_undone(client);
         self.notify_cap_lifted(&caps_before);
         if sync_evict {
             self.evict_dual_mutable_for_client(client);

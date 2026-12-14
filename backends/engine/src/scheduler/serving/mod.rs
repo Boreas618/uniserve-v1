@@ -2587,6 +2587,10 @@ impl Scheduler {
                 self.handle_freed(&pages);
                 return;
             }
+            Completion::Undone { pages } => {
+                self.handle_undone(&pages);
+                return;
+            }
             Completion::Move { id, page, to, .. } => self.allocator.moving(&page, &to).map(|()| {
                 self.note_compact_move(id, &page, &to);
                 Vec::new()
@@ -2652,29 +2656,37 @@ impl Scheduler {
         self.wake_short_imports();
     }
 
+    /// Returns unused tentative pages (`Completion::Undone`) from a failed or unstarted
+    /// allocation answer (or failed move destination) back to the slab allocator without
+    /// treating them as newly freed held capacity.
+    ///
+    /// Unlike [`Self::handle_freed`], returning tentative pages restores pre-upcall free offsets
+    /// with zero net increase in available room: it MUST NOT wake shortage-parked requests
+    /// (`Input::WakeShortage`), wake pinned dual-arena donors (`expand_donor_freed`), credit
+    /// eviction reserve (`blocks.reserve.arrived`), or signal shrinking-drain progress
+    /// (`ControlInput::DrainFreedPages`), preventing self-exciting `Grow -> Shortage -> Undone ->
+    /// WakeShortage` livelocks.
+    pub(super) fn handle_undone(&mut self, pages: &[runtime::Page]) {
+        let answers = self.allocator.freed(pages);
+        self.note_compact_freed(pages);
+        self.approach_bounds(Some(pages));
+        self.give_back();
+        self.respond_to_drain();
+        match answers {
+            Ok(answers) => {
+                for answer in answers {
+                    self.pair.submit(answer);
+                }
+            }
+            Err(fault) => self.fail(Error::Schedule(fault)),
+        }
+    }
+
     /// Processes a (possibly coalesced) batch of unsolicited `Completion::Freed` pages directly
     /// into the native slab allocator (or custom WASM fallback), followed by a single `give_back`
     /// and `approach_bounds` pass.
     pub(super) fn handle_freed(&mut self, pages: &[runtime::Page]) {
         let answers = self.allocator.freed(pages);
-        // Notify verified `DualExpandPolicy` when live mutable pages are freed in `rw` so a
-        // pinned `rw` donor wakes deterministically. (`ro` frees only occur from evicting
-        // already-unheld cached blocks and cannot unpin a running holder; `ro` wakes in
-        // `release_cells`/`forget` when a running request actually unholds shared blocks.)
-        let mut freed_arenas = Vec::new();
-        for page in pages {
-            if self
-                .dual_pair(page.arena)
-                .is_some_and(|(rw, _)| page.arena == rw)
-                && !freed_arenas.contains(&page.arena)
-            {
-                freed_arenas.push(page.arena);
-                self.expand_donor_freed(page.arena);
-                if self.allocator.has_queued_relocations(page.arena) {
-                    self.mark_relocation_carriers(page.arena);
-                }
-            }
-        }
         // The freed places count in the allocator's room from now on, so the page reserve's
         // evictions on their way back count them no more.
         let dual_pairs: Vec<(u32, u32)> = self
@@ -2690,27 +2702,32 @@ impl Scheduler {
                 })
             });
         // Notify verified `DualExpandPolicy` when live mutable pages are freed in `rw` so a
-        // pinned `rw` donor wakes deterministically, and when a freed page in `ro` lies past the
-        // held bound of a previous `BoundMode::Compact` refusal (for instance a retiring tail page
-        // whose `Hold::Retiring` deferred release completed after `answer_held`). Below-bound `ro`
-        // LRU frees do not clear `ro_donor_pinned`, preventing spin while a tail holder stands.
+        // pinned `rw` donor wakes deterministically (and mark relocation carriers if queued),
+        // and when a freed page in `ro` lies past the held bound of a previous
+        // `BoundMode::Compact` refusal (for instance a retiring tail page whose `Hold::Retiring`
+        // deferred release completed after `answer_held`). Below-bound `ro` LRU frees do not
+        // clear `ro_donor_pinned`, preventing spin while a tail holder stands.
         let mut freed_arenas = Vec::new();
         for page in pages {
-            let should_wake = match self.dual_pair(page.arena) {
-                Some((rw, _)) if page.arena == rw => true,
-                Some((_, ro)) if page.arena == ro => {
+            let (should_wake, is_rw) = match self.dual_pair(page.arena) {
+                Some((rw, _)) if page.arena == rw => (true, true),
+                Some((_, ro)) if page.arena == ro => (
                     self.arenas
                         .compact_held
                         .get(&ro)
                         .is_some_and(|&(bound_bytes, _)| {
                             page.offset.saturating_add(page.bytes) > bound_bytes
-                        })
-                }
-                _ => false,
+                        }),
+                    false,
+                ),
+                _ => (false, false),
             };
             if should_wake && !freed_arenas.contains(&page.arena) {
                 freed_arenas.push(page.arena);
                 self.expand_donor_freed(page.arena);
+                if is_rw && self.allocator.has_queued_relocations(page.arena) {
+                    self.mark_relocation_carriers(page.arena);
+                }
             }
         }
         // A shrinking drain gives back, and each bound shrinks its region toward it, what the
