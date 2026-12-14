@@ -170,6 +170,10 @@ struct RegionTailState {
     wire_seq: u64,
     /// Highest `wire_seq` at which `Event::LiftReclaim` arrived for each GPU.
     lifted_seq: HashMap<[u8; 16], u64>,
+    /// Whether this epoch has entered orderly shutdown (`SIGTERM` / `StopEpoch` / `Shutdown`):
+    /// wakes and cancels every parked handover waiter immediately so shutdown never blocks or
+    /// executes stale RPCs against closing peers.
+    shutting_down: bool,
 }
 
 impl RegionTailState {
@@ -177,6 +181,10 @@ impl RegionTailState {
         self.lifted_seq
             .get(&gpu)
             .is_some_and(|&lifted| lifted > describe_seq)
+    }
+
+    fn is_cancelled(&self, cancel: Option<([u8; 16], u64)>) -> bool {
+        self.shutting_down || cancel.is_some_and(|(gpu, seq)| self.is_lifted_after(gpu, seq))
     }
 
     fn any_finishing(&self, regions: &[u8]) -> bool {
@@ -313,6 +321,24 @@ impl RegionTailGate {
         self.done.notify_all();
     }
 
+    /// Marks that this epoch entered orderly shutdown and wakes every waiter parked on this gate.
+    fn record_shutdown(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.shutting_down = true;
+        self.done.notify_all();
+    }
+
+    /// Whether this epoch has entered orderly shutdown.
+    fn is_shutting_down(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .shutting_down
+    }
+
     /// Whether a wire-later `Event::LiftReclaim` arrived for `gpu` after `describe_seq`.
     fn is_lifted_after(&self, gpu: [u8; 16], describe_seq: u64) -> bool {
         let state = self
@@ -334,17 +360,24 @@ impl RegionTailGate {
         state.any_finishing(regions)
     }
 
-    /// Blocks until every region in `regions` has finished its in-flight deferred release RPCs.
+    /// Blocks until every region in `regions` has finished its in-flight deferred release RPCs,
+    /// returning `false` immediately if orderly epoch shutdown begins.
     /// Must be called with no `RegionTailGuard`, `RegionFinishGuard`, or `_serial` held.
-    fn wait_finishing(&self, regions: &[u8]) {
+    fn wait_finishing(&self, regions: &[u8]) -> bool {
         if regions.is_empty() {
-            return;
+            return !self.is_shutting_down();
         }
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while state.any_finishing(regions) {
+        loop {
+            if state.shutting_down {
+                return false;
+            }
+            if !state.any_finishing(regions) {
+                return true;
+            }
             state = self
                 .done
                 .wait(state)
@@ -353,16 +386,15 @@ impl RegionTailGate {
     }
 
     /// Blocks until every region in `regions` has finished its in-flight deferred release RPCs,
-    /// returning `false` immediately if a wire-later `Event::LiftReclaim` superseded `cancel`.
+    /// returning `false` immediately if orderly shutdown or a wire-later `Event::LiftReclaim`
+    /// superseded `cancel`.
     fn wait_finishing_unless(&self, regions: &[u8], cancel: Option<([u8; 16], u64)>) -> bool {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         loop {
-            if let Some((gpu, seq)) = cancel
-                && state.is_lifted_after(gpu, seq)
-            {
+            if state.is_cancelled(cancel) {
                 return false;
             }
             if !state.any_finishing(regions) {
@@ -377,7 +409,7 @@ impl RegionTailGate {
 
     /// Claims exclusive tail compaction of `region` down to `kept` units, coalesces behind an
     /// already running compaction / release on `region`, or returns [`CompactionSlot::Cancelled`]
-    /// if a wire-later `Event::LiftReclaim` superseded `cancel`.
+    /// if orderly shutdown or a wire-later `Event::LiftReclaim` superseded `cancel`.
     fn begin_compaction(
         self: &Arc<Self>,
         region: u8,
@@ -389,9 +421,7 @@ impl RegionTailGate {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         loop {
-            if let Some((gpu, seq)) = cancel
-                && state.is_lifted_after(gpu, seq)
-            {
+            if state.is_cancelled(cancel) {
                 return CompactionSlot::Cancelled;
             }
             match state.ops.get(&region).copied() {
@@ -401,9 +431,7 @@ impl RegionTailGate {
                         state.ops.get(&region),
                         Some(RegionTailOp::Compacting { .. })
                     ) {
-                        if let Some((gpu, seq)) = cancel
-                            && state.is_lifted_after(gpu, seq)
-                        {
+                        if state.is_cancelled(cancel) {
                             return CompactionSlot::Cancelled;
                         }
                         state = self
@@ -411,9 +439,7 @@ impl RegionTailGate {
                             .wait(state)
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                     }
-                    if let Some((gpu, seq)) = cancel
-                        && state.is_lifted_after(gpu, seq)
-                    {
+                    if state.is_cancelled(cancel) {
                         return CompactionSlot::Cancelled;
                     }
                     if let Some(&(generation, completed_kept, succeeded)) =
@@ -427,9 +453,7 @@ impl RegionTailGate {
                 }
                 Some(RegionTailOp::Releasing) => {
                     while matches!(state.ops.get(&region), Some(RegionTailOp::Releasing)) {
-                        if let Some((gpu, seq)) = cancel
-                            && state.is_lifted_after(gpu, seq)
-                        {
+                        if state.is_cancelled(cancel) {
                             return CompactionSlot::Cancelled;
                         }
                         state = self
@@ -437,9 +461,7 @@ impl RegionTailGate {
                             .wait(state)
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                     }
-                    if let Some((gpu, seq)) = cancel
-                        && state.is_lifted_after(gpu, seq)
-                    {
+                    if state.is_cancelled(cancel) {
                         return CompactionSlot::Cancelled;
                     }
                     return CompactionSlot::Retry;
@@ -458,41 +480,51 @@ impl RegionTailGate {
     }
 
     /// Atomically claims `RegionTailOp::Releasing` for every region in `regions` once no
-    /// compaction or release is active on any of them.
-    fn begin_releasing(self: &Arc<Self>, regions: &[u8]) -> RegionTailGuard {
+    /// compaction or release is active on any of them, returning `None` if orderly epoch shutdown
+    /// has begun.
+    fn begin_releasing(self: &Arc<Self>, regions: &[u8]) -> Option<RegionTailGuard> {
         let unique: Vec<u8> = regions
             .iter()
             .copied()
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        if unique.is_empty() {
-            return RegionTailGuard {
-                gate: Arc::clone(self),
-                regions: Vec::new(),
-                compacting_kept: None,
-                succeeded: false,
-            };
-        }
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.shutting_down {
+            return None;
+        }
+        if unique.is_empty() {
+            return Some(RegionTailGuard {
+                gate: Arc::clone(self),
+                regions: Vec::new(),
+                compacting_kept: None,
+                succeeded: false,
+            });
+        }
         while unique.iter().any(|region| state.ops.contains_key(region)) {
+            if state.shutting_down {
+                return None;
+            }
             state = self
                 .done
                 .wait(state)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
+        if state.shutting_down {
+            return None;
+        }
         for &region in &unique {
             state.ops.insert(region, RegionTailOp::Releasing);
         }
-        RegionTailGuard {
+        Some(RegionTailGuard {
             gate: Arc::clone(self),
             regions: unique,
             compacting_kept: None,
             succeeded: false,
-        }
+        })
     }
 }
 
@@ -512,6 +544,12 @@ impl Plans {
     /// `describe_release` parked on `tail_gate`.
     pub(crate) fn record_lift(&self, gpu: [u8; 16]) {
         self.tail_gate.record_lift(gpu);
+    }
+
+    /// Records that this epoch entered orderly shutdown and wakes every parked handover waiter on
+    /// `tail_gate`.
+    pub(crate) fn record_shutdown(&self) {
+        self.tail_gate.record_shutdown();
     }
 
     /// Test helper: marks `gpu` as having an active handover plan.
@@ -1226,14 +1264,30 @@ pub(crate) fn describe_release(
 ) -> Result<()> {
     let tail_gate = Arc::clone(&lock(parts.plans).tail_gate);
     let cancel = describe_seq.map(|seq| (gpu, seq));
-    let is_lifted = || describe_seq.is_some_and(|seq| tail_gate.is_lifted_after(gpu, seq));
-    if is_lifted() {
+    let is_cancelled = || {
+        tail_gate.is_shutting_down()
+            || describe_seq.is_some_and(|seq| tail_gate.is_lifted_after(gpu, seq))
+    };
+    let finish_cancelled = |stage: &str| -> Result<()> {
+        if tail_gate.is_shutting_down() {
+            tracing::info!(
+                gpu = %platform::DeviceUuid(gpu),
+                need,
+                stage,
+                "aborted describe_release during orderly epoch shutdown"
+            );
+            return Ok(());
+        }
         tracing::info!(
             gpu = %platform::DeviceUuid(gpu),
             need,
-            "skipping superseded describe_release after wire-later LiftReclaim"
+            stage,
+            "aborted superseded describe_release after wire-later LiftReclaim"
         );
-        return report_plan(parts, gpu, Vec::new(), false, Vec::new());
+        report_plan(parts, gpu, Vec::new(), false, Vec::new())
+    };
+    if is_cancelled() {
+        return finish_cancelled("entry");
     }
     // Physical memory the process keeps parked for reuse holds no object of any plan: it goes
     // back to the driver at once.
@@ -1264,15 +1318,10 @@ pub(crate) fn describe_release(
         // serialize its plan, fences, and releases. Slow host demotion and GPU tail compaction
         // execute outside `_serial` under `tail_gate` so sibling GPUs never stall on this lock.
         let _serial: Vec<_> = serial.iter().map(|mutex| lock(mutex)).collect();
-        if is_lifted() {
+        if is_cancelled() {
             drop(_serial);
             drop(active_guard);
-            tracing::info!(
-                gpu = %platform::DeviceUuid(gpu),
-                need,
-                "aborted describe_release before planning after wire-later LiftReclaim"
-            );
-            return report_plan(parts, gpu, Vec::new(), false, Vec::new());
+            return finish_cancelled("before planning");
         }
         // A dual arena's writable half that maps no page past its floor gives its borrowed handles
         // back before the plan is read: no request holds that return.
@@ -1286,12 +1335,7 @@ pub(crate) fn describe_release(
             drop(_serial);
             if !tail_gate.wait_finishing_unless(&region_numbers, cancel) {
                 drop(active_guard);
-                tracing::info!(
-                    gpu = %platform::DeviceUuid(gpu),
-                    need,
-                    "aborted describe_release while waiting for shared-region release commit after wire-later LiftReclaim"
-                );
-                return report_plan(parts, gpu, Vec::new(), false, Vec::new());
+                return finish_cancelled("waiting for shared-region release commit");
             }
             continue;
         }
@@ -1439,30 +1483,18 @@ pub(crate) fn describe_release(
             match tail_gate.begin_compaction(number, kept, cancel) {
                 CompactionSlot::Cancelled => {
                     drop(active_guard);
-                    tracing::info!(
-                        gpu = %platform::DeviceUuid(gpu),
-                        region = number,
-                        need,
-                        "aborted describe_release compaction wait after wire-later LiftReclaim"
-                    );
-                    return report_plan(parts, gpu, Vec::new(), false, Vec::new());
+                    return finish_cancelled("compaction wait");
                 }
                 CompactionSlot::Run(mut tail_guard) => {
                     // Preserve unheld cached blocks past `kept` in switch host memory before
                     // `BoundMode::Compact` submits `SetTarget`, matching `release_segments` so
                     // `BufferPool::evict_past` drops no unheld prefix cache.
-                    if !demote_unheld(parts, gpu, (scheduler, number, &name), kept, &is_lifted)?
-                        || is_lifted()
+                    if !demote_unheld(parts, gpu, (scheduler, number, &name), kept, &is_cancelled)?
+                        || is_cancelled()
                     {
                         drop(tail_guard);
                         drop(active_guard);
-                        tracing::info!(
-                            gpu = %platform::DeviceUuid(gpu),
-                            region = number,
-                            need,
-                            "aborted describe_release tail demotion after wire-later LiftReclaim"
-                        );
-                        return report_plan(parts, gpu, Vec::new(), false, Vec::new());
+                        return finish_cancelled("tail demotion");
                     }
                     let inbox = parts
                         .schedulers
@@ -1483,16 +1515,16 @@ pub(crate) fn describe_release(
                     compacted_regions.insert(number);
                 }
                 CompactionSlot::Coalesced => {
-                    if is_lifted() {
+                    if is_cancelled() {
                         drop(active_guard);
-                        return report_plan(parts, gpu, Vec::new(), false, Vec::new());
+                        return finish_cancelled("post-compaction coalesce");
                     }
                     compacted_regions.insert(number);
                 }
                 CompactionSlot::Retry => {
-                    if is_lifted() {
+                    if is_cancelled() {
                         drop(active_guard);
-                        return report_plan(parts, gpu, Vec::new(), false, Vec::new());
+                        return finish_cancelled("post-compaction retry");
                     }
                 }
             }
@@ -1732,15 +1764,10 @@ pub(crate) fn describe_release(
     }
 
     // Each region's fence stands at its lowest segment any GPU's plan holds: a region spans the
-    if is_lifted() {
+    if is_cancelled() {
         drop(_serial);
         drop(active_guard);
-        tracing::info!(
-            gpu = %platform::DeviceUuid(gpu),
-            need,
-            "aborted describe_release before plan commit after wire-later LiftReclaim"
-        );
-        return report_plan(parts, gpu, Vec::new(), false, Vec::new());
+        return finish_cancelled("before plan commit");
     }
     // GPUs of its ranks, and each GPU's plan lists the same segments. A region of which no plan
     // took anything is not fenced.
@@ -1903,7 +1930,14 @@ pub(crate) fn release(
     // supersession while never holding `_serial` during the wait.
     let tail_gate = Arc::clone(&lock(parts.plans).tail_gate);
     let release_regions: Vec<u8> = by_region.keys().copied().collect();
-    let tail_guard = tail_gate.begin_releasing(&release_regions);
+    let Some(tail_guard) = tail_gate.begin_releasing(&release_regions) else {
+        tracing::info!(
+            gpu = %platform::DeviceUuid(gpu),
+            command,
+            "skipping handover release after orderly epoch shutdown began"
+        );
+        return Ok(());
+    };
 
     // Run slow per-region tail preparation (`empty_writable_tail`, `demote_unheld` / host
     // registration, and initial `BoundMode::Wait`) strictly OUTSIDE `_serial`, protected
@@ -2005,7 +2039,14 @@ pub(crate) fn release(
 
     // Wait for any sibling GPU's already-detached release on the same shared region(s) to finish
     // committing its Storage Server release RPCs before reporting `command_done(freed = 0)`.
-    tail_gate.wait_finishing(&release_regions);
+    if !tail_gate.wait_finishing(&release_regions) {
+        tracing::info!(
+            gpu = %platform::DeviceUuid(gpu),
+            command,
+            "skipping handover command_done after orderly epoch shutdown began"
+        );
+        return Ok(());
+    }
 
     tracing::info!(
         gpu = %platform::DeviceUuid(gpu),
@@ -3015,7 +3056,7 @@ mod tests {
 
         // Primary GPU acquires `RegionTailOp::Releasing` on shared region 6, detaches its tail,
         // and atomically transitions to `RegionFinishGuard` before `pending_releases.finish()`.
-        let primary_tail = gate.begin_releasing(&[6]);
+        let primary_tail = gate.begin_releasing(&[6]).expect("not shutting down");
         let primary_finish = primary_tail.into_finishing(&[6]);
         assert!(gate.any_finishing(&[6]));
         assert!(!gate.any_finishing(&[10]));
@@ -3027,17 +3068,19 @@ mod tests {
         let (partner_entered_wait_tx, partner_entered_wait_rx) = crossbeam_channel::bounded(1);
         let (partner_done_tx, partner_done_rx) = crossbeam_channel::bounded(1);
         let partner = std::thread::spawn(move || {
-            let partner_tail = gate_partner.begin_releasing(&[6]);
+            let partner_tail = gate_partner
+                .begin_releasing(&[6])
+                .expect("not shutting down");
             let partner_finish = partner_tail.into_finishing(&[]);
             drop(partner_finish);
             let _ = partner_entered_wait_tx.send(());
-            gate_partner.wait_finishing(&[6]);
+            assert!(gate_partner.wait_finishing(&[6]));
             let _ = partner_done_tx.send(());
         });
 
         partner_entered_wait_rx.recv().unwrap();
         // A disjoint replica releasing region 10 must complete `wait_finishing` immediately.
-        gate.wait_finishing(&[10]);
+        assert!(gate.wait_finishing(&[10]));
 
         std::thread::sleep(std::time::Duration::from_millis(20));
         assert!(
@@ -3067,7 +3110,10 @@ mod tests {
         assert!(!gate.is_lifted_after(gpu_a, seq_before));
 
         // Hold a finishing barrier on region 6 and an active compaction on region 7.
-        let finish_guard = gate.begin_releasing(&[6]).into_finishing(&[6]);
+        let finish_guard = gate
+            .begin_releasing(&[6])
+            .expect("not shutting down")
+            .into_finishing(&[6]);
         let compact_guard = match gate.begin_compaction(7, 10, None) {
             CompactionSlot::Run(g) => g,
             _ => panic!("expected Run on idle region 7"),
@@ -3137,5 +3183,101 @@ mod tests {
         let seq_after = gate.record_describe();
         assert!(!gate.is_lifted_after(gpu_a, seq_after));
         assert!(gate.wait_finishing_unless(&[6], Some((gpu_a, seq_after))));
+    }
+
+    /// Orderly epoch shutdown (`record_shutdown`) immediately wakes and cancels every waiter
+    /// parked in `begin_releasing`, `begin_compaction`, `wait_finishing`, and
+    /// `wait_finishing_unless` so shutdown never stalls behind or emits stale peer RPCs.
+    #[test]
+    fn region_tail_gate_shutdown_wakes_and_cancels_all_parked_handover_waiters() {
+        let gate = Arc::new(RegionTailGate::default());
+        let gpu = [0xCC_u8; 16];
+
+        let finish_guard = gate
+            .begin_releasing(&[6])
+            .expect("not shutting down")
+            .into_finishing(&[6]);
+        let compact_guard = match gate.begin_compaction(7, 10, None) {
+            CompactionSlot::Run(g) => g,
+            _ => panic!("expected Run on idle region 7"),
+        };
+
+        let g_rel = Arc::clone(&gate);
+        let (rel_s_tx, rel_s_rx) = crossbeam_channel::bounded(1);
+        let (rel_tx, rel_rx) = crossbeam_channel::bounded(1);
+        let t_rel = std::thread::spawn(move || {
+            let _ = rel_s_tx.send(());
+            let _ = rel_tx.send(g_rel.begin_releasing(&[7]).is_none());
+        });
+
+        let g_cmp = Arc::clone(&gate);
+        let (cmp_s_tx, cmp_s_rx) = crossbeam_channel::bounded(1);
+        let (cmp_tx, cmp_rx) = crossbeam_channel::bounded(1);
+        let t_cmp = std::thread::spawn(move || {
+            let _ = cmp_s_tx.send(());
+            let cancelled = matches!(
+                g_cmp.begin_compaction(7, 10, None),
+                CompactionSlot::Cancelled
+            );
+            let _ = cmp_tx.send(cancelled);
+        });
+
+        let g_fin = Arc::clone(&gate);
+        let (fin_s_tx, fin_s_rx) = crossbeam_channel::bounded(1);
+        let (fin_tx, fin_rx) = crossbeam_channel::bounded(1);
+        let t_fin = std::thread::spawn(move || {
+            let _ = fin_s_tx.send(());
+            let _ = fin_tx.send(!g_fin.wait_finishing(&[6]));
+        });
+
+        let g_fin_u = Arc::clone(&gate);
+        let (fin_u_s_tx, fin_u_s_rx) = crossbeam_channel::bounded(1);
+        let (fin_u_tx, fin_u_rx) = crossbeam_channel::bounded(1);
+        let t_fin_u = std::thread::spawn(move || {
+            let _ = fin_u_s_tx.send(());
+            let _ = fin_u_tx.send(!g_fin_u.wait_finishing_unless(&[6], Some((gpu, 1))));
+        });
+
+        rel_s_rx.recv().unwrap();
+        cmp_s_rx.recv().unwrap();
+        fin_s_rx.recv().unwrap();
+        fin_u_s_rx.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(rel_rx.try_recv().is_err());
+        assert!(cmp_rx.try_recv().is_err());
+        assert!(fin_rx.try_recv().is_err());
+        assert!(fin_u_rx.try_recv().is_err());
+
+        gate.record_shutdown();
+        assert!(
+            rel_rx.recv().unwrap(),
+            "begin_releasing must cancel on shutdown"
+        );
+        assert!(
+            cmp_rx.recv().unwrap(),
+            "begin_compaction must cancel on shutdown"
+        );
+        assert!(
+            fin_rx.recv().unwrap(),
+            "wait_finishing must cancel on shutdown"
+        );
+        assert!(
+            fin_u_rx.recv().unwrap(),
+            "wait_finishing_unless must cancel on shutdown"
+        );
+        t_rel.join().unwrap();
+        t_cmp.join().unwrap();
+        t_fin.join().unwrap();
+        t_fin_u.join().unwrap();
+
+        // Subsequent calls after shutdown also cancel immediately without blocking.
+        assert!(gate.begin_releasing(&[6]).is_none());
+        assert!(!gate.wait_finishing(&[6]));
+        assert!(matches!(
+            gate.begin_compaction(6, 1, None),
+            CompactionSlot::Cancelled
+        ));
+        drop(finish_guard);
+        drop(compact_guard);
     }
 }

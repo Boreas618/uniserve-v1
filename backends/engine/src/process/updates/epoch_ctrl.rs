@@ -130,6 +130,9 @@ impl EpochLoop {
     /// blocking the control thread, `Lane::Serial`, or sibling GPUs. A command that fails is
     /// reported as failed, so the demands waiting on this epoch are refused with its cause.
     fn on_handover(&mut self, signal: operations::reclaim::ReclaimSignal) {
+        if self.is_ending() || self.cancel.is_cancelled() {
+            return;
+        }
         let Some(engine) = self.engine.as_ref() else {
             return;
         };
@@ -147,12 +150,20 @@ impl EpochLoop {
         let binding = Arc::clone(&engine.execution.binding);
         let switch_host = Arc::clone(&self.storage.switch_host);
         let plans = Arc::clone(&self.storage.plans);
+        let cancel = Arc::clone(&self.cancel);
         let describe_seq = matches!(signal, Signal::DescribeRelease { .. })
             .then(|| lock(&plans).record_describe());
         let config = self.launch.engine_config.clone();
         self.dispatch(FnJob::new(
             Lane::Handover(gpu),
             move |background| {
+                if cancel.is_cancelled() || crate::process::control::host::epoch_shutting_down() {
+                    tracing::info!(
+                        gpu = %platform::DeviceUuid(gpu),
+                        "skipping queued handover command after orderly epoch shutdown began"
+                    );
+                    return Ok(());
+                }
                 let parts = operations::handover::Parts {
                     background,
                     schedulers: &schedulers,
@@ -188,6 +199,15 @@ impl EpochLoop {
                 if let Err(error) = &result
                     && !crate::error::has_partial_unmap(error)
                 {
+                    if cancel.is_cancelled() || crate::process::control::host::epoch_shutting_down()
+                    {
+                        tracing::info!(
+                            gpu = %platform::DeviceUuid(gpu),
+                            reason = %format!("{error:#}"),
+                            "handover command unwound during orderly epoch shutdown"
+                        );
+                        return Ok(());
+                    }
                     operations::handover::report_failed(&parts, gpu, error);
                 }
                 result.map_err(|error| (gpu, error))

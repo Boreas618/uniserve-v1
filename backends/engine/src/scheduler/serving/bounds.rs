@@ -2560,9 +2560,22 @@ impl Scheduler {
     /// Ends the bound of `arena`, or every bound (`None`), answering each with the units its
     /// region holds: a drain, or a new quota of the region, ended it.
     pub(in crate::scheduler) fn end_bounds(&mut self, arena: Option<u32>) {
+        self.end_bounds_matching(|bound| arena.is_none_or(|arena| bound.arena == arena));
+    }
+
+    /// Ends only legacy reclaim and yielding bounds, preserving in-flight non-yielding handover
+    /// bounds (`BoundMode::Wait` / `BoundMode::Compact`) that remain valid across a non-shrinking
+    /// lending drain (`!shrink && lend`).
+    pub(in crate::scheduler) fn end_non_handover_bounds(&mut self) {
+        self.end_bounds_matching(|bound| {
+            matches!(bound.mode, BoundMode::Yield | BoundMode::Reclaim { .. })
+        });
+    }
+
+    fn end_bounds_matching(&mut self, mut predicate: impl FnMut(&Bound) -> bool) {
         let (ended, kept): (Vec<Bound>, Vec<Bound>) = std::mem::take(&mut self.arenas.bounds)
             .into_iter()
-            .partition(|bound| arena.is_none_or(|arena| bound.arena == arena));
+            .partition(|bound| predicate(bound));
         self.arenas.bounds = kept;
         for bound in ended {
             let arena = bound.arena;
@@ -5904,5 +5917,114 @@ mod tests {
                     .any(|(_, req)| matches!(req, PoolRequest::Grow { .. })),
             "woken requests must resume progress on the step after Message::Bound ends"
         );
+    }
+
+    /// A non-shrinking lending drain (`shrink = false, lend = true`) preserves in-flight
+    /// handover bounds (`BoundMode::Wait` / `BoundMode::Compact`) so an active
+    /// `prepare_release_tail` does not abort with `Bounded::Ended` right as `Drain` arrives,
+    /// while still ending legacy `BoundMode::Yield` / `BoundMode::Reclaim` bounds; a shrinking
+    /// drain (`shrink = true`) ends every bound.
+    #[test]
+    fn non_shrinking_lending_drain_preserves_handover_bounds_and_ends_legacy_bounds() {
+        let part = 2 * PAGE;
+        let (mut sched, mut pool, _submitted, _stamped) = make_scheduler_with(part, 4, 4);
+        finish_initial_listing(&mut sched, &mut pool);
+
+        let (wait_tx, wait_rx) = crossbeam_channel::bounded(1);
+        let (yield_tx, yield_rx) = crossbeam_channel::bounded(1);
+        let (drain_tx, _drain_rx) = crossbeam_channel::bounded(1);
+
+        // Register a handover `BoundMode::Wait` and a legacy `BoundMode::Yield` bound.
+        sched.arenas.bounds.push(super::Bound {
+            arena: 0,
+            bytes: part,
+            deadline: None,
+            reply: Some(wait_tx),
+            freed: false,
+            last_resize_reach_units: None,
+            mapping: std::collections::BTreeSet::new(),
+            mode: BoundMode::Wait,
+            track_unheld: false,
+            started_block_id: 0,
+            dirty_unheld: Vec::new(),
+            offloading: std::collections::HashSet::new(),
+            keeping: None,
+            yielding: std::collections::BTreeSet::new(),
+            yielded_owners: std::collections::BTreeSet::new(),
+            deferred_until: std::collections::BTreeMap::new(),
+            compact_retiring_until: std::collections::BTreeMap::new(),
+            compact: None,
+            moving: MovingSet::default(),
+            move_readers: std::collections::HashSet::new(),
+            move_clones: std::collections::HashSet::new(),
+            awaited_lends: false,
+            waiting_lends: std::collections::BTreeSet::new(),
+            lend_returned: false,
+        });
+        sched.arenas.bounds.push(super::Bound {
+            arena: 0,
+            bytes: part,
+            deadline: None,
+            reply: Some(yield_tx),
+            freed: false,
+            last_resize_reach_units: None,
+            mapping: std::collections::BTreeSet::new(),
+            mode: BoundMode::Yield,
+            track_unheld: false,
+            started_block_id: 0,
+            dirty_unheld: Vec::new(),
+            offloading: std::collections::HashSet::new(),
+            keeping: None,
+            yielding: std::collections::BTreeSet::new(),
+            yielded_owners: std::collections::BTreeSet::new(),
+            deferred_until: std::collections::BTreeMap::new(),
+            compact_retiring_until: std::collections::BTreeMap::new(),
+            compact: None,
+            moving: MovingSet::default(),
+            move_readers: std::collections::HashSet::new(),
+            move_clones: std::collections::HashSet::new(),
+            awaited_lends: false,
+            waiting_lends: std::collections::BTreeSet::new(),
+            lend_returned: false,
+        });
+
+        sched.apply(Message::Drain(
+            proto::request::MigrationCause::Drain,
+            None,
+            false,
+            true,
+            drain_tx,
+        ));
+        assert!(
+            matches!(yield_rx.try_recv(), Ok(Bounded::Ended(_))),
+            "legacy BoundMode::Yield must end when lending drain starts"
+        );
+        assert!(
+            wait_rx.try_recv().is_err(),
+            "in-flight handover BoundMode::Wait must NOT receive Bounded::Ended on non-shrinking lending drain"
+        );
+        assert!(
+            sched
+                .arenas
+                .bounds
+                .iter()
+                .any(|bound| matches!(bound.mode, BoundMode::Wait)),
+            "handover BoundMode::Wait must remain active across non-shrinking lending drain"
+        );
+
+        // A shrinking drain (`shrink = true`) ends even remaining `BoundMode::Wait` bounds.
+        let (shrink_drain_tx, _shrink_drain_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Drain(
+            proto::request::MigrationCause::Drain,
+            None,
+            true,
+            true,
+            shrink_drain_tx,
+        ));
+        assert!(
+            matches!(wait_rx.try_recv(), Ok(Bounded::Ended(_))),
+            "shrinking drain must end every remaining bound"
+        );
+        assert!(sched.arenas.bounds.is_empty());
     }
 }
