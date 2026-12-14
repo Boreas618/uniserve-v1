@@ -2124,4 +2124,104 @@ fn reclaim_failed_during_and_after_describe_keeps_reclaim_quiescent_for_handover
         server.reclaim.prove_empty().is_some(),
         "Reclaim must return quiescent once stale ReclaimFailed is absorbed"
     );
+
+    // Case 3: Malformed ReleasePlan (zero-byte step) answering DescribeRelease emits Rejected,
+    // fails the demand, and ends the plan without leaking stale_describes.
+    server
+        .connections
+        .clients
+        .get_mut(&4)
+        .unwrap()
+        .push_request(
+            3,
+            Request::Quota {
+                gpu: GPU,
+                total: 2000,
+                limit: Some(1000),
+                outside_limit: None,
+                reservations: vec![(StorageTag::Private, 500)],
+            },
+            Vec::new(),
+        );
+    server.serve_high_queues();
+    let _ = server.serve_one(4, false);
+    server.flush_and_reap();
+    match head_conn
+        .try_recv_with::<ServerMessage>()
+        .unwrap()
+        .expect("expected flushed message")
+        .0
+    {
+        ServerMessage::Event(Event::DescribeRelease { gpu, need }) => {
+            assert_eq!((gpu, need), (GPU, 200));
+        }
+        other => panic!("expected third DescribeRelease, got {other:?}"),
+    }
+    server
+        .connections
+        .clients
+        .get_mut(&2)
+        .unwrap()
+        .push_request(
+            12,
+            Request::ReleasePlan {
+                gpu: GPU,
+                steps: vec![::storage::protocol::ReleaseStep {
+                    object: 1,
+                    bytes: 0,
+                    chain: None,
+                    holders: Vec::new(),
+                }],
+                complete: true,
+                lends: Vec::new(),
+            },
+            Vec::new(),
+        );
+    server.serve_high_queues();
+    server.drain_freed_gpus();
+    server.send_events();
+    server.flush_and_reap();
+    let mut saw_lift = false;
+    for _ in 0..2 {
+        match head_conn
+            .try_recv_with::<ServerMessage>()
+            .unwrap()
+            .expect("expected flushed message")
+            .0
+        {
+            ServerMessage::Response {
+                id: 12,
+                response: Response::ReclaimNoted,
+            } => {}
+            ServerMessage::Event(Event::LiftReclaim { gpu }) => {
+                assert_eq!(gpu, GPU);
+                saw_lift = true;
+            }
+            other => panic!("unexpected head message after rejected plan: {other:?}"),
+        }
+    }
+    assert!(
+        saw_lift,
+        "head must receive LiftReclaim after rejected ReleasePlan"
+    );
+    match w2_conn
+        .try_recv_with::<ServerMessage>()
+        .unwrap()
+        .expect("expected flushed message")
+        .0
+    {
+        ServerMessage::Response {
+            id: 3,
+            response: Response::Error { .. },
+        } => {}
+        other => panic!("expected worker 2 quota refusal after rejected plan, got {other:?}"),
+    }
+    assert!(
+        server.reclaim.plans.is_quiet(),
+        "rejected ReleasePlan must not leak stale_describes"
+    );
+    assert!(
+        server.reclaim.prove_empty().is_some(),
+        "Reclaim must remain quiescent after rejected ReleasePlan"
+    );
 }

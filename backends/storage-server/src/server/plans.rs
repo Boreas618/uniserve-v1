@@ -234,16 +234,16 @@ impl Server {
                     // any lend of the leaving epoch that already lies in host memory.
                     if self.transfer_leaving_lends(key) > 0 {
                         let _ = self.note_plan_progress(head, gpu, false);
-                        return;
+                    } else {
+                        tracing::info!(
+                            deployment = self.store.names.deployment(deployment),
+                            epoch,
+                            shortfall,
+                            retirement,
+                            "a leaving epoch's plan gives no more bytes for the demand"
+                        );
+                        let _ = self.note_plan_progress(head, gpu, true);
                     }
-                    tracing::info!(
-                        deployment = self.store.names.deployment(deployment),
-                        epoch,
-                        shortfall,
-                        retirement,
-                        "a leaving epoch's plan gives no more bytes for the demand"
-                    );
-                    let _ = self.note_plan_progress(head, gpu, true);
                 }
                 HandoverOutput::StalePlan
                 | HandoverOutput::StaleFailure
@@ -387,6 +387,9 @@ impl Server {
         if rejected {
             let reason = "the release plan does not extend the plan before it, covers more than \
                           the epoch holds alone, or names an object of no bytes";
+            // `HandoverBook::do_declare` clears `asking` before validating a requested plan (and
+            // `do_ask` never sets `asking` while `releasing > 0`), so `end(key)` here clears the
+            // active plan and outstanding commands without recording a phantom `stale_describes`.
             self.reclaim.plans.end(key);
             return self.reclaim_failed(head, gpu_uuid, reason);
         }
@@ -469,6 +472,11 @@ impl Server {
                 Some(request) => book.take(HandoverInput::Handed { request }),
                 None => book.take(HandoverInput::Released),
             }
+            let outputs = hlse_core::machine::drain(book);
+            debug_assert!(
+                outputs.is_empty(),
+                "Handed/Released emitted unexpected HandoverBook outputs: {outputs:?}"
+            );
         }
         // A request handed over through the host lies there as a whole: its lend is transferred
         // to the epoch that imports it, and the leaving epoch no longer waits for it to end.
