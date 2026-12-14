@@ -19,6 +19,13 @@ pub fn need_more(connection: ConnId, generation: Launch) -> Input {
     })
 }
 
+pub fn abandon(connection: ConnId, generation: Launch) -> Input {
+    Input::AcceptAbandon(Abandon {
+        connection,
+        generation,
+    })
+}
+
 pub fn commit(connection: ConnId, generation: Launch, consumed: usize) -> Input {
     Input::AcceptCommit(Commit {
         connection,

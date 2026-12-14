@@ -1238,3 +1238,84 @@ fn daemon_exec_rejects_in_flight_accept_and_blocks_accept_while_execing() {
     assert_eq!(resumed_call.bytes(), b"hello");
     assert!(resumed.invariants_hold());
 }
+
+/// Abandoning an in-flight `Handler::accept` call clears the flight without advancing `peek_off`,
+/// so unread bytes (both from `peek_off == 0` and `peek_off > 0`) remain immediately re-offerable
+/// if an exec cancels instead of replacing the daemon.
+#[test]
+fn accept_abandon_preserves_peek_off_and_allows_immediate_retry() {
+    let mut machine = Connections::new(vec![1]);
+    let conn = 9;
+    open(&mut machine, 1, conn);
+    machine.take(Input::Read {
+        connection: conn,
+        bytes: b"ab".to_vec(),
+    });
+    assert!(drain(&mut machine).is_empty());
+
+    // Case 1: abandon with peek_off == 0 keeps peek_off == 0 and clears flight.
+    machine.take(Input::AcceptStart {
+        connection: conn,
+        len: 2,
+    });
+    let Output::Call(call) = only(&mut machine) else {
+        panic!("expected Call");
+    };
+    assert_eq!(call.peek_off(), 0);
+    assert_eq!(call.bytes(), b"ab");
+    machine.take(call.abandon());
+    assert!(drain(&mut machine).is_empty());
+    assert_eq!(machine.peek_off(conn), 0);
+    assert!(machine.accept_flight(conn).is_none());
+
+    // Re-offering the same 2 bytes succeeds immediately (would be refused if peek_off advanced).
+    machine.take(Input::AcceptStart {
+        connection: conn,
+        len: 2,
+    });
+    let Output::Call(call) = only(&mut machine) else {
+        panic!("expected retry Call");
+    };
+    assert_eq!(call.peek_off(), 0);
+    assert_eq!(call.bytes(), b"ab");
+    machine.take(call.need_more());
+    assert!(drain(&mut machine).is_empty());
+    assert_eq!(machine.peek_off(conn), 2);
+
+    // Case 2: abandon with peek_off == 2 preserves peek_off == 2 (not 5).
+    machine.take(Input::Read {
+        connection: conn,
+        bytes: b"cde".to_vec(),
+    });
+    assert!(drain(&mut machine).is_empty());
+    machine.take(Input::AcceptStart {
+        connection: conn,
+        len: 5,
+    });
+    let Output::Call(call) = only(&mut machine) else {
+        panic!("expected second Call");
+    };
+    assert_eq!(call.peek_off(), 2);
+    assert_eq!(call.bytes(), b"cde");
+    machine.take(call.abandon());
+    assert!(drain(&mut machine).is_empty());
+    assert_eq!(machine.peek_off(conn), 2);
+    assert!(machine.accept_flight(conn).is_none());
+
+    // Re-offering up to 5 hands back only the unpeeked suffix "cde".
+    machine.take(Input::AcceptStart {
+        connection: conn,
+        len: 5,
+    });
+    let Output::Call(call) = only(&mut machine) else {
+        panic!("expected retry Call after peek_off > 0 abandon");
+    };
+    assert_eq!(call.peek_off(), 2);
+    assert_eq!(call.bytes(), b"cde");
+    machine.take(call.commit(5));
+    let Output::Delivered(delivered) = only(&mut machine) else {
+        panic!("expected Delivered");
+    };
+    assert_eq!(delivered.bytes(), b"abcde");
+    assert!(machine.invariants_hold());
+}

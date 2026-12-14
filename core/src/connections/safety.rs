@@ -294,7 +294,10 @@ pub(super) proof fn lemma_untouched_unchanged(pre: Connections, post: Connection
         Input::Take { .. } | Input::Untake(_) | Input::StopIntake | Input::ResumeIntake => {},
         Input::Accept(_) | Input::Connect { .. } | Input::Read { .. } => {},
         Input::Establish(_) | Input::DialFailed(_) => {},
-        Input::AcceptStart { .. } | Input::AcceptNeedMore(_) | Input::AcceptCommit(_) => {},
+        Input::AcceptStart { .. }
+        | Input::AcceptNeedMore(_)
+        | Input::AcceptAbandon(_)
+        | Input::AcceptCommit(_) => {},
         Input::Respond { .. } | Input::Written(_) | Input::WriteError(_) | Input::Close { .. } => {},
         Input::DaemonExecStart | Input::DaemonExecFinish(_) | Input::DaemonExecCancel(_) => {},
         Input::LoseEngine | Input::RestartEngine => {},
@@ -506,6 +509,7 @@ pub(super) open spec fn spec_peek_touched(input: Input) -> Option<ConnId> {
     match input {
         Input::AcceptStart { connection, .. } => Some(connection),
         Input::AcceptNeedMore(answer) => Some(answer.connection),
+        Input::AcceptAbandon(answer) => Some(answer.connection),
         Input::AcceptCommit(commit) => Some(commit.connection),
         Input::WriteError(failed) => Some(failed.connection),
         Input::Close { connection } => Some(connection),
@@ -536,7 +540,10 @@ pub(super) proof fn lemma_untouched_peek(pre: Connections, post: Connections, in
         Input::Take { .. } | Input::Untake(_) | Input::StopIntake | Input::ResumeIntake => {},
         Input::Accept(_) | Input::Connect { .. } | Input::Read { .. } => {},
         Input::Establish(_) | Input::DialFailed(_) => {},
-        Input::AcceptStart { .. } | Input::AcceptNeedMore(_) | Input::AcceptCommit(_) => {},
+        Input::AcceptStart { .. }
+        | Input::AcceptNeedMore(_)
+        | Input::AcceptAbandon(_)
+        | Input::AcceptCommit(_) => {},
         Input::Respond { .. } | Input::Written(_) | Input::WriteError(_) | Input::Close { .. } => {},
         Input::DaemonExecStart | Input::DaemonExecFinish(_) | Input::DaemonExecCancel(_) => {},
         Input::LoseEngine | Input::RestartEngine => {},
@@ -624,6 +631,12 @@ pub(super) proof fn lemma_peek_step_at(pre: ConnectionsModel, post: ConnectionsM
             }
         },
         Input::AcceptNeedMore(answer) => {
+            lemma_rx_kept(pre.state, post.state, input, c);
+            if c != answer.connection {
+                lemma_untouched_peek(pre.state, post.state, input, c);
+            }
+        },
+        Input::AcceptAbandon(answer) => {
             lemma_rx_kept(pre.state, post.state, input, c);
             if c != answer.connection {
                 lemma_untouched_peek(pre.state, post.state, input, c);
@@ -739,6 +752,21 @@ pub proof fn lemma_conn_no_accept_need_more_while_execing(
         pre.inv(),
         pre.spec_execing(),
         Connections::spec_next(pre, post, Input::AcceptNeedMore(answer)),
+    ensures
+        Connections::spec_stutter_fault(pre, post),
+{
+}
+
+/// C4/C5 theorem: no `AcceptAbandon` is accepted while an exec holds the machine.
+pub proof fn lemma_conn_no_accept_abandon_while_execing(
+    pre: Connections,
+    post: Connections,
+    answer: Abandon,
+)
+    requires
+        pre.inv(),
+        pre.spec_execing(),
+        Connections::spec_next(pre, post, Input::AcceptAbandon(answer)),
     ensures
         Connections::spec_stutter_fault(pre, post),
 {

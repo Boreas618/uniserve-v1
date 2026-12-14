@@ -672,6 +672,123 @@ impl Connections {
         }
     }
 
+    pub(super) fn handle_accept_abandon(&mut self, connection: ConnId, generation: Launch)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            Self::spec_stutter_fault(*old(self), *final(self))
+                || Self::spec_accept_abandon(*old(self), *final(self), connection, generation),
+    {
+        if self.execing {
+            self.fault(ConnectionError::ExecInProgress);
+            return;
+        }
+        if !self.engine_alive {
+            self.fault(ConnectionError::EngineNotAlive);
+            return;
+        }
+        if generation != self.engine_gen {
+            self.fault(ConnectionError::StaleGeneration {
+                connection,
+                expected: self.engine_gen,
+                found: generation,
+            });
+            return;
+        }
+        let Ok(f_idx) = entries_search(&self.accept_flight, connection) else {
+            self.fault(ConnectionError::NoAcceptInFlight(connection));
+            return;
+        };
+        let flight = self.accept_flight[f_idx].1;
+        if flight.peek_off >= flight.len {
+            self.fault(ConnectionError::NoAcceptInFlight(connection));
+            return;
+        }
+        proof {
+            self.lemma_inv_flight_at(f_idx as int);
+        }
+        if flight.peek_off == 0 {
+            let _ = entries_remove_at(&mut self.accept_flight, f_idx);
+            proof {
+                assert(old(self).spec_flight(connection) == Some(flight));
+                assert(old(self).spec_peek_off(connection) == 0);
+                assert(self.spec_flight(connection).is_none());
+                assert(self.spec_peek_off(connection) == 0);
+                assert forall|c: ConnId| c != connection implies {
+                    &&& self.spec_flight(c) == old(self).spec_flight(c)
+                    &&& self.spec_peek_off(c) == old(self).spec_peek_off(c)
+                } by {};
+                assert forall|i: int| 0 <= i < self.accept_flight@.len() implies {
+                    let cid = (#[trigger] self.accept_flight@[i]).0;
+                    let fl = self.accept_flight@[i].1;
+                    &&& self.engine_alive
+                    &&& entries_to_map(self.connections@).dom().contains(cid)
+                    &&& entries_to_map(self.connections@)[cid].state == ConnState::Open
+                    &&& fl.generation == self.engine_gen
+                    &&& fl.off == entries_to_map(self.connections@)[cid].rx_off
+                    &&& fl.len >= 1
+                    &&& fl.peek_off <= fl.len
+                    &&& (fl.len as int) <= entries_to_map(self.connections@)[cid].rx_buf@.len()
+                } by {
+                    lemma_entries_map_at(self.accept_flight@, i);
+                    let cid = self.accept_flight@[i].0;
+                    assert(cid != connection);
+                    lemma_entries_dom_index(old(self).accept_flight@, cid);
+                    let old_i = choose|old_i: int| 0 <= old_i < old(self).accept_flight@.len()
+                        && old(self).accept_flight@[old_i].0 == cid;
+                    lemma_entries_map_at(old(self).accept_flight@, old_i);
+                    old(self).lemma_inv_flight_at(old_i);
+                };
+            }
+        } else {
+            let restored = AcceptFlight {
+                generation: flight.generation,
+                off: flight.off,
+                peek_off: flight.peek_off,
+                len: flight.peek_off,
+            };
+            self.accept_flight.set(f_idx, (connection, restored));
+            proof {
+                lemma_entries_set_map(
+                    old(self).accept_flight@,
+                    self.accept_flight@,
+                    f_idx as int,
+                    connection,
+                    restored,
+                );
+                assert(old(self).spec_flight(connection) == Some(flight));
+                assert(old(self).spec_peek_off(connection) == flight.peek_off);
+                assert(self.spec_flight(connection).is_none());
+                assert(self.spec_peek_off(connection) == flight.peek_off);
+                assert forall|c: ConnId| c != connection implies {
+                    &&& self.spec_flight(c) == old(self).spec_flight(c)
+                    &&& self.spec_peek_off(c) == old(self).spec_peek_off(c)
+                } by {};
+                assert forall|i: int| 0 <= i < self.accept_flight@.len() implies {
+                    let cid = (#[trigger] self.accept_flight@[i]).0;
+                    let fl = self.accept_flight@[i].1;
+                    &&& self.engine_alive
+                    &&& entries_to_map(self.connections@).dom().contains(cid)
+                    &&& entries_to_map(self.connections@)[cid].state == ConnState::Open
+                    &&& fl.generation == self.engine_gen
+                    &&& fl.off == entries_to_map(self.connections@)[cid].rx_off
+                    &&& fl.len >= 1
+                    &&& fl.peek_off <= fl.len
+                    &&& (fl.len as int) <= entries_to_map(self.connections@)[cid].rx_buf@.len()
+                } by {
+                    lemma_entries_map_at(self.accept_flight@, i);
+                    let cid = self.accept_flight@[i].0;
+                    lemma_entries_dom_index(old(self).accept_flight@, cid);
+                    let old_i = choose|old_i: int| 0 <= old_i < old(self).accept_flight@.len()
+                        && old(self).accept_flight@[old_i].0 == cid;
+                    lemma_entries_map_at(old(self).accept_flight@, old_i);
+                    old(self).lemma_inv_flight_at(old_i);
+                };
+            }
+        }
+    }
+
     pub(super) fn handle_accept_commit(&mut self, connection: ConnId, generation: Launch, consumed: usize)
         requires
             old(self).inv(),

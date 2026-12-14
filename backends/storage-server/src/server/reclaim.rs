@@ -3465,6 +3465,20 @@ impl Server {
                 CreditOutput::Booked { .. } | CreditOutput::Settled { .. } => {}
             }
         }
+        // Expire any pending `ReclaimQueue` demands still owned by each given-up target epoch
+        // immediately on rollback rather than waiting until `Stage::RolledBack`: otherwise those
+        // demands keep target engine threads blocked in `StorageServer` and keep standing reclaim
+        // demands armed against the rolling-back previous epoch.
+        for &epoch in epochs {
+            self.step_reclaim(ReclaimInput::Expire {
+                deployment: dep_id,
+                epoch,
+            });
+        }
+        let deferred_locs = self.reclaim.queue.deferred_exhausted_gpus();
+        for loc in deferred_locs {
+            self.replay_deferred_exhausted(loc);
+        }
         self.on_any_gpu_space_freed();
         Ok(Handling::ok(Response::GivenUp))
     }

@@ -212,6 +212,16 @@ AcceptNeedMore(c) ==
     /\ lastEvent' = "NeedMore"
     /\ UNCHANGED <<daemonVars, engineAlive, engineGen, lossCount, delivered, written, peeked>>
 
+\* An in-flight call was abandoned before deciding (e.g. cancelled while draining for daemon exec):
+\* clear the in-flight call without advancing peekOff so unread bytes remain eligible for retry.
+AcceptAbandon(c) ==
+    /\ ~execing
+    /\ engineAlive
+    /\ acceptFlight[c].active
+    /\ acceptFlight' = [acceptFlight EXCEPT ![c] = NoFlight]
+    /\ lastEvent' = "Abandon"
+    /\ UNCHANGED <<daemonVars, engineAlive, engineGen, lossCount, peekOff, delivered, written, peeked>>
+
 \* The handler consumed k bytes from the front of the call's frame (a request; the bytes after
 \* it may start the next, pipelined one) and drops the frame: the commit ends the peek.
 AcceptCommit(c, k) ==
@@ -419,6 +429,7 @@ Next ==
     \/ \E c \in Conns, b \in Bytes : SocketRead(c, b)
     \/ \E c \in Conns, n \in 1..MaxIn : AcceptStart(c, n)
     \/ \E c \in Conns : AcceptNeedMore(c)
+    \/ \E c \in Conns : AcceptAbandon(c)
     \/ \E c \in Conns, k \in 1..MaxIn : AcceptCommit(c, k)
     \/ \E c \in Conns, b \in Bytes : HandlerRespond(c, b)
     \/ \E c \in Conns, k \in 1..MaxOut : SocketWrite(c, k)

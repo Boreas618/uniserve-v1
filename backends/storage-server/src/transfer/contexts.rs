@@ -509,16 +509,38 @@ impl Slot {
         drop(state);
 
         // The caller's hold keeps the slot's holders above 0 meanwhile, so
-        // no close runs beside the start.
+        // no close runs beside the start. Guard the Retaining phase so even an unwind settles
+        // `TransferContext` via `FinishRetain { succeeded: false }` instead of wedging waiters.
+        struct RetainPhaseGuard<'a> {
+            slot: &'a Arc<Slot>,
+            settled: bool,
+        }
+        impl Drop for RetainPhaseGuard<'_> {
+            fn drop(&mut self) {
+                if !self.settled {
+                    self.slot.finish_retain(None);
+                }
+            }
+        }
+        let mut phase_guard = RetainPhaseGuard {
+            slot: self,
+            settled: false,
+        };
         let started = start();
+        phase_guard.settled = true;
+        self.finish_retain(started.as_ref().ok().cloned());
+        started
+    }
+
+    fn finish_retain(self: &Arc<Self>, session: Option<Arc<Session>>) {
         let (mut enqueue, mut notify) = (false, false);
         {
             let mut state = self.lock();
             state.core.take(ContextInput::FinishRetain {
-                succeeded: started.is_ok(),
+                succeeded: session.is_some(),
             });
-            if let Ok(session) = &started {
-                state.session = Some(Arc::clone(session));
+            if let Some(session) = session {
+                state.session = Some(session);
             }
             while let Some(output) = state.core.next() {
                 match output {
@@ -534,7 +556,6 @@ impl Slot {
         if enqueue {
             self.enqueue_release();
         }
-        started
     }
 
     /// The moment the Transfer Server starts to hold the GPU's context: it enters the GPU's
@@ -714,10 +735,8 @@ impl Slot {
                 match state.core.next() {
                     Some(ContextOutput::BeginRelease { stopping }) => {
                         let Some(session) = state.session.take() else {
-                            state.core.take(ContextInput::FinishRelease);
-                            while state.core.next().is_some() {}
                             drop(state);
-                            self.changed.notify_all();
+                            self.finish_release();
                             return;
                         };
                         break (session, stopping);
@@ -730,14 +749,40 @@ impl Slot {
                 }
             }
         };
+        struct ReleasePhaseGuard<'a> {
+            slot: &'a Slot,
+            settled: bool,
+        }
+        impl Drop for ReleasePhaseGuard<'_> {
+            fn drop(&mut self) {
+                if !self.settled {
+                    self.slot.finish_release();
+                }
+            }
+        }
+        let mut phase_guard = ReleasePhaseGuard {
+            slot: self,
+            settled: false,
+        };
         self.release(background, &session, stopping);
+        phase_guard.settled = true;
+        self.finish_release();
+    }
+
+    fn finish_release(&self) {
         let mut notify = false;
         {
             let mut state = self.lock();
             state.core.take(ContextInput::FinishRelease);
             while let Some(output) = state.core.next() {
-                if output == ContextOutput::NotifyChanged {
-                    notify = true;
+                match output {
+                    ContextOutput::NotifyChanged => notify = true,
+                    other => {
+                        debug_assert!(
+                            false,
+                            "unexpected TransferContext output from FinishRelease: {other:?}"
+                        );
+                    }
                 }
             }
         }
