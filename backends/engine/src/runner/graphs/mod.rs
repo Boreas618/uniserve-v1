@@ -2415,6 +2415,11 @@ impl Graphs {
         if self.device.is_none() {
             return Ok(Ok(PlanCost::default()));
         }
+        // Hold `CAPTURE_PLAN_GATE` Side B once across the entire per-bucket shadow planning walk:
+        // this runs inside a quiescent serving micro-window (`with_quiescent_serving_devices`), so
+        // acquiring it per-op would let concurrent background graph captures interleave between
+        // dozens of layers and stall parked serving workers for hundreds of milliseconds.
+        let _plan_gate = platform::driver_gate::enter_plan("shadow_plan");
         let walked = self.walk_once(background, runner, bucket, kernels, region, &mut forward);
         if let Some(wanted) = region.take_wanted() {
             return Ok(Err(wanted));

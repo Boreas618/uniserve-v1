@@ -1480,22 +1480,26 @@ impl ConnectionManager {
             };
             // An exec abandoned the call: it consumed nothing, and its bytes stay unread.
             let Some(decision) = decided else {
-                self.need_more(call, frame);
+                self.need_more(call, frame, 0);
                 return;
             };
 
-            // What the call decided replaces what the previous one awaited.
+            // What the call decided replaces what the previous one awaited, applied strictly under
+            // the state lock only when the machine accepts this call's generation so a stale call
+            // finishing after `restart_engine` never overwrites the new generation's `awaited`.
             let awaited = match decision {
                 ByteDecision::NeedBytes { total } => total,
                 _ => 0,
             };
-            if let Some(conn) = service::lock(&self.state).live.get_mut(&id) {
-                conn.awaited = awaited;
-            }
             match decision {
                 ByteDecision::NeedMore | ByteDecision::NeedBytes { .. } => {
-                    self.need_more(call, frame);
-                    return;
+                    self.need_more(call, frame, awaited);
+                    // Re-check the loop header instead of returning: while a spawned
+                    // `drive_pending`/`drive_if_pending` call awaited its async consumer, the
+                    // socket reader (`on_socket_read`) may have buffered the remaining bytes of
+                    // the frame (whose own `AcceptStart` was declined while this call was in
+                    // flight). If nothing new arrived (or `len < awaited`), the loop top exits
+                    // immediately.
                 }
                 ByteDecision::Commit {
                     consumed,
@@ -1508,6 +1512,9 @@ impl ConnectionManager {
                         if refusal(&outputs).is_some() {
                             false
                         } else {
+                            if let Some(conn) = state.live.get_mut(&id) {
+                                conn.awaited = 0;
+                            }
                             if !response.is_empty() {
                                 self.respond_committed(&mut state, id, generation, response);
                             }
@@ -1546,6 +1553,9 @@ impl ConnectionManager {
                                     || self
                                         .respond_committed(&mut state, id, generation, initial) =>
                             {
+                                if let Some(conn) = state.live.get_mut(&id) {
+                                    conn.awaited = 0;
+                                }
                                 Some(delivered)
                             }
                             _ => None,
@@ -1564,6 +1574,9 @@ impl ConnectionManager {
                     if refusal(&outputs).is_some() {
                         return;
                     }
+                    if let Some(conn) = state.live.get_mut(&id) {
+                        conn.awaited = 0;
+                    }
                     if !response.is_empty() {
                         self.respond_committed(&mut state, id, generation, response);
                     }
@@ -1575,14 +1588,16 @@ impl ConnectionManager {
     }
 
     /// Answers `call` that its handler needs more bytes: the machine records the call's bytes as
-    /// peeked, and the connection keeps `frame`, which the next call's segment continues.
-    fn need_more(&self, call: Call, frame: Vec<u8>) {
+    /// peeked, and the connection keeps `frame` and `awaited` only when the machine accepted the
+    /// transition for `call`'s generation.
+    fn need_more(&self, call: Call, frame: Vec<u8>, awaited: usize) {
         let id = call.connection();
         let mut state = service::lock(&self.state);
         let outputs = state.step(call.need_more());
         if refusal(&outputs).is_none()
             && let Some(conn) = state.live.get_mut(&id)
         {
+            conn.awaited = awaited;
             conn.peeked = frame;
         }
     }

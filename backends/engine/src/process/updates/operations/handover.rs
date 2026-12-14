@@ -1346,57 +1346,76 @@ pub(crate) fn release(
     command: u64,
     objects: &[u64],
 ) -> Result<()> {
-    let serial = releasing_locks(parts, gpu);
-    let _serial: Vec<_> = serial.iter().map(|mutex| lock(mutex)).collect();
+    let mut pending_releases = crate::process::topology::binding::PendingSegmentReleases::empty();
+    let release_outcome: Result<u64> = (|| {
+        let serial = releasing_locks(parts, gpu);
+        let _serial: Vec<_> = serial.iter().map(|mutex| lock(mutex)).collect();
 
-    // Step-page chunks are named apart from the regions' tail segments and released on their
-    // own, wherever the plan lists them.
-    let (chunks, segments): (Vec<u64>, Vec<u64>) = objects
-        .iter()
-        .partition(|&&id| handover_steps::is_step_object(id));
-    let mut freed = if chunks.is_empty() {
-        0
-    } else {
-        handover_steps::release(parts, gpu, &chunks)?
-    };
-    let mut by_region: BTreeMap<u8, BTreeSet<usize>> = BTreeMap::new();
-    for &id in &segments {
-        let (region, segment) = object_parts(id);
-        by_region.entry(region).or_default().insert(segment);
-    }
-    let regions = regions_on(parts, gpu)?;
-    for (number, segments) in &by_region {
-        let Some(&from) = segments.first() else {
-            continue;
+        // Step-page chunks are named apart from the regions' tail segments and released on their
+        // own, wherever the plan lists them.
+        let (chunks, segments): (Vec<u64>, Vec<u64>) = objects
+            .iter()
+            .partition(|&&id| handover_steps::is_step_object(id));
+        let mut freed = if chunks.is_empty() {
+            0
+        } else {
+            handover_steps::release(parts, gpu, &chunks)?
         };
-        // A segment the region no longer holds was released already, by the release of the same
-        // object on another GPU the region spans.
-        let Some(region) = regions.iter().find(|region| region.number == *number) else {
-            continue;
-        };
-        if from >= region.table.len() {
-            continue;
+        let mut by_region: BTreeMap<u8, BTreeSet<usize>> = BTreeMap::new();
+        for &id in &segments {
+            let (region, segment) = object_parts(id);
+            by_region.entry(region).or_default().insert(segment);
         }
-        let missing: Vec<usize> = (from..region.table.len())
-            .filter(|segment| !segments.contains(segment))
-            .collect();
-        if !missing.is_empty() {
-            bail!(
-                "the release of region {number} from segment {from} names no segment {missing:?}: \
-                 a region gives its tail back from the end"
-            );
+        let regions = regions_on(parts, gpu)?;
+        for (number, segments) in &by_region {
+            let Some(&from) = segments.first() else {
+                continue;
+            };
+            // A segment the region no longer holds was released already, by the release of the
+            // same object on another GPU the region spans.
+            let Some(region) = regions.iter().find(|region| region.number == *number) else {
+                continue;
+            };
+            if from >= region.table.len() {
+                continue;
+            }
+            let missing: Vec<usize> = (from..region.table.len())
+                .filter(|segment| !segments.contains(segment))
+                .collect();
+            if !missing.is_empty() {
+                bail!(
+                    "the release of region {number} from segment {from} names no segment \
+                     {missing:?}: a region gives its tail back from the end"
+                );
+            }
+            let (region_freed, pending) = release_tail(parts, gpu, region, from)?;
+            freed = freed.saturating_add(region_freed);
+            pending_releases.extend(pending);
         }
-        freed = freed.saturating_add(release_tail(parts, gpu, region, from)?);
-    }
-    {
-        let mut plans = lock(parts.plans);
-        if let Some(plan) = plans.gpus.get_mut(&gpu) {
-            plan.objects
-                .retain(|object| !objects.contains(&object.id()));
-            plan.chunks.retain(|chunk| !objects.contains(&chunk.id()));
-            plan.order.retain(|id| !objects.contains(id));
+        {
+            let mut plans = lock(parts.plans);
+            if let Some(plan) = plans.gpus.get_mut(&gpu) {
+                plan.objects
+                    .retain(|object| !objects.contains(&object.id()));
+                plan.chunks.retain(|chunk| !objects.contains(&chunk.id()));
+                plan.order.retain(|id| !objects.contains(id));
+            }
         }
-    }
+        Ok(freed)
+    })();
+
+    // Execute deferred `cuMemUnmap`, `cuMemRelease`, Storage Server retention release, and free
+    // slab teardown strictly after dropping both `WeightBinding::restructure` and
+    // `releasing_locks` (`_serial`) so sibling GPU handlers sharing a multi-GPU group (e.g.
+    // TP4/TEP4) never serialize behind 900+ ms VMM teardown, while still completing before
+    // `command_done` reports the freed memory to the Storage Server.
+    let finish_outcome = pending_releases.finish();
+    let _ = parts
+        .binding
+        .release_free_slabs_for_gpu(parts.background, gpu, u64::MAX);
+    let freed = release_outcome?;
+    finish_outcome?;
+
     tracing::info!(
         gpu = %platform::DeviceUuid(gpu),
         command,
@@ -1409,17 +1428,34 @@ pub(crate) fn release(
 
 /// Releases the segments of `region` from `from` on: demotes the cached blocks no request holds
 /// there to the switch's host memory, bounds the region at `from`, which it reaches once the
-/// pool's shrink evicted them, and withdraws and releases the segments on every rank. A dual
-/// arena's writable half clears any unheld blocking cached blocks in its borrowed slots and gives
-/// the handles it borrows of `region` back via three-phase page relocation
-/// ([`empty_writable_tail`], [`give_back`]). Returns the bytes freed on `gpu`.
-fn release_tail(parts: &Parts<'_>, gpu: [u8; 16], region: &Region, from: usize) -> Result<u64> {
+/// pool's shrink evicted them, and withdraws and detaches the segments on every rank, returning
+/// the bytes freed on `gpu` together with deferred VMM/retention teardown to run after releasing
+/// both `WeightBinding::restructure` and `releasing_locks`. A dual arena's writable half clears
+/// any unheld blocking cached blocks in its borrowed slots and gives the handles it borrows of
+/// `region` back via three-phase page relocation ([`empty_writable_tail`], [`give_back`]).
+fn release_tail(
+    parts: &Parts<'_>,
+    gpu: [u8; 16],
+    region: &Region,
+    from: usize,
+) -> Result<(
+    u64,
+    crate::process::topology::binding::PendingSegmentReleases,
+)> {
     empty_writable_tail(parts, gpu, region)?;
     release_segments(parts, gpu, region, from)
 }
 
 /// The release of [`release_tail`] once the writable half of a dual arena emptied its tail.
-fn release_segments(parts: &Parts<'_>, gpu: [u8; 16], region: &Region, from: usize) -> Result<u64> {
+fn release_segments(
+    parts: &Parts<'_>,
+    gpu: [u8; 16],
+    region: &Region,
+    from: usize,
+) -> Result<(
+    u64,
+    crate::process::topology::binding::PendingSegmentReleases,
+)> {
     let inbox = parts
         .schedulers
         .get(region.scheduler)
@@ -1447,54 +1483,80 @@ fn release_segments(parts: &Parts<'_>, gpu: [u8; 16], region: &Region, from: usi
     }
 
     let mut held = parts.binding.restructuring_groups(&region.groups);
-    // The writable half gives back, under the lock the release runs under, every handle it
-    // borrows of this region: the dual pool releases none of them while it maps one. Its slots
-    // from the floor on hold no page: the requests that held one were handed over, its cached
-    // blocks there were demoted, and its bound keeps every new page below the floor. A handle it
-    // borrowed after its tail was emptied lies above the floor and holds no page either.
-    if let Some(writable) = writable_of(parts, region)?
-        && writable.layout.peer_borrowed > 0
-    {
-        let refused = match give_back(parts, &mut held, region, &writable)? {
-            epoch::PeerTailReturn::Ready { .. } => None,
-            epoch::PeerTailReturn::Held { reach, .. } => {
-                Some(format!("its pages still reach unit {reach}"))
+    let (reached, before) = loop {
+        // The writable half gives back, under the lock the release runs under, every handle it
+        // borrows of this region: the dual pool releases none of them while it maps one. Its slots
+        // from the floor on hold no page: the requests that held one were handed over, its cached
+        // blocks there were demoted, and its bound keeps every new page below the floor. A handle
+        // it borrowed after its tail was emptied lies above the floor and holds no page either.
+        if let Some(writable) = writable_of(parts, region)?
+            && writable.layout.peer_borrowed > 0
+        {
+            let refused = match give_back(parts, &mut held, region, &writable)? {
+                epoch::PeerTailReturn::Ready { .. } => None,
+                epoch::PeerTailReturn::Held { reach, .. } => {
+                    Some(format!("its pages still reach unit {reach}"))
+                }
+                epoch::PeerTailReturn::HeldWritable { running_reach, .. } => Some(format!(
+                    "its running requests' pages still reach unit {running_reach}"
+                )),
+                _ => Some("its return ended before it gave every handle back".to_owned()),
+            };
+            if let Some(cause) = refused {
+                bail!(
+                    "the writable half (region {}) of region {}'s dual arena cannot give back the \
+                     {} handles it borrows by unmapping its slots from its floor at unit {} on: \
+                     {cause}",
+                    writable.region,
+                    region.number,
+                    writable.layout.peer_borrowed,
+                    writable.floor_units()
+                );
             }
-            epoch::PeerTailReturn::HeldWritable { running_reach, .. } => Some(format!(
-                "its running requests' pages still reach unit {running_reach}"
-            )),
-            _ => Some("its return ended before it gave every handle back".to_owned()),
-        };
-        if let Some(cause) = refused {
-            bail!(
-                "the writable half (region {}) of region {}'s dual arena cannot give back the {} \
-                 handles it borrows by unmapping its slots from its floor at unit {} on: {cause}",
-                writable.region,
-                region.number,
-                writable.layout.peer_borrowed,
-                writable.floor_units()
-            );
         }
-    }
-    // Re-confirm the bound under `restructuring()` right before withdrawing segments: another
-    // GPU's concurrent release, growth, or dual-arena expansion may have run while this command
-    // waited for `restructuring()`, leaving the pool's region spanning `from` again.
-    let bounded_locked = ask_one(inbox, region.scheduler, |reply| {
-        Message::Bound(region.number, kept, None, BoundMode::Wait, reply)
-    })?;
-    let reached = match bounded_locked {
-        Bounded::Reached(units) => units,
-        Bounded::Ended(units) if units <= kept => units,
-        other => bail!(
-            "region {} did not remain at the {kept} units a release from segment {from} keeps \
-             under restructuring lock: {other:?}",
-            region.number
-        ),
+        let layout_before = parts.binding.dual_layout(&region.groups, region.number)?;
+        let tables_before = segment_table_lens(
+            &parts
+                .binding
+                .segment_tables(&region.groups, region.number)?,
+        );
+        // Re-confirm the bound strictly outside `restructuring_groups` (`held.unlocked`, per
+        // `binding/mod.rs`) so a paused or slow worker step never holds `Restructuring` across a
+        // blocking scheduler wait. After re-acquiring `held`, verify no concurrent growth,
+        // dual-arena expansion, or peer borrow mutated the region while unlocked.
+        let bounded_locked = held.unlocked(|| {
+            ask_one(inbox, region.scheduler, |reply| {
+                Message::Bound(region.number, kept, None, BoundMode::Wait, reply)
+            })
+        })?;
+        let reached = match bounded_locked {
+            Bounded::Reached(units) => units,
+            Bounded::Ended(units) if units <= kept => units,
+            other => bail!(
+                "region {} did not remain at the {kept} units a release from segment {from} keeps \
+                 under restructuring lock: {other:?}",
+                region.number
+            ),
+        };
+        let layout_after = parts.binding.dual_layout(&region.groups, region.number)?;
+        let tables_after = segment_table_lens(
+            &parts
+                .binding
+                .segment_tables(&region.groups, region.number)?,
+        );
+        let peer_reborrowed =
+            writable_of(parts, region)?.is_some_and(|writable| writable.layout.peer_borrowed > 0);
+        if !region_grew_while_unlocked(
+            layout_before.as_ref(),
+            layout_after.as_ref(),
+            &tables_before,
+            &tables_after,
+            peer_reborrowed,
+        ) {
+            break (reached, layout_after);
+        }
     };
     let bounded_mapped = epoch::bounded_mapped_segments(&region.table, region.reserved, reached);
-    // What the release starts from: the units the bound reached, and, for a dual arena, how many
-    // of this half's handles the other half maps, which a withdrawal of their segments meets.
-    let before = parts.binding.dual_layout(&region.groups, region.number)?;
     tracing::info!(
         gpu = %platform::DeviceUuid(gpu),
         region = region.number,
@@ -1555,16 +1617,13 @@ fn release_segments(parts: &Parts<'_>, gpu: [u8; 16], region: &Region, from: usi
             layout.safe_keep_owned(first, bounded_mapped)
         }
     });
-    parts.binding.release_segments_bounded(
+    let (_, pending) = parts.binding.release_segments_bounded_deferred(
         parts.background,
         &region.groups,
         region.number,
         keep_owned,
         bounded_mapped,
     )?;
-    let _ = parts
-        .binding
-        .release_free_slabs_for_gpu(parts.background, gpu, u64::MAX);
     parts
         .binding
         .place_peers(parts.head, Some(&region.groups))?;
@@ -1615,10 +1674,55 @@ fn release_segments(parts: &Parts<'_>, gpu: [u8; 16], region: &Region, from: usi
             .send(Message::Fence(writable.region, ranges))
             .map_err(|_| stopped(writable.scheduler))?;
     }
-    withdrawn.context("withdrawing the released KV tail segments")?;
-    Ok((released_from..region.table.len())
-        .map(|segment| region.segment_bytes(segment))
-        .sum())
+    drop(held);
+    if let Err(error) = withdrawn.context("withdrawing the released KV tail segments") {
+        let _ = pending.finish();
+        return Err(error);
+    }
+    Ok((
+        (released_from..region.table.len())
+            .map(|segment| region.segment_bytes(segment))
+            .sum(),
+        pending,
+    ))
+}
+
+fn segment_table_lens(
+    tables: &[Option<crate::storage::pool::info::CacheTable>],
+) -> Vec<(usize, u32)> {
+    tables
+        .iter()
+        .map(|table| {
+            table
+                .as_ref()
+                .map_or((0, 0), |table| (table.segments.len(), table.mapped))
+        })
+        .collect()
+}
+
+fn region_grew_while_unlocked(
+    before: Option<&crate::storage::pool::info::DualLayout>,
+    after: Option<&crate::storage::pool::info::DualLayout>,
+    tables_before: &[(usize, u32)],
+    tables_after: &[(usize, u32)],
+    peer_reborrowed: bool,
+) -> bool {
+    if peer_reborrowed {
+        return true;
+    }
+    let dual_grew = match (before, after) {
+        (Some(before), Some(after)) => after.mapped > before.mapped || after.owned > before.owned,
+        (None, Some(_)) => true,
+        _ => false,
+    };
+    if dual_grew {
+        return true;
+    }
+    tables_before.len() != tables_after.len()
+        || tables_before
+            .iter()
+            .zip(tables_after)
+            .any(|(&(len_b, mapped_b), &(len_a, mapped_a))| len_a > len_b || mapped_a > mapped_b)
 }
 
 /// Empties every page of the writable half of `region`'s dual arena that would block relocation
@@ -2129,5 +2233,68 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn region_grew_while_unlocked_detects_growth_and_reborrow_and_accepts_shrink() {
+        let base = crate::storage::pool::info::DualLayout {
+            peer_region: 1,
+            mapped: 10,
+            peer_mapped: 10,
+            peer_borrowed: 0,
+            peer_borrowed_floor: 10,
+            peer_borrowed_slots: Vec::new(),
+            peer_relocation_aliases: Vec::new(),
+            parked_owned: 0,
+            peer_parked_owned: 0,
+            borrowed_tail: 0,
+            owned: 10,
+            seg_units: 64,
+        };
+        assert!(!region_grew_while_unlocked(
+            Some(&base),
+            Some(&base),
+            &[(10, 10), (10, 10)],
+            &[(10, 10), (10, 10)],
+            false
+        ));
+        let shrunk = crate::storage::pool::info::DualLayout {
+            mapped: 8,
+            owned: 8,
+            ..base.clone()
+        };
+        assert!(!region_grew_while_unlocked(
+            Some(&base),
+            Some(&shrunk),
+            &[(10, 10), (10, 10)],
+            &[(8, 8), (8, 8)],
+            false
+        ));
+        let grown = crate::storage::pool::info::DualLayout {
+            mapped: 11,
+            owned: 11,
+            ..base.clone()
+        };
+        assert!(region_grew_while_unlocked(
+            Some(&base),
+            Some(&grown),
+            &[(10, 10), (10, 10)],
+            &[(10, 10), (10, 10)],
+            false
+        ));
+        assert!(region_grew_while_unlocked(
+            None,
+            None,
+            &[(10, 10), (10, 10)],
+            &[(10, 10), (11, 11)],
+            false
+        ));
+        assert!(region_grew_while_unlocked(
+            Some(&base),
+            Some(&base),
+            &[(10, 10), (10, 10)],
+            &[(10, 10), (10, 10)],
+            true
+        ));
     }
 }

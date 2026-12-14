@@ -781,7 +781,7 @@ pub fn enter_capture(background: &Background) -> CaptureGuard {
 
 /// Attempts to enter planning / library load (Tier 1 Side B, re-entrant on the same thread).
 #[track_caller]
-pub(crate) fn try_enter_plan(tag: &'static str) -> Result<PlanGuard, GateError> {
+pub fn try_enter_plan(tag: &'static str) -> Result<PlanGuard, GateError> {
     let caller = Location::caller();
     let mut ts = LOCK_STATE.get();
     let outer = lock_flag(&mut ts, ThreadLockInput::EnterPlan)?;
@@ -800,7 +800,7 @@ pub(crate) fn try_enter_plan(tag: &'static str) -> Result<PlanGuard, GateError> 
 }
 
 #[track_caller]
-pub(crate) fn enter_plan(tag: &'static str) -> PlanGuard {
+pub fn enter_plan(tag: &'static str) -> PlanGuard {
     try_enter_plan(tag)
         .unwrap_or_else(|err| panic!("planning/library op `{tag}` violated lock order: {err:?}"))
 }
@@ -1613,6 +1613,88 @@ mod tests {
         assert!(
             !capture_eager_overlap.load(Ordering::Acquire),
             "background Capture overlapped foreground Eager on CAPTURE_PLAN_GATE"
+        );
+    }
+
+    /// Regression for P0 #4 (W3/W5 807-942ms `hlse.worker.sanitizer_slot` stall): holding one
+    /// outer `enter_plan("shadow_plan")` across a multi-op planning walk prevents concurrent
+    /// background capture threads from interleaving between inner `run_plan_gated` calls, with
+    /// zero capture/plan overlap and prompt capture resumption on drop.
+    #[test]
+    fn outer_enter_plan_coalesces_inner_run_plan_gated_against_concurrent_captures() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let captures_active = Arc::new(AtomicUsize::new(0));
+        let plan_holding = Arc::new(AtomicBool::new(false));
+        let interleaved = Arc::new(AtomicUsize::new(0));
+        let overlap = Arc::new(AtomicBool::new(false));
+        let captures_completed = Arc::new(AtomicUsize::new(0));
+
+        let mut capturers = Vec::new();
+        for _ in 0..4 {
+            let stop = Arc::clone(&stop);
+            let active = Arc::clone(&captures_active);
+            let holding = Arc::clone(&plan_holding);
+            let interleaved = Arc::clone(&interleaved);
+            let completed = Arc::clone(&captures_completed);
+            capturers.push(thread::spawn(move || {
+                crate::background::run(crate::Admission::Immediate, |background| {
+                    while !stop.load(Ordering::Acquire) {
+                        let _cap = super::enter_capture(background);
+                        if holding.load(Ordering::Acquire) {
+                            interleaved.fetch_add(1, Ordering::AcqRel);
+                        }
+                        active.fetch_add(1, Ordering::AcqRel);
+                        thread::yield_now();
+                        active.fetch_sub(1, Ordering::AcqRel);
+                        completed.fetch_add(1, Ordering::AcqRel);
+                    }
+                });
+            }));
+        }
+
+        // Wait until background capture threads are actively cycling on Side A.
+        while captures_completed.load(Ordering::Acquire) == 0 {
+            thread::yield_now();
+        }
+
+        {
+            let _outer = super::enter_plan("shadow_plan");
+            plan_holding.store(true, Ordering::Release);
+            for _ in 0..40 {
+                super::run_plan_gated(true, || {
+                    if captures_active.load(Ordering::Acquire) > 0 {
+                        overlap.store(true, Ordering::Release);
+                    }
+                });
+                thread::yield_now();
+            }
+            plan_holding.store(false, Ordering::Release);
+        }
+
+        // Verify background capture threads resume cleanly once the outer plan guard drops.
+        let after_drop = captures_completed.load(Ordering::Acquire);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while captures_completed.load(Ordering::Acquire) == after_drop {
+            assert!(
+                Instant::now() < deadline,
+                "background capture threads did not resume after outer enter_plan dropped"
+            );
+            thread::yield_now();
+        }
+
+        stop.store(true, Ordering::Release);
+        for h in capturers {
+            h.join().expect("capture thread must not panic");
+        }
+
+        assert!(
+            !overlap.load(Ordering::Acquire),
+            "inner run_plan_gated overlapped active capture under outer enter_plan"
+        );
+        assert_eq!(
+            interleaved.load(Ordering::Acquire),
+            0,
+            "background capture interleaved between inner run_plan_gated calls while outer enter_plan was held"
         );
     }
 }
