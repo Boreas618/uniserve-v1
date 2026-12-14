@@ -2352,3 +2352,228 @@ fn quiescent_serving_window_coordinates_cross_host_scheduler_and_peer_serving_wo
         upstream.close();
     });
 }
+
+#[test]
+fn teardown_mode_aborts_communicators_on_unagreed_multihost_exit_while_reclaiming_healthy_gpu() {
+    use super::rank::{TeardownMode, teardown_mode_for_exit};
+
+    // Single-host healthy exits always run orderly collective destroy across local threads.
+    assert_eq!(
+        teardown_mode_for_exit(false, true, false),
+        TeardownMode::Orderly
+    );
+    assert_eq!(
+        teardown_mode_for_exit(false, false, false),
+        TeardownMode::Orderly
+    );
+
+    // Multi-host agreed orderly shutdown (`SanitizerRequest::Shutdown`) runs collective destroy.
+    assert_eq!(
+        teardown_mode_for_exit(true, true, false),
+        TeardownMode::Orderly
+    );
+
+    // Multi-host unagreed exit (cancellation, peer loss, broken channel, failed Shutdown relay,
+    // or early unwind) MUST abort communicators non-collectively while still reclaiming healthy
+    // local GPU memory (`reclaims_local_gpu() == true`).
+    let unagreed_multi = teardown_mode_for_exit(true, false, false);
+    assert_eq!(unagreed_multi, TeardownMode::AbortCollective);
+    assert!(unagreed_multi.aborts_communicators());
+    assert!(unagreed_multi.reclaims_local_gpu());
+
+    // Any sticky local GPU fault selects `Faulted` regardless of host count or agreement.
+    for spans_hosts in [false, true] {
+        for orderly_agreed in [false, true] {
+            let faulted = teardown_mode_for_exit(spans_hosts, orderly_agreed, true);
+            assert_eq!(faulted, TeardownMode::Faulted);
+            assert!(faulted.aborts_communicators());
+            assert!(!faulted.reclaims_local_gpu());
+        }
+    }
+}
+
+#[test]
+fn multihost_shared_root_selection_preload_runs_only_on_leader_and_broadcasts_to_members() {
+    use std::net::TcpListener;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use crate::process::control::host::CancelSignal;
+
+    use super::super::group::{Leader, Lost, Member, Peers};
+    use super::super::progress::Progress;
+    use super::replay::preload_selections_with;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let endpoint = listener.local_addr().unwrap().to_string();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let cancel_leader = Arc::new(CancelSignal::default());
+    let cancel_member = Arc::new(CancelSignal::default());
+    let lost: Lost = Arc::new(|_| {});
+    let progress = Arc::new(Progress::default());
+
+    let accept_cancel = Arc::clone(&cancel_leader);
+    let accept_lost = Arc::clone(&lost);
+    let accept_thread = std::thread::spawn(move || {
+        Leader::accept(&listener, (1, 77), deadline, &accept_lost, &accept_cancel).unwrap()
+    });
+    let (member, _req_rx) = Member::connect(
+        &endpoint,
+        (77, 4, "peer-host"),
+        deadline,
+        &progress,
+        &lost,
+        &cancel_member,
+    )
+    .unwrap();
+    let leader = Arc::new(accept_thread.join().unwrap());
+    let leader_peers = Peers::leader(leader, cancel_leader);
+    let member_peers = Peers::member(member, cancel_member);
+
+    // Case 1: Shared Lustre/NFS selection roots -> ONLY leader touches disk for the union of all
+    // hosts' bound modules, and member imports the leader's snapshot in memory with ZERO disk I/O.
+    let shared_roots = Some((vec!["/shared/ro".to_owned()], "/shared/rw".to_owned()));
+    let leader_disk_calls = Arc::new(AtomicUsize::new(0));
+    let member_disk_calls = Arc::new(AtomicUsize::new(0));
+    let leader_seen_modules = Arc::new(Mutex::new(Vec::<String>::new()));
+    let member_imported = Arc::new(Mutex::new(Vec::<(String, String, Vec<u8>)>::new()));
+
+    let leader_peers_ref = &leader_peers;
+    let member_peers_ref = &member_peers;
+    let (l_res, m_res) = std::thread::scope(|scope| {
+        let l_roots = shared_roots.clone();
+        let l_disk = Arc::clone(&leader_disk_calls);
+        let l_mods = Arc::clone(&leader_seen_modules);
+        let leader_handle = scope.spawn(move || {
+            preload_selections_with(
+                leader_peers_ref,
+                true,
+                l_roots,
+                vec!["mod_a".to_owned()],
+                |mods| {
+                    l_disk.fetch_add(1, Ordering::SeqCst);
+                    *l_mods.lock().unwrap() = mods.to_vec();
+                    Ok(2)
+                },
+                |mods| {
+                    assert_eq!(mods, &["mod_a".to_owned(), "mod_b".to_owned()]);
+                    vec![
+                        ("mod_a".to_owned(), "p1".to_owned(), b"algo1".to_vec()),
+                        ("mod_b".to_owned(), "p2".to_owned(), b"algo2".to_vec()),
+                    ]
+                },
+                |_| unreachable!("leader must not import its own broadcast"),
+            )
+        });
+        let m_roots = shared_roots.clone();
+        let m_disk = Arc::clone(&member_disk_calls);
+        let m_imp = Arc::clone(&member_imported);
+        let member_handle = scope.spawn(move || {
+            preload_selections_with(
+                member_peers_ref,
+                true,
+                m_roots,
+                vec!["mod_b".to_owned()],
+                |_| {
+                    m_disk.fetch_add(1, Ordering::SeqCst);
+                    panic!("member must never perform disk preload when sharing roots with leader")
+                },
+                |_| unreachable!("member must not snapshot for broadcast"),
+                |entries| {
+                    let count = entries.len();
+                    *m_imp.lock().unwrap() = entries;
+                    count
+                },
+            )
+        });
+        (
+            leader_handle.join().unwrap().unwrap(),
+            member_handle.join().unwrap().unwrap(),
+        )
+    });
+    assert!(l_res && m_res);
+    assert_eq!(leader_disk_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(member_disk_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        *leader_seen_modules.lock().unwrap(),
+        vec!["mod_a".to_owned(), "mod_b".to_owned()]
+    );
+    assert_eq!(
+        *member_imported.lock().unwrap(),
+        vec![
+            ("mod_a".to_owned(), "p1".to_owned(), b"algo1".to_vec()),
+            ("mod_b".to_owned(), "p2".to_owned(), b"algo2".to_vec()),
+        ]
+    );
+
+    // Case 2: Disjoint local roots -> each host with pending buckets preloads locally.
+    let l_local_calls = Arc::new(AtomicUsize::new(0));
+    let m_local_calls = Arc::new(AtomicUsize::new(0));
+    let (l_disjoint, m_disjoint) = std::thread::scope(|scope| {
+        let l_c = Arc::clone(&l_local_calls);
+        let lh = scope.spawn(move || {
+            preload_selections_with(
+                leader_peers_ref,
+                true,
+                Some((vec![], "/local-leader/rw".to_owned())),
+                vec!["mod_a".to_owned()],
+                |_| {
+                    l_c.fetch_add(1, Ordering::SeqCst);
+                    Ok(1)
+                },
+                |_| unreachable!("disjoint roots must not broadcast"),
+                |_| unreachable!("disjoint roots must not import"),
+            )
+        });
+        let m_c = Arc::clone(&m_local_calls);
+        let mh = scope.spawn(move || {
+            preload_selections_with(
+                member_peers_ref,
+                true,
+                Some((vec![], "/local-member/rw".to_owned())),
+                vec!["mod_b".to_owned()],
+                |_| {
+                    m_c.fetch_add(1, Ordering::SeqCst);
+                    Ok(1)
+                },
+                |_| unreachable!("disjoint roots must not broadcast"),
+                |_| unreachable!("disjoint roots must not import"),
+            )
+        });
+        (lh.join().unwrap().unwrap(), mh.join().unwrap().unwrap())
+    });
+    assert!(l_disjoint && m_disjoint);
+    assert_eq!(l_local_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(m_local_calls.load(Ordering::SeqCst), 1);
+
+    // Case 3: Neither host needs planning -> zero disk reads and returns `false`.
+    let (l_none, m_none) = std::thread::scope(|scope| {
+        let l_roots = shared_roots.clone();
+        let lh = scope.spawn(move || {
+            preload_selections_with(
+                leader_peers_ref,
+                false,
+                l_roots,
+                vec!["mod_a".to_owned()],
+                |_| panic!("no disk read when no host needs plan"),
+                |_| panic!("no snapshot when no host needs plan"),
+                |_| panic!("no import when no host needs plan"),
+            )
+        });
+        let m_roots = shared_roots;
+        let mh = scope.spawn(move || {
+            preload_selections_with(
+                member_peers_ref,
+                false,
+                m_roots,
+                vec!["mod_b".to_owned()],
+                |_| panic!("no disk read when no host needs plan"),
+                |_| panic!("no snapshot when no host needs plan"),
+                |_| panic!("no import when no host needs plan"),
+            )
+        });
+        (lh.join().unwrap().unwrap(), mh.join().unwrap().unwrap())
+    });
+    assert!(!l_none && !m_none);
+}

@@ -35,7 +35,10 @@ use super::candidate::{
 };
 use super::memory::{settle_sanitizer_devices, settle_sanitizer_outside};
 use super::modules::{discover_open_keys, load_golden_modules, preload_open_key_modules};
-use super::rank::{GoldenRank, init_golden_ranks, open_sanitizer_ranks, teardown_ranks};
+use super::rank::{
+    GoldenRank, TeardownMode, init_golden_ranks, open_sanitizer_ranks, teardown_mode_for_exit,
+    teardown_ranks,
+};
 use super::replay::{ReplayRun, evaluate_candidate_tally, run_replay_suites};
 use super::{Built, Failure, meeting};
 
@@ -70,6 +73,9 @@ pub(super) struct Session<'a> {
     /// `(kernel_digest, options_digest)` pairs already verified in this epoch (Gen 0 plus every
     /// admitted candidate generation) for cryptographic isomorphic skip-reverification.
     pub(super) verified_fingerprints: BTreeSet<([u8; 32], [u8; 32])>,
+    /// Whether this session spans multiple hosts (`Peers::spans_hosts()`), so implicit `Drop`
+    /// unwinds abort communicators locally instead of entering collective `ncclCommDestroy`.
+    pub(super) spans_hosts: bool,
 }
 
 impl<'a> Session<'a> {
@@ -223,6 +229,7 @@ impl<'a> Session<'a> {
             publisher,
             golden_full_elapsed,
             verified_fingerprints,
+            spans_hosts: peers.spans_hosts(),
         })
     }
 
@@ -627,24 +634,26 @@ impl<'a> Session<'a> {
         Ok((metrics, verdict))
     }
 
-    /// Performs orderly in-process teardown of every rank's sanitizer GPU resources inside the
-    /// sanitizer's isolated [`platform::StreamScope`] and [`platform::private::PrivateScope`]
-    /// without touching live serving's primary contexts, streams, or VMM pools.
+    /// Performs in-process teardown of every rank's sanitizer GPU resources inside the sanitizer's
+    /// isolated [`platform::StreamScope`] and [`platform::private::PrivateScope`] without touching
+    /// live serving's primary contexts, streams, or VMM pools.
     ///
-    /// When `poisoned` is true (a rank suffered a sticky hardware GPU fault), skips collective
-    /// `ncclCommDestroy` so teardown cannot hang on a faulted context, while still releasing
-    /// outside-quota ledger reservations cleanly.
-    pub(super) fn teardown(mut self, poisoned: bool) {
+    /// - [`TeardownMode::Orderly`]: collective `ncclCommDestroy` + scoped quiesce + VMM flush.
+    /// - [`TeardownMode::AbortCollective`]: non-collective `ncclCommAbort` (never hangs waiting on
+    ///   a cancelled, stuck, or lost peer host) + scoped quiesce + VMM flush on healthy local GPUs.
+    /// - [`TeardownMode::Faulted`]: non-collective `ncclCommAbort`, skips quiesce/flush on a
+    ///   sticky-faulted GPU context, and retires outside-quota ledger reservations cleanly.
+    pub(super) fn teardown(mut self, mode: TeardownMode) {
         let background = self.background;
         let began = Instant::now();
         let devices: Vec<DeviceId> = self.ranks.iter().map(|rank| rank.device).collect();
         let _ = self.discard_staged();
         let ranks = std::mem::take(&mut self.ranks);
-        let private_guards = teardown_ranks(background, ranks, poisoned);
+        let private_guards = teardown_ranks(background, ranks, mode);
 
         let _ = self.compiler.release_unused_images();
         let _ = crate::modules::release_unused_modules();
-        if !poisoned {
+        if mode.reclaims_local_gpu() {
             // Quiesce ONLY the sanitizer's isolated `StreamScope` and flush deferred VMM unmaps;
             // never call `reclaim::begin_discard()` or `PrimaryContext::reset_all()` in-process!
             for &device in &devices {
@@ -671,7 +680,8 @@ impl<'a> Session<'a> {
             guard.retire(background);
         }
         tracing::info!(
-            poisoned,
+            poisoned = !mode.reclaims_local_gpu(),
+            ?mode,
             elapsed_ms = began.elapsed().as_millis() as u64,
             "in-process sanitizer completed orderly teardown"
         );
@@ -682,14 +692,17 @@ impl Drop for Session<'_> {
     fn drop(&mut self) {
         // If `Session` unwinds without an explicit `Session::teardown` call (e.g. a broken IPC
         // send), drop any staged candidate runners first so cloned transport region leases clear
-        // before tearing down the golden ranks' expert-exchange transports in parallel. The
-        // release runs on the session's own thread, with the capability it borrows.
+        // before tearing down the golden ranks' expert-exchange transports in parallel. On a
+        // multi-host session, implicit drop never completed a cluster-wide `Shutdown` handshake,
+        // so it must abort communicators locally (`AbortCollective`) rather than hanging in
+        // collective `ncclCommDestroy`.
         let background = self.background;
+        let mode = teardown_mode_for_exit(self.spans_hosts, false, false);
         self.staged = None;
         let ranks = std::mem::take(&mut self.ranks);
         if !ranks.is_empty() {
             let devices: Vec<DeviceId> = ranks.iter().map(|rank| rank.device).collect();
-            let private_guards = teardown_ranks(background, ranks, false);
+            let private_guards = teardown_ranks(background, ranks, mode);
             for device in devices {
                 let _ = platform::quiesce(background, device);
             }
@@ -828,10 +841,15 @@ fn size_and_warm_golden(
         .iter()
         .map(|rank| progress.watch(rank.model_runner.rank() as usize))
         .collect();
+    let abort_mode = teardown_mode_for_exit(peers.spans_hosts(), false, false);
     let mut ranks = TeardownGuard::new(
         init_golden_ranks(background, loaded, memories, watches, &plan.full.pages)?,
         move |ranks| {
-            let private_guards = teardown_ranks(background, ranks, false);
+            let devices: Vec<DeviceId> = ranks.iter().map(|rank| rank.device).collect();
+            let private_guards = teardown_ranks(background, ranks, abort_mode);
+            for device in devices {
+                let _ = platform::quiesce(background, device);
+            }
             let _ = platform::reclaim::flush(background);
             for guard in private_guards {
                 guard.retire(background);

@@ -52,6 +52,7 @@ pub(in crate::process::sanitizer) use self::replay::{
 #[cfg(test)]
 pub(in crate::process::sanitizer) use self::succession::published_calibration_is_sufficient;
 
+use self::rank::{TeardownMode, teardown_mode_for_exit};
 use self::session::Session;
 
 /// Lowest POSIX scheduling priority (`nice` range `[-20, 19]`) applied ONLY to the calling
@@ -570,8 +571,9 @@ fn run_leader_loop(
             return;
         }
     };
+    let spans_hosts = peers.spans_hosts();
     if let Some(reason) = service::lock(&peer_lost).take() {
-        session.teardown(true);
+        session.teardown(teardown_mode_for_exit(spans_hosts, false, false));
         let _ = evt_tx.send(WorkerEvent::Failed {
             reason: format!("sanitizer lost a cross-host peer during startup: {reason}"),
             poisoned: true,
@@ -585,7 +587,7 @@ fn run_leader_loop(
     }) {
         Ok(ranks) => ranks,
         Err(failure) => {
-            session.teardown(!failure.cancelled);
+            session.teardown(teardown_mode_for_exit(spans_hosts, false, failure.poisoned));
             let _ = evt_tx.send(WorkerEvent::Failed {
                 reason: failure.reason,
                 poisoned: failure.poisoned,
@@ -601,12 +603,12 @@ fn run_leader_loop(
         })
         .is_err()
     {
-        session.teardown(false);
+        session.teardown(teardown_mode_for_exit(spans_hosts, false, false));
         return;
     }
 
     if let Err(failure) = peers.agree((), drop) {
-        session.teardown(!failure.cancelled);
+        session.teardown(teardown_mode_for_exit(spans_hosts, false, failure.poisoned));
         let _ = evt_tx.send(WorkerEvent::Failed {
             reason: failure.reason,
             poisoned: failure.poisoned,
@@ -620,7 +622,10 @@ fn run_leader_loop(
         })
         .is_err()
     {
-        session.teardown(false);
+        if let Some(leader) = peers.as_leader() {
+            let _ = leader.relay(SanitizerRequest::Shutdown);
+        }
+        session.teardown(teardown_mode_for_exit(spans_hosts, false, false));
         return;
     }
 
@@ -632,15 +637,15 @@ fn run_leader_loop(
                 if let Some(leader) = peers.as_leader() {
                     let _ = leader.relay(SanitizerRequest::Shutdown);
                 }
-                session.teardown(false);
+                session.teardown(teardown_mode_for_exit(spans_hosts, false, false));
                 return;
             }
             LeaderLoopEvent::PeerLost(reason) => {
                 tracing::error!(
                     reason,
-                    "sanitizer lost a cross-host peer; running poisoned in-process teardown"
+                    "sanitizer lost a cross-host peer; running non-collective in-process teardown"
                 );
-                session.teardown(true);
+                session.teardown(teardown_mode_for_exit(spans_hosts, false, false));
                 let _ = evt_tx.send(WorkerEvent::Failed {
                     reason: format!("sanitizer lost a cross-host peer: {reason}"),
                     poisoned: true,
@@ -661,7 +666,7 @@ fn run_leader_loop(
             && let Err(error) = leader.relay(request.clone())
         {
             if matches!(request, SanitizerRequest::Shutdown) {
-                session.teardown(false);
+                session.teardown(teardown_mode_for_exit(spans_hosts, false, false));
                 return;
             }
             let _ = evt_tx.send(WorkerEvent::Failed {
@@ -669,7 +674,7 @@ fn run_leader_loop(
                 poisoned: true,
                 cancelled: cancel.is_cancelled(),
             });
-            session.teardown(true);
+            session.teardown(teardown_mode_for_exit(spans_hosts, false, false));
             return;
         }
 
@@ -697,7 +702,7 @@ fn run_leader_loop(
                 .and_then(|()| peers.agree((), drop))
                 .map(|()| WorkerEvent::Ack),
             SanitizerRequest::Shutdown => {
-                session.teardown(false);
+                session.teardown(TeardownMode::Orderly);
                 let _ = evt_tx.send(WorkerEvent::Ack);
                 return;
             }
@@ -706,20 +711,23 @@ fn run_leader_loop(
         match outcome {
             Ok(event) => {
                 if evt_tx.send(event).is_err() {
-                    session.teardown(false);
+                    if let Some(leader) = peers.as_leader() {
+                        let _ = leader.relay(SanitizerRequest::Shutdown);
+                    }
+                    session.teardown(teardown_mode_for_exit(spans_hosts, false, false));
                     return;
                 }
             }
             Err(failure) => {
-                let poisoned = failure.poisoned
-                    || (peers.spans_hosts() && !failure.agreed && !failure.cancelled);
+                let poisoned =
+                    failure.poisoned || (spans_hosts && !failure.agreed && !failure.cancelled);
                 let _ = evt_tx.send(WorkerEvent::Failed {
                     reason: failure.reason,
                     poisoned,
                     cancelled: failure.cancelled,
                 });
                 if poisoned || failure.cancelled {
-                    session.teardown(poisoned);
+                    session.teardown(teardown_mode_for_exit(spans_hosts, false, failure.poisoned));
                     return;
                 }
             }
@@ -788,11 +796,11 @@ fn run_member_loop(
     if let Err(failure) = peers.agree(session.ranks.len(), |parts| {
         parts.into_iter().sum::<usize>()
     }) {
-        session.teardown(!failure.cancelled);
+        session.teardown(teardown_mode_for_exit(true, false, failure.poisoned));
         return;
     }
     if let Err(failure) = peers.agree((), drop) {
-        session.teardown(!failure.cancelled);
+        session.teardown(teardown_mode_for_exit(true, false, failure.poisoned));
         return;
     }
 
@@ -802,12 +810,12 @@ fn run_member_loop(
             recv(req_rx) -> msg => match msg {
                 Ok(request) => request,
                 Err(_) => {
-                    session.teardown(false);
+                    session.teardown(teardown_mode_for_exit(true, false, false));
                     return;
                 }
             },
             recv(cancel_rx) -> _ => {
-                session.teardown(false);
+                session.teardown(teardown_mode_for_exit(true, false, false));
                 return;
             }
         };
@@ -829,7 +837,7 @@ fn run_member_loop(
                 .publish_for_hold(&peers)
                 .and_then(|()| peers.agree((), drop)),
             SanitizerRequest::Shutdown => {
-                session.teardown(false);
+                session.teardown(TeardownMode::Orderly);
                 return;
             }
         };
@@ -842,7 +850,7 @@ fn run_member_loop(
                 member.failed(&failure.reason);
             }
             if failure.poisoned || failure.cancelled || !failure.agreed {
-                session.teardown(failure.poisoned);
+                session.teardown(teardown_mode_for_exit(true, false, failure.poisoned));
                 return;
             }
         }
