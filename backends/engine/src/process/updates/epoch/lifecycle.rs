@@ -18,7 +18,7 @@ use super::dual_arena::{
 use super::growth::{state_growth, withdraw_from};
 use super::rpc::{
     ask, ask_resizes, bounded_mapped_segments, groups_of, index_of, kv_regions, mapped_units,
-    reached, receive, resume, scheduler_of, scheduler_regions, session, stopped, unshared_kv_units,
+    reached, receive, resume, scheduler_of, session, stopped, unshared_kv_units,
 };
 use crate::process::topology::binding::{Released, WeightBinding};
 use crate::scheduler::Message;
@@ -545,8 +545,52 @@ pub(crate) fn ready_promotion(
             "skipping running-request pre-copy for weight- or kv-dtype-incompatible predecessor"
         );
     }
+
+    // Phase 4: when pre-copy holds requests across a switch and GPU quota permits, best-effort
+    // pre-map only the additional leading step-page chunks required to back those pre-copied
+    // request rows before parking so `Promote` batches them immediately without a post-switch
+    // `MapStepChunks` stall. `slots` itself stays unsized during Phases 2-3 so `prefix_seed` and
+    // `precopy_beside` can attach all helper and pre-copy owners without hitting slot `Shortage`.
+    if !opening.precopied.is_empty() {
+        let needed_extra = premap_step_chunks_needed(head, binding, opening.precopied.len())?;
+        if needed_extra > 0 {
+            binding
+                .grow_step_pages_bounded(background, Some(needed_extra))
+                .context("pre-mapping handoff step-page chunks after pre-copy")?;
+        }
+    }
     opening.precopy_ms = elapsed_ms(began);
     Ok(opening)
+}
+
+/// Computes the maximum number of additional leading step-page chunks any worker group needs
+/// mapped to back `precopied_requests` slots (returning `0` when every group already backs them
+/// or uses unchunked step pages).
+fn premap_step_chunks_needed(
+    head: &StorageClient,
+    binding: &WeightBinding,
+    precopied_requests: usize,
+) -> Result<usize> {
+    let needed_slots = u32::try_from(precopied_requests).unwrap_or(u32::MAX);
+    let (open, _) = session(head)?;
+    let mut max_extra = 0usize;
+    for group in &open.groups {
+        let chunks = binding.step_chunks(&[group.id])?;
+        if chunks.slots_per_chunk == 0 {
+            continue;
+        }
+        let leading = chunks.leading_slots();
+        if leading >= needed_slots {
+            continue;
+        }
+        let target_chunks = needed_slots
+            .div_ceil(chunks.slots_per_chunk)
+            .min(chunks.total);
+        let mapped_leading = leading / chunks.slots_per_chunk;
+        let extra = usize::try_from(target_chunks.saturating_sub(mapped_leading)).unwrap_or(0);
+        max_extra = max_extra.max(extra);
+    }
+    Ok(max_extra)
 }
 
 /// Unshared target `kv_rw` dual-arena descriptor collected during [`resize_unshared_initial`].
@@ -568,14 +612,7 @@ fn resize_unshared_initial(
     binding: &WeightBinding,
     epoch: u64,
 ) -> Result<(Vec<UnsharedDualRw>, String, bool)> {
-    let (
-        mut targets,
-        unshared_dual_rw,
-        unshared_slots,
-        unshared_dual_ro,
-        deployment,
-        has_unshared_kv,
-    ) = {
+    let (mut targets, unshared_dual_rw, unshared_dual_ro, deployment, has_unshared_kv) = {
         let (open, opened) = session(head)?;
         let targets: Vec<(usize, u8, u32)> = (0..schedulers.len())
             .flat_map(|scheduler| {
@@ -623,38 +660,6 @@ fn resize_unshared_initial(
                 unshared_dual_ro.push((scheduler, rw_num, ro_num, ro_granted, max_dual, groups));
             }
         }
-        // Settle unshared `slots` regions (single active session) to their mapped step-page chunks
-        // before parking so `Promote` (`ask_resizes_for`) does not set `wait_before_resume = true`
-        // and block admission behind an unshared slot shrink.
-        let mut unshared_slots = Vec::new();
-        for (scheduler, number) in scheduler_regions(&open, &opened) {
-            let Ok(index) = index_of(&opened, number) else {
-                continue;
-            };
-            if !open
-                .groups
-                .iter()
-                .any(|group| usize::from(group.slots) == index)
-            {
-                continue;
-            }
-            let Some(stated) = open.regions.get(index) else {
-                continue;
-            };
-            if let Ok((_, active_opt, Some(1))) = head.server_region_state(&stated.name) {
-                let active =
-                    active_opt.unwrap_or_else(|| opened.regions.get(index).map_or(0, |&(_, u)| u));
-                let numbered = stated.limit.saturating_sub(stated.reserved);
-                let max_served = stated.units.min(numbered);
-                unshared_slots.push((
-                    scheduler,
-                    number,
-                    active,
-                    max_served,
-                    groups_of(&open, index),
-                ));
-            }
-        }
         let dual_mutable = dual_mutable_regions(&open);
         let mut ro_kv = kv_regions(&open)
             .into_iter()
@@ -674,7 +679,6 @@ fn resize_unshared_initial(
         (
             targets,
             unshared_dual_rw,
-            unshared_slots,
             unshared_dual_ro,
             head.deployment().to_owned(),
             has_unshared_kv,
@@ -718,23 +722,6 @@ fn resize_unshared_initial(
             }
         }
     }
-    for (scheduler, number, active, max_served, groups) in unshared_slots {
-        let chunks = binding.step_chunks(&groups)?;
-        let mapped_slots = chunks.leading_slots();
-        let inbox = schedulers
-            .get(scheduler)
-            .ok_or_else(|| stopped(scheduler))?;
-        for &group in &groups {
-            inbox
-                .send(Message::StepChunks(group, chunks.clone()))
-                .map_err(|_| stopped(scheduler))?;
-        }
-        let target_units = max_served.min(mapped_slots);
-        if active > target_units {
-            targets.push((scheduler, number, target_units));
-        }
-    }
-
     let mut resizes = Vec::with_capacity(targets.len());
     for (scheduler, region, units) in targets {
         let inbox = schedulers

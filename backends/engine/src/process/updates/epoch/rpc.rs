@@ -299,12 +299,7 @@ pub(in crate::process::updates) fn ask_resizes_for(
                 .iter()
                 .any(|group| usize::from(group.slots) == index)
             {
-                let active = head
-                    .server_region_state(&stated.name)
-                    .ok()
-                    .and_then(|(_, units, _)| units)
-                    .unwrap_or_else(|| opened.regions.get(index).map_or(0, |&(_, u)| u));
-                slot_regions.push((scheduler, number, active, groups_of(&open, index)));
+                slot_regions.push((scheduler, number, groups_of(&open, index)));
             }
             targets.push((scheduler, number, units, max_served));
         }
@@ -318,7 +313,7 @@ pub(in crate::process::updates) fn ask_resizes_for(
     // update's other side, or found no room for it), the lowest chunks that fit in the live room
     // are mapped first, off the hot path, and whatever then is mapped is the bound.
     let mut chunks_by_region = Vec::with_capacity(slot_regions.len());
-    for (_, _, _, groups) in &slot_regions {
+    for (_, _, groups) in &slot_regions {
         chunks_by_region.push(binding.step_chunks(groups)?);
     }
     if chunks_by_region
@@ -328,20 +323,22 @@ pub(in crate::process::updates) fn ask_resizes_for(
         binding
             .grow_step_pages(background)
             .context("pre-mapping step pages before slot resize")?;
-        for (chunks, (_, _, _, groups)) in chunks_by_region.iter_mut().zip(&slot_regions) {
+        for (chunks, (_, _, groups)) in chunks_by_region.iter_mut().zip(&slot_regions) {
             *chunks = binding.step_chunks(groups)?;
         }
     }
-    for ((scheduler, number, active, groups), chunks) in
-        slot_regions.into_iter().zip(chunks_by_region)
-    {
+    // `slots` is epoch-private (never shares cached blocks across epochs): `Message::StepChunks`
+    // and `Message::Resize(slots, mapped_slots)` are queued on the scheduler's FIFO inbox strictly
+    // ahead of `Message::Resume`, so `Request::SetTarget` executes on the FIFO queue pair ahead of
+    // any post-`Resume` `Request::Attach`, and pre-existing pre-copy holders on rows past
+    // `mapped_slots` are gated by `StepChunks` until their chunk maps. Never set
+    // `wait_before_resume` for `slots`, which would stall admission behind in-flight streaming
+    // pre-copy delta imports (`#1223`).
+    for ((scheduler, number, groups), chunks) in slot_regions.into_iter().zip(chunks_by_region) {
         let mapped_slots = chunks.leading_slots();
         for (sched, region_num, units, _) in &mut targets {
             if *sched == scheduler && *region_num == number {
                 *units = (*units).min(mapped_slots);
-                if active > *units {
-                    wait_before_resume = true;
-                }
             }
         }
         // The bound above is the leading run of rows a new owner may take; the chunks the ranks

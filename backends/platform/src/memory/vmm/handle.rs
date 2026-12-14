@@ -333,7 +333,12 @@ impl ShareableHandle {
             Self::Fabric(bytes) => {
                 let driver = driver()?;
                 let mut handle = 0;
-                let _gate = crate::driver_gate::enter_serialized_driver_op(
+                // Keep `cuMemImportFromShareableHandle` off the global single-lane
+                // `VMM_DRIVER_LOCK` (unlike `cuMemUnmap`/`cuMemSetAccess`, it does not trigger a
+                // GPU-wide TLB/MMU shootdown) so multi-GPU zero-copy segment imports run in
+                // parallel across devices while still yielding to `StepSlack` and `PreferA`
+                // foreground `collective_submit` on `GATE`.
+                let _gate = crate::driver_gate::enter_driver_op(
                     background,
                     "cuMemImportFromShareableHandle",
                 );
@@ -366,10 +371,10 @@ pub(in crate::memory) fn import_descriptor(
 ) -> Result<OwnedAllocationHandle> {
     let driver = driver()?;
     let mut handle = 0;
-    let _gate = crate::driver_gate::enter_serialized_driver_op(
-        background,
-        "cuMemImportFromShareableHandle",
-    );
+    // Keep `cuMemImportFromShareableHandle` off the global single-lane `VMM_DRIVER_LOCK` so
+    // multi-GPU zero-copy segment imports run in parallel across devices while still yielding to
+    // `StepSlack` and `PreferA` foreground `collective_submit` on `GATE`.
+    let _gate = crate::driver_gate::enter_driver_op(background, "cuMemImportFromShareableHandle");
     driver.check(
         // SAFETY: the descriptor is open for the call and travels by value in the pointer
         // argument; the driver writes one handle to the local `handle`.

@@ -350,11 +350,12 @@ pub(crate) fn has_active_driver_holder(tag: &str) -> bool {
 static GATE: Gate = Gate::new("collective_submit", "driver_op");
 static CAPTURE_PLAN_GATE: Gate = Gate::new("capture", "plan");
 
-/// Process-wide leaf serializer for heavy VMM driver calls (`cuMemUnmap`, `cuMemSetAccess`,
-/// `cuMemImportFromShareableHandle`) at Verus-verified `LockRank::GraphDriver` (rank 3, strictly
-/// below `GATE` rank 4). Serializing concurrent per-GPU VMM calls prevents N threads from piling
-/// N× driver MMU locks into `GATE Side B` simultaneously and lets foreground `collective_submit`
-/// preempt between every individual VMM segment.
+/// Process-wide leaf serializer for GPU-wide TLB/MMU-shootdown VMM driver calls (`cuMemUnmap`,
+/// `cuMemSetAccess`) at Verus-verified `LockRank::GraphDriver` (rank 3, strictly below `GATE`
+/// rank 4). Serializing concurrent per-GPU VMM calls prevents N threads from piling N× driver MMU
+/// locks into `GATE Side B` simultaneously and lets foreground `collective_submit` preempt between
+/// every individual VMM segment. `cuMemImportFromShareableHandle` intentionally stays on
+/// `enter_driver_op` so multi-GPU zero-copy segment imports remain parallel across GPUs.
 static VMM_DRIVER_LOCK: Mutex<()> = Mutex::new(());
 
 thread_local! {
@@ -900,10 +901,9 @@ impl std::ops::Deref for SerializedDriverOpGuard {
     }
 }
 
-/// Serializes a heavy VMM driver call (`cuMemUnmap`, `cuMemSetAccess`,
-/// `cuMemImportFromShareableHandle`) one at a time across background/reclaim threads so N GPUs
-/// never stack N× driver MMU locks on `GATE Side B`, waiting for a fresh [`crate::step_slack`]
-/// window per serialized call.
+/// Serializes a GPU-wide TLB/MMU-shootdown VMM driver call (`cuMemUnmap`, `cuMemSetAccess`) one
+/// at a time across background/reclaim threads so N GPUs never stack N× driver MMU locks on
+/// `GATE Side B`, waiting for a fresh [`crate::step_slack`] window per serialized call.
 #[track_caller]
 pub(crate) fn enter_serialized_driver_op(
     reclaim: &Reclaim,

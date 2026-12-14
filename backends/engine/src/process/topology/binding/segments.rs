@@ -2569,8 +2569,19 @@ impl WeightBinding {
     /// across every local and peer rank, off the worker threads: the capacity a serving epoch
     /// grows into once memory frees. Returns the total number of chunks newly mapped.
     pub(crate) fn grow_step_pages(&self, background: &Background) -> Result<u32> {
+        self.grow_step_pages_bounded(background, None)
+    }
+
+    /// Like [`Self::grow_step_pages`], bounding each local rank to at most `max_chunks` newly
+    /// mapped leading chunks when `Some` so incremental live grow rounds ramp step pages alongside
+    /// `round` instead of mapping all remaining chunks in a single post-promotion burst.
+    pub(crate) fn grow_step_pages_bounded(
+        &self,
+        background: &Background,
+        max_chunks: Option<usize>,
+    ) -> Result<u32> {
         let responses = self.ask_peers(None, || DataOperation::GrowStepPages)?;
-        let here = self.grow_step_pages_here(background);
+        let here = self.grow_step_pages_here_bounded(background, max_chunks);
         let peers = collect_replies(responses, |reply| match reply {
             OperatedReply::Count(mapped) => Ok(mapped),
             other => Err(other),
@@ -2583,6 +2594,18 @@ impl WeightBinding {
     /// cache mutexes (once per device), picks the lowest unmapped chunks that fit in it, and maps
     /// them in parallel off the worker threads.
     pub(super) fn grow_step_pages_here(&self, background: &Background) -> Result<u32> {
+        self.grow_step_pages_here_bounded(background, None)
+    }
+
+    /// Bounded local implementation of [`Self::grow_step_pages_here`].
+    pub(super) fn grow_step_pages_here_bounded(
+        &self,
+        background: &Background,
+        max_chunks: Option<usize>,
+    ) -> Result<u32> {
+        if max_chunks == Some(0) {
+            return Ok(0);
+        }
         let mut rooms_by_device: BTreeMap<DeviceId, Room> = BTreeMap::new();
         let mut tasks = Vec::new();
         for (index, rank) in self.ranks.iter().enumerate() {
@@ -2592,9 +2615,12 @@ impl WeightBinding {
             let Some(handle) = lock(cache).step_grow_handle() else {
                 continue;
             };
-            let unmapped: Vec<usize> = (0..handle.total_chunks())
+            let mut unmapped: Vec<usize> = (0..handle.total_chunks())
                 .filter(|&chunk| !handle.is_mapped(chunk))
                 .collect();
+            if let Some(limit) = max_chunks {
+                unmapped.truncate(limit);
+            }
             if unmapped.is_empty() {
                 continue;
             }
