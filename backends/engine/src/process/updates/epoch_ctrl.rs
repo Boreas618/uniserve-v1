@@ -929,9 +929,10 @@ impl EpochLoop {
                 // Drain every scheduler-lane job queued before `Promote` (in particular, any
                 // drain-time `epoch::release` or vacant step-chunk release) so none can withdraw
                 // or unmap segments or step pages after `epoch::promote` resizes the regions and
-                // opens admission.
+                // opens admission. Honor epoch cancellation so a blocked scheduler-lane job never
+                // hangs shutdown.
                 for barrier in barriers {
-                    let _ = barrier.recv();
+                    let _ = epoch::receive(barrier)?;
                 }
                 // The operations thread takes the opening after the jobs queued before it.
                 let queued_ms = promoted.elapsed().as_secs_f64() * 1e3;

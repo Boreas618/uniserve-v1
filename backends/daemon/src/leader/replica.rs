@@ -1275,12 +1275,16 @@ impl Replica {
             && let Some(standbys) = service::lock(&self.standby).1.as_mut()
         {
             for (host, launch) in relaunches {
-                let _ = drive_standbys(
+                let actions = drive_standbys(
                     standbys,
                     StandbyInput::Relaunched {
                         host: host.clone(),
                         launch: *launch,
                     },
+                );
+                debug_assert!(
+                    actions.is_empty(),
+                    "StandbyInput::Relaunched emitted unexpected actions: {actions:?}"
                 );
             }
         }
@@ -1678,12 +1682,16 @@ impl Replica {
             {
                 for action in &actions {
                     if let Action::Allocate { host, .. } = action {
-                        let _ = drive_standbys(
+                        let follow_up = drive_standbys(
                             standbys,
                             StandbyInput::Allocated {
                                 host: host.clone(),
                                 launch: control.launch_number(),
                             },
+                        );
+                        debug_assert!(
+                            follow_up.is_empty(),
+                            "StandbyInput::Allocated emitted unexpected actions: {follow_up:?}"
                         );
                     }
                 }
@@ -1774,12 +1782,16 @@ impl Replica {
             let mut guard = service::lock(&self.standby);
             if let Some(standbys) = guard.1.as_mut() {
                 for (host, launch) in &launches {
-                    let _ = drive_standbys(
+                    let actions = drive_standbys(
                         standbys,
                         StandbyInput::Parked {
                             host: host.clone(),
                             launch: *launch,
                         },
+                    );
+                    debug_assert!(
+                        actions.is_empty(),
+                        "StandbyInput::Parked emitted unexpected actions: {actions:?}"
                     );
                 }
             }

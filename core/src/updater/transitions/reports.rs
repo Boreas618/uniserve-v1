@@ -708,28 +708,70 @@ impl Updater {
         let mut serve_epoch: Option<u64> = None;
         if let Some(mut u) = self.active.take() {
             let epoch = u.nodes[node].epoch;
-            let mut first = true;
+            let head = u.nodes[node].head;
+            // On multi-host replicas (e.g. TP8 across r0 head + r1 peer), a scheduler-less peer
+            // can acknowledge `Promote` while the replica's head is still draining. Emit
+            // `Output::Route { epoch, share: WHOLE }` only once at least one complete replica of
+            // `epoch` (every node sharing `head`) has acknowledged `Serving`, and only once per
+            // `epoch`.
+            let mut already_routed = false;
             let mut i: usize = 0;
-            while i < u.acknowledged.len()
+            while i < u.nodes.len()
                 invariant
-                    0 <= i <= u.acknowledged@.len(),
+                    0 <= i <= u.nodes@.len(),
                     idx_set_wf(u.acknowledged@, u.nodes@.len()),
-                decreases u.acknowledged@.len() - i,
+                decreases u.nodes@.len() - i,
             {
-                let ack = u.acknowledged[i];
-                if u.nodes[ack].epoch == epoch {
-                    first = false;
-                    break;
+                if u.nodes[i].epoch == epoch && idx_set_contains(&u.acknowledged, i) {
+                    let cand_head = u.nodes[i].head;
+                    let mut all_members_ack = true;
+                    let mut j: usize = 0;
+                    while j < u.nodes.len()
+                        invariant
+                            0 <= j <= u.nodes@.len(),
+                            idx_set_wf(u.acknowledged@, u.nodes@.len()),
+                        decreases u.nodes@.len() - j,
+                    {
+                        if u.nodes[j].epoch == epoch
+                            && u.nodes[j].head == cand_head
+                            && !idx_set_contains(&u.acknowledged, j)
+                        {
+                            all_members_ack = false;
+                            break;
+                        }
+                        j = j + 1;
+                    }
+                    if all_members_ack {
+                        already_routed = true;
+                        break;
+                    }
                 }
                 i = i + 1;
             }
             let ghost nlen = u.nodes@.len();
             let _ = idx_set_insert(&mut u.acknowledged, node, Ghost(nlen));
+            let mut replica_complete = true;
+            let mut k: usize = 0;
+            while k < u.nodes.len()
+                invariant
+                    0 <= k <= u.nodes@.len(),
+                    idx_set_wf(u.acknowledged@, u.nodes@.len()),
+                decreases u.nodes@.len() - k,
+            {
+                if u.nodes[k].epoch == epoch
+                    && u.nodes[k].head == head
+                    && !idx_set_contains(&u.acknowledged, k)
+                {
+                    replica_complete = false;
+                    break;
+                }
+                k = k + 1;
+            }
             let is_epoch = match &u.form {
                 ActiveForm::Epoch(_) => true,
                 ActiveForm::Generation | ActiveForm::Recovery(_) => false,
             };
-            if first && is_epoch {
+            if !already_routed && replica_complete && is_epoch {
                 serve_epoch = Some(epoch);
             }
             self.active = Some(u);

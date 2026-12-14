@@ -188,6 +188,33 @@ impl Connections {
         &&& post.spec_outputs() == pre.spec_outputs()
     }
 
+    /// `AcceptAbandon(c)` in `Connections.tla`: clears the in-flight call without advancing
+    /// `peek_off`, so all unread bytes past `peek_off` remain eligible for the next `AcceptStart`.
+    pub open spec fn spec_accept_abandon(
+        pre: Connections,
+        post: Connections,
+        connection: ConnId,
+        generation: Launch,
+    ) -> bool {
+        &&& !pre.spec_execing()
+        &&& pre.spec_engine_alive()
+        &&& generation == pre.spec_engine_gen()
+        &&& pre.spec_flight(connection).is_some()
+        &&& pre.spec_flight(connection).unwrap().generation == pre.spec_engine_gen()
+        &&& Self::spec_durable_unchanged(pre, post)
+        &&& post.spec_execing() == pre.spec_execing()
+        &&& post.spec_exec_count() == pre.spec_exec_count()
+        &&& Self::spec_intake_unchanged(pre, post)
+        &&& post.spec_engine_alive() == pre.spec_engine_alive()
+        &&& post.spec_engine_gen() == pre.spec_engine_gen()
+        &&& post.spec_loss_count() == pre.spec_loss_count()
+        &&& post.spec_flight(connection).is_none()
+        &&& forall|c: ConnId| c != connection ==> post.spec_flight(c) == pre.spec_flight(c)
+        &&& forall|c: ConnId| post.spec_peek_off(c) == pre.spec_peek_off(c)
+        &&& post.spec_refusals() == pre.spec_refusals()
+        &&& post.spec_outputs() == pre.spec_outputs()
+    }
+
     /// `AcceptCommit(c, consumed)` in `Connections.tla`: the handler consumed `consumed` bytes,
     /// `1..=flight.len`, from the front of the call's frame, and ends its peek.
     pub open spec fn spec_accept_commit(

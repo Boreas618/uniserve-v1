@@ -123,33 +123,23 @@ impl CollectiveArbiter {
                 if reg.gpus.is_empty() {
                     return Vec::new();
                 }
-                if let Some(&existing_global) = self.client_to_global.get(&(connection, reg.holder))
-                {
-                    let exclusive = self.machine.holder_mode(existing_global)
-                        == Some(hlse_core::graph_lease::HolderMode::Exclusive);
-                    return vec![(
-                        connection,
-                        CollectiveLeaseEvent {
-                            kind: Some(collective_lease_event::Kind::Registered(
-                                CollectiveLeaseRegistered {
-                                    holder: reg.holder,
-                                    exclusive,
-                                },
-                            )),
-                        },
-                    )];
-                }
                 let gpus: Vec<GpuId> = reg
                     .gpus
                     .into_iter()
                     .map(|gpu| self.intern_gpu(canonical_host(&gpu.host), gpu.device))
                     .collect();
-                self.next_holder_id = self.next_holder_id.wrapping_add(1).max(1);
-                let global_holder = self.next_holder_id;
-                self.client_to_global
-                    .insert((connection, reg.holder), global_holder);
-                self.global_to_client
-                    .insert(global_holder, (connection, reg.holder));
+                let global_holder = match self.client_to_global.get(&(connection, reg.holder)) {
+                    Some(&existing_global) => existing_global,
+                    None => {
+                        self.next_holder_id = self.next_holder_id.wrapping_add(1).max(1);
+                        let allocated = self.next_holder_id;
+                        self.client_to_global
+                            .insert((connection, reg.holder), allocated);
+                        self.global_to_client
+                            .insert(allocated, (connection, reg.holder));
+                        allocated
+                    }
+                };
                 self.machine.take(CollectiveLeaseInput::Register {
                     owner: connection,
                     holder: global_holder,
@@ -158,16 +148,18 @@ impl CollectiveArbiter {
                 self.drain_outputs()
             }
             collective_lease_request::Kind::Unregister(unreg) => {
-                let Some(global_holder) = self.client_to_global.remove(&(connection, unreg.holder))
+                let Some(&global_holder) = self.client_to_global.get(&(connection, unreg.holder))
                 else {
                     return Vec::new();
                 };
-                self.global_to_client.remove(&global_holder);
                 self.machine.take(CollectiveLeaseInput::Unregister {
                     owner: connection,
                     holder: global_holder,
                 });
-                self.drain_outputs()
+                let events = self.drain_outputs();
+                self.client_to_global.remove(&(connection, unreg.holder));
+                self.global_to_client.remove(&global_holder);
+                events
             }
             collective_lease_request::Kind::Yielded(yielded) => {
                 let Some(&global_holder) = self.client_to_global.get(&(connection, yielded.holder))
@@ -215,17 +207,15 @@ impl CollectiveArbiter {
             .iter()
             .filter_map(|(&(conn, _), &gid)| (conn == connection).then_some(gid))
             .collect();
-        if dropped.is_empty() {
-            return Vec::new();
-        }
+        self.machine
+            .take(CollectiveLeaseInput::Disconnect { owner: connection });
+        let events = self.drain_outputs();
         self.client_to_global
             .retain(|&(conn, _), _| conn != connection);
         for gid in dropped {
             self.global_to_client.remove(&gid);
         }
-        self.machine
-            .take(CollectiveLeaseInput::Disconnect { owner: connection });
-        self.drain_outputs()
+        events
     }
 }
 
@@ -373,5 +363,87 @@ mod tests {
             canonical,
         );
         assert!(ev_unreg.is_empty());
+    }
+
+    #[test]
+    fn duplicate_register_and_disconnect_route_through_verified_machine() {
+        let mut arbiter = CollectiveArbiter::default();
+        let canonical = |h: &str| h.to_owned();
+
+        // Register connection 1 -> Exclusive.
+        let ev1 = arbiter.handle(
+            1,
+            req(collective_lease_request::Kind::Register(
+                CollectiveLeaseRegister {
+                    holder: 10,
+                    gpus: vec![gpu("r0", 0)],
+                },
+            )),
+            canonical,
+        );
+        assert!(matches!(
+            ev1.as_slice(),
+            [(
+                1,
+                CollectiveLeaseEvent {
+                    kind: Some(collective_lease_event::Kind::Registered(r)),
+                }
+            )] if r.holder == 10 && r.exclusive
+        ));
+
+        // Duplicate Register for same (connection, holder) routes through Machine and replays mode.
+        let ev_dup = arbiter.handle(
+            1,
+            req(collective_lease_request::Kind::Register(
+                CollectiveLeaseRegister {
+                    holder: 10,
+                    gpus: vec![gpu("r0", 0)],
+                },
+            )),
+            canonical,
+        );
+        assert!(matches!(
+            ev_dup.as_slice(),
+            [(
+                1,
+                CollectiveLeaseEvent {
+                    kind: Some(collective_lease_event::Kind::Registered(r)),
+                }
+            )] if r.holder == 10 && r.exclusive
+        ));
+
+        // Register overlapping connection 2 -> connection 1 transitions to Revoking (non-exclusive).
+        let _ = arbiter.handle(
+            2,
+            req(collective_lease_request::Kind::Register(
+                CollectiveLeaseRegister {
+                    holder: 20,
+                    gpus: vec![gpu("r0", 0)],
+                },
+            )),
+            canonical,
+        );
+        let ev_dup_contended = arbiter.handle(
+            1,
+            req(collective_lease_request::Kind::Register(
+                CollectiveLeaseRegister {
+                    holder: 10,
+                    gpus: vec![gpu("r0", 0)],
+                },
+            )),
+            canonical,
+        );
+        assert!(matches!(
+            ev_dup_contended.as_slice(),
+            [(
+                1,
+                CollectiveLeaseEvent {
+                    kind: Some(collective_lease_event::Kind::Registered(r)),
+                }
+            )] if r.holder == 10 && !r.exclusive
+        ));
+
+        // Disconnect of unknown connection is forwarded cleanly with empty outputs.
+        assert!(arbiter.disconnect(999).is_empty());
     }
 }

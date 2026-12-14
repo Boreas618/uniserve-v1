@@ -78,6 +78,10 @@ Act(m) ==
       [] m.act = "AcceptNeedMoreRefused" ->
             (IF m.c \notin Conns \/ m.gen # engineGen THEN TRUE
              ELSE ~ENABLED AcceptNeedMore(m.c)) /\ Same
+      [] m.act = "AcceptAbandon" -> AcceptAbandon(m.c)
+      [] m.act = "AcceptAbandonRefused" ->
+            (IF m.c \notin Conns \/ m.gen # engineGen THEN TRUE
+             ELSE ~ENABLED AcceptAbandon(m.c)) /\ Same
       [] m.act = "AcceptCommit" -> AcceptCommit(m.c, m.consumed)
       [] m.act = "AcceptCommitRefused" ->
             (IF m.c \notin Conns

@@ -3826,3 +3826,200 @@ fn rollback_ignores_handed_back_and_drained_for_staying_target() {
     );
     assert!(u.check().is_ok());
 }
+
+/// On a multi-host replica (head on `host-0`, peer on `host-1` sharing `head = 1`), rollback
+/// must not emit `Output::Route { epoch: 1, share: WHOLE }` when only the scheduler-less peer
+/// acknowledges `Promote`: routing back to the previous epoch waits until the complete replica
+/// (including its head) acknowledges `Serving`.
+#[test]
+fn multi_host_rollback_waits_for_complete_replica_before_routing_previous_epoch() {
+    let mut u = Updater::new();
+    adopt_serving(&mut u);
+    let spec = UpdateConfig {
+        number: 1,
+        digest: "d".to_owned(),
+        serving_epoch: 1,
+        group: "dep".to_owned(),
+        target_modules: "next".to_owned(),
+        has_package_source: false,
+        nodes: vec![
+            Node::new(
+                "host-0".to_owned(),
+                0,
+                4,
+                4,
+                vec![WorkerId {
+                    group: "model-0".to_owned(),
+                    rank: 0,
+                }],
+                "tp8".to_owned(),
+                1,
+            ),
+            Node::new(
+                "host-1".to_owned(),
+                1,
+                5,
+                4,
+                vec![WorkerId {
+                    group: "model-0".to_owned(),
+                    rank: 1,
+                }],
+                "tp8".to_owned(),
+                1,
+            ),
+        ],
+        trial_ns: 1_000,
+        form: UpdateForm::Epoch(Box::new(EpochPlan {
+            epoch: 2,
+            modules: "next".to_owned(),
+            launches: vec![
+                Node::new(
+                    "host-0".to_owned(),
+                    0,
+                    10,
+                    10,
+                    vec![WorkerId {
+                        group: "model-0".to_owned(),
+                        rank: 0,
+                    }],
+                    "tp8".to_owned(),
+                    2,
+                ),
+                Node::new(
+                    "host-1".to_owned(),
+                    1,
+                    11,
+                    10,
+                    vec![WorkerId {
+                        group: "model-0".to_owned(),
+                        rank: 1,
+                    }],
+                    "tp8".to_owned(),
+                    2,
+                ),
+            ],
+            recompute: false,
+            share: WHOLE,
+            complete: false,
+            relaunch: false,
+            target_layouts: vec!["tp8".to_owned(), "tp8".to_owned()],
+            bystanders: Vec::new(),
+        })),
+    };
+    u.take(Input::Apply { spec, now_ns: 0 });
+    let mut t = 10;
+    let mut outputs = drain(&mut u);
+    loop {
+        let mut stepped = false;
+        for out in outputs {
+            match out {
+                Output::HoldSanitizer(h) => {
+                    u.take(h.done(t));
+                    t += 10;
+                    stepped = true;
+                }
+                Output::Spawn(s) => {
+                    u.take(s.started(t));
+                    t += 10;
+                    stepped = true;
+                }
+                Output::Claim(c) => {
+                    u.take(c.claimed(t));
+                    t += 10;
+                    stepped = true;
+                }
+                _ => {}
+            }
+        }
+        if !stepped {
+            break;
+        }
+        outputs = drain(&mut u);
+    }
+    for (host, launch) in [("host-0", 10), ("host-1", 11)] {
+        u.take(Input::Events {
+            events: vec![EngineEvent::Report {
+                host: host.to_owned(),
+                launch,
+                report: EngineReport::Parked {
+                    generation: 2,
+                    shares_regions: Some(true),
+                },
+            }],
+            now_ns: t,
+        });
+        let _ = drain(&mut u);
+        t += 10;
+    }
+    for (host, launch) in [("host-0", 10), ("host-1", 11)] {
+        u.take(Input::Events {
+            events: vec![EngineEvent::Report {
+                host: host.to_owned(),
+                launch,
+                report: EngineReport::Serving { generation: 2 },
+            }],
+            now_ns: t,
+        });
+        let _ = drain(&mut u);
+        t += 10;
+    }
+    assert_eq!(u.in_flight(), Some((1, Stage::Switching)));
+
+    // Peer host-1 drains immediately; head host-0 stays Draining.
+    u.take(Input::Events {
+        events: vec![EngineEvent::Report {
+            host: "host-1".to_owned(),
+            launch: 5,
+            report: EngineReport::Drained { epoch: 1 },
+        }],
+        now_ns: t,
+    });
+    let _ = drain(&mut u);
+    t += 10;
+
+    // Operator triggers rollback while host-0 (head of epoch 1) is still Draining.
+    u.take(Input::Rollback {
+        failure: Failure::new(FailureKind::Decision, "operator interrupt".to_owned()),
+        now_ns: t,
+    });
+    let _ = drain(&mut u);
+    t += 10;
+
+    // Peer host-1 (launch 5) acknowledges Promote first: MUST NOT emit Route yet because head
+    // host-0 (launch 4) sharing `head = 4` has not acknowledged Serving.
+    u.take(Input::Events {
+        events: vec![EngineEvent::Report {
+            host: "host-1".to_owned(),
+            launch: 5,
+            report: EngineReport::Serving { generation: 1 },
+        }],
+        now_ns: t,
+    });
+    let peer_outputs = drain(&mut u);
+    assert!(
+        !peer_outputs
+            .iter()
+            .any(|o| matches!(o, Output::Route { epoch: 1, .. })),
+        "peer ack alone must not route traffic back to epoch 1 while head is still draining: {peer_outputs:?}"
+    );
+    t += 10;
+
+    // Head host-0 (launch 4) acknowledges Promote -> complete replica now serves -> emit Route!
+    u.take(Input::Events {
+        events: vec![EngineEvent::Report {
+            host: "host-0".to_owned(),
+            launch: 4,
+            report: EngineReport::Serving { generation: 1 },
+        }],
+        now_ns: t,
+    });
+    let head_outputs = drain(&mut u);
+    assert!(
+        head_outputs.contains(&Output::Route {
+            epoch: 1,
+            share: WHOLE,
+        }),
+        "complete replica ack must emit Route back to epoch 1: {head_outputs:?}"
+    );
+    assert!(u.check().is_ok());
+}

@@ -313,6 +313,12 @@ impl TraceReplay for ConnectionsReplay {
                     m.take(recorded::need_more(connection, generation));
                     vec![]
                 }
+                "AcceptAbandon" => {
+                    let connection = *conn_ids.get(args[0].as_str()).unwrap();
+                    let generation = prev_st.get("engineGen").as_u64();
+                    m.take(recorded::abandon(connection, generation));
+                    vec![]
+                }
                 "AcceptCommit" => {
                     let c_str = args[0].as_str();
                     let connection = *conn_ids.get(c_str).unwrap();

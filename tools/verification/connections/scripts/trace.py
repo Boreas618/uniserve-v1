@@ -103,6 +103,17 @@ def expand_step(rec, view):
             ]
         else:
             acts = [{"act": "AcceptNeedMore", "c": args["c"]}]
+    elif act == "AcceptAbandon":
+        if refused:
+            acts = [
+                {
+                    "act": "AcceptAbandonRefused",
+                    "c": args["c"],
+                    "gen": args["gen"],
+                }
+            ]
+        else:
+            acts = [{"act": "AcceptAbandon", "c": args["c"]}]
     elif act == "AcceptCommit":
         if refused:
             acts = [

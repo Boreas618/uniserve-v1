@@ -1619,6 +1619,13 @@ impl ConnectionsDriver {
                     ("gen", Json::Uint(answer.generation())),
                 ]),
             ),
+            ConnInput::AcceptAbandon(answer) => (
+                "AcceptAbandon",
+                Json::obj(vec![
+                    ("c", Json::Uint(answer.connection())),
+                    ("gen", Json::Uint(answer.generation())),
+                ]),
+            ),
             ConnInput::AcceptCommit(commit) => (
                 "AcceptCommit",
                 Json::obj(vec![

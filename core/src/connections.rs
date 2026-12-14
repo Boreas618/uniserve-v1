@@ -257,7 +257,7 @@ pub enum ConnectionError {
     /// `AcceptStart` offered no byte the handler has not peeked (zero bytes, or no more than its
     /// peek offset), or `AcceptCommit` consumed zero bytes.
     EmptyAccept(ConnId),
-    /// `AcceptNeedMore` or `AcceptCommit` arrived with no accept call in flight.
+    /// `AcceptNeedMore`, `AcceptAbandon`, or `AcceptCommit` arrived with no accept call in flight.
     NoAcceptInFlight(ConnId),
     /// Engine message carried a stale or mismatched generation.
     StaleGeneration {
@@ -368,6 +368,10 @@ pub enum Input {
     /// `Handler::accept` returned `Ok(None)` and needs more bytes (`AcceptNeedMore(c)`), from
     /// [`Call::need_more`].
     AcceptNeedMore(NeedMore),
+    /// An in-flight `Handler::accept` call was abandoned before deciding (for example, cancelled
+    /// during daemon `exec` drain) without advancing the connection's peek offset
+    /// (`AcceptAbandon(c)`), from [`Call::abandon`].
+    AcceptAbandon(Abandon),
     /// `Handler::accept` consumed bytes from the front of the call's slice (`AcceptCommit(c)`),
     /// from [`Call::commit`].
     AcceptCommit(Commit),
@@ -418,6 +422,14 @@ pub struct Establishing {
 /// A handler call that needs more bytes; only [`Call::need_more`] makes one.
 #[derive(Debug, PartialEq, Eq)]
 pub struct NeedMore {
+    connection: ConnId,
+    generation: Launch,
+}
+
+/// An abandoned handler call that consumed nothing and did not advance the peek offset; only
+/// [`Call::abandon`] makes one.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Abandon {
     connection: ConnId,
     generation: Launch,
 }
@@ -613,6 +625,16 @@ impl Establishing {
 }
 
 impl NeedMore {
+    pub closed spec fn spec_connection(&self) -> ConnId {
+        self.connection
+    }
+
+    pub closed spec fn spec_generation(&self) -> Launch {
+        self.generation
+    }
+}
+
+impl Abandon {
     pub closed spec fn spec_connection(&self) -> ConnId {
         self.connection
     }
@@ -1213,6 +1235,13 @@ impl Connections {
                     answer.spec_connection(),
                     answer.spec_generation(),
                 ),
+            Input::AcceptAbandon(answer) =>
+                Self::spec_accept_abandon(
+                    pre,
+                    post,
+                    answer.spec_connection(),
+                    answer.spec_generation(),
+                ),
             Input::AcceptCommit(commit) =>
                 Self::spec_accept_commit(
                     pre,
@@ -1326,6 +1355,9 @@ impl Machine for Connections {
             Input::AcceptStart { connection, len } => self.handle_accept_start(connection, len),
             Input::AcceptNeedMore(answer) => {
                 self.handle_accept_need_more(answer.connection, answer.generation)
+            },
+            Input::AcceptAbandon(answer) => {
+                self.handle_accept_abandon(answer.connection, answer.generation)
             },
             Input::AcceptCommit(commit) => {
                 self.handle_accept_commit(commit.connection, commit.generation, commit.consumed)
@@ -1694,6 +1726,15 @@ impl Call {
         })
     }
 
+    /// Abandons this in-flight call without advancing the connection's peek offset so its unread
+    /// bytes can be re-offered immediately if the daemon continues serving without restarting.
+    pub fn abandon(self) -> Input {
+        Input::AcceptAbandon(Abandon {
+            connection: self.connection,
+            generation: self.generation,
+        })
+    }
+
     /// `Handler::accept` consumed `consumed` bytes from the front of the call's bytes.
     pub fn commit(self, consumed: usize) -> Input {
         Input::AcceptCommit(Commit {
@@ -1811,6 +1852,16 @@ impl Establishing {
 }
 
 impl NeedMore {
+    pub fn connection(&self) -> ConnId {
+        self.connection
+    }
+
+    pub fn generation(&self) -> Launch {
+        self.generation
+    }
+}
+
+impl Abandon {
     pub fn connection(&self) -> ConnId {
         self.connection
     }

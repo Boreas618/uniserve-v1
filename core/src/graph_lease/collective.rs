@@ -1038,7 +1038,20 @@ impl CollectiveLease {
                 final(self).holders@ == old(self).holders@,
     {
         let gpus = canonicalize_gpus(&raw_gpus);
-        if gpus.len() == 0 || self.find_holder(holder).is_some() {
+        if gpus.len() == 0 {
+            return;
+        }
+        if let Some(existing) = self.find_holder(holder) {
+            // Idempotent re-registration by the same owner replays its current mode through the
+            // verified state machine rather than requiring runtime wrappers to synthesize replies.
+            if self.holders[existing].owner == owner {
+                let exclusive = matches!(self.holders[existing].mode, HolderMode::Exclusive);
+                self.outbox.push(CollectiveLeaseOutput::Registered {
+                    owner,
+                    holder,
+                    exclusive,
+                });
+            }
             return;
         }
         let mut overlapped = false;
