@@ -1012,6 +1012,23 @@ impl Session {
         Ok(DeviceRange::from(mapping))
     }
 
+    /// Non-blocking sibling of [`Self::device_range`]: returns `Ok(None)` immediately when
+    /// another copy thread is already importing `mapped` on this GPU so callers can work-steal
+    /// other unimported allocations in parallel.
+    pub(super) fn try_device_range(
+        &self,
+        background: &Background,
+        mapped: &Mapping,
+    ) -> Result<Option<DeviceRange>, String> {
+        let entry = self.entry(|live| &mut live.mappings, mapped.id())?;
+        let Some(mapping) =
+            entry.try_get_or_try_init(|| mapped.import_device(background, self.device))?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(DeviceRange::from(mapping)))
+    }
+
     /// Fixed-stride segment size in bytes for registering subranges of host allocation `mapped`
     /// in this GPU's session: the least common multiple of the GPU's VMM allocation granularity
     /// and the backing `memfd` alignment floor (`max(os_page, st_blksize)`).
@@ -1045,6 +1062,47 @@ impl Session {
         let device = self.device;
         let read_only = !mapped.writable() && self.read_only_registration;
         host_range.ensure_segment(
+            seg_idx,
+            |pointer, seg_len| {
+                let map = host_range.mapping();
+                // SAFETY: `pointer..pointer + seg_len` lies strictly inside `map`, which
+                // `HostRegistration` retains via `Arc<HostMap>` until its deferred unregistration
+                // completes, and distinct `seg_idx` subranges never overlap.
+                let registered = unsafe {
+                    if read_only {
+                        HostRegistration::read_only(background, device, map, pointer, seg_len)
+                    } else {
+                        HostRegistration::new(background, device, map, pointer, seg_len)
+                    }
+                };
+                registered.map_err(|error| format!("registering host storage segment: {error}"))
+            },
+            |reg| DeviceRange::from(reg),
+        )
+    }
+
+    /// Non-blocking sibling of [`Self::host_range_segment`]: returns `Ok(None)` immediately when
+    /// another copy thread is currently mapping `mapped` or registering `seg_idx`.
+    pub(super) fn try_host_range_segment(
+        &self,
+        background: &Background,
+        mapped: &Mapping,
+        seg_idx: usize,
+    ) -> Result<Option<(DeviceRange, u64)>, String> {
+        let segment_bytes = self.host_segment_bytes(mapped);
+        let entry = self.entry(|live| &mut live.host, mapped.id())?;
+        let Some(host_range) = entry.try_get_or_try_init(
+            || -> Result<SegmentedHostRange<HostRegistration>, String> {
+                let (map, length) = mapped.map_host()?;
+                SegmentedHostRange::new(map, length, segment_bytes)
+            },
+        )?
+        else {
+            return Ok(None);
+        };
+        let device = self.device;
+        let read_only = !mapped.writable() && self.read_only_registration;
+        host_range.try_ensure_segment(
             seg_idx,
             |pointer, seg_len| {
                 let map = host_range.mapping();

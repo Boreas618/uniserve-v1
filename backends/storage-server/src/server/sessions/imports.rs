@@ -622,19 +622,17 @@ impl Sessions {
         } else {
             Priority::Request
         };
-        let local_heads = if work.follow {
-            // Streaming follow batches run on the Transfer Server at `Priority::Warming` so
-            // `pre_copy_shares` paces them beneath active decode transfers.
-            None
-        } else {
-            let dst_head = self
-                .in_flight
-                .running
-                .get(&number)
-                .and_then(|running| self.session_head_client(&session.0, running.task.0.0));
-            let lender_head = self.session_head_client(&session.0, work.lender.session);
-            dst_head.zip(lender_head)
-        };
+        let dst_head = self
+            .in_flight
+            .running
+            .get(&number)
+            .and_then(|running| self.session_head_client(&session.0, running.task.0.0));
+        let lender_head = self.session_head_client(&session.0, work.lender.session);
+        // Same-PID streaming follow batches (`work.follow == true`) delegate to the engine's
+        // background `CopyEngine` lane (`Event::LocalCopy { background: true }`) when the head
+        // speaks `LOCAL_COPY_BACKGROUND`, avoiding out-of-process Transfer Server VMM imports of
+        // already-mapped KV segments while still yielding beneath active decode steps.
+        let local_heads = dst_head.zip(lender_head);
         let Some(task) = self
             .in_flight
             .running

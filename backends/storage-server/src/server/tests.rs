@@ -234,18 +234,30 @@ fn local_copy_delegation_requires_same_pid_opt_in_and_device_spans() {
     // Same PID WITHOUT explicit `SetLocalCopy { enabled: true }` opt-in MUST NOT
     // delegate (regression for `#2024`/`#2102`: plain `Role::Head` clients without an active
     // `Event::LocalCopy` reader loop must route through Transfer Server rather than hanging).
-    assert!(!server.can_delegate_local_copy(2, 1, std::slice::from_ref(&dev_span)));
+    assert!(!server.can_delegate_local_copy(2, 1, std::slice::from_ref(&dev_span), false));
+    assert!(!server.can_delegate_local_copy(2, 1, std::slice::from_ref(&dev_span), true));
 
-    // Once `dst_head` opts in (`local_copy_enabled = true`), device-to-device spans delegate.
+    // Once `dst_head` opts in (`local_copy_enabled = true`), device-to-device spans delegate
+    // on both the critical lane and (when speaking `LOCAL_COPY_BACKGROUND`) the background lane.
     server
         .connections
         .clients
         .get_mut(&2)
         .unwrap()
         .local_copy_enabled = true;
-    assert!(server.can_delegate_local_copy(2, 1, std::slice::from_ref(&dev_span)));
-    assert!(!server.can_delegate_local_copy(2, 1, &[]));
-    assert!(!server.can_delegate_local_copy(2, 1, &[dev_span.clone(), host_span]));
+    assert!(server.can_delegate_local_copy(2, 1, std::slice::from_ref(&dev_span), false));
+    assert!(server.can_delegate_local_copy(2, 1, std::slice::from_ref(&dev_span), true));
+    assert!(!server.can_delegate_local_copy(2, 1, &[], false));
+    assert!(!server.can_delegate_local_copy(2, 1, &[dev_span.clone(), host_span], false));
+
+    // Clients speaking an older protocol before `LOCAL_COPY_BACKGROUND` keep warming follow
+    // batches on the Transfer Server while still delegating critical handoff copies.
+    let saved_version = server.connections.clients.get(&2).unwrap().version;
+    server.connections.clients.get_mut(&2).unwrap().version =
+        ::storage::protocol::LOCAL_COPY_BACKGROUND - 1;
+    assert!(server.can_delegate_local_copy(2, 1, std::slice::from_ref(&dev_span), false));
+    assert!(!server.can_delegate_local_copy(2, 1, std::slice::from_ref(&dev_span), true));
+    server.connections.clients.get_mut(&2).unwrap().version = saved_version;
 
     // Opting back out (`local_copy_enabled = false`) immediately stops delegation again.
     server
@@ -254,7 +266,7 @@ fn local_copy_delegation_requires_same_pid_opt_in_and_device_spans() {
         .get_mut(&2)
         .unwrap()
         .local_copy_enabled = false;
-    assert!(!server.can_delegate_local_copy(2, 1, std::slice::from_ref(&dev_span)));
+    assert!(!server.can_delegate_local_copy(2, 1, std::slice::from_ref(&dev_span), false));
     server
         .connections
         .clients
@@ -264,7 +276,7 @@ fn local_copy_delegation_requires_same_pid_opt_in_and_device_spans() {
 
     // Cross-binary / separate process PID => stays on Transfer Server.
     server.connections.clients.get_mut(&1).unwrap().pid = 9999;
-    assert!(!server.can_delegate_local_copy(2, 1, std::slice::from_ref(&dev_span)));
+    assert!(!server.can_delegate_local_copy(2, 1, std::slice::from_ref(&dev_span), false));
     server.connections.clients.get_mut(&1).unwrap().pid = 4242;
 
     // Pending local copy completion enforces owning head identity and clears quiescence.
@@ -273,6 +285,7 @@ fn local_copy_delegation_requires_same_pid_opt_in_and_device_spans() {
         super::transfers::PendingLocalCopy {
             head: 2,
             session: ("model".to_owned(), 2),
+            priority: ::storage::protocol::Priority::Warming,
             spans: vec![dev_span],
         },
     );

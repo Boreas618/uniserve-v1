@@ -168,6 +168,81 @@ impl End {
         }
     }
 
+    /// Non-blocking sibling of [`Self::device_range_for`]: populates `cache` when the underlying
+    /// mapping/segment is already cached or uncontended, and records its `(id, seg_idx)` key in
+    /// `skipped` without blocking when another copy thread is already importing/registering it.
+    fn try_device_range_for(
+        &self,
+        background: &Background,
+        offset: u64,
+        bytes: u64,
+        cache: &mut HashMap<(u64, u64), (DeviceRange, u64)>,
+        skipped: &mut HashSet<(u64, u64)>,
+    ) -> Result<(), String> {
+        match self {
+            End::Given {
+                mapped,
+                hold: Some(hold),
+            } => {
+                let id = mapped.id();
+                match mapped.link_end() {
+                    LinkEnd::Device { .. } => {
+                        let key = (id, 0);
+                        if cache.contains_key(&key) || skipped.contains(&key) {
+                            return Ok(());
+                        }
+                        match hold
+                            .session(background)?
+                            .try_device_range(background, mapped)?
+                        {
+                            Some(range) => {
+                                cache.insert(key, (range, 0));
+                            }
+                            None => {
+                                skipped.insert(key);
+                            }
+                        }
+                        Ok(())
+                    }
+                    LinkEnd::Host => {
+                        let session = hold.session(background)?;
+                        let seg_bytes = session.host_segment_bytes(mapped) as u64;
+                        let seg_idx =
+                            segment_index_for_offset(offset, bytes, mapped.bytes(), seg_bytes);
+                        let key = (id, seg_idx);
+                        if cache.contains_key(&key) || skipped.contains(&key) {
+                            return Ok(());
+                        }
+                        let seg_idx_usize = usize::try_from(seg_idx)
+                            .map_err(|_| "a host segment index exceeds the address space")?;
+                        match session.try_host_range_segment(background, mapped, seg_idx_usize)? {
+                            Some(resolved) => {
+                                cache.insert(key, resolved);
+                            }
+                            None => {
+                                skipped.insert(key);
+                            }
+                        }
+                        Ok(())
+                    }
+                    LinkEnd::Remote { .. } => {
+                        Err("the server gives allocations of this host only".into())
+                    }
+                }
+            }
+            End::Fabric { import, .. } => {
+                let _ = import.try_range(background)?;
+                Ok(())
+            }
+            End::Remote(_) => {
+                Err("another host's storage is read by a READ, not copied by address".into())
+            }
+            End::Given { hold: None, .. } => {
+                Err("a copy's runner does not reach one of its ends".into())
+            }
+        }
+    }
+
     /// Resolves the end's base [`DeviceRange`] and its starting byte offset inside the allocation
     /// for `[offset, offset + bytes)`. Device and fabric allocations return `(whole_range, 0)`;
     /// host allocations return the single fixed-stride segment containing `[offset, offset + bytes)`
@@ -1667,11 +1742,8 @@ fn submit_device_copies(
         split_span_for_segments(piece, src_seg, dst_seg, &mut expanded)?;
     }
 
-    // Resolve every end's lease up front (caching per-(allocation, segment) `DeviceRange`
-    // across the batch) so any mapping error fails cleanly before submitting CUDA work.
-    let mut range_cache: HashMap<(u64, u64), (DeviceRange, u64)> = HashMap::new();
-    let mut resolved: Vec<(platform::Lease, platform::Lease, &Span<End>)> =
-        Vec::with_capacity(expanded.len());
+    // Compute validated byte extents once for both resolution passes.
+    let mut extents: Vec<(u64, u64)> = Vec::with_capacity(expanded.len());
     for piece in &expanded {
         // Each end's lease spans the rows the piece copies: the last row starts `rows - 1`
         // pitches past the first.
@@ -1679,6 +1751,38 @@ fn submit_device_copies(
             .ok_or_else(|| "a piece's destination extent is empty or overflows".to_owned())?;
         let src_span = pitched_extent(piece.rows, piece.bytes, piece.source_pitch)
             .ok_or_else(|| "a piece's source extent is empty or overflows".to_owned())?;
+        extents.push((dst_span, src_span));
+    }
+
+    // Pass 1 (non-blocking work-stealing): resolve every uncontended allocation/segment in this
+    // batch first, skipping any entry another copy thread is already importing/registering so
+    // concurrent copy threads import distinct segments in parallel instead of colliding in
+    // lockstep on `TryOnce::init`.
+    let mut range_cache: HashMap<(u64, u64), (DeviceRange, u64)> = HashMap::new();
+    let mut skipped: HashSet<(u64, u64)> = HashSet::new();
+    for (piece, &(dst_span, src_span)) in expanded.iter().zip(&extents) {
+        piece.destination.try_device_range_for(
+            background,
+            piece.destination_offset,
+            dst_span,
+            &mut range_cache,
+            &mut skipped,
+        )?;
+        piece.source.try_device_range_for(
+            background,
+            piece.source_offset,
+            src_span,
+            &mut range_cache,
+            &mut skipped,
+        )?;
+    }
+
+    // Pass 2: build every end's lease up front (caching per-(allocation, segment) `DeviceRange`
+    // across the batch) so any mapping error fails cleanly before submitting CUDA work, waiting
+    // only on entries skipped in Pass 1 that another copy thread has not yet published.
+    let mut resolved: Vec<(platform::Lease, platform::Lease, &Span<End>)> =
+        Vec::with_capacity(expanded.len());
+    for (piece, &(dst_span, src_span)) in expanded.iter().zip(&extents) {
         let destination = piece.destination.lease_cached(
             background,
             piece.destination_offset,

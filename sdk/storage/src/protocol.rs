@@ -231,7 +231,13 @@ use crate::runtime::{Open, Opened};
 /// The head reports each command done ([`Request::CommandDone`]). A head that agreed on an
 /// earlier version keeps the reclaim coordination of version 51 while resident services roll
 /// over to builds of this version.
-pub const VERSIONS: service::Versions = service::Versions::new(59, RELEASE_PLANS);
+///
+/// In version 67 ([`LOCAL_COPY_BACKGROUND`]) [`Event::LocalCopy`] carries an optional
+/// `background` flag so same-PID warming/streaming pre-copy batches (`Priority::Warming`) delegate
+/// directly to the engine's in-process background `CopyEngine` lane (`CopyPriority::Background`,
+/// yielding beneath active decode steps) without forcing out-of-process Transfer Server VMM
+/// imports; connections before version 67 keep warming follow batches on the Transfer Server.
+pub const VERSIONS: service::Versions = service::Versions::new(59, LOCAL_COPY_BACKGROUND);
 
 /// The protocol version from which a head's segment query resolves the cached blocks in the pages
 /// of a device arena's tail ([`TailPages`], [`Response::Cached`]).
@@ -254,6 +260,11 @@ pub const FOLLOW_BATCH_RANKS: u32 = 65;
 /// The first version whose engine heads state release plans and whose servers answer a leaving
 /// epoch's part in a demand from them ([`Event::DescribeRelease`]).
 pub const RELEASE_PLANS: u32 = 66;
+
+/// The first version whose [`Event::LocalCopy`] distinguishes low-priority warming/pre-copy
+/// batches (`background: true`) from latency-critical handoff copies so same-PID streaming follow
+/// batches execute in-process on the engine's background `CopyEngine` lane.
+pub const LOCAL_COPY_BACKGROUND: u32 = 67;
 
 /// How long a server of another host may take to respond to a request it responds from what it holds
 /// (a hello, a borrow or return of a lend, a task's submission, a connector's
@@ -1610,7 +1621,15 @@ pub enum Event {
     /// To an engine head (version 57): execute same-PID device-to-device copy `spans` for
     /// buffer-pool import task `number` directly through the host's in-process `CopyEngine`
     /// without Transfer Server IPC round-trips, and reply with [`Request::LocalCopyDone`].
-    LocalCopy { number: u64, spans: Vec<Span> },
+    LocalCopy {
+        number: u64,
+        spans: Vec<Span>,
+        /// When `true` ([`LOCAL_COPY_BACKGROUND`]), run on the engine's background copy lane
+        /// (`CopyPriority::Background`, wave-chunked with `driver_gate` yielding) rather than the
+        /// latency-critical cutover lane; omitted when `false` for wire compatibility.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        background: bool,
+    },
     /// To a borrowing peer Storage Server (version 58): newly committed blocks of a followed
     /// running owner (`Request::Follow`), already retained under the peer's single borrow.
     FollowBatch {

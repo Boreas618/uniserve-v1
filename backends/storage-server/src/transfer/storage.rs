@@ -180,6 +180,26 @@ impl<R> SegmentedHostRange<R> {
         let registered = slot.get_or_try_init(|| register(ptr, seg_len))?;
         Ok((extract(registered), seg_start as u64))
     }
+
+    /// Non-blocking sibling of [`Self::ensure_segment`]: returns `Ok(None)` immediately when
+    /// another thread is currently registering `seg_idx`.
+    pub(super) fn try_ensure_segment<V>(
+        &self,
+        seg_idx: usize,
+        register: impl FnOnce(*mut u8, usize) -> Result<R, String>,
+        extract: impl FnOnce(&R) -> V,
+    ) -> Result<Option<(V, u64)>, String> {
+        let (seg_start, seg_len) = self.segment_bounds(seg_idx)?;
+        let slot = {
+            let mut segments = ::service::lock(&self.segments);
+            Arc::clone(segments.entry(seg_idx).or_default())
+        };
+        let ptr = self.map.ptr_at(seg_start, seg_len)?;
+        let Some(registered) = slot.try_get_or_try_init(|| register(ptr, seg_len))? else {
+            return Ok(None);
+        };
+        Ok(Some((extract(registered), seg_start as u64)))
+    }
 }
 
 type RemoteSegmentMap = HashMap<(Transport, usize), Arc<TryOnce<RegisteredRange>>>;
@@ -635,6 +655,29 @@ impl Fabric {
             .map_err(|error| format!("importing a fabric handle: {error}"))
         })?;
         Ok(platform::DeviceRange::from(mapping))
+    }
+
+    /// Non-blocking sibling of [`Self::range`]: returns `Ok(None)` when another copy thread is
+    /// currently importing this fabric handle.
+    pub(super) fn try_range(
+        &self,
+        background: &Background,
+    ) -> Result<Option<platform::DeviceRange>, String> {
+        let Some(mapping) = self.mapping.try_get_or_try_init(|| {
+            let bytes = usize::try_from(self.bytes)
+                .map_err(|_| "the allocation exceeds the address space".to_owned())?;
+            PeerMapping::import(
+                background,
+                self.device,
+                &ShareableHandle::Fabric(self.handle),
+                bytes,
+            )
+            .map_err(|error| format!("importing a fabric handle: {error}"))
+        })?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(platform::DeviceRange::from(mapping)))
     }
 }
 

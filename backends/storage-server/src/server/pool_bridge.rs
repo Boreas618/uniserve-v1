@@ -525,20 +525,26 @@ impl Server {
                 local_heads,
             }) => {
                 if let Some(spans) = local {
+                    let background = matches!(priority, Priority::Warming | Priority::Background);
                     if let Some((dst_head, lender_head)) = local_heads
-                        && self.can_delegate_local_copy(dst_head, lender_head, &spans)
+                        && self.can_delegate_local_copy(dst_head, lender_head, &spans, background)
                     {
                         self.transfers.in_flight.local_copies.insert(
                             number,
                             PendingLocalCopy {
                                 head: dst_head,
                                 session: session.clone(),
+                                priority,
                                 spans: spans.clone(),
                             },
                         );
                         self.connections.push_event(
                             dst_head,
-                            Event::LocalCopy { number, spans },
+                            Event::LocalCopy {
+                                number,
+                                spans,
+                                background,
+                            },
                             Vec::new(),
                         );
                         let port = self.connections.tcp_port();
@@ -604,12 +610,14 @@ impl Server {
             );
         }
         let fallbacks = std::mem::take(&mut self.transfers.in_flight.fallback_local_copies);
-        for (session, number, spans) in fallbacks {
+        for fallback in fallbacks {
+            let number = fallback.number;
+            let session = fallback.session;
             if let Err((_, message)) = self.submit_for(
                 transfers::Owner::Pool { number },
                 &session.0,
-                (&spans, &::storage::protocol::Rounds::default()),
-                Priority::Request,
+                (&fallback.spans, &::storage::protocol::Rounds::default()),
+                fallback.priority,
                 None,
                 &[],
             ) {
@@ -635,6 +643,7 @@ impl Server {
         dst_head: ClientId,
         lender_head: ClientId,
         spans: &[::storage::protocol::Span],
+        background: bool,
     ) -> bool {
         if spans.is_empty() {
             return false;
@@ -650,6 +659,9 @@ impl Server {
             || dst.pid != lender.pid
             || !dst.local_copy_enabled
         {
+            return false;
+        }
+        if background && dst.version < ::storage::protocol::LOCAL_COPY_BACKGROUND {
             return false;
         }
         spans.iter().all(|span| {
@@ -694,16 +706,20 @@ impl Server {
         }
         if fallback {
             if self.transfers.starting() {
-                self.transfers.in_flight.fallback_local_copies.push((
-                    pending.session,
-                    number,
-                    pending.spans,
-                ));
+                self.transfers
+                    .in_flight
+                    .fallback_local_copies
+                    .push(transfers::FallbackLocalCopy {
+                        session: pending.session,
+                        number,
+                        priority: pending.priority,
+                        spans: pending.spans,
+                    });
             } else if let Err((_, message)) = self.submit_for(
                 transfers::Owner::Pool { number },
                 &pending.session.0,
                 (&pending.spans, &::storage::protocol::Rounds::default()),
-                Priority::Request,
+                pending.priority,
                 None,
                 &[],
             ) {

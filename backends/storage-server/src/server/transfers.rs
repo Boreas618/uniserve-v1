@@ -177,6 +177,16 @@ pub(super) struct PendingPoolTransfer {
 pub(super) struct PendingLocalCopy {
     pub(super) head: ClientId,
     pub(super) session: (String, u64),
+    pub(super) priority: Priority,
+    pub(super) spans: Vec<Span>,
+}
+
+/// A delegated [`Event::LocalCopy`] whose engine head requested Transfer Server fallback while
+/// the Transfer Server was still starting up.
+pub(super) struct FallbackLocalCopy {
+    pub(super) session: (String, u64),
+    pub(super) number: u64,
+    pub(super) priority: Priority,
     pub(super) spans: Vec<Span>,
 }
 
@@ -432,7 +442,7 @@ pub(in crate::server) struct TransfersInFlight {
     /// Same-PID local device-to-device buffer-pool imports delegated via `Event::LocalCopy`.
     pub(super) local_copies: BTreeMap<u64, PendingLocalCopy>,
     /// Delegated local copies awaiting Transfer Server startup before fallback submission.
-    pub(super) fallback_local_copies: Vec<((String, u64), u64, Vec<Span>)>,
+    pub(super) fallback_local_copies: Vec<FallbackLocalCopy>,
     /// `TaskStatus::Lost` tasks whose copies may still touch bytes until their Transfer Server exits.
     lingering: BTreeMap<u64, LingeringTask>,
     /// Storages freed by the request currently being handled (whose response waits for release).
