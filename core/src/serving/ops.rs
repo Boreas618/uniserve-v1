@@ -902,6 +902,23 @@ impl Serving {
         })
     }
 
+    /// The context's committed position for `request`, while `Serving` holds it: `context.n`
+    /// while running, or the committed position recorded when the request ended (before
+    /// `Contexts::discard` zeroed `context.n`). Unlike `Requests`'s `rec_pos`, this reflects the
+    /// exact position the device committed and `Contexts` published read-only and kept/released
+    /// blocks around, even when a multi-token speculative step hit a stop fact before its last
+    /// token.
+    pub fn committed(&self, request: RequestId) -> Option<usize> {
+        let slot = *self.ids.get(&request)?;
+        let entry = self.entries.get(slot)?.as_ref()?;
+        let context = self.contexts.requests().get(slot)?;
+        if entry.ended.is_none() {
+            (context.state == RequestState::Running).then_some(context.n)
+        } else {
+            Some(entry.committed)
+        }
+    }
+
     /// The positions the model stated for the request's next step, as the scheduler holds them.
     pub fn stated(&self, request: RequestId) -> Option<u32> {
         self.scheduler.pending(request)

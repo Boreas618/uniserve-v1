@@ -2537,6 +2537,79 @@ fn resolve_shortage_stall_wakes_stalled_dp_group_while_other_dp_group_is_active(
     assert!(!s.is_shortage_waiting(RequestId(3)));
 }
 
+/// When a multi-token speculative step fills and publishes a block read-only while hitting
+/// `max_tokens` (or EOS) on an earlier token (`stop_idx < tokens.len() - 1`), `Requests::rec_pos`
+/// truncates to `stop_pos < m` while `Contexts` committed `m` (publishing `< m` read-only and
+/// keeping/releasing blocks around `m`). `Serving::committed()` must preserve `m` across
+/// `Serving::end()` until `Forget` so queued rows restate into writable blocks `[m, m + bound)`.
+#[test]
+fn committed_preserves_context_position_past_stop_truncation() {
+    // Block size `B = 4`, `call_window = 2`.
+    // Prompt len 5 (`0..5`, fills block 0), `max_tokens = 3`:
+    //   prefill (0..5) -> emits gen #1 (`computed = 5`).
+    //   step 1 (5..9, bound=4) + pipelined step 2 (9..13, bound=4, touches block 3 at pos 12).
+    //   step 1 commits 3 tokens (`5..8`, `m = 8`):
+    //     - fills block 1 (`4..8`) -> publishes `(0, 1)` read-only
+    //     - rejects 1 draft -> pulls step 2 back to `8..12` (block 2) and releases block 3 `(0, 3)`
+    //     - `max_tokens = 3` hits on `stop_idx = 1` (gen #2, #3) -> `Requests::rec_pos = 7` (< 8!)
+    let mut s = serving(2);
+    let id = RequestId(77);
+    let outs = arrive(&mut s, id, &[1, 2, 3, 4, 5], 3);
+    let _ = answer_next(&mut s, outs, 5);
+
+    let outs = decide(&mut s, &[(id, 5)]);
+    let mut outs = place(&mut s, outs);
+    let prefill = launches(&mut outs).pop_front().expect("prefill launch");
+    let outs = answer_next(&mut s, outs, 4);
+    let _ = outs;
+
+    let outs = finish(&mut s, prefill, &[&[101]]);
+    let _ = answer_next(&mut s, outs, 4);
+
+    let outs = decide(&mut s, &[(id, 4)]);
+    let mut outs = place(&mut s, outs);
+    let step1 = launches(&mut outs).pop_front().expect("step 1 launch");
+    let _ = answer_next(&mut s, outs, 4);
+
+    let outs = decide(&mut s, &[(id, 4)]);
+    let mut outs = place(&mut s, outs);
+    let step2 = launches(&mut outs).pop_front().expect("step 2 launch");
+    assert_eq!(step2.rows()[0].base, 9);
+    assert_eq!(step2.rows()[0].bound, 4);
+
+    // Step 1 commits 3 tokens (`m = 8`): publishes block 1, releases block 3, stops at gen #3
+    // (`stop_idx = 1`, `Requests::rec_pos = 7 < 8`).
+    let step1_outs = finish(&mut s, step1, &[&[102, 103, 104]]);
+    assert!(
+        step1_outs.iter().any(|o| matches!(
+            o,
+            Output::Publish(p) if p.blocks().iter().any(|&(c, k, _)| c == 0 && k == 1)
+        )),
+        "step 1 reaching pos 8 must publish block 1 read-only: {step1_outs:?}"
+    );
+    assert!(
+        step1_outs
+            .iter()
+            .any(|o| matches!(o, Output::Release(r) if r.cells().contains(&(0, 3)))),
+        "step 1 rejecting 1 draft must release trailing block 3: {step1_outs:?}"
+    );
+    assert!(s.view(id).is_none(), "ended request has no running view");
+    assert_eq!(
+        s.requests().get(id).map(|r| r.computed()),
+        Some(7),
+        "Requests::rec_pos truncates to stop_pos = 7 (inside published block 1)"
+    );
+    assert_eq!(
+        s.committed(id),
+        Some(8),
+        "Serving::committed must retain Contexts committed position 8 until Forget"
+    );
+
+    // Retiring the queued step 2 forgets the request and clears `committed`.
+    let _ = finish(&mut s, step2, &[&[200]]);
+    assert_eq!(s.committed(id), None);
+}
+
 // The tests of drains, of requests with inputs, of the host tier and of imports.
 mod drains;
 mod imports;

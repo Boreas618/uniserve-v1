@@ -123,11 +123,15 @@ impl Serving {
             lemma_same_frame(pre, taken, slot as int, id);
         }
 
-        // `Contexts`: the request ends, whatever steps it has in flight.
+        // `Contexts`: the request ends, whatever steps it has in flight. Record `Contexts`'s
+        // committed position before `discard` zeroes `n` so queued rows still heading to the
+        // device restate against the exact position `Contexts` published and released blocks
+        // around rather than `Requests`'s stop-truncated `rec_pos`.
         let ends = match self.contexts.reqs[slot].state {
             RequestState::Running | RequestState::Waiting => true,
             _ => false,
         };
+        let committed = if ends { self.contexts.reqs[slot].n } else { self.contexts.max_len };
         if ends {
             let ghost before = *self;
             self.contexts.discard(slot);
@@ -188,6 +192,7 @@ impl Serving {
         let reserved = e.reserved;
         e.reserved = false;
         e.ended = Some(cause);
+        e.committed = committed;
         e.restart();
         // The pool's late answer to a withdrawn reservation of the ended request is refused,
         // and the cells it or a commit left to such an answer are forgotten with the request:

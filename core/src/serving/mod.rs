@@ -1489,6 +1489,11 @@ pub(crate) struct Entry {
     pub(crate) import_submitted: bool,
     /// Imported position reach (`through`) used to prioritize most-progressed pending imports.
     pub(crate) import_top: usize,
+    /// `Contexts`'s committed position (`n`) recorded when the request ended, before
+    /// `Contexts::discard` zeroes `context.n`: preserved until `Forget` so queued rows of an
+    /// ended request restate against the exact position `Contexts` published and released blocks
+    /// around rather than `Requests`'s stop-truncated `rec_pos`.
+    pub(crate) committed: usize,
 }
 
 impl Entry {
@@ -1507,6 +1512,7 @@ impl Entry {
             final(self).handoff == old(self).handoff,
             final(self).unanswered == old(self).unanswered,
             final(self).lend_due == old(self).lend_due,
+            final(self).committed == old(self).committed,
             final(self).question is None,
             !final(self).shortage_wait,
     {
