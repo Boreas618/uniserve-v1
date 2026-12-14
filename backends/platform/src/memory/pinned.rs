@@ -346,7 +346,6 @@ fn take_fitting_idle_slab(
 
     let idx = pick(true).or_else(|| pick(false))?;
     let slab = idle_slabs.swap_remove(idx);
-    slab.preferred_device.store(device.0, Ordering::Relaxed);
     Some(slab)
 }
 
@@ -1339,5 +1338,45 @@ mod tests {
 
         drop(held_big);
         drop(held_buf);
+    }
+
+    #[test]
+    fn cross_device_borrow_in_same_numa_domain_preserves_preferred_device_for_warm_in() {
+        let domains: Mutex<BTreeMap<DomainKey, DomainPool>> = Mutex::new(BTreeMap::new());
+        let key = DomainKey::NumaNode(0);
+        let req_bytes = 2 * 1024 * 1024;
+        let mut allocs = 0usize;
+
+        // Warm 2 slabs for DeviceId(0) and 2 slabs for DeviceId(2) in the same NUMA domain.
+        for dev in [DeviceId(0), DeviceId(2)] {
+            warm_in(&domains, dev, key, 2, req_bytes, |_, _, bytes| {
+                allocs += 1;
+                Ok(mock_slab(bytes))
+            })
+            .expect("initial warm succeeds");
+        }
+        assert_eq!(allocs, 4);
+
+        // DeviceId(0) checks out 3 slabs simultaneously (borrowing 1 slab tagged for DeviceId(2)).
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            let (slab, _) = checkout_in(&domains, DeviceId(0), key, req_bytes, |_, _, _| {
+                unreachable!("must reuse existing domain slabs without allocating")
+            })
+            .expect("checkout succeeds");
+            held.push(slab.unwrap());
+        }
+        for slab in held {
+            checkin_in(&domains, key, slab);
+        }
+
+        // Subsequent hot-update `warm_in` for DeviceId(2) must still count both slabs as warm and
+        // allocate zero fresh slabs.
+        warm_in(&domains, DeviceId(2), key, 2, req_bytes, |_, _, _| {
+            allocs += 1;
+            unreachable!("cross-device borrow must not clobber preferred_device or trigger realloc")
+        })
+        .expect("re-warm for DeviceId(2) sees existing slabs");
+        assert_eq!(allocs, 4);
     }
 }

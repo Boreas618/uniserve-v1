@@ -211,7 +211,7 @@ proof fn lemma_not_all_reach_at(s: Contexts, r: int, g: int, d: int)
 spec fn block_found(s: Contexts, r: int, g: int, c: int, k: int) -> bool {
     let b = s.block_size as int;
     let decl = s.decls@[c];
-    s.found(g, spec_block_digest(
+    s.found_readable(g, spec_block_digest(
         s.computation, c as nat, decl.by_content, decl.after as nat, s.reqs@[r].salt@, s.reqs@[r].rec@, s.reqs@[r].inputs@, k, b as nat))
 }
 
@@ -408,22 +408,45 @@ proof fn lemma_found_key(s: Contexts, g: int, x: Key)
     }
 }
 
-/// A tail digest is found in group `g` exactly when the group's catalogue holds `x` as a `Tail`.
-proof fn lemma_found_tail_key(s: Contexts, g: int, x: Key)
+/// A digest is readable in group `g` exactly when the group's catalogue holds `x` unfenced.
+proof fn lemma_found_readable_key(s: Contexts, g: int, x: Key)
     requires
         0 <= g < s.shared@.len(),
     ensures
-        s.found_tail(g, x.0@) == (s.shared@[g].dom_spec().contains(x) && s.shared@[g].map_view()[x].form == KeyForm::Tail),
+        s.found_readable(g, x.0@) == (s.shared@[g].dom_spec().contains(x) && !s.shared@[g].map_view()[x].fenced),
+        s.readable(g, x) == (s.shared@[g].dom_spec().contains(x) && !s.shared@[g].map_view()[x].fenced),
 {
     lemma_found_key(s, g, x);
-    if s.found_tail(g, x.0@) {
-        let y = choose|y: Key| y.0@ == x.0@ && #[trigger] s.has(g, y) && s.entry(g, y).form == KeyForm::Tail;
+    if s.found_readable(g, x.0@) {
+        let y = choose|y: Key| y.0@ == x.0@ && #[trigger] s.readable(g, y);
         assert(y.0@ =~= x.0@);
         assert(y.0 == x.0);
         assert(y == x);
     }
-    if s.shared@[g].dom_spec().contains(x) && s.shared@[g].map_view()[x].form == KeyForm::Tail {
-        assert(s.has(g, x) && s.entry(g, x).form == KeyForm::Tail);
+    if s.shared@[g].dom_spec().contains(x) && !s.shared@[g].map_view()[x].fenced {
+        assert(s.readable(g, x));
+    }
+}
+
+/// A tail digest is readable in group `g` exactly when the group's catalogue holds `x` unfenced
+/// as a `Tail`.
+proof fn lemma_found_readable_tail_key(s: Contexts, g: int, x: Key)
+    requires
+        0 <= g < s.shared@.len(),
+    ensures
+        s.found_readable_tail(g, x.0@) == (s.shared@[g].dom_spec().contains(x)
+            && !s.shared@[g].map_view()[x].fenced
+            && s.shared@[g].map_view()[x].form == KeyForm::Tail),
+{
+    lemma_found_readable_key(s, g, x);
+    if s.found_readable_tail(g, x.0@) {
+        let y = choose|y: Key| y.0@ == x.0@ && #[trigger] s.readable(g, y) && s.entry(g, y).form == KeyForm::Tail;
+        assert(y.0@ =~= x.0@);
+        assert(y.0 == x.0);
+        assert(y == x);
+    }
+    if s.shared@[g].dom_spec().contains(x) && !s.shared@[g].map_view()[x].fenced && s.shared@[g].map_view()[x].form == KeyForm::Tail {
+        assert(s.readable(g, x) && s.entry(g, x).form == KeyForm::Tail);
     }
 }
 
@@ -439,7 +462,7 @@ proof fn lemma_reaches_zero(s: Contexts, r: int, g: int, c: int)
     if decl.kind == Kind::Append {
         assert forall|k: int|
             0 <= k && (k + 1) * b <= 0 && (decl.window == 0 || (k + 1) * b + (decl.window as int) > 0) implies
-            s.found(g, #[trigger] spec_block_digest(
+            s.found_readable(g, #[trigger] spec_block_digest(
                 s.computation, c as nat, decl.by_content, decl.after as nat, s.reqs@[r].salt@, s.reqs@[r].rec@, s.reqs@[r].inputs@, k, b as nat))
         by {
             lemma_scale(0, k + 1, b);
@@ -500,7 +523,7 @@ proof fn lemma_appended_reach(s: Contexts, r: int, g: int, c: int, k: int, missi
         None => {
             assert forall|kk: int|
                 0 <= kk && (kk + 1) * b <= d && (decl.window == 0 || (kk + 1) * b + w > d) implies
-                s.found(g, #[trigger] spec_block_digest(
+                s.found_readable(g, #[trigger] spec_block_digest(
                     s.computation, c as nat, decl.by_content, decl.after as nat, salt, rec, inputs, kk, b as nat))
             by {
                 lemma_scale(kk + 1, k + 1, b);
@@ -513,7 +536,7 @@ proof fn lemma_appended_reach(s: Contexts, r: int, g: int, c: int, k: int, missi
             if w > 0 && (m + 1) * b + w <= d {
                 assert forall|kk: int|
                     0 <= kk && (kk + 1) * b <= d && (decl.window == 0 || (kk + 1) * b + w > d) implies
-                    s.found(g, #[trigger] spec_block_digest(
+                    s.found_readable(g, #[trigger] spec_block_digest(
                         s.computation, c as nat, decl.by_content, decl.after as nat, salt, rec, inputs, kk, b as nat))
                 by {
                     lemma_scale(kk + 1, k + 1, b);
@@ -521,16 +544,16 @@ proof fn lemma_appended_reach(s: Contexts, r: int, g: int, c: int, k: int, missi
                     assert(block_found(s, r, g, c, kk));
                 };
             } else {
-                // Block `m` is read at depth `d` and unknown.
-                assert(!s.found(g, spec_block_digest(
+                // Block `m` is read at depth `d` and unknown or fenced.
+                assert(!s.found_readable(g, spec_block_digest(
                     s.computation, c as nat, decl.by_content, decl.after as nat, salt, rec, inputs, m, b as nat)));
             }
         },
     }
 }
 
-/// The digest `x` of block `k`'s key is in group `g`'s catalogue exactly when the block is
-/// found (`block_found`).
+/// The digest `x` of block `k`'s key is readable in group `g`'s catalogue exactly when the block
+/// is found (`block_found`).
 proof fn lemma_block_known(s: Contexts, r: int, g: int, c: int, k: int, x: Key)
     requires
         0 <= g < s.shared@.len(),
@@ -545,9 +568,9 @@ proof fn lemma_block_known(s: Contexts, r: int, g: int, c: int, k: int, x: Key)
             s.block_size as nat,
         ),
     ensures
-        block_found(s, r, g, c, k) == s.shared@[g].dom_spec().contains(x),
+        block_found(s, r, g, c, k) == (s.shared@[g].dom_spec().contains(x) && !s.shared@[g].map_view()[x].fenced),
 {
-    lemma_found_key(s, g, x);
+    lemma_found_readable_key(s, g, x);
 }
 
 /// Looking up block `k` extends the block that decides the depths through `k * b` to the one
@@ -769,12 +792,12 @@ proof fn lemma_admit_cells(pre: Contexts, post: Contexts, r: usize)
         assert(spec_reaches(pre, ri, g, c, d));
         match q.tab@[c]@[k] {
             Cell::Shared(x) => {
-                lemma_found_key(pre, g, x);
+                lemma_found_readable_key(pre, g, x);
                 if decl.kind == Kind::Append {
-                    assert(pre.found(g, spec_block_digest(
+                    assert(pre.found_readable(g, spec_block_digest(
                         pre.computation, c as nat, decl.by_content, decl.after as nat, p.salt@, p.rec@, p.inputs@, k, b as nat)));
                 } else {
-                    assert(pre.found(g, spec_snap_digest(pre.computation, c as nat, p.salt@, p.rec@, p.inputs@, d, b as nat)));
+                    assert(pre.found_readable(g, spec_snap_digest(pre.computation, c as nat, p.salt@, p.rec@, p.inputs@, d, b as nat)));
                 }
             },
             _ => {},
@@ -1033,24 +1056,24 @@ proof fn lemma_admit_same_except_digests(orig: Contexts, pre: Contexts, post: Co
     assert forall|gg: int| 0 <= gg < orig.shared@.len() implies #[trigger] spec_group_same(orig, post, gg) by {
         assert(spec_group_same(pre, post, gg));
     };
-    assert forall|gg: int, bytes: Seq<u8>| #[trigger] orig.found(gg, bytes) == pre.found(gg, bytes) by {
-        if orig.found(gg, bytes) {
-            let d = choose|d: Key| d.0@ == bytes && #[trigger] orig.has(gg, d);
-            assert(pre.has(gg, d));
+    assert forall|gg: int, bytes: Seq<u8>| #[trigger] orig.found_readable(gg, bytes) == pre.found_readable(gg, bytes) by {
+        if orig.found_readable(gg, bytes) {
+            let d = choose|d: Key| d.0@ == bytes && #[trigger] orig.readable(gg, d);
+            assert(pre.readable(gg, d));
         }
-        if pre.found(gg, bytes) {
-            let d = choose|d: Key| d.0@ == bytes && #[trigger] pre.has(gg, d);
-            assert(orig.has(gg, d));
+        if pre.found_readable(gg, bytes) {
+            let d = choose|d: Key| d.0@ == bytes && #[trigger] pre.readable(gg, d);
+            assert(orig.readable(gg, d));
         }
     };
-    assert forall|gg: int, bytes: Seq<u8>| #[trigger] orig.found_tail(gg, bytes) == pre.found_tail(gg, bytes) by {
-        if orig.found_tail(gg, bytes) {
-            let d = choose|d: Key| d.0@ == bytes && #[trigger] orig.has(gg, d) && orig.entry(gg, d).form == KeyForm::Tail;
-            assert(pre.has(gg, d) && pre.entry(gg, d).form == KeyForm::Tail);
+    assert forall|gg: int, bytes: Seq<u8>| #[trigger] orig.found_readable_tail(gg, bytes) == pre.found_readable_tail(gg, bytes) by {
+        if orig.found_readable_tail(gg, bytes) {
+            let d = choose|d: Key| d.0@ == bytes && #[trigger] orig.readable(gg, d) && orig.entry(gg, d).form == KeyForm::Tail;
+            assert(pre.readable(gg, d) && pre.entry(gg, d).form == KeyForm::Tail);
         }
-        if pre.found_tail(gg, bytes) {
-            let d = choose|d: Key| d.0@ == bytes && #[trigger] pre.has(gg, d) && pre.entry(gg, d).form == KeyForm::Tail;
-            assert(orig.has(gg, d) && orig.entry(gg, d).form == KeyForm::Tail);
+        if pre.found_readable_tail(gg, bytes) {
+            let d = choose|d: Key| d.0@ == bytes && #[trigger] pre.readable(gg, d) && pre.entry(gg, d).form == KeyForm::Tail;
+            assert(orig.readable(gg, d) && orig.entry(gg, d).form == KeyForm::Tail);
         }
     };
     assert forall|depth: int| #[trigger] spec_all_reach(orig, ri, g, depth) == spec_all_reach(pre, ri, g, depth) by {
@@ -1061,10 +1084,10 @@ proof fn lemma_admit_same_except_digests(orig: Contexts, pre: Contexts, post: Co
             if decl.kind == Kind::Append {
                 assert forall|k: int| 0 <= k && (k + 1) * (orig.block_size as int) <= depth
                     && (decl.window == 0 || (k + 1) * (orig.block_size as int) + (decl.window as int) > depth)
-                implies orig.found(g, #[trigger] spec_block_digest(
+                implies orig.found_readable(g, #[trigger] spec_block_digest(
                     orig.computation, c as nat, decl.by_content, decl.after as nat,
                     p0.salt@, p0.rec@, p0.inputs@, k, orig.block_size as nat,
-                )) == pre.found(g, spec_block_digest(
+                )) == pre.found_readable(g, spec_block_digest(
                     pre.computation, c as nat, decl.by_content, decl.after as nat,
                     p1.salt@, p1.rec@, p1.inputs@, k, pre.block_size as nat,
                 )) by {};
@@ -1119,7 +1142,7 @@ proof fn lemma_unbounded_none_past(s: Contexts, r: int, g: int, c: int, m_idx: i
     assert forall|jj: int| from <= jj < depths implies !#[trigger] spec_reaches(s, r, g, c, jj * b) by {
         lemma_scale(m_idx + 1, jj, b);
         if spec_reaches(s, r, g, c, jj * b) {
-            assert(s.found(g, spec_block_digest(
+            assert(s.found_readable(g, spec_block_digest(
                 s.computation, c as nat, s.decls@[c].by_content,
                 s.decls@[c].after as nat, s.reqs@[r].salt@,
                 s.reqs@[r].rec@, s.reqs@[r].inputs@, m_idx, b as nat,
@@ -1961,7 +1984,10 @@ impl Contexts {
                 k,
             )
         };
-        let known = self.shared[req.group].contains_key(&x);
+        let known = match self.shared[req.group].get(&x) {
+            Some(entry) => !entry.fenced,
+            None => false,
+        };
         proof {
             lemma_block_known(*self, r as int, g, c as int, k as int, x);
             lemma_scan_step(*self, r as int, g, c as int, k, missing, known);
@@ -2029,9 +2055,12 @@ impl Contexts {
                     d,
                     Ghost((req.salt@, rec, req.inputs@)),
                 );
-                let known = self.shared[group].contains_key(&x);
+                let known = match self.shared[group].get(&x) {
+                    Some(entry) => !entry.fenced,
+                    None => false,
+                };
                 proof {
-                    lemma_found_key(s, g, x);
+                    lemma_found_readable_key(s, g, x);
                 }
                 if !known {
                     proof {
@@ -2085,7 +2114,7 @@ impl Contexts {
             self.reqs@[r as int].state != RequestState::Free,
             (e as int) <= self.reqs@[r as int].rec@.len(),
         ensures
-            res == forall|c: int| 0 <= c < self.decls@.len() ==> self.found_tail(
+            res == forall|c: int| 0 <= c < self.decls@.len() ==> self.found_readable_tail(
                 self.reqs@[r as int].group as int,
                 #[trigger] spec_tail_digest(
                     self.computation,
@@ -2112,7 +2141,7 @@ impl Contexts {
                 (e as int) <= req.rec@.len(),
                 c <= nc,
                 nc == self.decls@.len(),
-                forall|cc: int| 0 <= cc < c ==> self.found_tail(
+                forall|cc: int| 0 <= cc < c ==> self.found_readable_tail(
                     g,
                     #[trigger] spec_tail_digest(self.computation, cc as nat, req.salt@, req.rec@, req.inputs@, e as int, self.block_size as nat),
                 ),
@@ -2130,17 +2159,17 @@ impl Contexts {
                 e,
             );
             let known = match self.shared[req.group].get(&x) {
-                Some(entry) => matches!(entry.form, KeyForm::Tail),
+                Some(entry) => !entry.fenced && matches!(entry.form, KeyForm::Tail),
                 None => false,
             };
             proof {
-                lemma_found_tail_key(*self, g, x);
+                lemma_found_readable_tail_key(*self, g, x);
             }
             if !known {
                 proof {
                     let ci = c as int;
                     let q = self.reqs@[r as int];
-                    assert(!self.found_tail(q.group as int, spec_tail_digest(self.computation, ci as nat, q.salt@, q.rec@, q.inputs@, e as int, self.block_size as nat)));
+                    assert(!self.found_readable_tail(q.group as int, spec_tail_digest(self.computation, ci as nat, q.salt@, q.rec@, q.inputs@, e as int, self.block_size as nat)));
                 }
                 return false;
             }
@@ -2196,9 +2225,9 @@ impl Contexts {
                                 self.block_size as nat,
                             );
                             assert(0 <= c0 < self.decls@.len());
-                            assert(self.found_tail(g, bytes));
+                            assert(self.found_readable_tail(g, bytes));
                             let dk = choose|dk: Key|
-                                dk.0@ == bytes && #[trigger] self.has(g, dk)
+                                dk.0@ == bytes && #[trigger] self.readable(g, dk)
                                 && self.entry(g, dk).form == KeyForm::Tail;
                             let tails = Contexts::group_tails_of(self.shared@[g].map_view());
                             assert(tails.contains(dk));
@@ -3468,6 +3497,7 @@ impl Contexts {
                 ctx: c,
                 form: KeyForm::Tail,
                 id: None,
+                fenced: false,
                 tokens,
                 val: Ghost(tail_val(self.computation, c as nat, p.rec@, d as int, n as int, b as nat)),
             };

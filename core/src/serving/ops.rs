@@ -28,9 +28,9 @@ use crate::contexts::{
     spec_forget_enabled, spec_forward, spec_import, spec_import_enabled, spec_keep_tail,
     spec_learned, spec_load, spec_move, spec_pick, spec_pick_enabled, spec_placed,
     spec_placed_count, spec_preempt, spec_ran_count, spec_reclaim, spec_replace,
-    spec_replace_enabled, spec_reserve, spec_same_record, spec_set_publishing, spec_short,
-    spec_store, spec_stutter, spec_tier_evict, spec_tier_learned, spec_trim, spec_upper,
-    spec_withdraw, spec_withdraw_enabled,
+    spec_replace_enabled, spec_reserve, spec_same_record, spec_set_fenced, spec_set_publishing,
+    spec_short, spec_store, spec_stutter, spec_tier_evict, spec_tier_learned, spec_trim,
+    spec_upper, spec_withdraw, spec_withdraw_enabled,
 };
 use crate::decision::Candidates;
 #[cfg(verus_keep_ghost)]
@@ -723,6 +723,7 @@ impl Serving {
             Input::Resume { request } => self.resume(request),
             Input::Replace { computation, decls, snapshots } => self.replace(computation, decls, snapshots),
             Input::SetPublishing { publishing } => self.set_publishing(publishing),
+            Input::SetFenced { group, keys, fenced } => self.set_fenced(group, keys, fenced),
             Input::MoveGroup { request, group } => self.move_group(request, group),
             Input::Drain { deadline, lend, fallback, wave_limit } => {
                 self.drain(deadline, lend, fallback, wave_limit)

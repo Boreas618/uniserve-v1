@@ -78,10 +78,17 @@ pub(super) struct ArenaState {
     pub(super) bounds: Vec<Bound>,
     /// Byte intervals `[start, end)` per arena where a release plan of the leaving epoch keeps its
     /// objects (`Message::Fence`): the allocator places no page overlapping any fenced interval,
-    /// and no admission maps a cached block there, so no object of the plan gains a holder. A
-    /// bound of the arena never lifts it; relocation or the end of the update does
-    /// (`Message::Relocate`, `Message::Unfence`).
+    /// and cached blocks overlapping those intervals are marked fenced in `Contexts` so no object
+    /// of the plan gains a holder while resident blocks outside the fence stay readable. A bound
+    /// of the arena never lifts it; relocation or the end of the update does (`Message::Relocate`,
+    /// `Message::Unfence`).
     pub(super) fences: HashMap<u32, Vec<(u64, u64)>>,
+    /// Exact cached-block keys currently marked fenced in `Contexts` on behalf of each arena's
+    /// active fence (`fences`).
+    pub(super) fenced_keys: HashMap<u32, std::collections::HashSet<storage::Key>>,
+    /// Arenas whose active `fences` overlap at least one unowned page whose exact `CachedBlock`
+    /// keys have not yet been resolved by `Message::Holders` / `Message::RelocateHolders`.
+    pub(super) fenced_pending: std::collections::HashSet<u32>,
     /// The bytes of each arena's demand the engine head has not answered yet (`Output::Demand`),
     /// by number: an arena has one at a time, and what it lacks is judged again once it is
     /// answered (`Message::Answered`).
@@ -280,6 +287,8 @@ impl ArenaState {
             resizing: Vec::new(),
             bounds: Vec::new(),
             fences: HashMap::new(),
+            fenced_keys: HashMap::new(),
+            fenced_pending: std::collections::HashSet::new(),
             demands: HashMap::new(),
             refused: HashMap::new(),
         })

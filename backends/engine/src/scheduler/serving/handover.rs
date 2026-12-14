@@ -88,7 +88,7 @@ impl Scheduler {
     /// are `starts` (ascending; the last segment runs to the region's end), from the allocator's
     /// pages and the cached blocks `blocks` the pool resolved by address past `starts[0]`.
     pub(in crate::scheduler) fn segment_holders(
-        &self,
+        &mut self,
         region: u8,
         starts: &[u64],
         blocks: &[CachedBlock],
@@ -133,7 +133,16 @@ impl Scheduler {
             .map(|block| (block.offset, block.key))
             .collect();
         let mut foreign: BTreeSet<OwnerId> = BTreeSet::new();
-        for (offset, _, owner) in self.allocator.held_past(arena, first) {
+        let active_fence = self.arenas.fences.get(&arena).cloned();
+        let mut fenced_keys: std::collections::HashSet<Key> = std::collections::HashSet::new();
+        for (offset, bytes, owner) in self.allocator.held_past(arena, first) {
+            if owner.is_none()
+                && let Some(ranges) = active_fence.as_deref()
+                && hlse::allocator::slab::overlaps_fenced(offset, bytes, ranges)
+                && let Some(&block) = cached.get(&offset)
+            {
+                fenced_keys.insert(block);
+            }
             // A page that starts below the first segment and crosses into it is held there.
             let Some(index) = segment_of(offset.max(first)) else {
                 continue;
@@ -157,6 +166,12 @@ impl Scheduler {
                         segment.holders.extend(found.iter().copied());
                     }
                 }
+            }
+        }
+        if active_fence.is_some() {
+            self.apply_arena_fenced_keys(arena, fenced_keys);
+            if self.arenas.fenced_pending.remove(&arena) {
+                self.admit();
             }
         }
         for segment in &mut segments {
@@ -360,7 +375,7 @@ impl Scheduler {
     /// relocation (overlapping `borrowed` slots, or fixed / boundary-crossing / reserved in
     /// `movers`), resolving unowned pages through `blocks`.
     pub(in crate::scheduler) fn relocate_holders(
-        &self,
+        &mut self,
         region: u8,
         borrowed: &[(u64, u64)],
         movers: &[(u64, u64, u64)],
@@ -401,7 +416,16 @@ impl Scheduler {
             .map(|block| (block.offset, block.key))
             .collect();
         let mut foreign: BTreeSet<OwnerId> = BTreeSet::new();
+        let active_fence = self.arenas.fences.get(&arena).cloned();
+        let mut fenced_keys: std::collections::HashSet<Key> = std::collections::HashSet::new();
         for (offset, bytes, owner) in self.allocator.held_past(arena, first) {
+            if owner.is_none()
+                && let Some(ranges) = active_fence.as_deref()
+                && hlse::allocator::slab::overlaps_fenced(offset, bytes, ranges)
+                && let Some(&block) = cached.get(&offset)
+            {
+                fenced_keys.insert(block);
+            }
             if !self.page_blocks_relocation(arena, offset, bytes, borrowed, movers) {
                 continue;
             }
@@ -423,6 +447,12 @@ impl Scheduler {
                         segment.holders.extend(found.iter().copied());
                     }
                 }
+            }
+        }
+        if active_fence.is_some() {
+            self.apply_arena_fenced_keys(arena, fenced_keys);
+            if self.arenas.fenced_pending.remove(&arena) {
+                self.admit();
             }
         }
         segment.holders.sort_unstable();
@@ -472,6 +502,8 @@ impl Scheduler {
         let arena = u32::from(region);
         let new_bytes = u64::from(new_units).saturating_mul(self.part(arena));
         self.arenas.fences.remove(&arena);
+        self.arenas.fenced_pending.remove(&arena);
+        self.apply_arena_fenced_keys(arena, std::collections::HashSet::new());
         match self.allocator.relocate(arena, new_bytes, windows, drained) {
             Ok(has_moves) => {
                 if has_moves {
@@ -483,17 +515,124 @@ impl Scheduler {
         }
     }
 
+    /// Replaces the exact set of cached-block keys fenced in `Contexts` for `arena`, fencing
+    /// newly covered keys and unfencing keys no longer covered by any active fenced arena of a
+    /// group.
+    pub(in crate::scheduler) fn apply_arena_fenced_keys(
+        &mut self,
+        arena: u32,
+        next: std::collections::HashSet<Key>,
+    ) {
+        let prev = self.arenas.fenced_keys.remove(&arena).unwrap_or_default();
+        let to_fence: Vec<hlse_core::key::Key> = next
+            .difference(&prev)
+            .map(|k| hlse_core::key::Key(k.0))
+            .collect();
+        let removed: Vec<Key> = prev.difference(&next).copied().collect();
+        if !next.is_empty() {
+            self.arenas.fenced_keys.insert(arena, next);
+        }
+        if to_fence.is_empty() && removed.is_empty() {
+            return;
+        }
+        let groups: Vec<usize> = (0..self.groups.len())
+            .filter(|&index| {
+                self.arenas.contexts.iter().any(|&class| {
+                    self.groups[index]
+                        .regions(class)
+                        .iter()
+                        .any(|&region| self.arena(region) == arena)
+                })
+            })
+            .collect();
+        for g in groups {
+            if !to_fence.is_empty() {
+                self.take(Input::SetFenced {
+                    group: g as hlse_core::fault::GroupId,
+                    keys: to_fence.clone(),
+                    fenced: true,
+                });
+            }
+            if !removed.is_empty() {
+                let to_unfence: Vec<hlse_core::key::Key> = removed
+                    .iter()
+                    .filter(|key| {
+                        !self.arenas.contexts.iter().any(|&class| {
+                            self.groups[g].regions(class).iter().any(|&region| {
+                                let other = self.arena(region);
+                                other != arena
+                                    && self
+                                        .arenas
+                                        .fenced_keys
+                                        .get(&other)
+                                        .is_some_and(|keys| keys.contains(key))
+                            })
+                        })
+                    })
+                    .map(|k| hlse_core::key::Key(k.0))
+                    .collect();
+                if !to_unfence.is_empty() {
+                    self.take(Input::SetFenced {
+                        group: g as hlse_core::fault::GroupId,
+                        keys: to_unfence,
+                        fenced: false,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Marks one newly published cached block `key` whose page overlaps `arena`'s active fence as
+    /// fenced in `Contexts` across every group using `arena`.
+    pub(in crate::scheduler) fn fence_arena_key(&mut self, arena: u32, key: Key) {
+        if !self
+            .arenas
+            .fenced_keys
+            .entry(arena)
+            .or_default()
+            .insert(key)
+        {
+            return;
+        }
+        let groups: Vec<usize> = (0..self.groups.len())
+            .filter(|&index| {
+                self.arenas.contexts.iter().any(|&class| {
+                    self.groups[index]
+                        .regions(class)
+                        .iter()
+                        .any(|&region| self.arena(region) == arena)
+                })
+            })
+            .collect();
+        for g in groups {
+            self.take(Input::SetFenced {
+                group: g as hlse_core::fault::GroupId,
+                keys: vec![hlse_core::key::Key(key.0)],
+                fenced: true,
+            });
+        }
+    }
+
     /// `Message::Fence`: from now on arena `region` places no page overlapping any byte interval
-    /// in `ranges` and no admission maps a cached block of it, so no object of the release plan
-    /// gains a holder; an empty `ranges` lifts the arena's fence. A later fence replaces it.
+    /// in `ranges` and cached blocks overlapping those intervals are fenced in `Contexts`, so no
+    /// object of the release plan gains a holder while resident blocks outside the fence remain
+    /// readable; an empty `ranges` lifts the arena's fence. A later fence replaces it.
     pub(in crate::scheduler) fn set_fence(&mut self, region: u8, ranges: Vec<(u64, u64)>) {
         let arena = u32::from(region);
         let normalized = hlse::allocator::slab::normalize_fenced(&ranges);
         let lifted = normalized.is_empty();
         if lifted {
             self.arenas.fences.remove(&arena);
+            self.arenas.fenced_pending.remove(&arena);
+            self.apply_arena_fenced_keys(arena, std::collections::HashSet::new());
         } else {
             self.arenas.fences.insert(arena, normalized.clone());
+            if self.allocator.has_unowned_in_ranges(arena, &normalized) {
+                self.arenas.fenced_pending.insert(arena);
+            } else {
+                self.arenas.fenced_pending.remove(&arena);
+                self.apply_arena_fenced_keys(arena, std::collections::HashSet::new());
+            }
         }
         self.allocator.set_fences(arena, normalized);
         if lifted {
@@ -510,6 +649,8 @@ impl Scheduler {
     pub(in crate::scheduler) fn unfence(&mut self) {
         let fenced: Vec<u32> = self.arenas.fences.drain().map(|(arena, _)| arena).collect();
         for arena in fenced {
+            self.arenas.fenced_pending.remove(&arena);
+            self.apply_arena_fenced_keys(arena, std::collections::HashSet::new());
             self.allocator.set_fences(arena, Vec::new());
             self.expand_donor_freed(arena);
         }

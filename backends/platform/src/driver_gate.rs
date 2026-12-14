@@ -350,6 +350,13 @@ pub(crate) fn has_active_driver_holder(tag: &str) -> bool {
 static GATE: Gate = Gate::new("collective_submit", "driver_op");
 static CAPTURE_PLAN_GATE: Gate = Gate::new("capture", "plan");
 
+/// Process-wide leaf serializer for heavy VMM driver calls (`cuMemUnmap`, `cuMemSetAccess`,
+/// `cuMemImportFromShareableHandle`) at Verus-verified `LockRank::GraphDriver` (rank 3, strictly
+/// below `GATE` rank 4). Serializing concurrent per-GPU VMM calls prevents N threads from piling
+/// N× driver MMU locks into `GATE Side B` simultaneously and lets foreground `collective_submit`
+/// preempt between every individual VMM segment.
+static VMM_DRIVER_LOCK: Mutex<()> = Mutex::new(());
+
 thread_local! {
     static LOCK_STATE: Cell<ThreadLockState> = const { Cell::new(ThreadLockState::new()) };
 }
@@ -859,6 +866,54 @@ pub fn try_enter_driver_op(
 pub fn enter_driver_op(reclaim: &Reclaim, tag: &'static str) -> DriverOpGuard {
     try_enter_driver_op(reclaim, tag)
         .unwrap_or_else(|err| panic!("driver-op `{tag}` violated lock order: {err:?}"))
+}
+
+/// RAII guard for a single heavy VMM driver call serialized at `LockRank::GraphDriver` (rank 3)
+/// outside `GATE` (rank 4).
+///
+/// Field declaration drop order releases `driver_op` (`GATE Side B`) strictly before `_lock`
+/// (`VMM_DRIVER_LOCK`) and `_rank`, so any waiting foreground `collective_submit` (Side A) always
+/// preempts between individual segments before the next background VMM thread enters.
+pub(crate) struct SerializedDriverOpGuard {
+    driver_op: DriverOpGuard,
+    _lock: Option<std::sync::MutexGuard<'static, ()>>,
+    _rank: Option<GraphDriverGuard>,
+}
+
+impl std::ops::Deref for SerializedDriverOpGuard {
+    type Target = DriverOpGuard;
+
+    fn deref(&self) -> &Self::Target {
+        &self.driver_op
+    }
+}
+
+/// Serializes a heavy VMM driver call (`cuMemUnmap`, `cuMemSetAccess`,
+/// `cuMemImportFromShareableHandle`) one at a time across background/reclaim threads so N GPUs
+/// never stack N× driver MMU locks on `GATE Side B`, waiting for a fresh [`crate::step_slack`]
+/// window per serialized call.
+#[track_caller]
+pub(crate) fn enter_serialized_driver_op(
+    reclaim: &Reclaim,
+    tag: &'static str,
+) -> SerializedDriverOpGuard {
+    let caller = Location::caller();
+    let (lock, rank) = if LOCK_STATE.get().driver_op_depth() > 0 {
+        (None, None)
+    } else {
+        match try_enter_graph_driver(reclaim, || crate::lock(&VMM_DRIVER_LOCK)) {
+            Ok((lock, rank)) => (Some(lock), Some(rank)),
+            Err(_) => (None, None),
+        }
+    };
+    let site = await_step_slack_at(reclaim, caller);
+    let driver_op = try_enter_driver_op_at(tag, caller, site)
+        .unwrap_or_else(|err| panic!("driver-op `{tag}` violated lock order: {err:?}"));
+    SerializedDriverOpGuard {
+        driver_op,
+        _lock: lock,
+        _rank: rank,
+    }
 }
 
 /// Acquires `GATE Side B` (rank 4, re-entrant; yields priority to foreground collective submits)
@@ -1695,6 +1750,73 @@ mod tests {
             interleaved.load(Ordering::Acquire),
             0,
             "background capture interleaved between inner run_plan_gated calls while outer enter_plan was held"
+        );
+    }
+
+    #[test]
+    fn serialized_driver_op_never_overlaps_concurrent_vmm_threads_and_yields_to_submit() {
+        let active_vmm = Arc::new(AtomicUsize::new(0));
+        let max_vmm = Arc::new(AtomicUsize::new(0));
+        let submit_overlap = Arc::new(AtomicBool::new(false));
+        let active_submit = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let active_vmm = Arc::clone(&active_vmm);
+            let max_vmm = Arc::clone(&max_vmm);
+            let active_submit = Arc::clone(&active_submit);
+            let submit_overlap = Arc::clone(&submit_overlap);
+            handles.push(thread::spawn(move || {
+                crate::background::run(crate::Admission::Immediate, |background| {
+                    for _ in 0..30 {
+                        let _op = super::enter_serialized_driver_op(background, "cuMemUnmap");
+                        let cur = active_vmm.fetch_add(1, Ordering::AcqRel) + 1;
+                        max_vmm.fetch_max(cur, Ordering::AcqRel);
+                        if active_submit.load(Ordering::Acquire) > 0 {
+                            submit_overlap.store(true, Ordering::Release);
+                        }
+                        thread::yield_now();
+                        active_vmm.fetch_sub(1, Ordering::AcqRel);
+                    }
+                });
+            }));
+        }
+
+        let submitter = {
+            let active_vmm = Arc::clone(&active_vmm);
+            let active_submit = Arc::clone(&active_submit);
+            let submit_overlap = Arc::clone(&submit_overlap);
+            let done = Arc::clone(&done);
+            thread::spawn(move || {
+                let mut submits = 0usize;
+                while !done.load(Ordering::Acquire) || submits < 20 {
+                    let _hold = GroupHold::enter(GroupMode::GraphSubmit);
+                    active_submit.fetch_add(1, Ordering::AcqRel);
+                    if active_vmm.load(Ordering::Acquire) > 0 {
+                        submit_overlap.store(true, Ordering::Release);
+                    }
+                    thread::yield_now();
+                    active_submit.fetch_sub(1, Ordering::AcqRel);
+                    submits += 1;
+                }
+            })
+        };
+
+        for h in handles {
+            h.join().expect("vmm thread must not panic");
+        }
+        done.store(true, Ordering::Release);
+        submitter.join().expect("submitter thread must not panic");
+
+        assert_eq!(
+            max_vmm.load(Ordering::Acquire),
+            1,
+            "concurrent VMM driver ops must serialize one at a time on GATE Side B"
+        );
+        assert!(
+            !submit_overlap.load(Ordering::Acquire),
+            "serialized VMM driver op must never overlap foreground collective_submit"
         );
     }
 }

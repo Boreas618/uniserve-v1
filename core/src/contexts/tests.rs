@@ -3043,3 +3043,69 @@ fn no_write_request_emits_sealed_for_newly_filled_blocks_without_publishing() {
     assert!(catalogue(&m, 0).is_empty());
     m.check().unwrap();
 }
+
+#[test]
+fn set_fenced_blocks_only_fenced_keys_and_preserves_below_fence_prefix_hits() {
+    // Three blocks of 2 tokens each: [1,2], [3,4], [5,6], plus last token 7.
+    let mut m = Contexts::new(2, 16, 8, 2, vec![kv()], 1, comp(1));
+    let r0 = add(&mut m, 0, vec![1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(admit_request(&mut m, r0), (0, Vec::new()));
+    let top = pick(&mut m, r0, 6);
+    place(&mut m, r0, top);
+    forward(&mut m, r0, Vec::new());
+    let mut pub_keys = Vec::new();
+    for out in take(
+        &mut m,
+        Input::Commit {
+            request: r0,
+            snapshots: Vec::new(),
+            adopted: Vec::new(),
+        },
+    ) {
+        if let Output::Committed { published, .. } = out {
+            for (_, _, bk) in published {
+                pub_keys.push(bk.digest);
+            }
+        }
+    }
+    assert_eq!(pub_keys.len(), 3);
+    // Fence ONLY the third block (simulating a tail segment fence): blocks 0 and 1 stay readable!
+    assert!(
+        take(
+            &mut m,
+            Input::SetFenced {
+                group: 0,
+                key: pub_keys[2],
+                fenced: true,
+            },
+        )
+        .is_empty()
+    );
+    m.check().unwrap();
+
+    // New arrival hits blocks 0 and 1 (depth 4) and never maps fenced block 2!
+    let r1 = add(&mut m, 0, vec![1, 2, 3, 4, 5, 6, 7]);
+    let (prefix, mapped) = admit_request(&mut m, r1);
+    assert_eq!(prefix, 4, "blocks below fenced block must stay readable");
+    assert_eq!(mapped.len(), 2);
+    assert!(!mapped.iter().any(|(_, _, d)| *d == pub_keys[2]));
+    m.check().unwrap();
+
+    // Unfencing block 2 restores full 6-token prefix hit for subsequent arrivals.
+    assert!(
+        take(
+            &mut m,
+            Input::SetFenced {
+                group: 0,
+                key: pub_keys[2],
+                fenced: false,
+            },
+        )
+        .is_empty()
+    );
+    let r2 = add(&mut m, 0, vec![1, 2, 3, 4, 5, 6, 7]);
+    let (prefix2, mapped2) = admit_request(&mut m, r2);
+    assert_eq!(prefix2, 6, "unfencing must restore full prefix cache hit");
+    assert_eq!(mapped2.len(), 3);
+    m.check().unwrap();
+}

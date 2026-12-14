@@ -738,9 +738,24 @@ impl Contexts {
         exists|d: Key| d.0@ == bytes && #[trigger] self.has(g, d)
     }
 
+    /// Whether group `g` knows a readable (unfenced) shared block under digest `d`.
+    pub open(crate) spec fn readable(&self, g: int, d: Key) -> bool {
+        self.has(g, d) && !self.entry(g, d).fenced
+    }
+
+    /// Whether group `g` knows a readable (unfenced) shared block under digest `bytes`.
+    pub open(crate) spec fn found_readable(&self, g: int, bytes: Seq<u8>) -> bool {
+        exists|d: Key| d.0@ == bytes && #[trigger] self.readable(g, d)
+    }
+
     /// Whether group `g` knows a tail shared block (`KeyForm::Tail`) under the digest `bytes`.
     pub open(crate) spec fn found_tail(&self, g: int, bytes: Seq<u8>) -> bool {
         exists|d: Key| d.0@ == bytes && #[trigger] self.has(g, d) && self.entry(g, d).form == KeyForm::Tail
+    }
+
+    /// Whether group `g` knows a readable (unfenced) tail block (`KeyForm::Tail`) under `bytes`.
+    pub open(crate) spec fn found_readable_tail(&self, g: int, bytes: Seq<u8>) -> bool {
+        exists|d: Key| d.0@ == bytes && #[trigger] self.readable(g, d) && self.entry(g, d).form == KeyForm::Tail
     }
 
     /// Whether request `r` holds the shared block under digest `d` (`Holds`).
@@ -1594,6 +1609,30 @@ pub open(crate) spec fn spec_set_publishing(pre: Contexts, post: Contexts, publi
     &&& post.reqs@ == pre.reqs@
 }
 
+/// `Input::SetFenced`: toggles `fenced` on the shared block under `key` in `group` (when present)
+/// while leaving all keys, contents, identities, holders, and requests unchanged.
+#[verifier::opaque]
+pub open(crate) spec fn spec_set_fenced(
+    pre: Contexts,
+    post: Contexts,
+    group: usize,
+    key: Key,
+    fenced: bool,
+) -> bool {
+    let g = group as int;
+    &&& spec_same_config(pre, post)
+    &&& post.computation == pre.computation
+    &&& post.ever@ == pre.ever@
+    &&& post.pubs@ == pre.pubs@
+    &&& post.skipped@ == pre.skipped@
+    &&& post.reqs@ == pre.reqs@
+    &&& g < pre.shared@.len()
+    &&& spec_shared_same_except(pre, post, g)
+    &&& forall|x: Key| #[trigger] post.has(g, x) <==> pre.has(g, x)
+    &&& forall|x: Key| pre.has(g, x) && x != key ==> #[trigger] post.entry(g, x) == pre.entry(g, x)
+    &&& (pre.has(g, key) ==> post.entry(g, key) == Shared { fenced, ..pre.entry(g, key) })
+}
+
 /// A request arrives (`Input::AddRequest`; `Contexts.tla` `AddRequest` for a reused slot):
 /// it waits in the lowest free slot, or a new one, with its prompt and home group.
 #[verifier::opaque]
@@ -1650,9 +1689,9 @@ pub open(crate) spec fn spec_reaches(s: Contexts, r: int, g: int, c: int, d: int
     let x = s.reqs@[r].inputs@;
     if decl.kind == Kind::Append {
         forall|k: int| 0 <= k && (k + 1) * b <= d && (decl.window == 0 || (k + 1) * b + (decl.window as int) > d) ==>
-            s.found(g, #[trigger] spec_block_digest(s.computation, c as nat, decl.by_content, decl.after as nat, s.reqs@[r].salt@, rec, x, k, b as nat))
+            s.found_readable(g, #[trigger] spec_block_digest(s.computation, c as nat, decl.by_content, decl.after as nat, s.reqs@[r].salt@, rec, x, k, b as nat))
     } else {
-        d == 0 || s.found(g, spec_snap_digest(s.computation, c as nat, s.reqs@[r].salt@, rec, x, d, b as nat))
+        d == 0 || s.found_readable(g, spec_snap_digest(s.computation, c as nat, s.reqs@[r].salt@, rec, x, d, b as nat))
     }
 }
 
@@ -1680,7 +1719,7 @@ pub open(crate) spec fn spec_tail_hit(s: Contexts, r: int, g: int, e: int) -> bo
     &&& spec_tail_capable(s)
     &&& !p.skip_reading_prefix_cache
     &&& forall|c: int| 0 <= c < s.decls@.len() ==>
-        s.found_tail(g, #[trigger] spec_tail_digest(s.computation, c as nat, p.salt@, p.rec@, p.inputs@, e, s.block_size as nat))
+        s.found_readable_tail(g, #[trigger] spec_tail_digest(s.computation, c as nat, p.salt@, p.rec@, p.inputs@, e, s.block_size as nat))
 }
 
 /// `Contexts.tla` `Admit(r)`: maps the deepest block-aligned prefix `d` every context reaches,
@@ -2798,12 +2837,12 @@ pub open(crate) spec fn tier_inv(tier: Map<Key, Shared>, ever: Set<Seq<Token>>, 
 
 /// The tier's copy of shared block `e`: its key and content, no pool identity.
 pub open(crate) spec fn tier_copy(e: Shared) -> Shared {
-    Shared { computation: e.computation, ctx: e.ctx, form: e.form, id: None, tokens: e.tokens, val: e.val }
+    Shared { computation: e.computation, ctx: e.ctx, form: e.form, id: None, fenced: false, tokens: e.tokens, val: e.val }
 }
 
 /// Group `g`'s copy of the tier's block `e`, under the pool's identity `block`.
 pub open(crate) spec fn loaded_copy(e: Shared, block: usize) -> Shared {
-    Shared { computation: e.computation, ctx: e.ctx, form: e.form, id: Some(block), tokens: e.tokens, val: e.val }
+    Shared { computation: e.computation, ctx: e.ctx, form: e.form, id: Some(block), fenced: false, tokens: e.tokens, val: e.val }
 }
 
 /// `Contexts.tla` `Store(g, key)`: the pool's copy of shared block `block` of `group` to the

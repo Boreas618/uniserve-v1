@@ -2404,6 +2404,7 @@ proof fn lemma_commit_tail_count(
                 ctx: c,
                 form,
                 id: None,
+                fenced: false,
                 tokens: Ghost(key.tokens),
                 val: Ghost(p.pval@[c as int][k as int]),
             };
@@ -2561,6 +2562,7 @@ proof fn lemma_commit_tail_count(
                 ctx: c,
                 form: KeyForm::Snapshot,
                 id: None,
+                fenced: false,
                 tokens: Ghost(tokens),
                 val: Ghost(live_val_seq(b as nat, state_at(computation, c as nat, rec, boundary as int))),
             };

@@ -459,7 +459,8 @@ impl VirtualRange {
                     if reclaim::discarding() {
                         return result;
                     }
-                    let op = crate::driver_gate::enter_driver_op(background, "cuMemUnmap");
+                    let op =
+                        crate::driver_gate::enter_serialized_driver_op(background, "cuMemUnmap");
                     // SAFETY: each segment was mapped by this range.
                     let status = unsafe { driver.mem_unmap(&op, segment, bytes) };
                     result = result.and(driver.check(status, "cuMemUnmap"));
@@ -549,13 +550,13 @@ fn grant_spans_with(
         if reserved == 0 {
             return Ok(());
         }
-        let op = crate::driver_gate::enter_driver_op(background, "cuMemSetAccess");
+        let op = crate::driver_gate::enter_serialized_driver_op(background, "cuMemSetAccess");
         return apply(&op, address, reserved);
     }
     let mut spans: Vec<(u64, usize)> = mapped.iter().copied().filter(|&(_, len)| len > 0).collect();
     spans.sort_unstable_by_key(|&(addr, _)| addr);
     for (addr, len) in spans {
-        let op = crate::driver_gate::enter_driver_op(background, "cuMemSetAccess");
+        let op = crate::driver_gate::enter_serialized_driver_op(background, "cuMemSetAccess");
         apply(&op, addr, len)?;
     }
     Ok(())
@@ -576,7 +577,7 @@ pub(super) fn grant_devices(
     }
     let descriptors = build_access_descriptors(devices, protection)?;
     let driver = driver()?;
-    let op = crate::driver_gate::enter_driver_op(background, "cuMemSetAccess");
+    let op = crate::driver_gate::enter_serialized_driver_op(background, "cuMemSetAccess");
     driver.check(
         // SAFETY: the caller guarantees `[address, address + bytes)` is a complete `cuMemMap`
         // mapping and `descriptors` stays live for the call.

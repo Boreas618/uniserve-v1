@@ -8391,3 +8391,117 @@ fn grow_shortage_with_undone_tentative_pages_parks_without_spin_and_reclaims_all
         "Message::Answered must deterministically wake shortage-parked requests"
     );
 }
+
+#[test]
+fn resolved_handover_fence_preserves_below_fence_prefix_hits_and_blocks_fenced_tail_block() {
+    let prompt: Vec<u32> = (1..=24).collect();
+    let (key_prefix, key_snapshot) = derive_hybrid_block_keys(&prompt);
+    let tail_key = Key([0xAB; 32]);
+
+    let (mut sched, mut pool, _, _) = make_hybrid_scheduler();
+    finish_listing(
+        &mut sched,
+        &mut pool,
+        vec![
+            (key_prefix, 0, 16, 0, 1, 0),
+            (key_snapshot, 1, 16, 0, 1, 0),
+            (tail_key, 0, 16, 0, 1, 0),
+        ],
+    );
+
+    // Seed two unowned cached pages in arena 0: one at `0` (holding `key_prefix`, below the fence)
+    // and one at `PAGE` (holding `tail_key`, inside the planned handover tail).
+    let below_page = 0_u64;
+    let tail_page = PAGE;
+    push_completion(
+        &mut pool,
+        storage::runtime::RequestId(0),
+        Completion::Upcall {
+            question: 1,
+            migrate: false,
+            arena: Some(0),
+            demands: Vec::new(),
+            held: Some(vec![
+                Page {
+                    arena: 0,
+                    offset: below_page,
+                    bytes: PAGE,
+                },
+                Page {
+                    arena: 0,
+                    offset: tail_page,
+                    bytes: PAGE,
+                },
+            ]),
+        },
+    );
+    sched.step();
+    let _ = drain_requests(&mut pool);
+
+    // 1. Fence ONLY from `tail_page` onward and resolve `tail_key` via `Message::Holders`:
+    //    `key_prefix` sits below `tail_page`, so arrivals MUST still hit the full prefix cache!
+    sched.apply(Message::Fence(0, vec![(tail_page, u64::MAX)]));
+    let (htx, hrx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Holders(
+        0,
+        vec![tail_page],
+        Arc::from([storage::protocol::CachedBlock {
+            offset: tail_page,
+            key: tail_key,
+            class: 0,
+            group: storage::runtime::GroupId(0),
+            hosted: false,
+        }]),
+        htx,
+    ));
+    let _ = hrx.try_recv().expect("holders answered immediately");
+    assert!(
+        !sched.bound_skips_prefix_read(0),
+        "resolved handover tail fence must not blanket-disable prefix cache reads"
+    );
+    let pinned_below = pinned_by_arrival(&mut sched, &mut pool, 10, &prompt);
+    assert!(
+        pinned_below.contains(&(0, key_prefix)) && pinned_below.contains(&(1, key_snapshot)),
+        "arrival under resolved tail fence must hit resident below-fence prefix blocks; got {pinned_below:?}"
+    );
+
+    // 2. Now fence from `below_page` onward so `key_prefix` itself lies inside the fenced range:
+    //    new arrivals MUST NOT map `key_prefix` (handover monotonicity invariant).
+    sched.apply(Message::Fence(0, vec![(below_page, u64::MAX)]));
+    let (htx2, hrx2) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Holders(
+        0,
+        vec![below_page],
+        Arc::from([
+            storage::protocol::CachedBlock {
+                offset: below_page,
+                key: key_prefix,
+                class: 0,
+                group: storage::runtime::GroupId(0),
+                hosted: false,
+            },
+            storage::protocol::CachedBlock {
+                offset: tail_page,
+                key: tail_key,
+                class: 0,
+                group: storage::runtime::GroupId(0),
+                hosted: false,
+            },
+        ]),
+        htx2,
+    ));
+    let _ = hrx2.try_recv().expect("holders answered immediately");
+    let pinned_fenced = pinned_by_arrival(&mut sched, &mut pool, 11, &prompt);
+    assert!(
+        !pinned_fenced.contains(&(0, key_prefix)),
+        "arrival must never pin a cached block overlapping the fenced range; got {pinned_fenced:?}"
+    );
+
+    // 3. Lifting the fence (`Message::Unfence`) immediately restores full prefix cache hits.
+    sched.apply(Message::Unfence);
+    let pinned_after = pinned_by_arrival(&mut sched, &mut pool, 12, &prompt);
+    assert!(
+        pinned_after.contains(&(0, key_prefix)) && pinned_after.contains(&(1, key_snapshot)),
+        "unfencing must restore full prefix cache readability; got {pinned_after:?}"
+    );
+}

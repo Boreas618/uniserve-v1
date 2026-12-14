@@ -3949,6 +3949,14 @@ impl ContextsDriver {
                 "SetPublishing",
                 Json::obj(vec![("publishing", Json::Bool(*publishing))]),
             ),
+            CtxInput::SetFenced { group, key, fenced } => (
+                "SetFenced",
+                Json::obj(vec![
+                    ("g", Json::usize(*group)),
+                    ("key", self.key_of(key).json()),
+                    ("fenced", Json::Bool(*fenced)),
+                ]),
+            ),
             CtxInput::MoveGroup { request, group } => (
                 "Move",
                 Json::obj(vec![r(request), ("g", Json::usize(*group))]),

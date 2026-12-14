@@ -964,6 +964,7 @@ impl Contexts {
                                         ctx: e.ctx,
                                         form: e.form,
                                         id: None,
+                                        fenced: false,
                                         tokens: e.tokens,
                                         val: e.val,
                                     };
@@ -1216,6 +1217,7 @@ impl Contexts {
                                 ctx: e.ctx,
                                 form: e.form,
                                 id: None,
+                                fenced: false,
                                 tokens: e.tokens,
                                 val: e.val,
                             };
