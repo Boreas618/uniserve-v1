@@ -1333,7 +1333,17 @@ impl DualExpandPolicy {
                     }
                     cap = rw_max_shift;
                 } else {
-                    cap = donor_units;
+                    // Under single-session ownership, `kv_rw` may grow directly from unallocated
+                    // GPU quota (`pool_ceiling_units - pool_units`) before shifting segments out
+                    // of `kv_ro`. Do not clamp `cap` to `donor_units` (`ro_mapped`) when more
+                    // unallocated quota headroom exists, so multi-segment post-promote shortages
+                    // coalesce into one expansion flight instead of 1-segment trickles.
+                    let unalloc = if p.pool_ceiling_units > p.pool_units {
+                        p.pool_ceiling_units - p.pool_units
+                    } else {
+                        0
+                    };
+                    cap = if unalloc > donor_units { unalloc } else { donor_units };
                 }
             }
         }
@@ -2532,5 +2542,42 @@ mod tests {
         pol.take(ExpandInput::SetDraining { draining: true });
         assert!(pol.should_defer_ro_eviction(1, 1, 1));
         assert!(!pol.should_defer_ro_eviction(1, 5, 1));
+    }
+
+    #[test]
+    fn single_session_rw_expand_uses_unallocated_quota_headroom_beyond_ro_mapped() {
+        let mut pol = DualExpandPolicy::new();
+        // Post-promote single-session pair where `ro_mapped == 1` but unallocated GPU quota
+        // headroom below `pool_ceiling_units` is `100 - 17 = 83` segments.
+        pol.take(ExpandInput::RegisterPair {
+            rw_arena: 21,
+            ro_arena: 22,
+            rw_mapped: 16,
+            ro_mapped: 1,
+            pool_units: 17,
+            pool_ceiling_units: 100,
+            quantum_units: 1,
+        });
+        assert!(drain(&mut pol).is_empty());
+
+        pol.take(ExpandInput::RequestExpand {
+            target_arena: 21,
+            missing_units: 6,
+            rw_held_units: 16,
+            rw_reserve_units: 1,
+        });
+        assert_eq!(
+            drain(&mut pol),
+            vec![ExpandOutput::Expand {
+                flight_id: 1,
+                target_arena: 21,
+                donor_arena: 22,
+                units: 6,
+                from_free: false,
+                private_quota: false,
+            }],
+            "single-session kv_rw expansion must not clamp to ro_mapped=1 when unallocated quota \
+             headroom covers the full 6-segment demand"
+        );
     }
 }

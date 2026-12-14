@@ -1662,7 +1662,7 @@ impl Turn<'_> {
         let held = service::span::pool_id(id.0, pool_id.0);
         service::span::begin(service::span::Stage::PoolQueue, held);
         let budget = match (&request, lane) {
-            (Request::List | Request::Evict { .. }, Lane::Cold) => 0,
+            (Request::List | Request::Evict { .. } | Request::EvictHost { .. }, Lane::Cold) => 0,
             (Request::SetTarget { .. }, _) => 1,
             _ => usize::MAX,
         };

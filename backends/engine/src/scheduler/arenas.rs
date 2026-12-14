@@ -902,9 +902,17 @@ impl Scheduler {
         if self.arenas.fences.contains_key(&rw) || self.arenas.fences.contains_key(&ro) {
             return Ok(false);
         }
+        // Coalesce concurrent waiting shortage demand across all requests on `kv_rw` so a post-
+        // promote surge emits one multi-segment `ExpandArena` flight instead of N serial 1-segment
+        // flights.
+        let effective_missing = if target == rw {
+            missing_bytes.max(self.live_shortage_bytes(rw))
+        } else {
+            missing_bytes
+        };
         let target_part = self.arenas.part_bytes_of(target)?;
         let missing_units =
-            u32::try_from(missing_bytes.div_ceil(target_part).max(1)).unwrap_or(u32::MAX);
+            u32::try_from(effective_missing.div_ceil(target_part).max(1)).unwrap_or(u32::MAX);
         let rw_part = self.arenas.part_bytes_of(rw)?;
         let (rw_held, _) = self.allocator.occupied_usage(rw);
         let rw_held_units = u32::try_from(rw_held.div_ceil(rw_part)).unwrap_or(u32::MAX);

@@ -17,19 +17,23 @@ use crate::storage::client::StorageClient;
 use crate::storage::pool::info::DualLayout;
 use platform::Background;
 
-/// Queries each scheduler for exact live `kv_rw` occupancy plus queued import/shortage demand
-/// (`TailState::running_reach` + `TailState::pending_demand`) and updates every rank's
-/// `DualShell::rw_demand_segments` floor so `epoch::grow_round` allocates directly into `kv_rw`
-/// before filling `kv_ro` whenever active requests or handoff imports need writable workspace.
-pub(super) fn sync_dual_rw_demand(
+/// Computes the scheduler-observed `kv_rw` demand floor `(rw_num, demand_segs)` for every dual
+/// pair matching `filter_groups` (`None` = all pairs), querying `Message::InspectTail` strictly
+/// outside `WeightBinding::restructuring_groups` so structural locks are never held across
+/// scheduler round-trips.
+pub(super) fn query_dual_rw_demand(
     schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
-) -> Result<()> {
+    filter_groups: Option<&[GroupId]>,
+) -> Result<Vec<(u8, Vec<GroupId>, u32)>> {
     let pairs: Vec<(usize, u8, Vec<GroupId>)> = {
         let (open, opened) = session(head)?;
         dual_pairs(&open, &opened)
             .into_iter()
+            .filter(|(_, _, _, groups)| {
+                filter_groups.is_none_or(|allowed| groups.iter().any(|g| allowed.contains(g)))
+            })
             .filter_map(|(sched, rw_num, _ro_num, groups)| {
                 let rw_idx = index_of(&opened, rw_num).ok()?;
                 open.regions.get(rw_idx)?;
@@ -37,6 +41,7 @@ pub(super) fn sync_dual_rw_demand(
             })
             .collect()
     };
+    let mut demands = Vec::with_capacity(pairs.len());
     for (sched, rw_num, groups) in pairs {
         let Some((_, _, _, seg_units)) = binding.dual_pool_units(&groups, rw_num)? else {
             continue;
@@ -63,10 +68,27 @@ pub(super) fn sync_dual_rw_demand(
                 step_demand_segs,
                 1,
             ))
+        } else if used_units > 0 {
+            // Retain at least one verified writable headroom quantum (`rw_headroom_units`) ahead
+            // of active `kv_rw` occupancy so incremental `grow_round` keeps `kv_rw` funded before
+            // pouring remaining GPU quota into `kv_ro`.
+            base_segs.saturating_add(hlse_core::dual_pool::expand::rw_headroom_units(0, 1))
         } else {
             base_segs
         };
-        binding.set_dual_rw_demand(&groups, rw_num, demand_segs)?;
+        demands.push((rw_num, groups, demand_segs));
+    }
+    Ok(demands)
+}
+
+/// Applies pre-queried `kv_rw` demand floors ([`query_dual_rw_demand`]) under the caller's
+/// per-group structural lock.
+pub(super) fn apply_dual_rw_demand(
+    binding: &WeightBinding,
+    demands: &[(u8, Vec<GroupId>, u32)],
+) -> Result<()> {
+    for (rw_num, groups, demand_segs) in demands {
+        binding.set_dual_rw_demand(groups, *rw_num, *demand_segs)?;
     }
     Ok(())
 }
@@ -77,16 +99,23 @@ pub(super) fn sync_dual_rw_demand(
 /// parked handles across rounds when `mapped != owned`. Also re-grants any newly mapped
 /// `Immutable`-owned segments to `BufferPool::segments[kv_ro]` so `BufferPool::mapped` stays
 /// strictly in lockstep with `ro_mapped` before `grow_regions` resizes `kv_ro`.
-pub(super) fn map_parked_owned_after_grow(
+///
+/// Scoped strictly to `filter_groups` when `Some` so per-group grow rounds touch only the
+/// group(s) whose structural lock the caller holds.
+pub(super) fn map_parked_owned_after_grow_for_groups(
     background: &Background,
     head: &StorageClient,
     binding: &WeightBinding,
+    filter_groups: Option<&[GroupId]>,
     blocked_grants: &mut BTreeSet<usize>,
 ) -> Result<()> {
     let pairs: Vec<(usize, u8, u8, String, Vec<GroupId>)> = {
         let (open, opened) = session(head)?;
         dual_pairs(&open, &opened)
             .into_iter()
+            .filter(|(_, _, _, groups)| {
+                filter_groups.is_none_or(|allowed| groups.iter().any(|g| allowed.contains(g)))
+            })
             .filter_map(|(_, rw_num, ro_num, groups)| {
                 let ro_idx = index_of(&opened, ro_num).ok()?;
                 let ro_name = open.regions.get(ro_idx)?.name.clone();
@@ -2012,11 +2041,13 @@ pub(in crate::process::updates) fn try_rehome_unmapped_ro_tail(
 /// quota without touching sibling `kv_ro` segments (`ExpandSingleSession`).
 ///
 /// Uses `create_segments` directly so Storage Server `Allocate` can reclaim idle `kv_rw` segments
-/// from a draining predecessor during `trial` coexistence or replenish `kv_rw` after a promoted
-/// standby takes over with `rw_owned == 0`. If a multi-segment batch hits a quota refusal, falls
-/// back once to growing a single segment (`rw_owned + 1`) before reporting `None` (quota exhausted,
-/// handled without spinning by `ArenaState::rw_quota_grow_exhausted` or falling back to
-/// cross-frontier migration when single-session `kv_ro` exceeds `MIN_DONOR_SEGS`). Every exit path
+/// Allocates epoch-private `MutableArena` (`kv_rw`) segments directly from unallocated GPU quota
+/// (up to `target_rw_owned`), maps newly owned handles into `kv_rw`, and refreshes peer placements.
+///
+/// Used by `expand_arena` to pull newly freed GPU quota (e.g. from a draining predecessor during
+/// `trial` coexistence or post-promote takeover). If a multi-segment batch hits a quota refusal,
+/// bisects `(rw_owned, target_rw_owned - 1)` in O(log N) calls to claim every segment that
+/// currently fits in one flight instead of collapsing to single-segment trickles. Every exit path
 /// (success, zero-growth `Ok(None)`, or `Err`) synchronizes `rw_demand_segments` back to actual
 /// `DualPool` `owned` segments so `rw_demand_segments` never leaks inflated.
 fn try_grow_private_rw(
@@ -2040,22 +2071,35 @@ fn try_grow_private_rw(
     let created = match binding.create_segments(background, groups, rw_num, Some(target_rw_owned)) {
         Ok(_) => true,
         Err(error) if error.is_quota() && target_rw_owned > rw_owned.saturating_add(1) => {
-            let one = rw_owned.saturating_add(1);
-            if let Err(err) = binding.set_dual_rw_demand(groups, rw_num, one) {
+            // Bisect `(rw_owned, target_rw_owned - 1)` to claim the maximal fitting prefix in one
+            // expansion flight instead of falling straight back to `+1` segment.
+            let mut lo = rw_owned;
+            let mut hi = target_rw_owned.saturating_sub(1);
+            let mut grew_any = false;
+            while lo < hi {
+                let mid = lo + (hi - lo).div_ceil(2);
+                if let Err(err) = binding.set_dual_rw_demand(groups, rw_num, mid) {
+                    sync_demand(lo);
+                    return Err(err.into());
+                }
+                match binding.create_segments(background, groups, rw_num, Some(mid)) {
+                    Ok(_) => {
+                        grew_any = true;
+                        lo = mid;
+                    }
+                    Err(quota_err) if quota_err.is_quota() => {
+                        hi = mid.saturating_sub(1);
+                    }
+                    Err(other_err) => {
+                        sync_demand(lo);
+                        return Err(other_err.into());
+                    }
+                }
+            }
+            if !grew_any {
                 sync_demand(rw_owned);
-                return Err(err.into());
             }
-            match binding.create_segments(background, groups, rw_num, Some(one)) {
-                Ok(_) => true,
-                Err(single_err) if single_err.is_quota() => {
-                    sync_demand(rw_owned);
-                    false
-                }
-                Err(single_err) => {
-                    sync_demand(rw_owned);
-                    return Err(single_err.into());
-                }
-            }
+            grew_any
         }
         Err(error) if error.is_quota() => {
             sync_demand(rw_owned);
@@ -2797,6 +2841,280 @@ mod tests {
             assert_eq!(rw_owned.load(Ordering::Acquire), 1);
             assert_eq!(rw_mapped.load(Ordering::Acquire), 1);
             assert_eq!(*resized.lock().unwrap(), vec![(rw_num, SEG_UNITS - 1)]);
+
+            drop(binding);
+            remote.close();
+            peer_thread.join().unwrap();
+            drop(head);
+            drop(server);
+        })
+    }
+
+    /// Regression: when a multi-segment epoch-private `kv_rw` quota expansion (`want_segs = 8`)
+    /// exceeds the currently free GPU quota (`ceiling = 5`), `try_grow_private_rw` must bisect to
+    /// the maximal fitting prefix (`5` segments) in one flight instead of collapsing to `+1`.
+    #[test]
+    fn expand_arena_bisects_partial_quota_into_multi_segment_private_rw_grow() {
+        platform::background::run(platform::Admission::Immediate, |background| {
+            const SEG_UNITS: u32 = 16;
+            const UNIT_BYTES: u64 = 4096;
+            const MAX_SEGS: u32 = 12;
+            const QUOTA_CEILING: u32 = 5;
+            const G0: GroupId = GroupId(0);
+
+            let server = StorageServer::start();
+            let open = Open {
+                oldest: runtime::VERSIONS.oldest(),
+                newest: Some(runtime::VERSIONS.newest()),
+                epoch: 1,
+                trial: false,
+                regions: vec![
+                    Region {
+                        name: "kv-rw-bisect".to_owned(),
+                        tier: Medium::Device,
+                        space: "kv-rw-bisect".to_owned(),
+                        unit_bytes: UNIT_BYTES,
+                        part_bytes: UNIT_BYTES,
+                        reserved: 1,
+                        units: MAX_SEGS * SEG_UNITS - 1,
+                        limit: MAX_SEGS * SEG_UNITS,
+                        segments: Vec::new(),
+                        memory: String::new(),
+                    },
+                    Region {
+                        name: "kv-ro-bisect".to_owned(),
+                        tier: Medium::Device,
+                        space: "kv-ro-bisect".to_owned(),
+                        unit_bytes: UNIT_BYTES,
+                        part_bytes: UNIT_BYTES,
+                        reserved: 1,
+                        units: MAX_SEGS * SEG_UNITS - 1,
+                        limit: MAX_SEGS * SEG_UNITS,
+                        segments: Vec::new(),
+                        memory: String::new(),
+                    },
+                    Region {
+                        name: "slots".to_owned(),
+                        tier: Medium::Device,
+                        space: "slots".to_owned(),
+                        unit_bytes: 256,
+                        part_bytes: 256,
+                        reserved: 1,
+                        units: 4,
+                        limit: 5,
+                        segments: Vec::new(),
+                        memory: String::new(),
+                    },
+                ],
+                classes: vec![
+                    Class {
+                        units: 1,
+                        host: None,
+                        tensors: [0; 32],
+                        encoding: [0; 32],
+                        context: None,
+                        pages: Vec::new(),
+                    },
+                    Class {
+                        units: 0,
+                        host: None,
+                        tensors: [0; 32],
+                        encoding: [0; 32],
+                        context: None,
+                        pages: Vec::new(),
+                    },
+                ],
+                trajectory: 1,
+                groups: vec![runtime::Group {
+                    id: G0,
+                    memory: "m0".to_owned(),
+                    slots: 2,
+                    regions: vec![vec![0, 1], Vec::new()],
+                    receives: Vec::new(),
+                    parts: Vec::new(),
+                }],
+                schedulers: vec![vec![G0]],
+            };
+            let head = StorageClient::connect_head(
+                &server.socket,
+                DEPLOYMENT,
+                1,
+                1,
+                server.claim(1),
+                crate::storage::client::StorageContext::default(),
+            )
+            .expect("head");
+            let _pairs = head.open(open).expect("open bisect");
+            let (_, opened) = head.session().expect("session");
+            let rw_num = opened.regions[0].0;
+            let ro_num = opened.regions[1].0;
+
+            let rw_mapped = Arc::new(AtomicU32::new(0));
+            let rw_owned = Arc::new(AtomicU32::new(0));
+            let ro_mapped = Arc::new(AtomicU32::new(1));
+            let ro_owned = Arc::new(AtomicU32::new(1));
+            let demand_history = Arc::new(Mutex::new(Vec::<u32>::new()));
+
+            let rw_mapped_bg = Arc::clone(&rw_mapped);
+            let rw_owned_bg = Arc::clone(&rw_owned);
+            let ro_mapped_bg = Arc::clone(&ro_mapped);
+            let ro_owned_bg = Arc::clone(&ro_owned);
+            let demand_history_bg = Arc::clone(&demand_history);
+
+            let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+            let address = listener.endpoint().to_string();
+            let peer_thread = std::thread::spawn(move || {
+                let mut channel = register(&address, 1, 1, LONG).expect("register peer");
+                loop {
+                    let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                        continue;
+                    };
+                    match request {
+                        MainProcessRequest::Data { operation } => {
+                            let response = match &operation {
+                                DataOperation::DualPoolUnits { .. } => {
+                                    MainProcessResponse::Operated {
+                                        reply: OperatedReply::DualPool(Some((
+                                            ro_mapped_bg.load(Ordering::Acquire) * SEG_UNITS,
+                                            rw_mapped_bg.load(Ordering::Acquire) * SEG_UNITS,
+                                            0,
+                                            SEG_UNITS,
+                                        ))),
+                                    }
+                                }
+                                DataOperation::DualLayout { region, .. } => {
+                                    let (mapped, peer_mapped, owned, peer_region) =
+                                        if *region == rw_num {
+                                            (
+                                                rw_mapped_bg.load(Ordering::Acquire),
+                                                ro_mapped_bg.load(Ordering::Acquire),
+                                                rw_owned_bg.load(Ordering::Acquire),
+                                                ro_num,
+                                            )
+                                        } else {
+                                            (
+                                                ro_mapped_bg.load(Ordering::Acquire),
+                                                rw_mapped_bg.load(Ordering::Acquire),
+                                                ro_owned_bg.load(Ordering::Acquire),
+                                                rw_num,
+                                            )
+                                        };
+                                    MainProcessResponse::Operated {
+                                        reply: OperatedReply::DualLayout(Some(DualLayout {
+                                            peer_region,
+                                            mapped,
+                                            peer_mapped,
+                                            peer_borrowed: 0,
+                                            peer_borrowed_floor: 0,
+                                            peer_borrowed_slots: Vec::new(),
+                                            peer_relocation_aliases: Vec::new(),
+                                            parked_owned: 0,
+                                            peer_parked_owned: 0,
+                                            borrowed_tail: 0,
+                                            owned,
+                                            seg_units: SEG_UNITS,
+                                        })),
+                                    }
+                                }
+                                DataOperation::SetDualRwDemand {
+                                    demand_segments, ..
+                                } => {
+                                    demand_history_bg.lock().unwrap().push(*demand_segments);
+                                    MainProcessResponse::Operated {
+                                        reply: OperatedReply::Unit,
+                                    }
+                                }
+                                DataOperation::CreateSegments { to, .. } => {
+                                    let target = to.unwrap_or(0);
+                                    if target > QUOTA_CEILING {
+                                        let mut error = MainProcessResponseError::non_fatal(
+                                            format!("GPU quota refuses {target} segments"),
+                                        );
+                                        error.quota = true;
+                                        MainProcessResponse::Error {
+                                            error,
+                                            requests: Vec::new(),
+                                            ended: 0,
+                                        }
+                                    } else {
+                                        let prev = rw_owned_bg.swap(target, Ordering::AcqRel);
+                                        rw_mapped_bg.fetch_add(
+                                            target.saturating_sub(prev),
+                                            Ordering::AcqRel,
+                                        );
+                                        MainProcessResponse::Operated {
+                                            reply: OperatedReply::Tables(vec![None]),
+                                        }
+                                    }
+                                }
+                                DataOperation::Places { .. } => MainProcessResponse::Operated {
+                                    reply: OperatedReply::Places(Vec::new()),
+                                },
+                                other => panic!("unexpected peer op: {other:?}"),
+                            };
+                            channel
+                                .deliver(&FromPeer { id, response })
+                                .expect("deliver reply");
+                        }
+                        MainProcessRequest::Close => return,
+                        other => panic!("unexpected peer req: {other:?}"),
+                    }
+                }
+            });
+
+            let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+            let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+            let config = testkit::serving::launch().engine_config;
+            let binding = WeightBinding::new(
+                Vec::new(),
+                Target::of(&config, BTreeMap::new()),
+                vec![(vec![G0], Arc::clone(&remote))],
+            );
+            let (tx, rx) = crossbeam_channel::unbounded();
+            let resized = Arc::new(Mutex::new(Vec::<(u8, u32)>::new()));
+            let resized_bg = Arc::clone(&resized);
+            let scheduler_thread = std::thread::spawn(move || {
+                while let Ok(msg) = rx.recv() {
+                    if let Message::Resize(region, units, reply) = msg {
+                        resized_bg.lock().unwrap().push((region, units));
+                        let _ = reply.send(units);
+                    }
+                }
+            });
+
+            expand_arena(
+                background,
+                &tx,
+                &head,
+                &binding,
+                false,
+                ExpandRequest {
+                    target: rw_num,
+                    donor: ro_num,
+                    units: 8 * SEG_UNITS,
+                    flight_id: crate::scheduler::ExpandFlightId::Policy(1),
+                },
+            )
+            .unwrap();
+            drop(tx);
+            scheduler_thread.join().unwrap();
+
+            assert_eq!(
+                rw_owned.load(Ordering::Acquire),
+                QUOTA_CEILING,
+                "partial-quota multi-segment ExpandArena must bisect to full fitting ceiling (5), \
+                 not collapse to 1 segment"
+            );
+            assert_eq!(rw_mapped.load(Ordering::Acquire), QUOTA_CEILING);
+            assert_eq!(
+                *resized.lock().unwrap(),
+                vec![(rw_num, QUOTA_CEILING * SEG_UNITS - 1)]
+            );
+            assert_eq!(
+                demand_history.lock().unwrap().last().copied(),
+                Some(QUOTA_CEILING),
+                "rw_demand_segments must synchronize to achieved owned count"
+            );
 
             drop(binding);
             remote.close();

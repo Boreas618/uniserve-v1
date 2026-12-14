@@ -1713,8 +1713,9 @@ impl BufferPool {
         mask
     }
 
-    /// R11: whether a group's owners may load or restore a host copy: it
-    /// holds every host part the group copies the class with.
+    /// R11: whether a group's owners may load or restore a host copy: the session binds `class`
+    /// to an open host region containing `host_id`, and `host_id` holds every host part the group
+    /// copies the class with.
     pub(crate) fn loadable(
         &self,
         client: ClientId,
@@ -1724,10 +1725,23 @@ impl BufferPool {
     ) -> bool
         requires
             self.workload.groups.wf(),
+            self.topology.classes.wf(),
     {
-        self.store.valid(host_id)
-            .holds(self.workload.parts(client, group, class))
-            && !self.block_in_closed_region(host_id)
+        if self.block_in_closed_region(host_id) {
+            return false;
+        }
+        let host_region = match self.topology.class(client, class) {
+            Ok(found) => match found.host {
+                Some((region, _)) => region,
+                None => return false,
+            },
+            Err(_) => return false,
+        };
+        self.store.region(host_id) == host_region
+            && self
+                .store
+                .valid(host_id)
+                .holds(self.workload.parts(client, group, class))
     }
 
 

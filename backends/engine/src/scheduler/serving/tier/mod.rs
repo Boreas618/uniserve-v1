@@ -58,7 +58,7 @@ impl Listing {
     pub(in crate::scheduler) fn is_cold(&self) -> bool {
         matches!(
             self,
-            Self::Shrunk | Self::Catalogue { seed: None, .. } | Self::Arrival { cold: true, .. }
+            Self::Shrunk | Self::Catalogue { .. } | Self::Arrival { cold: true, .. }
         )
     }
 }
@@ -441,6 +441,14 @@ pub(in crate::scheduler) struct TierState {
     /// or online `Listing::Arrival`) deferred out of the pre-dispatch completion drain while online
     /// requests are active.
     pub(in crate::scheduler) pending_listings: VecDeque<PendingListing>,
+    /// Detached host-tier digests deferred into bounded `AdaptivePacer` slices while online
+    /// requests are active so detaching a large temporary switch-time host region never stalls an
+    /// online scheduler step with tens of thousands of synchronous `ForgetTier` / `EvictHost` ops.
+    pub(in crate::scheduler) pending_forget_tier: VecDeque<hlse_core::key::Key>,
+    /// Membership index for [`Self::pending_forget_tier`] so repeated
+    /// [`Scheduler::forget_detached_tier_blocks`] passes during one detach never enqueue the same
+    /// digest twice while it awaits incremental drain.
+    pending_forget_tier_queued: HashSet<hlse_core::key::Key, FastBuildHasher>,
 }
 
 impl TierState {
@@ -474,6 +482,8 @@ impl TierState {
             demoting_unheld: HashMap::new(),
             pending_tail_demands: VecDeque::new(),
             pending_listings: VecDeque::new(),
+            pending_forget_tier: VecDeque::new(),
+            pending_forget_tier_queued: HashSet::with_hasher(FastBuildHasher),
         }
     }
 
@@ -595,6 +605,15 @@ impl Scheduler {
     /// dropped ([`Self::forget_tier`]), when the region closes or detaches; unlearned, they would
     /// hold units of the region until it retires.
     pub(in crate::scheduler) fn attach_host(&mut self, classes: Vec<u8>, bps: Option<u64>) {
+        // Flush any deferred detached-tier forgets before re-attaching a host region so stale
+        // queued forgets from an earlier detach cannot erase freshly attached blocks.
+        if !self.tier.pending_forget_tier.is_empty() {
+            let remaining: Vec<hlse_core::key::Key> =
+                self.tier.pending_forget_tier.drain(..).collect();
+            self.tier.pending_forget_tier_queued.clear();
+            self.forget_tier(remaining);
+            self.perform();
+        }
         if self.tier.attach_switch_host(classes, bps) {
             self.list_catalogue(false);
         }
@@ -1192,11 +1211,13 @@ impl Scheduler {
             .serving
             .contexts()
             .tier_blocks()
-            .filter(|(_, shared)| {
-                self.arenas
-                    .contexts
-                    .get(shared.ctx)
-                    .is_some_and(|class| !self.tier.has_host_class(*class))
+            .filter(|(digest, shared)| {
+                !self.tier.pending_forget_tier_queued.contains(digest)
+                    && self
+                        .arenas
+                        .contexts
+                        .get(shared.ctx)
+                        .is_some_and(|class| !self.tier.has_host_class(*class))
             })
             .map(|(digest, _)| digest)
             .collect();
@@ -1212,8 +1233,16 @@ impl Scheduler {
                 "the host tier of these blocks' classes is detached: the scheduler forgets the \
                  blocks only the host held"
             );
-            self.forget_tier(digests);
-            self.perform();
+            if self.online_step_time().is_some() {
+                for digest in digests {
+                    if self.tier.pending_forget_tier_queued.insert(digest) {
+                        self.tier.pending_forget_tier.push_back(digest);
+                    }
+                }
+            } else {
+                self.forget_tier(digests);
+                self.perform();
+            }
         }
         // If steady-state `hosted` is empty and no switch host remains attached, forget remaining
         // offered keys once no detached stores are still pending so a later switch can re-offload
@@ -1409,9 +1438,11 @@ impl Scheduler {
 
     /// Asks the pool for its catalogue on behalf of active `PrefixSeed` generation `seed_id`,
     /// tagging the queue entry so stale or unrelated `Request::List` completions cannot miscount
-    /// seed completion.
+    /// seed completion. Submitted on [`storage::queue::Lane::Cold`] so the single-threaded Storage
+    /// Server advances the scan in bounded `maintenance_slice` quanta instead of blocking online
+    /// serving epochs with an unbounded hot-lane scan.
     pub(in crate::scheduler) fn list_catalogue_for_seed(&mut self, seed_id: u64) {
-        self.pair.submit(runtime::Request::List);
+        self.pair.submit_cold(runtime::Request::List);
         self.tier.listing.push_back(Listing::Catalogue {
             forget: false,
             asked: self.clock.now(),
@@ -1596,11 +1627,13 @@ impl Scheduler {
         Some(u64::try_from(bytes).unwrap_or(u64::MAX).max(1))
     }
 
-    /// Whether any deferred background maintenance (`TailDemand`, `Completion::Listing`, or
-    /// `DemoteUnheld`) has work immediately ready to advance on the next scheduler step.
+    /// Whether any deferred background maintenance (`TailDemand`, `Completion::Listing`,
+    /// detached-host `ForgetTier`, or `DemoteUnheld`) has work immediately ready to advance on the
+    /// next scheduler step.
     pub(in crate::scheduler) fn has_ready_background(&self) -> bool {
         !self.tier.pending_tail_demands.is_empty()
             || !self.tier.pending_listings.is_empty()
+            || !self.tier.pending_forget_tier.is_empty()
             || self.has_ready_demote_unheld()
     }
 
@@ -1632,6 +1665,12 @@ impl Scheduler {
         {
             posted_work |= self.advance_pending_listings(deadline, should_yield);
         }
+        if !self.tier.pending_forget_tier.is_empty()
+            && deadline.is_none_or(|limit| Instant::now() < limit)
+            && !should_yield()
+        {
+            posted_work |= self.advance_pending_forget_tier(deadline, should_yield);
+        }
         if self.has_ready_demote_unheld()
             && deadline.is_none_or(|limit| Instant::now() < limit)
             && !should_yield()
@@ -1640,6 +1679,46 @@ impl Scheduler {
         }
         self.reply_to_demote();
         posted_work
+    }
+
+    /// Drains queued detached-host `ForgetTier` digests in adaptive time-bounded slices so
+    /// detaching a large switch-time host region never stalls online batch dispatch.
+    fn advance_pending_forget_tier(
+        &mut self,
+        deadline: Option<Instant>,
+        should_yield: &mut dyn FnMut() -> bool,
+    ) -> bool {
+        let mut emitted = false;
+        let mut pacer = AdaptivePacer::new();
+        while !self.tier.pending_forget_tier.is_empty() {
+            if let Some(limit) = deadline
+                && (Instant::now() >= limit || should_yield())
+            {
+                break;
+            }
+            let take = if deadline.is_some() {
+                pacer.quantum.min(self.tier.pending_forget_tier.len())
+            } else {
+                self.tier.pending_forget_tier.len()
+            };
+            let batch_start = deadline.map(|_| Instant::now());
+            let chunk: Vec<hlse_core::key::Key> =
+                self.tier.pending_forget_tier.drain(..take).collect();
+            for digest in &chunk {
+                self.tier.pending_forget_tier_queued.remove(digest);
+            }
+            let count = chunk.len();
+            self.forget_tier(chunk);
+            self.perform();
+            emitted = true;
+            if let (Some(limit), Some(started)) = (deadline, batch_start) {
+                let done_at = Instant::now();
+                let batch_elapsed = done_at.saturating_duration_since(started);
+                let remaining = limit.saturating_duration_since(done_at);
+                pacer.record(count.max(1), batch_elapsed, remaining);
+            }
+        }
+        emitted
     }
 
     /// Enqueues a `Completion::Listing` (`Listing::Catalogue`, `Listing::Shrunk`, or online
