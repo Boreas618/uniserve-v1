@@ -3398,7 +3398,7 @@ fn execute_unmap_spans_with(
     rw_spans.sort_unstable_by_key(|&(addr, _, _)| addr);
     for (rw_addr, bytes, pos) in rw_spans {
         let res = {
-            let gate = crate::driver_gate::enter_driver_op(reclaim, "cuMemUnmap");
+            let gate = crate::driver_gate::enter_serialized_driver_op(reclaim, "cuMemUnmap");
             unmap(&gate, rw_addr, bytes)
         };
         if res.is_ok() {
@@ -3411,7 +3411,7 @@ fn execute_unmap_spans_with(
     kernel_spans.sort_unstable_by_key(|&(addr, _, _)| addr);
     for (kernel_addr, bytes, pos) in kernel_spans {
         let res = {
-            let gate = crate::driver_gate::enter_driver_op(reclaim, "cuMemUnmap");
+            let gate = crate::driver_gate::enter_serialized_driver_op(reclaim, "cuMemUnmap");
             unmap(&gate, kernel_addr, bytes)
         };
         if res.is_ok() {

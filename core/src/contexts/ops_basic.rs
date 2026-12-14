@@ -1185,6 +1185,328 @@ impl Contexts {
         }
     }
 
+    proof fn lemma_set_fenced_spec(pre: Contexts, post: Contexts, group: usize, key: Key, fenced: bool)
+        requires
+            pre.wf(),
+            (group as int) < pre.shared@.len(),
+            pre.has(group as int, key),
+            spec_same_config(pre, post),
+            post.computation == pre.computation,
+            post.ever@ == pre.ever@,
+            post.pubs@ == pre.pubs@,
+            post.skipped@ == pre.skipped@,
+            post.reqs@ == pre.reqs@,
+            post.shared@.len() == pre.shared@.len(),
+            forall|gg: int| 0 <= gg < pre.shared@.len() && gg != group as int ==> post.shared@[gg] == pre.shared@[gg],
+            post.shared@[group as int].wf(),
+            post.shared@[group as int].map_view() == pre.shared@[group as int].map_view().insert(
+                key,
+                Shared { fenced, ..pre.entry(group as int, key) },
+            ),
+        ensures
+            spec_set_fenced(pre, post, group, key, fenced),
+    {
+        reveal(spec_set_fenced);
+        let g = group as int;
+        assert forall|gg: int| 0 <= gg < pre.shared@.len() && gg != g implies #[trigger] spec_group_same(pre, post, gg) by {};
+        assert forall|x: Key| #[trigger] post.has(g, x) <==> pre.has(g, x) by {
+            if x == key {
+                assert(pre.has(g, key));
+                assert(post.has(g, key));
+            }
+        };
+    }
+
+    proof fn lemma_set_fenced_same_meta(
+        pre: Contexts,
+        post: Contexts,
+        group: usize,
+        key: Key,
+        fenced: bool,
+    )
+        requires
+            spec_set_fenced(pre, post, group, key, fenced),
+        ensures
+            forall|gg: int, d: Key| #[trigger] post.has(gg, d) <==> pre.has(gg, d),
+            forall|gg: int, d: Key| #[trigger] pre.has(gg, d) ==> {
+                let pe = pre.entry(gg, d);
+                let qe = post.entry(gg, d);
+                &&& qe.computation == pe.computation
+                &&& qe.ctx == pe.ctx
+                &&& qe.form == pe.form
+                &&& qe.id == pe.id
+                &&& qe.tokens == pe.tokens
+                &&& qe.val == pe.val
+            },
+    {
+        reveal(spec_set_fenced);
+        let g = group as int;
+        assert forall|gg: int, d: Key| #[trigger] post.has(gg, d) <==> pre.has(gg, d) by {
+            if 0 <= gg < pre.shared@.len() && gg != g {
+                assert(spec_group_same(pre, post, gg));
+            }
+        };
+        assert forall|gg: int, d: Key| #[trigger] pre.has(gg, d) implies {
+            let pe = pre.entry(gg, d);
+            let qe = post.entry(gg, d);
+            &&& qe.computation == pe.computation
+            &&& qe.ctx == pe.ctx
+            &&& qe.form == pe.form
+            &&& qe.id == pe.id
+            &&& qe.tokens == pe.tokens
+            &&& qe.val == pe.val
+        } by {
+            if gg != g {
+                assert(spec_group_same(pre, post, gg));
+            }
+        };
+    }
+
+    proof fn lemma_set_fenced_state_wf(pre: Contexts, post: Contexts, group: usize, key: Key, fenced: bool)
+        requires
+            pre.wf(),
+            spec_set_fenced(pre, post, group, key, fenced),
+        ensures
+            post.config_wf(),
+            post.shared_inv(),
+            post.req_inv(),
+            post.step_inv(),
+            post.content_inv(),
+            post.retained_inv(),
+            post.snap_inv(),
+    {
+        Self::lemma_set_fenced_same_meta(pre, post, group, key, fenced);
+        reveal(spec_set_fenced);
+        assert(post.config_wf());
+        assert(post.shared_inv()) by {
+            assert forall|gg: int, d: Key| #[trigger] post.has(gg, d) implies {
+                let e = post.entry(gg, d);
+                &&& e.val@.len() == post.block_size as int
+                &&& e.val@ =~= key_content(e.spec_key(), post.block_size as nat)
+                &&& e.form != KeyForm::Content ==> post.ever@.contains(e.tokens@)
+            } by {
+                assert(pre.has(gg, d));
+                assert(post.entry(gg, d).spec_key() == pre.entry(gg, d).spec_key());
+            };
+            assert forall|g1: int, d1: Key, g2: int, d2: Key|
+                #[trigger] post.has(g1, d1) && #[trigger] post.has(g2, d2)
+                && post.entry(g1, d1).id.is_some()
+                && post.entry(g1, d1).id == post.entry(g2, d2).id
+                implies g1 == g2 && d1 == d2
+            by {
+                assert(pre.has(g1, d1) && pre.has(g2, d2));
+            };
+        };
+        assert(post.req_inv()) by {
+            assert forall|r: int, c: int, k: int|
+                0 <= r < post.reqs@.len() && post.reqs@[r].state == RequestState::Running
+                && 0 <= c < post.decls@.len() && 0 <= k < post.num_indices as int
+                implies match #[trigger] post.reqs@[r].tab@[c]@[k] {
+                    Cell::Shared(d) => post.has(post.reqs@[r].group as int, d),
+                    _ => true,
+                }
+            by {
+                if let Cell::Shared(d) = pre.reqs@[r].tab@[c]@[k] {
+                    assert(pre.has(pre.reqs@[r].group as int, d));
+                }
+            };
+        };
+        assert(post.step_inv()) by {
+            reveal(Contexts::step_inv);
+        };
+        assert(post.content_inv()) by {
+            reveal(Contexts::content_inv);
+            assert forall|r: int, c: int, k: int|
+                0 <= r < post.reqs@.len() && post.reqs@[r].state == RequestState::Running
+                && 0 <= c < post.decls@.len() && 0 <= k < post.num_indices as int
+                implies match #[trigger] post.reqs@[r].tab@[c]@[k] {
+                    Cell::Shared(d) => {
+                        let gg = post.reqs@[r].group as int;
+                        post.has(gg, d) && post.entry(gg, d).val@ == pre.entry(gg, d).val@
+                    },
+                    _ => true,
+                }
+            by {
+                if let Cell::Shared(d) = pre.reqs@[r].tab@[c]@[k] {
+                    let gg = pre.reqs@[r].group as int;
+                    assert(pre.has(gg, d));
+                }
+            };
+        };
+        assert(post.retained_inv()) by {
+            reveal(Contexts::retained_inv);
+        };
+        assert(post.snap_inv()) by {
+            reveal(Contexts::snap_inv);
+        };
+    }
+
+    proof fn lemma_set_fenced_aux_inv(pre: Contexts, post: Contexts, group: usize, key: Key, fenced: bool)
+        requires
+            pre.wf(),
+            spec_set_fenced(pre, post, group, key, fenced),
+            post.by_id == pre.by_id,
+            post.held == pre.held,
+            post.holders == pre.holders,
+            post.unheld_named == pre.unheld_named,
+            post.tail_count == pre.tail_count,
+            post.free_hint == pre.free_hint,
+        ensures
+            post.id_index_inv(),
+            post.held_inv(),
+            post.snap_slot_inv(),
+            post.digests_inv(),
+            post.tail_count_inv(),
+            post.free_hint_inv(),
+    {
+        Self::lemma_set_fenced_same_meta(pre, post, group, key, fenced);
+        reveal(spec_set_fenced);
+        assert(post.id_index_inv()) by {
+            reveal(Contexts::id_index_inv);
+            assert forall|gg: int, d: Key|
+                0 <= gg < post.shared@.len() && #[trigger] post.shared@[gg].map_view().contains_key(d)
+                implies {
+                    &&& pre.shared@[gg].map_view().contains_key(d)
+                    &&& post.shared@[gg].map_view()[d].id == pre.shared@[gg].map_view()[d].id
+                }
+            by {
+                assert(post.has(gg, d));
+                assert(pre.has(gg, d));
+            };
+            assert forall|b: usize| #[trigger] post.by_id.map_view().contains_key(b) implies {
+                let (gg, d) = post.by_id.map_view()[b];
+                &&& gg < post.shared@.len()
+                &&& post.shared@[gg as int].map_view().contains_key(d)
+                &&& post.shared@[gg as int].map_view()[d].id == Some(b)
+            } by {
+                let (gg, d) = pre.by_id.map_view()[b];
+                assert(pre.has(gg as int, d));
+                assert(post.has(gg as int, d));
+            };
+        };
+        assert(post.held_inv()) by {
+            reveal(Contexts::held_inv);
+            assert forall|gg: int| 0 <= gg < post.shared@.len() implies {
+                &&& Contexts::group_unheld_ok(
+                    #[trigger] post.unheld_named@[gg],
+                    post.shared@[gg].map_view(),
+                    post.held@[gg].map_view(),
+                )
+            } by {
+                assert(Contexts::group_unheld_ok(
+                    pre.unheld_named@[gg],
+                    pre.shared@[gg].map_view(),
+                    pre.held@[gg].map_view(),
+                ));
+                assert forall|k: (Key, usize)|
+                    #[trigger] Contexts::unheld_of(post.shared@[gg].map_view(), post.held@[gg].map_view(), k)
+                        =~= Contexts::unheld_of(pre.shared@[gg].map_view(), pre.held@[gg].map_view(), k)
+                by {
+                    assert forall|d: Key|
+                        #[trigger] Contexts::unheld_of(post.shared@[gg].map_view(), post.held@[gg].map_view(), k).contains(d)
+                        <==> Contexts::unheld_of(pre.shared@[gg].map_view(), pre.held@[gg].map_view(), k).contains(d)
+                    by {
+                        if post.shared@[gg].map_view().contains_key(d) {
+                            assert(post.has(gg, d));
+                            assert(pre.has(gg, d));
+                        }
+                        if pre.shared@[gg].map_view().contains_key(d) {
+                            assert(pre.has(gg, d));
+                            assert(post.has(gg, d));
+                        }
+                    };
+                };
+                lemma_group_unheld_unchanged(
+                    post.unheld_named@[gg],
+                    pre.shared@[gg].map_view(),
+                    post.shared@[gg].map_view(),
+                    pre.held@[gg].map_view(),
+                    post.held@[gg].map_view(),
+                );
+            };
+        };
+        lemma_snap_slot_same_reqs(pre, post);
+        lemma_digests_same_reqs(pre, post);
+        assert(post.tail_count_inv()) by {
+            reveal(Contexts::tail_count_inv);
+            assert forall|gg: int| 0 <= gg < post.shared@.len() implies {
+                #[trigger] post.tail_count@[gg] as nat
+                    == Contexts::group_tails_of(post.shared@[gg].map_view()).len()
+            } by {
+                assert(pre.tail_count@[gg] == post.tail_count@[gg]);
+                assert(Contexts::group_tails_of(post.shared@[gg].map_view())
+                    =~= Contexts::group_tails_of(pre.shared@[gg].map_view())) by {
+                    assert forall|d: Key|
+                        #[trigger] Contexts::group_tails_of(post.shared@[gg].map_view()).contains(d)
+                        <==> Contexts::group_tails_of(pre.shared@[gg].map_view()).contains(d)
+                    by {
+                        if post.shared@[gg].map_view().contains_key(d) {
+                            assert(post.has(gg, d));
+                            assert(pre.has(gg, d));
+                        }
+                        if pre.shared@[gg].map_view().contains_key(d) {
+                            assert(pre.has(gg, d));
+                            assert(post.has(gg, d));
+                        }
+                    };
+                };
+            };
+        };
+        lemma_free_hint_same_reqs(pre, post);
+    }
+
+    /// `Input::SetFenced`: marks (`fenced == true`) or unmarks (`fenced == false`) the shared
+    /// block under `key` in `group` so new admissions/resumptions skip fenced blocks without
+    /// affecting existing holders or any other block in the prefix cache.
+    pub(crate) fn set_fenced(&mut self, group: usize, key: Key, fenced: bool)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_set_fenced(*old(self), *final(self), group, key, fenced)
+                || spec_stutter(*old(self), *final(self)),
+    {
+        if group >= self.shared.len() {
+            self.emit(Output::Rejected { reason: "set_fenced: unknown group" });
+            return;
+        }
+        let updated = match self.shared[group].get(&key) {
+            Some(e) => {
+                if e.fenced == fenced {
+                    proof {
+                        reveal(spec_set_fenced);
+                    }
+                    return;
+                }
+                Shared {
+                    computation: e.computation,
+                    ctx: e.ctx,
+                    form: e.form,
+                    id: e.id,
+                    fenced,
+                    tokens: e.tokens,
+                    val: e.val,
+                }
+            },
+            None => {
+                proof {
+                    reveal(spec_set_fenced);
+                }
+                return;
+            },
+        };
+        let mut map = DenseMap::new();
+        self.shared.set_and_swap(group, &mut map);
+        let _ = map.insert(key, updated);
+        self.shared.set_and_swap(group, &mut map);
+
+        proof {
+            Self::lemma_set_fenced_spec(*old(self), *self, group, key, fenced);
+            Self::lemma_set_fenced_state_wf(*old(self), *self, group, key, fenced);
+            Self::lemma_set_fenced_aux_inv(*old(self), *self, group, key, fenced);
+        }
+    }
+
     /// Releases every cell of request `r` (`Contexts.tla` `ReleaseAll({r})`): its tables become
     /// empty, its private values go, and it no longer holds any shared block. Returns every
     /// `(context, index)` cell it held. Updates `held` / `unheld_named` for `r`'s group.
@@ -1840,7 +2162,7 @@ impl Contexts {
                 }
                 existed = true;
                 old_id = e.id;
-                Shared { computation: e.computation, ctx: e.ctx, form: e.form, id: Some(block), tokens: e.tokens, val: e.val }
+                Shared { computation: e.computation, ctx: e.ctx, form: e.form, id: Some(block), fenced: e.fenced, tokens: e.tokens, val: e.val }
             },
             None => {
                 // A block the layer did not know holds the content its key names; a prefix or a
@@ -1853,6 +2175,7 @@ impl Contexts {
                     ctx: key.ctx,
                     form: key.form,
                     id: Some(block),
+                    fenced: false,
                     tokens: key.tokens,
                     val: Ghost(key_content(key.spec_view(), self.block_size as nat)),
                 }

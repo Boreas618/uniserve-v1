@@ -167,6 +167,9 @@ pub struct Shared {
     pub form: KeyForm,
     /// The opaque page-set identity the buffer pool named for it (`Input::Learned`), if stated.
     pub id: Option<usize>,
+    /// Whether this block currently sits inside a fenced arena byte range and must not be mapped
+    /// by new admissions or resumptions (`Admit`), while existing holders remain untouched.
+    pub fenced: bool,
     pub(crate) tokens: Ghost<Seq<Token>>,
     /// Ghost slot contents the block holds.
     pub(crate) val: Ghost<Seq<Option<SpecContent>>>,
@@ -369,6 +372,10 @@ pub enum Input {
     /// suspended (an uncommitted generation trial), filled blocks stay private to their requests
     /// and never enter any group's shared catalogue.
     SetPublishing { publishing: bool },
+    /// Marks (`fenced == true`) or unmarks (`fenced == false`) the shared block under `key` in
+    /// `group` as fenced so new admissions/resumptions do not map it while existing holders stay
+    /// untouched.
+    SetFenced { group: usize, key: Key, fenced: bool },
     /// Move `request` to `group`, mapping shared blocks the group holds and copying the others.
     MoveGroup { request: usize, group: usize },
     /// A `Done` request's slot becomes reusable.
@@ -844,6 +851,7 @@ impl Clone for Shared {
             ctx: self.ctx,
             form: self.form,
             id: self.id,
+            fenced: self.fenced,
             tokens: self.tokens,
             val: self.val,
         }
@@ -857,6 +865,7 @@ impl core::fmt::Debug for Shared {
             .field("ctx", &self.ctx)
             .field("form", &self.form)
             .field("id", &self.id)
+            .field("fenced", &self.fenced)
             .finish()
     }
 }
@@ -867,6 +876,7 @@ impl PartialEq for Shared {
             && self.ctx == other.ctx
             && self.form == other.form
             && self.id == other.id
+            && self.fenced == other.fenced
     }
 }
 
@@ -1045,6 +1055,11 @@ impl Clone for Input {
             },
             Self::SetPublishing { publishing } => Self::SetPublishing {
                 publishing: *publishing,
+            },
+            Self::SetFenced { group, key, fenced } => Self::SetFenced {
+                group: *group,
+                key: *key,
+                fenced: *fenced,
             },
             Self::MoveGroup { request, group } => Self::MoveGroup {
                 request: *request,

@@ -455,6 +455,10 @@ pub enum Input {
     /// skip snapshots and `KeepTail` so untrusted trial computation never enters the shared
     /// prefix cache.
     SetPublishing { publishing: bool },
+    /// Marks (`fenced == true`) or unmarks (`fenced == false`) cached block `keys` in `group` as
+    /// fenced so new admissions/resumptions do not map blocks inside a fenced arena byte range
+    /// while resident blocks outside the fence stay readable and existing holders stay untouched.
+    SetFenced { group: GroupId, keys: Vec<Key>, fenced: bool },
     /// Drain the scheduler: from now on it admits nothing ([`End::Refused`]), every preempted
     /// request leaves at once ([`End::Evicted`]), and the running ones run to their end or, once
     /// the time reaches `deadline` ([`Input::Tick`]), leave ([`End::Evicted`]), whatever steps

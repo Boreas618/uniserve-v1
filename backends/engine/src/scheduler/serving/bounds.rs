@@ -2595,8 +2595,14 @@ impl Scheduler {
         })
     }
 
-    /// Whether an active `Message::Bound` on group `index` requires new admissions to skip
-    /// reading the prefix cache (`Arrival::skip_reading_prefix_cache`).
+    /// Whether an active `Message::Bound` or unresolved fence on group `index` requires new
+    /// admissions to skip reading the prefix cache (`Arrival::skip_reading_prefix_cache`).
+    ///
+    /// Resolved handover tail/hole fences mark only the exact cached blocks overlapping the
+    /// fenced byte intervals as unreadable in `Contexts` (`Input::SetFenced`), so resident prefix
+    /// blocks outside the fence remain readable; only an unresolved fence (`fenced_pending`,
+    /// waiting for `Message::Holders`/`RelocateHolders` to supply the overlapping `CachedBlock`
+    /// keys) conservatively skips prefix reads until resolved.
     ///
     /// Yielding bounds (`yields == true`, generation update room) preempt holders past the bound
     /// and rely on new arrivals not pinning cached blocks there, and custom deployment allocators
@@ -2611,7 +2617,7 @@ impl Scheduler {
         self.arenas.contexts.iter().any(|&class| {
             group.regions(class).iter().any(|&region| {
                 let arena = self.arena(region);
-                self.arenas.fences.contains_key(&arena)
+                self.arenas.fenced_pending.contains(&arena)
                     || self.arenas.bounds.iter().any(|bound| {
                         bound.arena == arena
                             && bound.reply.is_some()

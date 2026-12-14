@@ -12,12 +12,13 @@ use storage::runtime::GroupId;
 
 use super::dual_arena::{
     PeerReturnOptions, PeerReturnTarget, PeerTailReturn, TailWait, dual_mutable_regions,
-    dual_pairs, region_segment_table, return_peer_borrowed_tail, try_rehome_unmapped_ro_tail,
+    dual_pair_state, dual_pairs, region_segment_table, return_peer_borrowed_tail,
+    try_rehome_unmapped_ro_tail,
 };
 use super::growth::{state_growth, withdraw_from};
 use super::rpc::{
-    ask, ask_resizes, bounded_mapped_segments, groups_of, index_of, kv_regions, reached, receive,
-    resume, scheduler_of, session, stopped, unshared_kv_units,
+    ask, ask_resizes, bounded_mapped_segments, groups_of, index_of, kv_regions, mapped_units,
+    reached, receive, resume, scheduler_of, scheduler_regions, session, stopped, unshared_kv_units,
 };
 use crate::process::topology::binding::{Released, WeightBinding};
 use crate::scheduler::Message;
@@ -567,7 +568,14 @@ fn resize_unshared_initial(
     binding: &WeightBinding,
     epoch: u64,
 ) -> Result<(Vec<UnsharedDualRw>, String, bool)> {
-    let (mut targets, unshared_dual_rw, deployment, has_unshared_kv) = {
+    let (
+        mut targets,
+        unshared_dual_rw,
+        unshared_slots,
+        unshared_dual_ro,
+        deployment,
+        has_unshared_kv,
+    ) = {
         let (open, opened) = session(head)?;
         let targets: Vec<(usize, u8, u32)> = (0..schedulers.len())
             .flat_map(|scheduler| {
@@ -577,7 +585,8 @@ fn resize_unshared_initial(
             })
             .collect();
         let mut unshared_dual_rw = Vec::new();
-        for (scheduler, rw_num, _ro_num, groups) in dual_pairs(&open, &opened) {
+        let mut unshared_dual_ro = Vec::new();
+        for (scheduler, rw_num, ro_num, groups) in dual_pairs(&open, &opened) {
             let Ok(rw_idx) = index_of(&opened, rw_num) else {
                 continue;
             };
@@ -598,8 +607,52 @@ fn resize_unshared_initial(
                     reserved: stated.reserved,
                     max_served,
                     part_bytes: stated.part_bytes,
-                    groups,
+                    groups: groups.clone(),
                 });
+            }
+            if let Ok(ro_idx) = index_of(&opened, ro_num)
+                && let Some(ro_stated) = open.regions.get(ro_idx)
+            {
+                let ro_numbered = ro_stated.limit.saturating_sub(ro_stated.reserved);
+                let ro_max = ro_stated.units.min(ro_numbered);
+                let ro_granted = ro_max.min(mapped_units(
+                    ro_stated.reserved,
+                    opened.segments.get(ro_idx),
+                ));
+                let max_dual = max_served.min(ro_max);
+                unshared_dual_ro.push((scheduler, rw_num, ro_num, ro_granted, max_dual, groups));
+            }
+        }
+        // Settle unshared `slots` regions (single active session) to their mapped step-page chunks
+        // before parking so `Promote` (`ask_resizes_for`) does not set `wait_before_resume = true`
+        // and block admission behind an unshared slot shrink.
+        let mut unshared_slots = Vec::new();
+        for (scheduler, number) in scheduler_regions(&open, &opened) {
+            let Ok(index) = index_of(&opened, number) else {
+                continue;
+            };
+            if !open
+                .groups
+                .iter()
+                .any(|group| usize::from(group.slots) == index)
+            {
+                continue;
+            }
+            let Some(stated) = open.regions.get(index) else {
+                continue;
+            };
+            if let Ok((_, active_opt, Some(1))) = head.server_region_state(&stated.name) {
+                let active =
+                    active_opt.unwrap_or_else(|| opened.regions.get(index).map_or(0, |&(_, u)| u));
+                let numbered = stated.limit.saturating_sub(stated.reserved);
+                let max_served = stated.units.min(numbered);
+                unshared_slots.push((
+                    scheduler,
+                    number,
+                    active,
+                    max_served,
+                    groups_of(&open, index),
+                ));
             }
         }
         let dual_mutable = dual_mutable_regions(&open);
@@ -621,6 +674,8 @@ fn resize_unshared_initial(
         (
             targets,
             unshared_dual_rw,
+            unshared_slots,
+            unshared_dual_ro,
             head.deployment().to_owned(),
             has_unshared_kv,
         )
@@ -631,6 +686,52 @@ fn resize_unshared_initial(
             if units > 0 {
                 targets.push((region.scheduler, region.rw_num, units));
             }
+        }
+    }
+    for (scheduler, rw_num, ro_num, ro_granted, max_dual, groups) in unshared_dual_ro {
+        let Ok(pair) = dual_pair_state(head, rw_num, ro_num) else {
+            continue;
+        };
+        if pair.ro_sessions != 1 {
+            continue;
+        }
+        if let Some(pool) = binding.dual_pool_units_versioned(&groups, rw_num)? {
+            let ro_floor = if pool.ro_units > 0 && max_dual > pool.seg_units {
+                pool.seg_units
+            } else {
+                0
+            };
+            let rw_target = pool.rw_units.min(max_dual.saturating_sub(ro_floor));
+            let ro_target = pool
+                .ro_units
+                .min(ro_granted)
+                .min(max_dual.saturating_sub(rw_target));
+            if pair.ro_active > ro_target {
+                if let Some(existing) = targets
+                    .iter_mut()
+                    .find(|(s, r, _)| *s == scheduler && *r == ro_num)
+                {
+                    existing.2 = existing.2.min(ro_target);
+                } else {
+                    targets.push((scheduler, ro_num, ro_target));
+                }
+            }
+        }
+    }
+    for (scheduler, number, active, max_served, groups) in unshared_slots {
+        let chunks = binding.step_chunks(&groups)?;
+        let mapped_slots = chunks.leading_slots();
+        let inbox = schedulers
+            .get(scheduler)
+            .ok_or_else(|| stopped(scheduler))?;
+        for &group in &groups {
+            inbox
+                .send(Message::StepChunks(group, chunks.clone()))
+                .map_err(|_| stopped(scheduler))?;
+        }
+        let target_units = max_served.min(mapped_slots);
+        if active > target_units {
+            targets.push((scheduler, number, target_units));
         }
     }
 

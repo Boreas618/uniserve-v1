@@ -668,7 +668,7 @@ impl Contexts {
 
         // The tier's copy carries the block's key and content; it names no pool identity.
         let copy = match self.shared[g].get(&digest) {
-            Some(e) => Shared { computation: e.computation, ctx: e.ctx, form: e.form, id: None, tokens: e.tokens, val: e.val },
+            Some(e) => Shared { computation: e.computation, ctx: e.ctx, form: e.form, id: None, fenced: false, tokens: e.tokens, val: e.val },
             None => {
                 proof {
                     assert(false);
@@ -731,7 +731,7 @@ impl Contexts {
                     self.emit(Output::Rejected { reason: "load: block of another declaration" });
                     return;
                 }
-                Shared { computation: e.computation, ctx: e.ctx, form: e.form, id: Some(block), tokens: e.tokens, val: e.val }
+                Shared { computation: e.computation, ctx: e.ctx, form: e.form, id: Some(block), fenced: false, tokens: e.tokens, val: e.val }
             },
             None => {
                 self.emit(Output::Rejected { reason: "load: tier lacks the digest" });
@@ -987,6 +987,7 @@ impl Contexts {
             ctx: key.ctx,
             form: key.form,
             id: None,
+            fenced: false,
             tokens: key.tokens,
             val: Ghost(key_content(key.spec_view(), self.block_size as nat)),
         };
@@ -1074,7 +1075,7 @@ impl Contexts {
         // The tier keeps the block's copy, unless it holds the digest already.
         if !self.tier.contains_key(&digest) {
             let copy = match self.shared[g].get(&digest) {
-                Some(e) => Shared { computation: e.computation, ctx: e.ctx, form: e.form, id: None, tokens: e.tokens, val: e.val },
+                Some(e) => Shared { computation: e.computation, ctx: e.ctx, form: e.form, id: None, fenced: false, tokens: e.tokens, val: e.val },
                 None => {
                     proof {
                         assert(false);
@@ -1774,10 +1775,13 @@ impl Contexts {
                             break;
                         },
                     };
-                    let known = self.shared[group].contains_key(&x);
-                    if !known {
+                    let (present, readable) = match self.shared[group].get(&x) {
+                        Some(entry) => (true, !entry.fenced),
+                        None => (false, false),
+                    };
+                    if !readable {
                         missing_alone = Some(k);
-                        if !self.tier.contains_key(&x) {
+                        if present || !self.tier.contains_key(&x) {
                             if window == 0 {
                                 // Unbounded context: no depth past `k * b` is reachable with or
                                 // without the tier, so stop hashing immediately.
@@ -1832,9 +1836,13 @@ impl Contexts {
                     row.push(opt);
                     match opt {
                         Some(x) => {
-                            if !self.shared[group].contains_key(&x) {
+                            let (present, readable) = match self.shared[group].get(&x) {
+                                Some(entry) => (true, !entry.fenced),
+                                None => (false, false),
+                            };
+                            if !readable {
                                 alone.set(j, false);
-                                if !self.tier.contains_key(&x) {
+                                if present || !self.tier.contains_key(&x) {
                                     with.set(j, false);
                                 }
                             }

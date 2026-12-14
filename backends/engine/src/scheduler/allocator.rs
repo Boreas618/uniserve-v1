@@ -698,6 +698,38 @@ impl Allocator {
             .map_or_else(Vec::new, |idx| self.instances[idx].held_past(arena, end))
     }
 
+    /// Whether `arena` currently holds any unowned (cached-block) page overlapping any byte
+    /// interval in `ranges`.
+    pub(super) fn has_unowned_in_ranges(&self, arena: u32, ranges: &[(u64, u64)]) -> bool {
+        let Some(first) = ranges.iter().map(|&(start, _)| start).min() else {
+            return false;
+        };
+        self.held_past(arena, first)
+            .into_iter()
+            .any(|(offset, bytes, owner)| {
+                owner.is_none() && hlse::allocator::slab::overlaps_fenced(offset, bytes, ranges)
+            })
+    }
+
+    /// Whether `owner` currently holds any page in `arena` overlapping any byte interval in
+    /// `ranges`.
+    pub(super) fn owner_has_page_in_ranges(
+        &self,
+        arena: u32,
+        owner: OwnerId,
+        ranges: &[(u64, u64)],
+    ) -> bool {
+        let Some(first) = ranges.iter().map(|&(start, _)| start).min() else {
+            return false;
+        };
+        self.held_past(arena, first)
+            .into_iter()
+            .any(|(offset, bytes, page_owner)| {
+                page_owner == Some(owner)
+                    && hlse::allocator::slab::overlaps_fenced(offset, bytes, ranges)
+            })
+    }
+
     pub(super) fn any_owner_past<'a>(
         &self,
         arena: u32,

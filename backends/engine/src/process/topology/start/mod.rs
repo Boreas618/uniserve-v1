@@ -1057,7 +1057,7 @@ pub(crate) fn start(
         // `launch.predecessor`.
         progress.stage("warming_up");
         warm_up(&workers, warmup_profile(launch))?;
-        peer::warm_staging(&workers, &queue_depths)?;
+        peer::warm_staging(background, &workers, &queue_depths)?;
 
         // What every peer's ranks hold, once they are warm: collect responses concurrently so the
         // first peer failure or local cancellation aborts startup immediately instead of waiting on

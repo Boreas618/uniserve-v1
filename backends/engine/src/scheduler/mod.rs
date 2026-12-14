@@ -1857,6 +1857,7 @@ impl Scheduler {
             | Input::Stored(_)
             | Input::Prefetch { .. }
             | Input::SetPublishing { .. }
+            | Input::SetFenced { .. }
             | Input::Rejoin
             | Input::StepPending { .. }
             | Input::Budgeted { .. } => {}
@@ -1909,7 +1910,9 @@ impl Scheduler {
             | Input::Invalidate => cost::Operation::Drain,
             Input::MoveGroup { .. } => cost::Operation::Move,
             Input::Migrated(_) => cost::Operation::Migrated,
-            Input::Replace { .. } | Input::SetPublishing { .. } => cost::Operation::Replace,
+            Input::Replace { .. } | Input::SetPublishing { .. } | Input::SetFenced { .. } => {
+                cost::Operation::Replace
+            }
             Input::Lost(_) => cost::Operation::Lost,
             Input::Store { .. } | Input::Demote { .. } | Input::Stored(_) => cost::Operation::Store,
             Input::Prefetch { .. } | Input::Loaded(_) => cost::Operation::Load,

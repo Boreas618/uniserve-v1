@@ -133,7 +133,7 @@ pub(super) fn start_peer(
         let closing = crate::worker::Closing::new(&workers);
         progress.stage("warming_up");
         warm_up(&workers, warmup_profile(launch))?;
-        warm_staging(&workers, &queue_depths)?;
+        warm_staging(background, &workers, &queue_depths)?;
         let mut route = Route::new(watermarks, workers.clone(), Vec::new())?;
         for coupled in coupled_groups {
             route.add_coupled_groups(coupled);
@@ -424,15 +424,66 @@ pub(super) fn warm_up(
     Ok(())
 }
 
-/// Pre-warms each worker's per-device page-locked staging slabs once warmup captures have
-/// finalized [`crate::runner::Runner::host_staging`], preventing cold `cuMemHostAlloc` stalls
-/// under `driver_gate` on the first live serving step after a layout switch.
-pub(super) fn warm_staging(workers: &[Arc<Worker>], queue_depths: &[usize]) -> Result<()> {
+/// Pre-warms each worker's per-device page-locked staging slabs off the worker threads (and in
+/// parallel across distinct devices) once warmup captures have finalized
+/// [`crate::runner::Runner::host_staging`], preventing both `hlse.worker.control` stalls and cold
+/// `cuMemHostAlloc` stalls under `driver_gate` on the first live serving step after a switch.
+pub(super) fn warm_staging(
+    background: &Background,
+    workers: &[Arc<Worker>],
+    queue_depths: &[usize],
+) -> Result<()> {
+    let mut by_device: std::collections::BTreeMap<platform::DeviceId, (usize, usize)> =
+        std::collections::BTreeMap::new();
     for (index, worker) in workers.iter().enumerate() {
+        let Some((device, bytes)) = worker
+            .staging_requirement()
+            .with_context(|| format!("querying page-locked staging for rank {index}"))?
+        else {
+            continue;
+        };
         let depth = queue_depths.get(index).copied().unwrap_or(2);
-        worker
-            .warm_staging(depth)
-            .with_context(|| format!("warming page-locked staging for rank {index}"))?;
+        let slots = Worker::staging_warm_slots(depth);
+        by_device
+            .entry(device)
+            .and_modify(|(max_slots, max_bytes)| {
+                *max_slots = (*max_slots).max(slots);
+                *max_bytes = (*max_bytes).max(bytes);
+            })
+            .or_insert((slots, bytes));
+    }
+    if by_device.is_empty() {
+        return Ok(());
+    }
+    let results: Vec<Result<()>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = by_device
+            .into_iter()
+            .map(|(device, (slots, bytes))| {
+                background.spawn_in(scope, move |background| {
+                    platform::warm_pinned(background, device, slots, bytes).with_context(|| {
+                        format!("warming page-locked staging for device {device:?}")
+                    })?;
+                    tracing::info!(
+                        ?device,
+                        slots,
+                        bytes,
+                        "warmed per-device page-locked staging slabs"
+                    );
+                    Ok(())
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("staging warm thread panicked"))?
+            })
+            .collect()
+    });
+    for result in results {
+        result?;
     }
     Ok(())
 }

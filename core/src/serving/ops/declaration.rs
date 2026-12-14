@@ -176,6 +176,36 @@ impl Serving {
             lemma_same_links(pre, *self, Set::empty());
         }
     }
+
+    /// Marks (`fenced == true`) or unmarks (`fenced == false`) cached block `keys` in `group`
+    /// inside `Contexts` without disturbing any running request or link invariant.
+    pub(super) fn set_fenced(&mut self, group: GroupId, keys: Vec<Key>, fenced: bool)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+    {
+        let g = group as usize;
+        if g >= self.contexts.shared.len() {
+            return;
+        }
+        let mut i: usize = 0;
+        while i < keys.len()
+            invariant
+                self.spec_inv(),
+                i <= keys@.len(),
+            decreases keys@.len() - i,
+        {
+            let ghost pre = *self;
+            let key = keys[i];
+            self.contexts.set_fenced(g, key, fenced);
+            proof {
+                reveal(spec_set_fenced);
+                lemma_same_links(pre, *self, Set::empty());
+            }
+            i = i + 1;
+        }
+    }
 }
 
 /// The entry has no reservation of the pending answer, no row on the device, no copy between

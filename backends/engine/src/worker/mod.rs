@@ -1741,22 +1741,18 @@ impl Worker {
         Ok(self.readiness.wait(self.first, None).joined(vec![capture]))
     }
 
-    /// Pre-warms `queue_depth + 1` exclusive page-locked staging slabs on this worker's device
-    /// (covering `queue_depth` concurrent `Job::Execute` batches plus one concurrent settle/stamp
-    /// job) once warmup captures have finalized each runner's [`Runner::host_staging`].
+    /// Queries `(device, bytes)` needed for this worker's exclusive page-locked staging slabs once
+    /// warmup captures have finalized each runner's [`Runner::host_staging`]. Runs only a pure-CPU
+    /// read on the worker thread (zero CUDA driver calls on `hlse.worker.control`).
     ///
     /// # Errors
     ///
-    /// When the driver refuses page-locked storage or the worker queue is closed.
-    pub(crate) fn warm_staging(&self, queue_depth: usize) -> Result<()> {
+    /// When the worker queue is closed or the staging size overflows `usize`.
+    pub(crate) fn staging_requirement(&self) -> Result<Option<(platform::DeviceId, usize)>> {
         let Some(device) = self.device else {
-            return Ok(());
+            return Ok(None);
         };
-        // Cover an epoch cutover overlap where a draining predecessor holds `queue_depth`
-        // in-flight step slabs on the device while the opening successor launches its first
-        // `queue_depth` steps, plus one slab for concurrent sanitizer or lend-settle work.
-        let slots = queue_depth.max(1).saturating_mul(2).saturating_add(1);
-        self.call("warming page-locked staging", move |background, runners| {
+        let bytes = self.call("querying page-locked staging size", move |_, runners| {
             let max_exec = runners
                 .iter()
                 .map(|runner| runner.host_staging())
@@ -1767,19 +1763,20 @@ impl Worker {
             });
             let bytes = max_exec.max(settle);
             if bytes == 0 {
-                return Ok(());
+                return Ok(0);
             }
-            let bytes = usize::try_from(bytes)
-                .map_err(|_| Error::Invariant(format!("a worker's staging of {bytes} bytes")))?;
-            platform::warm_pinned(background, device, slots, bytes)?;
-            tracing::info!(
-                ?device,
-                slots,
-                bytes,
-                "warmed per-device page-locked staging slabs"
-            );
-            Ok(())
-        })
+            usize::try_from(bytes)
+                .map_err(|_| Error::Invariant(format!("a worker's staging of {bytes} bytes")))
+        })?;
+        Ok((bytes > 0).then_some((device, bytes)))
+    }
+
+    /// Computes the number of process-lifetime page-locked staging slabs to keep warm per device
+    /// for `queue_depth`: covers an epoch cutover overlap where a draining predecessor holds
+    /// `queue_depth` in-flight step slabs on the device while the opening successor launches its
+    /// first `queue_depth` steps, plus one slab for concurrent sanitizer or lend-settle work.
+    pub(crate) fn staging_warm_slots(queue_depth: usize) -> usize {
+        queue_depth.max(1).saturating_mul(2).saturating_add(1)
     }
 
     /// Submits the preparation of generation `next` ([`Job::Prepare`]): it begins on every

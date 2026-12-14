@@ -333,7 +333,7 @@ impl ShareableHandle {
             Self::Fabric(bytes) => {
                 let driver = driver()?;
                 let mut handle = 0;
-                let _gate = crate::driver_gate::enter_driver_op(
+                let _gate = crate::driver_gate::enter_serialized_driver_op(
                     background,
                     "cuMemImportFromShareableHandle",
                 );
@@ -366,7 +366,10 @@ pub(in crate::memory) fn import_descriptor(
 ) -> Result<OwnedAllocationHandle> {
     let driver = driver()?;
     let mut handle = 0;
-    let _gate = crate::driver_gate::enter_driver_op(background, "cuMemImportFromShareableHandle");
+    let _gate = crate::driver_gate::enter_serialized_driver_op(
+        background,
+        "cuMemImportFromShareableHandle",
+    );
     driver.check(
         // SAFETY: the descriptor is open for the call and travels by value in the pointer
         // argument; the driver writes one handle to the local `handle`.

@@ -99,6 +99,33 @@ impl Scheduler {
         let first_appended = (!self.arenas.overwritten.is_empty())
             .then(|| self.first_appended())
             .flatten();
+        // If any context arena of `id`'s home group holds an active handover fence AND `owner`
+        // currently holds a private page overlapping that fenced range (allocated before the fence
+        // arrived), immediately mark the newly published block key fenced in `Contexts` so no new
+        // arrival/resumption can pin a page inside the fenced range.
+        if !self.arenas.fences.is_empty()
+            && let Some(&home) = self.requests.homes.get(&id)
+        {
+            let mut to_fence: Vec<(u32, Key)> = Vec::new();
+            for (context, _, key) in publish.blocks() {
+                let Some(&class) = self.arenas.contexts.get(*context) else {
+                    continue;
+                };
+                for &region in self.groups[home].regions(class) {
+                    let arena = self.arena(region);
+                    if let Some(ranges) = self.arenas.fences.get(&arena)
+                        && self
+                            .allocator
+                            .owner_has_page_in_ranges(arena, owner, ranges)
+                    {
+                        to_fence.push((arena, Key(key.digest.0)));
+                    }
+                }
+            }
+            for (arena, key) in to_fence {
+                self.fence_arena_key(arena, key);
+            }
+        }
         let mut touched_first_appended = false;
         let mut in_place = self.handoff.in_place.remove(&owner);
         let mut blocks = Vec::with_capacity(publish.blocks().len());
