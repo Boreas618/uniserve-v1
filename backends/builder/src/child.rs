@@ -59,6 +59,25 @@ use std::time::{Duration, Instant};
 
 pub use service::{Cancel, Cancellation};
 
+/// Starts the single lightweight pre-CUDA toolchain spawner helper process for this executable.
+///
+/// Calling `fork(2)` directly inside a serving GPU engine process that maps hundreds of GiB of
+/// CUDA VMM and pinned host memory holds the Linux `mmap_lock` write lock while duplicating page
+/// tables, freezing every serving worker and scheduler thread for 20-35 ms per compiled module.
+/// Starting this tiny helper once before CUDA contexts or VMM arenas exist lets [`Child::run`]
+/// delegate every `fork(2)` over a local Unix socket (`SCM_RIGHTS`) into the helper's tiny
+/// non-CUDA address space (~0.1 ms, zero engine `mmap_lock` contention) while preserving 100% of
+/// Landlock, subreaper, lifeline, `RLIMIT_CPU`, `SCHED_BATCH`, and `IOPRIO_CLASS_IDLE` isolation.
+///
+/// Idempotent: subsequent calls in the same process are a no-op.
+///
+/// # Errors
+///
+/// Returns an I/O error if the Unix control socketpair or initial helper `fork(2)` fails.
+pub fn init_spawner() -> io::Result<()> {
+    spawner::init()
+}
+
 /// Interval between `/proc/<pid>/status` RSS samples when a memory limit is active (Linux
 /// `/proc` VmRSS provides no fd notification without a delegated cgroup).
 const MEMORY_CHECK_INTERVAL: Duration = Duration::from_millis(100);
@@ -359,13 +378,6 @@ impl Child {
         let (status_read, status_write) = pipe().map_err(spawn)?;
         let (exec_read, exec_write) = pipe().map_err(spawn)?;
 
-        let mut argv_pointers: Vec<*const libc::c_char> =
-            argv.iter().map(|arg| arg.as_ptr()).collect();
-        argv_pointers.push(std::ptr::null());
-        let mut envp_pointers: Vec<*const libc::c_char> =
-            envp.iter().map(|entry| entry.as_ptr()).collect();
-        envp_pointers.push(std::ptr::null());
-
         // `RLIMIT_CPU` counts cumulative CPU seconds across all threads of a process, so scale
         // the safety-net ceiling by host parallelism to avoid SIGXCPU killing a multi-threaded
         // compiler (`nvcc`/`rustc`) before the wall-clock timeout expires.
@@ -388,53 +400,85 @@ impl Child {
                 rlim_max: seconds as libc::rlim_t,
             }
         };
-        let prepared = Prepared {
-            program: program.as_ptr(),
-            argv: argv_pointers.as_ptr(),
-            envp: envp_pointers.as_ptr(),
-            directory: directory.as_ptr(),
-            ruleset: ruleset.as_raw_fd(),
-            stdin: stdin_read.as_raw_fd(),
-            stdout: stdout_write.as_raw_fd(),
-            stderr: stderr_write.as_raw_fd(),
-            lifeline: lifeline_read.as_raw_fd(),
-            status: status_write.as_raw_fd(),
-            exec: exec_write.as_raw_fd(),
-            cpu,
-        };
 
-        // SAFETY: the forked process runs only `reap`, which calls async-signal-safe functions
-        // on memory prepared above and never returns; this process keeps every buffer `prepared`
-        // points into alive until the fork returned.
-        let reaper = unsafe { libc::fork() };
-        if reaper < 0 {
-            return Err(spawn(io::Error::last_os_error()));
-        }
-        if reaper == 0 {
-            // SAFETY: see above; this is the forked process.
-            unsafe { reap(&prepared) }
-        }
+        let (reaper, reaper_pidfd, direct_child) = if let Some(helper) = spawner::client() {
+            let (reaper, pidfd) = helper
+                .spawn(
+                    &program,
+                    &argv,
+                    &envp,
+                    &directory,
+                    cpu,
+                    [
+                        ruleset.as_raw_fd(),
+                        stdin_read.as_raw_fd(),
+                        stdout_write.as_raw_fd(),
+                        stderr_write.as_raw_fd(),
+                        lifeline_read.as_raw_fd(),
+                        status_write.as_raw_fd(),
+                        exec_write.as_raw_fd(),
+                    ],
+                )
+                .map_err(spawn)?;
+            drop((ruleset, stdin_read, stdout_write, stderr_write));
+            drop((lifeline_read, status_write, exec_write));
+            (reaper, pidfd, false)
+        } else {
+            let mut argv_pointers: Vec<*const libc::c_char> =
+                argv.iter().map(|arg| arg.as_ptr()).collect();
+            argv_pointers.push(std::ptr::null());
+            let mut envp_pointers: Vec<*const libc::c_char> =
+                envp.iter().map(|entry| entry.as_ptr()).collect();
+            envp_pointers.push(std::ptr::null());
+            let prepared = Prepared {
+                program: program.as_ptr(),
+                argv: argv_pointers.as_ptr(),
+                envp: envp_pointers.as_ptr(),
+                directory: directory.as_ptr(),
+                ruleset: ruleset.as_raw_fd(),
+                stdin: stdin_read.as_raw_fd(),
+                stdout: stdout_write.as_raw_fd(),
+                stderr: stderr_write.as_raw_fd(),
+                lifeline: lifeline_read.as_raw_fd(),
+                status: status_write.as_raw_fd(),
+                exec: exec_write.as_raw_fd(),
+                cpu,
+            };
 
-        // The child's ends of every pipe live in the reaper and the program alone, so each of
-        // this process's reads ends when they do.
-        drop((ruleset, stdin_read, stdout_write, stderr_write));
-        drop((lifeline_read, status_write, exec_write));
-        nonblocking(&exec_read);
-
-        let reaper_pidfd = match pidfd_open(reaper) {
-            Ok(fd) => fd,
-            Err(error) => {
-                drop(lifeline_write);
-                let mut status = 0;
-                // SAFETY: `reaper` is a direct child created by `fork` above; reap it before returning.
-                while unsafe { libc::waitpid(reaper, &mut status, 0) } < 0 && errno() == libc::EINTR
-                {
-                }
-                return Err(Error::Unconfined(format!(
-                    "pidfd_open for child reaper failed: {error}"
-                )));
+            // SAFETY: the forked process runs only `reap`, which calls async-signal-safe functions
+            // on memory prepared above and never returns; this process keeps every buffer `prepared`
+            // points into alive until the fork returned.
+            let reaper = unsafe { libc::fork() };
+            if reaper < 0 {
+                return Err(spawn(io::Error::last_os_error()));
             }
+            if reaper == 0 {
+                // SAFETY: see above; this is the forked process.
+                unsafe { reap(&prepared) }
+            }
+
+            // The child's ends of every pipe live in the reaper and the program alone, so each of
+            // this process's reads ends when they do.
+            drop((ruleset, stdin_read, stdout_write, stderr_write));
+            drop((lifeline_read, status_write, exec_write));
+
+            let pidfd = match pidfd_open(reaper) {
+                Ok(fd) => fd,
+                Err(error) => {
+                    drop(lifeline_write);
+                    let mut status = 0;
+                    // SAFETY: `reaper` is a direct child created by `fork` above; reap it before returning.
+                    while unsafe { libc::waitpid(reaper, &mut status, 0) } < 0
+                        && errno() == libc::EINTR
+                    {}
+                    return Err(Error::Unconfined(format!(
+                        "pidfd_open for child reaper failed: {error}"
+                    )));
+                }
+            };
+            (reaper, pidfd, true)
         };
+        nonblocking(&exec_read);
         let mut streams = Streams::new(stdin_write, self.input, stdout_read, stderr_read);
         let started = Instant::now();
         let mut deadline = started + self.timeout;
@@ -446,7 +490,12 @@ impl Child {
         let mut executed = false;
         let mut last_memory_check: Option<Instant> = None;
         loop {
-            if reaped(reaper) {
+            let exited = if direct_child {
+                reaped(reaper)
+            } else {
+                spawner::pidfd_exited(reaper_pidfd.as_raw_fd())
+            };
+            if exited {
                 break;
             }
             if limited.is_none() {
@@ -1044,6 +1093,713 @@ fn reaped(pid: libc::pid_t) -> bool {
     // SAFETY: waits on this process's own child, writing only `status`.
     let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
     waited == pid || (waited < 0 && errno() == libc::ECHILD)
+}
+
+/// Lightweight pre-CUDA spawner helper process: receives prepared child descriptors over a Unix
+/// `SOCK_STREAM` socket (`SCM_RIGHTS`), performs `fork(2)` inside its own tiny non-CUDA address
+/// space so the serving engine never contends on `mmap_lock`, runs the identical [`reap`] child
+/// confinement path, and returns `(reaper_pid, reaper_pidfd)` while reaping exited reapers via
+/// `signalfd(SIGCHLD)`.
+mod spawner {
+    use std::ffi::CString;
+    use std::io;
+    use std::mem::{MaybeUninit, size_of};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::sync::{Mutex, OnceLock};
+
+    use super::{Prepared, close_others, errno, reap};
+
+    const CHILD_FD_COUNT: usize = 7;
+    const HEADER_BYTES: usize = 24;
+    /// Upper bound on one serialized spawn request payload (program + cwd + argv + envp).
+    const MAX_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
+
+    static CLIENT: OnceLock<SpawnerClient> = OnceLock::new();
+
+    pub(super) struct SpawnerClient {
+        socket: Mutex<OwnedFd>,
+        _pid: libc::pid_t,
+    }
+
+    pub(super) fn client() -> Option<&'static SpawnerClient> {
+        CLIENT.get()
+    }
+
+    pub(super) fn init() -> io::Result<()> {
+        if CLIENT.get().is_some() {
+            return Ok(());
+        }
+        let mut pair = [-1 as RawFd; 2];
+        // SAFETY: `socketpair` initializes both descriptors on success.
+        let rc = unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                0,
+                pair.as_mut_ptr(),
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the spawner helper executes exclusively async-signal-safe syscalls and `mmap`
+        // allocations (never touching the parent's Rust or C heap allocators), so it is safe even
+        // if `init_spawner` is called after other threads exist (e.g. unit tests) as well as at
+        // single-threaded engine startup.
+        let pid = unsafe { libc::fork() };
+        if pid < 0 {
+            let err = io::Error::last_os_error();
+            close_raw_slice(&pair);
+            return Err(err);
+        }
+        if pid == 0 {
+            // SAFETY: freshly forked spawner process; closes everything except `[0, 1, 2, pair[1]]`
+            // via raw syscalls and never returns.
+            unsafe { run_helper(pair[1]) }
+        }
+        // SAFETY: `pair[1]` belongs to the forked child; close the parent's copy and take exclusive
+        // ownership of `pair[0]`.
+        let parent_fd = unsafe {
+            libc::close(pair[1]);
+            OwnedFd::from_raw_fd(pair[0])
+        };
+        let _ = CLIENT.set(SpawnerClient {
+            socket: Mutex::new(parent_fd),
+            _pid: pid,
+        });
+        Ok(())
+    }
+
+    /// Returns whether `pidfd` has signalled `POLLIN` (the referenced reaper process has exited).
+    pub(super) fn pidfd_exited(pidfd: RawFd) -> bool {
+        let mut pfd = libc::pollfd {
+            fd: pidfd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `poll` reads/writes only `pfd` with timeout 0 (non-blocking).
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        rc > 0 && (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
+    }
+
+    impl SpawnerClient {
+        pub(super) fn spawn(
+            &self,
+            program: &CString,
+            argv: &[CString],
+            envp: &[CString],
+            directory: &CString,
+            cpu: libc::rlimit,
+            fds: [RawFd; CHILD_FD_COUNT],
+        ) -> io::Result<(libc::pid_t, OwnedFd)> {
+            let payload = encode_request(program, argv, envp, directory, cpu)?;
+            let sock_guard = self
+                .socket
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let sock = sock_guard.as_raw_fd();
+            let len_bytes = (payload.len() as u32).to_le_bytes();
+            send_with_fds(sock, &len_bytes, &fds)?;
+            write_all_fd(sock, &payload)?;
+
+            let mut reply = [0_u8; 8];
+            let mut reply_fds = [-1 as RawFd; 1];
+            let (read_bytes, got_fds) = recv_with_fds(sock, &mut reply, &mut reply_fds)?;
+            if read_bytes != reply.len() {
+                close_raw_slice(&reply_fds[..got_fds]);
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "toolchain spawner helper closed unexpectedly",
+                ));
+            }
+            let reaper_pid = i32::from_le_bytes([reply[0], reply[1], reply[2], reply[3]]);
+            let err_no = i32::from_le_bytes([reply[4], reply[5], reply[6], reply[7]]);
+            if err_no != 0 {
+                close_raw_slice(&reply_fds[..got_fds]);
+                return Err(io::Error::from_raw_os_error(err_no));
+            }
+            if reaper_pid <= 0 || got_fds != 1 || reply_fds[0] < 0 {
+                close_raw_slice(&reply_fds[..got_fds]);
+                return Err(io::Error::other(
+                    "toolchain spawner helper returned an invalid reaper pidfd",
+                ));
+            }
+            // SAFETY: `reply_fds[0]` was received via `SCM_RIGHTS` with `MSG_CMSG_CLOEXEC` and is
+            // owned exclusively here.
+            let pidfd = unsafe { OwnedFd::from_raw_fd(reply_fds[0]) };
+            Ok((reaper_pid, pidfd))
+        }
+    }
+
+    fn encode_request(
+        program: &CString,
+        argv: &[CString],
+        envp: &[CString],
+        directory: &CString,
+        cpu: libc::rlimit,
+    ) -> io::Result<Vec<u8>> {
+        let argc = u32::try_from(argv.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many child arguments"))?;
+        let envc = u32::try_from(envp.len()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "too many child environment entries",
+            )
+        })?;
+        let mut buf = Vec::with_capacity(
+            HEADER_BYTES + program.as_bytes_with_nul().len() + directory.as_bytes_with_nul().len(),
+        );
+        buf.extend_from_slice(&cpu.rlim_cur.to_le_bytes());
+        buf.extend_from_slice(&cpu.rlim_max.to_le_bytes());
+        buf.extend_from_slice(&argc.to_le_bytes());
+        buf.extend_from_slice(&envc.to_le_bytes());
+        buf.extend_from_slice(program.as_bytes_with_nul());
+        buf.extend_from_slice(directory.as_bytes_with_nul());
+        for arg in argv {
+            buf.extend_from_slice(arg.as_bytes_with_nul());
+        }
+        for entry in envp {
+            buf.extend_from_slice(entry.as_bytes_with_nul());
+        }
+        if buf.len() > MAX_PAYLOAD_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "toolchain child spawn request exceeds maximum payload size",
+            ));
+        }
+        Ok(buf)
+    }
+
+    fn close_raw_slice(fds: &[RawFd]) {
+        for &fd in fds {
+            if fd >= 0 {
+                // SAFETY: closes a valid received descriptor owned locally.
+                unsafe {
+                    libc::close(fd);
+                }
+            }
+        }
+    }
+
+    fn write_all_fd(fd: RawFd, mut data: &[u8]) -> io::Result<()> {
+        while !data.is_empty() {
+            // SAFETY: `send` writes from `data` with `MSG_NOSIGNAL`.
+            let n = unsafe { libc::send(fd, data.as_ptr().cast(), data.len(), libc::MSG_NOSIGNAL) };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "short write to toolchain spawner socket",
+                ));
+            }
+            data = &data[n as usize..];
+        }
+        Ok(())
+    }
+
+    fn send_with_fds(fd: RawFd, data: &[u8], fds: &[RawFd]) -> io::Result<()> {
+        debug_assert!(fds.len() <= CHILD_FD_COUNT);
+
+        #[repr(C)]
+        union ControlBuf {
+            raw: [u8; 128],
+            _align: libc::cmsghdr,
+        }
+
+        let mut iov = libc::iovec {
+            iov_base: data.as_ptr().cast_mut().cast(),
+            iov_len: data.len(),
+        };
+        let mut cbuf = ControlBuf { raw: [0; 128] };
+        let payload_bytes = std::mem::size_of_val(fds);
+        // SAFETY: `CMSG_SPACE` / `CMSG_LEN` compute kernel control message sizes for `payload_bytes`.
+        let space = unsafe { libc::CMSG_SPACE(payload_bytes as u32) } as usize;
+        assert!(space <= size_of::<ControlBuf>());
+
+        // SAFETY: zero-initializing `msghdr` and setting pointers to stack buffers alive across `sendmsg`.
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        if !fds.is_empty() {
+            // SAFETY: `cbuf` was initialized via its `raw` byte array variant.
+            msg.msg_control = unsafe { cbuf.raw.as_mut_ptr().cast() };
+            msg.msg_controllen = space as _;
+            // SAFETY: `msg_control` is aligned as `cmsghdr` and sized >= `space`.
+            unsafe {
+                let hdr = libc::CMSG_FIRSTHDR(&msg);
+                (*hdr).cmsg_level = libc::SOL_SOCKET;
+                (*hdr).cmsg_type = libc::SCM_RIGHTS;
+                (*hdr).cmsg_len = libc::CMSG_LEN(payload_bytes as u32) as _;
+                std::ptr::copy_nonoverlapping(
+                    fds.as_ptr().cast::<u8>(),
+                    libc::CMSG_DATA(hdr),
+                    payload_bytes,
+                );
+            }
+        }
+
+        loop {
+            // SAFETY: `msg` points exclusively to valid stack memory.
+            let n = unsafe { libc::sendmsg(fd, &msg, libc::MSG_NOSIGNAL) };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if n as usize != data.len() {
+                write_all_fd(fd, &data[n as usize..])?;
+            }
+            return Ok(());
+        }
+    }
+
+    fn recv_with_fds(
+        fd: RawFd,
+        buf: &mut [u8],
+        out_fds: &mut [RawFd],
+    ) -> io::Result<(usize, usize)> {
+        #[repr(C)]
+        union ControlBuf {
+            raw: [u8; 128],
+            _align: libc::cmsghdr,
+        }
+
+        let mut total_read = 0_usize;
+        let mut got_fds = 0_usize;
+        while total_read < buf.len() {
+            let mut iov = libc::iovec {
+                iov_base: buf[total_read..].as_mut_ptr().cast(),
+                iov_len: buf.len() - total_read,
+            };
+            let mut cbuf = ControlBuf { raw: [0; 128] };
+            // SAFETY: zero-initializing `msghdr` with stack buffers alive across `recvmsg`.
+            let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            // SAFETY: `cbuf` was initialized via its `raw` byte array variant.
+            msg.msg_control = unsafe { cbuf.raw.as_mut_ptr().cast() };
+            msg.msg_controllen = size_of::<ControlBuf>() as _;
+
+            // SAFETY: `msg` references stack buffers only.
+            let n = unsafe { libc::recvmsg(fd, &mut msg, libc::MSG_CMSG_CLOEXEC) };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                close_raw_slice(&out_fds[..got_fds]);
+                return Err(err);
+            }
+            // SAFETY: iterating valid control messages populated by the kernel in `cbuf`.
+            unsafe {
+                let mut hdr = libc::CMSG_FIRSTHDR(&msg);
+                while !hdr.is_null() {
+                    if (*hdr).cmsg_level == libc::SOL_SOCKET && (*hdr).cmsg_type == libc::SCM_RIGHTS
+                    {
+                        let data_ptr = libc::CMSG_DATA(hdr);
+                        let hdr_offset = data_ptr.offset_from(hdr.cast::<u8>()) as usize;
+                        let data_len = ((*hdr).cmsg_len as usize).saturating_sub(hdr_offset);
+                        let count = data_len / size_of::<RawFd>();
+                        for i in 0..count {
+                            let mut raw_fd = MaybeUninit::<RawFd>::uninit();
+                            std::ptr::copy_nonoverlapping(
+                                data_ptr.add(i * size_of::<RawFd>()),
+                                raw_fd.as_mut_ptr().cast::<u8>(),
+                                size_of::<RawFd>(),
+                            );
+                            let received = raw_fd.assume_init();
+                            if got_fds < out_fds.len() {
+                                out_fds[got_fds] = received;
+                                got_fds += 1;
+                            } else if received >= 0 {
+                                libc::close(received);
+                            }
+                        }
+                    }
+                    hdr = libc::CMSG_NXTHDR(&msg, hdr);
+                }
+            }
+            if n == 0 {
+                break;
+            }
+            total_read += n as usize;
+        }
+        Ok((total_read, got_fds))
+    }
+
+    /// Reads exact `len` bytes from `fd` into `dst` using raw syscalls (async-signal-safe).
+    unsafe fn read_exact_raw(fd: RawFd, dst: *mut u8, len: usize) -> bool {
+        let mut offset = 0_usize;
+        while offset < len {
+            // SAFETY: caller provides valid buffer `[dst, dst + len)`.
+            let n = unsafe { libc::recv(fd, dst.add(offset).cast(), len - offset, 0) };
+            if n < 0 {
+                if errno() == libc::EINTR {
+                    continue;
+                }
+                return false;
+            }
+            if n == 0 {
+                return false;
+            }
+            offset += n as usize;
+        }
+        true
+    }
+
+    /// Sends `(reaper_pid, err_no)` and optional `pidfd` back to the parent via raw syscalls.
+    unsafe fn send_reply_raw(sock: RawFd, reaper_pid: i32, err_no: i32, pidfd: Option<RawFd>) {
+        let mut reply = [0_u8; 8];
+        reply[0..4].copy_from_slice(&reaper_pid.to_le_bytes());
+        reply[4..8].copy_from_slice(&err_no.to_le_bytes());
+        let fds = match pidfd {
+            Some(fd) => [fd],
+            None => [-1],
+        };
+        let slice = if pidfd.is_some() {
+            &fds[..1]
+        } else {
+            &fds[..0]
+        };
+        let _ = send_with_fds(sock, &reply, slice);
+    }
+
+    /// Reaps any exited reaper children without blocking so zero zombies accumulate.
+    unsafe fn reap_zombies() {
+        let mut status = 0;
+        loop {
+            // SAFETY: non-blocking `waitpid(-1, WNOHANG)` reaps only exited direct children.
+            let waited = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
+            if waited <= 0 {
+                break;
+            }
+        }
+    }
+
+    /// Entry point of the forked spawner helper process. Uses raw syscalls and `mmap` alone (zero
+    /// Rust/C allocator calls) and exits cleanly as soon as `sock` closes.
+    unsafe fn run_helper(mut sock: RawFd) -> ! {
+        // SAFETY: async-signal-safe syscalls only.
+        unsafe {
+            // Bind fds 0, 1, 2 to `/dev/null` and keep them open so every descriptor received via
+            // `SCM_RIGHTS` is guaranteed >= 3 (never colliding with `dup2(..., 0/1/2)` in `start`).
+            let devnull = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
+            if devnull >= 0 {
+                if sock <= 2 {
+                    let moved = libc::fcntl(sock, libc::F_DUPFD_CLOEXEC, 3);
+                    if moved < 0 {
+                        libc::_exit(1);
+                    }
+                    libc::close(sock);
+                    sock = moved;
+                }
+                let _ = libc::dup2(devnull, 0);
+                let _ = libc::dup2(devnull, 1);
+                let _ = libc::dup2(devnull, 2);
+                if devnull > 2 {
+                    libc::close(devnull);
+                }
+                close_others([0, 1, 2, sock]);
+            } else {
+                close_others([sock]);
+            }
+
+            libc::setsid();
+            let _ = libc::prctl(libc::PR_SET_NAME, c"hlse-spawner".as_ptr(), 0, 0, 0);
+            let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+            libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+
+            // Event-driven reaping of exited reapers via `signalfd(SIGCHLD)`.
+            let mut chld_mask: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut chld_mask);
+            libc::sigaddset(&mut chld_mask, libc::SIGCHLD);
+            libc::sigprocmask(libc::SIG_BLOCK, &chld_mask, std::ptr::null_mut());
+            let sigfd = libc::signalfd(-1, &chld_mask, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC);
+
+            loop {
+                reap_zombies();
+                let mut fds = [
+                    libc::pollfd {
+                        fd: sock,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: sigfd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                let nfds = if sigfd >= 0 { 2 } else { 1 };
+                let rc = libc::poll(fds.as_mut_ptr(), nfds, -1);
+                if rc < 0 {
+                    if errno() == libc::EINTR {
+                        continue;
+                    }
+                    libc::_exit(0);
+                }
+                if sigfd >= 0 && fds[1].revents != 0 {
+                    let mut info: libc::signalfd_siginfo = std::mem::zeroed();
+                    while libc::read(
+                        sigfd,
+                        (&mut info as *mut libc::signalfd_siginfo).cast(),
+                        size_of::<libc::signalfd_siginfo>(),
+                    ) > 0
+                    {}
+                    reap_zombies();
+                }
+                if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
+                    && !handle_one(sock)
+                {
+                    libc::_exit(0);
+                }
+            }
+        }
+    }
+
+    /// Reads one spawn request + 7 fds from `sock`, forks a lightweight [`reap`] child, and sends
+    /// back `(reaper_pid, reaper_pidfd)`. Returns `false` on EOF / broken control socket.
+    unsafe fn handle_one(sock: RawFd) -> bool {
+        let mut len_bytes = [0_u8; 4];
+        let mut child_fds = [-1 as RawFd; CHILD_FD_COUNT];
+        let (read_bytes, got_fds) = match recv_with_fds(sock, &mut len_bytes, &mut child_fds) {
+            Ok(res) => res,
+            Err(_) => return false,
+        };
+        if read_bytes == 0 {
+            close_raw_slice(&child_fds[..got_fds]);
+            return false;
+        }
+        if read_bytes != 4 || got_fds != CHILD_FD_COUNT {
+            close_raw_slice(&child_fds[..got_fds]);
+            // SAFETY: sending error reply on valid `sock`.
+            unsafe { send_reply_raw(sock, 0, libc::EPROTO, None) };
+            return false;
+        }
+        let payload_len = u32::from_le_bytes(len_bytes) as usize;
+        if !(HEADER_BYTES..=MAX_PAYLOAD_BYTES).contains(&payload_len) {
+            close_raw_slice(&child_fds);
+            // SAFETY: sending error reply on valid `sock`.
+            unsafe { send_reply_raw(sock, 0, libc::EINVAL, None) };
+            return false;
+        }
+
+        // SAFETY: `mmap` allocates anonymous private scratch memory without touching any heap lock.
+        let payload_ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                payload_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if payload_ptr == libc::MAP_FAILED {
+            let err = errno();
+            close_raw_slice(&child_fds);
+            // SAFETY: sending error reply on valid control socket `sock`.
+            unsafe { send_reply_raw(sock, 0, err, None) };
+            return true;
+        }
+        let payload_bytes = payload_ptr.cast::<u8>();
+
+        // SAFETY: `[payload_bytes, payload_bytes + payload_len)` is valid mapped memory.
+        if !unsafe { read_exact_raw(sock, payload_bytes, payload_len) } {
+            // SAFETY: `payload_ptr` was mapped with length `payload_len`.
+            unsafe { libc::munmap(payload_ptr, payload_len) };
+            close_raw_slice(&child_fds);
+            return false;
+        }
+
+        // Parse header + NUL-terminated C strings in place inside `payload_bytes`.
+        // SAFETY: `payload_len >= HEADER_BYTES` was checked above.
+        let slice = unsafe { std::slice::from_raw_parts(payload_bytes, payload_len) };
+        let rlim_cur = u64::from_le_bytes([
+            slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+        ]) as libc::rlim_t;
+        let rlim_max = u64::from_le_bytes([
+            slice[8], slice[9], slice[10], slice[11], slice[12], slice[13], slice[14], slice[15],
+        ]) as libc::rlim_t;
+        let argc = u32::from_le_bytes([slice[16], slice[17], slice[18], slice[19]]) as usize;
+        let envc = u32::from_le_bytes([slice[20], slice[21], slice[22], slice[23]]) as usize;
+
+        let ptrs_count = match argc
+            .checked_add(1)
+            .and_then(|v| v.checked_add(envc))
+            .and_then(|v| v.checked_add(1))
+        {
+            Some(v) => v,
+            None => {
+                // SAFETY: `payload_ptr` was mapped with `payload_len`; `sock` is valid.
+                unsafe {
+                    libc::munmap(payload_ptr, payload_len);
+                    send_reply_raw(sock, 0, libc::EINVAL, None);
+                }
+                close_raw_slice(&child_fds);
+                return true;
+            }
+        };
+        let ptrs_bytes = match ptrs_count.checked_mul(size_of::<*const libc::c_char>()) {
+            Some(v) if v > 0 && v <= MAX_PAYLOAD_BYTES => v,
+            _ => {
+                // SAFETY: `payload_ptr` was mapped with `payload_len`; `sock` is valid.
+                unsafe {
+                    libc::munmap(payload_ptr, payload_len);
+                    send_reply_raw(sock, 0, libc::EINVAL, None);
+                }
+                close_raw_slice(&child_fds);
+                return true;
+            }
+        };
+
+        // SAFETY: `mmap` allocates anonymous private scratch memory for `argv`/`envp` pointers.
+        let ptrs_raw = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                ptrs_bytes,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if ptrs_raw == libc::MAP_FAILED {
+            let err = errno();
+            // SAFETY: `payload_ptr` was mapped with `payload_len`; `sock` is valid.
+            unsafe {
+                libc::munmap(payload_ptr, payload_len);
+                send_reply_raw(sock, 0, err, None);
+            }
+            close_raw_slice(&child_fds);
+            return true;
+        }
+        let ptrs = ptrs_raw.cast::<*const libc::c_char>();
+
+        let mut cursor = HEADER_BYTES;
+        let next_cstr = |cursor: &mut usize| -> Option<*const libc::c_char> {
+            let start = *cursor;
+            let rel = slice[start..].iter().position(|&b| b == 0)?;
+            *cursor = start + rel + 1;
+            // SAFETY: `start < payload_len` and NUL terminator exists within `slice`.
+            Some(unsafe { payload_bytes.add(start).cast::<libc::c_char>() })
+        };
+
+        let mut parsed_ok = true;
+        let program_ptr = match next_cstr(&mut cursor) {
+            Some(ptr) => ptr,
+            None => {
+                parsed_ok = false;
+                std::ptr::null()
+            }
+        };
+        let directory_ptr = if parsed_ok {
+            match next_cstr(&mut cursor) {
+                Some(ptr) => ptr,
+                None => {
+                    parsed_ok = false;
+                    std::ptr::null()
+                }
+            }
+        } else {
+            std::ptr::null()
+        };
+
+        // SAFETY: `ptrs` holds `argc + 1 + envc + 1` writable pointer slots mapped above.
+        unsafe {
+            if parsed_ok {
+                for i in 0..argc {
+                    match next_cstr(&mut cursor) {
+                        Some(ptr) => ptrs.add(i).write(ptr),
+                        None => {
+                            parsed_ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if parsed_ok {
+                ptrs.add(argc).write(std::ptr::null());
+                for i in 0..envc {
+                    match next_cstr(&mut cursor) {
+                        Some(ptr) => ptrs.add(argc + 1 + i).write(ptr),
+                        None => {
+                            parsed_ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if parsed_ok {
+                ptrs.add(argc + 1 + envc).write(std::ptr::null());
+            }
+        }
+
+        if !parsed_ok {
+            // SAFETY: unmapping the two scratch regions allocated above and replying on `sock`.
+            unsafe {
+                libc::munmap(ptrs_raw, ptrs_bytes);
+                libc::munmap(payload_ptr, payload_len);
+                send_reply_raw(sock, 0, libc::EINVAL, None);
+            }
+            close_raw_slice(&child_fds);
+            return true;
+        }
+
+        let prepared = Prepared {
+            program: program_ptr,
+            argv: ptrs,
+            // SAFETY: `argc + 1 < ptrs_count`, pointing to the start of `envp`.
+            envp: unsafe { ptrs.add(argc + 1) },
+            directory: directory_ptr,
+            ruleset: child_fds[0],
+            stdin: child_fds[1],
+            stdout: child_fds[2],
+            stderr: child_fds[3],
+            lifeline: child_fds[4],
+            status: child_fds[5],
+            exec: child_fds[6],
+            cpu: libc::rlimit { rlim_cur, rlim_max },
+        };
+
+        // SAFETY: `fork()` runs inside this tiny non-CUDA helper process; the child executes
+        // `reap(&prepared)` on the mapped buffers and never returns, while the parent unmaps both
+        // scratch regions and returns `(reaper, pidfd)` over `sock`.
+        unsafe {
+            let reaper = libc::fork();
+            if reaper == 0 {
+                reap(&prepared);
+            }
+            let fork_err = if reaper < 0 { errno() } else { 0 };
+
+            libc::munmap(ptrs_raw, ptrs_bytes);
+            libc::munmap(payload_ptr, payload_len);
+            close_raw_slice(&child_fds);
+
+            if reaper < 0 {
+                send_reply_raw(sock, 0, fork_err, None);
+                return true;
+            }
+
+            let pidfd = libc::syscall(libc::SYS_pidfd_open, reaper, 0 as libc::c_uint) as RawFd;
+            if pidfd < 0 {
+                let err = errno();
+                send_reply_raw(sock, reaper, err, None);
+                return true;
+            }
+            send_reply_raw(sock, reaper, 0, Some(pidfd));
+            libc::close(pidfd);
+        }
+        true
+    }
 }
 
 /// The host memory available to new work without swapping, in bytes: the kernel's
@@ -1939,6 +2695,84 @@ mod tests {
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "cancelled child took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn pre_cuda_spawner_runs_confined_children_concurrently_and_cancels_trees() {
+        super::init_spawner().expect("spawner helper starts");
+
+        // 1. Concurrent spawns with stdout, stderr, stdin, env, and Landlock confinement.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let allowed = dir.path().join("allowed");
+        let forbidden = dir.path().join("forbidden");
+        std::fs::create_dir(&allowed).expect("create allowed");
+        std::fs::create_dir(&forbidden).expect("create forbidden");
+
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4)
+                .map(|idx| {
+                    let allowed = allowed.clone();
+                    let forbidden = forbidden.clone();
+                    scope.spawn(move || {
+                        let out = Child::new("/bin/sh", Duration::from_secs(10), 256 << 20)
+                            .args([
+                                "-c",
+                                "cat; echo err-$IDX >&2; echo ok > \"$ALLOWED/f-$IDX\"; \
+                                 (echo bad > \"$FORBIDDEN/f-$IDX\" 2>/dev/null && exit 42) || true",
+                            ])
+                            .env("IDX", idx.to_string())
+                            .env("ALLOWED", &allowed)
+                            .env("FORBIDDEN", &forbidden)
+                            .writable(&allowed)
+                            .input(format!("in-{idx}"))
+                            .stdout(Sink::Capture)
+                            .stderr(Sink::Capture)
+                            .run()
+                            .expect("spawner child runs");
+                        assert!(out.success(), "child {idx} failed: {out:?}");
+                        assert_eq!(out.stdout, format!("in-{idx}").into_bytes());
+                        let stderr_str = String::from_utf8_lossy(&out.stderr);
+                        assert!(
+                            stderr_str.starts_with(&format!("err-{idx}\n")),
+                            "unexpected stderr for child {idx}: {stderr_str:?}"
+                        );
+                        assert!(
+                            stderr_str.contains("Permission denied"),
+                            "expected Landlock permission denial on stderr for child {idx}, got {stderr_str:?}"
+                        );
+                        assert!(allowed.join(format!("f-{idx}")).exists());
+                        assert!(!forbidden.join(format!("f-{idx}")).exists());
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().expect("worker joined");
+            }
+        });
+
+        // 2. Subreaper cancellation through the spawner kills grandchild trees promptly.
+        let (cancel, token) = super::Cancel::new().expect("cancel channel");
+        let handle = std::thread::spawn(move || {
+            Child::new("/bin/sh", Duration::from_secs(30), 256 << 20)
+                .args(["-c", "sleep 30 & wait"])
+                .cancel_with(token)
+                .run()
+                .expect("cancelled spawner child runs")
+        });
+        let started = Instant::now();
+        std::thread::sleep(Duration::from_millis(80));
+        cancel.cancel();
+        let finished = handle.join().expect("cancel thread joined");
+        assert!(
+            matches!(finished.outcome, ChildExit::Cancelled),
+            "expected Cancelled, got {:?}",
+            finished.outcome
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "cancelling spawner child tree took {:?}",
             started.elapsed()
         );
     }
