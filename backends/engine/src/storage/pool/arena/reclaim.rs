@@ -174,6 +174,8 @@ impl Arena {
         Ok(Some(SplitRelease {
             planned,
             pending_work: Mutex::new(Vec::new()),
+            in_flight_work: super::InFlightWork::default(),
+            cancel: self.extent.cancel_arc(),
             rollback_cache: None,
             settled: AtomicBool::new(false),
         }))

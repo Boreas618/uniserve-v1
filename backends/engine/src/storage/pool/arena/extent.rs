@@ -278,6 +278,16 @@ impl Extent {
         self.0.ledger.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Explicit epoch [`CancelSignal`] bound to this extent, if any.
+    pub(crate) fn cancel(&self) -> Option<&CancelSignal> {
+        self.0.cancel.as_deref()
+    }
+
+    /// Cloned [`CancelSignal`] bound to this extent, if any.
+    pub(crate) fn cancel_arc(&self) -> Option<Arc<CancelSignal>> {
+        self.0.cancel.as_ref().map(Arc::clone)
+    }
+
     /// The bytes the arena holds now.
     pub(crate) fn bytes(&self) -> u64 {
         self.ledger().bytes
@@ -515,6 +525,87 @@ impl Extent {
                 Error::Invalid(format!(
                     "epoch cancelled while {reaching} launches in flight still lease \
                      ImmutableArena past byte {from}"
+                ))
+            },
+        )
+    }
+}
+
+#[derive(Debug, Default)]
+struct InFlightWorkState {
+    active: usize,
+    waiters: EventWaiters,
+}
+
+#[derive(Debug, Default)]
+struct InFlightWorkInner {
+    state: Mutex<InFlightWorkState>,
+    done: Condvar,
+}
+
+/// RAII token held inside an asynchronous [`platform::Event`] (parked on `cuda-reclaim-pa` via
+/// [`platform::reclaim::park`]) until the GPU finishes the fill or state-restore work and drops
+/// its leases.
+#[derive(Debug)]
+pub(crate) struct InFlightWorkGuard(Arc<InFlightWorkInner>);
+
+impl Drop for InFlightWorkGuard {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.active = state.active.saturating_sub(1);
+        if state.active == 0 {
+            state.waiters.wake_all();
+            drop(state);
+            self.0.done.notify_all();
+        }
+    }
+}
+
+/// Tracks asynchronous GPU fills and state restores (`sync.rs`, `transfer.rs`) whose hardware
+/// completion is actively awaited on the per-device `cuda-reclaim-pa` thread via
+/// [`platform::reclaim::park`] (when `Event<Pending>` drops).
+///
+/// Because every retained event is handed straight to `platform::reclaim::park` instead of
+/// waiting in a passive `VecDeque<Event<Pending>>` that only worker batches poll, both its
+/// [`Extent`] launch leases and its [`InFlightWorkGuard`] drop automatically upon GPU completion
+/// even when all worker threads are idle (for example after `Drain`). Consequently, neither
+/// `StepGrowHandle::release` (`Extent::wait_launched_before`) nor `SplitRelease` / `DualPool`
+/// retire can deadlock waiting on an unpolled event queue.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct InFlightWork(Arc<InFlightWorkInner>);
+
+impl InFlightWork {
+    /// Registers one in-flight asynchronous GPU work item and returns its RAII completion guard.
+    pub(crate) fn enter(&self) -> InFlightWorkGuard {
+        let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.active += 1;
+        InFlightWorkGuard(Arc::clone(&self.0))
+    }
+
+    /// Whether every registered asynchronous GPU fill/restore has completed on hardware and
+    /// dropped its leases.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .active
+            == 0
+    }
+
+    /// Blocks until every currently registered asynchronous GPU fill/restore completes (or
+    /// `cancel` fires), using the same zero-polling `eventfd`/`Condvar` wait as [`Extent`].
+    pub(crate) fn wait_empty(&self, cancel: Option<&CancelSignal>) -> Result<()> {
+        wait_state_or_cancel(
+            &self.0.state,
+            &self.0.done,
+            cancel,
+            |state| &mut state.waiters,
+            |state| state.active == 0,
+            |state| {
+                Error::Invalid(format!(
+                    "epoch cancelled while {} async KV fills/restores remain in flight",
+                    state.active
                 ))
             },
         )

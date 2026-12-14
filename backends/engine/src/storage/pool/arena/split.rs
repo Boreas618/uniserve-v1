@@ -117,6 +117,8 @@ pub(in crate::storage::pool) struct CommittedSubregionRelease {
 pub(crate) struct SplitRelease {
     pub(super) planned: Vec<PlannedSubregionRelease>,
     pub(super) pending_work: Mutex<Vec<platform::Event<platform::Pending>>>,
+    pub(super) in_flight_work: super::InFlightWork,
+    pub(super) cancel: Option<Arc<crate::process::control::host::CancelSignal>>,
     pub(super) rollback_cache: Option<Weak<Mutex<super::super::KvStorage>>>,
     pub(super) settled: AtomicBool,
 }
@@ -134,13 +136,24 @@ impl Drop for SplitRelease {
 }
 
 impl SplitRelease {
-    /// Attaches in-flight GPU work whose `Extent` and storage leases must be awaited and dropped
-    /// before observing `lease_drained` and `publish_drained`.
+    /// Attaches caller-recorded GPU fences (such as the worker's stream fence) whose completion
+    /// must be awaited before observing `lease_drained` and `publish_drained`.
     pub(crate) fn with_pending_work(&mut self, work: Vec<platform::Event<platform::Pending>>) {
         self.pending_work
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner)
             .extend(work);
+    }
+
+    /// Attaches the owning [`KvStorage`]'s active async-work tracker so Phase 2 waits outside
+    /// `Mutex<KvStorage>` until all fills/restores parked on `cuda-reclaim-pa` have finished.
+    pub(crate) fn with_in_flight_work(
+        &mut self,
+        in_flight_work: super::InFlightWork,
+        cancel: Option<Arc<crate::process::control::host::CancelSignal>>,
+    ) {
+        self.in_flight_work = in_flight_work;
+        self.cancel = cancel;
     }
 
     /// Attaches the owning [`KvStorage`] mutex for automatic RAII rollback on unexecuted drop.
@@ -185,9 +198,10 @@ impl SplitRelease {
             }
             let mut guard = lock(cache);
             if !guard.in_flight_work_empty() {
-                let extra = guard.take_in_flight_work();
                 drop(guard);
-                lock(&self.pending_work).extend(extra);
+                // New async GPU work arrived after `pending_work` fences were awaited; clear
+                // `last_completed` so a fresh device stream fence covers it before unmap.
+                last_completed = None;
                 continue;
             }
             match guard.preview_prepared_release(&self.planned) {
@@ -311,6 +325,7 @@ impl SplitRelease {
         for work in pending {
             last_completed = Some(work.wait()?);
         }
+        self.in_flight_work.wait_empty(self.cancel.as_deref())?;
         for entry in &self.planned {
             if entry.wait.wait_ro {
                 entry.wait.extent.wait_ro_returned(entry.wait.held)?;
