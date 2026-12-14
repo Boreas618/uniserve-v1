@@ -320,13 +320,9 @@ impl StepSync {
 
     /// Records completion of one sanitizer GPU step on `device` into the duty-cycle ledger so the
     /// next overlapping `Job::SanitizerSlot` respects `gpu_budget_fraction`.
-    pub(super) fn record_step_completed(
-        &self,
-        device: DeviceId,
-        fallback_elapsed: std::time::Duration,
-    ) {
+    pub(super) fn record_step_completed(&self, device: DeviceId) {
         if let Some(slots) = self.duty_slots.as_ref() {
-            slots.record_completed_step_duty(device, self.gpu_budget_fraction, fallback_elapsed);
+            slots.record_completed_step_duty(device, self.gpu_budget_fraction);
         }
     }
 
@@ -2263,7 +2259,7 @@ impl ReplaySide for RankSide<'_> {
             )?
         };
         let gpu_elapsed = launched.elapsed();
-        sync.record_step_completed(device, gpu_elapsed);
+        sync.record_step_completed(device);
         let Some(staged) = staged else {
             return Ok(None);
         };

@@ -245,13 +245,14 @@ enum TokenHoldState {
 /// Per-device measured-GPU-time duty-cycle ledger bounding the fraction of live serving GPU time
 /// consumed by colocated sanitizer steps (`sanitizer_config.gpu_budget_fraction`).
 ///
-/// When live serving is active (`platform::step_slack::any_in_flight()` or a serving step completed
-/// since the previous sanitizer step), a completed sanitizer step of GPU duration `T_san` accrues
-/// `T_san * (1 - f) / f` of serving-time debt on that device. Live serving steps pay down the debt
-/// on completion (`record_serving_step`), while the wall-clock `deadline = now + debt` bounds any
-/// single wait so the sanitizer never stalls if serving goes idle mid-wait. When serving is already
-/// idle (zero serving steps in flight or observed), no debt is accrued and the sanitizer runs at
-/// full speed.
+/// When live serving is active on `device` (a serving step completed on that specific device since
+/// the previous sanitizer step) and the sanitizer step actually launched through an overlapping
+/// serving worker (`run_launch_and_record_post` recorded hardware `CudaEvent` timestamps), its
+/// measured GPU duration `T_san` accrues `T_san * (1 - f) / f` of serving-time debt on that device.
+/// Live serving steps on `device` pay down the debt on completion (`record_serving_step`), while
+/// the wall-clock `deadline = now + debt` bounds any single wait so the sanitizer never stalls if
+/// serving goes idle mid-wait. Non-overlapping GPUs (for example GPUs 2..3 during a `TP2 -> TP4`
+/// partial-overlap upgrade) and idle GPUs never accrue debt.
 struct DeviceDuty {
     debt: Duration,
     deadline: Instant,
@@ -1215,33 +1216,37 @@ impl SanitizerSlotRegistry {
         }
     }
 
-    /// Settles the GPU execution time of the sanitizer step just completed on `device` (preferring
-    /// exact `CudaEvent::elapsed_ms` recorded on `l_stream` around the launch, falling back to
-    /// `fallback_elapsed` when event timing is unavailable) and accrues duty-cycle debt under
-    /// `budget_fraction` when live serving is active on `device`.
-    pub(crate) fn record_completed_step_duty(
-        &self,
-        device: DeviceId,
-        budget_fraction: f64,
-        fallback_elapsed: Duration,
-    ) {
-        let timing = {
+    /// Settles the hardware GPU execution time of the sanitizer step just completed on `device`
+    /// from the `CudaEvent` pair recorded around its launch in [`run_launch_and_record_post`] and
+    /// accrues duty-cycle debt under `budget_fraction` when live serving is active on `device`.
+    ///
+    /// Non-overlapping GPUs that ran directly (`SlotWaitOutcome::RunDirect`) have no recorded slot
+    /// events and therefore accrue zero debt; host wall time (which may include prior duty-budget
+    /// waits) is never fed back into the ledger.
+    pub(crate) fn record_completed_step_duty(&self, device: DeviceId, budget_fraction: f64) {
+        let Some((start, end)) = ({
             let mut state = lock(&self.state);
             state.last_step_events.remove(&device)
+        }) else {
+            return;
         };
-        let gpu_elapsed = timing
-            .and_then(|(start, end)| start.elapsed_ms(&end).ok())
-            .filter(|ms| ms.is_finite() && *ms >= 0.0)
-            .map_or(fallback_elapsed, |ms| {
-                Duration::from_secs_f64(f64::from(ms) / 1000.0)
-            });
-        self.record_sanitizer_step(device, gpu_elapsed, budget_fraction);
+        let Ok(ms) = start.elapsed_ms(&end) else {
+            return;
+        };
+        if !ms.is_finite() || ms <= 0.0 {
+            return;
+        }
+        self.record_sanitizer_step(
+            device,
+            Duration::from_secs_f64(f64::from(ms) / 1000.0),
+            budget_fraction,
+        );
     }
 
     /// Accrues `gpu_elapsed * (1 - budget_fraction) / budget_fraction` of serving-time debt on
-    /// `device` when live serving is actively running on it. When live serving is idle (no online
-    /// step in flight and no serving step observed since the previous sanitizer step), accrues
-    /// zero debt so offline/idle sanitization runs at full speed.
+    /// `device` when live serving has been observed on that specific `device` since the previous
+    /// sanitizer step. Non-overlapping or idle devices accrue zero debt so offline/idle
+    /// sanitization and partial-overlap topologies never stall.
     pub(crate) fn record_sanitizer_step(
         &self,
         device: DeviceId,
@@ -1253,7 +1258,7 @@ impl SanitizerSlotRegistry {
         }
         let mut state = lock(&self.state);
         let duty = state.duty.entry(device).or_default();
-        let serving_active = platform::step_slack::any_in_flight() || duty.serving_observed;
+        let serving_active = duty.serving_observed;
         duty.serving_observed = false;
         if !serving_active {
             duty.debt = Duration::ZERO;
@@ -1376,6 +1381,43 @@ mod tests {
         assert!(
             cancel_began.elapsed() < Duration::from_millis(150),
             "cancel must wake duty wait promptly instead of waiting 450ms"
+        );
+
+        registry.leave_duty_tracking();
+    }
+
+    #[test]
+    fn partial_overlap_non_serving_gpus_never_accrue_duty_debt_or_feedback_stall() {
+        let registry = Arc::new(SanitizerSlotRegistry::default());
+        let cancel = Arc::new(CancelSignal::default());
+        let all_devices = [DeviceId(0), DeviceId(1), DeviceId(2), DeviceId(3)];
+        registry.enter_duty_tracking();
+
+        // Simulate a partial-overlap `TP2 -> TP4` upgrade: serving runs on GPUs 0..1 with an
+        // online `step_slack::Launcher` step actively in flight process-wide, while GPUs 2..3 have
+        // no serving worker (direct handoff, no slot events, no `record_serving_step`).
+        let launcher = platform::step_slack::Launcher::new();
+        let _in_flight = launcher.issue(Some(Instant::now() + Duration::from_secs(5)));
+
+        let began = Instant::now();
+        for _step in 0..12 {
+            // Overlapping GPUs 0..1 receive serving credit; non-overlapping GPUs 2..3 never do.
+            registry.record_serving_step(DeviceId(0), Duration::from_millis(6));
+            registry.record_serving_step(DeviceId(1), Duration::from_millis(6));
+            // Neither missing hardware events nor direct `record_sanitizer_step` on non-serving
+            // GPUs 2..3 may accrue debt from process-wide `any_in_flight()`.
+            registry.record_completed_step_duty(DeviceId(2), 0.10);
+            registry.record_completed_step_duty(DeviceId(3), 0.10);
+            registry.record_sanitizer_step(DeviceId(2), Duration::from_millis(30), 0.10);
+            registry.record_sanitizer_step(DeviceId(3), Duration::from_millis(30), 0.10);
+            registry
+                .wait_duty_budget(&all_devices, &cancel)
+                .expect("non-overlapping GPUs must never stall wait_duty_budget");
+        }
+        assert!(
+            began.elapsed() < Duration::from_millis(50),
+            "12 partial-overlap steps with zero debt on GPUs 2..3 must complete immediately, took {:?}",
+            began.elapsed()
         );
 
         registry.leave_duty_tracking();
