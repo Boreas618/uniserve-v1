@@ -2416,6 +2416,52 @@ fn hot_lane_list_and_evict_execute_synchronously_ahead_of_cold_maintenance() {
     );
 }
 
+/// Cold-lane batch `Request::EvictHost` (e.g. detaching a 94K-block temporary switch-time host
+/// region) must enqueue with zero inline budget and advance in bounded `StepMaintenance` slices so
+/// concurrent online `Lane::Hot` requests never freeze behind a monolithic `EvictHost` sweep.
+#[test]
+fn cold_lane_evict_host_progresses_in_bounded_maintenance_slices() {
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::ZERO, None);
+    let mut engine = open(&mut hosted);
+
+    let cold_keys: Vec<Key> = (1u8..=8).map(|b| Key([b; 32])).collect();
+    engine.submit_on(Lane::Cold, 1, Request::EvictHost { keys: cold_keys });
+
+    // Turn 1 admits id 1 with `budget = 0` and steps only 1 key under `maintenance_slice = ZERO`.
+    let (busy, _) = hosted.turn(DEPLOYMENT, 10);
+    assert!(busy);
+    assert!(
+        drain_completions(&mut engine).is_empty(),
+        "multi-key cold EvictHost must not sweep synchronously in one turn"
+    );
+
+    // An online `Lane::Hot` request overtakes the still-pending cold `EvictHost` immediately.
+    engine.submit_on(
+        Lane::Hot,
+        2,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    let (busy, _) = hosted.turn(DEPLOYMENT, 20);
+    assert!(busy);
+    assert!(matches!(
+        engine.completion_with_lane(),
+        (Lane::Hot, (RequestId(2), Completion::Attached { .. }))
+    ));
+
+    // Remaining slices complete `EvictHost` cleanly on `Lane::Cold`.
+    settle(&mut hosted, 30);
+    assert_eq!(
+        engine.completion_with_lane(),
+        (
+            Lane::Cold,
+            (RequestId(1), Completion::Evicted { keys: Vec::new() })
+        )
+    );
+}
+
 /// One group's session over a KV arena of `units` 64-byte units and a slot-row region of two,
 /// parameterized by `units` so bounded shrink tests populate multiple unheld tail blocks.
 fn arena_layout(units: u32) -> Open {

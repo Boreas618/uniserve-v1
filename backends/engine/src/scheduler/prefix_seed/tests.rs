@@ -1610,10 +1610,9 @@ fn prefix_seed_ignores_unrelated_catalogue_list_while_awaiting_seed_list() {
         .find_map(|(id, req)| matches!(req, PoolRequest::Commit { .. }).then_some(id))
         .expect("seed Commit posted");
 
-    // Queue an unrelated non-seed `list_catalogue(false)` (on `Lane::Cold`) BEFORE the commit
-    // finishes so `target.tier.listing` holds `[Catalogue { seed: None }, Catalogue { seed: Some(_) }]`
-    // once the commit triggers `list_catalogue_for_seed()` (on `Lane::Hot`). Match each posted
-    // `Request::List` by its submission lane (`Lane::Cold` vs `Lane::Hot`).
+    // Queue an unrelated non-seed `list_catalogue(false)` BEFORE the commit finishes so
+    // `target.tier.listing` holds `[Catalogue { seed: None }, Catalogue { seed: Some(_) }]`
+    // in FIFO order on `Lane::Cold` once the commit triggers `list_catalogue_for_seed()`.
     target.list_catalogue(false);
     push_completion(&mut target_pool, commit_id, Completion::Committed);
     target.step();
@@ -1628,11 +1627,17 @@ fn prefix_seed_ignores_unrelated_catalogue_list_while_awaiting_seed_list() {
     while let Some(lane) = target_pool.next_request_prioritized(&mut record).unwrap() {
         let (id, req) = PoolRequest::decode(&record).unwrap();
         match req {
-            PoolRequest::List if lane == storage::queue::Lane::Cold => {
-                unrelated_list_id = Some(id);
-            }
             PoolRequest::List => {
-                seed_list_id = Some(id);
+                assert_eq!(
+                    lane,
+                    storage::queue::Lane::Cold,
+                    "both catalogue lists must submit on Lane::Cold"
+                );
+                if unrelated_list_id.is_none() {
+                    unrelated_list_id = Some(id);
+                } else {
+                    seed_list_id = Some(id);
+                }
             }
             PoolRequest::Detach { .. } => {
                 push_completion(&mut target_pool, id, Completion::Done);

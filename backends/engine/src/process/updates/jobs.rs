@@ -472,10 +472,9 @@ pub(super) fn dispatch_grow_round(proc: &mut EpochLoop, mut state: GrowState) {
     proc.dispatch(FnJob::new(
         Lane::Serial,
         move |background| -> Result<GrowStep> {
-            // A round creates segments and grows the dual arenas from the layouts it reads, with
-            // no wait on running requests: it holds the structural lock throughout.
-            let binding = Arc::clone(&state.binding);
-            let _held = binding.restructuring();
+            // `epoch::grow_round` acquires per-group `binding.restructuring_groups(&groups)` locks
+            // around each independent worker-group bucket (splitting `kv_rw` and `kv_ro`), so we
+            // never hold a whole-epoch `binding.restructuring()` lock across all DP groups.
             let mut predecessor_retired = false;
             if state.first_round {
                 if let Some(predecessor) = state.relist
@@ -531,7 +530,7 @@ pub(super) fn dispatch_grow_round(proc: &mut EpochLoop, mut state: GrowState) {
                         predecessor_retired = true;
                     }
                     if consumed_retrigger_gen != 0 || retired_now {
-                        state.round = 1;
+                        state.round = state.round.clamp(1, epoch::MAX_GROW_ROUND);
                         state.first_round = true;
                         return Ok(GrowStep {
                             predecessor_retired,

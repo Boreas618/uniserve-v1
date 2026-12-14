@@ -8,7 +8,8 @@ use storage::Segment;
 use storage::runtime::GroupId;
 
 use super::dual_arena::{
-    dual_mutable_regions, dual_pairs, map_parked_owned_after_grow, sync_dual_rw_demand,
+    apply_dual_rw_demand, dual_mutable_regions, dual_pairs, map_parked_owned_after_grow_for_groups,
+    query_dual_rw_demand,
 };
 use super::rpc::{
     ask_resizes, device_regions, groups_of, index_of, kv_regions, mapped_units, reached,
@@ -26,11 +27,12 @@ use platform::Background;
 /// while regrowing tens of GiB cleanly at <= 20% GPU/RM duty cycle.
 pub(crate) const MAX_GROW_ROUND: u32 = 16;
 
-/// Executes one incremental grow round of at most `round` segments per region: pre-maps the
-/// request slots' step pages that fit, updates exact live `kv_rw` demand, creates fitting
-/// segments (`kv_rw` prioritized before `kv_ro`), maps any newly parked `free_slots` handles back
-/// into their owning subregion (so `Grow` never hoards thousands of unmapped zombie segments in
-/// `free_slots`), grants segmented regions, and resizes schedulers. Returns `(created, reached)`.
+/// Executes one incremental grow round of at most `round` segments per secondary (`kv_ro`) region
+/// and up to [`MAX_GROW_ROUND`] segments per primary (`kv_rw`) region (bounded by live demand):
+/// pre-maps fitting step pages, then iterates each independent worker-group bucket under ONLY
+/// its per-group [`WeightBinding::restructuring_groups`] lock — growing and resizing `kv_rw`
+/// first and releasing the group lock before growing `kv_ro` so concurrent `ExpandArena` flights
+/// on any group never stall behind whole-epoch `kv_ro` creation. Returns `(created, reached)`.
 ///
 /// All region growth triggers (`Command::Grow`, `Promote { grow }`, `Event::LiftReclaim`, and
 /// `ResizeCache { Grow }`) are driven round-by-round through the single control-thread `Growth`
@@ -53,14 +55,137 @@ pub(crate) fn grow_round(
     // leaving epoch's step-chunk releases freed backs the request slots of the epoch that takes
     // its requests over, so every request that moved has a slot before the cache grows.
     let step_mapped = binding.grow_step_pages(background)? as usize;
-    sync_dual_rw_demand(schedulers, head, binding)?;
-    let created =
-        create_fitting_with_blocked(background, head, binding, None, Some(round), blocked_grants)?;
-    if created > 0 {
-        map_parked_owned_after_grow(background, head, binding, blocked_grants)?;
+
+    let mut group_buckets: Vec<Vec<GroupId>> = device_regions(head)?
+        .into_iter()
+        .map(|(_, _, _, groups)| groups)
+        .collect();
+    group_buckets.sort();
+    group_buckets.dedup();
+
+    if group_buckets.is_empty() {
+        let _held = binding.restructuring();
+        let reached = grow_regions(background, schedulers, head, binding)?;
+        return Ok((step_mapped, reached));
     }
-    let reached = grow_regions(background, schedulers, head, binding)?;
-    Ok((created + step_mapped, reached))
+
+    let mut total_created = 0usize;
+    let mut all_reached = Vec::new();
+    for groups in group_buckets {
+        // Query scheduler `InspectTail` strictly outside the per-group structural lock.
+        let demands = query_dual_rw_demand(schedulers, head, binding, Some(&groups))?;
+
+        // Phase A: grow primary (`kv_rw`) regions first up to `MAX_GROW_ROUND` (capped by live
+        // `rw_demand_segments`), map newly parked handles, and immediately resize this group's
+        // schedulers before releasing the group lock.
+        let rw_created = {
+            let _held = binding.restructuring_groups(&groups);
+            apply_dual_rw_demand(binding, &demands)?;
+            let created = create_fitting_scoped(
+                background,
+                head,
+                binding,
+                None,
+                Some(MAX_GROW_ROUND),
+                blocked_grants,
+                Some(&groups),
+                Some(true),
+            )?;
+            if created > 0 {
+                map_parked_owned_after_grow_for_groups(
+                    background,
+                    head,
+                    binding,
+                    Some(&groups),
+                    blocked_grants,
+                )?;
+                all_reached.extend(grow_regions_for_groups(
+                    background, schedulers, head, binding, &groups,
+                )?);
+            }
+            created
+        };
+
+        // Phase B: re-acquire ONLY this group's structural lock (allowing any waiting
+        // `ExpandArena` for `groups` to preempt `kv_ro` growth) and grow secondary (`kv_ro`)
+        // regions up to `round` segments unless `kv_rw` still lags its live demand.
+        let ro_created = {
+            let _held = binding.restructuring_groups(&groups);
+            let skip_ro = rw_created > 0 && primary_lags_demand(head, binding, &groups)?;
+            let created = if skip_ro {
+                0
+            } else {
+                create_fitting_scoped(
+                    background,
+                    head,
+                    binding,
+                    None,
+                    Some(round),
+                    blocked_grants,
+                    Some(&groups),
+                    Some(false),
+                )?
+            };
+            if created > 0 {
+                map_parked_owned_after_grow_for_groups(
+                    background,
+                    head,
+                    binding,
+                    Some(&groups),
+                    blocked_grants,
+                )?;
+            }
+            if created > 0 || rw_created == 0 {
+                all_reached.extend(grow_regions_for_groups(
+                    background, schedulers, head, binding, &groups,
+                )?);
+            }
+            created
+        };
+
+        total_created += rw_created + ro_created;
+    }
+
+    Ok((total_created + step_mapped, all_reached))
+}
+
+/// Returns whether any primary (`kv_rw`) region of `groups` still holds fewer segments than its
+/// declared segment budget (used to defer `kv_ro` until a lagging `kv_rw` catches up).
+fn primary_lags_demand(
+    head: &StorageClient,
+    binding: &WeightBinding,
+    groups: &[GroupId],
+) -> Result<bool> {
+    let regions = device_regions(head)?;
+    let (open, _) = session(head)?;
+    let primary_regions: BTreeSet<usize> = open
+        .groups
+        .iter()
+        .flat_map(|group| group.regions.iter())
+        .filter_map(|regions| regions.first().map(|&region| usize::from(region)))
+        .collect();
+    for (index, number, _, region_groups) in regions {
+        if region_groups != groups || !primary_regions.contains(&index) {
+            continue;
+        }
+        let tables = binding.segment_tables(groups, number)?;
+        let held = tables
+            .iter()
+            .flatten()
+            .map(|table| table.held)
+            .min()
+            .unwrap_or(0);
+        let budget = tables
+            .iter()
+            .flatten()
+            .map(|table| table.segments.len() as u32)
+            .min()
+            .unwrap_or(0);
+        if held < budget {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(crate) fn state_growth(
@@ -175,16 +300,28 @@ pub(crate) fn create_fitting(
     limit: Option<u32>,
 ) -> Result<usize> {
     let mut blocked_grants = BTreeSet::new();
-    create_fitting_with_blocked(background, head, binding, arena, limit, &mut blocked_grants)
+    create_fitting_scoped(
+        background,
+        head,
+        binding,
+        arena,
+        limit,
+        &mut blocked_grants,
+        None,
+        None,
+    )
 }
 
-pub(super) fn create_fitting_with_blocked(
+#[allow(clippy::too_many_arguments)]
+fn create_fitting_scoped(
     background: &Background,
     head: &StorageClient,
     binding: &WeightBinding,
     arena: Option<u64>,
     limit: Option<u32>,
     blocked_grants: &mut BTreeSet<usize>,
+    filter_groups: Option<&[GroupId]>,
+    primary_only: Option<bool>,
 ) -> Result<usize> {
     let grow_region = |groups: &[GroupId],
                        number: u8,
@@ -225,7 +362,13 @@ pub(super) fn create_fitting_with_blocked(
     let mut ranked: Vec<GrowCandidate> = Vec::with_capacity(regions.len());
     let mut min_unfilled_primary: HashMap<Vec<GroupId>, u32> = HashMap::new();
     for (index, number, name, groups) in regions {
+        if filter_groups.is_some_and(|allowed| groups.as_slice() != allowed) {
+            continue;
+        }
         let is_primary = primary_regions.contains(&index);
+        if primary_only.is_some_and(|want_primary| is_primary != want_primary) {
+            continue;
+        }
         let (held, budget) = if limit.is_some() {
             let tables = binding.segment_tables(&groups, number)?;
             let held = tables

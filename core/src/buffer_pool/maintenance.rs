@@ -444,47 +444,49 @@ impl BufferPool {
                     ;
                 };
             }
-            let mut j: usize = 0;
-            while j < groups.len()
-                invariant
-                    self.inv(),
-                    0 <= j <= groups@.len(),
-                    self.held_mask_client_mapped_spec(client, groups@, held),
-                decreases groups@.len() - j,
-            {
-                if let Some(bid) = self.usable(client, groups[j].0, entry.class, &key) {
-                    if self.block_within_client_mapped(client, bid) {
-                        let ghost prev_held = held;
-                        let mask = groups[j].1;
-                        held = held | mask;
-                        proof {
-                            assert forall|bit: u64|
-                                bit < 64 && ((held & (1u64 << bit)) != 0) implies exists|
-                                    jj: int,
-                                    bb: BlockId,
-                                |
-                                    0 <= jj < groups@.len()
-                                        && ((#[trigger] groups@[jj]).1 & (1u64 << bit)) != 0
-                                        && (bb as int) < self.store.blocks@.len()
-                                        && (#[trigger] self.store.blocks@[bb as int]).is_some()
-                                        && super::block_seen_map(
-                                            self.store.cache.map_view(),
-                                            self.topology.sessions.map_view(),
-                                            bb,
-                                            client,
-                                        )
-                                        && self.block_within_client_mapped_spec(client, bb) by {
-                                Self::lemma_u64_or_bit(prev_held, mask, bit);
-                                if (mask & (1u64 << bit)) != 0 {
-                                    assert(0 <= (j as int) < groups@.len());
-                                    assert((groups@[j as int].1 & (1u64 << bit)) != 0);
-                                    assert(self.block_within_client_mapped_spec(client, bid));
-                                }
-                            };
+            if !entry.device.is_empty() {
+                let mut j: usize = 0;
+                while j < groups.len()
+                    invariant
+                        self.inv(),
+                        0 <= j <= groups@.len(),
+                        self.held_mask_client_mapped_spec(client, groups@, held),
+                    decreases groups@.len() - j,
+                {
+                    if let Some(bid) = self.usable(client, groups[j].0, entry.class, &key) {
+                        if self.block_within_client_mapped(client, bid) {
+                            let ghost prev_held = held;
+                            let mask = groups[j].1;
+                            held = held | mask;
+                            proof {
+                                assert forall|bit: u64|
+                                    bit < 64 && ((held & (1u64 << bit)) != 0) implies exists|
+                                        jj: int,
+                                        bb: BlockId,
+                                    |
+                                        0 <= jj < groups@.len()
+                                            && ((#[trigger] groups@[jj]).1 & (1u64 << bit)) != 0
+                                            && (bb as int) < self.store.blocks@.len()
+                                            && (#[trigger] self.store.blocks@[bb as int]).is_some()
+                                            && super::block_seen_map(
+                                                self.store.cache.map_view(),
+                                                self.topology.sessions.map_view(),
+                                                bb,
+                                                client,
+                                            )
+                                            && self.block_within_client_mapped_spec(client, bb) by {
+                                    Self::lemma_u64_or_bit(prev_held, mask, bit);
+                                    if (mask & (1u64 << bit)) != 0 {
+                                        assert(0 <= (j as int) < groups@.len());
+                                        assert((groups@[j as int].1 & (1u64 << bit)) != 0);
+                                        assert(self.block_within_client_mapped_spec(client, bid));
+                                    }
+                                };
+                            }
                         }
                     }
+                    j = j + 1;
                 }
-                j = j + 1;
             }
             let host_opt = match entry.host {
                 Some((hid, maker, _))
@@ -510,7 +512,7 @@ impl BufferPool {
                 }
             }
             let t0: u8 = if held != 0 { 1 } else { 0 };
-            let t1: u8 = if host_opt.is_some() { 2 } else { 0 };
+            let t1: u8 = if hosts != 0 { 2 } else { 0 };
             let t2: u8 = if entry.remote { 4 } else { 0 };
             let tiers: u8 = t0 | t1 | t2;
             if tiers != 0 {

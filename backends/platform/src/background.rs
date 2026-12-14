@@ -200,6 +200,22 @@ impl Background {
         let admission = self.reclaim.admission.clone();
         scope.spawn(move || work(&Background::new(admission)))
     }
+
+    /// Runs `work` on the calling thread with [`Admission::Slack`] admission (reusing this
+    /// capability directly when already slack-admitted, or strictly narrowing an
+    /// [`Admission::Immediate`] capability so driver calls yield to concurrent online steps).
+    pub fn with_step_slack<F, T>(&self, work: F) -> T
+    where
+        F: FnOnce(&Background) -> T,
+    {
+        match &self.reclaim.admission {
+            Admission::Slack(_) => work(self),
+            Admission::Immediate => {
+                let slack = Background::new(Admission::Slack(StepSlack::new()));
+                work(&slack)
+            }
+        }
+    }
 }
 
 /// Runs `work` on a thread of its own with that thread's [`Background`], whose driver calls enter

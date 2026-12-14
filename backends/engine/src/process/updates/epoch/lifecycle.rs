@@ -929,7 +929,18 @@ fn grow_dual_rw_regions(
         let needed_total = needed_units
             .saturating_add(region.reserved)
             .div_ceil(info.seg_units);
-        let target_owned = needed_total.min(max_segs);
+        // For pre-promote `precopy` sizing, reserve the verified `DualExpandPolicy` writable high-
+        // water cushion (`rw_headroom_units(0, 1) + 2` VMM quanta from `spec_rw_high_units`) above
+        // the exact pre-copied footprint so active continuing decode requests and immediate post-
+        // promote handoffs do not hit `shortage` before post-switch `grow_round` reclaims the
+        // predecessor's GPU quota (`grow_region_to_target` bisects cleanly when coexistence quota
+        // is tighter).
+        let headroom_segs = if purpose == "precopy" {
+            hlse_core::dual_pool::expand::rw_headroom_units(0, 1).saturating_add(2)
+        } else {
+            0
+        };
+        let target_owned = needed_total.saturating_add(headroom_segs).min(max_segs);
         if target_owned <= info.owned {
             continue;
         }

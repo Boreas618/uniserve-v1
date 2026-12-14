@@ -888,6 +888,99 @@ fn detach_host_drops_switch_classes_aborts_queued_stores_and_forgets_tier() {
     assert!(sched.tier.unfilled_loaded.is_empty());
 }
 
+/// While online GPU traffic is active (`online_step_time().is_some()`), detaching a switch-time
+/// host region replies immediately without stalling `apply()` on tens of thousands of synchronous
+/// `ForgetTier` / `EvictHost` mutations, and drains all detached digests incrementally through
+/// `advance_background` (`AdaptivePacer`).
+#[test]
+fn detach_host_defers_forget_tier_into_incremental_background_slices_while_online() {
+    let keys: Vec<Key> = (1u8..=16).map(|b| Key([b; 32])).collect();
+    let (mut sched, mut pool) = switch_host_with_cached(&keys);
+    // `switch_host_with_cached` already attached class 0; learn every key as a host-tier block via
+    // a catalogue listing reply.
+    sched.list_catalogue(false);
+    sched.step();
+    let list_id = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(id, req)| matches!(req, PoolRequest::List).then_some(id))
+        .expect("list_catalogue submits Request::List");
+    push_completion(
+        &mut pool,
+        list_id,
+        Completion::Listing {
+            keys: keys.iter().map(|&k| (k, 0, 16, 0b010, 0, 1)).collect(),
+        },
+    );
+    sched.step();
+    assert_eq!(sched.serving.contexts().tier_blocks().len(), keys.len());
+
+    // Simulate active online serving (`online_step_time().is_some()`).
+    sched.apply(Message::AddRequest(
+        gen_request(1, vec![10, 11, 12, 13]),
+        NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    sched
+        .exec
+        .step_times
+        .insert(("decode".to_owned(), 1, 1), 5_000);
+    assert!(sched.online_step_time().is_some());
+
+    let (detach_tx, detach_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::DetachHost(vec![0], detach_tx));
+    assert_eq!(
+        detach_rx.try_recv(),
+        Ok(()),
+        "DetachHost with zero in-flight copies must reply immediately"
+    );
+    assert!(
+        sched.has_ready_background(),
+        "detached tier forgets must defer into incremental background maintenance while online"
+    );
+    assert_eq!(sched.tier.pending_forget_tier.len(), keys.len());
+    assert_eq!(sched.serving.contexts().tier_blocks().len(), keys.len());
+
+    // Advance background maintenance incrementally: yielding after the first adaptive chunk leaves
+    // remaining digests queued for subsequent turns instead of stalling one step.
+    let mut checks = 0usize;
+    let first_posted = sched.advance_background(Instant::now(), &mut || {
+        checks += 1;
+        // `advance_background` polls `should_yield()` on entry (#1), before entering
+        // `advance_pending_forget_tier` (#2), and before each chunk (#3 = chunk 1, #4 = chunk 2).
+        checks > 3
+    });
+    assert!(
+        first_posted,
+        "first background slice must emit EvictHost for its chunk"
+    );
+    assert!(
+        !sched.tier.pending_forget_tier.is_empty(),
+        "yielding mid-drain must preserve remaining digests for later turns"
+    );
+    assert!(
+        sched.tier.pending_forget_tier.len() < keys.len(),
+        "first background slice must make forward progress"
+    );
+
+    // Drain the rest without yielding and post queued host evicts to the pool ring.
+    while !sched.tier.pending_forget_tier.is_empty() {
+        let _ = sched.advance_background(Instant::now(), &mut || false);
+    }
+    sched.pair.post().unwrap();
+    assert!(sched.tier.pending_forget_tier.is_empty());
+    assert_eq!(sched.serving.contexts().tier_blocks().len(), 0);
+
+    let evicted: Vec<Key> = drain_requests(&mut pool)
+        .into_iter()
+        .filter_map(|(_, req)| match req {
+            PoolRequest::EvictHost { keys } => Some(keys),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(evicted.len(), keys.len());
+}
+
 #[test]
 fn eviction_demotes_unheld_blocks_to_switch_host_and_falls_back_on_shortage() {
     use super::super::reserve::EvictOutcome;

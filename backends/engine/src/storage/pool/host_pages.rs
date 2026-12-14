@@ -24,7 +24,6 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, Weak};
 
-use platform::runtime::DeviceRuntime;
 use platform::{Background, DeviceAllocation, DeviceAttribute, DeviceId};
 
 use crate::error::{Error, Result};
@@ -47,23 +46,16 @@ pub(crate) fn os_page_size() -> u64 {
     u64::try_from(size).ok().filter(|&n| n > 0).unwrap_or(4096)
 }
 
-/// Resolves the hardware/runtime physical segment target in bytes for incremental host-part
-/// registration on `device` from existing declared granularities (zero magic constants):
-/// 1. The resident [`platform::runtime::SlabPool::slab_bytes`] of `device` when `runtime` is
-///    present (derived from VMM granularity, GPU capacity, and POSIX `FD_SETSIZE`);
-/// 2. Otherwise the CUDA driver's [`DeviceAllocation::granularity`] on `device`;
-/// 3. Otherwise the host OS page size [`os_page_size`].
-fn host_registration_segment_target(
-    background: &Background,
-    device: DeviceId,
-    runtime: Option<&dyn DeviceRuntime>,
-) -> u64 {
-    if let Some(runtime) = runtime
-        && let Ok(slab_bytes) = runtime.slab_pool().slab_bytes(background, device)
-        && slab_bytes > 0
-    {
-        return slab_bytes as u64;
-    }
+/// Resolves the hardware physical segment target in bytes for incremental host-part registration
+/// (`cuMemHostRegister_v2` / `cuMemHostUnregister`) on `device` from declared granularities (zero
+/// magic constants):
+/// 1. The CUDA driver's VMM / hugepage granularity [`DeviceAllocation::granularity`] on `device`
+///    (2 MiB on Hopper/Blackwell, matching `TransferServer`'s `host_segment_granularity`), keeping
+///    each `cuMemHostRegister_v2` and deferred `cuMemHostUnregister` sub-millisecond so it fits
+///    cleanly inside online decode step slack instead of stalling `driver_gate` across a 256+ MiB
+///    GPU slab;
+/// 2. Otherwise the host OS page size [`os_page_size`].
+fn host_registration_segment_target(background: &Background, device: DeviceId) -> u64 {
     if let Ok(granularity) = DeviceAllocation::granularity(background, device)
         && granularity > 0
     {
@@ -84,23 +76,15 @@ pub(crate) struct HostPart {
 }
 
 impl HostPart {
-    /// Takes part `part` of the host region `region` at the rank's host's Storage Server, `bytes`
-    /// of every unit, maps the full `limit_units × bytes` sparse `memfd` once, and incrementally
-    /// registers only the fixed-stride segments covering `0..active_units` (sized from the device's
-    /// declared physical slab/VMM granularity) so unused reserved tail capacity is never faulted or
-    /// pinned upfront.
-    ///
-    /// # Errors
-    ///
-    /// When the server refuses the part (no open session states the region, or the parts'
-    /// bytes of a unit exceed the region's unit size), the part holds no unit, or its storage
-    /// cannot be mapped.
-    pub(crate) fn map(
+    /// Maps the sparse `memfd` backing part `part` of host region `region` without registering any
+    /// segments yet (`active_units = 0`), allowing [`HostPartCache::get_or_map`] to publish the
+    /// shared [`Arc<HostPart>`] and drop the slot mutex before running `cuMemHostRegister_v2`.
+    fn map_unregistered(
         background: &Background,
         client: &StorageClient,
         device: DeviceId,
         (region, part): (&str, u32),
-        (bytes, active_units): (u64, Option<u32>),
+        bytes: u64,
         numa_node: Option<u32>,
     ) -> Result<Self> {
         let (units, descriptor) = client.host_part(region, part, bytes, numa_node)?;
@@ -110,29 +94,15 @@ impl HostPart {
             ));
         }
 
-        let initial_active = active_units.unwrap_or(units).min(units);
-        let segment_target = host_registration_segment_target(
-            background,
-            device,
-            client.runtime().map(|r| r.as_ref()),
-        );
+        let segment_target = host_registration_segment_target(background, device);
         let storage = Storage::map_host_units(
             background,
             descriptor,
-            (units, initial_active, bytes),
+            (units, 0, bytes),
             segment_target,
             device,
             true,
         )?;
-        tracing::info!(
-            region,
-            active_units = initial_active,
-            limit_units = units,
-            bytes,
-            numa_node,
-            "mapped the rank's part of a host region"
-        );
-
         Ok(Self {
             region: region.to_owned(),
             storage,
@@ -142,14 +112,15 @@ impl HostPart {
     }
 
     /// Incrementally registers any host segments covering `0..active_units` not yet registered
-    /// with CUDA (O(1) no-op when already covered).
+    /// with CUDA (O(1) no-op when already covered), yielding every `cuMemHostRegister_v2` call to
+    /// concurrent online decode steps via [`Background::with_step_slack`].
     pub(crate) fn ensure_registered_units(
         &self,
         background: &Background,
         active_units: u32,
     ) -> Result<()> {
-        self.storage
-            .ensure_host_units(background, active_units.min(self.units))
+        let clamped = active_units.min(self.units);
+        background.with_step_slack(|slack_bg| self.storage.ensure_host_units(slack_bg, clamped))
     }
 
     /// The base host address of this part's mapping, used to qualify host-tier pages in traces.
@@ -227,15 +198,26 @@ impl<T> HostPartCache<T> {
             Arc::clone(parts.entry(key).or_default())
         };
 
-        let mut guard = service::lock(&slot);
-        if let Some(held) = guard.upgrade() {
-            on_hit(&held)?;
-            return Ok(held);
+        // Hold the per-slot mutex strictly across the weak upgrade / lightweight `mmap` publication
+        // and drop it BEFORE running `on_hit` or caller-side CUDA segment registration so sibling
+        // ranks and `register_region` never contend behind `cuMemHostRegister_v2`.
+        let lookup = {
+            let mut guard = service::lock(&slot);
+            if let Some(held) = guard.upgrade() {
+                Ok(held)
+            } else {
+                let held = Arc::new(on_miss()?);
+                *guard = Arc::downgrade(&held);
+                Err(held)
+            }
+        };
+        match lookup {
+            Ok(held) => {
+                on_hit(&held)?;
+                Ok(held)
+            }
+            Err(held) => Ok(held),
         }
-
-        let held = Arc::new(on_miss()?);
-        *guard = Arc::downgrade(&held);
-        Ok(held)
     }
 
     /// Removes `key` from the map only if the map holds the sole [`Arc`] handle to the slot
@@ -328,7 +310,8 @@ impl HostParts {
             region.to_owned(),
             part,
         );
-        self.cache.get_or_map(
+        let mut mapped_fresh = false;
+        let held = self.cache.get_or_map(
             key,
             |held| {
                 if held.bytes != bytes {
@@ -338,20 +321,33 @@ impl HostParts {
                         held.bytes
                     )));
                 }
-                held.ensure_registered_units(background, active_units.unwrap_or(held.units))?;
                 Ok(())
             },
             || {
-                HostPart::map(
+                mapped_fresh = true;
+                HostPart::map_unregistered(
                     background,
                     client,
                     device,
                     (region, part),
-                    (bytes, active_units),
+                    bytes,
                     numa_node,
                 )
             },
-        )
+        )?;
+        let initial_active = active_units.unwrap_or(held.units).min(held.units);
+        held.ensure_registered_units(background, initial_active)?;
+        if mapped_fresh {
+            tracing::info!(
+                region,
+                active_units = initial_active,
+                limit_units = held.units,
+                bytes,
+                numa_node,
+                "mapped the rank's part of a host region"
+            );
+        }
+        Ok(held)
     }
 
     /// Registers the segments covering units `0..units` of every part of host region `region` of
@@ -761,73 +757,102 @@ mod tests {
         assert!(service::lock(&race_cache.parts).is_empty());
     }
 
-    /// `host_registration_segment_target` uses the explicitly supplied [`DeviceRuntime`] slab size
-    /// regardless of any [`EpochContext`] entered in thread-local storage, and ignores TLS when
-    /// `runtime` is `None`.
+    /// `host_registration_segment_target` derives registration chunk size from CUDA VMM / OS page
+    /// granularity (`<= 2 MiB` on CPU/Hopper/Blackwell), never inflating host DMA registrations to
+    /// multi-hundred-MiB GPU slab pool sizes from any thread-local `EpochContext` runtime.
     #[test]
-    fn host_registration_segment_target_uses_explicit_runtime_and_ignores_tls() {
+    fn host_registration_segment_target_uses_vmm_or_os_granularity_never_gpu_slab_bytes() {
         platform::background::run(platform::Admission::Immediate, |background| {
-            use platform::runtime::{DeviceKind, MockRuntime, RuntimeConfig};
+            use platform::runtime::{DeviceKind, DeviceRuntime, MockRuntime, RuntimeConfig};
 
             use crate::process::control::host::EpochContext;
 
-            let make_runtime = |slab_bytes: usize| -> Arc<dyn DeviceRuntime> {
-                Arc::new(
-                    MockRuntime::open_with_capacity(
-                        background,
-                        DeviceKind::Cpu,
-                        &RuntimeConfig {
-                            devices: vec![DeviceId(0)],
-                            slab_bytes: Some(slab_bytes),
-                            preallocate_bytes: Vec::new(),
-                        },
-                        1 << 30,
-                        2 << 20,
-                    )
-                    .expect("open mock runtime"),
+            let tls_rt: Arc<dyn DeviceRuntime> = Arc::new(
+                MockRuntime::open_with_capacity(
+                    background,
+                    DeviceKind::Cpu,
+                    &RuntimeConfig {
+                        devices: vec![DeviceId(0)],
+                        slab_bytes: Some(256 << 20),
+                        preallocate_bytes: Vec::new(),
+                    },
+                    1 << 30,
+                    2 << 20,
                 )
-            };
-
-            let explicit_rt = make_runtime(16 << 20);
-            let tls_rt = make_runtime(64 << 20);
+                .expect("open mock runtime"),
+            );
             let mut tls_ctx = EpochContext::default();
             tls_ctx.runtime = Some(tls_rt);
 
-            {
-                let _guard = tls_ctx.enter();
-                assert_eq!(
-                    host_registration_segment_target(
-                        background,
-                        DeviceId(0),
-                        Some(explicit_rt.as_ref())
-                    ),
-                    16 << 20,
-                    "explicit runtime must take precedence over any TLS runtime"
-                );
-                assert_ne!(
-                    host_registration_segment_target(background, DeviceId(0), None),
-                    64 << 20,
-                    "None runtime must not fall back to thread-local EpochContext runtime"
-                );
-            }
+            let _guard = tls_ctx.enter();
+            let target = host_registration_segment_target(background, DeviceId(0));
+            assert!(target >= os_page_size());
+            assert_ne!(
+                target,
+                256 << 20,
+                "host registration target must not adopt GPU slab_bytes"
+            );
+        });
+    }
 
-            // Fresh thread with no TLS still resolves the explicit runtime's slab size.
-            let explicit_bg = Arc::clone(&explicit_rt);
-            let target = platform::background::spawn(
-                std::thread::Builder::new(),
-                platform::Admission::Immediate,
-                move |background| {
-                    host_registration_segment_target(
-                        background,
-                        DeviceId(0),
-                        Some(explicit_bg.as_ref()),
+    /// `HostPartCache::get_or_map` drops its per-slot mutex before invoking `on_hit`, so slow
+    /// CUDA segment registration never stalls concurrent `register_region` or sibling `get_or_map`
+    /// lookups on the same key.
+    #[test]
+    fn get_or_map_runs_on_hit_outside_slot_mutex_so_register_region_never_blocks() {
+        use std::sync::Barrier;
+
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let cache = Arc::new(HostPartCache::<FakePart>::default());
+            let drops = Arc::new(AtomicUsize::new(0));
+            let key = (Some("dep".to_owned()), "host kv 0".to_owned(), 0);
+            let initial = cache
+                .get_or_map(
+                    key.clone(),
+                    |_| panic!("initial insert must miss"),
+                    || {
+                        Ok(FakePart {
+                            bytes: 4096,
+                            registered_units: AtomicU32::new(16),
+                            drops: Arc::clone(&drops),
+                        })
+                    },
+                )
+                .expect("initial map");
+
+            let entered_hit = Arc::new(Barrier::new(2));
+            let release_hit = Arc::new(Barrier::new(2));
+
+            let cache_hit = Arc::clone(&cache);
+            let key_hit = key.clone();
+            let entered_clone = Arc::clone(&entered_hit);
+            let release_clone = Arc::clone(&release_hit);
+            let hit_thread = std::thread::spawn(move || {
+                cache_hit
+                    .get_or_map(
+                        key_hit,
+                        |_| {
+                            entered_clone.wait();
+                            release_clone.wait();
+                            Ok(())
+                        },
+                        || panic!("live key must hit"),
                     )
-                },
-            )
-            .expect("the operating system starts a thread")
-            .join()
-            .expect("fresh thread succeeds");
-            assert_eq!(target, 16 << 20);
+                    .expect("hit succeeds")
+            });
+
+            // Wait until `hit_thread` is inside `on_hit`, then verify `register_region` acquires
+            // the slot mutex and completes without deadlocking behind `on_hit`.
+            entered_hit.wait();
+            let registered = cache
+                .register_region(background, (Some("dep"), "host kv 0"), 128)
+                .expect("register_region must not block behind on_hit");
+            assert_eq!(registered, 1);
+            assert_eq!(initial.registered_units.load(Ordering::Acquire), 128);
+
+            release_hit.wait();
+            let hit_part = hit_thread.join().expect("hit thread finishes");
+            assert!(Arc::ptr_eq(&initial, &hit_part));
         });
     }
 }

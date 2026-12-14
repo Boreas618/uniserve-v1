@@ -2057,6 +2057,109 @@ fn attach_and_detach_host_region_shares_copies_across_sessions_and_retires_on_la
     assert_eq!(host_keys(&fixture.pool), 0);
 }
 
+/// Temporary switch-time host-offload blocks stored by a draining epoch must NOT leak into
+/// `Request::List` or `Request::Pin` (`host` count) of sessions that have no host tier attached or
+/// that bind a distinct host region on the same host memory part.
+#[test]
+fn switch_host_blocks_are_hidden_from_unattached_and_distinct_region_sessions() {
+    let mut layout_a = paged_layout(vec![stated(0, "process a", 1, vec![vec![0], vec![3]])]);
+    layout_a.regions.pop();
+    layout_a.classes[0].host = None;
+    layout_a.groups[0].parts.clear();
+
+    // Session 2: unattached (no host tier) on a distinct device arena (cross-layout target).
+    let mut layout_b = layout_a.clone();
+    layout_b.epoch = 2;
+    layout_b.regions[0].name = "units-b".to_owned();
+    layout_b.regions[0].space = "units-b".to_owned();
+
+    // Session 3: binds a distinct switch host region on the same `("host-0", 0)` host part.
+    let mut layout_c = layout_a.clone();
+    layout_c.epoch = 3;
+    layout_c.regions[0].name = "units-c".to_owned();
+    layout_c.regions[0].space = "units-c".to_owned();
+
+    let mut pool = BufferPool::new((1_000, 1_000));
+    let _ = pool.admit(SERVING, &layout_a).expect("admit session 1");
+    let _ = pool.admit(2, &layout_b).expect("admit session 2");
+    let _ = pool.admit(3, &layout_c).expect("admit session 3");
+    let mut fixture = Fixture {
+        pool,
+        number: 0,
+        pending: Vec::new(),
+        free_pages: [(u32::from(UNITS), (1..=4).map(|page| page * PAGE).collect())].into(),
+        groups: BTreeMap::new(),
+        follow_outputs: Vec::new(),
+    };
+    fixture.cached(1, 42);
+
+    let attach_a = crate::storage::HostAttachment {
+        region: crate::storage::Region {
+            name: "host kv switch a".to_owned(),
+            tier: Medium::Host,
+            space: "host kv switch a".to_owned(),
+            unit_bytes: 64,
+            part_bytes: 64,
+            reserved: 0,
+            units: 16,
+            limit: 16,
+            segments: Vec::new(),
+            memory: String::new(),
+        },
+        bindings: vec![(KV, 1)],
+        parts: vec![(PREFILL, vec![(KV, vec![("host-0".to_owned(), 0)])])],
+    };
+    let _ = fixture
+        .pool
+        .attach_host(SERVING, &attach_a)
+        .expect("attach host A");
+
+    let mut attach_c = attach_a.clone();
+    attach_c.region.name = "host kv switch c".to_owned();
+    attach_c.region.space = "host kv switch c".to_owned();
+    let _ = fixture
+        .pool
+        .attach_host(3, &attach_c)
+        .expect("attach host C");
+
+    // Store key(42) to session 1's switch host region and evict its device copy so it is host-only.
+    let copy_req = fixture.submit(
+        QUEUE,
+        Request::Store {
+            group: PREFILL,
+            keys: vec![key(42)],
+            tier: Medium::Host,
+            reservation: None,
+        },
+    );
+    fixture.finish(copy_req, true);
+    assert_eq!(
+        fixture.ask(Request::Evict {
+            keys: vec![key(42)]
+        }),
+        Some(Completion::Evicted {
+            keys: vec![key(42)]
+        })
+    );
+
+    // Session 1 still sees its own loadable host block (`tiers = 0b010, hosts = 0b01`).
+    assert_eq!(fixture.listing(), [(key(42), KV, 64, 0b010, 0, 0b01)]);
+
+    // Session 2 (no host tier attached) must receive an EMPTY listing (zero host-offload leakage).
+    let list_b = fixture.submit((2, 0), Request::List);
+    assert_eq!(
+        fixture.response(list_b),
+        Some(Completion::Listing { keys: Vec::new() })
+    );
+
+    // Session 3 (distinct host region on the same host part) must ALSO receive an EMPTY listing.
+    let list_c = fixture.submit((3, 0), Request::List);
+    assert_eq!(
+        fixture.response(list_c),
+        Some(Completion::Listing { keys: Vec::new() })
+    );
+}
+
 /// A session attached to a switch host region of one unit a block with no steady-state host tier,
 /// with device copies of `names` cached (each by an owner of its own), and the host region's
 /// number.
