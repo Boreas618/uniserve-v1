@@ -72,8 +72,10 @@
 //! links into one demand (`compute::Draft::choose_sources`), so the program has a row per demand,
 //! link and stated end rate and a column per demand's link, bounded by the target storages and
 //! the sets of links their blocks may take, never by the blocks' number. Numbers are scaled to
-//! order one: bytes by the largest demand, time by the makespan of reading each demand whole
-//! over its fastest link, which the optimum does not exceed.
+//! order one: each demand's variables are dimensionless fractions in `[0, 1]`
+//! (`Σ_p y[k][p] = 1`), time is scaled by the makespan of reading each demand whole over its
+//! fastest link (which the optimum does not exceed), and every resource constraint is normalized
+//! to units of that makespan (`T` coefficient `-1`).
 //!
 //! Many divisions often meet the least makespan, which only the bottleneck fixes: the solve then
 //! takes, among them, the one of least busy time in all (each share's bytes over the rate of
@@ -271,80 +273,96 @@ impl Rates {
             });
         }
         let time = self.makespan(&loads)?;
-        let unit = demands
-            .iter()
-            .map(|demand| demand.bytes)
-            .fold(0.0_f64, f64::max);
-        if time <= 0.0 || unit <= 0.0 {
+        let any_bytes = demands.iter().any(|demand| demand.bytes > 0.0);
+        if time <= 0.0 || !any_bytes {
             let none = demands
                 .iter()
                 .map(|demand| vec![0.0; demand.pairs.len()])
                 .collect();
             return Ok((none, 0.0));
         }
-        // A rate in bytes per second, as units of bytes per unit of time.
-        let scaled = |rate: f64| rate * time / unit;
 
+        // Dimensionless formulation: each positive demand `k` uses fraction variables
+        // `y[k][p] = x[k][p] / demand.bytes ∈ [0, 1]` summing to 1, and every resource row is
+        // normalized to units of `time` (coefficient `-1.0` on `makespan`), keeping all demand
+        // equations and resource inequalities on one uniform scale regardless of byte span.
         let mut program = Program::new();
         let makespan = program.variable();
-        let shares: Vec<Vec<usize>> = demands
-            .iter()
-            .map(|demand| demand.pairs.iter().map(|_| program.variable()).collect())
-            .collect();
-        // Each pair's columns, with the held bytes per byte of each over the pair's link.
+        let mut shares: Vec<Option<Vec<usize>>> = Vec::with_capacity(demands.len());
+        let mut column_bytes: Vec<f64> = vec![0.0];
+        // Each pair's columns, with the effective held bytes (`held * demand.bytes`) per unit
+        // fraction over the pair's link.
         let mut on_pair: BTreeMap<&Pair, Vec<(usize, f64)>> = BTreeMap::new();
-        for (demand, columns) in demands.iter().zip(&shares) {
+        for demand in demands {
+            if demand.bytes <= 0.0 {
+                shares.push(None);
+                continue;
+            }
+            let columns: Vec<usize> = demand
+                .pairs
+                .iter()
+                .map(|_| {
+                    let col = program.variable();
+                    column_bytes.push(demand.bytes);
+                    col
+                })
+                .collect();
             program.row(
                 columns.iter().map(|&column| (column, 1.0)).collect(),
                 Relation::Equal,
-                demand.bytes / unit,
+                1.0,
             );
-            for ((pair, &column), &held) in demand.pairs.iter().zip(columns).zip(&demand.held) {
-                on_pair.entry(pair).or_default().push((column, held));
+            for ((pair, &column), &held) in demand.pairs.iter().zip(&columns).zip(&demand.held) {
+                on_pair
+                    .entry(pair)
+                    .or_default()
+                    .push((column, held * demand.bytes));
             }
+            shares.push(Some(columns));
         }
 
-        // Each resource: the shares crossing it, each at its bytes per byte (held bytes on a
-        // link, bytes on an end or a pool), at most its rate times the makespan.
+        // Each resource: the shares crossing it weighted by their bytes (held bytes on a link,
+        // transferred bytes on an end or pool), divided by `rate * time` so every resource row has
+        // `-1.0` on `makespan`.
         let mut resources: Vec<(Vec<(usize, f64)>, f64)> = Vec::new();
-        let mut leaving: BTreeMap<&LinkEnd, Vec<usize>> = BTreeMap::new();
-        let mut entering: BTreeMap<&LinkEnd, Vec<usize>> = BTreeMap::new();
-        let plain = |columns: Vec<usize>| columns.into_iter().map(|column| (column, 1.0)).collect();
+        let mut leaving: BTreeMap<&LinkEnd, Vec<(usize, f64)>> = BTreeMap::new();
+        let mut entering: BTreeMap<&LinkEnd, Vec<(usize, f64)>> = BTreeMap::new();
         for (pair, columns) in &on_pair {
             resources.push((columns.clone(), self.link(pair)?));
             if pair.0 != pair.1 {
-                let columns = columns.iter().map(|&(column, _)| column);
-                leaving.entry(&pair.0).or_default().extend(columns.clone());
-                entering.entry(&pair.1).or_default().extend(columns);
+                for &(column, _) in columns {
+                    let bytes = column_bytes[column];
+                    leaving.entry(&pair.0).or_default().push((column, bytes));
+                    entering.entry(&pair.1).or_default().push((column, bytes));
+                }
             }
         }
         for (links, rate) in &self.pools {
-            let columns: Vec<usize> = links
+            let columns: Vec<(usize, f64)> = links
                 .iter()
                 .filter_map(|pair| on_pair.get(pair))
                 .flatten()
-                .map(|&(column, _)| column)
+                .map(|&(column, _)| (column, column_bytes[column]))
                 .collect();
-            resources.push((plain(columns), *rate));
+            resources.push((columns, *rate));
         }
         let ends: BTreeSet<&LinkEnd> = leaving.keys().chain(entering.keys()).copied().collect();
         for end in ends {
             let out = leaving.get(end).cloned().unwrap_or_default();
             let into = entering.get(end).cloned().unwrap_or_default();
             if let Some(&rate) = self.egress.get(end) {
-                resources.push((plain(out.clone()), rate));
+                resources.push((out.clone(), rate));
             }
             if let Some(&rate) = self.ingress.get(end) {
-                resources.push((plain(into.clone()), rate));
+                resources.push((into.clone(), rate));
             }
             if let Some(&rate) = self.duplex.get(end) {
-                resources.push((plain(out.into_iter().chain(into).collect()), rate));
+                resources.push((out.into_iter().chain(into).collect(), rate));
             }
         }
-        // Each share's busy time: the time it occupies every resource it crosses.
+        // Each share's busy time (in units of `time`): the time it occupies every resource it
+        // crosses.
         let mut busy: BTreeMap<usize, f64> = BTreeMap::new();
-        // The phases of each end sending and receiving at once, in units of time per unit of
-        // bytes: each column entering or leaving it at its coefficient.
         let ends: BTreeSet<&LinkEnd> = leaving.keys().chain(entering.keys()).copied().collect();
         for end in ends {
             let Some(bounds) = self.phases(end) else {
@@ -355,11 +373,10 @@ impl Rates {
             for (per_in, per_out) in bounds {
                 let mut terms: Vec<(usize, f64)> = Vec::new();
                 for (columns, per_byte) in [(&into, per_in), (&out, per_out)] {
-                    // Seconds per byte, as units of time per unit of bytes.
-                    let scaled_per_byte = per_byte * unit / time;
-                    for &column in columns {
-                        terms.push((column, scaled_per_byte));
-                        *busy.entry(column).or_default() += scaled_per_byte;
+                    for &(column, bytes) in columns {
+                        let coefficient = per_byte * bytes / time;
+                        terms.push((column, coefficient));
+                        *busy.entry(column).or_default() += coefficient;
                     }
                 }
                 terms.push((makespan, -1.0));
@@ -370,11 +387,15 @@ impl Rates {
             if columns.is_empty() {
                 continue;
             }
-            for &(column, per_byte) in &columns {
-                *busy.entry(column).or_default() += per_byte / scaled(rate);
+            let mut terms: Vec<(usize, f64)> = Vec::with_capacity(columns.len() + 1);
+            for (column, eff_bytes) in columns {
+                // Compute `(eff_bytes / rate) / time` rather than `eff_bytes / (rate * time)` so
+                // a bottleneck matching `time = eff_bytes / rate` evaluates to exact `1.0`.
+                let coefficient = (eff_bytes / rate) / time;
+                terms.push((column, coefficient));
+                *busy.entry(column).or_default() += coefficient;
             }
-            let mut terms = columns;
-            terms.push((makespan, -scaled(rate)));
+            terms.push((makespan, -1.0));
             program.row(terms, Relation::AtMost, 0.0);
         }
 
@@ -390,16 +411,205 @@ impl Rates {
         );
         let objective: Vec<(usize, f64)> = busy.into_iter().collect();
         let values = program.minimize(&objective)?;
-        let divided = shares
-            .into_iter()
-            .map(|columns| {
-                columns
+        let divided = demands
+            .iter()
+            .zip(shares)
+            .map(|(demand, columns)| match columns {
+                Some(columns) => columns
                     .into_iter()
-                    .map(|column| values[column] * unit)
-                    .collect()
+                    .map(|column| values[column] * demand.bytes)
+                    .collect(),
+                None => vec![0.0; demand.pairs.len()],
             })
             .collect();
         // The makespan variable counts units of `time` seconds.
         Ok((divided, least * time))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Builds a 4-GPU + host GB200 calibration matching the live two-host `h2` (`qwen3-8-4`)
+    /// measurements, including `host` with `duplex < min(egress, ingress)`, 2 NUMA `host_node`
+    /// pools, 4 `host_port` pools, and asymmetric per-link bandwidths.
+    fn gb200_rates() -> (Rates, [LinkEnd; 4]) {
+        let gpus: [LinkEnd; 4] = std::array::from_fn(|i| LinkEnd::Device {
+            gpu: [i as u8 + 1; 16],
+        });
+        let mut links = HashMap::new();
+        links.insert((LinkEnd::Host, LinkEnd::Host), 26_207_844_184.0);
+        let h2d = [
+            210_965_828_895.0,
+            211_120_000_000.0,
+            210_800_000_000.0,
+            211_050_000_000.0,
+        ];
+        let d2h = [
+            193_235_045_915.0,
+            193_150_000_000.0,
+            193_400_000_000.0,
+            193_199_159_514.0,
+        ];
+        for (i, g) in gpus.iter().enumerate() {
+            links.insert((g.clone(), g.clone()), 3_392_800_356_082.0);
+            links.insert((LinkEnd::Host, g.clone()), h2d[i]);
+            links.insert((g.clone(), LinkEnd::Host), d2h[i]);
+            for (j, peer) in gpus.iter().enumerate() {
+                if i != j {
+                    links.insert(
+                        (g.clone(), peer.clone()),
+                        823_500_000_000.0 + ((i * 4 + j) as f64) * 31_000_000.0,
+                    );
+                }
+            }
+        }
+
+        let mut egress = HashMap::new();
+        let mut ingress = HashMap::new();
+        let mut duplex = HashMap::new();
+        egress.insert(LinkEnd::Host, 674_197_099_680.0);
+        ingress.insert(LinkEnd::Host, 723_074_945_739.0);
+        duplex.insert(LinkEnd::Host, 654_693_880_828.0);
+        for (i, g) in gpus.iter().enumerate() {
+            egress.insert(g.clone(), 832_169_381_896.0 + (i as f64) * 600_000_000.0);
+            ingress.insert(g.clone(), 822_704_809_318.0 - (i as f64) * 200_000_000.0);
+            duplex.insert(g.clone(), 1_481_441_983_788.0 - (i as f64) * 400_000_000.0);
+        }
+
+        let mut pools = Vec::new();
+        for (pair_gpus, rate) in [
+            ([&gpus[0], &gpus[1]], 325_841_425_465.0),
+            ([&gpus[2], &gpus[3]], 325_869_600_406.0),
+        ] {
+            let mut set = BTreeSet::new();
+            for g in pair_gpus {
+                set.insert((LinkEnd::Host, g.clone()));
+                set.insert((g.clone(), LinkEnd::Host));
+            }
+            pools.push((set, rate));
+        }
+        for (g, rate) in gpus.iter().zip([
+            277_556_494_228.0,
+            281_786_466_405.0,
+            279_962_354_566.0,
+            284_572_613_525.0,
+        ]) {
+            let mut set = BTreeSet::new();
+            set.insert((LinkEnd::Host, g.clone()));
+            set.insert((g.clone(), LinkEnd::Host));
+            pools.push((set, rate));
+        }
+
+        (
+            Rates {
+                links,
+                egress,
+                ingress,
+                duplex,
+                pools,
+                rows: HashMap::new(),
+            },
+            gpus,
+        )
+    }
+
+    /// Regression (`h2` `placed_by_its_weights[qwen3-8-4]`): verifies `Rates::divide` solves
+    /// across wide demand scales (`64 B .. 100 GiB`), pitched `within` copies (`held = 762.3`),
+    /// host `duplex < min(egress, ingress)`, pools, and zero-byte demands without spurious
+    /// infeasibility, and matches the LP makespan bound.
+    #[test]
+    fn divide_stays_feasible_and_optimal_on_gb200_rates_across_wide_scales() {
+        let (rates, gpus) = gb200_rates();
+        let sources = [
+            gpus[0].clone(),
+            gpus[1].clone(),
+            gpus[2].clone(),
+            gpus[3].clone(),
+            LinkEnd::Host,
+        ];
+
+        // Deterministic LCG covering 200 multi-class, multi-scale, pitched demand instances.
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_u64 = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            seed
+        };
+
+        let held_choices = [1.0, 1.2, 2.0, 10.0, 129.0, 762.3];
+        for case in 0..200 {
+            let mut demands = Vec::new();
+            // Include one explicit zero-byte demand on every 20th case.
+            if case % 20 == 0 {
+                demands.push(Demand {
+                    bytes: 0.0,
+                    pairs: vec![(gpus[0].clone(), gpus[1].clone())],
+                    held: vec![1.0],
+                });
+            }
+            let fixed_count = 1 + (next_u64() as usize % 8);
+            for _ in 0..fixed_count {
+                let s = sources[next_u64() as usize % sources.len()].clone();
+                let t = gpus[next_u64() as usize % gpus.len()].clone();
+                let exp = 1.8 + ((next_u64() % 10_000) as f64 / 10_000.0) * 9.2;
+                let bytes = 10.0_f64.powf(exp).round();
+                let held = held_choices[next_u64() as usize % held_choices.len()];
+                demands.push(Demand {
+                    bytes,
+                    pairs: vec![(s, t)],
+                    held: vec![held],
+                });
+            }
+            let div_count = 1 + (next_u64() as usize % 6);
+            for _ in 0..div_count {
+                let t = gpus[next_u64() as usize % gpus.len()].clone();
+                let k = 2 + (next_u64() as usize % 4);
+                let mut pairs = Vec::with_capacity(k);
+                let mut held = Vec::with_capacity(k);
+                for offset in 0..k {
+                    let s = sources[(case + offset) % sources.len()].clone();
+                    let h = if s == t {
+                        held_choices[next_u64() as usize % held_choices.len()]
+                    } else {
+                        [1.0, 1.2, 1.9][next_u64() as usize % 3]
+                    };
+                    pairs.push((s, t.clone()));
+                    held.push(h);
+                }
+                let exp = 1.8 + ((next_u64() % 10_000) as f64 / 10_000.0) * 9.2;
+                let bytes = 10.0_f64.powf(exp).round();
+                demands.push(Demand { bytes, pairs, held });
+            }
+
+            let (division, bound) = rates
+                .divide(&demands)
+                .unwrap_or_else(|error| panic!("case {case} failed: {error}"));
+            assert_eq!(division.len(), demands.len());
+            let mut loads: BTreeMap<Pair, Load> = BTreeMap::new();
+            for (demand, shares) in demands.iter().zip(&division) {
+                assert_eq!(shares.len(), demand.pairs.len());
+                let sum: f64 = shares.iter().sum();
+                assert!(
+                    (sum - demand.bytes).abs() <= 1e-6 * demand.bytes.max(1.0),
+                    "case {case}: sum={sum} != bytes={}",
+                    demand.bytes
+                );
+                for ((pair, &share), &h) in demand.pairs.iter().zip(shares).zip(&demand.held) {
+                    assert!(share >= 0.0, "case {case}: negative share {share}");
+                    loads.entry(pair.clone()).or_default().add(Load {
+                        bytes: share.round() as u64,
+                        held: share * h,
+                    });
+                }
+            }
+            let actual = rates.makespan(&loads).expect("makespan");
+            assert!(
+                actual <= bound * (1.0 + 1e-4) + 1e-9,
+                "case {case}: actual makespan {actual} exceeded LP bound {bound}"
+            );
+        }
     }
 }
