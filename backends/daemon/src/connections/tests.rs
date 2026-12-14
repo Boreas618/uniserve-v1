@@ -35,7 +35,7 @@ async fn checkpoint_manager(
 ) {
     let accepting = manager.stop_accepting().await;
     let mut fds = service::FdTable::new();
-    let (snap, held) = manager.checkpoint(&mut fds).await.unwrap();
+    let (snap, held) = manager.checkpoint(&accepting, &mut fds).await.unwrap();
     (snap, fds, held, accepting)
 }
 
@@ -1079,4 +1079,80 @@ async fn stale_generation_need_bytes_does_not_overwrite_new_generation_awaited()
         .expect("stale-generation NeedBytes must not stall new generation");
     assert!(String::from_utf8_lossy(&resp).ends_with("done"));
     shutdown.cancel();
+}
+
+/// Writes emitted by `ManagerState::step` while a connection's writer is halted for a handover
+/// (before `DaemonExecStart`) must be replayed in exact FIFO order when `give_back(None, ...)`
+/// rolls back the handover, rather than silently dropped into the closed writer channel.
+#[tokio::test]
+async fn writes_emitted_while_halted_before_rollback_replay_in_order() {
+    let shutdown = CancellationToken::new();
+    let manager = ConnectionManager::new(64 * 1024);
+    let generation = manager.serving_generation().await;
+
+    let (srv, mut cli) = UnixStream::pair().unwrap();
+    let id = manager
+        .accept_stream_on(CLIENT_LISTENER, Either::Right(srv), shutdown.clone())
+        .unwrap();
+
+    // Halt the writer task just as `checkpoint()` does before `DaemonExecStart`.
+    let io = {
+        let mut state = service::lock(&manager.state);
+        let conn = state.live.get_mut(&id).unwrap();
+        conn.halt.cancel();
+        conn.io.take().unwrap()
+    };
+    let unwritten = io.await.unwrap();
+
+    // Emit two responses while the writer is halted and no handover has started.
+    manager.respond(id, generation, b"first-".to_vec()).unwrap();
+    manager.respond(id, generation, b"second".to_vec()).unwrap();
+
+    // Roll back before `DaemonExecStart` (`handover = None`): restarted writer must deliver both
+    // writes in exact order.
+    let mut unwritten_map = BTreeMap::new();
+    unwritten_map.insert(id, unwritten);
+    manager.give_back(None, unwritten_map);
+    manager.close_connection(id);
+
+    let received = read_all(&mut cli).await;
+    assert_eq!(received, b"first-second");
+    shutdown.cancel();
+}
+
+/// `serving_generation()` is published strictly under `self.state` inside `ManagerState::step`,
+/// so concurrent `restart_engine()` calls can never leave a stale generation published.
+#[tokio::test]
+async fn engine_generation_watch_stays_in_lockstep_with_machine() {
+    let manager = ConnectionManager::new(64 * 1024);
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let mgr = Arc::clone(&manager);
+        handles.push(std::thread::spawn(move || {
+            for _ in 0..25 {
+                mgr.restart_engine();
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    let machine_gen = service::lock(&manager.state).machine.engine_gen();
+    let watched_gen = manager.serving_generation().await;
+    assert_eq!(watched_gen, machine_gen);
+}
+
+/// `checkpoint()` requires an active `&AcceptStop` belonging to the same `ConnectionManager`.
+#[tokio::test]
+async fn checkpoint_rejects_accept_stop_from_another_manager() {
+    let manager_a = ConnectionManager::new(64 * 1024);
+    let manager_b = ConnectionManager::new(64 * 1024);
+    let stop_b = manager_b.stop_accepting().await;
+    let mut fds = service::FdTable::new();
+    let err = manager_a
+        .checkpoint(&stop_b, &mut fds)
+        .await
+        .err()
+        .expect("AcceptStop from another manager must be rejected");
+    assert!(err.to_string().contains("AcceptStop"), "{err}");
 }

@@ -844,14 +844,15 @@ pub(crate) async fn exec(
         }
 
         let t_connections = std::time::Instant::now();
-        let (connections_snapshot, _held) = match connections.checkpoint(&mut fds).await {
-            Ok(checkpointed) => checkpointed,
-            Err(error) => {
-                let error = anyhow::Error::new(error)
-                    .context("checkpointing live connections and shared-memory buffers");
-                return Err(abandon(successor, &daemon, &node, error));
-            }
-        };
+        let (connections_snapshot, _held) =
+            match connections.checkpoint(&_accepting, &mut fds).await {
+                Ok(checkpointed) => checkpointed,
+                Err(error) => {
+                    let error = anyhow::Error::new(error)
+                        .context("checkpointing live connections and shared-memory buffers");
+                    return Err(abandon(successor, &daemon, &node, error));
+                }
+            };
         let jobs = match save_jobs(jobs, Some(&mut fds)) {
             Ok(jobs) => jobs,
             Err(error) => return Err(abandon(successor, &daemon, &node, error)),

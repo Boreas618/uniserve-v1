@@ -267,6 +267,10 @@ struct LiveConnection {
     /// `peek_off` of these bytes followed by the segment. A request that arrives in many small
     /// reads is copied out of the machine once in all rather than once a read.
     peeked: Vec<u8>,
+    /// Writes emitted by [`ManagerState::step`] while this connection's writer is halted for a
+    /// handover (before `DaemonExecStart` snapshots the machine): replayed in FIFO order after
+    /// `unwritten` if the handover rolls back before `DaemonExecStart` so no `SocketWrite` is lost.
+    halted_writes: Vec<SocketWrite>,
     /// Whether the peer of a dialed connection sent bytes or closed its side since it was
     /// dialed: what ends a response delivered there. Its close with the entry ends a response
     /// on any connection ([`ConnectionManager::abandoned`]).
@@ -287,9 +291,6 @@ pub(crate) struct ConnectionManager {
     /// `drive_accept` cycle holds a read lock (`try_read_owned`), ensuring no handler call runs
     /// across the handover and every accepted compute request registers before stream pause.
     accept_gate: Arc<tokio::sync::RwLock<()>>,
-    /// The engine generation the machine states alive, `None` while it states no engine alive:
-    /// what a response formatted by an engine waits on before it is written under it.
-    engine: watch::Sender<Option<Launch>>,
     /// Protocol-owned wire framing and templates exported by registered `Handler::declare()`
     /// packages (defaults to [`hlse::handler::HostResponses::default`] until a serving engine
     /// reports its compiled declarations).
@@ -363,6 +364,11 @@ struct ManagerState {
     /// every granted take and dial settled. Only [`Self::step`] sends it, under this state's
     /// lock, so its last value is always the machine's ([`ConnectionManager::intake`]).
     intake: watch::Sender<(bool, u64)>,
+    /// The engine generation the machine states alive after its last step, `None` while it states
+    /// no engine alive: what a response formatted by an engine waits on before it is written under
+    /// it. Only [`Self::step`] sends it, under this state's lock, so concurrent engine restarts
+    /// can never publish a stale generation after a newer one.
+    engine: watch::Sender<Option<Launch>>,
     live: BTreeMap<ConnId, LiveConnection>,
     next_id: u64,
     /// Cancelled once an exec's grace for the handler calls in flight ran out: each call still
@@ -385,10 +391,17 @@ impl ManagerState {
         while let Some(output) = self.machine.next() {
             match output {
                 Output::Write(write) => {
-                    // A write for a connection without a writer is not carried out: its bytes
-                    // stay unwritten in the machine.
-                    if let Some(conn) = self.live.get(&write.connection()) {
-                        let _ = conn.outbound.send(Outbound::Write(write));
+                    // A write for a connection whose writer is halted for a handover (before
+                    // `DaemonExecStart` snapshots the machine) is retained under `state` so a
+                    // rollback before `DaemonExecStart` replays it in order without loss.
+                    if let Some(conn) = self.live.get_mut(&write.connection()) {
+                        if conn.halt.is_cancelled() {
+                            conn.halted_writes.push(write);
+                        } else if let Err(mpsc::error::SendError(Outbound::Write(unsent))) =
+                            conn.outbound.send(Outbound::Write(write))
+                        {
+                            conn.halted_writes.push(unsent);
+                        }
                     }
                 }
                 Output::Close(close) => {
@@ -407,11 +420,18 @@ impl ManagerState {
         // Published under the lock the step holds, so the values follow the machine's steps in
         // their order. A value read after one step and sent after the lock was released could
         // arrive after the value of a later step and stay the last one: an exec's stop would
-        // then wait for takes that settled, with no further step to correct it.
+        // then wait for takes that settled, or `serving_generation` would observe a stale engine
+        // generation, with no further step to correct it.
         let intake = intake_of(&self.machine);
         self.intake.send_if_modified(|published| {
             let changed = *published != intake;
             *published = intake;
+            changed
+        });
+        let engine = self.engine();
+        self.engine.send_if_modified(|published| {
+            let changed = *published != engine;
+            *published = engine;
             changed
         });
         kept
@@ -427,8 +447,8 @@ impl ManagerState {
     /// Ends the machine's live engine generation (`LoseEngine`), refusing from then on every
     /// handler call in flight under it and every response formatted under it, and starts the next
     /// (`RestartEngine`). Every connection keeps its unread bytes, which the next generation's
-    /// calls are handed. Returns the next generation.
-    fn restart_engine(&mut self) -> Option<Launch> {
+    /// calls are handed.
+    fn restart_engine(&mut self) {
         if self.machine.engine_alive() {
             let _ = self.step(Input::LoseEngine);
         }
@@ -440,7 +460,6 @@ impl ManagerState {
             // The next generation's handler peeked nothing: its first call hands the whole frame.
             conn.peeked = Vec::new();
         }
-        self.engine()
     }
 }
 
@@ -472,6 +491,7 @@ impl ConnectionManager {
             state: Mutex::new(ManagerState {
                 machine,
                 intake: watch::Sender::new(intake),
+                engine: watch::Sender::new(engine),
                 live: BTreeMap::new(),
                 next_id: 1,
                 abandon: CancellationToken::new(),
@@ -479,7 +499,6 @@ impl ConnectionManager {
             }),
             max_buffer_bytes: AtomicUsize::new(max_buffer_bytes),
             accept_gate: Arc::new(tokio::sync::RwLock::new(())),
-            engine: watch::Sender::new(engine),
             host_responses: arc_swap::ArcSwap::from_pointee(hlse::handler::HostResponses::default()),
         })
     }
@@ -531,6 +550,7 @@ impl ConnectionManager {
             state: Mutex::new(ManagerState {
                 machine,
                 intake: watch::Sender::new(intake),
+                engine: watch::Sender::new(engine),
                 live: BTreeMap::new(),
                 next_id,
                 abandon: CancellationToken::new(),
@@ -538,7 +558,6 @@ impl ConnectionManager {
             }),
             max_buffer_bytes: AtomicUsize::new(default_limit),
             accept_gate: Arc::new(tokio::sync::RwLock::new(())),
-            engine: watch::Sender::new(engine),
             host_responses: arc_swap::ArcSwap::from_pointee(hlse::handler::HostResponses::default()),
         });
 
@@ -590,12 +609,11 @@ impl ConnectionManager {
     /// refused whatever it decides, its bytes left unread for a call of `consumer`, so no request
     /// is answered by a consumer that no longer handles the connections.
     pub(crate) fn set_consumer(self: &Arc<Self>, consumer: Consumer) {
-        let engine = {
+        {
             let mut state = service::lock(&self.state);
             state.consumer = Some(consumer);
-            state.restart_engine()
-        };
-        self.engine.send_replace(engine);
+            state.restart_engine();
+        }
         self.drive_pending();
     }
 
@@ -606,8 +624,7 @@ impl ConnectionManager {
     /// request bytes left unread, and every connection's unread bytes are handed to the next
     /// generation's calls. Sockets stay open and no byte is dropped.
     pub(crate) fn restart_engine(self: &Arc<Self>) {
-        let engine = service::lock(&self.state).restart_engine();
-        self.engine.send_replace(engine);
+        service::lock(&self.state).restart_engine();
         self.drive_pending();
     }
 
@@ -861,7 +878,7 @@ impl ConnectionManager {
     /// refused once the engines' generation starts ([`Self::restart_engine`]), and is formatted
     /// again under it.
     pub(crate) async fn serving_generation(&self) -> Launch {
-        let mut engine = self.engine.subscribe();
+        let mut engine = service::lock(&self.state).engine.subscribe();
         loop {
             if let Some(generation) = *engine.borrow_and_update() {
                 return generation;
@@ -935,19 +952,19 @@ impl ConnectionManager {
     ///
     /// # Errors
     ///
-    /// Fails when accepts are still driven (the exec stops them first,
-    /// [`Self::stop_accepting`]), when the machine refuses the checkpoint, or when a memfd
-    /// or a descriptor cannot be made; the connections are given back then.
+    /// Fails when `stopped` belongs to another manager, when the machine refuses the checkpoint, or
+    /// when a memfd or a descriptor cannot be made; the connections are given back then.
     pub(crate) async fn checkpoint(
         self: &Arc<Self>,
+        stopped: &AcceptStop,
         fds: &mut service::FdTable,
     ) -> io::Result<(ConnectionsSnapshot, FrozenConnections)> {
+        if !Arc::ptr_eq(self, &stopped.manager) || stopped.accept_write.is_none() {
+            return Err(io::Error::other(
+                "the connections cannot be checkpointed without an active AcceptStop for this manager",
+            ));
+        }
         let stopped: Vec<(ConnId, JoinHandle<Vec<SocketWrite>>)> = {
-            if self.accept_gate.try_read().is_ok() {
-                return Err(io::Error::other(
-                    "the connections cannot be checkpointed while handler calls are driven",
-                ));
-            }
             let mut state = service::lock(&self.state);
             state
                 .live
@@ -991,6 +1008,9 @@ impl ConnectionManager {
         // The machine states every unwritten byte now, and its checkpoint rollback or the next
         // image's adoption hands them to writers again: the stopped writers' writes go.
         held.unwritten.clear();
+        for conn in state.live.values_mut() {
+            conn.halted_writes.clear();
+        }
         let mut snapshot = state.machine.snapshot(&handover).map_err(|fault| {
             io::Error::other(format!("the connections machine refused snapshot: {fault}"))
         })?;
@@ -1056,6 +1076,14 @@ impl ConnectionManager {
         }
         match handover {
             Some(handover) => {
+                // `DaemonExecStart` cleared `peek_off = 0` in the machine, so clear any cached
+                // frame prefix / awaited threshold before `AcceptStop::drop` re-drives pending
+                // connections.
+                for conn in state.live.values_mut() {
+                    conn.awaited = 0;
+                    conn.peeked.clear();
+                    conn.halted_writes.clear();
+                }
                 let cancelled = state.step(handover.failed());
                 if let Some(fault) = refusal(&cancelled) {
                     warn!(%fault, "the connections machine refused the handover's failure");
@@ -1069,11 +1097,16 @@ impl ConnectionManager {
                         }
                     }
                 }
+                // Replay writes emitted by `ManagerState::step` after writers halted and before
+                // `restart` bound fresh outbound queues, strictly after each writer's pre-halt
+                // unwritten queue.
+                for conn in state.live.values_mut() {
+                    for write in std::mem::take(&mut conn.halted_writes) {
+                        let _ = conn.outbound.send(Outbound::Write(write));
+                    }
+                }
             }
         }
-        let engine = state.engine();
-        drop(state);
-        self.engine.send_replace(engine);
     }
 
     /// Drives buffered unread bytes on every live connection to the live generation's consumer,
@@ -1203,6 +1236,7 @@ impl ConnectionManager {
                 shutdown,
                 awaited: 0,
                 peeked: Vec::new(),
+                halted_writes: Vec::new(),
                 heard: watch::Sender::new(false),
             },
         );

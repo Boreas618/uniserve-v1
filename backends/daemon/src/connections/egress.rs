@@ -429,7 +429,7 @@ mod tests {
 
         let accepting = manager.stop_accepting().await;
         let mut fds = service::FdTable::new();
-        let (snap, held) = manager.checkpoint(&mut fds).await.unwrap();
+        let (snap, held) = manager.checkpoint(&accepting, &mut fds).await.unwrap();
         assert_eq!(
             snap.connections[0].dialed.as_deref(),
             Some(egress[0].as_str())

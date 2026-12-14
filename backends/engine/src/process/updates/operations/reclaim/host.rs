@@ -417,6 +417,13 @@ fn reserve_switch_host_with_cache<'a>(
     let mut grown_specs: Vec<HostAttachment> = Vec::new();
     let mut mapped_entries: Vec<(u8, String, u64, u8)> = Vec::new();
     let mut committed_records: Vec<AttachedHost> = Vec::new();
+    // Pre-existing regions grown on the Storage Server during this round: even if a later class
+    // fails or hits a budget shortfall, these regions remain attached at their new `active_units`
+    // on the Storage Server, so their newly active prefix must still be mapped on ranks and
+    // recorded in `ReclaimState` to prevent stale budget accounting or unmapped host leases.
+    let mut preexisting_grown_specs: Vec<HostAttachment> = Vec::new();
+    let mut preexisting_mapped_entries: Vec<(u8, String, u64, u8)> = Vec::new();
+    let mut preexisting_committed_records: Vec<AttachedHost> = Vec::new();
     let mut new_classes: Vec<u8> = Vec::new();
     let mut parts_attached = false;
     let mut scheduler_attempted = false;
@@ -499,10 +506,20 @@ fn reserve_switch_host_with_cache<'a>(
                 Some(entry) => *entry = record.clone(),
                 None => attached.push(record.clone()),
             }
-            committed_records.push(record);
+            committed_records.push(record.clone());
             if known.is_none() || active > attached_units {
                 spec.region.units = active;
                 spec.region.limit = limit_units.max(active);
+                if known.is_some() && active > attached_units {
+                    preexisting_grown_specs.push(spec.clone());
+                    preexisting_mapped_entries.push((
+                        class,
+                        name.clone(),
+                        part_bytes,
+                        region_number,
+                    ));
+                    preexisting_committed_records.push(record);
+                }
                 grown_specs.push(spec);
                 mapped_entries.push((class, name.clone(), part_bytes, region_number));
             }
@@ -544,8 +561,8 @@ fn reserve_switch_host_with_cache<'a>(
 
     let failed = attach_result.is_err() || missing > 0;
     if failed {
-        // Nothing of this reservation round stays: the reservations end on drop, and the
-        // regions this round attached are detached again.
+        // Nothing of this reservation round's reservations or brand-new regions stays: the
+        // reservations end on drop, and regions newly attached by this round are detached again.
         drop(reserved);
         if scheduler_attempted && !new_classes.is_empty() {
             let _ = ask(ctx.schedulers, |reply| {
@@ -558,6 +575,36 @@ fn reserve_switch_host_with_cache<'a>(
         }
         for name in &newly_server_attached {
             let _ = ctx.head.detach_host(name.clone());
+        }
+        // Any pre-existing host region that already grew on the Storage Server before a later
+        // class failed stays at its new `active_units` server-side: ensure its newly active prefix
+        // is mapped on ranks and commit its updated `AttachedHost` record so `ReclaimState` and
+        // rank mappings never diverge from the Storage Server.
+        if !preexisting_committed_records.is_empty() {
+            let mut preexisting_mapped = parts_attached;
+            if !preexisting_mapped && !preexisting_grown_specs.is_empty() {
+                match ctx.binding.attach_temporary_host_parts(
+                    ctx.background,
+                    ctx.head,
+                    &preexisting_grown_specs,
+                    &preexisting_mapped_entries,
+                    &[],
+                ) {
+                    Ok(()) => preexisting_mapped = true,
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            "mapping already-grown switch-time host prefix during partial-failure rollback failed"
+                        );
+                    }
+                }
+            }
+            if preexisting_mapped {
+                let mut state = lock(ctx.switch_host);
+                for record in preexisting_committed_records {
+                    state.upsert_attached_host(record);
+                }
+            }
         }
         attach_result?;
         return Ok(Err(missing));
