@@ -1752,6 +1752,11 @@ impl Scheduler {
             });
         while let Some(out) = self.control.next() {
             if let hlse_core::serving::ControlOutput::UnholdSlot { home } = out {
+                if let Some(index) = home
+                    && let Some(group) = self.groups.get_mut(index)
+                {
+                    group.clear_refused_chunks();
+                }
                 self.unhold(home);
             }
         }

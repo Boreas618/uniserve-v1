@@ -1184,14 +1184,14 @@ impl EpochLoop {
     }
 
     /// Handles a scheduler's `Output::MapStepChunks { group, chunks }`: maps the step-page chunks
-    /// on every rank of the group and states to the scheduler the chunks the group maps then
-    /// (`Message::StepChunks`), whether the mapping succeeded or not, so the continuations it
-    /// holds are judged against what the ranks map.
+    /// on every rank of the group, resizes the group's regions (raising `slots` when leading
+    /// chunks grew so `mapped_slots` opens for waiting continuations and arrivals), and states the
+    /// mapped chunks (`Message::StepChunks`), or reports failure (`Message::StepChunksFailed`) so
+    /// the scheduler clears the in-flight ask guard without spinning.
     ///
     /// Each chunk is an exact demand of its bytes, which the Storage Server may hold until the
-    /// deployment's leaving epoch gave them back, so the mapping runs on a thread of its own: it
-    /// waits off the scheduler's and the workers' step loops and holds back no job of the
-    /// operations thread.
+    /// deployment's leaving epoch gave them back, so the mapping runs on a thread of its own off
+    /// the scheduler's and workers' step loops and outside `Restructuring`.
     fn map_step_chunks(
         &mut self,
         scheduler: usize,
@@ -1210,18 +1210,51 @@ impl EpochLoop {
             return;
         };
         let binding = Arc::clone(&engine.execution.binding);
+        let resize_parts = self
+            .segment_parts()
+            .ok()
+            .map(|(schedulers, head, _)| (schedulers, head));
         self.dispatch(SilentJob::on(
             Lane::Detached("map-step-chunks"),
             move |background| {
                 let groups = [group];
-                if let Err(error) = binding.map_step_chunks(background, &groups, &chunks) {
-                    tracing::warn!(
-                        scheduler,
-                        group = group.0,
-                        ?chunks,
-                        error = %format!("{error:#}"),
-                        "mapping the step-page chunks a continuation's holder needs failed"
-                    );
+                let mapped_ok = match binding.map_step_chunks(background, &groups, &chunks) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        tracing::warn!(
+                            scheduler,
+                            group = group.0,
+                            ?chunks,
+                            error = %format!("{error:#}"),
+                            "mapping the step-page chunks a group needs failed"
+                        );
+                        let _ = inbox.send(crate::scheduler::Message::StepChunksFailed(
+                            group,
+                            chunks.clone(),
+                        ));
+                        false
+                    }
+                };
+                if mapped_ok
+                    && let Some((schedulers, head)) = resize_parts
+                {
+                    let _held = binding.restructuring_groups(&groups);
+                    match crate::process::updates::epoch::grow_regions_for_groups(
+                        background,
+                        &schedulers,
+                        &head,
+                        &binding,
+                        &groups,
+                    ) {
+                        Ok(_) => return,
+                        Err(error) => tracing::warn!(
+                            scheduler,
+                            group = group.0,
+                            ?chunks,
+                            error = %format!("{error:#}"),
+                            "resizing group regions after mapping step-page chunks failed"
+                        ),
+                    }
                 }
                 match binding.step_chunks(&groups) {
                     Ok(mapped) => {

@@ -2298,6 +2298,87 @@ fn pending_import_order_and_admission_gate() {
 }
 
 #[test]
+fn import_short_retry_and_park_leave_other_shortage_parked_requests_untouched() {
+    let mut s = serving(2);
+    let a = Arrival {
+        request: RequestId(10),
+        context: NewRequest {
+            home: 0,
+            prompt: vec![1; 8],
+            inputs: Vec::new(),
+            salt: Vec::new(),
+            skip_reading_prefix_cache: true,
+            no_write: false,
+            chain: None,
+        },
+        seed: 0,
+        stop: Stop {
+            max_tokens: 4,
+            min_tokens: 0,
+            eos: Vec::new(),
+            ignore_eos: false,
+        },
+        continues: false,
+        import: Some(8),
+    };
+    let b = Arrival {
+        request: RequestId(11),
+        context: NewRequest {
+            home: 1,
+            prompt: vec![2; 12],
+            inputs: Vec::new(),
+            salt: Vec::new(),
+            skip_reading_prefix_cache: true,
+            no_write: false,
+            chain: None,
+        },
+        seed: 0,
+        stop: Stop {
+            max_tokens: 4,
+            min_tokens: 0,
+            eos: Vec::new(),
+            ignore_eos: false,
+        },
+        continues: false,
+        import: Some(12),
+    };
+    s.take(Input::Arrived(a));
+    let _ = settled(&mut s);
+    s.take(Input::Arrived(b));
+    let _ = settled(&mut s);
+
+    // Park request 11 (group 1) on shortage and submit request 10 (group 0).
+    s.take(Input::ImportSubmitted {
+        request: RequestId(11),
+    });
+    s.take(Input::ImportShort {
+        request: RequestId(11),
+        park: true,
+    });
+    s.take(Input::ImportSubmitted {
+        request: RequestId(10),
+    });
+    let _ = settled(&mut s);
+    assert!(s.is_shortage_waiting(RequestId(11)));
+    assert!(s.is_import_submitted(RequestId(10)));
+
+    // Immediate retry (`park: false`) clears `import_submitted` on request 10 alone without
+    // waking the unrelated shortage-parked request 11 in group 1.
+    s.take(Input::ImportShort {
+        request: RequestId(10),
+        park: false,
+    });
+    let _ = settled(&mut s);
+    assert!(!s.is_import_submitted(RequestId(10)));
+    assert!(!s.is_shortage_waiting(RequestId(10)));
+    assert!(
+        s.is_shortage_waiting(RequestId(11)),
+        "ImportShort(park=false) must never wake unrelated shortage-parked requests"
+    );
+    assert_eq!(s.pending_import_order(), vec![(RequestId(10), 0, 8)]);
+}
+
+#[test]
 fn replace_non_monotonic_computation_rehits_original_blocks() {
     let mut s = serving(2);
     let prompt = [1, 2, 3, 4, 5];

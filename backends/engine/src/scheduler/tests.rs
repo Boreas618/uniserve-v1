@@ -10621,6 +10621,83 @@ fn a_continuation_on_an_unmapped_step_chunk_asks_for_that_chunk_once_and_enters_
     );
 }
 
+/// Regression for E03 (`#1165` Gap A): when all currently mapped slots (`leading_slots`) are full
+/// and waiting continuations (without pre-copy holders) or arrivals wait while unmapped leading
+/// step-page chunks remain below `capacity.slots`, the scheduler asks for the next leading chunk
+/// once, handles a transient `StepChunksFailed` without spinning or permanently poisoning
+/// `asked_chunks`, retries after a resize frees room, and admits the waiting requests once the
+/// new chunk is mapped and the `slots` region grows.
+#[test]
+fn waiting_requests_past_mapped_slots_ask_next_leading_step_chunk_and_recover_from_failure() {
+    let (mut sched, mut pool, outputs, stamped) = make_slot_region_scheduler(8);
+    let group = sched.groups[0].id();
+
+    // Start with only chunk 0 (2 slots) mapped out of 4 chunks (8 slots total).
+    assert_eq!(state_slot_rows(&mut sched, &mut pool, &stamped, 2, 2), 2);
+    let mut chunks = StepChunks {
+        slots_per_chunk: 2,
+        total: 4,
+        mapped: [0].into_iter().collect(),
+    };
+    sched.apply(Message::StepChunks(group, chunks.clone()));
+    let _ = asked_step_chunks(&outputs);
+
+    // Enqueue 3 requests (2 fill mapped_slots=2; the 3rd waits with no pre-copy holder).
+    for id in [201u64, 202, 203] {
+        sched.apply(Message::AddRequest(
+            slot_test_request(id, vec![id as u32; 16], None),
+            std::num::NonZeroU32::new(16).unwrap(),
+            Vec::new(),
+        ));
+    }
+    let mut seen = Admissions::default();
+    pump_admissions(&mut sched, &mut pool, &stamped, &mut seen, 10);
+    assert_eq!(sched.groups[0].held, 2, "first 2 requests fill chunk 0");
+    assert_eq!(
+        sched.requests.waiting.len(),
+        1,
+        "3rd request waits past mapped_slots=2"
+    );
+    assert_eq!(
+        asked_step_chunks(&outputs),
+        vec![(group, vec![1])],
+        "waiting request past mapped_slots must ask for next leading step-page chunk 1 once"
+    );
+
+    // Repeated steps while chunk 1 is in flight do not re-emit MapStepChunks.
+    pump_admissions(&mut sched, &mut pool, &stamped, &mut seen, 5);
+    assert!(asked_step_chunks(&outputs).is_empty());
+
+    // A transient quota failure clears the in-flight guard and suppresses tight-loop retries.
+    sched.apply(Message::StepChunksFailed(group, vec![1]));
+    sched.apply(Message::StepChunks(group, chunks.clone()));
+    pump_admissions(&mut sched, &mut pool, &stamped, &mut seen, 5);
+    assert!(
+        asked_step_chunks(&outputs).is_empty(),
+        "refused chunk must not spin before room changes"
+    );
+
+    // An arena resize clears refused_chunks so the waiting request retries chunk 1 once.
+    assert_eq!(state_slot_rows(&mut sched, &mut pool, &stamped, 2, 2), 2);
+    pump_admissions(&mut sched, &mut pool, &stamped, &mut seen, 5);
+    assert_eq!(
+        asked_step_chunks(&outputs),
+        vec![(group, vec![1])],
+        "resize must allow previously refused leading step chunk 1 to retry"
+    );
+
+    // Once chunk 1 maps and `slots` resizes to 4, the waiting 3rd request enters immediately.
+    chunks.mapped.insert(1);
+    sched.apply(Message::StepChunks(group, chunks));
+    assert_eq!(state_slot_rows(&mut sched, &mut pool, &stamped, 4, 4), 4);
+    pump_admissions(&mut sched, &mut pool, &stamped, &mut seen, 10);
+    assert_eq!(
+        sched.groups[0].held, 3,
+        "3rd waiting request must enter once chunk 1 maps and slots grows to 4"
+    );
+    assert!(sched.requests.waiting.is_empty());
+}
+
 /// While a group's `slots` region holds rows past its step-page-backed slots, a row that comes
 /// free could be the pool's next for a new owner. The scheduler has the region give the free
 /// rows up as each owner past the bound leaves, and attaches a new owner only once the pool

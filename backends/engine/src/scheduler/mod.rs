@@ -286,6 +286,10 @@ pub enum Message {
     /// it mapped or released chunks or resized the group's `slots` region: a continuation whose
     /// holder's row lies in a chunk now mapped is admitted ([`WorkerGroup::set_step_chunks`]).
     StepChunks(storage::runtime::GroupId, crate::storage::pool::StepChunks),
+    /// An `Output::MapStepChunks` request for `GroupId` failed to map `Vec<u32>` (for example,
+    /// due to a GPU quota refusal): clears the in-flight ask guard and defers retries until room
+    /// changes ([`WorkerGroup::fail_step_chunks`]).
+    StepChunksFailed(storage::runtime::GroupId, Vec<u32>),
     /// The holders of each mapped step-page chunk of group `GroupId`, ascending by chunk: the
     /// requests whose owners are attached on a row of the chunk's slots and not lent
     /// ([`Scheduler::slot_holders`]). A release plan of the leaving epoch lists the chunks with
@@ -467,6 +471,7 @@ impl Message {
             Self::TailDemand(..) => "TailDemand",
             Self::Holders(..) => "Holders",
             Self::StepChunks(..) => "StepChunks",
+            Self::StepChunksFailed(..) => "StepChunksFailed",
             Self::SlotHolders(..) => "SlotHolders",
             Self::Fence(..) => "Fence",
             Self::Relocate { .. } => "Relocate",
@@ -1352,6 +1357,7 @@ impl Scheduler {
             }
             Message::Answered { region, refusal } => self.answered(region, refusal),
             Message::StepChunks(group, chunks) => self.set_step_chunks(group, chunks),
+            Message::StepChunksFailed(group, chunks) => self.fail_step_chunks(group, &chunks),
             Message::SlotHolders(group, reply) => {
                 let _ = reply.send(self.slot_holders(group));
             }
@@ -1814,7 +1820,8 @@ impl Scheduler {
             | Input::DeferShortage { request }
             | Input::Lend { request, .. }
             | Input::LendReturned { request }
-            | Input::ImportSubmitted { request, .. } => {
+            | Input::ImportSubmitted { request, .. }
+            | Input::ImportShort { request, .. } => {
                 self.requests.mark_record_dirty(*request);
             }
             Input::MoveGroup { request, .. } => {
@@ -1907,9 +1914,10 @@ impl Scheduler {
             Input::Store { .. } | Input::Demote { .. } | Input::Stored(_) => cost::Operation::Store,
             Input::Prefetch { .. } | Input::Loaded(_) => cost::Operation::Load,
             Input::Lend { .. } | Input::Lent(_) => cost::Operation::Lend,
-            Input::Imported(_) | Input::Returned(_) | Input::ImportSubmitted { .. } => {
-                cost::Operation::Import
-            }
+            Input::Imported(_)
+            | Input::Returned(_)
+            | Input::ImportSubmitted { .. }
+            | Input::ImportShort { .. } => cost::Operation::Import,
         };
         let release_sync = match &input {
             Input::Preempt { request } | Input::Cancelled { request } => Some(*request),

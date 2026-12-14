@@ -1009,7 +1009,8 @@ impl Scheduler {
         let home = match &holder {
             Some(taken) => Some(taken.home),
             None => homes
-                .into_iter()
+                .iter()
+                .copied()
                 .filter(|&index| named.is_none_or(|named| named == index))
                 .filter(|&index| {
                     self.group_slot_demand(index) < self.slots(index)
@@ -1018,6 +1019,7 @@ impl Scheduler {
                 .min_by_key(|&index| self.group_slot_demand(index)),
         };
         let Some(home) = home else {
+            self.ask_leading_step_chunk_for(&homes, named, id);
             return Entering::Waits;
         };
         // The request's place in the waiting queue is the record that the machine does not hold

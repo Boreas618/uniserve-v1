@@ -899,7 +899,7 @@ pub(in crate::process::updates) fn grow_regions(
 
 /// Like [`grow_regions`], scoped strictly to the regions belonging to `groups` so per-group
 /// operations holding `binding.restructuring_groups(groups)` do not touch unrelated worker groups.
-pub(in crate::process::updates) fn grow_regions_for_groups(
+pub(in crate::process) fn grow_regions_for_groups(
     background: &Background,
     schedulers: &[Sender<Message>],
     head: &StorageClient,

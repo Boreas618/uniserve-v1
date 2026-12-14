@@ -303,28 +303,15 @@ impl EpochLoop {
                             .cancel_peer_prepare(generation, &reason);
                     }
                 }
-                let _ = self.step_control(EpochInput::PrepareFinished {
-                    generation,
-                    update: updating,
-                    ok: false,
-                });
-                return self.report(lifecycle::tagged(
-                    lifecycle::prepare_failed(reason),
-                    updating,
-                ));
+                return self.finish_prepare_failed(generation, updating, reason);
             }
         };
         let Some(engine) = self.engine.as_ref() else {
-            let _ = self.step_control(EpochInput::PrepareFinished {
+            return self.finish_prepare_failed(
                 generation,
-                update: updating,
-                ok: false,
-            });
-            let reason = "the engine has not started".to_owned();
-            return self.report(lifecycle::tagged(
-                lifecycle::prepare_failed(reason),
                 updating,
-            ));
+                "the engine has not started".to_owned(),
+            );
         };
         // The schedulers serve the modules of the generation's packages: the ones its graph
         // options state, or the serving ones.
@@ -375,15 +362,7 @@ impl EpochLoop {
                     } else {
                         binding.cancel_peer_prepare(generation, &reason);
                     }
-                    let _ = self.step_control(EpochInput::PrepareFinished {
-                        generation,
-                        update: updating,
-                        ok: false,
-                    });
-                    return self.report(lifecycle::tagged(
-                        lifecycle::prepare_failed(reason),
-                        updating,
-                    ));
+                    return self.finish_prepare_failed(generation, updating, reason);
                 }
             }
         };
@@ -739,11 +718,40 @@ impl EpochLoop {
                         return;
                     }
                 }
-                EpochOutput::PrepareFailed { generation, .. } => {
+                EpochOutput::PrepareFailed {
+                    generation, update, ..
+                } => {
                     self.discard(generation);
                     if let Err(error) = prepared {
-                        self.report(lifecycle::prepare_failed(format!("{error:#}")));
+                        self.report(lifecycle::tagged(
+                            lifecycle::prepare_failed(format!("{error:#}")),
+                            update,
+                        ));
                     }
+                    return;
+                }
+                EpochOutput::DiscardStalePrepare { generation } => {
+                    self.discard(generation);
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Drives an early `Prepare` failure strictly through [`EpochControl`]'s `PrepareFinished`
+    /// outputs so every failure report carries the machine's authoritative `update` tag and stale
+    /// preparations never emit spurious failure reports.
+    fn finish_prepare_failed(&mut self, generation: u64, update: u64, reason: String) {
+        let outputs = self.step_control(EpochInput::PrepareFinished {
+            generation,
+            update,
+            ok: false,
+        });
+        for output in outputs {
+            match output {
+                EpochOutput::PrepareFailed { update, .. } => {
+                    self.report(lifecycle::tagged(lifecycle::prepare_failed(reason), update));
                     return;
                 }
                 EpochOutput::DiscardStalePrepare { generation } => {
@@ -803,12 +811,22 @@ impl EpochLoop {
         let (Some(engine), Some(prepared)) =
             (self.engine.as_ref(), self.generations.prepared.take())
         else {
-            let _ = self.step_control(EpochInput::SwitchFinished {
+            let outputs = self.step_control(EpochInput::SwitchFinished {
                 generation,
                 ok: false,
             });
             let reason = format!("generation {generation} holds nothing prepared to switch to");
-            return self.report(lifecycle::prepare_failed(reason));
+            for output in outputs {
+                if let EpochOutput::SwitchFailed {
+                    report_rollback: true,
+                    ..
+                } = output
+                {
+                    self.report(lifecycle::tagged(lifecycle::rolled_back(reason), update));
+                    return;
+                }
+            }
+            return;
         };
 
         // A peer's ranks switch between the scheduler node's batches, on its frame: its own

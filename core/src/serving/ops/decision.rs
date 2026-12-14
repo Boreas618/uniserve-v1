@@ -1030,7 +1030,11 @@ impl Serving {
                 };
                 assert(c.n == c0.n && c.rec@ == c0.rec@ && c.state == c0.state);
                 assert(self.spec_scheduled(request) == pre.spec_scheduled(request));
-                assert(spec_runs(r, c, self.entries@[slot as int].unwrap(), self.spec_scheduled(request), 0));
+                let e1 = self.entries@[slot as int].unwrap();
+                assert(e1.id == e.id && e1.ended == e.ended && e1.group == e.group
+                    && e1.prompt == e.prompt && e1.handoff == e.handoff
+                    && !e1.reserved && e1.rows == rows && rows == c.steps@.len());
+                assert(spec_runs(r, c, e1, self.spec_scheduled(request), 0));
             } else {
                 assert(c.steps@.len() >= c0.steps@.len());
                 if !spec_stutter(pre.contexts, taken) {

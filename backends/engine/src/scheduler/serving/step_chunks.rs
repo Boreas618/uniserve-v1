@@ -28,6 +28,49 @@ impl Scheduler {
         self.admit();
     }
 
+    /// `Message::StepChunksFailed`: clears in-flight step-chunk asks that failed to map and
+    /// suppresses retries until an arena resize or owner detach changes room.
+    pub(in crate::scheduler) fn fail_step_chunks(&mut self, group: GroupId, chunks: &[u32]) {
+        if let Some(stated) = self.groups.iter_mut().find(|stated| stated.id() == group) {
+            stated.fail_step_chunks(chunks);
+        }
+    }
+
+    /// When waiting request `id` cannot enter any valid home group solely because every candidate
+    /// group's `mapped_slots` is full while `unbacked_rows == 0` and unmapped leading step-page
+    /// chunks remain below `capacity.slots.min(max_running_requests)`, asks the engine to map the
+    /// next leading chunk on one candidate group (`Output::MapStepChunks`) so its `slots` region
+    /// can grow and admit waiting requests (including continuations without pre-copy holders).
+    pub(super) fn ask_leading_step_chunk_for(
+        &mut self,
+        homes: &[usize],
+        named: Option<usize>,
+        id: proto::request::RequestId,
+    ) {
+        let running = u32::try_from(self.policy.config.max_running_requests).unwrap_or(u32::MAX);
+        let candidate = homes
+            .iter()
+            .copied()
+            .filter(|&index| named.is_none_or(|named| named == index))
+            .filter(|&index| self.hosts_images(index, id))
+            .filter_map(|index| {
+                let group = self.groups.get(index)?;
+                if group.unbacked_rows > 0 {
+                    return None;
+                }
+                let cap = group.capacity.slots.min(running);
+                if group.mapped_slots >= cap {
+                    return None;
+                }
+                let chunk = group.next_unmapped_leading_chunk(cap)?;
+                Some((index, group.mapped_slots, chunk))
+            })
+            .min_by_key(|&(_, mapped_slots, _)| mapped_slots);
+        if let Some((home, _, chunk)) = candidate {
+            self.ask_step_chunk(home, chunk);
+        }
+    }
+
     /// `Message::SlotHolders`: the holders of each mapped step-page chunk of group `group`,
     /// ascending by chunk, every mapped chunk listed, a chunk no owner is attached in with no
     /// holder. A request holds a chunk when its owner is attached on a row of the chunk's slots;

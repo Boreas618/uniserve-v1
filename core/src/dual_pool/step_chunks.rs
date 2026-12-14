@@ -1,8 +1,11 @@
-//! `StepChunks`: deterministic verified machine for off-hotpath `column = 1` step-page chunk
-//! mapping, lease-drained release, and partial-failure reconciliation.
+//! `StepChunks`: deterministic verified machine for arbitrary-order `column = 1` step-page chunk
+//! mapping and release coordination.
 //!
-//! `backends/engine/src/storage/pool/arena/split.rs` wraps this machine inside `StepChunkState` so
-//! all step-chunk mapping and release coordination passes exclusively through [`Machine::take`].
+//! Each step-page chunk maps and releases independently off the inference worker threads, so the
+//! mapped chunks form an arbitrary subset of `0..total`. `backends/engine/src/storage/pool/arena/split.rs`
+//! wraps this machine inside `StepChunkState` so every chunk visibility transition passes
+//! exclusively through [`Machine::take`], emitting the exact verified `highest_mapped` index (which
+//! drives `Extent::step_end`) and `leading_mapped` prefix count.
 
 use vstd::prelude::*;
 
@@ -14,94 +17,82 @@ verus! {
 /// Input accepted by [`StepChunks`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StepChunksInput {
-    /// Request to map the next leading chunk toward `target` chunks. Granted with the chunk index
-    /// `mapped` iff `releasing == 0 && mapped < min(target, total)`.
-    TryBeginMap { target: usize },
-    /// Commit completion of mapping and zeroing the chunk returned by `TryBeginMap`.
-    FinishMapChunk,
-    /// Record an active `release_all` invocation entering its drain/release loop.
-    EnterRelease,
-    /// Record a `release_all` invocation exiting (on normal return, error, or unwind).
-    LeaveRelease,
-    /// Record a `release_all` invocation parking outside the VMM gate to await live leases.
-    EnterWaitLeases,
-    /// Record a `release_all` invocation waking from lease wait.
-    LeaveWaitLeases,
-    /// Atomically hide all mapped chunks (`mapped = 0`) once zero live launch leases are observed.
-    ClearMapped,
-    /// Restore only the contiguous leading mapped prefix observed after a partial release failure.
-    ReconcileMapped { surviving: usize },
+    /// Publish `chunk` as mapped and zeroed (`mapped = true`), or hide it before waiting on live
+    /// launch leases and unmapping (`mapped = false`). Out-of-range indices are refused without
+    /// mutating any chunk state.
+    SetMapped { chunk: usize, mapped: bool },
 }
 
 /// Output emitted by [`StepChunks`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StepChunksOutput {
-    /// Mapping the next chunk at `index` may proceed.
-    MapChunk { index: usize },
-    /// Mapping stopped cleanly (either `mapped >= target` or `releasing > 0`).
-    MapStopped { mapped: usize, releasing: usize },
-    /// Updated state snapshot after a lifecycle transition.
-    State { mapped: usize, releasing: usize, waiting_leases: usize },
+    /// State updated for `chunk`.
+    /// - `highest_mapped`: highest index `h < total` currently mapped (`None` if no chunk is
+    ///   mapped), which uniquely determines `Extent::step_end`.
+    /// - `leading_mapped`: length of the contiguous mapped prefix `0..leading_mapped`.
+    Updated {
+        chunk: usize,
+        mapped: bool,
+        highest_mapped: Option<usize>,
+        leading_mapped: usize,
+    },
+    /// Rejected because `chunk >= total`.
+    OutOfRange { chunk: usize, total: usize },
 }
 
-/// Verified state machine owning chunked step-page mapping and release coordination.
+/// Specification predicate: `highest` is the exact highest index `i < s.len()` with `s[i]`.
+pub open spec fn spec_is_highest_mapped(s: Seq<bool>, highest: Option<usize>) -> bool {
+    match highest {
+        Some(h) => {
+            &&& (h as int) < s.len()
+            &&& s[h as int]
+            &&& forall|i: int| (h as int) < i < s.len() ==> !s[i]
+        }
+        None => forall|i: int| 0 <= i < s.len() ==> !s[i],
+    }
+}
+
+/// Specification predicate: `leading` is the exact contiguous mapped prefix length starting at 0.
+pub open spec fn spec_is_leading_mapped(s: Seq<bool>, leading: usize) -> bool {
+    &&& (leading as int) <= s.len()
+    &&& forall|i: int| 0 <= i < (leading as int) ==> s[i]
+    &&& (leading as int) < s.len() ==> !s[leading as int]
+}
+
+/// Verified state machine owning per-chunk step-page visibility and extent-bound invariants.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StepChunks {
-    total: usize,
-    mapped: usize,
-    releasing: usize,
-    waiting_leases: usize,
+    mapped: Vec<bool>,
     outputs: FifoQueue<StepChunksOutput>,
 }
 
 impl StepChunks {
-    /// Structural invariant:
-    /// - `mapped <= total`
-    /// - `waiting_leases <= releasing`
-    /// - `outputs.wf()`
+    /// Structural invariant: the output queue is well-formed.
     pub closed spec fn spec_inv(&self) -> bool {
-        &&& self.mapped <= self.total
-        &&& self.waiting_leases <= self.releasing
-        &&& self.outputs.wf()
+        self.outputs.wf()
+    }
+
+    pub closed spec fn spec_mapped(&self) -> Seq<bool> {
+        self.mapped@
     }
 
     pub closed spec fn spec_total(&self) -> usize {
-        self.total
-    }
-
-    pub closed spec fn spec_mapped(&self) -> usize {
-        self.mapped
-    }
-
-    pub closed spec fn spec_releasing(&self) -> usize {
-        self.releasing
-    }
-
-    pub closed spec fn spec_waiting_leases(&self) -> usize {
-        self.waiting_leases
+        self.mapped@.len() as usize
     }
 
     pub closed spec fn spec_outputs(&self) -> Seq<StepChunksOutput> {
         self.outputs.view()
     }
 
-    /// Creates a new `StepChunks` machine with `total` chunks and `mapped` initially mapped
-    /// leading chunks (clamped to `total`).
-    pub fn new(total: usize, mapped: usize) -> (state: Self)
+    /// Creates a new `StepChunks` machine initialized with the exact per-chunk `mapped` flags.
+    pub fn new(mapped: Vec<bool>) -> (state: Self)
         ensures
             state.inv(),
-            state.spec_total() == total,
-            state.spec_mapped() == (if mapped <= total { mapped } else { total }),
-            state.spec_releasing() == 0,
-            state.spec_waiting_leases() == 0,
+            state.spec_mapped() == mapped@,
             state.spec_outputs().len() == 0,
     {
-        let initial = if mapped <= total { mapped } else { total };
         StepChunks {
-            total,
-            mapped: initial,
-            releasing: 0,
-            waiting_leases: 0,
+            mapped,
             outputs: FifoQueue::new(),
         }
     }
@@ -111,64 +102,67 @@ impl StepChunks {
         requires
             self.inv(),
         ensures
-            n == self.spec_total(),
+            n as int == self.spec_mapped().len(),
     {
-        self.total
+        self.mapped.len()
     }
 
-    /// Leading step-page chunks currently mapped and zeroed.
-    pub fn mapped(&self) -> (n: usize)
+    /// Whether `chunk` is currently mapped (`false` if out of range).
+    pub fn is_mapped(&self, chunk: usize) -> (flag: bool)
         requires
             self.inv(),
         ensures
-            n == self.spec_mapped(),
-            n <= self.spec_total(),
+            flag == (chunk < self.spec_mapped().len() && self.spec_mapped()[chunk as int]),
     {
-        self.mapped
+        if chunk < self.mapped.len() {
+            self.mapped[chunk]
+        } else {
+            false
+        }
     }
 
-    /// Number of active `release_all` invocations draining step-page leases.
-    pub fn releasing(&self) -> (n: usize)
+    /// Highest chunk index currently mapped, or `None` if no chunk is mapped.
+    pub fn highest_mapped(&self) -> (highest: Option<usize>)
         requires
             self.inv(),
         ensures
-            n == self.spec_releasing(),
+            spec_is_highest_mapped(self.spec_mapped(), highest),
     {
-        self.releasing
+        let mut i: usize = self.mapped.len();
+        while i > 0
+            invariant
+                i <= self.mapped@.len(),
+                forall|j: int| (i as int) <= j < self.mapped@.len() ==> !self.mapped@[j],
+            decreases i,
+        {
+            i = i - 1;
+            if self.mapped[i] {
+                return Some(i);
+            }
+        }
+        None
     }
 
-    /// Number of active `release_all` invocations currently awaiting live launch leases.
-    pub fn waiting_leases(&self) -> (n: usize)
+    /// Length of the contiguous prefix of mapped chunks starting at index `0`.
+    pub fn leading_mapped(&self) -> (leading: usize)
         requires
             self.inv(),
         ensures
-            n == self.spec_waiting_leases(),
-            n <= self.spec_releasing(),
+            spec_is_leading_mapped(self.spec_mapped(), leading),
     {
-        self.waiting_leases
-    }
-
-    fn emit_state(&mut self)
-        requires
-            old(self).inv(),
-        ensures
-            final(self).inv(),
-            final(self).spec_total() == old(self).spec_total(),
-            final(self).spec_mapped() == old(self).spec_mapped(),
-            final(self).spec_releasing() == old(self).spec_releasing(),
-            final(self).spec_waiting_leases() == old(self).spec_waiting_leases(),
-            final(self).spec_outputs()
-                == old(self).spec_outputs().push(StepChunksOutput::State {
-                    mapped: old(self).spec_mapped(),
-                    releasing: old(self).spec_releasing(),
-                    waiting_leases: old(self).spec_waiting_leases(),
-                }),
-    {
-        self.outputs.push_back(StepChunksOutput::State {
-            mapped: self.mapped,
-            releasing: self.releasing,
-            waiting_leases: self.waiting_leases,
-        });
+        let mut i: usize = 0;
+        while i < self.mapped.len()
+            invariant
+                i <= self.mapped@.len(),
+                forall|j: int| 0 <= j < (i as int) ==> self.mapped@[j],
+            decreases self.mapped@.len() - i,
+        {
+            if !self.mapped[i] {
+                return i;
+            }
+            i = i + 1;
+        }
+        i
     }
 }
 
@@ -181,98 +175,55 @@ impl Machine for StepChunks {
     }
 
     open spec fn spec_step(pre: Self, post: Self, input: Self::Input) -> bool {
-        &&& post.spec_total() == pre.spec_total()
-        &&& post.spec_mapped() <= post.spec_total()
-        &&& post.spec_waiting_leases() <= post.spec_releasing()
+        &&& post.spec_mapped().len() == pre.spec_mapped().len()
         &&& post.spec_outputs().len() == pre.spec_outputs().len() + 1
         &&& match input {
-            StepChunksInput::TryBeginMap { target } => {
-                let capped = if target <= pre.spec_total() { target } else { pre.spec_total() };
-                &&& post.spec_mapped() == pre.spec_mapped()
-                &&& post.spec_releasing() == pre.spec_releasing()
-                &&& post.spec_waiting_leases() == pre.spec_waiting_leases()
-                &&& if pre.spec_releasing() == 0 && pre.spec_mapped() < capped {
-                    post.spec_outputs().last() == StepChunksOutput::MapChunk {
-                        index: pre.spec_mapped(),
+            StepChunksInput::SetMapped { chunk, mapped } => {
+                if (chunk as int) < pre.spec_mapped().len() {
+                    &&& post.spec_mapped() == pre.spec_mapped().update(chunk as int, mapped)
+                    &&& match post.spec_outputs().last() {
+                        StepChunksOutput::Updated {
+                            chunk: c,
+                            mapped: m,
+                            highest_mapped,
+                            leading_mapped,
+                        } => {
+                            &&& c == chunk
+                            &&& m == mapped
+                            &&& spec_is_highest_mapped(post.spec_mapped(), highest_mapped)
+                            &&& spec_is_leading_mapped(post.spec_mapped(), leading_mapped)
+                        }
+                        _ => false,
                     }
                 } else {
-                    post.spec_outputs().last() == StepChunksOutput::MapStopped {
-                        mapped: pre.spec_mapped(),
-                        releasing: pre.spec_releasing(),
-                    }
+                    &&& post.spec_mapped() == pre.spec_mapped()
+                    &&& post.spec_outputs().last()
+                        == StepChunksOutput::OutOfRange {
+                            chunk,
+                            total: pre.spec_mapped().len() as usize,
+                        }
                 }
             }
-            StepChunksInput::ClearMapped => {
-                &&& post.spec_mapped() == 0
-                &&& post.spec_releasing() == pre.spec_releasing()
-                &&& post.spec_waiting_leases() == pre.spec_waiting_leases()
-            }
-            StepChunksInput::ReconcileMapped { surviving } => {
-                &&& post.spec_mapped() == (if surviving <= pre.spec_total() {
-                    surviving
-                } else {
-                    pre.spec_total()
-                })
-                &&& post.spec_releasing() == pre.spec_releasing()
-                &&& post.spec_waiting_leases() == pre.spec_waiting_leases()
-            }
-            _ => true,
         }
     }
 
     fn take(&mut self, input: StepChunksInput) {
         match input {
-            StepChunksInput::TryBeginMap { target } => {
-                let capped = if target <= self.total { target } else { self.total };
-                if self.releasing == 0 && self.mapped < capped {
-                    self.outputs.push_back(StepChunksOutput::MapChunk { index: self.mapped });
-                } else {
-                    self.outputs.push_back(StepChunksOutput::MapStopped {
-                        mapped: self.mapped,
-                        releasing: self.releasing,
+            StepChunksInput::SetMapped { chunk, mapped } => {
+                if chunk < self.mapped.len() {
+                    self.mapped.set(chunk, mapped);
+                    let highest_mapped = self.highest_mapped();
+                    let leading_mapped = self.leading_mapped();
+                    self.outputs.push_back(StepChunksOutput::Updated {
+                        chunk,
+                        mapped,
+                        highest_mapped,
+                        leading_mapped,
                     });
+                } else {
+                    let total = self.mapped.len();
+                    self.outputs.push_back(StepChunksOutput::OutOfRange { chunk, total });
                 }
-            }
-            StepChunksInput::FinishMapChunk => {
-                if self.mapped < self.total {
-                    self.mapped = self.mapped + 1;
-                }
-                self.emit_state();
-            }
-            StepChunksInput::EnterRelease => {
-                if self.releasing < usize::MAX {
-                    self.releasing = self.releasing + 1;
-                }
-                self.emit_state();
-            }
-            StepChunksInput::LeaveRelease => {
-                if self.releasing > 0 {
-                    self.releasing = self.releasing - 1;
-                    if self.waiting_leases > self.releasing {
-                        self.waiting_leases = self.releasing;
-                    }
-                }
-                self.emit_state();
-            }
-            StepChunksInput::EnterWaitLeases => {
-                if self.waiting_leases < self.releasing {
-                    self.waiting_leases = self.waiting_leases + 1;
-                }
-                self.emit_state();
-            }
-            StepChunksInput::LeaveWaitLeases => {
-                if self.waiting_leases > 0 {
-                    self.waiting_leases = self.waiting_leases - 1;
-                }
-                self.emit_state();
-            }
-            StepChunksInput::ClearMapped => {
-                self.mapped = 0;
-                self.emit_state();
-            }
-            StepChunksInput::ReconcileMapped { surviving } => {
-                self.mapped = if surviving <= self.total { surviving } else { self.total };
-                self.emit_state();
             }
         }
     }
@@ -289,55 +240,67 @@ mod tests {
     use super::*;
 
     #[test]
-    fn step_chunks_gates_map_during_release_and_tracks_lease_waits() {
-        let mut chunks = StepChunks::new(4, 1);
-        assert_eq!(chunks.mapped(), 1);
-        assert_eq!(chunks.releasing(), 0);
-        assert_eq!(chunks.waiting_leases(), 0);
+    fn step_chunks_tracks_arbitrary_order_highest_and_leading_bounds() {
+        let mut chunks = StepChunks::new(vec![true, false, false, false]);
+        assert_eq!(chunks.total(), 4);
+        assert_eq!(chunks.highest_mapped(), Some(0));
+        assert_eq!(chunks.leading_mapped(), 1);
 
-        // Mapping proceeds when `releasing == 0` and `mapped < target`.
-        chunks.take(StepChunksInput::TryBeginMap { target: 3 });
-        assert_eq!(chunks.next(), Some(StepChunksOutput::MapChunk { index: 1 }));
-        chunks.take(StepChunksInput::FinishMapChunk);
+        // Mapping chunk 2 out of order raises highest_mapped without extending leading_mapped.
+        chunks.take(StepChunksInput::SetMapped {
+            chunk: 2,
+            mapped: true,
+        });
         assert_eq!(
             chunks.next(),
-            Some(StepChunksOutput::State {
-                mapped: 2,
-                releasing: 0,
-                waiting_leases: 0,
+            Some(StepChunksOutput::Updated {
+                chunk: 2,
+                mapped: true,
+                highest_mapped: Some(2),
+                leading_mapped: 1,
             })
         );
 
-        // Entering release pauses mapping and allows lease wait tracking.
-        chunks.take(StepChunksInput::EnterRelease);
-        let _ = chunks.next();
-        chunks.take(StepChunksInput::TryBeginMap { target: 4 });
+        // Mapping chunk 1 bridges the gap so leading_mapped advances to 3.
+        chunks.take(StepChunksInput::SetMapped {
+            chunk: 1,
+            mapped: true,
+        });
         assert_eq!(
             chunks.next(),
-            Some(StepChunksOutput::MapStopped {
-                mapped: 2,
-                releasing: 1,
+            Some(StepChunksOutput::Updated {
+                chunk: 1,
+                mapped: true,
+                highest_mapped: Some(2),
+                leading_mapped: 3,
             })
         );
 
-        chunks.take(StepChunksInput::EnterWaitLeases);
-        let _ = chunks.next();
-        assert_eq!(chunks.waiting_leases(), 1);
+        // Unmapping chunk 2 drops highest_mapped to 1 and leading_mapped to 2.
+        chunks.take(StepChunksInput::SetMapped {
+            chunk: 2,
+            mapped: false,
+        });
+        assert_eq!(
+            chunks.next(),
+            Some(StepChunksOutput::Updated {
+                chunk: 2,
+                mapped: false,
+                highest_mapped: Some(1),
+                leading_mapped: 2,
+            })
+        );
 
-        chunks.take(StepChunksInput::LeaveWaitLeases);
-        let _ = chunks.next();
-        assert_eq!(chunks.waiting_leases(), 0);
-
-        chunks.take(StepChunksInput::ClearMapped);
-        let _ = chunks.next();
-        assert_eq!(chunks.mapped(), 0);
-
-        chunks.take(StepChunksInput::ReconcileMapped { surviving: 2 });
-        let _ = chunks.next();
-        assert_eq!(chunks.mapped(), 2);
-
-        chunks.take(StepChunksInput::LeaveRelease);
-        let _ = chunks.next();
-        assert_eq!(chunks.releasing(), 0);
+        // Out-of-range indices are refused without modifying state.
+        chunks.take(StepChunksInput::SetMapped {
+            chunk: 9,
+            mapped: true,
+        });
+        assert_eq!(
+            chunks.next(),
+            Some(StepChunksOutput::OutOfRange { chunk: 9, total: 4 })
+        );
+        assert_eq!(chunks.highest_mapped(), Some(1));
+        assert_eq!(chunks.leading_mapped(), 2);
     }
 }

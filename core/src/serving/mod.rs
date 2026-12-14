@@ -552,6 +552,10 @@ pub enum Input {
     WakeShortage { group: Option<GroupId> },
     /// Marks the pending import of `request` as submitted to the buffer pool.
     ImportSubmitted { request: RequestId },
+    /// Records that the buffer pool answered `request`'s pending import with `Shortage`: clears
+    /// `import_submitted` and either parks `request` (`park = true`) until room is freed or keeps
+    /// it immediately retryable (`park = false`) without waking unrelated shortage-parked requests.
+    ImportShort { request: RequestId, park: bool },
     /// Promotes placed deferred rows (`aside`) back into the open answer and launches them once
     /// ready.
     Rejoin,

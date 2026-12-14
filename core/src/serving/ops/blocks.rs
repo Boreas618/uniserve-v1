@@ -730,6 +730,42 @@ impl Serving {
         }
     }
 
+    /// Records a shortage on `request`'s pending import: clears `import_submitted` and sets
+    /// `shortage_wait = park` on `request` alone, leaving every other request's entry untouched.
+    pub(super) fn import_short(&mut self, request: RequestId, park: bool)
+        requires
+            old(self).spec_inv(),
+        ensures
+            final(self).spec_inv(),
+            final(self).entries@.len() == old(self).entries@.len(),
+            forall|s: int|
+                0 <= s < old(self).entries@.len()
+                && (old(self).entries@[s] is None
+                    || old(self).entries@[s].unwrap().id != request)
+                ==> #[trigger] final(self).entries@[s] == old(self).entries@[s],
+    {
+        let ghost pre = *self;
+        let slot = match self.slot_of(request) {
+            Some(slot) => slot,
+            None => return,
+        };
+        let eligible = match &self.entries[slot] {
+            Some(e) => e.id == request && e.ended.is_none() && matches!(e.handoff, Some(Handoff::Import)),
+            None => false,
+        };
+        if !eligible {
+            return;
+        }
+        if let Some(mut e) = self.take_entry(slot) {
+            e.import_submitted = false;
+            e.shortage_wait = park;
+            self.put_entry(slot, Some(e));
+        }
+        proof {
+            lemma_same_marks(pre, *self, Set::empty());
+        }
+    }
+
     /// Whether `request` has a live pending import currently submitted to the buffer pool.
     pub fn is_import_submitted(&self, request: RequestId) -> (res: bool)
         requires

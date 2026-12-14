@@ -748,6 +748,7 @@ impl Serving {
             Input::DeferShortage { request } => self.defer_shortage(request),
             Input::WakeShortage { group } => self.wake_shortage(group),
             Input::ImportSubmitted { request } => self.import_submitted(request),
+            Input::ImportShort { request, park } => self.import_short(request, park),
             Input::Rejoin => self.rejoin(),
             Input::ResolveShortageStall { returning_groups } => {
                 let _ = self.resolve_shortage_stall(&returning_groups);

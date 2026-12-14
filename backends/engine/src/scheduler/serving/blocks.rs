@@ -2677,8 +2677,9 @@ impl Scheduler {
                 need <= capacity.saturating_sub(held).saturating_sub(reserved)
             });
         if fits_now {
-            // `dispatch_completion` already applied `Completion::Shortage { rollback_pages }` via
-            // `handle_freed`, freeing enough room for an immediate retry on `submit_roomed_imports`.
+            // `Completion::Undone` / `Completion::Shortage` reclaimed enough tentative pages for
+            // an immediate retry of this import alone without broadcast-waking unrelated
+            // shortage-parked requests in any group.
             if let Some(transfer) = self
                 .handoff
                 .imports
@@ -2688,8 +2689,10 @@ impl Scheduler {
                 transfer.shortage_wait = false;
             }
             if !is_move {
-                self.take(Input::DeferShortage { request: req_id });
-                self.take(Input::WakeShortage { group: None });
+                self.take(Input::ImportShort {
+                    request: req_id,
+                    park: false,
+                });
                 self.perform();
             }
             return;
@@ -2703,7 +2706,10 @@ impl Scheduler {
             transfer.shortage_wait = true;
         }
         if !is_move {
-            self.take(Input::DeferShortage { request: req_id });
+            self.take(Input::ImportShort {
+                request: req_id,
+                park: true,
+            });
         }
         if self.expand_for_import_shortage(&needs, &in_flight) {
             return;
