@@ -772,7 +772,16 @@ impl Scheduler {
                         }
                     };
                     if can_grow {
-                        let steady = match self.dual_steady_rw_headroom_bytes(rw, step_demand) {
+                        // Use the full active writable working-set reserve (scheduled step demand,
+                        // next-block + upcoming overwritten checkpoints across all running streams,
+                        // and any deferred shortage/handoff demand) so decode GPUs with many
+                        // running streams proactively expand `kv_rw` before `rw_free` hits zero
+                        // and stalls behind `TailWait::Compact`.
+                        let rw_working_demand = step_demand
+                            .max(self.dual_rw_reserve_bytes(rw))
+                            .saturating_add(self.deferred_shortage_bytes(rw));
+                        let steady = match self.dual_steady_rw_headroom_bytes(rw, rw_working_demand)
+                        {
                             Ok(bytes) => bytes,
                             Err(error) => {
                                 self.fail(error);

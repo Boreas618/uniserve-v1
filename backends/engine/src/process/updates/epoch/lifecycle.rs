@@ -456,21 +456,23 @@ pub(crate) fn ready_promotion(
     epoch: u64,
 ) -> Result<Opening> {
     let mut opening = Opening::default();
-    // Readying grows and resizes the target's dual arenas from the layouts it reads; the pre-copy
-    // waits only on copies of the predecessor's pages, never on this engine's reclaim, so the
-    // structural lock is held throughout.
-    let _held = binding.restructuring();
 
     let began = Instant::now();
-    binding
-        .reserve_serving(background)
-        .context("reserving what the ranks hold in their devices' quotas")?;
-    opening.reserve_ms = elapsed_ms(began);
+    {
+        // Reserve serving quotas and state outstanding growth under the structural lock, then drop
+        // it before multi-second shared-prefix seeding and pre-copy so independent per-group
+        // operations never stall for seconds behind whole-epoch `binding.restructuring()`.
+        let _held = binding.restructuring();
+        binding
+            .reserve_serving(background)
+            .context("reserving what the ranks hold in their devices' quotas")?;
+        opening.reserve_ms = elapsed_ms(began);
 
-    let began = Instant::now();
-    state_growth(schedulers, head, binding, false)
-        .context("stating the parked engine's growth outstanding")?;
-    opening.growth_ms = elapsed_ms(began);
+        let began = Instant::now();
+        state_growth(schedulers, head, binding, false)
+            .context("stating the parked engine's growth outstanding")?;
+        opening.growth_ms = elapsed_ms(began);
+    }
 
     let began = Instant::now();
     // Phase 1: resize all unshared KV regions to their already-granted initial segments so target
@@ -552,6 +554,7 @@ pub(crate) fn ready_promotion(
     // `MapStepChunks` stall. `slots` itself stays unsized during Phases 2-3 so `prefix_seed` and
     // `precopy_beside` can attach all helper and pre-copy owners without hitting slot `Shortage`.
     if !opening.precopied.is_empty() {
+        let _held = binding.restructuring();
         let needed_extra = premap_step_chunks_needed(head, binding, opening.precopied.len())?;
         if needed_extra > 0 {
             binding
@@ -684,6 +687,7 @@ fn resize_unshared_initial(
             has_unshared_kv,
         )
     };
+    let held = binding.restructuring();
     for region in &unshared_dual_rw {
         if let Some((_, rw_units, _, _)) = binding.dual_pool_units(&region.groups, region.rw_num)? {
             let units = rw_units.min(region.max_served);
@@ -733,6 +737,7 @@ fn resize_unshared_initial(
             .map_err(|_| stopped(scheduler))?;
         resizes.push((scheduler, region, replied));
     }
+    drop(held);
     reached(resizes)?;
     Ok((unshared_dual_rw, deployment, has_unshared_kv))
 }
@@ -884,10 +889,7 @@ fn grow_dual_rw_regions(
 ) -> Result<()> {
     struct GrowPlan<'a> {
         region: &'a UnsharedDualRw,
-        initial_owned: u32,
-        initial_mapped: u32,
-        target_owned: u32,
-        deficit_bytes: u64,
+        required: u64,
     }
 
     let mut plans = Vec::new();
@@ -895,127 +897,153 @@ fn grow_dual_rw_regions(
         let Some(&required) = required_bytes.get(&(region.scheduler, region.rw_num)) else {
             continue;
         };
-        let Some(info) = binding.dual_layout(&region.groups, region.rw_num)? else {
-            continue;
-        };
-        let seg_bytes = u64::from(info.seg_units).saturating_mul(region.part_bytes);
-        if info.seg_units == 0 || seg_bytes == 0 || region.part_bytes == 0 {
+        if required == 0 || region.part_bytes == 0 {
             continue;
         }
-        let cur_usable_units = info
-            .owned
-            .saturating_mul(info.seg_units)
-            .saturating_sub(region.reserved);
-        let cur_capacity = u64::from(cur_usable_units).saturating_mul(region.part_bytes);
-        let deficit_bytes = required.saturating_sub(cur_capacity);
-        if deficit_bytes == 0 {
-            continue;
-        }
-        let max_segs = region.max_served.saturating_add(region.reserved) / info.seg_units;
-        let needed_units = u32::try_from(required.div_ceil(region.part_bytes)).unwrap_or(u32::MAX);
-        let needed_total = needed_units
-            .saturating_add(region.reserved)
-            .div_ceil(info.seg_units);
-        // For pre-promote `precopy` sizing, reserve the verified `DualExpandPolicy` writable high-
-        // water cushion (`rw_headroom_units(0, 1) + 2` VMM quanta from `spec_rw_high_units`) above
-        // the exact pre-copied footprint so active continuing decode requests and immediate post-
-        // promote handoffs do not hit `shortage` before post-switch `grow_round` reclaims the
-        // predecessor's GPU quota (`grow_region_to_target` bisects cleanly when coexistence quota
-        // is tighter).
-        let headroom_segs = if purpose == "precopy" {
-            hlse_core::dual_pool::expand::rw_headroom_units(0, 1).saturating_add(2)
-        } else {
-            0
-        };
-        let target_owned = needed_total.saturating_add(headroom_segs).min(max_segs);
-        if target_owned <= info.owned {
-            continue;
-        }
-        tracing::info!(
-            purpose,
-            region = region.rw_num,
-            required_bytes = required,
-            deficit_bytes,
-            initial_owned = info.owned,
-            target_owned,
-            "growing unshared cross-layout kv_rw"
-        );
-        plans.push(GrowPlan {
-            region,
-            initial_owned: info.owned,
-            initial_mapped: info.mapped,
-            target_owned,
-            deficit_bytes,
-        });
+        plans.push(GrowPlan { region, required });
     }
     if plans.is_empty() || crate::process::control::host::epoch_shutting_down() {
         return Ok(());
     }
 
+    // Grow each independent worker-group's unshared `kv_rw` under only its own per-group
+    // structural lock (`restructuring_groups`), releasing the lock before waiting on scheduler
+    // `Resize` replies.
     let slot_ctx = crate::process::control::host::EpochContext::current();
-    let outcomes: Vec<Result<(&UnsharedDualRw, bool)>> = std::thread::scope(|scope| {
+    let outcomes: Vec<Result<Option<(&UnsharedDualRw, u32)>>> = std::thread::scope(|scope| {
         let handles: Vec<_> = plans
             .into_iter()
             .map(|plan| {
                 let slot_ctx = slot_ctx.clone();
-                background.spawn_in(scope, move |background| -> Result<(&UnsharedDualRw, bool)> {
-                    let _ctx = slot_ctx.enter();
-                    let region = plan.region;
-                    let rw_num = region.rw_num;
-                    let groups = &region.groups;
-                    let final_owned = grow_region_to_target(
-                        plan.initial_owned,
-                        plan.initial_mapped,
-                        plan.target_owned,
-                        crate::process::control::host::epoch_shutting_down,
-                        |demand| {
-                            binding
-                                .set_dual_rw_demand(groups, rw_num, demand)
-                                .map_err(anyhow::Error::from)
-                        },
-                        |next_to| {
-                            binding.create_segments(background, groups, rw_num, Some(next_to))?;
-                            Ok(binding
-                                .dual_layout(groups, rw_num)?
-                                .map(|updated| (updated.owned, updated.mapped)))
-                        },
-                        |cur_owned, cur_mapped| {
-                            tracing::info!(
-                                purpose,
-                                region = rw_num,
-                                cur_owned,
-                                target_owned = plan.target_owned,
-                                deficit_bytes = plan.deficit_bytes,
-                                "rolling back partial kv_rw grow after capacity refusal before bisecting"
-                            );
-                            binding
-                                .release_segments_bounded(background, groups, rw_num, cur_owned, cur_mapped)
-                                .map(|_| ())
-                                .map_err(|rollback_error| {
-                                    tracing::error!(
-                                        purpose,
-                                        region = rw_num,
-                                        cur_owned,
-                                        cur_mapped,
-                                        rollback_error = %format!("{rollback_error:#}"),
-                                        "kv_rw rollback failed after capacity refusal; \
-                                         rank segment tables may be asymmetric"
-                                    );
-                                    anyhow::Error::from(rollback_error)
-                                })
-                        },
-                    )?;
-                    if final_owned > plan.initial_owned {
-                        if let Some(updated) = binding.dual_layout(groups, rw_num)?
-                            && updated.parked_owned > 0
-                        {
-                            let _ =
-                                binding.map_free_segments(background, groups, rw_num, updated.parked_owned)?;
+                background.spawn_in(
+                    scope,
+                    move |background| -> Result<Option<(&UnsharedDualRw, u32)>> {
+                        let _ctx = slot_ctx.enter();
+                        let region = plan.region;
+                        let rw_num = region.rw_num;
+                        let groups = &region.groups;
+                        let _held = binding.restructuring_groups(groups);
+
+                        let Some(info) = binding.dual_layout(groups, rw_num)? else {
+                            return Ok(None);
+                        };
+                        let seg_bytes = u64::from(info.seg_units).saturating_mul(region.part_bytes);
+                        if info.seg_units == 0 || seg_bytes == 0 {
+                            return Ok(None);
                         }
-                        return Ok((region, true));
-                    }
-                    Ok((region, false))
-                })
+                        let cur_usable_units = info
+                            .owned
+                            .saturating_mul(info.seg_units)
+                            .saturating_sub(region.reserved);
+                        let cur_capacity =
+                            u64::from(cur_usable_units).saturating_mul(region.part_bytes);
+                        let deficit_bytes = plan.required.saturating_sub(cur_capacity);
+                        if deficit_bytes == 0 {
+                            return Ok(None);
+                        }
+                        let max_segs =
+                            region.max_served.saturating_add(region.reserved) / info.seg_units;
+                        let needed_units = u32::try_from(plan.required.div_ceil(region.part_bytes))
+                            .unwrap_or(u32::MAX);
+                        let needed_total = needed_units
+                            .saturating_add(region.reserved)
+                            .div_ceil(info.seg_units);
+                        // For pre-promote `precopy` sizing, reserve the verified `DualExpandPolicy`
+                        // writable high-water cushion (`rw_headroom_units(0, 1) + 2` VMM quanta
+                        // from `spec_rw_high_units`) above the exact pre-copied footprint so active
+                        // continuing decode requests and immediate post-promote handoffs do not hit
+                        // `shortage` before post-switch `grow_round` reclaims the predecessor's GPU
+                        // quota (`grow_region_to_target` bisects cleanly when coexistence quota is
+                        // tighter).
+                        let headroom_segs = if purpose == "precopy" {
+                            hlse_core::dual_pool::expand::rw_headroom_units(0, 1).saturating_add(2)
+                        } else {
+                            0
+                        };
+                        let target_owned = needed_total.saturating_add(headroom_segs).min(max_segs);
+                        if target_owned <= info.owned {
+                            return Ok(None);
+                        }
+                        tracing::info!(
+                            purpose,
+                            region = rw_num,
+                            required_bytes = plan.required,
+                            deficit_bytes,
+                            initial_owned = info.owned,
+                            target_owned,
+                            "growing unshared cross-layout kv_rw"
+                        );
+
+                        let final_owned = grow_region_to_target(
+                            info.owned,
+                            info.mapped,
+                            target_owned,
+                            crate::process::control::host::epoch_shutting_down,
+                            |demand| {
+                                binding
+                                    .set_dual_rw_demand(groups, rw_num, demand)
+                                    .map_err(anyhow::Error::from)
+                            },
+                            |next_to| {
+                                binding.create_segments(
+                                    background,
+                                    groups,
+                                    rw_num,
+                                    Some(next_to),
+                                )?;
+                                Ok(binding
+                                    .dual_layout(groups, rw_num)?
+                                    .map(|updated| (updated.owned, updated.mapped)))
+                            },
+                            |cur_owned, cur_mapped| {
+                                tracing::info!(
+                                    purpose,
+                                    region = rw_num,
+                                    cur_owned,
+                                    target_owned,
+                                    deficit_bytes,
+                                    "rolling back partial kv_rw grow after capacity refusal before \
+                                     bisecting"
+                                );
+                                binding
+                                    .release_segments_bounded(
+                                        background, groups, rw_num, cur_owned, cur_mapped,
+                                    )
+                                    .map(|_| ())
+                                    .map_err(|rollback_error| {
+                                        tracing::error!(
+                                            purpose,
+                                            region = rw_num,
+                                            cur_owned,
+                                            cur_mapped,
+                                            rollback_error = %format!("{rollback_error:#}"),
+                                            "kv_rw rollback failed after capacity refusal; \
+                                             rank segment tables may be asymmetric"
+                                        );
+                                        anyhow::Error::from(rollback_error)
+                                    })
+                            },
+                        )?;
+                        if final_owned > info.owned {
+                            if let Some(updated) = binding.dual_layout(groups, rw_num)?
+                                && updated.parked_owned > 0
+                            {
+                                let _ = binding.map_free_segments(
+                                    background,
+                                    groups,
+                                    rw_num,
+                                    updated.parked_owned,
+                                )?;
+                            }
+                            binding.place_peers(head, Some(groups))?;
+                            let units = binding
+                                .dual_pool_units(groups, rw_num)?
+                                .map(|(_, rw_units, _, _)| rw_units.min(region.max_served));
+                            return Ok(units.map(|u| (region, u)));
+                        }
+                        Ok(None)
+                    },
+                )
             })
             .collect();
         handles
@@ -1029,22 +1057,17 @@ fn grow_dual_rw_regions(
 
     let mut grow_resizes = Vec::new();
     for outcome in outcomes {
-        let (region, grew) = outcome?;
-        if !grew {
+        let Some((region, units)) = outcome? else {
             continue;
-        }
-        binding.place_peers(head, Some(&region.groups))?;
-        if let Some((_, rw_units, _, _)) = binding.dual_pool_units(&region.groups, region.rw_num)? {
-            let units = rw_units.min(region.max_served);
-            let inbox = schedulers
-                .get(region.scheduler)
-                .ok_or_else(|| stopped(region.scheduler))?;
-            let (reply, replied) = crossbeam_channel::bounded(1);
-            inbox
-                .send(Message::Resize(region.rw_num, units, reply))
-                .map_err(|_| stopped(region.scheduler))?;
-            grow_resizes.push((region.scheduler, region.rw_num, replied));
-        }
+        };
+        let inbox = schedulers
+            .get(region.scheduler)
+            .ok_or_else(|| stopped(region.scheduler))?;
+        let (reply, replied) = crossbeam_channel::bounded(1);
+        inbox
+            .send(Message::Resize(region.rw_num, units, reply))
+            .map_err(|_| stopped(region.scheduler))?;
+        grow_resizes.push((region.scheduler, region.rw_num, replied));
     }
     reached(grow_resizes)?;
     Ok(())

@@ -1160,6 +1160,28 @@ impl EpochLoop {
         else {
             return;
         };
+        // Only an active `Serving` epoch (or an active `complete` `Draining` epoch not currently
+        // promoting, where `Serving::allows_arena_expansion()` enforces `NoExpandDuringDrain` for
+        // lending/shrinking drains) runs asynchronous `ExpandArena` flights on `Lane::Scheduler`.
+        // While `Starting`, `Parked`, or `is_promoting()`, `ready_promotion` explicitly sizes
+        // unshared `kv_rw` regions for `prefix_seed` and `precopy`; dispatching background
+        // `ExpandArena` jobs before admission piles stale multi-segment `kv_rw` growths onto
+        // `Lane::Scheduler` ahead of `Promote`'s `scheduler_barriers()`, stalling promotion by
+        // seconds. Cancel cleanly with `donor_pinned = false` so `DualExpandPolicy` clears its
+        // in-flight slot without poisoning post-promotion expansion.
+        let expand_allowed = matches!(
+            self.control.lifecycle(),
+            hlse_core::epoch::Lifecycle::Serving | hlse_core::epoch::Lifecycle::Draining
+        ) && !self.control.is_promoting();
+        if !expand_allowed {
+            let _ = inbox.send(crate::scheduler::Message::CancelExpand {
+                target,
+                flight_id,
+                free_units: None,
+                donor_pinned: false,
+            });
+            return;
+        }
         let binding = Arc::clone(&engine.execution.binding);
         let switch_host = Arc::clone(&self.storage.switch_host);
         let plans = Arc::clone(&self.storage.plans);
