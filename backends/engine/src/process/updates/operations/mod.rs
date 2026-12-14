@@ -231,324 +231,333 @@ pub(crate) fn shrink_for_limits(
     wait: Duration,
 ) -> Result<()> {
     let needed = |gpu: &[u8; 16]| devices.get(gpu).copied().unwrap_or(0);
-    // The plan and each release are made from the tables and dual layouts read under the
-    // structural lock; the waits for running requests to let the tail go run without it.
-    let mut held = binding.restructuring();
+    let mut pending_releases = crate::process::topology::binding::PendingSegmentReleases::empty();
+    let release_outcome: Result<()> = (|| {
+        // The plan and each release are made from the tables and dual layouts read under the
+        // structural lock; the waits for running requests to let the tail go run without it.
+        let mut held = binding.restructuring();
 
-    // Per region of the KV planes whose release makes room: its index, its number, the
-    // scheduler that resizes it, the first segment released and the units the region keeps,
-    // those below that segment's. Multiple KV regions on the same GPU (such as main KV cache
-    // plus a smaller speculative drafter cache) share the device's memory pool, so bytes freed
-    // by earlier regions count toward later regions' GPU targets and feasibility is checked
-    // across all regions together.
-    let mut releases = Vec::new();
-    let mut freed_by_gpu: BTreeMap<[u8; 16], u64> = BTreeMap::new();
-    let mut gpu_rooms = BTreeMap::new();
-    {
-        let (open, opened) = epoch::session(head)?;
-        let dual_mutable = epoch::dual_mutable_regions(&open);
-        for index in epoch::kv_regions(&open) {
-            let (Some(stated), Some(&(number, _))) =
-                (open.regions.get(index), opened.regions.get(index))
-            else {
-                continue;
-            };
-            let unsegmented = dual_mutable.contains(&index);
-            let groups = epoch::groups_of(&open, index);
-            let table =
-                epoch::region_segment_table(&open, &opened, binding, index, number, &groups)?;
-            let rooms = binding.device_rooms(&groups, number)?;
-            for (gpu, room, _) in &rooms {
-                gpu_rooms.entry(*gpu).or_insert(*room);
-            }
+        // Per region of the KV planes whose release makes room: its index, its number, the
+        // scheduler that resizes it, the first segment released and the units the region keeps,
+        // those below that segment's. Multiple KV regions on the same GPU (such as main KV cache
+        // plus a smaller speculative drafter cache) share the device's memory pool, so bytes freed
+        // by earlier regions count toward later regions' GPU targets and feasibility is checked
+        // across all regions together.
+        let mut releases = Vec::new();
+        let mut freed_by_gpu: BTreeMap<[u8; 16], u64> = BTreeMap::new();
+        let mut gpu_rooms = BTreeMap::new();
+        {
+            let (open, opened) = epoch::session(head)?;
+            let dual_mutable = epoch::dual_mutable_regions(&open);
+            for index in epoch::kv_regions(&open) {
+                let (Some(stated), Some(&(number, _))) =
+                    (open.regions.get(index), opened.regions.get(index))
+                else {
+                    continue;
+                };
+                let unsegmented = dual_mutable.contains(&index);
+                let groups = epoch::groups_of(&open, index);
+                let table =
+                    epoch::region_segment_table(&open, &opened, binding, index, number, &groups)?;
+                let rooms = binding.device_rooms(&groups, number)?;
+                for (gpu, room, _) in &rooms {
+                    gpu_rooms.entry(*gpu).or_insert(*room);
+                }
 
-            // The release from `first` on gives each device the bytes of the segments there,
-            // on top of bytes already planned for release from earlier KV regions on that GPU.
-            let leaves_room = |first: usize| {
-                let units: u64 = table
+                // The release from `first` on gives each device the bytes of the segments there,
+                // on top of bytes already planned for release from earlier KV regions on that GPU.
+                let leaves_room = |first: usize| {
+                    let units: u64 = table
+                        .iter()
+                        .skip(first)
+                        .map(|&(_, _, units)| u64::from(units))
+                        .sum();
+                    rooms.iter().all(|(gpu, room, unit_bytes)| {
+                        let already = freed_by_gpu.get(gpu).copied().unwrap_or(0);
+                        let total_freed = already.saturating_add(units.saturating_mul(*unit_bytes));
+                        room.holds(needed(gpu), total_freed)
+                    })
+                };
+                // Segment 0 holds the unit a pooled table names where a row holds no page: it stays.
+                // If this region alone cannot satisfy every device yet, plan releasing all segments
+                // past segment 0 so its freed bytes contribute toward the shared GPU target.
+                let held = table.len();
+                let first = (1..=held.max(1))
+                    .rev()
+                    .find(|first| leaves_room(*first))
+                    .unwrap_or(1);
+                let Some(&(_, start, _)) = table.get(first) else {
+                    continue;
+                };
+
+                let released_units: u64 = table
                     .iter()
                     .skip(first)
                     .map(|&(_, _, units)| u64::from(units))
                     .sum();
-                rooms.iter().all(|(gpu, room, unit_bytes)| {
-                    let already = freed_by_gpu.get(gpu).copied().unwrap_or(0);
-                    let total_freed = already.saturating_add(units.saturating_mul(*unit_bytes));
-                    room.holds(needed(gpu), total_freed)
-                })
-            };
-            // Segment 0 holds the unit a pooled table names where a row holds no page: it stays.
-            // If this region alone cannot satisfy every device yet, plan releasing all segments
-            // past segment 0 so its freed bytes contribute toward the shared GPU target.
-            let held = table.len();
-            let first = (1..=held.max(1))
-                .rev()
-                .find(|first| leaves_room(*first))
-                .unwrap_or(1);
-            let Some(&(_, start, _)) = table.get(first) else {
-                continue;
-            };
-
-            let released_units: u64 = table
-                .iter()
-                .skip(first)
-                .map(|&(_, _, units)| u64::from(units))
-                .sum();
-            for (gpu, _, unit_bytes) in &rooms {
-                let entry = freed_by_gpu.entry(*gpu).or_insert(0);
-                *entry = entry.saturating_add(released_units.saturating_mul(*unit_bytes));
-            }
-
-            let scheduler = epoch::scheduler_of(&open, &opened, number)?;
-            let kept = start.saturating_sub(stated.reserved);
-            releases.push((
-                index,
-                stated.name.clone(),
-                stated.part_bytes,
-                number,
-                scheduler,
-                first,
-                kept,
-                stated.reserved,
-                table,
-                groups,
-                unsegmented,
-            ));
-        }
-    }
-
-    for (gpu, room) in &gpu_rooms {
-        let freed = freed_by_gpu.get(gpu).copied().unwrap_or(0);
-        if !room.holds(needed(gpu), freed) {
-            bail!(
-                "a release of every KV cache segment past the first across all regions leaves \
-                 a device too little room (by device {devices:?}, freed {freed}): {room:?}"
-            );
-        }
-    }
-
-    for (
-        index,
-        name,
-        part_bytes,
-        number,
-        scheduler,
-        first,
-        kept,
-        reserved,
-        table,
-        groups,
-        unsegmented,
-    ) in releases
-    {
-        // The region gives back its units from the segment's first on; the requests that hold
-        // some of them run on, and the scheduler responds once the region reached the units it
-        // keeps, which it does as they let them go.
-        let inbox = schedulers
-            .get(scheduler)
-            .ok_or_else(|| stopped(scheduler))?;
-
-        let mut dual_info = binding.dual_layout(&groups, number)?;
-        if let Some(info) = dual_info.clone()
-            && info.peer_borrowed > 0
-            && info.seg_units > 0
-        {
-            let peer_deadline = Instant::now() + wait;
-            let ask_peer_bound = |peer_inbox: &Sender<Message>,
-                                  _peer_sched: usize,
-                                  peer_region: u8,
-                                  target_units: u32,
-                                  deadline: Option<Instant>,
-                                  yields: bool| {
-                let bounded = ask(std::slice::from_ref(peer_inbox), |reply| {
-                    Message::Bound(
-                        peer_region,
-                        target_units,
-                        deadline,
-                        if yields {
-                            BoundMode::Yield
-                        } else {
-                            BoundMode::Wait
-                        },
-                        reply,
-                    )
-                })?;
-                Ok(bounded.into_iter().next())
-            };
-            let target = epoch::PeerReturnTarget {
-                index,
-                region: number,
-                reserved,
-                unsegmented,
-                name: &name,
-                scheduler,
-                part_bytes,
-                groups: &groups,
-                info: info.clone(),
-            };
-            let options = epoch::PeerReturnOptions {
-                protect_writable: false,
-                restore_writable_headroom: false,
-                allow_partial_park: false,
-                relocate: false,
-                is_cancelled: &|| false,
-                wait: epoch::TailWait::Bound {
-                    deadline: Some(peer_deadline),
-                    yields: demote,
-                    demote,
-                    ask_bound: &ask_peer_bound,
-                },
-            };
-            match epoch::return_peer_borrowed_tail(
-                background, schedulers, head, binding, &mut held, &target, options,
-            )? {
-                epoch::PeerTailReturn::Ready { layout, .. }
-                | epoch::PeerTailReturn::Rehomed { layout, .. } => {
-                    dual_info = Some(layout);
+                for (gpu, _, unit_bytes) in &rooms {
+                    let entry = freed_by_gpu.entry(*gpu).or_insert(0);
+                    *entry = entry.saturating_add(released_units.saturating_mul(*unit_bytes));
                 }
-                epoch::PeerTailReturn::Held {
-                    units,
-                    reach,
-                    requests,
-                    ..
-                } => bail!(
-                    "peer region {} still borrows {} segments from region {number} (holds {units} \
+
+                let scheduler = epoch::scheduler_of(&open, &opened, number)?;
+                let kept = start.saturating_sub(stated.reserved);
+                releases.push((
+                    index,
+                    stated.name.clone(),
+                    stated.part_bytes,
+                    number,
+                    scheduler,
+                    first,
+                    kept,
+                    stated.reserved,
+                    table,
+                    groups,
+                    unsegmented,
+                ));
+            }
+        }
+
+        for (gpu, room) in &gpu_rooms {
+            let freed = freed_by_gpu.get(gpu).copied().unwrap_or(0);
+            if !room.holds(needed(gpu), freed) {
+                bail!(
+                    "a release of every KV cache segment past the first across all regions leaves \
+                 a device too little room (by device {devices:?}, freed {freed}): {room:?}"
+                );
+            }
+        }
+
+        for (
+            index,
+            name,
+            part_bytes,
+            number,
+            scheduler,
+            first,
+            kept,
+            reserved,
+            table,
+            groups,
+            unsegmented,
+        ) in releases
+        {
+            // The region gives back its units from the segment's first on; the requests that hold
+            // some of them run on, and the scheduler responds once the region reached the units it
+            // keeps, which it does as they let them go.
+            let inbox = schedulers
+                .get(scheduler)
+                .ok_or_else(|| stopped(scheduler))?;
+
+            let mut dual_info = binding.dual_layout(&groups, number)?;
+            if let Some(info) = dual_info.clone()
+                && info.peer_borrowed > 0
+                && info.seg_units > 0
+            {
+                let peer_deadline = Instant::now() + wait;
+                let ask_peer_bound = |peer_inbox: &Sender<Message>,
+                                      _peer_sched: usize,
+                                      peer_region: u8,
+                                      target_units: u32,
+                                      deadline: Option<Instant>,
+                                      yields: bool| {
+                    let bounded = ask(std::slice::from_ref(peer_inbox), |reply| {
+                        Message::Bound(
+                            peer_region,
+                            target_units,
+                            deadline,
+                            if yields {
+                                BoundMode::Yield
+                            } else {
+                                BoundMode::Wait
+                            },
+                            reply,
+                        )
+                    })?;
+                    Ok(bounded.into_iter().next())
+                };
+                let target = epoch::PeerReturnTarget {
+                    index,
+                    region: number,
+                    reserved,
+                    unsegmented,
+                    name: &name,
+                    scheduler,
+                    part_bytes,
+                    groups: &groups,
+                    info: info.clone(),
+                };
+                let options = epoch::PeerReturnOptions {
+                    protect_writable: false,
+                    restore_writable_headroom: false,
+                    allow_partial_park: false,
+                    relocate: false,
+                    is_cancelled: &|| false,
+                    wait: epoch::TailWait::Bound {
+                        deadline: Some(peer_deadline),
+                        yields: demote,
+                        demote,
+                        ask_bound: &ask_peer_bound,
+                    },
+                };
+                match epoch::return_peer_borrowed_tail(
+                    background, schedulers, head, binding, &mut held, &target, options,
+                )? {
+                    epoch::PeerTailReturn::Ready { layout, .. }
+                    | epoch::PeerTailReturn::Rehomed { layout, .. } => {
+                        dual_info = Some(layout);
+                    }
+                    epoch::PeerTailReturn::Held {
+                        units,
+                        reach,
+                        requests,
+                        ..
+                    } => bail!(
+                        "peer region {} still borrows {} segments from region {number} (holds {units} \
                      units after {} s, pages reach unit {reach}, {requests} running requests)",
-                    info.peer_region,
-                    info.peer_borrowed,
-                    wait.as_secs()
-                ),
-                epoch::PeerTailReturn::HeldWritable {
-                    running_reach,
-                    target_units,
-                } => bail!(
-                    "peer region {} still borrows {} segments from region {number} (running reach \
+                        info.peer_region,
+                        info.peer_borrowed,
+                        wait.as_secs()
+                    ),
+                    epoch::PeerTailReturn::HeldWritable {
+                        running_reach,
+                        target_units,
+                    } => bail!(
+                        "peer region {} still borrows {} segments from region {number} (running reach \
                      {running_reach} past {target_units})",
-                    info.peer_region,
-                    info.peer_borrowed
-                ),
-                epoch::PeerTailReturn::Ended { units } => bail!(
-                    "peer region {} holds {units} units while returning borrowed segments of \
+                        info.peer_region,
+                        info.peer_borrowed
+                    ),
+                    epoch::PeerTailReturn::Ended { units } => bail!(
+                        "peer region {} holds {units} units while returning borrowed segments of \
                      region {number}: a drain or new quota ended its bound",
-                    info.peer_region
-                ),
-                epoch::PeerTailReturn::Unkept { requests, failure } => bail!(
-                    "{requests} running requests hold peer region {}'s borrowed pages from region \
+                        info.peer_region
+                    ),
+                    epoch::PeerTailReturn::Unkept { requests, failure } => bail!(
+                        "{requests} running requests hold peer region {}'s borrowed pages from region \
                      {number}, and the host tier cannot keep their KV while they give way: \
                      {failure}",
-                    info.peer_region
-                ),
-                epoch::PeerTailReturn::Cancelled => bail!(
-                    "returning peer region {}'s borrowed segments from region {number} was \
+                        info.peer_region
+                    ),
+                    epoch::PeerTailReturn::Cancelled => bail!(
+                        "returning peer region {}'s borrowed segments from region {number} was \
                      cancelled",
-                    info.peer_region
-                ),
+                        info.peer_region
+                    ),
+                }
             }
-        }
 
-        let needs_mapped_bound = dual_info
-            .as_ref()
-            .is_none_or(|info| (first as u32) < info.mapped);
-        let bounded_mapped = if needs_mapped_bound {
-            let bounded = held.unlocked(|| -> Result<Vec<Bounded>> {
-                if demote {
-                    let demoted = ask(std::slice::from_ref(inbox), |reply| {
-                        Message::Demote(number, kept, reply)
-                    })?;
-                    tracing::info!(
-                        region = number,
-                        kept,
-                        demoted = demoted.first().copied().unwrap_or(0),
-                        "the KV cache demoted the blocks its yield evicts to the host tier"
-                    );
-                }
-                let deadline = Instant::now() + wait;
-                ask(std::slice::from_ref(inbox), |reply| {
-                    Message::Bound(
-                        number,
-                        kept,
-                        Some(deadline),
-                        if demote {
-                            BoundMode::Yield
-                        } else {
-                            BoundMode::Wait
-                        },
-                        reply,
-                    )
-                })
-            })?;
-            // Other structural operations may have run during the wait: the release below works
-            // from the layout as it is now.
-            dual_info = binding.dual_layout(&groups, number)?;
-            match bounded.first() {
-                Some(Bounded::Reached(reached_units)) => {
-                    epoch::bounded_mapped_segments(&table, reserved, *reached_units)
-                }
-                None => u32::try_from(first).unwrap_or(u32::MAX),
-                Some(Bounded::Held {
-                    units,
-                    reach,
-                    requests,
-                    ..
-                }) => bail!(
-                    "region {number} still holds {units} units after {} s, the update's preparation \
+            let needs_mapped_bound = dual_info
+                .as_ref()
+                .is_none_or(|info| (first as u32) < info.mapped);
+            let bounded_mapped = if needs_mapped_bound {
+                let bounded = held.unlocked(|| -> Result<Vec<Bounded>> {
+                    if demote {
+                        let demoted = ask(std::slice::from_ref(inbox), |reply| {
+                            Message::Demote(number, kept, reply)
+                        })?;
+                        tracing::info!(
+                            region = number,
+                            kept,
+                            demoted = demoted.first().copied().unwrap_or(0),
+                            "the KV cache demoted the blocks its yield evicts to the host tier"
+                        );
+                    }
+                    let deadline = Instant::now() + wait;
+                    ask(std::slice::from_ref(inbox), |reply| {
+                        Message::Bound(
+                            number,
+                            kept,
+                            Some(deadline),
+                            if demote {
+                                BoundMode::Yield
+                            } else {
+                                BoundMode::Wait
+                            },
+                            reply,
+                        )
+                    })
+                })?;
+                // Other structural operations may have run during the wait: the release below works
+                // from the layout as it is now.
+                dual_info = binding.dual_layout(&groups, number)?;
+                match bounded.first() {
+                    Some(Bounded::Reached(reached_units)) => {
+                        epoch::bounded_mapped_segments(&table, reserved, *reached_units)
+                    }
+                    None => u32::try_from(first).unwrap_or(u32::MAX),
+                    Some(Bounded::Held {
+                        units,
+                        reach,
+                        requests,
+                        ..
+                    }) => bail!(
+                        "region {number} still holds {units} units after {} s, the update's preparation \
                      bound: its pages reach unit {reach}, {} units ({} bytes of each device) past \
                      the {kept} a release of its tail keeps, and {requests} running requests hold \
                      pages there",
-                    wait.as_secs(),
-                    reach.saturating_sub(kept),
-                    u64::from(reach.saturating_sub(kept)).saturating_mul(part_bytes)
-                ),
-                Some(Bounded::Ended(units)) => bail!(
-                    "region {number} holds {units} units, past the {kept} a release of its tail \
+                        wait.as_secs(),
+                        reach.saturating_sub(kept),
+                        u64::from(reach.saturating_sub(kept)).saturating_mul(part_bytes)
+                    ),
+                    Some(Bounded::Ended(units)) => bail!(
+                        "region {number} holds {units} units, past the {kept} a release of its tail \
                      keeps: a drain or a new quota of the region ended its bound before its requests \
                      let the units past it go"
-                ),
-                Some(Bounded::Unkept { requests, failure }) => bail!(
-                    "{requests} running requests hold region {number}'s pages past the {kept} units \
+                    ),
+                    Some(Bounded::Unkept { requests, failure }) => bail!(
+                        "{requests} running requests hold region {number}'s pages past the {kept} units \
                      a release of its tail keeps, and the host tier cannot keep their KV while they \
                      give way: {failure}"
-                ),
-                Some(Bounded::Short { needs }) => bail!(
-                    "the host reservations of region {number}'s tail hold fewer units than the \
+                    ),
+                    Some(Bounded::Short { needs }) => bail!(
+                        "the host reservations of region {number}'s tail hold fewer units than the \
                      requests past the {kept} units a release keeps need per class: {needs:?}"
-                ),
-            }
-        } else {
-            dual_info
-                .as_ref()
-                .map_or(u32::try_from(first).unwrap_or(u32::MAX), |info| info.mapped)
-        };
-
-        // Withdraw and release the whole tail in one batch: `WeightBinding::release_segments_bounded`
-        // detaches the segments on each rank's worker in <1 ms and performs the CUDA VMM unmaps
-        // and Storage Server retention release off the worker thread, so serving batches keep
-        // running without paying per-chunk RPC/unmap overhead.
-        let (from, withdrawn) = if unsegmented {
-            (first, Ok(()))
-        } else {
-            epoch::withdraw_from(head, index, first)
-        };
-        // What the head withdrew is released whatever stopped the withdrawals.
-        binding.release_segments_bounded(
-            background,
-            &groups,
-            number,
-            u32::try_from(from).unwrap_or(u32::MAX),
-            bounded_mapped,
-        )?;
-        binding.place_peers(head, Some(&groups))?;
-        if let Some(info) = dual_info
-            && let Some(pool) = binding.dual_pool_units_versioned(&groups, number)?
-        {
-            let rw_region = if unsegmented {
-                number
+                    ),
+                }
             } else {
-                info.peer_region
+                dual_info
+                    .as_ref()
+                    .map_or(u32::try_from(first).unwrap_or(u32::MAX), |info| info.mapped)
             };
-            let _ = inbox.send(Message::PoolFree(rw_region, pool.free_units, pool.version));
+
+            // Withdraw and release the whole tail in one batch: `WeightBinding::release_segments_bounded`
+            // detaches the segments on each rank's worker in <1 ms and performs the CUDA VMM unmaps
+            // and Storage Server retention release off the worker thread, so serving batches keep
+            // running without paying per-chunk RPC/unmap overhead.
+            let (from, withdrawn) = if unsegmented {
+                (first, Ok(()))
+            } else {
+                epoch::withdraw_from(head, index, first)
+            };
+            // What the head withdrew is detached under `held`; deferred CUDA VMM unmaps and Storage
+            // Server retention releases run after `held` is dropped.
+            let (_, pending) = binding.release_segments_bounded_deferred(
+                background,
+                &groups,
+                number,
+                u32::try_from(from).unwrap_or(u32::MAX),
+                bounded_mapped,
+            )?;
+            pending_releases.extend(pending);
+            binding.place_peers(head, Some(&groups))?;
+            if let Some(info) = dual_info
+                && let Some(pool) = binding.dual_pool_units_versioned(&groups, number)?
+            {
+                let rw_region = if unsegmented {
+                    number
+                } else {
+                    info.peer_region
+                };
+                let _ = inbox.send(Message::PoolFree(rw_region, pool.free_units, pool.version));
+            }
+            withdrawn.context("withdrawing the KV cache's tail segments")?;
         }
-        withdrawn.context("withdrawing the KV cache's tail segments")?;
-    }
+        Ok(())
+    })();
+    let finish_outcome = pending_releases.finish();
+    release_outcome?;
+    finish_outcome?;
     Ok(())
 }
 

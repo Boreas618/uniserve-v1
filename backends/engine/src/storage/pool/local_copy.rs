@@ -509,6 +509,19 @@ impl PinnedDeviceBuffer {
         self.backing.read_lease(offset, bytes)
     }
 
+    /// Whether `device` has direct VMM read access to this pinned buffer without falling back to
+    /// unbatched `cuMemcpyPeerAsync`.
+    pub(crate) fn is_accessible_from(&self, device: DeviceId) -> bool {
+        if self.device == device {
+            return true;
+        }
+        match &self.backing {
+            PinnedBacking::Storage { storage, .. } => storage.lease().is_accessible_from(device),
+            #[cfg(test)]
+            PinnedBacking::Synthetic { .. } => false,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn read_ptr(&self) -> u64 {
         match &self.backing {

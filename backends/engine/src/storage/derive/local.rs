@@ -113,7 +113,7 @@ pub(super) fn try_derive_local_copy(
         dst_index.insert((record.key, gpu), (idx, device, record.bytes));
     }
 
-    let mut needed_sources: BTreeSet<(Key, Gpu)> = BTreeSet::new();
+    let mut source_readers: BTreeMap<(Key, Gpu), BTreeSet<platform::DeviceId>> = BTreeMap::new();
     for span in spans {
         let (
             Region::Tensor {
@@ -128,14 +128,25 @@ pub(super) fn try_derive_local_copy(
         else {
             return Ok(None);
         };
-        if !gpu_to_device.contains_key(src_gpu) || !dst_index.contains_key(&(*dst_key, *dst_gpu)) {
+        let Some(&(_, dst_device, _)) = dst_index.get(&(*dst_key, *dst_gpu)) else {
+            return Ok(None);
+        };
+        if !gpu_to_device.contains_key(src_gpu) {
             return Ok(None);
         }
-        needed_sources.insert((*src_key, *src_gpu));
+        source_readers
+            .entry((*src_key, *src_gpu))
+            .or_default()
+            .insert(dst_device);
     }
 
-    // Resolve every needed source either from the host's `DeviceBufferRegistry` (zero import) or
-    // by importing its retained `OwnedFd` read-only on `src_device` for the duration of the copy.
+    // Resolve every needed source either from the host's `DeviceBufferRegistry` (zero import when
+    // already accessible from every P2P-capable reader GPU) or by importing its retained `OwnedFd`
+    // read-only on `src_device` with VMM peer read access for its cross-GPU readers. Granting peer
+    // access on the temporary read-only mapping lets `CopyEngine::submit_background` execute all
+    // cross-GPU spans via batched `cuMemcpyBatchAsync_v2` with
+    // `CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE` instead of falling back to serial unbatched
+    // `cuMemcpyPeerAsync` loops that hold `driver_gate` Side B against live serving collectives.
     enum DeriveSource {
         Pinned(crate::storage::pool::local_copy::PinnedDeviceBuffer),
         Imported {
@@ -147,36 +158,40 @@ pub(super) fn try_derive_local_copy(
     }
 
     let registry = store.client().device_buffers();
-    let mut live_sources: HashMap<(Key, Gpu), DeriveSource> =
-        HashMap::with_capacity(needed_sources.len());
-    let mut imported_source_storages: HashMap<usize, Arc<crate::storage::allocation::Storage>> =
+    let mut peer_can_access: HashMap<(platform::DeviceId, platform::DeviceId), bool> =
         HashMap::new();
+    let mut live_sources: HashMap<(Key, Gpu), DeriveSource> =
+        HashMap::with_capacity(source_readers.len());
+    let mut imported_storage_peers: HashMap<
+        usize,
+        (platform::DeviceId, BTreeSet<platform::DeviceId>),
+    > = HashMap::new();
 
-    for (src_key, src_gpu) in needed_sources {
-        if let Some(live) = registry.get(src_key, src_gpu) {
-            live_sources.insert((src_key, src_gpu), DeriveSource::Pinned(live));
-            continue;
-        }
-        let Some(&(storage_idx, offset, bytes)) = sources.tensors.get(&(src_key, src_gpu)) else {
-            return Ok(None);
-        };
+    for ((src_key, src_gpu), readers) in source_readers {
         let &src_device = gpu_to_device
             .get(&src_gpu)
             .ok_or_else(|| Error::Invariant("verified source GPU missing from map".into()))?;
-        if let std::collections::hash_map::Entry::Vacant(slot) =
-            imported_source_storages.entry(storage_idx)
-        {
-            let (_, record, descriptor) = &sources.storages[storage_idx];
-            let mapped = crate::storage::allocation::Storage::map_device(
-                background,
-                descriptor,
-                record.bytes as usize,
-                src_device,
-                &[],
-                platform::Protection::ReadOnly,
-            )?;
-            slot.insert(mapped);
+        let p2p_peers = collect_p2p_peers(src_device, &readers, |dst, src| {
+            *peer_can_access
+                .entry((dst, src))
+                .or_insert_with(|| dst.can_access_peer(src).unwrap_or(false))
+        });
+
+        let retained = sources.tensors.get(&(src_key, src_gpu)).copied();
+        if let Some(live) = registry.get(src_key, src_gpu) {
+            let all_p2p_accessible = p2p_peers.iter().all(|&peer| live.is_accessible_from(peer));
+            if should_use_pinned_source(all_p2p_accessible, retained.is_some()) {
+                live_sources.insert((src_key, src_gpu), DeriveSource::Pinned(live));
+                continue;
+            }
         }
+        let Some((storage_idx, offset, bytes)) = retained else {
+            return Ok(None);
+        };
+        let entry = imported_storage_peers
+            .entry(storage_idx)
+            .or_insert_with(|| (src_device, BTreeSet::new()));
+        entry.1.extend(p2p_peers);
         live_sources.insert(
             (src_key, src_gpu),
             DeriveSource::Imported {
@@ -186,6 +201,30 @@ pub(super) fn try_derive_local_copy(
                 bytes,
             },
         );
+    }
+
+    let mut imported_source_storages: HashMap<usize, Arc<crate::storage::allocation::Storage>> =
+        HashMap::with_capacity(imported_storage_peers.len());
+    for (storage_idx, (src_device, peers)) in imported_storage_peers {
+        let (_, record, descriptor) = &sources.storages[storage_idx];
+        let access: Vec<platform::DeviceId> = peers.into_iter().collect();
+        let mapped = match crate::storage::allocation::Storage::map_device(
+            background,
+            descriptor,
+            record.bytes as usize,
+            src_device,
+            &access,
+            platform::Protection::ReadOnly,
+        ) {
+            Ok(mapped) => mapped,
+            Err(error) => {
+                for existing in imported_source_storages.into_values() {
+                    let _ = existing.release_mapping(background);
+                }
+                return Err(error);
+            }
+        };
+        imported_source_storages.insert(storage_idx, mapped);
     }
 
     // Allocate target storages per destination GPU via `AllocateBatch` concurrently across GPUs
@@ -345,9 +384,7 @@ pub(super) fn try_derive_local_copy(
         }
 
         let op_count = ops.len();
-        let ticket = runtime
-            .copy_engine()
-            .submit_background(background, &ops)?;
+        let ticket = runtime.copy_engine().submit_background(background, &ops)?;
         // Drop local `Pitched` lease clones before waiting so `CopyTicket::wait()` releases the
         // sole remaining `Arc<Storage>` references prior to synchronous `release_mapping()`.
         drop(ops);
@@ -461,6 +498,27 @@ pub(super) fn retain_sources(
     Ok(batch)
 }
 
+/// Selects the distinct remote reader GPUs for `src_device` that support P2P access and should
+/// therefore be granted read-only VMM peer access on temporary local-derive source imports.
+fn collect_p2p_peers(
+    src_device: platform::DeviceId,
+    readers: &BTreeSet<platform::DeviceId>,
+    mut can_access_peer: impl FnMut(platform::DeviceId, platform::DeviceId) -> bool,
+) -> Vec<platform::DeviceId> {
+    readers
+        .iter()
+        .copied()
+        .filter(|&dst| dst != src_device && can_access_peer(dst, src_device))
+        .collect()
+}
+
+/// Decides whether an existing `DeviceBufferRegistry` pinned buffer should be reused directly or
+/// whether local derivation should import the retained descriptor with peer read access so
+/// cross-GPU spans execute via batched `cuMemcpyBatchAsync_v2` rather than `cuMemcpyPeerAsync`.
+const fn should_use_pinned_source(all_p2p_accessible: bool, has_retained_descriptor: bool) -> bool {
+    all_p2p_accessible || !has_retained_descriptor
+}
+
 /// Formats an O(1)-bounded error naming how many required derivation sources at `at` were not
 /// retained by the Storage Server and identifying the first missing key. Keeping the returned
 /// error independent of the total key count ensures the failure always fits in one daemon control
@@ -485,4 +543,36 @@ pub(super) fn format_missing_sources(
         keys.len(),
         first.hex()
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collect_p2p_peers_excludes_self_and_non_p2p_readers() {
+        let src = platform::DeviceId(0);
+        let readers = BTreeSet::from([
+            platform::DeviceId(0),
+            platform::DeviceId(1),
+            platform::DeviceId(2),
+            platform::DeviceId(3),
+        ]);
+        let peers = collect_p2p_peers(src, &readers, |dst, s| {
+            assert_eq!(s, src);
+            dst != platform::DeviceId(2)
+        });
+        assert_eq!(peers, vec![platform::DeviceId(1), platform::DeviceId(3)]);
+    }
+
+    #[test]
+    fn should_use_pinned_source_imports_peer_mapping_when_pinned_lacks_p2p_access() {
+        assert!(should_use_pinned_source(true, true));
+        assert!(should_use_pinned_source(true, false));
+        assert!(should_use_pinned_source(false, false));
+        assert!(
+            !should_use_pinned_source(false, true),
+            "pinned source lacking P2P access must use retained peer-mapped import for batched copy"
+        );
+    }
 }

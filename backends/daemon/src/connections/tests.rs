@@ -892,3 +892,191 @@ async fn oversized_connection_refusal_follows_declared_host_responses() {
 
     shutdown.cancel();
 }
+
+/// Regression for P0 #4 (`req=1053` 600s `ReadTimeout` during S7 epoch switch):
+/// when `restart_engine()` -> `drive_pending()` spawns an async `drive_accept` task while a
+/// multi-chunk request is mid-read, the socket reader (`on_socket_read`) may buffer the remaining
+/// bytes while that spawned call is awaiting the engine (`HandleBytes`). Once the spawned call
+/// returns `ByteDecision::NeedBytes { total }`, `drive_accept` must re-enter its loop and commit
+/// the complete buffered frame instead of returning and stranding the connection forever.
+#[tokio::test]
+async fn need_bytes_re_drives_bytes_buffered_during_in_flight_async_call() {
+    let shutdown = CancellationToken::new();
+    let manager = ConnectionManager::new(1024 * 1024);
+
+    let payload = b"POST /v1/completions HTTP/1.1\r\ncontent-length: 10\r\n\r\n0123456789";
+    let split = 20;
+    let total = payload.len();
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let started_cb = Arc::clone(&started);
+    let release_cb = Arc::clone(&release);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls_cb = Arc::clone(&calls);
+
+    manager.set_consumer(Consumer::Async(Arc::new(move |_id, _gen, bytes| {
+        let started_cb = Arc::clone(&started_cb);
+        let release_cb = Arc::clone(&release_cb);
+        let calls_cb = Arc::clone(&calls_cb);
+        Box::pin(async move {
+            let n = calls_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                // First call arrives from `on_socket_read` with the partial first chunk.
+                return ByteDecision::NeedBytes { total };
+            }
+            if bytes.len() < total {
+                // Second call arrives from `restart_engine() -> drive_pending()` while the rest of
+                // the body is about to be read concurrently by `on_socket_read`.
+                started_cb.notify_one();
+                release_cb.notified().await;
+                return ByteDecision::NeedBytes { total };
+            }
+            ByteDecision::Commit {
+                consumed: total,
+                response: b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok"
+                    .to_vec(),
+                close_after: true,
+            }
+        })
+    })));
+
+    let (srv, mut cli) = UnixStream::pair().unwrap();
+    manager
+        .accept_stream_on(CLIENT_LISTENER, Either::Right(srv), shutdown.clone())
+        .unwrap();
+
+    // Send first chunk; `on_socket_read` calls `drive_accept` -> `NeedBytes { total }`.
+    cli.write_all(&payload[..split]).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while calls.load(std::sync::atomic::Ordering::SeqCst) < 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("first partial read must invoke consumer");
+
+    // Epoch switch triggers `restart_engine()` -> `drive_pending()`, spawning a detached
+    // `drive_accept` task that inspects the partial prefix and awaits the async consumer.
+    manager.restart_engine();
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("restart_engine drive_pending must start in-flight call");
+
+    // While `drive_pending`'s call is in flight, send the rest of the HTTP request.
+    // `on_socket_read` buffers all remaining bytes into the machine, finds a call already in
+    // flight, and goes back to waiting on the socket (client sends nothing further).
+    cli.write_all(&payload[split..]).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let buffered = {
+                let state = service::lock(&manager.state);
+                state
+                    .live
+                    .keys()
+                    .next()
+                    .map(|&id| state.machine.unread(id).len())
+                    .unwrap_or(0)
+            };
+            if buffered == total {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("reader must buffer remaining bytes while async call is in flight");
+
+    // Unblock the in-flight `NeedBytes { total }` call; `drive_accept` must loop and commit the
+    // full frame without waiting for any further socket read.
+    release.notify_one();
+    let resp = tokio::time::timeout(Duration::from_secs(2), read_all(&mut cli))
+        .await
+        .expect("complete request must not strand after concurrent NeedBytes");
+    assert!(
+        String::from_utf8_lossy(&resp).ends_with("ok"),
+        "expected committed response, got: {}",
+        String::from_utf8_lossy(&resp)
+    );
+    shutdown.cancel();
+}
+
+/// A stale-generation `NeedBytes { total }` decision finishing after `restart_engine()` must never
+/// overwrite the new generation's `conn.awaited` threshold and stall smaller frames.
+#[tokio::test]
+async fn stale_generation_need_bytes_does_not_overwrite_new_generation_awaited() {
+    let shutdown = CancellationToken::new();
+    let manager = ConnectionManager::new(1024 * 1024);
+
+    let first_started = Arc::new(tokio::sync::Notify::new());
+    let first_release = Arc::new(tokio::sync::Notify::new());
+    let first_started_cb = Arc::clone(&first_started);
+    let first_release_cb = Arc::clone(&first_release);
+    let seen_gen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_gen_cb = Arc::clone(&seen_gen);
+
+    manager.set_consumer(Consumer::Async(Arc::new(move |_id, generation, bytes| {
+        let first_started_cb = Arc::clone(&first_started_cb);
+        let first_release_cb = Arc::clone(&first_release_cb);
+        let seen_gen_cb = Arc::clone(&seen_gen_cb);
+        Box::pin(async move {
+            let idx = {
+                let mut g = service::lock(&seen_gen_cb);
+                g.push(generation);
+                g.len() - 1
+            };
+            if idx == 0 {
+                // Stale generation blocks until after `restart_engine()`, then returns a huge
+                // `NeedBytes` threshold that must be ignored.
+                first_started_cb.notify_one();
+                first_release_cb.notified().await;
+                return ByteDecision::NeedBytes { total: 999_999 };
+            }
+            if bytes.ends_with(b"\r\n\r\n") {
+                ByteDecision::Commit {
+                    consumed: bytes.len(),
+                    response:
+                        b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\nconnection: close\r\n\r\ndone"
+                            .to_vec(),
+                    close_after: true,
+                }
+            } else {
+                ByteDecision::NeedMore
+            }
+        })
+    })));
+
+    let (srv, mut cli) = UnixStream::pair().unwrap();
+    manager
+        .accept_stream_on(CLIENT_LISTENER, Either::Right(srv), shutdown.clone())
+        .unwrap();
+
+    // Send a partial header to start the old-generation call.
+    cli.write_all(b"GET /v1/models HTTP/1.1\r\n").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), first_started.notified())
+        .await
+        .expect("old-generation call must start");
+
+    // Advance engine generation while the old call is still parked.
+    manager.restart_engine();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while service::lock(&seen_gen).len() < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("new generation must inspect unread bytes");
+
+    // Release the stale call so it returns `NeedBytes { total: 999_999 }`.
+    first_release.notify_one();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // Now finish the small 35-byte request; if stale `awaited = 999_999` leaked onto the new
+    // generation, this would stall forever.
+    cli.write_all(b"host: x\r\n\r\n").await.unwrap();
+    let resp = tokio::time::timeout(Duration::from_secs(2), read_all(&mut cli))
+        .await
+        .expect("stale-generation NeedBytes must not stall new generation");
+    assert!(String::from_utf8_lossy(&resp).ends_with("done"));
+    shutdown.cancel();
+}
