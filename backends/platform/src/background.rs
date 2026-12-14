@@ -127,6 +127,11 @@ impl Reclaim {
             Admission::Slack(slack) => Some(slack),
         }
     }
+
+    /// Whether this background capability currently yields to live serving steps.
+    pub fn yields_to_online(&self) -> bool {
+        self.slack().is_some_and(StepSlack::is_yielding)
+    }
 }
 
 /// The capability of external background work (module documentation).

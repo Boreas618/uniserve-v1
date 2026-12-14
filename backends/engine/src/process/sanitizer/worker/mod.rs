@@ -395,12 +395,17 @@ pub(super) fn spawn_in_process_leader(
     let worker_cancel = Arc::clone(&cancel);
     let worker_progress = Arc::clone(&progress);
     let worker_leader_diag = Arc::clone(&leader_diag);
-    // The worker's driver calls enter the driver's gate at once, as they did before the gate
-    // admitted calls into the slack of online steps: the sanitizer yields to serving by its
-    // least-priority streams and its lowered scheduling priority.
+    // Yield sanitizer background driver ops (graph instantiation, VMM map/unmap, module loads, and
+    // meta-model profiling) into online step slack with the configured GPU duty-cycle budget, and
+    // wake immediately on cancellation so teardown never blocks behind online steps.
+    let slack = platform::step_slack::StepSlack::with_duty_fraction(
+        spec.launch.engine_config.sanitizer.gpu_budget_fraction,
+    );
+    let cancel_slack = slack.clone();
+    cancel.on_cancel(move || cancel_slack.stop());
     let thread = platform::background::spawn(
         std::thread::Builder::new().name("sanitizer-worker".to_owned()),
-        Admission::Immediate,
+        Admission::Slack(slack),
         move |background| {
             lower_current_thread_priority();
             let ctx = isolated_sanitizer_context(base_ctx, Arc::clone(&worker_cancel));
@@ -440,10 +445,16 @@ pub(super) fn spawn_in_process_member(
 ) -> Result<MemberHandle> {
     let base_ctx = EpochContext::current();
     let worker_cancel = Arc::clone(&cancel);
-    // Admitted at once, as the leader's thread is (`spawn_in_process_leader`).
+    // Yield peer sanitizer driver ops into online step slack just as the leader does, waking on
+    // cancellation.
+    let slack = platform::step_slack::StepSlack::with_duty_fraction(
+        spec.launch.engine_config.sanitizer.gpu_budget_fraction,
+    );
+    let cancel_slack = slack.clone();
+    cancel.on_cancel(move || cancel_slack.stop());
     let thread = platform::background::spawn(
         std::thread::Builder::new().name(format!("sanitizer-member-{instance}")),
-        Admission::Immediate,
+        Admission::Slack(slack),
         move |background| {
             lower_current_thread_priority();
             let ctx = isolated_sanitizer_context(base_ctx, Arc::clone(&worker_cancel));

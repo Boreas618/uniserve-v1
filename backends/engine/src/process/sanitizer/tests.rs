@@ -758,6 +758,10 @@ fn row_jsd_properties_and_settings_validation() {
     assert_eq!(defaults.timeout, Duration::from_secs(300));
     assert_eq!(defaults.replay_tokens.get(), 8192);
     assert!((defaults.tolerance - 2.0).abs() < 1e-12);
+    assert!(
+        (defaults.gpu_budget_fraction - proto::config::DEFAULT_SANITIZER_GPU_BUDGET_FRACTION).abs()
+            < 1e-12
+    );
     defaults.validate().unwrap();
 
     let mut bad = defaults;
@@ -771,6 +775,28 @@ fn row_jsd_properties_and_settings_validation() {
     let mut bad_timeout = defaults;
     bad_timeout.timeout = Duration::ZERO;
     assert!(bad_timeout.validate().is_err());
+
+    for invalid_budget in [0.0, -0.1, 1.01, f64::NAN, f64::INFINITY] {
+        let mut bad_budget = defaults;
+        bad_budget.gpu_budget_fraction = invalid_budget;
+        assert!(bad_budget.validate().is_err());
+    }
+    let mut full_budget = defaults;
+    full_budget.gpu_budget_fraction = 1.0;
+    full_budget.validate().unwrap();
+
+    // Wire omitting optional `gpu_budget_fraction` defaults cleanly to `DEFAULT_SANITIZER_GPU_BUDGET_FRACTION`.
+    let mut legacy_wire = defaults.to_wire();
+    legacy_wire.gpu_budget_fraction = None;
+    let decoded = SanitizerConfig::from_wire(&legacy_wire).unwrap();
+    assert!(
+        (decoded.gpu_budget_fraction - proto::config::DEFAULT_SANITIZER_GPU_BUDGET_FRACTION).abs()
+            < 1e-12
+    );
+
+    let mut bad_budget_wire = defaults.to_wire();
+    bad_budget_wire.gpu_budget_fraction = Some(0.0);
+    assert!(SanitizerConfig::from_wire(&bad_budget_wire).is_none());
 
     let mut bad_wire = defaults.to_wire();
     bad_wire.replay_tokens = 0;

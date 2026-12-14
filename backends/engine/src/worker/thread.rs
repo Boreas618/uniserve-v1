@@ -1269,6 +1269,12 @@ impl Thread {
                 if !launch_to_landing.is_zero() {
                     self.step_times
                         .insert(step_shape(index, &batch), launch_to_landing);
+                    if let Some(device) = self.device
+                        && let Some(slots) =
+                            crate::process::control::host::current_sanitizer_slots()
+                    {
+                        slots.record_serving_step(device, launch_to_landing);
+                    }
                 }
                 Ok(ControlFlow::Break(ended))
             }

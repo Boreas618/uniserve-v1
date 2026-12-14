@@ -1298,7 +1298,7 @@ impl Server {
             if let Some(loc) = self.store.names.find_gpu(&gpu) {
                 let overrun = self.reclaim.overrun_on(loc);
                 if overrun > 0 {
-                    self.arm_transfer_context_release(loc, overrun);
+                    self.arm_transfer_context_release_if_overrun_unreclaimable(loc);
                 } else {
                     self.maybe_release_idle_transfer_context(loc);
                 }
@@ -2316,7 +2316,7 @@ impl Server {
                 if let Some(loc) = self.store.names.find_gpu(&gpu) {
                     let overrun = self.reclaim.overrun_on(loc);
                     if overrun > 0 {
-                        self.arm_transfer_context_release(loc, overrun);
+                        self.arm_transfer_context_release_if_overrun_unreclaimable(loc);
                     } else {
                         self.maybe_release_idle_transfer_context(loc);
                     }

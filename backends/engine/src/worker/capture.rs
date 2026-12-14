@@ -415,13 +415,19 @@ impl Capturer {
         };
 
         let slot_ctx = crate::process::control::host::EpochContext::current();
-        // The capture thread plans, captures and instantiates beside its worker: it holds a
-        // capability of its own, admitted as its epoch's background threads are.
-        let admission = slot_ctx.admission();
+        // A capture thread is permanently background work beside its serving worker: it never
+        // launches online steps itself and must keep yielding to live serving steps (both during
+        // co-resident epoch warm-up and during post-promotion generation updates), rather than
+        // sharing the epoch's `StepSlack` which stops yielding once the epoch promotes.
+        let admission =
+            platform::Admission::Slack(platform::step_slack::StepSlack::with_duty_fraction(
+                proto::config::DEFAULT_SANITIZER_GPU_BUDGET_FRACTION,
+            ));
         let thread = platform::background::spawn(
             std::thread::Builder::new().name(name),
             admission,
             move |background| {
+                builder::child::lower_thread_priority();
                 let _ctx = slot_ctx.enter();
                 let _shutdown_on_exit = ShutdownOnExit(Arc::clone(&readiness_thread));
                 // The device's context stays current on the thread, as on its worker's: a native

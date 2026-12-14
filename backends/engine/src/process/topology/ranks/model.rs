@@ -1090,7 +1090,7 @@ impl ModelRunner {
 /// one rank on each: its place along the group's tensor, pipeline and sequence degrees, its share
 /// of the routed experts and its place in the node's expert union, as the build config fixes it
 /// and the daemon's launch places it.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct Member {
     pub(super) tensor_parallel: u32,
     pub(super) tensor_rank: u32,

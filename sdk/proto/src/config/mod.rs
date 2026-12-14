@@ -20,9 +20,10 @@ pub use block::{
 pub use device::{
     BuilderConfig, CudaGraphConfig, DEFAULT_BESIDE_ROWS, DEFAULT_BUILDER_TIMEOUT,
     DEFAULT_HOST_QUEUE_DEPTH, DEFAULT_JOIN_TIMEOUT, DEFAULT_QUEUE_DEPTH,
-    DEFAULT_SANITIZER_REPLAY_TOKENS, DEFAULT_SANITIZER_TIMEOUT, DEFAULT_SANITIZER_TOLERANCE,
-    DEFAULT_WATCHDOG_TIMEOUT, DeviceConfig, DeviceKind, GraphOptions, Kernels, MoeConfig, Package,
-    PeakMemory, RankDevice, SanitizerConfig, WorkerConfig,
+    DEFAULT_SANITIZER_GPU_BUDGET_FRACTION, DEFAULT_SANITIZER_REPLAY_TOKENS,
+    DEFAULT_SANITIZER_TIMEOUT, DEFAULT_SANITIZER_TOLERANCE, DEFAULT_WATCHDOG_TIMEOUT, DeviceConfig,
+    DeviceKind, GraphOptions, Kernels, MoeConfig, Package, PeakMemory, RankDevice, SanitizerConfig,
+    WorkerConfig,
 };
 #[cfg(test)]
 pub(crate) use engine::sample_engine;

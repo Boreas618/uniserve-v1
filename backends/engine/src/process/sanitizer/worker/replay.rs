@@ -48,6 +48,8 @@ pub(super) type RankSuiteResult = (Option<SuiteOutputs>, Option<PoisonTampering>
 pub(super) struct ReplayRun {
     pub(super) phase: &'static str,
     pub(super) verify_poison: bool,
+    /// Configured maximum GPU duty-cycle fraction while overlapping live serving.
+    pub(super) gpu_budget_fraction: f64,
 }
 
 /// Maximum Phase-1 retry attempts when live serving topology changes between snapshot and commit.
@@ -220,6 +222,8 @@ type CachedSanitizerLease = (Vec<(String, u32)>, Arc<CollectiveLeaseHolder>);
 pub(super) struct StepSync {
     ranks: usize,
     cancel: Arc<CancelSignal>,
+    gpu_budget_fraction: f64,
+    duty_slots: Option<Arc<SanitizerSlotRegistry>>,
     state: Mutex<StepSyncState>,
     cv: Condvar,
     /// Lazily activated cluster-wide collective lease holder for multi-GPU `Direct` sanitizer
@@ -229,6 +233,9 @@ pub(super) struct StepSync {
 
 impl Drop for StepSync {
     fn drop(&mut self) {
+        if let Some(slots) = self.duty_slots.take() {
+            slots.leave_duty_tracking();
+        }
         if let Ok(slot) = self.lease_holder.get_mut()
             && let Some((_, holder)) = slot.take()
         {
@@ -268,9 +275,27 @@ impl Drop for StepSyncGuard<'_> {
 
 impl StepSync {
     pub(super) fn new(ranks: usize, cancel: Arc<CancelSignal>) -> Arc<Self> {
+        Self::with_gpu_budget(
+            ranks,
+            cancel,
+            proto::config::DEFAULT_SANITIZER_GPU_BUDGET_FRACTION,
+        )
+    }
+
+    pub(super) fn with_gpu_budget(
+        ranks: usize,
+        cancel: Arc<CancelSignal>,
+        gpu_budget_fraction: f64,
+    ) -> Arc<Self> {
+        let duty_slots = current_sanitizer_slots();
+        if let Some(slots) = duty_slots.as_ref() {
+            slots.enter_duty_tracking();
+        }
         let sync = Arc::new(Self {
             ranks,
             cancel: Arc::clone(&cancel),
+            gpu_budget_fraction,
+            duty_slots,
             state: Mutex::new(StepSyncState {
                 round: 0,
                 arrived: 0,
@@ -291,6 +316,18 @@ impl StepSync {
             }
         });
         sync
+    }
+
+    /// Records completion of one sanitizer GPU step on `device` into the duty-cycle ledger so the
+    /// next overlapping `Job::SanitizerSlot` respects `gpu_budget_fraction`.
+    pub(super) fn record_step_completed(
+        &self,
+        device: DeviceId,
+        fallback_elapsed: std::time::Duration,
+    ) {
+        if let Some(slots) = self.duty_slots.as_ref() {
+            slots.record_completed_step_duty(device, self.gpu_budget_fraction, fallback_elapsed);
+        }
     }
 
     pub(super) fn abort(&self, reason: impl Into<String>) {
@@ -314,6 +351,9 @@ impl StepSync {
     fn abort_from_cancel(&self, reason: impl Into<String>) {
         let reason = reason.into();
         self.withdraw_committed(&reason);
+        if let Some(slots) = self.duty_slots.as_ref() {
+            slots.notify_duty_waiters();
+        }
         let mut state = service::lock(&self.state);
         if state.in_host_dispatch {
             // The host dispatch coordinator monitors `cancel` directly before commit and must let
@@ -731,6 +771,12 @@ fn dispatch_host_step(
         let registry = slots
             .as_ref()
             .ok_or_else(|| anyhow!("sanitizer slot registry absent for a serving overlap"))?;
+        // Pace consecutive overlapping sanitizer steps to the configured GPU duty-cycle budget
+        // before registering or fencing any serving route so live decode streams keep >= (1 - f)
+        // of device time and never experience multi-second sustained TPS cliffs.
+        registry
+            .wait_duty_budget(&local_devices, cancel)
+            .map_err(anyhow::Error::from)?;
         let token = plan.token;
         let extra_peer_groups: Vec<((String, u64, u64), GroupId)> = plan
             .all_peer_groups
@@ -1097,6 +1143,12 @@ pub(super) fn with_quiescent_serving_devices<T>(
         let registry = slots
             .as_ref()
             .ok_or_else(|| anyhow!("sanitizer slot registry absent for a serving overlap"))?;
+        // Pace consecutive overlapping sanitizer steps to the configured GPU duty-cycle budget
+        // before registering or fencing any serving route so live decode streams keep >= (1 - f)
+        // of device time and never experience multi-second sustained TPS cliffs.
+        registry
+            .wait_duty_budget(&unique_devices, cancel)
+            .map_err(anyhow::Error::from)?;
         let token = plan.token;
         let extra_peer_groups: Vec<((String, u64, u64), GroupId)> = plan
             .all_peer_groups
@@ -1813,7 +1865,7 @@ pub(super) fn run_replay_suites_with_forced(
     let graphed_buckets =
         capture_shadow_buckets(background, ranks, candidates.as_deref_mut(), plan, peers)?;
     let cancel = peers.cancel_signal();
-    let sync = StepSync::new(ranks.len(), Arc::clone(cancel));
+    let sync = StepSync::with_gpu_budget(ranks.len(), Arc::clone(cancel), run.gpu_budget_fraction);
 
     // The runner each rank's steps run on: its candidate's replacement, or its own.
     let step_runners: Vec<Arc<Mutex<step::ModelRunner>>> = ranks
@@ -2211,6 +2263,7 @@ impl ReplaySide for RankSide<'_> {
             )?
         };
         let gpu_elapsed = launched.elapsed();
+        sync.record_step_completed(device, gpu_elapsed);
         let Some(staged) = staged else {
             return Ok(None);
         };
