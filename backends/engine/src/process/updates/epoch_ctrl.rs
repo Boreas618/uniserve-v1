@@ -147,6 +147,8 @@ impl EpochLoop {
         let binding = Arc::clone(&engine.execution.binding);
         let switch_host = Arc::clone(&self.storage.switch_host);
         let plans = Arc::clone(&self.storage.plans);
+        let describe_seq = matches!(signal, Signal::DescribeRelease { .. })
+            .then(|| lock(&plans).record_describe());
         let config = self.launch.engine_config.clone();
         self.dispatch(FnJob::new(
             Lane::Handover(gpu),
@@ -163,7 +165,7 @@ impl EpochLoop {
                 let (gpu, result) = match signal {
                     Signal::DescribeRelease { gpu, need } => (
                         gpu,
-                        operations::handover::describe_release(&parts, gpu, need),
+                        operations::handover::describe_release(&parts, gpu, need, describe_seq),
                     ),
                     Signal::Release {
                         gpu,
@@ -249,7 +251,11 @@ impl EpochLoop {
         let Some(engine) = self.engine.as_ref() else {
             return;
         };
-        let plans_active = lock(&self.storage.plans).is_active();
+        let plans_active = {
+            let plans = lock(&self.storage.plans);
+            plans.record_lift(gpu);
+            plans.is_active()
+        };
         // The Storage Server ended the release plan of `gpu`: enqueue plan teardown on the
         // per-GPU FIFO handover lane so it runs strictly after any earlier `DescribeRelease`,
         // `Release`, or `Hand` and before any later `DescribeRelease` on `gpu`, keeping handed
