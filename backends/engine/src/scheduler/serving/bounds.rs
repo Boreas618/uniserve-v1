@@ -714,7 +714,12 @@ impl Scheduler {
     ) {
         self.allocator.bound(arena, Some(bytes));
         let mapping = self.running_owners().into_values().collect();
-        let track_unheld = !mode.yields() && self.tier.stores_any();
+        // `BoundMode::Compact` holds no host reservation (`mode.reservations().is_none()`) and
+        // relocates held tail pages below `bound` rather than offloading arbitrary below-bound
+        // blocks to an attached switch-time host region; tracking `dirty_unheld` there would
+        // submit unreserved `Input::Store`s into a switch host region with zero unreserved slack.
+        let track_unheld =
+            !mode.yields() && !matches!(mode, BoundMode::Compact) && self.tier.stores_any();
         let started_block_id = self.blocks.catalogue.next_id();
         let is_compact = matches!(mode, BoundMode::Compact);
         self.arenas.bounds.push(Bound {

@@ -233,6 +233,9 @@ pub(in crate::scheduler) struct DemoteUnheld {
     /// Unclassified tail blocks awaiting incremental classification into `queued_reclaims`,
     /// `queued_demotes`, or `pending` (`None` once every block has been classified).
     pub(super) unclassified: Option<(Arc<[storage::protocol::CachedBlock]>, usize)>,
+    /// Block keys already classified across incremental slices of this `DemoteUnheld`, matching
+    /// `PendingTailDemand::seen` so multi-page blocks are never double-queued.
+    pub(super) seen: HashSet<Key, FastBuildHasher>,
     /// Pending host-store keys awaited by this region's `DemoteUnheld`, mapped to the exact
     /// `Contexts` block on this region to demote once the store of the key settles.
     pub(super) pending: HashMap<Key, QueuedDemote, FastBuildHasher>,

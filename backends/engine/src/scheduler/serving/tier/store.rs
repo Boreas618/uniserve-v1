@@ -785,7 +785,20 @@ impl Scheduler {
         blocks: &[storage::protocol::CachedBlock],
         reservations: &Reservations,
     ) {
-        let (reclaims, live_unheld) = self.region_unheld_tail_candidates(blocks);
+        let unique: Vec<storage::protocol::CachedBlock> = {
+            let Some(demote) = self.tier.demoting_unheld.get_mut(&region) else {
+                return;
+            };
+            blocks
+                .iter()
+                .filter(|cached| demote.seen.insert(cached.key))
+                .cloned()
+                .collect()
+        };
+        if unique.is_empty() {
+            return;
+        }
+        let (reclaims, live_unheld) = self.region_unheld_tail_candidates(&unique);
         let mut joined_pending: Vec<QueuedDemote> = Vec::new();
         let mut queued: Vec<(GroupId, u8, QueuedDemote)> = Vec::new();
         for candidate in live_unheld {
@@ -1175,6 +1188,7 @@ impl Scheduler {
                     reply,
                     reservations,
                     unclassified: Some((blocks, 0)),
+                    seen: HashSet::with_hasher(FastBuildHasher),
                     pending: HashMap::with_hasher(FastBuildHasher),
                     queued_reclaims: VecDeque::new(),
                     queued_demotes: BTreeMap::new(),
@@ -1192,6 +1206,7 @@ impl Scheduler {
                 reply,
                 reservations: reservations.clone(),
                 unclassified: None,
+                seen: HashSet::with_hasher(FastBuildHasher),
                 pending: HashMap::with_hasher(FastBuildHasher),
                 queued_reclaims: VecDeque::new(),
                 queued_demotes: BTreeMap::new(),

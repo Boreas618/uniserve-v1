@@ -5368,6 +5368,97 @@ fn compact_bound_waits_for_in_flight_store_copy_and_retries_on_finish() {
     );
 }
 
+/// Regression for `#1150`/`#1152`/`#1153`:
+/// 1. `BoundMode::Compact` holds no host reservation (`mode.reservations().is_none()`), so it
+///    must NOT enable `track_unheld` or submit unreserved `Request::Store`s into an attached
+///    switch-time host region when a block loses its last holder during compaction.
+/// 2. `Message::TailDemand(blocks, true)` counts both unheld and currently-held live tail blocks
+///    (and `DemoteUnheld` deduplicates repeated block keys across slices), so blocks held at
+///    `TailDemand` time that lose their last holder before `DemoteUnheld` never exceed the
+///    reserved unit count.
+#[test]
+fn compact_bound_skips_unreserved_offload_and_demote_unheld_deduplicates_keys() {
+    const SEG_UNITS: u32 = 4;
+    let (mut sched, mut pool, _) = make_dual_host_tier_scheduler(SEG_UNITS);
+    let key = Key([0xCD; 32]);
+    finish_listing(&mut sched, &mut pool, vec![(key, 0, 16, 0, 1, 0)]);
+
+    // Start `BoundMode::Compact` on `kv_ro` (arena 1) while a host tier is attached and notify
+    // that `key` lost its last holder: `Compact` must NOT queue unreserved `dirty_unheld` stores.
+    let (bound_tx, _bound_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Bound(
+        1,
+        SEG_UNITS,
+        None,
+        crate::scheduler::BoundMode::Compact,
+        bound_tx,
+    ));
+    sched.note_unheld_key_for_bounds(key);
+    sched.step();
+    let compact_stores: Vec<_> = drain_requests(&mut pool)
+        .into_iter()
+        .filter(|(_, req)| matches!(req, PoolRequest::Store { .. }))
+        .collect();
+    assert!(
+        compact_stores.is_empty(),
+        "BoundMode::Compact must not submit unreserved host stores on note_unheld_key_for_bounds: {compact_stores:?}"
+    );
+    sched.apply(Message::LiftBound(Some(1)));
+    sched.step();
+    let _ = drain_requests(&mut pool);
+
+    // Duplicate `CachedBlock` entries for the same `key` in `TailPages`: `TailDemand(..., true)`
+    // counts 1 unit and `DemoteUnheld` submits only 1 `Request::Store` (never double-queueing).
+    let dup_blocks: Arc<[storage::protocol::CachedBlock]> = vec![
+        storage::protocol::CachedBlock {
+            group: GroupId(0),
+            class: 0,
+            key,
+            offset: u64::from(SEG_UNITS) * PAGE,
+            hosted: false,
+        },
+        storage::protocol::CachedBlock {
+            group: GroupId(0),
+            class: 0,
+            key,
+            offset: u64::from(SEG_UNITS + 1) * PAGE,
+            hosted: false,
+        },
+    ]
+    .into();
+    let (td_tx, td_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::TailDemand(Arc::clone(&dup_blocks), true, td_tx));
+    sched.step();
+    assert_eq!(td_rx.try_recv(), Ok(vec![1]));
+
+    let (dem_tx, _dem_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::DemoteUnheld(
+        1,
+        dup_blocks,
+        Reservations::new(vec![(0, 77, 1)]),
+        dem_tx,
+    ));
+    sched.step();
+    let store_keys: Vec<Key> = drain_requests(&mut pool)
+        .into_iter()
+        .filter_map(|(_, req)| match req {
+            PoolRequest::Store {
+                keys, reservation, ..
+            } => {
+                assert_eq!(reservation, Some(77));
+                Some(keys)
+            }
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(
+        store_keys,
+        vec![key],
+        "DemoteUnheld must deduplicate repeated block keys across tail entries"
+    );
+}
+
 /// Regression for `#790`: when `kv_ro` is marked `DonorPinned` and host-loading requests are
 /// stranded in `loading.short` with zero `Request::Load`s in flight, releasing a read pin on
 /// `kv_ro` (here a `Request::Store` `Finish` calling `expand_donor_freed(ro)`) must clear
