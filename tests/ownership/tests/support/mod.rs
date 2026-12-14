@@ -184,6 +184,15 @@ impl Pool {
             for output in outputs {
                 match output {
                     Output::Completion {
+                        id: RequestId(0),
+                        completion: Completion::Undone { pages },
+                        ..
+                    } => {
+                        for page in pages {
+                            assert!(self.free.insert(page.offset), "a page is freed once");
+                        }
+                    }
+                    Output::Completion {
                         id: answered,
                         completion,
                         ..

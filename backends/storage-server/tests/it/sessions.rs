@@ -297,7 +297,7 @@ impl Scheduler {
                 });
                 None
             }
-            (RequestId(0), Completion::Freed { pages }) => {
+            (RequestId(0), Completion::Freed { pages } | Completion::Undone { pages }) => {
                 self.allocator.free(&pages);
                 None
             }

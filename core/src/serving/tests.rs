@@ -2299,7 +2299,7 @@ fn pending_import_order_and_admission_gate() {
 
 #[test]
 fn import_short_retry_and_park_leave_other_shortage_parked_requests_untouched() {
-    let mut s = serving(2);
+    let mut s = serving_on(2, 2);
     let a = Arrival {
         request: RequestId(10),
         context: NewRequest {
