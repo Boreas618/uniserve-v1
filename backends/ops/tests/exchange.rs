@@ -588,10 +588,11 @@ fn alltoall_rank(
         .with_context(|| unsafe { suspend(&mut call, std::ptr::null_mut()) })
         .unwrap();
     if suspended == 0 {
-        // SAFETY: as above.
+        // SAFETY: as above; `hlse_expert_exchange_restore` clears its storage on the caller's
+        // non-null CUDA stream.
         let restored = device
             .stream
-            .with_context(|| unsafe { restore(&mut call, std::ptr::null_mut()) })
+            .with_context(|| unsafe { restore(&mut call, device.stream.raw() as *mut c_void) })
             .unwrap();
         assert_eq!(
             restored,

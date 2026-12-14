@@ -582,6 +582,10 @@ fn released_on_gpus(directory: &Path, epoch: u64, devices: &[u32]) -> EngineArgs
     launch.requests = format!("unix:{}", directory.join("requests.sock").display());
     launch.processes = format!("unix:{}", directory.join("processes.sock").display());
     launch.devices = devices.to_vec();
+    // These tests verify zero-checkpoint weight derivation across three GPUs without serving
+    // requests; the default 2x host KV tier across three large-memory GPUs reserves >800 GiB of
+    // host RAM unnecessarily.
+    launch.engine_config.kv_cache.host_tier = false;
     let ranks = devices.len();
     let parallel = &mut launch.engine_config.parallel;
     parallel.tensor_parallel_size = std::num::NonZeroUsize::new(ranks).unwrap();
