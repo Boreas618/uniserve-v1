@@ -2,7 +2,8 @@
 //!
 //! The built-in kernel loads a whole row into one program's registers, its tile the row rounded
 //! up to a power of two; this one holds a chunk of elements whatever the row's width, and traverses
-//! the row twice: once to add the residual and sum the squares, once to normalize. The chunk's
+//! the row twice: once to sum the squares of the FP32 residual sum, once to write the updated
+//! residual and normalize from that same FP32 sum (avoiding BF16 double-rounding). The chunk's
 //! width is the package's parameter, which the deployment states in its `register` call. A
 //! deployment that registers it replaces every `add_rms_norm` call of its model.
 //!
