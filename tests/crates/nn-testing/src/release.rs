@@ -10,9 +10,10 @@
 //! A release that cannot be resolved fails the test, naming the repository: a test that reads a
 //! release never passes without it.
 
+use std::io::ErrorKind;
 use std::path::PathBuf;
 
-use hf_hub::api::sync::ApiBuilder;
+use hf_hub::api::sync::{ApiBuilder, ApiError};
 use hf_hub::{Cache, Repo, RepoType};
 use weights::{Checkpoint, Library, Source, Sources};
 
@@ -80,6 +81,12 @@ impl Release {
         }
 
         let cache = cache();
+        assert!(
+            !(std::fs::symlink_metadata(cache.path()).is_ok() && !cache.path().exists()),
+            "{self}: Hugging Face cache path {} is a broken symlink; fix it or set \
+             HLSE_MODELS_DIR / HF_HUB_CACHE",
+            cache.path().display()
+        );
         let repo = Repo::new(self.repository.to_owned(), RepoType::Model);
         if let Some(resolved) = cached_snapshot(&cache, &repo) {
             return resolved;
@@ -107,10 +114,22 @@ impl Release {
         let snapshot = repo_cache.pointer_path(&listing.sha);
 
         for sibling in &listing.siblings {
-            if !snapshot.join(&sibling.rfilename).exists() {
-                remote.download(&sibling.rfilename).unwrap_or_else(|error| {
-                    panic!("{self}: fetching {}: {error}", sibling.rfilename)
-                });
+            let target = snapshot.join(&sibling.rfilename);
+            if !target.exists() {
+                // `hf-hub`'s `symlink_or_rename` checks `dst.exists()` and calls `symlink`, which
+                // fails with `AlreadyExists` on a dangling symlink or when a concurrent process
+                // links the same sibling first.
+                if std::fs::symlink_metadata(&target).is_ok() {
+                    let _ = std::fs::remove_file(&target);
+                }
+                match remote.download(&sibling.rfilename) {
+                    Ok(_) => {}
+                    Err(ApiError::IoError(error))
+                        if error.kind() == ErrorKind::AlreadyExists && target.exists() => {}
+                    Err(error) => {
+                        panic!("{self}: fetching {}: {error}", sibling.rfilename)
+                    }
+                }
             }
         }
         let _ = repo_cache.create_ref(&listing.sha);

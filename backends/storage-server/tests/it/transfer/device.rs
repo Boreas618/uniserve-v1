@@ -279,16 +279,15 @@ fn a_server_without_a_calibration_derives_within_a_gpu() {
 #[ignore = "[hw:gpu1] requires a CUDA device"]
 fn a_server_naming_no_calibration_records_the_host_beside_an_idle_context() {
     use storage_server::transfer::Calibration;
-    use storage_server::transfer::calibration::FORMAT;
+    use storage_server::transfer::calibration::{FORMAT, quiet};
 
     let directory = tempfile::tempdir().unwrap();
     let record = directory.path().join("hlse/transfer-calibration.json");
     let settings = ::storage::Settings::default();
     assert_eq!(settings.server.transfer_calibration, None);
     let [device] = gpus::<1>();
-    let gpu = LinkEnd::Device {
-        gpu: device.uuid().unwrap().0,
-    };
+    let uuid = device.uuid().unwrap();
+    let gpu = LinkEnd::Device { gpu: uuid.0 };
     let children = |record: &std::path::Path| {
         storage_server::Children::of(
             crate::server::helper(),
@@ -302,6 +301,21 @@ fn a_server_naming_no_calibration_records_the_host_beside_an_idle_context() {
 
     // This process holds a context on the GPU and runs nothing there.
     let held = platform::PrimaryContext::retain(device).unwrap();
+    // `quiet::Window` for `Side::Before` counts the first NVML utilization sample taken after it
+    // opens, whose lookback period (up to `SAMPLE_PERIOD_LIMIT`) can still cover a preceding GPU
+    // test in the same suite. Wait until NVML reports a fresh post-retain sample at 0% so the
+    // test's idle-GPU precondition holds before `children` measures the host.
+    let nvml = platform::Nvml::init().unwrap();
+    let quiet_since = std::time::SystemTime::now();
+    let quiet_deadline = Instant::now() + quiet::SAMPLE_PERIOD_LIMIT * 4;
+    while Instant::now() < quiet_deadline {
+        let samples = nvml.utilization_samples(uuid, quiet_since).unwrap();
+        if samples.len() >= 2 && samples.last().is_some_and(|sample| sample.percent == 0) {
+            break;
+        }
+        std::thread::sleep(quiet::WINDOW / 10);
+    }
+    drop(nvml);
     let measuring = children(&record);
     let measured = Calibration::read(&record).unwrap();
     assert_eq!(measured.format, FORMAT);
