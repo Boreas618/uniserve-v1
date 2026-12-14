@@ -2037,7 +2037,7 @@ fn ask_resizes_bounds_a_remote_group_s_slots_by_the_chunks_its_peer_maps() {
         // The `slots` resize and the chunk statements one `ask_resizes` sends the scheduler.
         let (tx, rx) = crossbeam_channel::unbounded();
         let resize = || {
-            let (resizing, _) =
+            let (resizing, wait_before_resume) =
                 super::ask_resizes(background, std::slice::from_ref(&tx), &head, &binding).unwrap();
             let mut resized_slots = None;
             let mut statements = Vec::new();
@@ -2054,14 +2054,20 @@ fn ask_resizes_bounds_a_remote_group_s_slots_by_the_chunks_its_peer_maps() {
                 }
             }
             let _ = super::reached(resizing).unwrap();
-            (resized_slots, statements)
+            (resized_slots, statements, wait_before_resume)
         };
 
         // The peer maps no chunk: it grows once, and `slots` is bounded to the 16 slots of chunks 0
-        // and 1.
-        let (resized_slots, statements) = resize();
+        // and 1. Shrinking epoch-private `slots` (64 -> 16) must NOT set `wait_before_resume`,
+        // because `Message::StepChunks` and `Message::Resize` precede `Message::Resume` in FIFO
+        // order and waiting on `slots` would stall promotion behind streaming pre-copy imports.
+        let (resized_slots, statements, wait_before_resume) = resize();
         assert_eq!(grow_calls.load(Ordering::Acquire), 1);
         assert_eq!(resized_slots, Some(16));
+        assert!(
+            !wait_before_resume,
+            "epoch-private slots shrink (64 -> 16) must not force wait_before_resume at Promote"
+        );
         assert_eq!(
             statements,
             vec![(G_REMOTE, stated(&BTreeSet::from([0, 1])))]
@@ -2070,9 +2076,13 @@ fn ask_resizes_bounds_a_remote_group_s_slots_by_the_chunks_its_peer_maps() {
         // The peer maps chunks 0 to 2 and chunk 4: nothing grows, `slots` is bounded to the 24 slots
         // before the gap, and the scheduler learns of chunk 4 too.
         *peer_chunks.lock().unwrap() = BTreeSet::from([0, 1, 2, 4]);
-        let (resized_slots, statements) = resize();
+        let (resized_slots, statements, wait_before_resume) = resize();
         assert_eq!(grow_calls.load(Ordering::Acquire), 1);
         assert_eq!(resized_slots, Some(24));
+        assert!(
+            !wait_before_resume,
+            "epoch-private slots shrink (64 -> 24) must not force wait_before_resume at Promote"
+        );
         assert_eq!(
             statements,
             vec![(G_REMOTE, stated(&BTreeSet::from([0, 1, 2, 4])))]

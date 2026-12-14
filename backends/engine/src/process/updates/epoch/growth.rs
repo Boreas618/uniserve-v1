@@ -49,12 +49,14 @@ pub(crate) fn grow_round(
     // region"` overlap while another session drains or shrinks never freezes `BufferPool::mapped`
     // for the rest of the engine's lifetime.
     blocked_grants.clear();
-    // Pre-map the unmapped step-page chunks that fit in live GPU room strictly off worker
-    // threads BEFORE `grow_regions` resizes `group.slots` up to the leading slots they back
-    // (`StepChunks::leading_slots`), and before the KV planes take that room: the memory the
-    // leaving epoch's step-chunk releases freed backs the request slots of the epoch that takes
-    // its requests over, so every request that moved has a slot before the cache grows.
-    let step_mapped = binding.grow_step_pages(background)? as usize;
+    // Pre-map at most `round` unmapped leading step-page chunks per rank that fit in live GPU room
+    // strictly off worker threads BEFORE `grow_regions` resizes `group.slots` up to the leading
+    // slots they back (`StepChunks::leading_slots`), and before the KV planes take that room:
+    // bounding by `round` (`1 -> 2 -> 4 -> ...`) maps the immediately needed handoff chunk first
+    // (<3ms) and avoids flooding the driver/stream with all remaining unused step-page chunks
+    // during the live post-promotion switch window.
+    let step_mapped =
+        binding.grow_step_pages_bounded(background, Some(round.max(1) as usize))? as usize;
 
     let mut group_buckets: Vec<Vec<GroupId>> = device_regions(head)?
         .into_iter()
