@@ -3646,7 +3646,7 @@ fn finish_dual_retire(
                 "epoch cancelled while draining dual-arena retire",
             ));
         }
-        let (pending, extent, target_bytes, wait_ro, _) = {
+        let (in_flight_work, extent, target_bytes, wait_ro, _) = {
             let mut guard = lock(cache);
             match guard.take_dual_retire_drain() {
                 Ok(drain) => drain,
@@ -3656,11 +3656,11 @@ fn finish_dual_retire(
                 }
             }
         };
-        for event in pending {
-            if let Err(error) = event.wait() {
-                lock(cache).cancel_dual_retire();
-                return Err(error.into());
-            }
+        if let Err(error) = in_flight_work.wait_empty(extent.cancel()) {
+            lock(cache).cancel_dual_retire();
+            return Err(Error::Invalid(format!(
+                "in-flight async KV work drain aborted before {what}: {error}"
+            )));
         }
         let lease_wait = if wait_ro {
             extent.wait_ro_returned(target_bytes)

@@ -3,9 +3,9 @@
 use std::sync::Arc;
 
 use hlse_core::dual_pool::{DualPoolOutput, MigrateDir, Subregion};
-use platform::{Event, Pending, Recording};
+use platform::{Event, Recording};
 
-use super::arena::{Extent, RestoreKind, SplitRelease, SplitRestore};
+use super::arena::{Extent, InFlightWork, RestoreKind, SplitRelease, SplitRestore};
 use super::info;
 use super::{CacheRegions, KvStorage, Placement};
 use crate::error::{Error, Result};
@@ -19,8 +19,8 @@ pub(crate) type DualRetirePlan = (Arc<Storage>, Subregion, usize, DualPoolOutput
 pub(crate) type DualUnparkPlan = (Arc<Storage>, Subregion, Vec<usize>, DualPoolOutput);
 
 /// Event-driven drain snapshot for an active dual-arena retire:
-/// `(pending_events, extent, target_bytes, wait_ro, needs_publish)`.
-pub(crate) type DualRetireDrain = (Vec<Event<Pending>>, Extent, u64, bool, bool);
+/// `(in_flight_work, extent, target_bytes, wait_ro, needs_publish)`.
+pub(crate) type DualRetireDrain = (InFlightWork, Extent, u64, bool, bool);
 
 impl KvStorage {
     /// Held segment counts `(ro_held, rw_held)` in `"always"` mode, or `None` in single-arena mode.
@@ -196,47 +196,41 @@ impl KvStorage {
         self.arena.begin_migrate_segments(direction, count)
     }
 
-    /// Non-blocking reclamation of completed GPU fill/state-restore events retained in
-    /// `self.in_flight_work` and completed [`SmCopier`] descriptor slices.
+    /// Non-blocking reclamation of completed [`SmCopier`] descriptor slices.
     pub(super) fn reclaim_work(&mut self) -> Result<()> {
-        while let Some(front) = self.in_flight_work.front_mut() {
-            if !front.is_complete()? {
-                break;
-            }
-            self.in_flight_work.pop_front();
-        }
         self.publisher.reclaim_completed()?;
         Ok(())
     }
 
-    /// Records `event` as an [`Event<Pending>`] and retains it until the GPU stream passes it so
-    /// every `Extent` / `DualMapping` lease held by `event` outlives the asynchronous GPU work.
-    pub(super) fn retain_work(&mut self, event: Event<Recording>) -> Result<()> {
+    /// Records `event` as a blocking [`Event<Pending>`] and hands it immediately to the per-device
+    /// `cuda-reclaim-pa` waiter thread (`platform::reclaim::park` on drop), binding an
+    /// [`InFlightWorkGuard`] alongside its `Extent` / `DualMapping` leases.
+    ///
+    /// Because hardware completion is actively awaited on `cuda-reclaim-pa` rather than parked in
+    /// a passive `VecDeque` that only worker steps poll, all `Extent` launch leases and
+    /// `InFlightWork` counts drop as soon as the GPU finishes—even when all worker threads are
+    /// idle after `Drain`—eliminating deadlocks in `StepGrowHandle::release`
+    /// (`Extent::wait_launched_before`) and `SplitRelease` / `DualPool` retire.
+    pub(super) fn retain_work(&mut self, mut event: Event<Recording>) -> Result<()> {
         self.reclaim_work()?;
-        self.in_flight_work.push_back(event.record()?);
+        event.hold_guard(self.in_flight_work.enter());
+        drop(event.record()?);
         Ok(())
     }
 
-    /// Detaches all pending GPU events recorded by asynchronous page fills (such as demand-paged
-    /// step-page zeroing) so callers can await completion outside `Mutex<KvStorage>` before
-    /// unmapping step-page segments.
-    pub(crate) fn take_in_flight_work(&mut self) -> Vec<Event<Pending>> {
-        self.in_flight_work.drain(..).collect()
-    }
-
-    /// Detaches all pending GPU events and returns the [`Extent`] drain target for an active
-    /// dual-arena retire so the caller can await GPU event completion and [`Extent`]'s condvar
-    /// outside `Mutex<KvStorage>` without polling or `thread::sleep`.
-    ///
-    /// Always drains `self.in_flight_work` unconditionally (for every `RetireKind`, including
-    /// `Park(Mutable)`), because `cleared_rw` fills and `copy_states` targeting `MutableArena`
-    /// hold live `Extent` launch leases inside `in_flight_work` that must complete and drop
-    /// before `Extent::wait_returned` can finish.
+    /// Returns the active async-work tracker and [`Extent`] drain target for an active dual-arena
+    /// retire so the caller can await GPU work completion and [`Extent`] lease return outside
+    /// `Mutex<KvStorage>` without polling or `thread::sleep`.
     pub(crate) fn take_dual_retire_drain(&mut self) -> Result<DualRetireDrain> {
         self.reclaim_work()?;
         let (extent, target_bytes, wait_ro, needs_publish) = self.arena.retire_drain_target()?;
-        let pending = self.in_flight_work.drain(..).collect();
-        Ok((pending, extent, target_bytes, wait_ro, needs_publish))
+        Ok((
+            self.in_flight_work.clone(),
+            extent,
+            target_bytes,
+            wait_ro,
+            needs_publish,
+        ))
     }
 
     /// Observes drained launch leases and publish work on an active dual-arena retire, advancing
@@ -251,11 +245,9 @@ impl KvStorage {
     #[cfg(test)]
     pub(crate) fn wait_dual_retire_drained(&mut self) -> Result<()> {
         loop {
-            let (pending, extent, target_bytes, wait_ro, _needs_publish) =
+            let (in_flight_work, extent, target_bytes, wait_ro, _needs_publish) =
                 self.take_dual_retire_drain()?;
-            for event in pending {
-                event.wait()?;
-            }
+            in_flight_work.wait_empty(extent.cancel())?;
             if wait_ro {
                 extent.wait_ro_returned(target_bytes)?;
             } else {
@@ -565,8 +557,10 @@ impl KvStorage {
             else {
                 return Ok(None);
             };
-            let pending: Vec<Event<Pending>> = guard.in_flight_work.drain(..).collect();
-            release.with_pending_work(pending);
+            release.with_in_flight_work(
+                guard.in_flight_work.clone(),
+                guard.arena.extent().cancel_arc(),
+            );
             release
         };
         // Attach rollback AFTER dropping the `Mutex<KvStorage>` guard so dropping `SplitRelease`

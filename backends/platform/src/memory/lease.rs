@@ -901,6 +901,17 @@ impl Event<Recording> {
         self.inner.leases.push(lease.into_held());
     }
 
+    /// Retains an RAII completion guard until the recorded device work is observed complete.
+    ///
+    /// Dropped on the platform reclaimer after every lease already held by this event returns,
+    /// or quarantined with those leases if the device faults.
+    pub fn hold_guard(&mut self, guard: impl Any + Send + Sync + 'static) {
+        self.inner.leases.push(HeldLease {
+            _traced: None,
+            _owner: Arc::new(guard),
+        });
+    }
+
     /// Holds an already type-erased lease handle (for crate-internal batched copies).
     pub(crate) fn hold_erased(&mut self, held: HeldLease) {
         self.inner.leases.push(held);

@@ -1423,6 +1423,8 @@ fn split_release_uncommitted_drop_triggers_raii_rollback_once() {
         let mut rel = super::split::SplitRelease {
             planned: Vec::new(),
             pending_work: Mutex::new(Vec::new()),
+            in_flight_work: super::InFlightWork::default(),
+            cancel: None,
             rollback_cache: None,
             settled: AtomicBool::new(false),
         };
@@ -1440,6 +1442,8 @@ fn split_release_uncommitted_drop_triggers_raii_rollback_once() {
         let mut rel = super::split::SplitRelease {
             planned: Vec::new(),
             pending_work: Mutex::new(Vec::new()),
+            in_flight_work: super::InFlightWork::default(),
+            cancel: None,
             rollback_cache: None,
             settled: AtomicBool::new(true),
         };
@@ -2890,4 +2894,155 @@ fn shared_ro_create_assigns_unique_own_ordinals_and_refreshes_run_keys() {
     .expect("spawn background thread")
     .join()
     .expect("shared RO ordinal uniqueness test thread");
+}
+
+/// `InFlightWork::wait_empty` returns immediately when empty, wakes as soon as the last
+/// `InFlightWorkGuard` drops on a background completion thread (modeling `cuda-reclaim-pa`),
+/// and aborts promptly when `CancelSignal` fires.
+#[test]
+fn in_flight_work_wait_empty_wakes_on_async_guard_drop_and_on_cancel() {
+    use std::sync::{Arc, Barrier};
+
+    use crate::process::control::host::CancelSignal;
+
+    use super::InFlightWork;
+
+    let work = InFlightWork::default();
+    assert!(work.is_empty());
+    work.wait_empty(None)
+        .expect("empty tracker returns immediately");
+
+    // 1. Blocks while a guard is held and wakes as soon as a background thread drops it.
+    let guard = work.enter();
+    assert!(!work.is_empty());
+
+    let cancel = Arc::new(CancelSignal::new().expect("cancel signal"));
+    let started = Arc::new(Barrier::new(2));
+    let started_bg = Arc::clone(&started);
+    let work_bg = work.clone();
+    let cancel_bg = Arc::clone(&cancel);
+    let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+    let waiter = std::thread::spawn(move || {
+        started_bg.wait();
+        let res = work_bg.wait_empty(Some(&cancel_bg));
+        let _ = done_tx.send(res);
+    });
+    started.wait();
+
+    assert!(
+        matches!(
+            done_rx.recv_timeout(Duration::from_millis(20)),
+            Err(crossbeam_channel::RecvTimeoutError::Timeout)
+        ),
+        "wait_empty must block while an InFlightWorkGuard is live"
+    );
+
+    drop(guard);
+    done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("wait_empty wakes once background guard drops")
+        .expect("wait_empty succeeds");
+    waiter.join().expect("waiter thread joined");
+    assert!(work.is_empty());
+
+    // 2. Aborts promptly when `CancelSignal` fires while a guard is still held.
+    let _stuck_guard = work.enter();
+    let started = Arc::new(Barrier::new(2));
+    let started_bg = Arc::clone(&started);
+    let work_bg = work.clone();
+    let cancel_bg = Arc::clone(&cancel);
+    let (cancel_tx, cancel_rx) = crossbeam_channel::bounded(1);
+    let waiter = std::thread::spawn(move || {
+        started_bg.wait();
+        let res = work_bg.wait_empty(Some(&cancel_bg));
+        let _ = cancel_tx.send(res);
+    });
+    started.wait();
+
+    cancel.trigger();
+    let cancelled = cancel_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("wait_empty wakes on cancel");
+    assert!(cancelled.is_err(), "cancelled wait_empty must return Err");
+    waiter.join().expect("cancelled waiter thread joined");
+}
+
+/// Regression: `StepGrowHandle::release` completes without worker polling once async completion
+/// drops the `Extent` `Launched` lease and `InFlightWorkGuard` (modeling `KvStorage::retain_work`
+/// parking recorded events on `cuda-reclaim-pa` while all workers are idle after `Drain`).
+#[test]
+fn step_grow_handle_release_completes_when_async_work_drops_extent_lease_without_worker_polling() {
+    platform::background::run(platform::Admission::Immediate, |_background| {
+        use std::sync::{Arc, Barrier};
+
+        use super::{InFlightWork, StepLayout};
+
+        let chunk = super::super::layout::MAX_ALIGN;
+        let step_layout = StepLayout {
+            total_bytes: 2 * chunk,
+            chunk_lengths: vec![chunk; 2],
+            initial_chunks: Some(1),
+        };
+        let arena =
+            Arena::meta_with_step_layout(4, chunk, &step_layout, ArenaProtection::default())
+                .unwrap();
+        let handle = arena.step_grow_handle().expect("chunked step handle");
+        let extent = arena.extent();
+        let in_flight = InFlightWork::default();
+
+        // Simulate `retain_work`: an async GPU operation holds both an `Extent` `Launched` lease
+        // and an `InFlightWorkGuard` inside a parked event; no worker thread polls it after Drain.
+        let async_work = (extent.lease().expect("launched lease"), in_flight.enter());
+        assert!(!in_flight.is_empty());
+
+        let started = Arc::new(Barrier::new(2));
+        let started_bg = Arc::clone(&started);
+        let handle_bg = handle.clone();
+        let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+        let releaser = platform::background::spawn(
+            std::thread::Builder::new(),
+            platform::Admission::Immediate,
+            move |background| {
+                started_bg.wait();
+                let res = handle_bg.release(background, &[0]);
+                let _ = done_tx.send(res);
+            },
+        )
+        .expect("spawn step releaser");
+        started.wait();
+
+        // Wait until chunk 0 is hidden and release is parked inside `wait_launched_before(mark)`.
+        let wait_enter = std::time::Instant::now();
+        while handle.is_mapped(0) {
+            assert!(
+                wait_enter.elapsed() < Duration::from_secs(2),
+                "release never hid chunk 0"
+            );
+            std::hint::spin_loop();
+        }
+        assert!(
+            matches!(
+                done_rx.recv_timeout(Duration::from_millis(20)),
+                Err(crossbeam_channel::RecvTimeoutError::Timeout)
+            ),
+            "release must block until the prior async work completes"
+        );
+
+        // Background completion thread (modeling `cuda-reclaim-pa`) drops the parked leases
+        // with zero worker-thread polling.
+        std::thread::spawn(move || drop(async_work))
+            .join()
+            .expect("completion thread joined");
+
+        let (released_chunks, released_bytes) = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("release unblocks as soon as async completion drops the leases")
+            .expect("release succeeds");
+        releaser.join().expect("releaser thread joined");
+        assert_eq!((released_chunks, released_bytes), (1, chunk));
+        assert!(in_flight.is_empty());
+        in_flight
+            .wait_empty(extent.cancel())
+            .expect("in-flight tracker drained");
+    });
 }

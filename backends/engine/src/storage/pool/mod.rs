@@ -75,12 +75,11 @@ mod transfer;
 #[cfg(test)]
 use tests::fault_probe;
 
-use std::collections::VecDeque;
 use std::sync::Arc;
 
 use hlse_core::dual_pool::Subregion;
 use platform::private::PrivateReservation;
-use platform::{Background, DeviceId, Event, Lease, Pending, Recording, Stream};
+use platform::{Background, DeviceId, Event, Lease, Recording, Stream};
 use proto::config::WriteProtection;
 use tensor::{DType, Tensor};
 
@@ -89,7 +88,7 @@ pub use self::arena::View;
 pub(crate) use self::arena::max_dual_rw_segments;
 use self::arena::{Arena, ArenaProtection, StepLayout};
 pub(crate) use self::arena::{
-    Extent, StepGrowHandle, dual_rw_working_segments, dual_segment_budget,
+    Extent, InFlightWork, StepGrowHandle, dual_rw_working_segments, dual_segment_budget,
 };
 pub use self::blocks::Blocks;
 pub(crate) use self::host::HostCache;
@@ -262,10 +261,10 @@ pub struct KvStorage {
     per_page: Vec<PerPage>,
     /// Stream-ordered `MutableArena -> ImmutableArena` publisher.
     publisher: Publisher,
-    /// In-flight GPU fills and state-restore copies whose `Extent` and storage leases must remain
-    /// live until the compute stream finishes them (reclaimed non-blockingly on subsequent steps
-    /// and drained outside the mutex by `SplitRelease::run`).
-    in_flight_work: VecDeque<Event<Pending>>,
+    /// Active async-work tracker for GPU fills and state-restore copies whose `Event<Pending>` is
+    /// parked directly on `cuda-reclaim-pa` (`platform::reclaim::park`) so its `Extent` leases
+    /// drop on hardware completion even when all worker threads are idle (e.g. after `Drain`).
+    in_flight_work: InFlightWork,
     /// The regions of the arena's memory, once the buffer pool numbered them
     /// ([`Self::set_regions`]).
     regions: Option<CacheRegions>,
@@ -350,7 +349,7 @@ impl KvStorage {
             tables,
             per_page,
             publisher: Publisher::none(),
-            in_flight_work: VecDeque::new(),
+            in_flight_work: InFlightWork::default(),
             regions: None,
             placements: Vec::new(),
             host: None,
@@ -499,7 +498,7 @@ impl KvStorage {
             tables,
             per_page,
             publisher,
-            in_flight_work: VecDeque::new(),
+            in_flight_work: InFlightWork::default(),
             regions: None,
             placements: Vec::new(),
             host: None,
