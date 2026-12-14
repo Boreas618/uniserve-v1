@@ -206,8 +206,10 @@ impl Scheduler {
         let mut failed_buckets: HashSet<Bucket> = HashSet::new();
         // `(arena, key)`: a bound's block to store again under the bound's reservation.
         let mut bounds_again: Vec<(u32, Key)> = Vec::new();
-        // Reclaimed keys whose host-tier store just completed (`behind_stores` O(1) drain).
-        let mut behind_ended: Vec<Key> = Vec::new();
+        // Reclaimed keys whose host-tier store just completed (`behind_stores` O(1) drain),
+        // split by whether they originated from cold-lane maintenance or online shortage pressure.
+        let mut maintenance_behind_ended: Vec<Key> = Vec::new();
+        let mut online_behind_ended: Vec<Key> = Vec::new();
         // Reused per-key scratch buffers to avoid O(N) heap allocations across large waves.
         let mut demote_unheld_targets: Vec<(u8, QueuedDemote)> = Vec::new();
         let mut handled_blocks: Vec<usize> = Vec::new();
@@ -222,8 +224,12 @@ impl Scheduler {
                 self.clear_eviction_demote(&key);
                 continue;
             };
-            if self.tier.behind_stores.remove(&key) {
-                behind_ended.push(key);
+            if let Some(is_maintenance) = self.tier.behind_stores.remove(&key) {
+                if is_maintenance {
+                    maintenance_behind_ended.push(key);
+                } else {
+                    online_behind_ended.push(key);
+                }
             }
             if let Some(bytes) = submitted
                 && let Some(in_flight) = self.tier.store_bytes_in_flight.get_mut(&bucket.group)
@@ -417,9 +423,15 @@ impl Scheduler {
                 }
             }
         }
-        // The reclaimed blocks whose stores ended give their device pages back now.
-        if !behind_ended.is_empty() {
-            self.submit_evicts(behind_ended);
+        // The reclaimed blocks whose stores ended give their device pages back now: keep
+        // maintenance evictions on `Lane::Cold` so switch offloads never flood `Lane::Hot` with
+        // unbounded synchronous `Request::Evict` batches.
+        if !maintenance_behind_ended.is_empty() {
+            self.pair
+                .submit_maintenance_evicts(maintenance_behind_ended);
+        }
+        if !online_behind_ended.is_empty() {
+            self.submit_evicts(online_behind_ended);
         }
         self.perform();
         self.store_again_for_bounds(bounds_again);
@@ -432,7 +444,7 @@ impl Scheduler {
             // `block`, no `Request::Evict` will be sent and registering `key` would leak
             // `returning(index)` forever, deadlocking `BoundMode::Compact`.
             if !self.blocks.evicts.pending_evicts.contains(&key)
-                && !self.tier.behind_stores.contains(&key)
+                && !self.tier.behind_stores.contains_key(&key)
             {
                 continue;
             }

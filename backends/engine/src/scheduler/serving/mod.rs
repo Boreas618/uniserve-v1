@@ -1306,13 +1306,20 @@ impl Scheduler {
         }
     }
 
-    /// Re-submits keys the buffer pool kept while an in-flight batch held their releasing stamp.
+    /// Re-submits keys the buffer pool kept while an in-flight batch held their releasing stamp,
+    /// preserving `Lane::Cold` routing for maintenance evictions so retries never jump onto
+    /// `Lane::Hot`.
     pub(super) fn evict_kept(&mut self) {
         if self.blocks.evicts.kept.is_empty() {
             return;
         }
         let keys = self.blocks.evicts.kept.take();
-        self.submit_evicts(keys);
+        let marked = &self.blocks.evicts.kept_maintenance;
+        let (maintenance, online): (Vec<storage::Key>, Vec<storage::Key>) =
+            keys.into_iter().partition(|key| marked.contains(key));
+        self.blocks.evicts.kept_maintenance.clear();
+        self.pair.submit_maintenance_evicts(maintenance);
+        self.submit_evicts(online);
     }
 
     /// Removes keys that `Serving` just learned or committed as live cached blocks from pending
@@ -2421,10 +2428,18 @@ impl Scheduler {
                     || !self.blocks.cloning.is_empty()
                     || !self.tier.store_copies.is_empty()
                     || !self.tier.load_copies.is_empty();
+                let from_cold =
+                    self.pair.last_completion_lane() == Some(storage::queue::Lane::Cold);
                 if has_active_hold {
                     for key in asked {
                         if !evicted.contains(key) {
+                            let already_kept = self.blocks.evicts.kept.contains(key);
                             self.blocks.evicts.kept.push(*key);
+                            if from_cold && !already_kept {
+                                self.blocks.evicts.kept_maintenance.insert(*key);
+                            } else if !from_cold {
+                                self.blocks.evicts.kept_maintenance.remove(key);
+                            }
                         }
                     }
                 } else {

@@ -2331,7 +2331,7 @@ impl Scheduler {
                 || pending_compact_retires
                 || self.allocator.has_unstarted(arena)
                 || self.pair.has_moves()
-                || self.tier.has_pending_listings()
+                || self.tier.has_pending_forgetting_listings()
                 || evictions_in_flight
                 || copies_reading_arena
                 || pending_releases

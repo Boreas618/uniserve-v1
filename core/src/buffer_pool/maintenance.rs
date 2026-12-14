@@ -107,6 +107,31 @@ impl Maintenance {
             _ => false,
         }
     }
+
+    /// Whether this maintenance item is a client-submitted shrinking `Request::SetTarget`
+    /// (`Lane::Hot`), behind which `PoolGate` defers subsequent hot-lane requests on that queue
+    /// until `Completion::Resized` returns.
+    pub(crate) fn is_urgent(&self) -> bool {
+        match self {
+            Maintenance::ConvergeTarget { queue: Some(_), .. } => true,
+            _ => false,
+        }
+    }
+
+    /// Discriminant tag identifying the maintenance work class so polling-thread adaptive quanta
+    /// reset whenever maintenance transitions between distinct item kinds (including silent
+    /// background items that emit no queue-pair completion).
+    pub(crate) fn kind_tag(&self) -> u8 {
+        match self {
+            Maintenance::ConvergeTarget { queue: Some(_), .. } => 1,
+            Maintenance::ConvergeTarget { queue: None, .. } => 2,
+            Maintenance::List { .. } => 3,
+            Maintenance::Evict { .. } => 4,
+            Maintenance::CloseRegion { .. } => 5,
+            Maintenance::RollBackSweep { .. } => 6,
+            Maintenance::CommitUpdate { .. } => 7,
+        }
+    }
 }
 
 impl BufferPool {
@@ -119,6 +144,58 @@ impl BufferPool {
             reveal(super::pending_maintenance_wf);
         }
         self.workload.active_maintenance.is_some() || !self.workload.pending_maintenance.is_empty()
+    }
+
+    /// Whether any client-submitted shrinking `Request::SetTarget` (`Lane::Hot`) is currently
+    /// active or queued in bounded maintenance.
+    pub fn has_urgent_maintenance(&self) -> bool
+        requires
+            self.inv(),
+    {
+        if let Some(active) = &self.workload.active_maintenance {
+            if active.is_urgent() {
+                return true;
+            }
+        }
+        proof {
+            reveal(super::pending_maintenance_wf);
+        }
+        let n = self.workload.pending_maintenance.len();
+        let mut i: usize = 0;
+        while i < n
+            invariant
+                self.inv(),
+                self.workload.pending_maintenance.wf(),
+                n as nat == self.workload.pending_maintenance.view().len(),
+                0 <= i <= n,
+            decreases n - i,
+        {
+            if let Some(item) = self.workload.pending_maintenance.get(i) {
+                if item.is_urgent() {
+                    return true;
+                }
+            }
+            i = i + 1;
+        }
+        false
+    }
+
+    /// Maintenance kind tag (`0` = none, `1..=7` = distinct [`Maintenance`] work classes) of the
+    /// next item [`Self::step_maintenance`] will advance.
+    pub fn active_maintenance_kind(&self) -> u8
+        requires
+            self.inv(),
+    {
+        if let Some(active) = &self.workload.active_maintenance {
+            return active.kind_tag();
+        }
+        proof {
+            reveal(super::pending_maintenance_wf);
+        }
+        match self.workload.pending_maintenance.peek_front() {
+            Some(next) => next.kind_tag(),
+            None => 0,
+        }
     }
 
     /// Whether any active or queued [`Maintenance::CloseRegion`] item still targets `region`.
@@ -884,9 +961,14 @@ impl BufferPool {
         *pending = kept;
     }
 
-    /// Enqueues `item` onto `(active, pending)`, coalescing system-level (`queue: None`)
-    /// [`Maintenance::ConvergeTarget`] entries per region so neither target tightening nor
-    /// newly-unheld tail ranges are ever lost or duplicated.
+    /// Enqueues `item` onto `(active, pending)`:
+    /// - client-submitted shrinking `Request::SetTarget` (`queue: Some(_)`) preempts any active
+    ///   cold/background maintenance item (preserving its exact scan cursor) and orders strictly
+    ///   ahead of all non-urgent items in FIFO order so `PoolGate::deferred_hot` never stalls
+    ///   behind cold-lane `List`/`Evict` sweeps;
+    /// - system-level (`queue: None`) [`Maintenance::ConvergeTarget`] entries coalesce per region
+    ///   so neither target tightening nor newly-unheld tail ranges are ever lost or duplicated;
+    /// - other non-urgent maintenance items append in FIFO order.
     fn push_or_coalesce_maintenance(
         active: &mut Option<Maintenance>,
         pending: &mut FifoQueue<Maintenance>,
@@ -897,6 +979,56 @@ impl BufferPool {
         ensures
             final(pending).wf(),
     {
+        if item.is_urgent() {
+            let mut urgent: FifoQueue<Maintenance> = FifoQueue::new();
+            let mut deferred: FifoQueue<Maintenance> = FifoQueue::new();
+            while !pending.is_empty()
+                invariant
+                    pending.wf(),
+                    urgent.wf(),
+                    deferred.wf(),
+                decreases pending.view().len(),
+            {
+                if let Some(existing) = pending.pop_front() {
+                    if existing.is_urgent() {
+                        urgent.push_back(existing);
+                    } else {
+                        deferred.push_back(existing);
+                    }
+                }
+            }
+            let mut preempted_non_urgent: Option<Maintenance> = None;
+            match active.take() {
+                None => {
+                    urgent.push_back(item);
+                    *active = urgent.pop_front();
+                }
+                Some(cur) if cur.is_urgent() => {
+                    *active = Some(cur);
+                    urgent.push_back(item);
+                }
+                Some(cur) => {
+                    urgent.push_back(item);
+                    *active = urgent.pop_front();
+                    preempted_non_urgent = Some(cur);
+                }
+            }
+            if let Some(preempted) = preempted_non_urgent {
+                urgent.push_back(preempted);
+            }
+            while !deferred.is_empty()
+                invariant
+                    urgent.wf(),
+                    deferred.wf(),
+                decreases deferred.view().len(),
+            {
+                if let Some(other) = deferred.pop_front() {
+                    urgent.push_back(other);
+                }
+            }
+            *pending = urgent;
+            return;
+        }
         match item {
             Maintenance::ConvergeTarget {
                 queue: None,

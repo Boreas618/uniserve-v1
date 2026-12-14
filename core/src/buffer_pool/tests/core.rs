@@ -2974,3 +2974,126 @@ fn cached_page_includes_held_published_blocks_and_omits_private_pages() {
         "uncommitted private page must still be omitted by cached_page"
     );
 }
+
+/// Regression for `#1259 (B)`: a client-submitted shrinking `Request::SetTarget` (`Lane::Hot`,
+/// behind which `PoolGate` defers subsequent hot-lane requests on that queue) must preempt any
+/// active cold/background `Maintenance::List` scan rather than sitting behind tens of thousands
+/// of listing entries, and once `Resized` finishes the preempted `List` must resume losslessly
+/// from its saved cursor.
+#[test]
+fn urgent_set_target_preempts_active_cold_list_and_resumes_list_cursor_losslessly() {
+    use crate::buffer_pool::{Input, Output};
+    use crate::machine::Machine;
+
+    let mut fixture = Fixture::built(PART, PART, 8, 2);
+    fixture.attach(1, PREFILL);
+    assert_eq!(fixture.allocate(1, 0, 6).len(), 6);
+    for pos in 0..6u32 {
+        let mut raw = [0u8; 32];
+        raw[0] = 0x5A;
+        raw[1..5].copy_from_slice(&pos.to_le_bytes());
+        let id = fixture.submit(
+            QUEUE,
+            Request::Commit {
+                owner: OwnerId(1),
+                class: KV,
+                at: pos,
+                key: Key(raw),
+                tokens: 1,
+                after: Vec::new(),
+            },
+        );
+        assert_eq!(fixture.response(id), Some(Completion::Committed));
+    }
+    assert_eq!(fixture.detach(1, Vec::new()), Some(Completion::Done));
+
+    // Start a cold-lane `Request::List` (`budget = 0`) and step 1 entry so it is actively
+    // mid-scan (`active_maintenance_kind() == 3`, `!has_urgent_maintenance()`).
+    let list_id = RequestId(fixture.number + 1);
+    fixture.number += 1;
+    Machine::take(
+        &mut fixture.pool,
+        Input::Request {
+            queue: QUEUE,
+            id: list_id,
+            request: Request::List,
+            budget: 0,
+        },
+    );
+    assert!(!fixture.pool.has_urgent_maintenance());
+    assert_eq!(fixture.pool.active_maintenance_kind(), 3);
+    Machine::take(&mut fixture.pool, Input::StepMaintenance { budget: 1 });
+    while fixture.pool.next().is_some() {}
+    assert!(!fixture.pool.has_urgent_maintenance());
+    assert_eq!(fixture.pool.active_maintenance_kind(), 3);
+
+    // Submit a multi-block shrinking `Request::SetTarget` (`budget = 1`): it must immediately
+    // preempt the active `Maintenance::List` (`has_urgent_maintenance() == true`, kind == 1).
+    let shrink_id = RequestId(fixture.number + 1);
+    fixture.number += 1;
+    Machine::take(
+        &mut fixture.pool,
+        Input::Request {
+            queue: QUEUE,
+            id: shrink_id,
+            request: Request::SetTarget {
+                arena: UNITS as u32,
+                bytes: 2 * PAGE,
+            },
+            budget: 1,
+        },
+    );
+    assert!(
+        fixture.pool.has_urgent_maintenance(),
+        "multi-block shrinking SetTarget must mark urgent maintenance active"
+    );
+    assert_eq!(
+        fixture.pool.active_maintenance_kind(),
+        1,
+        "urgent SetTarget must preempt active Maintenance::List"
+    );
+
+    let mut completion_order: Vec<RequestId> = Vec::new();
+    let mut resized_bytes = None;
+    let mut listed_count = None;
+    while fixture.pool.has_pending_maintenance() {
+        Machine::take(&mut fixture.pool, Input::StepMaintenance { budget: 1 });
+        while let Some(output) = fixture.pool.next() {
+            if let Output::Completion { id, completion, .. } = output {
+                match completion {
+                    Completion::Resized { bytes } if id == shrink_id => {
+                        completion_order.push(id);
+                        resized_bytes = Some(bytes);
+                        assert!(
+                            !fixture.pool.has_urgent_maintenance(),
+                            "urgent flag must clear as soon as SetTarget finishes"
+                        );
+                        assert_eq!(
+                            fixture.pool.active_maintenance_kind(),
+                            3,
+                            "preempted Maintenance::List must resume immediately after SetTarget"
+                        );
+                    }
+                    Completion::Listing { keys } if id == list_id => {
+                        completion_order.push(id);
+                        listed_count = Some(keys.len());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    assert_eq!(
+        completion_order,
+        vec![shrink_id, list_id],
+        "urgent SetTarget must complete strictly before preempted cold-lane List"
+    );
+    assert_eq!(resized_bytes, Some(2 * PAGE));
+    assert!(
+        listed_count.is_some_and(|n| n >= 1),
+        "preempted List must complete with surviving keys: {listed_count:?}"
+    );
+    assert_eq!(fixture.pool.active_maintenance_kind(), 0);
+    fixture.checked();
+}

@@ -229,6 +229,12 @@ pub(super) struct Deployment {
     /// maintenance and hot-flood slice so the buffer-pool thread yields cleanly to main-loop RPCs
     /// and online traffic without hardcoded entry-count caps.
     maintenance_slice: Duration,
+    /// Adaptive `StepMaintenance` entry quantum carried across turns for the current maintenance
+    /// work class so frequent peer hot-lane wakes never pin sweeps to 1 entry per turn.
+    maintenance_quantum: usize,
+    /// Discriminant tag (`BufferPool::active_maintenance_kind`) of the item that calibrated
+    /// [`Self::maintenance_quantum`]; resets quantum to `1` on any transition between item kinds.
+    maintenance_kind: u8,
     /// Persistent round-robin cursor across `queues` for `Lane::Cold` maintenance requests.
     cold_cursor: usize,
     /// Persistent round-robin cursor across `queues` for the `Request::Import` a turn hands the
@@ -643,6 +649,8 @@ impl Deployment {
             ledger: Ledger::new(),
             regions: RegionBook::new(),
             maintenance_slice,
+            maintenance_quantum: 1,
+            maintenance_kind: 0,
             cold_cursor: 0,
             import_cursor: 0,
             session_class_tokens: BTreeMap::new(),
@@ -865,14 +873,20 @@ impl Deployment {
             served.flush(deployment, *queue);
         }
         if self.pool.has_pending_maintenance() {
-            if !turn.started.is_empty() {
+            if !turn.started.is_empty() && !self.pool.has_urgent_maintenance() {
                 // Newly started tasks (such as handoff imports) need their `StartTask` notices
-                // dispatched immediately rather than waiting behind a full `maintenance_slice`;
-                // keep `busy = true` so maintenance resumes on the next turn.
+                // dispatched immediately rather than waiting behind non-urgent background sweeps;
+                // urgent shrinking `SetTarget` still takes a bounded slice so `PoolGate::deferred_hot`
+                // cannot starve behind continuous import traffic.
                 turn.busy = true;
             } else {
                 let deadline = Instant::now() + maintenance_slice;
-                let mut quantum = 1usize;
+                let mut active_kind = self.pool.active_maintenance_kind();
+                if maintenance_slice.is_zero() || active_kind != self.maintenance_kind {
+                    self.maintenance_quantum = 1;
+                    self.maintenance_kind = active_kind;
+                }
+                let mut quantum = self.maintenance_quantum.max(1);
                 let mut more = true;
                 while more {
                     let step_start = Instant::now();
@@ -897,20 +911,38 @@ impl Deployment {
                     }
                     turn.settle();
                     more = self.pool.has_pending_maintenance();
+                    let next_kind = self.pool.active_maintenance_kind();
+                    let item_changed = completed_item || next_kind != active_kind;
                     let now = Instant::now();
+                    let step_elapsed = now.saturating_duration_since(step_start);
+                    active_kind = next_kind;
+                    self.maintenance_kind = next_kind;
+                    self.maintenance_quantum = if !more
+                        || item_changed
+                        || maintenance_slice.is_zero()
+                    {
+                        1
+                    } else {
+                        next_maintenance_quantum(quantum, step_elapsed, maintenance_slice, false)
+                    };
                     if !more
                         || turn.any_hot_signal()
                         || turn.any_ready_deferred()
                         || now >= deadline
+                        || (!turn.started.is_empty() && !self.pool.has_urgent_maintenance())
                     {
                         break;
                     }
-                    quantum = next_maintenance_quantum(
-                        quantum,
-                        now.saturating_duration_since(step_start),
-                        deadline.saturating_duration_since(now),
-                        completed_item,
-                    );
+                    quantum = if item_changed || maintenance_slice.is_zero() {
+                        1
+                    } else {
+                        next_maintenance_quantum(
+                            quantum,
+                            step_elapsed,
+                            deadline.saturating_duration_since(now),
+                            false,
+                        )
+                    };
                 }
                 if !more && let Some(advance) = turn.again(true) {
                     Machine::take(&mut self.pool, advance);
@@ -921,6 +953,9 @@ impl Deployment {
                 turn.settle();
                 turn.busy |= more || self.pool.has_pending_maintenance();
             }
+        } else {
+            self.maintenance_quantum = 1;
+            self.maintenance_kind = 0;
         }
         let Turn {
             busy,
@@ -991,6 +1026,8 @@ impl Deployment {
                 notices.extend(self.deliver(deployment));
             }
         }
+        self.maintenance_quantum = 1;
+        self.maintenance_kind = 0;
         notices
     }
 
@@ -3347,7 +3384,7 @@ fn next_maintenance_quantum(
     remaining: Duration,
     completed_item: bool,
 ) -> usize {
-    if completed_item {
+    if completed_item || remaining.is_zero() {
         return 1;
     }
     let max_next = (quantum as u128).saturating_mul(2).max(1);

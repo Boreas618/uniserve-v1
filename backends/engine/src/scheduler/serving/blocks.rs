@@ -1196,7 +1196,12 @@ impl Scheduler {
                 if let Some(group_idx) = reclaim.group() {
                     self.blocks.evicts.record_group(key, group_idx);
                 }
-                self.tier.behind_stores.insert(key);
+                let is_maintenance = self.blocks.evicts.maintenance.contains(&key);
+                self.tier
+                    .behind_stores
+                    .entry(key)
+                    .and_modify(|maint| *maint &= is_maintenance)
+                    .or_insert(is_maintenance);
                 return true;
             }
             if let Some(group_idx) = reclaim.group() {
