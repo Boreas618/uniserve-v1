@@ -358,7 +358,7 @@ fn releasing_locks(parts: &Parts<'_>, gpu: [u8; 16]) -> Vec<Arc<Mutex<()>>> {
 
 /// The plan of one GPU: the objects not yet released, in plan order, and the scheduler that
 /// reported each holder.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct GpuPlan {
     /// The regions' tail segments the plan lists.
     objects: Vec<Object>,
@@ -1040,9 +1040,14 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
         } else {
             regions
         };
-        let existing_plan = lock(parts.plans).gpus.remove(&gpu);
-        let had_plan = existing_plan.is_some();
-        let mut plan = existing_plan.unwrap_or_default();
+        // Read the existing plan non-destructively so any error before commit (fence, holder
+        // query, or tail compaction) leaves `plans.gpus` and `plans.active` intact for the
+        // Storage Server's previously stated release plan.
+        let mut plan = lock(parts.plans)
+            .gpus
+            .get(&gpu)
+            .cloned()
+            .unwrap_or_default();
         // The objects whose segments a release on another GPU of their region already took leave the
         // plan wherever they stand; the rest begins the new plan as they were, in their order.
         plan.objects.retain(|object| {
@@ -1091,8 +1096,9 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
         let mut planned: BTreeMap<u8, usize> = BTreeMap::new();
         for object in lock(parts.plans)
             .gpus
-            .values()
-            .flat_map(|other| &other.objects)
+            .iter()
+            .filter(|&(other_gpu, _)| *other_gpu != gpu)
+            .flat_map(|(_, other)| &other.objects)
             .chain(&plan.objects)
         {
             planned
@@ -1163,9 +1169,6 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
             }
         }
         if let Some((scheduler, number, name, compact_floor, kept)) = compact_work {
-            if had_plan {
-                lock(parts.plans).gpus.insert(gpu, plan);
-            }
             // Drop `_serial` before multi-second switch-host demotion and GPU tail compaction;
             // `tail_gate` coalesces sibling GPUs of the same region without holding `_serial`.
             drop(_serial);
@@ -1595,7 +1598,36 @@ pub(crate) fn release(
     // supersession while never holding `_serial` during the wait.
     let tail_gate = Arc::clone(&lock(parts.plans).tail_gate);
     let release_regions: Vec<u8> = by_region.keys().copied().collect();
-    let _tail_guard = tail_gate.begin_releasing(&release_regions);
+    let tail_guard = tail_gate.begin_releasing(&release_regions);
+
+    // Run slow per-region tail preparation (`empty_writable_tail`, `demote_unheld` / host
+    // registration, and initial `BoundMode::Wait`) strictly OUTSIDE `_serial`, protected
+    // exclusively by `tail_guard` (`RegionTailOp::Releasing`), so sibling GPUs sharing `_serial`
+    // never stall behind multi-second host registration or D2H demotion.
+    {
+        let regions = regions_on(parts, gpu)?;
+        for (number, segments) in &by_region {
+            let Some(&from) = segments.first() else {
+                continue;
+            };
+            let Some(region) = regions.iter().find(|region| region.number == *number) else {
+                continue;
+            };
+            if from >= region.table.len() {
+                continue;
+            }
+            let missing: Vec<usize> = (from..region.table.len())
+                .filter(|segment| !segments.contains(segment))
+                .collect();
+            if !missing.is_empty() {
+                bail!(
+                    "the release of region {number} from segment {from} names no segment \
+                     {missing:?}: a region gives its tail back from the end"
+                );
+            }
+            prepare_release_tail(parts, gpu, region, from)?;
+        }
+    }
 
     let mut pending_releases = crate::process::topology::binding::PendingSegmentReleases::empty();
     let release_outcome: Result<u64> = (|| {
@@ -1629,7 +1661,7 @@ pub(crate) fn release(
                      {missing:?}: a region gives its tail back from the end"
                 );
             }
-            let (region_freed, pending) = release_tail(parts, gpu, region, from)?;
+            let (region_freed, pending) = detach_release_tail(parts, gpu, region, from)?;
             freed = freed.saturating_add(region_freed);
             pending_releases.extend(pending);
         }
@@ -1645,8 +1677,12 @@ pub(crate) fn release(
         Ok(freed)
     })();
 
+    // Release `tail_guard` strictly before deferred 900+ ms VMM teardown and network `command_done`
+    // RPCs: every withdrawn segment has already left the region table and scheduler.
+    drop(tail_guard);
+
     // Execute deferred `cuMemUnmap`, `cuMemRelease`, Storage Server retention release, and free
-    // slab teardown strictly after dropping both `WeightBinding::restructure` and
+    // slab teardown strictly after dropping `tail_guard`, `WeightBinding::restructure`, and
     // `releasing_locks` (`_serial`) so sibling GPU handlers sharing a multi-GPU group (e.g.
     // TP4/TEP4) never serialize behind 900+ ms VMM teardown, while still completing before
     // `command_done` reports the freed memory to the Storage Server.
@@ -1667,36 +1703,18 @@ pub(crate) fn release(
     command_done(parts, gpu, command)
 }
 
-/// Releases the segments of `region` from `from` on: demotes the cached blocks no request holds
-/// there to the switch's host memory, bounds the region at `from`, which it reaches once the
-/// pool's shrink evicted them, and withdraws and detaches the segments on every rank, returning
-/// the bytes freed on `gpu` together with deferred VMM/retention teardown to run after releasing
-/// both `WeightBinding::restructure` and `releasing_locks`. A dual arena's writable half clears
-/// any unheld blocking cached blocks in its borrowed slots and gives the handles it borrows of
-/// `region` back via three-phase page relocation ([`empty_writable_tail`], [`give_back`]).
-fn release_tail(
+/// Prepares the tail of `region` from `from` on for release strictly OUTSIDE `_serial` and
+/// `Restructuring` (while holding `RegionTailOp::Releasing` in [`RegionTailGate`]): clears
+/// blocking unheld cached blocks in the writable half of a dual arena, demotes unheld cached
+/// blocks past `from` to switch host memory, and bounds the region at `from` via
+/// `BoundMode::Wait`.
+fn prepare_release_tail(
     parts: &Parts<'_>,
     gpu: [u8; 16],
     region: &Region,
     from: usize,
-) -> Result<(
-    u64,
-    crate::process::topology::binding::PendingSegmentReleases,
-)> {
+) -> Result<()> {
     empty_writable_tail(parts, gpu, region)?;
-    release_segments(parts, gpu, region, from)
-}
-
-/// The release of [`release_tail`] once the writable half of a dual arena emptied its tail.
-fn release_segments(
-    parts: &Parts<'_>,
-    gpu: [u8; 16],
-    region: &Region,
-    from: usize,
-) -> Result<(
-    u64,
-    crate::process::topology::binding::PendingSegmentReleases,
-)> {
     let inbox = parts
         .schedulers
         .get(region.scheduler)
@@ -1715,13 +1733,33 @@ fn release_segments(
     // A bound another operation of the region ended still released the tail when the region
     // held no more than the units this release keeps by then.
     match bounded {
-        Bounded::Reached(_) => {}
-        Bounded::Ended(units) if units <= kept => {}
+        Bounded::Reached(_) => Ok(()),
+        Bounded::Ended(units) if units <= kept => Ok(()),
         other => bail!(
             "region {} did not reach the {kept} units a release from segment {from} keeps: {other:?}",
             region.number
         ),
     }
+}
+
+/// Atomically returns peer-borrowed handles, re-confirms the region bound (unlocking
+/// `Restructuring` across the scheduler wait), and withdraws/detaches `region`'s segments from
+/// `from` on under `_serial`, returning the bytes freed together with deferred VMM/retention
+/// teardown to run after dropping `Restructuring`, `_serial`, and `tail_guard`.
+fn detach_release_tail(
+    parts: &Parts<'_>,
+    gpu: [u8; 16],
+    region: &Region,
+    from: usize,
+) -> Result<(
+    u64,
+    crate::process::topology::binding::PendingSegmentReleases,
+)> {
+    let inbox = parts
+        .schedulers
+        .get(region.scheduler)
+        .ok_or_else(|| stopped(region.scheduler))?;
+    let kept = region.kept_units(from);
 
     let mut held = parts.binding.restructuring_groups(&region.groups);
     let (reached, before) = loop {

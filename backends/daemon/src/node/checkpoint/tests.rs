@@ -409,7 +409,7 @@ async fn connections_snapshot_msgpack_does_not_duplicate_buffered_socket_bytes()
     // An exec stops the listeners' intake and the handler calls before its checkpoint.
     let stopped = manager.stop_accepting().await;
     let mut fds = FdTable::new();
-    let (connections_snapshot, held) = manager.checkpoint(&mut fds).await.unwrap();
+    let (connections_snapshot, held) = manager.checkpoint(&stopped, &mut fds).await.unwrap();
     shutdown.cancel();
     // The exec replaces this image: nothing it held is given back.
     let _replaced = std::mem::ManuallyDrop::new((held, stopped));
