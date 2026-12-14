@@ -249,7 +249,12 @@ impl Backend<'_> {
                         completion,
                     } => {
                         assert_eq!(queue, QUEUE);
-                        if answered == id {
+                        if answered == RequestId(0)
+                            && let Completion::Undone { pages } = completion
+                        {
+                            let pages: Vec<Page> = pages.into_iter().map(page).collect();
+                            self.allocator.deallocate(&pages);
+                        } else if answered == id {
                             completions.push(completion);
                         }
                     }
