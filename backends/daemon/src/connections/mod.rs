@@ -1512,9 +1512,11 @@ impl ConnectionManager {
                     }
                 } => Some(decision),
             };
-            // An exec abandoned the call: it consumed nothing, and its bytes stay unread.
+            // An exec abandoned the call: it consumed nothing, and its bytes stay unread without
+            // advancing `peek_off`, so dropping `AcceptStop` before `DaemonExecStart` immediately
+            // re-drives the frame.
             let Some(decision) = decided else {
-                self.need_more(call, frame, 0);
+                self.abandon_call(call, frame);
                 return;
             };
 
@@ -1632,6 +1634,25 @@ impl ConnectionManager {
             && let Some(conn) = state.live.get_mut(&id)
         {
             conn.awaited = awaited;
+            conn.peeked = frame;
+        }
+    }
+
+    /// Abandons `call` because an exec's grace period elapsed before the consumer answered: the
+    /// machine clears the in-flight call without advancing `peek_off` (`Input::AcceptAbandon`),
+    /// and the connection restores only the previously peeked prefix (`frame[..peek_off]`) so a
+    /// subsequent retry after `AcceptStop::drop` reconstructs the full frame without duplicating
+    /// or losing bytes.
+    fn abandon_call(&self, call: Call, mut frame: Vec<u8>) {
+        let id = call.connection();
+        let prev_peek_off = call.peek_off();
+        let mut state = service::lock(&self.state);
+        let outputs = state.step(call.abandon());
+        if refusal(&outputs).is_none()
+            && let Some(conn) = state.live.get_mut(&id)
+        {
+            frame.truncate(prev_peek_off);
+            conn.awaited = 0;
             conn.peeked = frame;
         }
     }

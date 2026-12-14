@@ -1156,3 +1156,106 @@ async fn checkpoint_rejects_accept_stop_from_another_manager() {
         .expect("AcceptStop from another manager must be rejected");
     assert!(err.to_string().contains("AcceptStop"), "{err}");
 }
+
+/// Abandoning an in-flight async call when `AcceptStop` rolls back before `DaemonExecStart` must
+/// clear the in-flight call via `AcceptAbandon` without advancing `peek_off`, and must preserve
+/// any previously peeked prefix (`peek_off > 0`) so `AcceptStop::drop -> drive_pending()`
+/// immediately re-drives the exact complete frame without client resend.
+#[tokio::test]
+async fn abandoned_call_preserves_previously_peeked_prefix_and_redrives_on_rollback() {
+    let shutdown = CancellationToken::new();
+    let manager = ConnectionManager::new(64 * 1024);
+
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let call_count_cb = Arc::clone(&call_count);
+    let second_started = Arc::new(tokio::sync::Notify::new());
+    let second_started_cb = Arc::clone(&second_started);
+    let seen_frames = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let seen_frames_cb = Arc::clone(&seen_frames);
+
+    manager.set_consumer(Consumer::Async(Arc::new(move |_id, _gen, bytes| {
+        let call_count_cb = Arc::clone(&call_count_cb);
+        let second_started_cb = Arc::clone(&second_started_cb);
+        let seen_frames_cb = Arc::clone(&seen_frames_cb);
+        Box::pin(async move {
+            let n = call_count_cb.fetch_add(1, Ordering::SeqCst);
+            service::lock(&seen_frames_cb).push(bytes.clone());
+            match n {
+                // First chunk is incomplete -> advances `peek_off` past the first chunk.
+                0 => ByteDecision::NeedMore,
+                // Second call hangs until `abandon` cancels it.
+                1 => {
+                    second_started_cb.notify_one();
+                    std::future::pending::<ByteDecision>().await
+                }
+                // Re-driven after `AcceptStop::drop` with no new bytes sent by client: must see
+                // the full concatenated frame (`chunk1 + chunk2`).
+                _ => ByteDecision::Commit {
+                    consumed: bytes.len(),
+                    response:
+                        b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok"
+                            .to_vec(),
+                    close_after: true,
+                },
+            }
+        })
+    })));
+
+    let (srv, mut cli) = UnixStream::pair().unwrap();
+    let id = manager
+        .accept_stream_on(CLIENT_LISTENER, Either::Right(srv), shutdown.clone())
+        .unwrap();
+
+    // Chunk 1 -> triggers call #0 (`NeedMore`), setting `peek_off = chunk1.len()`.
+    let chunk1 = b"GET /abandoned HTTP/1.1\r\n";
+    let chunk2 = b"host: local\r\n\r\n";
+    cli.write_all(chunk1).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while service::lock(&manager.state).machine.peek_off(id) < chunk1.len() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("first partial chunk must advance peek_off");
+
+    // Chunk 2 -> triggers call #1, which parks until `abandon` cancels it.
+    cli.write_all(chunk2).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), second_started.notified())
+        .await
+        .expect("second call must start");
+
+    // Simulate `stop_accepting()` hitting `ACCEPT_GRACE` and then rolling back without
+    // `DaemonExecStart`: acquire the write gate after cancelling `abandon`, then drop `AcceptStop`.
+    let stop = {
+        let accept_write = Arc::clone(&manager.accept_gate).write_owned();
+        service::lock(&manager.state).abandon.cancel();
+        let guard = tokio::time::timeout(Duration::from_secs(2), accept_write)
+            .await
+            .expect("abandoned call must settle promptly");
+        AcceptStop {
+            manager: Arc::clone(&manager),
+            accept_write: Some(guard),
+        }
+    };
+    // `peek_off` must remain at `chunk1.len()`, NOT advance to `chunk1.len() + chunk2.len()`.
+    assert_eq!(
+        service::lock(&manager.state).machine.peek_off(id),
+        chunk1.len()
+    );
+
+    // Dropping `AcceptStop` without `DaemonExecStart` must immediately re-drive the exact full
+    // frame (`chunk1 + chunk2`) with zero additional bytes from the client.
+    drop(stop);
+    let resp = tokio::time::timeout(Duration::from_secs(2), read_all(&mut cli))
+        .await
+        .expect("abandoned request must re-drive immediately on AcceptStop rollback");
+    assert!(String::from_utf8_lossy(&resp).ends_with("ok"));
+
+    let expected_full: Vec<u8> = [chunk1.as_slice(), chunk2.as_slice()].concat();
+    let frames = service::lock(&seen_frames);
+    assert_eq!(frames.len(), 3);
+    assert_eq!(frames[0], chunk1);
+    assert_eq!(frames[1], expected_full);
+    assert_eq!(frames[2], expected_full);
+    shutdown.cancel();
+}
