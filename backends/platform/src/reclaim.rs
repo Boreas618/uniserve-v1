@@ -204,10 +204,11 @@ fn take_failures(failures: &Mutex<(usize, Option<Error>)>) -> Result<()> {
 
 /// Background reclaimer worker state, dispatching directly onto lazily spawned
 /// per-device interrupt-driven waiter threads (`<name>-park-d<N>`, blocking in
-/// `cuEventSynchronize`) alongside one `<name>` thread for heavy CUDA/VMM/Storage
-/// Server releases so unit tests can exercise thread-exit, discard, and
-/// non-blocking park progress on an isolated worker without altering the
-/// process-wide singleton.
+/// `cuEventSynchronize`), one `<name>` thread for GPU VRAM / VMM / Storage Server
+/// releases awaited by [`flush`], and one dedicated `<name>-host` thread for
+/// host-memory-only unregistrations (`cuMemHostUnregister`, zero GPU VRAM) so slow
+/// Linux/CUDA MMU shootdowns never head-of-line block GPU VRAM [`flush`] callers
+/// (`Epoch` teardown, `grow_step_pages`, `settle_process`, or `WeightBinding` locks).
 struct ReclaimerWorker {
     name: String,
     discarding_flag: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -217,6 +218,8 @@ struct ReclaimerWorker {
     park_lanes: Mutex<HashMap<DeviceId, DeviceParkLane>>,
     release_sender: Sender<ReleaseMessage>,
     release_handle: Mutex<Option<JoinHandle<()>>>,
+    host_sender: Sender<ReleaseMessage>,
+    host_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 /// Waits for every point in `work` via blocking `cuEventSynchronize` (kernel interrupt wakeup,
@@ -360,6 +363,39 @@ impl ReclaimerWorker {
             })
             .ok()?;
 
+        let (host_sender, host_receiver) = mpsc::channel::<ReleaseMessage>();
+        let host_discarding = Arc::clone(&discarding_flag);
+        let host_record = Arc::clone(&record_failure);
+        let host_init = Arc::clone(&init_thread);
+        let host_handle =
+            match thread::Builder::new()
+                .name(format!("{name}-host"))
+                .spawn(move || {
+                    let reclaim = Reclaim::new(Admission::Slack(StepSlack::new()));
+                    ON_HOST_RECLAIMER.set(true);
+                    host_init();
+                    while let Ok(message) = host_receiver.recv() {
+                        match message {
+                            ReleaseMessage::Release(queued) => {
+                                if !host_discarding() {
+                                    queued.run(&reclaim, &*host_record);
+                                }
+                            }
+                            ReleaseMessage::Flush(done) => {
+                                let _ = done.send(());
+                            }
+                            ReleaseMessage::Shutdown => break,
+                        }
+                    }
+                }) {
+                Ok(handle) => handle,
+                Err(_) => {
+                    let _ = release_sender.send(ReleaseMessage::Shutdown);
+                    let _ = release_handle.join();
+                    return None;
+                }
+            };
+
         Some(Self {
             name: name.to_owned(),
             discarding_flag,
@@ -369,6 +405,8 @@ impl ReclaimerWorker {
             park_lanes: Mutex::new(HashMap::new()),
             release_sender,
             release_handle: Mutex::new(Some(release_handle)),
+            host_sender,
+            host_handle: Mutex::new(Some(host_handle)),
         })
     }
 
@@ -382,6 +420,20 @@ impl ReclaimerWorker {
     fn enqueue(&self, queued: QueuedRelease) {
         if let Err(mpsc::SendError(ReleaseMessage::Release(queued))) =
             self.release_sender.send(ReleaseMessage::Release(queued))
+            && !(self.discarding_flag)()
+        {
+            let QueuedRelease { release, done } = queued;
+            quarantine(release);
+            drop(done);
+            (self.record_failure)(Error::ReclaimThreadExited);
+        }
+    }
+
+    /// Enqueues a host-memory-only unregistration onto the dedicated `<name>-host` lane so slow
+    /// `cuMemHostUnregister` MMU shootdowns never block GPU VRAM [`Self::flush_barrier`].
+    fn enqueue_host(&self, queued: QueuedRelease) {
+        if let Err(mpsc::SendError(ReleaseMessage::Release(queued))) =
+            self.host_sender.send(ReleaseMessage::Release(queued))
             && !(self.discarding_flag)()
         {
             let QueuedRelease { release, done } = queued;
@@ -537,6 +589,7 @@ impl ReclaimerWorker {
             let _ = lane.sender.send(ParkMessage::Shutdown);
         }
         let _ = self.release_sender.send(ReleaseMessage::Shutdown);
+        let _ = self.host_sender.send(ReleaseMessage::Shutdown);
 
         let mut result = Ok(());
         for mut lane in lanes {
@@ -552,6 +605,16 @@ impl ReclaimerWorker {
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         if let Some(handle) = release_handle
+            && handle.join().is_err()
+        {
+            result = Err(Error::ReclaimThreadExited);
+        }
+        let host_handle = self
+            .host_handle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(handle) = host_handle
             && handle.join().is_err()
         {
             result = Err(Error::ReclaimThreadExited);
@@ -583,6 +646,9 @@ thread_local! {
     /// covers it, while `ON_RECLAIMER` remains `false` so heavy releases defer asynchronously onto
     /// `cuda-reclaim`.
     static ON_PARK_RECLAIMER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+    /// Whether this thread is the dedicated `cuda-reclaim-host` host-unregistration lane.
+    static ON_HOST_RECLAIMER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn worker_for_enqueue() -> Option<Arc<ReclaimerWorker>> {
@@ -671,6 +737,36 @@ pub fn relaxed<T>(work: impl FnOnce() -> T) -> T {
 /// owner dropped, and each use returned its lease only once observed ended.
 pub fn defer(release: impl FnOnce(&Reclaim) -> Result<()> + Send + 'static) {
     queue(QueuedRelease::unobserved(Box::new(release)));
+}
+
+/// Queues a host-memory-only unregistration (such as `cuMemHostUnregister`, which holds zero GPU
+/// VRAM) on the dedicated `cuda-reclaim-host` lane so its per-call Linux/CUDA MMU shootdown never
+/// head-of-line blocks GPU VRAM releases or [`flush`] callers (`Epoch` teardown,
+/// `grow_step_pages`, `settle_process`, or `WeightBinding` structural locks).
+///
+/// Process teardown ([`discard`]) still joins `cuda-reclaim-host` cleanly before
+/// [`crate::PrimaryContext::reset_all`].
+pub fn defer_host(release: impl FnOnce(&Reclaim) -> Result<()> + Send + 'static) {
+    let queued = QueuedRelease::unobserved(Box::new(release));
+    if discarding() {
+        return;
+    }
+    if ON_HOST_RECLAIMER.get() {
+        let reclaim = Reclaim::new(Admission::Slack(StepSlack::new()));
+        queued.run(&reclaim, &|error| record_in(&FAILURES, error));
+        return;
+    }
+    match worker_for_enqueue() {
+        Some(worker) => worker.enqueue_host(queued),
+        None => {
+            if !discarding() {
+                let QueuedRelease { release, done } = queued;
+                quarantine(release);
+                drop(done);
+                record_in(&FAILURES, Error::ReclaimThreadExited);
+            }
+        }
+    }
 }
 
 /// Queues `release` as [`defer`] does and returns the [`Completion`] the release thread signals
@@ -792,13 +888,14 @@ pub(crate) fn discard() -> Result<()> {
     stopped.and(failures)
 }
 
-/// Whether the calling thread is the `cuda-reclaim` release worker thread.
+/// Whether the calling thread is the `cuda-reclaim` or `cuda-reclaim-host` release worker thread.
 ///
-/// Deferred release callbacks running on `cuda-reclaim` receive only `&Reclaim` (excluding
-/// `lock_device_window`, `MeasuredWindow`, `reclaim::flush`, and `Completion::wait` at compile
-/// time); this query also backs runtime defense-in-depth guards in `driver_gate` and `background`.
+/// Deferred release callbacks running on `cuda-reclaim` or `cuda-reclaim-host` receive only
+/// `&Reclaim` (excluding `lock_device_window`, `MeasuredWindow`, `reclaim::flush`, and
+/// `Completion::wait` at compile time); this query also backs runtime defense-in-depth guards in
+/// `driver_gate` and `background`.
 pub(crate) fn on_reclaimer() -> bool {
-    ON_RECLAIMER.get()
+    ON_RECLAIMER.get() || ON_HOST_RECLAIMER.get()
 }
 
 /// Whether the calling thread is one of the per-device `cuda-reclaim-park-d<N>` waiter lanes.
@@ -1042,6 +1139,7 @@ mod tests {
                 handle: Some(park_handle),
             },
         );
+        let (host_sender, _host_receiver) = mpsc::channel::<ReleaseMessage>();
         let worker = ReclaimerWorker {
             name: "test-park-dead".to_owned(),
             discarding_flag: Arc::new(|| false),
@@ -1051,6 +1149,8 @@ mod tests {
             park_lanes: Mutex::new(lanes),
             release_sender,
             release_handle: Mutex::new(Some(release_handle)),
+            host_sender,
+            host_handle: Mutex::new(None),
         };
         assert!(matches!(
             worker.flush_barrier(),
@@ -1084,6 +1184,7 @@ mod tests {
                 handle: Some(park_handle),
             },
         );
+        let (host_sender, _host_receiver) = mpsc::channel::<ReleaseMessage>();
         let worker = ReclaimerWorker {
             name: "test-release-dead".to_owned(),
             discarding_flag: Arc::new(|| false),
@@ -1093,6 +1194,8 @@ mod tests {
             park_lanes: Mutex::new(lanes),
             release_sender,
             release_handle: Mutex::new(Some(release_handle)),
+            host_sender,
+            host_handle: Mutex::new(None),
         };
         assert!(matches!(
             worker.flush_barrier(),
@@ -1188,6 +1291,7 @@ mod tests {
                 handle: Some(park_handle),
             },
         );
+        let (host_sender, _host_receiver) = mpsc::channel::<ReleaseMessage>();
         let worker = ReclaimerWorker {
             name: "test-park-blocked-release-free".to_owned(),
             discarding_flag: Arc::new(|| false),
@@ -1197,6 +1301,8 @@ mod tests {
             park_lanes: Mutex::new(lanes),
             release_sender,
             release_handle: Mutex::new(Some(release_handle)),
+            host_sender,
+            host_handle: Mutex::new(None),
         };
 
         // Block device 0's park lane as if `cuEventSynchronize` is waiting on an unfulfilled
@@ -1492,5 +1598,52 @@ mod tests {
         });
         lane_thread.join().unwrap();
         worker.shutdown_and_join().unwrap();
+    }
+
+    /// A slow host-only unregistration (`enqueue_host`, modeling `cuMemHostUnregister`) must
+    /// never block GPU VRAM `flush_barrier()` callers (`Epoch` teardown, `grow_step_pages`,
+    /// `WeightBinding`), while `shutdown_and_join()` still finishes and joins the host lane
+    /// cleanly before process exit.
+    #[test]
+    fn host_reclaim_lane_never_blocks_gpu_reclaim_flush() {
+        let worker =
+            ReclaimerWorker::spawn("test-reclaim-host-lane", || false, |_| {}, || {}).unwrap();
+        let (host_entered_tx, host_entered_rx) = mpsc::sync_channel::<()>(1);
+        let (release_host_tx, release_host_rx) = mpsc::sync_channel::<()>(1);
+        let host_done = Arc::new(AtomicUsize::new(0));
+        let host_done_cb = Arc::clone(&host_done);
+        worker.enqueue_host(QueuedRelease::unobserved(Box::new(move |_reclaim| {
+            let _ = host_entered_tx.send(());
+            let _ = release_host_rx.recv();
+            host_done_cb.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        })));
+        host_entered_rx
+            .recv()
+            .expect("host lane must start executing host unregistration");
+
+        let gpu_done = Arc::new(AtomicUsize::new(0));
+        let gpu_done_cb = Arc::clone(&gpu_done);
+        enqueue_release(
+            &worker,
+            Box::new(move |_reclaim: &Reclaim| {
+                gpu_done_cb.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }),
+        );
+
+        // GPU VRAM flush must complete immediately while the host lane is still busy.
+        worker.flush_barrier().unwrap();
+        assert_eq!(gpu_done.load(Ordering::Acquire), 1);
+        assert_eq!(
+            host_done.load(Ordering::Acquire),
+            0,
+            "GPU flush_barrier must not wait for host-only unregistrations"
+        );
+
+        // Unblock the host lane and verify process shutdown joins it cleanly.
+        release_host_tx.send(()).unwrap();
+        worker.shutdown_and_join().unwrap();
+        assert_eq!(host_done.load(Ordering::Acquire), 1);
     }
 }

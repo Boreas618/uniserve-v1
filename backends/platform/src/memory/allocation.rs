@@ -476,7 +476,8 @@ impl HostRegistration {
         prefault_host_range(pointer.as_ptr(), bytes, read_only);
 
         {
-            let gate = crate::driver_gate::enter_driver_op(background, "cuMemHostRegister_v2");
+            let gate =
+                crate::driver_gate::enter_serialized_driver_op(background, "cuMemHostRegister_v2");
             driver.check(
                 // SAFETY: the caller guarantees `[pointer, pointer + bytes)` is mapped and stays
                 // mapped until unregistered. Pinning the whole range in one `cuMemHostRegister_v2`
@@ -516,9 +517,12 @@ impl Drop for HostRegistration {
             return;
         }
         let (context, pointer) = (self.context.clone(), self.pointer.as_ptr() as usize);
-        reclaim::defer(move |background| {
+        reclaim::defer_host(move |background| {
             let unregistered = in_context(context.raw(), |driver| {
-                let gate = crate::driver_gate::enter_driver_op(background, "cuMemHostUnregister");
+                let gate = crate::driver_gate::enter_serialized_driver_op(
+                    background,
+                    "cuMemHostUnregister",
+                );
                 // SAFETY: `pointer` was registered by this owner, and `mapping` keeps it mapped
                 // until after this call.
                 driver.check(

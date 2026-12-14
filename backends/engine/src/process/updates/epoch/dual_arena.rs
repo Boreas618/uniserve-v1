@@ -735,7 +735,18 @@ pub(crate) fn expand_arena(
         } else {
             max_segs.saturating_sub(ro_owned)
         };
-        let target_rw_owned = rw_owned.saturating_add(want_segs).min(max_rw_owned);
+        // Under single-session `kv_ro` (`ro_sessions <= 1`), batch epoch-private `kv_rw` quota
+        // growth up to `MAX_GROW_ROUND` segments per flight (bisected cleanly by
+        // `try_grow_private_rw` if live GPU quota holds fewer) so post-retirement surges grow in
+        // coarse slices instead of hundreds of 1-segment flights. Under shared `kv_ro`
+        // (`ro_sessions > 1`), stay bounded to `want_segs` so coexisting epochs do not over-claim
+        // GPU quota past active demand.
+        let grow_segs = if ro_sessions <= 1 {
+            want_segs.max(super::growth::MAX_GROW_ROUND)
+        } else {
+            want_segs
+        };
+        let target_rw_owned = rw_owned.saturating_add(grow_segs).min(max_rw_owned);
         if target_rw_owned > rw_owned {
             let grown = match try_grow_private_rw(
                 background,
@@ -2837,10 +2848,16 @@ mod tests {
             drop(tx);
             scheduler_thread.join().unwrap();
 
-            assert_eq!(*create_targets.lock().unwrap(), vec![Some(1)]);
-            assert_eq!(rw_owned.load(Ordering::Acquire), 1);
-            assert_eq!(rw_mapped.load(Ordering::Acquire), 1);
-            assert_eq!(*resized.lock().unwrap(), vec![(rw_num, SEG_UNITS - 1)]);
+            // Single-session `kv_rw` quota growth batches up to `MAX_GROW_ROUND` (clamped by
+            // `MAX_SEGS - ro_owned = 9`) in one flight instead of 1-segment trickles.
+            let expected_owned = super::super::growth::MAX_GROW_ROUND.min(MAX_SEGS - 1);
+            assert_eq!(*create_targets.lock().unwrap(), vec![Some(expected_owned)]);
+            assert_eq!(rw_owned.load(Ordering::Acquire), expected_owned);
+            assert_eq!(rw_mapped.load(Ordering::Acquire), expected_owned);
+            assert_eq!(
+                *resized.lock().unwrap(),
+                vec![(rw_num, expected_owned * SEG_UNITS - 1)]
+            );
 
             drop(binding);
             remote.close();

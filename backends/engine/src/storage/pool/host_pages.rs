@@ -24,6 +24,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, Weak};
 
+use platform::runtime::DeviceRuntime;
 use platform::{Background, DeviceAllocation, DeviceAttribute, DeviceId};
 
 use crate::error::{Error, Result};
@@ -46,16 +47,26 @@ pub(crate) fn os_page_size() -> u64 {
     u64::try_from(size).ok().filter(|&n| n > 0).unwrap_or(4096)
 }
 
-/// Resolves the hardware physical segment target in bytes for incremental host-part registration
-/// (`cuMemHostRegister_v2` / `cuMemHostUnregister`) on `device` from declared granularities (zero
-/// magic constants):
-/// 1. The CUDA driver's VMM / hugepage granularity [`DeviceAllocation::granularity`] on `device`
-///    (2 MiB on Hopper/Blackwell, matching `TransferServer`'s `host_segment_granularity`), keeping
-///    each `cuMemHostRegister_v2` and deferred `cuMemHostUnregister` sub-millisecond so it fits
-///    cleanly inside online decode step slack instead of stalling `driver_gate` across a 256+ MiB
-///    GPU slab;
-/// 2. Otherwise the host OS page size [`os_page_size`].
-fn host_registration_segment_target(background: &Background, device: DeviceId) -> u64 {
+/// Resolves the hardware/runtime physical segment target in bytes for incremental host-part
+/// registration (`cuMemHostRegister_v2` / `cuMemHostUnregister`) on `device` from existing
+/// declared granularities (zero magic constants):
+/// 1. The resident [`platform::runtime::SlabPool::slab_bytes`] of `device` when `runtime` is
+///    present (coarse ~256–512 MiB segments so each switch-time host region triggers only a
+///    handful of `cuMemHostUnregister` calls instead of hundreds of fixed ~22 ms Linux/CUDA
+///    MMU/TLB shootdowns);
+/// 2. Otherwise the CUDA driver's [`DeviceAllocation::granularity`] on `device`;
+/// 3. Otherwise the host OS page size [`os_page_size`].
+fn host_registration_segment_target(
+    background: &Background,
+    device: DeviceId,
+    runtime: Option<&dyn DeviceRuntime>,
+) -> u64 {
+    if let Some(runtime) = runtime
+        && let Ok(slab_bytes) = runtime.slab_pool().slab_bytes(background, device)
+        && slab_bytes > 0
+    {
+        return slab_bytes as u64;
+    }
     if let Ok(granularity) = DeviceAllocation::granularity(background, device)
         && granularity > 0
     {
@@ -94,7 +105,11 @@ impl HostPart {
             ));
         }
 
-        let segment_target = host_registration_segment_target(background, device);
+        let segment_target = host_registration_segment_target(
+            background,
+            device,
+            client.runtime().map(|r| r.as_ref()),
+        );
         let storage = Storage::map_host_units(
             background,
             descriptor,
@@ -757,17 +772,18 @@ mod tests {
         assert!(service::lock(&race_cache.parts).is_empty());
     }
 
-    /// `host_registration_segment_target` derives registration chunk size from CUDA VMM / OS page
-    /// granularity (`<= 2 MiB` on CPU/Hopper/Blackwell), never inflating host DMA registrations to
-    /// multi-hundred-MiB GPU slab pool sizes from any thread-local `EpochContext` runtime.
+    /// `host_registration_segment_target` uses the explicit runtime's coarse `slab_bytes` (so
+    /// switch-time host teardown never multiplies fixed-cost `cuMemHostUnregister` MMU shootdowns
+    /// across hundreds of tiny 2 MiB segments) and ignores ambient thread-local `EpochContext`
+    /// runtimes when `runtime` is `None`.
     #[test]
-    fn host_registration_segment_target_uses_vmm_or_os_granularity_never_gpu_slab_bytes() {
+    fn host_registration_segment_target_uses_explicit_runtime_slab_bytes_and_ignores_tls() {
         platform::background::run(platform::Admission::Immediate, |background| {
             use platform::runtime::{DeviceKind, DeviceRuntime, MockRuntime, RuntimeConfig};
 
             use crate::process::control::host::EpochContext;
 
-            let tls_rt: Arc<dyn DeviceRuntime> = Arc::new(
+            let explicit_rt: Arc<dyn DeviceRuntime> = Arc::new(
                 MockRuntime::open_with_capacity(
                     background,
                     DeviceKind::Cpu,
@@ -782,15 +798,20 @@ mod tests {
                 .expect("open mock runtime"),
             );
             let mut tls_ctx = EpochContext::default();
-            tls_ctx.runtime = Some(tls_rt);
+            tls_ctx.runtime = Some(Arc::clone(&explicit_rt));
 
             let _guard = tls_ctx.enter();
-            let target = host_registration_segment_target(background, DeviceId(0));
-            assert!(target >= os_page_size());
-            assert_ne!(
-                target,
+            assert_eq!(
+                host_registration_segment_target(background, DeviceId(0), Some(&*explicit_rt)),
                 256 << 20,
-                "host registration target must not adopt GPU slab_bytes"
+                "explicit runtime must supply coarse slab_bytes to bound cuMemHostUnregister count"
+            );
+            let without_runtime = host_registration_segment_target(background, DeviceId(0), None);
+            assert!(without_runtime >= os_page_size());
+            assert_ne!(
+                without_runtime,
+                256 << 20,
+                "absent explicit runtime must not read thread-local EpochContext"
             );
         });
     }
