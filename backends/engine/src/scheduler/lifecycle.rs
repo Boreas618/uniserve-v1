@@ -167,7 +167,15 @@ impl Scheduler {
         // The requests handed over during the update leave with the drain: the daemon routes
         // their continuations to the engine that serves next.
         self.release_handed();
-        self.end_bounds(None);
+        if shrink || !lend {
+            self.end_bounds(None);
+        } else {
+            // A non-shrinking lending drain keeps serving Storage Server handover `Event::Release`
+            // and `Event::DescribeRelease` commands while requests leave; preserve active
+            // `BoundMode::Wait` / `BoundMode::Compact` bounds so an in-flight `prepare_release_tail`
+            // does not abort with `Bounded::Ended` right as `Drain` arrives.
+            self.end_non_handover_bounds();
+        }
         self.abort_precopy();
         self.release_all_followers();
         self.abort_prefix_seeding();

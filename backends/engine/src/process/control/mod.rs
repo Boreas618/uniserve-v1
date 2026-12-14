@@ -770,6 +770,7 @@ impl EpochLoop {
     /// Requests an orderly shutdown if no failure is already recorded.
     pub(in crate::process) fn request_orderly(&mut self) {
         self.cancel.trigger();
+        service::lock(&self.storage.plans).record_shutdown();
         self.jobs.begin_shutdown();
         self.start_cancel_tx = None;
         self.telemetry.next_start_progress = None;
@@ -779,6 +780,7 @@ impl EpochLoop {
     /// Marks `SIGTERM` termination so active requests leave as lost during orderly close.
     pub(in crate::process) fn request_terminate(&mut self) {
         self.cancel.trigger();
+        service::lock(&self.storage.plans).record_shutdown();
         self.jobs.begin_shutdown();
         self.start_cancel_tx = None;
         self.telemetry.next_start_progress = None;
@@ -1235,9 +1237,7 @@ impl EpochLoop {
                         false
                     }
                 };
-                if mapped_ok
-                    && let Some((schedulers, head)) = resize_parts
-                {
+                if mapped_ok && let Some((schedulers, head)) = resize_parts {
                     let _held = binding.restructuring_groups(&groups);
                     match crate::process::updates::epoch::grow_regions_for_groups(
                         background,
@@ -1435,6 +1435,7 @@ impl EpochLoop {
         ending: Result<()>,
     ) -> std::result::Result<(), Failed> {
         self.cancel.trigger();
+        service::lock(&self.storage.plans).record_shutdown();
         self.jobs.begin_shutdown();
         self.start_cancel_tx = None;
         self.telemetry.next_start_progress = None;
