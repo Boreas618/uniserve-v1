@@ -8221,11 +8221,12 @@ fn grow_shortage_with_undone_tentative_pages_parks_without_spin_and_reclaims_all
         make_dual_host_tier_scheduler_capturing(SEG_UNITS);
     finish_listing(&mut sched, &mut pool, Vec::new());
 
-    // Simulate an unanswered cross-epoch `Output::Demand` on `kv_ro` (arena 1) so
-    // `arena_demanding(0) == true` and `group_room_pending(0) == true`, and mark `kv_ro` shared
-    // across two epochs (`ro_sessions == 2`) so `kv_rw` cannot expand from `kv_ro`.
+    // Simulate an unanswered cross-epoch `Output::Demand` on epoch-private `kv_rw` (arena 0) while
+    // `kv_ro` (arena 1) is shared across two epochs (`ro_sessions == 2`), so
+    // `arena_demanding(0) == true` and `group_room_pending(0) == true` and `kv_rw` cannot expand
+    // from `kv_ro`.
     sched.apply(Message::RegionSessions(1, 2, 2));
-    sched.arenas.demands.insert(1, PAGE);
+    sched.arenas.demands.insert(0, PAGE);
     assert!(sched.arena_demanding(0));
     assert!(sched.group_room_pending(0));
 
@@ -8381,7 +8382,7 @@ fn grow_shortage_with_undone_tentative_pages_parks_without_spin_and_reclaims_all
     // 3. Delivering `Message::Answered` clears `arena_demanding(0)` and deterministically wakes
     // `DeferShortage` on the next step.
     sched.apply(Message::Answered {
-        region: 1,
+        region: 0,
         refusal: None,
     });
     assert_eq!(

@@ -1241,9 +1241,12 @@ impl Scheduler {
                 self.flush_pending_returns();
             }
         }
-        // A resize changes the room the arena holds, so a demand of it refused before may be
-        // asked again for what it lacks now.
+        // A resize changes the room the arena holds, so a demand of it refused before (or a
+        // refused leading step-page chunk) may be asked again for what it lacks now.
         self.arenas.refused.remove(&arena);
+        for group in &mut self.groups {
+            group.clear_refused_chunks();
+        }
         let pending = self
             .arenas
             .resizing

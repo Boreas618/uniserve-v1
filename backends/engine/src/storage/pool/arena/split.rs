@@ -8,7 +8,9 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
-use hlse_core::dual_pool::{DualPool, DualPoolInput, SegmentRange, Subregion};
+use hlse_core::dual_pool::{
+    DualPool, DualPoolInput, SegmentRange, StepChunks, StepChunksInput, StepChunksOutput, Subregion,
+};
 use hlse_core::machine::Machine;
 use platform::{
     Background, Completed, DeviceId, Event, PendingRelease, SegmentKind, Stream, StreamFence,
@@ -759,27 +761,27 @@ pub(crate) struct StepLayout {
 
 /// Which `column = 1` step-page chunks of one rank are mapped and zeroed.
 ///
-/// Each chunk maps and releases on its own, so the mapped chunks form any set. Staging reads a
-/// chunk's flag lock-free on the worker thread ([`StepGrowHandle::is_mapped`]). Mapping and
-/// releasing run off the worker threads and hold the lock of the chunk they change alone, for
-/// all their waits (the Storage Server's answer to a chunk's reservation, the launches before a
-/// release): an operation on one chunk never waits for another chunk. `bound` is held only while
-/// a flag changes and [`Extent::step_end`] follows it, so the bound always matches the flags.
+/// Each chunk maps and releases on its own, so the mapped chunks form any set. Every visibility
+/// transition passes exclusively through the verified [`StepChunks`] machine under `machine`,
+/// which emits the exact `highest_mapped` chunk driving [`Extent::step_end`]; `mapped` mirrors the
+/// machine's per-chunk flags under the same lock for lock-free worker-thread reads
+/// ([`StepGrowHandle::is_mapped`]). Mapping and releasing run off the worker threads and hold the
+/// lock of the chunk they change alone for all their waits.
 pub(crate) struct StepChunkState {
     chunks: Box<[Mutex<()>]>,
-    bound: Mutex<()>,
+    machine: Mutex<StepChunks>,
     mapped: Box<[AtomicBool]>,
 }
 
 impl StepChunkState {
     /// The state of `total` chunks of which those `mapped` names are mapped.
     pub(crate) fn new(total: usize, mapped: impl Fn(usize) -> bool) -> Self {
+        let initial: Vec<bool> = (0..total).map(mapped).collect();
+        let atomic_flags = initial.iter().map(|&flag| AtomicBool::new(flag)).collect();
         Self {
             chunks: (0..total).map(|_| Mutex::new(())).collect(),
-            bound: Mutex::new(()),
-            mapped: (0..total)
-                .map(|chunk| AtomicBool::new(mapped(chunk)))
-                .collect(),
+            machine: Mutex::new(StepChunks::new(initial)),
+            mapped: atomic_flags,
         }
     }
 
@@ -855,17 +857,6 @@ impl StepGrowHandle {
     /// The arena byte offset chunk `chunk` starts at.
     fn chunk_start(&self, chunk: usize) -> u64 {
         self.step_va_start + self.chunk_lengths[..chunk].iter().sum::<u64>()
-    }
-
-    /// The exclusive end of the highest mapped chunk, or the start of the step pages when none
-    /// is: the bound every step is staged with ([`Extent::step_end`]).
-    fn mapped_end(&self) -> u64 {
-        (0..self.chunk_lengths.len())
-            .rev()
-            .find(|&chunk| self.state.is_mapped(chunk))
-            .map_or(self.step_va_start, |chunk| {
-                self.chunk_start(chunk) + self.chunk_lengths[chunk]
-            })
     }
 
     /// Whether `[offset, offset + bytes)` of the arena lies inside one mapped chunk.
@@ -1022,12 +1013,19 @@ impl StepGrowHandle {
         Ok((hidden.len(), bytes))
     }
 
-    /// Sets chunk `chunk`'s flag and moves [`Extent::step_end`] with it, under `bound`, so
-    /// concurrent changes of other chunks leave the bound matching every flag.
+    /// Updates chunk `chunk`'s visibility through the verified [`StepChunks`] machine and moves
+    /// [`Extent::step_end`] to the machine's verified `highest_mapped` bound atomically under
+    /// `self.state.machine`.
     fn set_mapped(&self, chunk: usize, mapped: bool) {
-        let _bound = lock(&self.state.bound);
-        self.state.mapped[chunk].store(mapped, Ordering::Release);
-        self.extent.set_step_end(self.mapped_end());
+        let mut machine = lock(&self.state.machine);
+        machine.take(StepChunksInput::SetMapped { chunk, mapped });
+        if let Some(StepChunksOutput::Updated { highest_mapped, .. }) = machine.next() {
+            self.state.mapped[chunk].store(mapped, Ordering::Release);
+            let step_end = highest_mapped.map_or(self.step_va_start, |highest| {
+                self.chunk_start(highest) + self.chunk_lengths[highest]
+            });
+            self.extent.set_step_end(step_end);
+        }
     }
 }
 

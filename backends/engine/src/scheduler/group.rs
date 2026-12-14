@@ -40,8 +40,11 @@ pub(crate) struct WorkerGroup {
     pub step_chunks: Option<StepChunks>,
     /// The chunks of the group's step pages the scheduler asked the engine to map
     /// (`Output::MapStepChunks`) that are not mapped yet: each chunk is asked once until a
-    /// statement shows it mapped.
+    /// statement shows it mapped or the mapping fails.
     pub asked_chunks: BTreeSet<u32>,
+    /// The chunks whose last `Output::MapStepChunks` failed (e.g. GPU quota refused): suppressed
+    /// until an arena resize or owner detach frees room so the scheduler does not spin.
+    pub refused_chunks: BTreeSet<u32>,
     /// The chunks a drain reported vacant (`Output::VacantStepChunks`): each is reported once per
     /// drain, and the set empties once the scheduler no longer drains.
     pub vacated_chunks: BTreeSet<u32>,
@@ -76,6 +79,7 @@ impl WorkerGroup {
             mapped_slots,
             step_chunks: None,
             asked_chunks: BTreeSet::new(),
+            refused_chunks: BTreeSet::new(),
             vacated_chunks: BTreeSet::new(),
             unbacked_rows: 0,
             submitted: 0,
@@ -109,12 +113,47 @@ impl WorkerGroup {
             .filter(|chunk| !chunks.mapped.contains(chunk))
     }
 
+    /// The next unmapped leading step-page chunk required to grow `mapped_slots` toward `cap`,
+    /// or `None` when step pages are unchunked, `leading_slots >= cap`, or the next chunk is
+    /// already refused awaiting freed room.
+    pub(crate) fn next_unmapped_leading_chunk(&self, cap: u32) -> Option<u32> {
+        let chunks = self.step_chunks.as_ref()?;
+        if chunks.slots_per_chunk == 0 {
+            return None;
+        }
+        let leading = chunks.leading_slots();
+        if leading >= cap {
+            return None;
+        }
+        let chunk = leading / chunks.slots_per_chunk;
+        (chunk < chunks.total
+            && !chunks.mapped.contains(&chunk)
+            && !self.refused_chunks.contains(&chunk))
+        .then_some(chunk)
+    }
+
     /// Takes the engine's statement of the step-page chunks every rank of the group maps
     /// (`Message::StepChunks`): a chunk asked for and now mapped is no longer outstanding.
     pub(crate) fn set_step_chunks(&mut self, chunks: StepChunks) {
         self.asked_chunks
             .retain(|chunk| !chunks.mapped.contains(chunk));
+        self.refused_chunks
+            .retain(|chunk| !chunks.mapped.contains(chunk));
         self.step_chunks = Some(chunks);
+    }
+
+    /// Records that an in-flight `Output::MapStepChunks` for `chunks` failed, releasing the
+    /// in-flight guard and suppressing immediate retries until room changes.
+    pub(crate) fn fail_step_chunks(&mut self, chunks: &[u32]) {
+        for &chunk in chunks {
+            self.asked_chunks.remove(&chunk);
+            self.refused_chunks.insert(chunk);
+        }
+    }
+
+    /// Allows previously refused step-page chunks to be asked again after room changes.
+    pub(crate) fn clear_refused_chunks(&mut self) {
+        self.refused_chunks.clear();
     }
 
     /// The owners the group holds at once while another may be attached: its step-page-backed

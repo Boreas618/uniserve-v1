@@ -42,6 +42,7 @@ pub(super) use dual_arena::{
     PeerReturnOptions, PeerReturnTarget, PeerTailReturn, TailWait, return_peer_borrowed_tail,
 };
 
+pub(in crate::process) use growth::grow_regions_for_groups;
 pub(crate) use growth::{
     MAX_GROW_ROUND, create_fitting, grow_round, settle_warm, state_growth, sync_mapped_tables,
 };
