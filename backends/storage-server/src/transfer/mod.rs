@@ -169,6 +169,32 @@ impl<T> TryOnce<T> {
         let value = init()?;
         Ok(self.value.get_or_init(|| value))
     }
+
+    /// Non-blocking sibling of [`Self::get_or_try_init`]: returns `Ok(Some(value))` when already
+    /// initialized or when this thread acquires `self.init` uncontended and runs `init`, and
+    /// returns `Ok(None)` immediately when another thread is currently running `init`.
+    ///
+    /// Used by multi-link copy threads to work-steal distinct unimported allocations in parallel
+    /// instead of colliding in lockstep on the same [`TryOnce`] mutex while slow CUDA VMM imports
+    /// are in flight.
+    pub(super) fn try_get_or_try_init<E>(
+        &self,
+        init: impl FnOnce() -> Result<T, E>,
+    ) -> Result<Option<&T>, E> {
+        if let Some(value) = self.value.get() {
+            return Ok(Some(value));
+        }
+        let _guard = match self.init.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        };
+        if let Some(value) = self.value.get() {
+            return Ok(Some(value));
+        }
+        let value = init()?;
+        Ok(Some(self.value.get_or_init(|| value)))
+    }
 }
 
 /// How the Transfer Server copies: what its server tells it when it starts it.
@@ -2623,5 +2649,49 @@ mod tests {
         assert_eq!(results.iter().filter(|r| **r == Ok(99)).count(), 3);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(cell.get(), Some(&99));
+    }
+
+    #[test]
+    fn try_once_non_blocking_skips_contended_entry_so_siblings_init_in_parallel() {
+        use std::sync::Barrier;
+
+        let cell_a = Arc::new(TryOnce::<u64>::new());
+        let cell_b = Arc::new(TryOnce::<u64>::new());
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+
+        let holder_a = Arc::clone(&cell_a);
+        let holder_entered = Arc::clone(&entered);
+        let holder_release = Arc::clone(&release);
+        let holder = std::thread::spawn(move || {
+            holder_a
+                .get_or_try_init(|| -> Result<u64, &'static str> {
+                    holder_entered.wait();
+                    holder_release.wait();
+                    Ok(11)
+                })
+                .copied()
+        });
+
+        // Wait until `holder` holds `cell_a.init` across its slow initialization.
+        entered.wait();
+        // Non-blocking probe of `cell_a` returns `Ok(None)` without waiting, allowing this
+        // thread to initialize `cell_b` concurrently before joining on `cell_a`.
+        let skipped = cell_a.try_get_or_try_init(|| -> Result<u64, &'static str> {
+            panic!("contended try_get_or_try_init must not run initializer");
+        });
+        assert_eq!(skipped, Ok(None));
+
+        let initialized_b = cell_b.try_get_or_try_init(|| -> Result<u64, &'static str> { Ok(22) });
+        assert_eq!(initialized_b, Ok(Some(&22)));
+
+        release.wait();
+        assert_eq!(holder.join().unwrap(), Ok(11));
+        assert_eq!(
+            cell_a.try_get_or_try_init(|| -> Result<u64, &'static str> {
+                panic!("cached try_get_or_try_init must not re-run initializer");
+            }),
+            Ok(Some(&11))
+        );
     }
 }

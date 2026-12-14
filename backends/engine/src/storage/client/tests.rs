@@ -1633,6 +1633,7 @@ fn full_duplex_concurrent_rpcs_and_unsolicited_events_do_not_block_each_other() 
         conn.deliver(&ServerMessage::Event(Event::LocalCopy {
             number: 42,
             spans: Vec::new(),
+            background: false,
         }))
         .unwrap();
 
