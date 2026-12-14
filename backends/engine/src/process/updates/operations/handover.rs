@@ -51,7 +51,7 @@
 //! other epoch to advance.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use crossbeam_channel::Sender;
@@ -106,6 +106,185 @@ pub(crate) struct Plans {
     /// The requests handed over while the epoch leaves: none holds anything in a plan's objects
     /// any more, so no plan names them, including one stated while the hand over ended.
     handed: BTreeSet<RequestKey>,
+    /// Coordinates per-region tail demotion/compaction (`describe_release`) and tail releases
+    /// (`release`) outside `releasing_locks` (`_serial`) so multi-second host-memory registration
+    /// and GPU tail compaction never hold `_serial` or supersede each other on shared regions.
+    tail_gate: Arc<RegionTailGate>,
+}
+
+/// Per-region tail operation coordinated by [`RegionTailGate`] outside `releasing_locks`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RegionTailOp {
+    /// `describe_release` is demoting unheld blocks and compacting live tail pages to `kept` units.
+    Compacting { kept: u32 },
+    /// `release` is executing `release_tail` for this region.
+    Releasing,
+}
+
+/// Outcome of requesting tail compaction on a region via [`RegionTailGate::begin_compaction`].
+enum CompactionSlot {
+    /// This caller holds the exclusive compaction guard and must run `demote_unheld` +
+    /// `BoundMode::Compact`, then call [`RegionTailGuard::mark_done`] on success.
+    Run(RegionTailGuard),
+    /// A sibling compaction on the same region just completed to `<= kept` units; no duplicate
+    /// compaction is needed.
+    Coalesced,
+    /// A concurrent release finished or an earlier compaction aborted before reaching `kept`;
+    /// re-read region state under `_serial` without marking the region already compacted.
+    Retry,
+}
+
+/// Per-region gate serializing conflicting tail operations (`DemoteUnheld` / `Bound`) on the same
+/// region while keeping `releasing_locks` (`_serial`) completely unheld across slow host/GPU I/O.
+///
+/// Lock order is strictly acyclic:
+/// - `describe_release` drops `_serial` before entering [`Self::begin_compaction`] and drops the
+///   returned guard before re-acquiring `_serial`.
+/// - `release` acquires [`Self::begin_releasing`] atomically for all its target regions BEFORE
+///   acquiring `_serial`.
+#[derive(Default)]
+struct RegionTailGate {
+    state: Mutex<RegionTailState>,
+    done: Condvar,
+}
+
+#[derive(Default)]
+struct RegionTailState {
+    ops: HashMap<u8, RegionTailOp>,
+    /// Generation counter + `(kept, succeeded)` of the most recent finished compaction per region.
+    last_compaction: HashMap<u8, (u64, u32, bool)>,
+    next_gen: u64,
+}
+
+/// RAII release guard for active entries registered in [`RegionTailGate`].
+struct RegionTailGuard {
+    gate: Arc<RegionTailGate>,
+    regions: Vec<u8>,
+    compacting_kept: Option<u32>,
+    succeeded: bool,
+}
+
+impl RegionTailGuard {
+    /// Marks a compaction guard as having completed successfully so waiting sibling GPUs with
+    /// `kept >= active_kept` coalesce without running duplicate compaction.
+    fn mark_done(&mut self) {
+        self.succeeded = true;
+    }
+}
+
+impl Drop for RegionTailGuard {
+    fn drop(&mut self) {
+        if self.regions.is_empty() {
+            return;
+        }
+        let mut state = self
+            .gate
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for &region in &self.regions {
+            state.ops.remove(&region);
+            if let Some(kept) = self.compacting_kept {
+                state.next_gen = state.next_gen.wrapping_add(1);
+                let generation = state.next_gen;
+                state
+                    .last_compaction
+                    .insert(region, (generation, kept, self.succeeded));
+            }
+        }
+        self.gate.done.notify_all();
+    }
+}
+
+impl RegionTailGate {
+    /// Claims exclusive tail compaction of `region` down to `kept` units, or coalesces behind an
+    /// already running compaction / release on `region`.
+    fn begin_compaction(self: &Arc<Self>, region: u8, kept: u32) -> CompactionSlot {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            match state.ops.get(&region).copied() {
+                Some(RegionTailOp::Compacting { .. }) => {
+                    let prev_gen = state.last_compaction.get(&region).map(|&(g, _, _)| g);
+                    while matches!(
+                        state.ops.get(&region),
+                        Some(RegionTailOp::Compacting { .. })
+                    ) {
+                        state = self
+                            .done
+                            .wait(state)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    if let Some(&(generation, completed_kept, succeeded)) =
+                        state.last_compaction.get(&region)
+                        && Some(generation) != prev_gen
+                        && succeeded
+                        && completed_kept <= kept
+                    {
+                        return CompactionSlot::Coalesced;
+                    }
+                }
+                Some(RegionTailOp::Releasing) => {
+                    while matches!(state.ops.get(&region), Some(RegionTailOp::Releasing)) {
+                        state = self
+                            .done
+                            .wait(state)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    return CompactionSlot::Retry;
+                }
+                None => {
+                    state.ops.insert(region, RegionTailOp::Compacting { kept });
+                    return CompactionSlot::Run(RegionTailGuard {
+                        gate: Arc::clone(self),
+                        regions: vec![region],
+                        compacting_kept: Some(kept),
+                        succeeded: false,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Atomically claims `RegionTailOp::Releasing` for every region in `regions` once no
+    /// compaction or release is active on any of them.
+    fn begin_releasing(self: &Arc<Self>, regions: &[u8]) -> RegionTailGuard {
+        let unique: Vec<u8> = regions
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if unique.is_empty() {
+            return RegionTailGuard {
+                gate: Arc::clone(self),
+                regions: Vec::new(),
+                compacting_kept: None,
+                succeeded: false,
+            };
+        }
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while unique.iter().any(|region| state.ops.contains_key(region)) {
+            state = self
+                .done
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        for &region in &unique {
+            state.ops.insert(region, RegionTailOp::Releasing);
+        }
+        RegionTailGuard {
+            gate: Arc::clone(self),
+            regions: unique,
+            compacting_kept: None,
+            succeeded: false,
+        }
+    }
 }
 
 impl Plans {
@@ -824,160 +1003,215 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
     let parked = parts
         .binding
         .release_free_slabs_for_gpu(parts.background, gpu, u64::MAX);
-    // Plans are stated and released one at a time per overlapping worker-group set: disjoint
-    // GPUs (such as DP4/DEP4 replicas) proceed concurrently while GPUs sharing a region still
-    // serialize its plan, fences, and releases.
-    let serial = releasing_locks(parts, gpu);
-    let _serial: Vec<_> = serial.iter().map(|mutex| lock(mutex)).collect();
     // Mark this GPU active before reading regions so concurrent `GrowRound` and `ExpandArena`
     // jobs pause and never append segments behind the stated release plan.
     let mut active_guard = ActivePlanGuard::enter(parts.plans, gpu);
-    // A dual arena's writable half that maps no page past its floor gives its borrowed handles
-    // back before the plan is read: no request holds that return.
-    let regions = regions_on(parts, gpu)?;
-    let mut returned = false;
-    for region in &regions {
-        returned |= return_unheld(parts, region)?;
-    }
-    let regions = if returned {
-        regions_on(parts, gpu)?
-    } else {
-        regions
-    };
-    let mut plan = lock(parts.plans).gpus.remove(&gpu).unwrap_or_default();
-    // The objects whose segments a release on another GPU of their region already took leave the
-    // plan wherever they stand; the rest begins the new plan as they were, in their order.
-    plan.objects.retain(|object| {
-        regions
-            .iter()
-            .find(|region| region.number == object.region)
-            .is_some_and(|region| object.segment < region.table.len())
-    });
-    // So do the step-page chunks a release on another GPU of their group took. The chunks of
-    // the draining groups no plan lists yet come next; they cover the demand before any further
-    // tail segment, since they need no host copy of a cached block.
-    handover_steps::still_mapped(parts, &mut plan.chunks)?;
-    let listed_chunks: BTreeSet<u64> = plan.chunks.iter().map(StepObject::id).collect();
-    for chunk in handover_steps::unlisted(parts, gpu, &listed_chunks)? {
-        for &key in chunk.holders() {
-            plan.holders.insert(key, chunk.scheduler);
-        }
-        plan.chunks.push(chunk);
-    }
+    let tail_gate = Arc::clone(&lock(parts.plans).tail_gate);
+    let serial = releasing_locks(parts, gpu);
+    // Track regions already compacted by this `describe_release` invocation so a pinned
+    // (`Bounded::Held`) tail falls through cleanly to holder reporting without looping.
+    let mut compacted_regions: BTreeSet<u8> = BTreeSet::new();
 
-    // What each region still has to give below the objects already planned, beside the step-page
-    // chunks the plan lists.
-    let mut listed: u64 = plan.objects.iter().map(|object| object.bytes).sum::<u64>()
-        + plan
-            .chunks
-            .iter()
-            .map(|chunk| chunk.step().bytes)
-            .sum::<u64>();
-    let mut queues: Vec<(usize, Vec<usize>)> = Vec::new();
-    for (at, region) in regions.iter().enumerate() {
-        let planned_floor = plan
-            .objects
-            .iter()
-            .filter(|object| object.region == region.number)
-            .map(|object| object.segment)
-            .min()
-            .unwrap_or(region.table.len());
-        let candidates: Vec<usize> = (region.tail_start.max(1)..planned_floor).rev().collect();
-        if !candidates.is_empty() {
-            queues.push((at, candidates));
+    let (
+        _serial,
+        regions,
+        mut plan,
+        mut listed,
+        planned,
+        mut primary_queues,
+        mut private_rw_queues,
+        mut holders,
+        tail_floors,
+    ) = loop {
+        // Plans are stated and released one at a time per overlapping worker-group set: disjoint
+        // GPUs (such as DP4/DEP4 replicas) proceed concurrently while GPUs sharing a region still
+        // serialize its plan, fences, and releases. Slow host demotion and GPU tail compaction
+        // execute outside `_serial` under `tail_gate` so sibling GPUs never stall on this lock.
+        let _serial: Vec<_> = serial.iter().map(|mutex| lock(mutex)).collect();
+        // A dual arena's writable half that maps no page past its floor gives its borrowed handles
+        // back before the plan is read: no request holds that return.
+        let regions = regions_on(parts, gpu)?;
+        let mut returned = false;
+        for region in &regions {
+            returned |= return_unheld(parts, region)?;
         }
-    }
-
-    // The lowest segment of each region that a plan of another GPU holds: a fence never rises
-    // above it.
-    let mut planned: BTreeMap<u8, usize> = BTreeMap::new();
-    for object in lock(parts.plans)
-        .gpus
-        .values()
-        .flat_map(|other| &other.objects)
-        .chain(&plan.objects)
-    {
-        planned
-            .entry(object.region)
-            .and_modify(|segment| *segment = (*segment).min(object.segment))
-            .or_insert(object.segment);
-    }
-
-    // Two-tier planning: drain unshared segmented/read-only cache tails (`kv_ro` / non-dual `kv`)
-    // FIRST so the live serving epoch keeps its active working buffer (`kv_rw`) untouched whenever
-    // `kv_ro` covers `need`. Only fence, query, and plan epoch-private `kv_rw` (`unsegmented`) if
-    // the primary tier cannot satisfy `need` (e.g. same-layout switches where `kv_ro` is 100%
-    // shared, or after all unshared `kv_ro` is exhausted).
-    type RegionQueues = Vec<(usize, Vec<usize>)>;
-    let (mut primary_queues, mut private_rw_queues): (RegionQueues, RegionQueues) = queues
-        .into_iter()
-        .partition(|(at, _)| !regions[*at].unsegmented);
-
-    // Tier 1: fence and read holders for non-unsegmented (`kv_ro` / non-dual `kv`) regions.
-    let mut holders: HashMap<(usize, usize), SegmentHolders> = HashMap::new();
-    let mut tail_floors: BTreeMap<u8, u64> = BTreeMap::new();
-    for region in &regions {
-        if let Some(&segment) = planned.get(&region.number) {
-            tail_floors.insert(region.number, region.start_bytes(segment));
-        }
-    }
-    for (at, candidates) in &mut primary_queues {
-        let region = &regions[*at];
-        let mut covered = listed;
-        let mut take = 0;
-        for &segment in candidates.iter() {
-            if covered >= need && take > 0 {
-                break;
-            }
-            covered = covered.saturating_add(region.segment_bytes(segment));
-            take += 1;
-        }
-        candidates.truncate(take);
-        let Some(&lowest) = candidates.last() else {
-            continue;
+        let regions = if returned {
+            regions_on(parts, gpu)?
+        } else {
+            regions
         };
-        let floor = planned
-            .get(&region.number)
-            .map_or(lowest, |&segment| segment.min(lowest));
-        tail_floors.insert(region.number, region.start_bytes(floor));
-        fence(parts, region, floor)?;
-        let mut ascending = candidates.clone();
-        ascending.reverse();
-        let mut queried = holders_of(parts, region, &ascending)?;
-        if let Some(compact_floor) = releasable_compact_floor(&ascending, &queried, floor) {
-            let kept = region.kept_units(compact_floor);
-            if kept > 0 {
-                // Preserve unheld cached blocks past `kept` in switch host memory before
-                // `BoundMode::Compact` submits `SetTarget`, matching `release_segments` so
-                // `BufferPool::evict_past` drops no unheld prefix cache.
-                demote_unheld(
-                    parts,
-                    gpu,
-                    (region.scheduler, region.number, &region.name),
-                    kept,
-                )?;
-                let inbox = parts
-                    .schedulers
-                    .get(region.scheduler)
-                    .ok_or_else(|| stopped(region.scheduler))?;
-                let outcome = ask_one(inbox, region.scheduler, |reply| {
-                    Message::Bound(region.number, kept, None, BoundMode::Compact, reply)
-                })?;
-                tracing::info!(
-                    gpu = %platform::DeviceUuid(gpu),
-                    region = region.number,
-                    from = compact_floor,
-                    kept,
-                    ?outcome,
-                    "compacted held pages out of planned KV tail before reporting holders"
-                );
-                queried = holders_of(parts, region, &ascending)?;
+        let existing_plan = lock(parts.plans).gpus.remove(&gpu);
+        let had_plan = existing_plan.is_some();
+        let mut plan = existing_plan.unwrap_or_default();
+        // The objects whose segments a release on another GPU of their region already took leave the
+        // plan wherever they stand; the rest begins the new plan as they were, in their order.
+        plan.objects.retain(|object| {
+            regions
+                .iter()
+                .find(|region| region.number == object.region)
+                .is_some_and(|region| object.segment < region.table.len())
+        });
+        // So do the step-page chunks a release on another GPU of their group took. The chunks of
+        // the draining groups no plan lists yet come next; they cover the demand before any further
+        // tail segment, since they need no host copy of a cached block.
+        handover_steps::still_mapped(parts, &mut plan.chunks)?;
+        let listed_chunks: BTreeSet<u64> = plan.chunks.iter().map(StepObject::id).collect();
+        for chunk in handover_steps::unlisted(parts, gpu, &listed_chunks)? {
+            for &key in chunk.holders() {
+                plan.holders.insert(key, chunk.scheduler);
+            }
+            plan.chunks.push(chunk);
+        }
+
+        // What each region still has to give below the objects already planned, beside the step-page
+        // chunks the plan lists.
+        let listed: u64 = plan.objects.iter().map(|object| object.bytes).sum::<u64>()
+            + plan
+                .chunks
+                .iter()
+                .map(|chunk| chunk.step().bytes)
+                .sum::<u64>();
+        let mut queues: Vec<(usize, Vec<usize>)> = Vec::new();
+        for (at, region) in regions.iter().enumerate() {
+            let planned_floor = plan
+                .objects
+                .iter()
+                .filter(|object| object.region == region.number)
+                .map(|object| object.segment)
+                .min()
+                .unwrap_or(region.table.len());
+            let candidates: Vec<usize> = (region.tail_start.max(1)..planned_floor).rev().collect();
+            if !candidates.is_empty() {
+                queues.push((at, candidates));
             }
         }
-        for (segment, found) in ascending.iter().zip(queried) {
-            holders.insert((*at, *segment), found);
+
+        // The lowest segment of each region that a plan of another GPU holds: a fence never rises
+        // above it.
+        let mut planned: BTreeMap<u8, usize> = BTreeMap::new();
+        for object in lock(parts.plans)
+            .gpus
+            .values()
+            .flat_map(|other| &other.objects)
+            .chain(&plan.objects)
+        {
+            planned
+                .entry(object.region)
+                .and_modify(|segment| *segment = (*segment).min(object.segment))
+                .or_insert(object.segment);
         }
-    }
+
+        // Two-tier planning: drain unshared segmented/read-only cache tails (`kv_ro` / non-dual `kv`)
+        // FIRST so the live serving epoch keeps its active working buffer (`kv_rw`) untouched whenever
+        // `kv_ro` covers `need`. Only fence, query, and plan epoch-private `kv_rw` (`unsegmented`) if
+        // the primary tier cannot satisfy `need` (e.g. same-layout switches where `kv_ro` is 100%
+        // shared, or after all unshared `kv_ro` is exhausted).
+        type RegionQueues = Vec<(usize, Vec<usize>)>;
+        let (mut primary_queues, private_rw_queues): (RegionQueues, RegionQueues) = queues
+            .into_iter()
+            .partition(|(at, _)| !regions[*at].unsegmented);
+
+        // Tier 1: fence and read holders for non-unsegmented (`kv_ro` / non-dual `kv`) regions.
+        let mut holders: HashMap<(usize, usize), SegmentHolders> = HashMap::new();
+        let mut tail_floors: BTreeMap<u8, u64> = BTreeMap::new();
+        for region in &regions {
+            if let Some(&segment) = planned.get(&region.number) {
+                tail_floors.insert(region.number, region.start_bytes(segment));
+            }
+        }
+        let mut compact_work: Option<(usize, u8, String, usize, u32)> = None;
+        for (at, candidates) in &mut primary_queues {
+            let region = &regions[*at];
+            let mut covered = listed;
+            let mut take = 0;
+            for &segment in candidates.iter() {
+                if covered >= need && take > 0 {
+                    break;
+                }
+                covered = covered.saturating_add(region.segment_bytes(segment));
+                take += 1;
+            }
+            candidates.truncate(take);
+            let Some(&lowest) = candidates.last() else {
+                continue;
+            };
+            let floor = planned
+                .get(&region.number)
+                .map_or(lowest, |&segment| segment.min(lowest));
+            tail_floors.insert(region.number, region.start_bytes(floor));
+            fence(parts, region, floor)?;
+            let mut ascending = candidates.clone();
+            ascending.reverse();
+            let queried = holders_of(parts, region, &ascending)?;
+            if !compacted_regions.contains(&region.number)
+                && let Some(compact_floor) = releasable_compact_floor(&ascending, &queried, floor)
+            {
+                let kept = region.kept_units(compact_floor);
+                if kept > 0 {
+                    compact_work = Some((
+                        region.scheduler,
+                        region.number,
+                        region.name.clone(),
+                        compact_floor,
+                        kept,
+                    ));
+                    break;
+                }
+            }
+            for (segment, found) in ascending.iter().zip(queried) {
+                holders.insert((*at, *segment), found);
+            }
+        }
+        if let Some((scheduler, number, name, compact_floor, kept)) = compact_work {
+            if had_plan {
+                lock(parts.plans).gpus.insert(gpu, plan);
+            }
+            // Drop `_serial` before multi-second switch-host demotion and GPU tail compaction;
+            // `tail_gate` coalesces sibling GPUs of the same region without holding `_serial`.
+            drop(_serial);
+            match tail_gate.begin_compaction(number, kept) {
+                CompactionSlot::Run(mut tail_guard) => {
+                    // Preserve unheld cached blocks past `kept` in switch host memory before
+                    // `BoundMode::Compact` submits `SetTarget`, matching `release_segments` so
+                    // `BufferPool::evict_past` drops no unheld prefix cache.
+                    demote_unheld(parts, gpu, (scheduler, number, &name), kept)?;
+                    let inbox = parts
+                        .schedulers
+                        .get(scheduler)
+                        .ok_or_else(|| stopped(scheduler))?;
+                    let outcome = ask_one(inbox, scheduler, |reply| {
+                        Message::Bound(number, kept, None, BoundMode::Compact, reply)
+                    })?;
+                    tracing::info!(
+                        gpu = %platform::DeviceUuid(gpu),
+                        region = number,
+                        from = compact_floor,
+                        kept,
+                        ?outcome,
+                        "compacted held pages out of planned KV tail before reporting holders"
+                    );
+                    tail_guard.mark_done();
+                    compacted_regions.insert(number);
+                }
+                CompactionSlot::Coalesced => {
+                    compacted_regions.insert(number);
+                }
+                CompactionSlot::Retry => {}
+            }
+            continue;
+        }
+        break (
+            _serial,
+            regions,
+            plan,
+            listed,
+            planned,
+            primary_queues,
+            private_rw_queues,
+            holders,
+            tail_floors,
+        );
+    };
 
     // The writable half of each dual arena whose read-only half a plan holds or this plan may
     // take from is fenced, and the requests its return waits for are read. A request the last
@@ -1346,26 +1580,33 @@ pub(crate) fn release(
     command: u64,
     objects: &[u64],
 ) -> Result<()> {
+    // Step-page chunks are named apart from the regions' tail segments and released on their
+    // own, wherever the plan lists them.
+    let (chunks, segments): (Vec<u64>, Vec<u64>) = objects
+        .iter()
+        .partition(|&&id| handover_steps::is_step_object(id));
+    let mut by_region: BTreeMap<u8, BTreeSet<usize>> = BTreeMap::new();
+    for &id in &segments {
+        let (region, segment) = object_parts(id);
+        by_region.entry(region).or_default().insert(segment);
+    }
+    // Wait for any lock-free `describe_release` compaction on the target regions BEFORE acquiring
+    // `_serial` (strict lock order: `tail_gate` -> `_serial`), preventing `DemoteUnheld` / `Bound`
+    // supersession while never holding `_serial` during the wait.
+    let tail_gate = Arc::clone(&lock(parts.plans).tail_gate);
+    let release_regions: Vec<u8> = by_region.keys().copied().collect();
+    let _tail_guard = tail_gate.begin_releasing(&release_regions);
+
     let mut pending_releases = crate::process::topology::binding::PendingSegmentReleases::empty();
     let release_outcome: Result<u64> = (|| {
         let serial = releasing_locks(parts, gpu);
         let _serial: Vec<_> = serial.iter().map(|mutex| lock(mutex)).collect();
 
-        // Step-page chunks are named apart from the regions' tail segments and released on their
-        // own, wherever the plan lists them.
-        let (chunks, segments): (Vec<u64>, Vec<u64>) = objects
-            .iter()
-            .partition(|&&id| handover_steps::is_step_object(id));
         let mut freed = if chunks.is_empty() {
             0
         } else {
             handover_steps::release(parts, gpu, &chunks)?
         };
-        let mut by_region: BTreeMap<u8, BTreeSet<usize>> = BTreeMap::new();
-        for &id in &segments {
-            let (region, segment) = object_parts(id);
-            by_region.entry(region).or_default().insert(segment);
-        }
         let regions = regions_on(parts, gpu)?;
         for (number, segments) in &by_region {
             let Some(&from) = segments.first() else {
@@ -1852,8 +2093,13 @@ fn demote_pages(
     if blocks.is_empty() {
         return Ok(());
     }
+    // Count every unhosted live block in the fenced tail (`include_held = true`) so blocks held
+    // by active running requests when `TailDemand` scans—which may drop to `holder_count == 0`
+    // while `reserve_host` registers host memory or while online-paced `DemoteUnheld` classifies
+    // slices—never outrun the exact reservation and fail with `Shortage { owner: None }`. Any
+    // units left unused by blocks that remain held are returned immediately on `drop(reservations)`.
     let demand = ask_one(inbox, scheduler, |reply| {
-        Message::TailDemand(Arc::clone(&blocks), false, reply)
+        Message::TailDemand(Arc::clone(&blocks), true, reply)
     })?;
     let reservations = reserve_host(parts, gpu, &demand)?;
     let demoted = ask_one(inbox, scheduler, |reply| {
@@ -2296,5 +2542,78 @@ mod tests {
             &[(10, 10), (10, 10)],
             true
         ));
+    }
+
+    #[test]
+    fn region_tail_gate_coalesces_sibling_compactions_and_blocks_releasing_until_done() {
+        let gate = Arc::new(RegionTailGate::default());
+
+        // Thread A claims compaction of region 1 down to 100 units.
+        let mut guard_a = match gate.begin_compaction(1, 100) {
+            CompactionSlot::Run(g) => g,
+            _ => panic!("first compaction on idle region must run"),
+        };
+
+        // Sibling B needs only `kept = 120 >= 100`: must block until A finishes, then coalesce.
+        let gate_b = Arc::clone(&gate);
+        let (b_started_tx, b_started_rx) = crossbeam_channel::bounded(1);
+        let (b_tx, b_rx) = crossbeam_channel::bounded(1);
+        let handle_b = std::thread::spawn(move || {
+            let _ = b_started_tx.send(());
+            let coalesced = matches!(gate_b.begin_compaction(1, 120), CompactionSlot::Coalesced);
+            let _ = b_tx.send(coalesced);
+        });
+
+        // Releaser D wants region 1: must wait until compaction clears.
+        let gate_d = Arc::clone(&gate);
+        let (d_started_tx, d_started_rx) = crossbeam_channel::bounded(1);
+        let (d_tx, d_rx) = crossbeam_channel::bounded(1);
+        let handle_d = std::thread::spawn(move || {
+            let _ = d_started_tx.send(());
+            let _rel = gate_d.begin_releasing(&[1]);
+            let _ = d_tx.send(());
+        });
+
+        // Wait until both threads are actively parked inside `begin_compaction` / `begin_releasing`
+        // (verified by observing neither has completed yet after startup).
+        b_started_rx.recv().unwrap();
+        d_started_rx.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(
+            b_rx.try_recv().is_err(),
+            "sibling B must wait while A compacts"
+        );
+        assert!(
+            d_rx.try_recv().is_err(),
+            "releaser D must wait while A compacts"
+        );
+
+        // Complete A successfully -> B coalesces without re-running, D acquires releasing cleanly.
+        guard_a.mark_done();
+        drop(guard_a);
+        assert!(b_rx.recv().unwrap());
+        d_rx.recv().unwrap();
+        handle_b.join().unwrap();
+        handle_d.join().unwrap();
+
+        // Aborted compaction (dropped without `mark_done()`): waiting sibling must run, not coalesce.
+        let aborted = match gate.begin_compaction(2, 50) {
+            CompactionSlot::Run(g) => g,
+            _ => panic!("expected Run on idle region 2"),
+        };
+        let gate_retry = Arc::clone(&gate);
+        let (r_started_tx, r_started_rx) = crossbeam_channel::bounded(1);
+        let (r_tx, r_rx) = crossbeam_channel::bounded(1);
+        let handle_retry = std::thread::spawn(move || {
+            let _ = r_started_tx.send(());
+            let ran = matches!(gate_retry.begin_compaction(2, 50), CompactionSlot::Run(_));
+            let _ = r_tx.send(ran);
+        });
+        r_started_rx.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(r_rx.try_recv().is_err());
+        drop(aborted);
+        assert!(r_rx.recv().unwrap());
+        handle_retry.join().unwrap();
     }
 }
