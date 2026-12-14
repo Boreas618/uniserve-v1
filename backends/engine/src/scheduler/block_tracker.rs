@@ -358,6 +358,9 @@ pub(super) struct EvictionQueue {
     /// Keys the buffer pool kept while an in-flight batch held their releasing stamp; re-submitted
     /// once a batch completes or pages are freed.
     pub(super) kept: KeyQueue,
+    /// Subset of [`Self::kept`] that originated from cold-lane maintenance evictions so retries
+    /// remain on [`storage::queue::Lane::Cold`] unless promoted by an online shortage eviction.
+    pub(super) kept_maintenance: HashSet<Key, FastBuildHasher>,
     /// Per-key bitmask of worker group indices (`1u64 << group_idx`) whose device copy was
     /// forgotten by `Serving` and queued for eviction, so DP-group shortage checks only treat
     /// evictions belonging to their own group as returning room. Keys without an entry fall back
@@ -404,6 +407,7 @@ impl EvictionQueue {
     /// Clears recorded group attribution for a key whose device eviction settled.
     pub(super) fn clear_evicted(&mut self, key: &Key) {
         self.key_groups.remove(key);
+        self.kept_maintenance.remove(key);
     }
 
     /// Drops any pending or kept eviction entries for `keys` (for example after a catalogue
@@ -416,6 +420,7 @@ impl EvictionQueue {
         self.kept.remove_all(keys);
         for key in keys {
             self.key_groups.remove(key);
+            self.kept_maintenance.remove(key);
         }
     }
 
@@ -424,6 +429,7 @@ impl EvictionQueue {
         self.pending_evicts.remove(key);
         self.kept.remove(key);
         self.key_groups.remove(key);
+        self.kept_maintenance.remove(key);
     }
 }
 

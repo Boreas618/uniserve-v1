@@ -4631,6 +4631,12 @@ fn next_maintenance_quantum_adapts_to_remaining_slice_and_resets_on_completion()
         ),
         1
     );
+
+    // Exhausted remaining slice (`Duration::ZERO`) clamps to 1 even on sub-nanosecond steps.
+    assert_eq!(
+        next_maintenance_quantum(64, Duration::ZERO, Duration::ZERO, false),
+        1
+    );
 }
 
 /// Regression: synchronous `Deployment` control methods that drain `self.deliver(deployment)`
@@ -4844,5 +4850,128 @@ fn ended_import_flushes_completion_immediately_without_waiting_for_next_turn() {
             .iter()
             .any(|(_, (id, c))| *id == RequestId(3) && matches!(c, Completion::Imported { .. })),
         "expected immediate Completion::Imported flush on ended(), got {completions:?}"
+    );
+}
+
+/// Regression for `#1259 (B)`: when a peer session's cold-lane `Request::List` is actively
+/// scanning `BufferPool` maintenance, another session's hot-lane shrinking `Request::SetTarget`
+/// (which holds that session's subsequent `Lane::Hot` `Request::Grow` in `PoolGate::deferred_hot`)
+/// must preempt the cold `List`, deliver `Completion::Resized`, and unblock the deferred `Grow`
+/// strictly before the cold `List` finishes.
+#[test]
+fn urgent_set_target_preempts_peer_cold_list_and_unblocks_deferred_hot_grow() {
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::ZERO, None);
+    let layout = arena_layout(16);
+    let mut engine_a = open_with_layout(&mut hosted, &layout);
+    let mut engine_b = open_with_layout(&mut hosted, &layout);
+
+    let mut next_a = populate_unheld_tail_blocks(&mut hosted, &mut engine_a, 10);
+
+    // Attach owner 2 on `engine_a` ahead of the shrink so we can queue a `Grow` right behind
+    // `SetTarget(64)`.
+    let attach_a = next_a;
+    next_a += 1;
+    engine_a.submit(
+        attach_a,
+        Request::Attach {
+            owner: OwnerId(2),
+            group: GroupId(0),
+        },
+    );
+    settle(&mut hosted, 60);
+    assert_eq!(
+        engine_a.completion_with_lane(),
+        (
+            Lane::Hot,
+            (RequestId(attach_a), Completion::Attached { slot: 1 })
+        )
+    );
+
+    // Start a cold-lane `Request::List` on `engine_b` and advance 1 bounded turn so `List` is
+    // actively mid-scan in `BufferPool`.
+    engine_b.submit_on(Lane::Cold, 1, Request::List);
+    let (busy, _) = hosted.turn(DEPLOYMENT, 70);
+    assert!(busy);
+    assert!(hosted.pool.has_pending_maintenance());
+    assert!(!hosted.pool.has_urgent_maintenance());
+    assert!(drain_completions(&mut engine_b).is_empty());
+
+    // Now submit a shrinking `SetTarget(64)` followed by an online `Grow` on `engine_a`.
+    let shrink_id = next_a;
+    next_a += 1;
+    engine_a.submit(
+        shrink_id,
+        Request::SetTarget {
+            arena: 0,
+            bytes: 64,
+        },
+    );
+    let grow_id = next_a;
+    engine_a.submit(
+        grow_id,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 2,
+            items: vec![(OwnerId(2), vec![(0, 64)])],
+        },
+    );
+
+    // Advance turn-by-turn until `engine_a` receives `Resized(64)`: `engine_b`'s cold `List`
+    // must NOT finish ahead of `engine_a`'s urgent `SetTarget`!
+    let mut now = 80u64;
+    let mut saw_resized = false;
+    let mut engine_b_events = Vec::new();
+    let mut engine_a_events = Vec::new();
+    for _ in 0..32 {
+        let _ = hosted.turn(DEPLOYMENT, now);
+        now += 10;
+        engine_b_events.extend(drain_completions(&mut engine_b));
+        let batch_a = drain_completions(&mut engine_a);
+        if batch_a.iter().any(|(lane, (id, comp))| {
+            *lane == Lane::Hot
+                && *id == RequestId(shrink_id)
+                && *comp == Completion::Resized { bytes: 64 }
+        }) {
+            saw_resized = true;
+            engine_a_events.extend(batch_a);
+            assert!(
+                engine_b_events.is_empty(),
+                "urgent SetTarget on engine_a must finish before preempted cold List on engine_b: {engine_b_events:?}"
+            );
+            break;
+        }
+        engine_a_events.extend(batch_a);
+    }
+    assert!(saw_resized, "engine_a SetTarget did not complete");
+
+    // Next turn immediately releases `engine_a`'s deferred `Grow` upcall on `Lane::Hot`.
+    let _ = hosted.turn(DEPLOYMENT, now);
+    now += 10;
+    engine_a_events.extend(drain_completions(&mut engine_a));
+    assert!(
+        engine_a_events.iter().any(|(lane, (id, comp))| {
+            *lane == Lane::Hot
+                && *id == RequestId(0)
+                && matches!(comp, Completion::Upcall { migrate: false, .. })
+        }),
+        "deferred Grow on engine_a must unblock immediately after urgent SetTarget: {engine_a_events:?}"
+    );
+
+    // Remaining turns finish `engine_b`'s preempted cold `List` cleanly on `Lane::Cold`.
+    for _ in 0..64 {
+        let _ = hosted.turn(DEPLOYMENT, now);
+        now += 10;
+        engine_b_events.extend(drain_completions(&mut engine_b));
+        if engine_b_events.iter().any(|(lane, (id, comp))| {
+            *lane == Lane::Cold && *id == RequestId(1) && matches!(comp, Completion::Listing { .. })
+        }) {
+            break;
+        }
+    }
+    assert!(
+        engine_b_events.iter().any(|(lane, (id, comp))| {
+            *lane == Lane::Cold && *id == RequestId(1) && matches!(comp, Completion::Listing { .. })
+        }),
+        "preempted cold List on engine_b must finish cleanly after urgent SetTarget: {engine_b_events:?}"
     );
 }

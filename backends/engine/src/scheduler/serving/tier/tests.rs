@@ -8598,3 +8598,199 @@ fn resolved_handover_fence_preserves_below_fence_prefix_hits_and_blocks_fenced_t
         "unfencing must restore full prefix cache readability; got {pinned_after:?}"
     );
 }
+
+/// Regression for `#1259 (B)`:
+/// 1. When a maintenance reclaim (`reclaim_for_maintenance`) waits behind an in-flight host-tier
+///    `Store` (`behind_stores`), completing that store must submit the follow-up `Request::Evict`
+///    on `Lane::Cold` rather than flooding `Lane::Hot` with synchronous unbounded evictions.
+/// 2. When a cold-lane `Request::Evict` leaves a key kept while a batch is in flight, retrying via
+///    `evict_kept()` must keep that retry on `Lane::Cold`, whereas an online hot-lane eviction
+///    retry stays on `Lane::Hot`.
+#[test]
+fn maintenance_behind_stores_and_cold_kept_evicts_remain_on_cold_lane() {
+    use storage::queue::Lane;
+
+    let (mut sched, mut pool, _, _) = make_hybrid_scheduler();
+    let k_maint = Key([0x41; 32]);
+    let k_online = Key([0x42; 32]);
+    finish_listing(
+        &mut sched,
+        &mut pool,
+        vec![(k_maint, 0, 16, 0, 1, 0), (k_online, 0, 16, 0, 1, 0)],
+    );
+    // Attach a switch-time host tier for class 0 and drain its catalogue listing.
+    sched.attach_host(vec![0], Some(10_000_000_000));
+    sched.step();
+    for (id, req) in drain_requests_on(&mut pool, Lane::Cold) {
+        if matches!(req, PoolRequest::List) {
+            push_completion_on(
+                &mut pool,
+                Lane::Cold,
+                id,
+                Completion::Listing { keys: Vec::new() },
+            );
+        }
+    }
+    sched.step();
+
+    // Start host-tier stores for both keys so reclaiming them parks both in `behind_stores`.
+    let b_maint = sched.blocks.catalogue.id_of(&k_maint).expect("k_maint id");
+    let b_online = sched
+        .blocks
+        .catalogue
+        .id_of(&k_online)
+        .expect("k_online id");
+    sched.take(hlse_core::serving::Input::Store { block: b_maint });
+    sched.take(hlse_core::serving::Input::Store { block: b_online });
+    sched.perform();
+    sched.flush_stores();
+    sched.step();
+    let store_id = drain_requests_on(&mut pool, Lane::Hot)
+        .into_iter()
+        .find_map(|(id, req)| matches!(req, PoolRequest::Store { .. }).then_some(id))
+        .expect("host stores submitted");
+    assert!(sched.tier.storing.contains_key(&k_maint));
+    assert!(sched.tier.storing.contains_key(&k_online));
+
+    // Reclaim `b_maint` as maintenance and `b_online` as online shortage while both stores are in
+    // flight.
+    sched.reclaim_for_maintenance(b_maint);
+    sched.take(hlse_core::serving::Input::Reclaim { block: b_maint });
+    sched.take(hlse_core::serving::Input::Reclaim { block: b_online });
+    sched.perform();
+    assert_eq!(sched.tier.behind_stores.get(&k_maint), Some(&true));
+    assert_eq!(sched.tier.behind_stores.get(&k_online), Some(&false));
+
+    // Complete the store: `k_maint` must evict on `Lane::Cold`, while `k_online` evicts on
+    // `Lane::Hot`.
+    push_completion_on(
+        &mut pool,
+        Lane::Hot,
+        store_id,
+        Completion::Stored {
+            keys: vec![k_maint, k_online],
+        },
+    );
+    sched.step();
+    let hot_reqs = drain_requests_on(&mut pool, Lane::Hot);
+    let cold_reqs = drain_requests_on(&mut pool, Lane::Cold);
+    let cold_evict_id = cold_reqs
+        .iter()
+        .find_map(|(id, req)| match req {
+            PoolRequest::Evict { keys } if keys.contains(&k_maint) => Some(*id),
+            _ => None,
+        })
+        .expect("maintenance behind_stores eviction must travel on Lane::Cold");
+    assert!(
+        !hot_reqs
+            .iter()
+            .any(|(_, req)| matches!(req, PoolRequest::Evict { keys } if keys.contains(&k_maint))),
+        "maintenance behind_stores eviction must NOT travel on Lane::Hot: {hot_reqs:?}"
+    );
+    let hot_evict_id = hot_reqs
+        .iter()
+        .find_map(|(id, req)| match req {
+            PoolRequest::Evict { keys } if keys.contains(&k_online) => Some(*id),
+            _ => None,
+        })
+        .expect("online behind_stores eviction must travel on Lane::Hot");
+
+    // Simulate an in-flight batch keeping both keys on their respective completion lanes.
+    sched.groups[0].in_flight = 1;
+    push_completion_on(
+        &mut pool,
+        Lane::Cold,
+        cold_evict_id,
+        Completion::Evicted { keys: Vec::new() },
+    );
+    push_completion_on(
+        &mut pool,
+        Lane::Hot,
+        hot_evict_id,
+        Completion::Evicted { keys: Vec::new() },
+    );
+    sched.step();
+    let _ = drain_requests_on(&mut pool, Lane::Hot);
+    let _ = drain_requests_on(&mut pool, Lane::Cold);
+    assert!(sched.blocks.evicts.kept.contains(&k_maint));
+    assert!(sched.blocks.evicts.kept.contains(&k_online));
+    assert!(sched.blocks.evicts.kept_maintenance.contains(&k_maint));
+    assert!(!sched.blocks.evicts.kept_maintenance.contains(&k_online));
+
+    // Retrying `evict_kept()` must preserve `Lane::Cold` for `k_maint` and `Lane::Hot` for
+    // `k_online`.
+    sched.evict_kept();
+    sched.step();
+    let retry_hot = drain_requests_on(&mut pool, Lane::Hot);
+    let retry_cold = drain_requests_on(&mut pool, Lane::Cold);
+    assert!(
+        retry_cold
+            .iter()
+            .any(|(_, req)| matches!(req, PoolRequest::Evict { keys } if keys.contains(&k_maint))),
+        "kept cold-lane maintenance eviction retry must remain on Lane::Cold: {retry_cold:?}"
+    );
+    assert!(
+        !retry_hot
+            .iter()
+            .any(|(_, req)| matches!(req, PoolRequest::Evict { keys } if keys.contains(&k_maint))),
+        "kept cold-lane maintenance eviction retry must NOT jump to Lane::Hot: {retry_hot:?}"
+    );
+    assert!(
+        retry_hot
+            .iter()
+            .any(|(_, req)| matches!(req, PoolRequest::Evict { keys } if keys.contains(&k_online))),
+        "kept hot-lane online eviction retry must remain on Lane::Hot: {retry_hot:?}"
+    );
+}
+
+/// Regression for `#1259 (B)`: an additive `Listing::Catalogue { forget: false }` emitted by
+/// temporary switch-host attachment (`attach_host`) never forgets GPU blocks and must not stall
+/// `BoundMode::Compact` (`has_pending_forgetting_listings() == false`), whereas a forgetting
+/// `Listing::Shrunk` still gates `BoundMode::Compact` (`has_pending_forgetting_listings() == true`).
+#[test]
+fn compact_bound_distinguishes_additive_catalogue_listing_from_forgetting_shrunk_listing() {
+    use storage::queue::Lane;
+
+    let (mut sched, mut pool, _, _) = make_hybrid_scheduler();
+    finish_listing(&mut sched, &mut pool, Vec::new());
+
+    // Attaching a switch host class submits an additive `Listing::Catalogue { forget: false }`.
+    sched.attach_host(vec![0], Some(10_000_000_000));
+    sched.step();
+    assert!(
+        sched.tier.has_pending_listings(),
+        "attach_host must emit a catalogue listing"
+    );
+    assert!(
+        !sched.tier.has_pending_forgetting_listings(),
+        "additive Listing::Catalogue {{ forget: false }} must not count as a forgetting listing"
+    );
+
+    // A post-shrink `Listing::Shrunk` forgets evicted blocks and MUST count as forgetting.
+    sched.relist_shrunk();
+    assert!(
+        sched.tier.has_pending_forgetting_listings(),
+        "Listing::Shrunk must count as a forgetting listing for BoundMode::Compact"
+    );
+
+    // Drain both cold listings cleanly (a second cold `List` posts once the first answers).
+    for _ in 0..4 {
+        sched.step();
+        let cold = drain_requests_on(&mut pool, Lane::Cold);
+        if cold.is_empty() && !sched.tier.has_pending_listings() {
+            break;
+        }
+        for (id, req) in cold {
+            if matches!(req, PoolRequest::List) {
+                push_completion_on(
+                    &mut pool,
+                    Lane::Cold,
+                    id,
+                    Completion::Listing { keys: Vec::new() },
+                );
+            }
+        }
+    }
+    assert!(!sched.tier.has_pending_listings());
+    assert!(!sched.tier.has_pending_forgetting_listings());
+}

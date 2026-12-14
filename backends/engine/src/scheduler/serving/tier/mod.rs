@@ -409,8 +409,9 @@ pub(in crate::scheduler) struct TierState {
     /// in-flight copies for detached classes.
     pub(in crate::scheduler) store_copies: HashMap<u64, (GroupId, u8, Vec<Key>)>,
     /// Keys of granted reclaims whose block a host-tier store still copies (O(1) removal in
-    /// [`Scheduler::stored`]).
-    pub(in crate::scheduler) behind_stores: HashSet<Key, FastBuildHasher>,
+    /// [`Scheduler::stored`]), mapped to whether every reclaim waiting behind the store was
+    /// maintenance (`true` -> submit on `Lane::Cold`; `false` -> online shortage on `Lane::Hot`).
+    pub(in crate::scheduler) behind_stores: HashMap<Key, bool, FastBuildHasher>,
     /// Keys whose host-tier store was triggered (or joined) by device eviction pressure.
     pub(in crate::scheduler) eviction_demotes: EvictionDemotes,
     /// `List`s submitted in FIFO order.
@@ -469,7 +470,7 @@ impl TierState {
             pending_stores: BTreeMap::new(),
             store_bytes_in_flight: HashMap::new(),
             store_copies: HashMap::new(),
-            behind_stores: HashSet::with_hasher(FastBuildHasher),
+            behind_stores: HashMap::with_hasher(FastBuildHasher),
             eviction_demotes: EvictionDemotes::default(),
             listing: VecDeque::new(),
             catalogue_known: false,
@@ -545,6 +546,25 @@ impl TierState {
     /// [`Self::pending_listings`].
     pub(in crate::scheduler) fn has_pending_listings(&self) -> bool {
         !self.listing.is_empty() || !self.pending_listings.is_empty()
+    }
+
+    /// Whether any in-flight or mid-reconciliation pool `List` will forget evicted device blocks
+    /// (`Listing::Shrunk`, `Listing::Catalogue { forget: true, .. }`, or a post-drain relisting
+    /// `Listing::Arrival`), excluding purely additive `Listing::Catalogue { forget: false, .. }`
+    /// refreshes such as temporary switch-host attachment.
+    pub(in crate::scheduler) fn has_pending_forgetting_listings(&self) -> bool {
+        self.listing.iter().any(|entry| match entry {
+            Listing::Shrunk => true,
+            Listing::Catalogue { forget, .. } => *forget,
+            Listing::Arrival { .. } => self.relist,
+        }) || self
+            .pending_listings
+            .iter()
+            .any(|pending| match pending.kind {
+                PendingListingKind::Shrunk => true,
+                PendingListingKind::Catalogue { forget, .. } => forget,
+                PendingListingKind::Arrival { relist, .. } => relist,
+            })
     }
 
     /// Whether request `id` is currently waiting for an emitted arrival `List` (either in flight
@@ -1514,6 +1534,7 @@ impl Scheduler {
                 self.blocks.evicts.pending_evicts.remove_all(&stale);
                 self.blocks.evicts.kept.remove_all(&stale);
                 for key in &stale {
+                    self.blocks.evicts.kept_maintenance.remove(key);
                     self.blocks.reserve.kept(key);
                 }
             }

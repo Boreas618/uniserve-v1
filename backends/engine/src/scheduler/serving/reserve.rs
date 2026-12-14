@@ -1448,7 +1448,7 @@ impl Scheduler {
             if self.blocks.catalogue.key_of(block).is_none()
                 && let (Some(group), Some(key), Some(places)) = (reserve_group, key, places)
                 && (self.blocks.evicts.pending_evicts.contains(&key)
-                    || self.tier.behind_stores.contains(&key))
+                    || self.tier.behind_stores.contains_key(&key))
             {
                 self.blocks.reserve.evicted(group, key, &places);
             }
@@ -1460,7 +1460,7 @@ impl Scheduler {
             } else if self.blocks.catalogue.key_of(block).is_none()
                 && let (Some(group), Some(places)) = (reserve_group, places)
                 && (self.blocks.evicts.pending_evicts.contains(&key)
-                    || self.tier.behind_stores.contains(&key))
+                    || self.tier.behind_stores.contains_key(&key))
             {
                 self.blocks.reserve.evicted(group, key, &places);
             }
