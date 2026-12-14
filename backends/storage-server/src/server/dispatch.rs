@@ -779,6 +779,17 @@ impl Server {
                         "a failed reclaim must be reported by a local engine head (epoch > 0)",
                     ));
                 }
+                if self.plan_reclaim_failed((deployment, epoch), *gpu)? {
+                    tracing::debug!(
+                        proc_id = id,
+                        deployment,
+                        epoch,
+                        gpu = %platform::DeviceUuid(*gpu),
+                        reason,
+                        "dropping stale reclaim failure from an ended release plan"
+                    );
+                    return Ok(Handling::ok(Response::ReclaimNoted));
+                }
                 self.reclaim_failed(id, *gpu, reason)
             }
             Request::ReleasePlan {

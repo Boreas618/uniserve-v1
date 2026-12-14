@@ -139,8 +139,17 @@ pub enum HandoverInput {
     Handed { request: RequestKey },
     /// The standing demand was withdrawn.
     Withdraw,
+    /// The leaving epoch answered an in-flight `Describe` question or handover command with a
+    /// failure report (`Request::ReclaimFailed`) instead of a `ReleasePlan` or `CommandDone`.
+    ///
+    /// When an earlier ended plan still had an unanswered `Describe` on the FIFO connection
+    /// (`stale_describes > 0`), the failure consumes that stale reply and emits
+    /// [`HandoverOutput::StaleFailure`] without disturbing any current plan; otherwise the failed
+    /// active plan ends cleanly without recording a phantom stale reply that can never arrive.
+    Failed,
     /// The plan ended (demand lifted or epoch stopped leaving); any in-flight `Describe` question
-    /// is remembered as stale so its later `Declare` is dropped cleanly in FIFO order.
+    /// is remembered as stale so its later `Declare` or `Failed` reply is dropped cleanly in FIFO
+    /// order.
     End,
 }
 
@@ -162,6 +171,9 @@ pub enum HandoverOutput {
     /// The declared plan answered a `Describe` question from a plan that already ended (`End`);
     /// dropped cleanly without failing the leaving epoch.
     StalePlan,
+    /// The failure report answered a `Describe` question from a plan that already ended (`End`);
+    /// dropped cleanly without failing any active demand.
+    StaleFailure,
     /// The declared plan violated monotonicity, held-bytes cap, non-zero bytes, or protocol order.
     Rejected,
 }
@@ -1852,6 +1864,39 @@ impl HandoverBook {
         }
     }
 
+    /// Records a wire failure report (`Request::ReclaimFailed`) from the leaving epoch's head.
+    ///
+    /// When an ended plan still has an unanswered `Describe` on the FIFO connection
+    /// (`stale_describes > 0`), the failure consumes one stale reply and emits
+    /// [`HandoverOutput::StaleFailure`] without disturbing any current plan. Otherwise the failed
+    /// active plan (whether in `Describe`, `Release`, or `Hand`) ends cleanly without recording a
+    /// phantom stale `Describe` reply that can never arrive.
+    fn do_failed(&mut self)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            Self::machine_step(*old(self), *final(self), HandoverInput::Failed),
+    {
+        if self.stale_describes > 0 {
+            self.stale_describes = self.stale_describes - 1;
+            self.pending.push(HandoverOutput::StaleFailure);
+            return;
+        }
+        self.asking = false;
+        self.steps = Vec::new();
+        self.lends = Vec::new();
+        self.lends_handed = Vec::new();
+        self.handing = Vec::new();
+        self.waiting = 0;
+        self.releasing = 0;
+        self.declared = false;
+        self.complete = false;
+        self.cap = 0;
+        self.covered = 0;
+        self.need = 0;
+    }
+
     /// Ends the current plan while retaining any in-flight `Describe` as a stale wire reply to
     /// drop on arrival.
     fn do_end(&mut self)
@@ -1865,11 +1910,22 @@ impl HandoverBook {
             final(self).releasing_spec() == 0,
             final(self).waiting_spec() == 0,
             final(self).handing_spec().len() == 0,
+            final(self).stale_describes_spec() == if old(self).is_asking_spec() {
+                if old(self).stale_describes_spec() < u32::MAX {
+                    (old(self).stale_describes_spec() + 1) as u32
+                } else {
+                    u32::MAX
+                }
+            } else {
+                old(self).stale_describes_spec()
+            },
             Self::machine_step(*old(self), *final(self), HandoverInput::End),
     {
         if self.asking {
             self.asking = false;
-            self.stale_describes = self.stale_describes.saturating_add(1);
+            if self.stale_describes < u32::MAX {
+                self.stale_describes = self.stale_describes + 1;
+            }
         }
         self.steps = Vec::new();
         self.lends = Vec::new();
@@ -1945,12 +2001,39 @@ impl HandoverBook {
                     && measure_lt(post.measure(), pre.measure())))
                 &&& (pre.waiting_spec() == 0 ==> post == pre)
             },
+            HandoverInput::Failed => {
+                if pre.stale_describes_spec() > 0 {
+                    &&& post.stale_describes_spec() == pre.stale_describes_spec() - 1
+                    &&& post.steps_spec() == pre.steps_spec()
+                    &&& post.is_declared_spec() == pre.is_declared_spec()
+                    &&& post.is_asking_spec() == pre.is_asking_spec()
+                    &&& post.pending_spec() == pre.pending_spec().push(HandoverOutput::StaleFailure)
+                } else {
+                    &&& post.stale_describes_spec() == 0
+                    &&& !post.is_declared_spec()
+                    &&& !post.is_asking_spec()
+                    &&& post.steps_spec().len() == 0
+                    &&& post.releasing_spec() == 0
+                    &&& post.waiting_spec() == 0
+                    &&& post.handing_spec().len() == 0
+                    &&& post.pending_spec() == pre.pending_spec()
+                }
+            },
             HandoverInput::End => {
                 &&& !post.is_declared_spec()
                 &&& !post.is_asking_spec()
                 &&& post.steps_spec().len() == 0
                 &&& post.releasing_spec() == 0
                 &&& post.waiting_spec() == 0
+                &&& post.stale_describes_spec() == if pre.is_asking_spec() {
+                    if pre.stale_describes_spec() < u32::MAX {
+                        (pre.stale_describes_spec() + 1) as u32
+                    } else {
+                        u32::MAX
+                    }
+                } else {
+                    pre.stale_describes_spec()
+                }
             },
         }
     }
@@ -1988,6 +2071,9 @@ impl Machine for HandoverBook {
                 if self.waiting > 0 {
                     self.withdraw();
                 }
+            },
+            HandoverInput::Failed => {
+                self.do_failed();
             },
             HandoverInput::End => {
                 self.do_end();
@@ -2466,5 +2552,108 @@ mod tests {
             crate::machine::drain(&mut book),
             vec![HandoverOutput::Release { objects: vec![11] }]
         );
+    }
+
+    #[test]
+    fn failed_while_asking_clears_asking_so_end_does_not_leak_stale_describe() {
+        let mut book = HandoverBook::new();
+        book.take(HandoverInput::Ask {
+            free: 0,
+            need: 2 * GIB,
+            retires: true,
+        });
+        assert_eq!(
+            crate::machine::drain(&mut book),
+            vec![HandoverOutput::Describe { need: 2 * GIB }]
+        );
+        assert!(book.is_asking());
+        assert!(!book.has_stale_describes());
+
+        // The head answered Describe with ReclaimFailed instead of ReleasePlan, and the Storage
+        // Server then ends the plan via LiftReclaim -> End. No stale describe may be recorded.
+        book.take(HandoverInput::Failed);
+        assert!(crate::machine::drain(&mut book).is_empty());
+        assert!(!book.is_asking());
+        assert!(!book.has_stale_describes());
+
+        book.take(HandoverInput::End);
+        assert!(crate::machine::drain(&mut book).is_empty());
+        assert!(!book.is_asking());
+        assert!(!book.is_declared());
+        assert!(!book.has_stale_describes());
+    }
+
+    #[test]
+    fn failed_after_end_consumes_stale_describe_without_disturbing_next_describe() {
+        let mut book = HandoverBook::new();
+        book.take(HandoverInput::Ask {
+            free: 0,
+            need: 2 * GIB,
+            retires: true,
+        });
+        assert_eq!(
+            crate::machine::drain(&mut book),
+            vec![HandoverOutput::Describe { need: 2 * GIB }]
+        );
+
+        // Demand #1 lifts before the head answers Describe #1 -> stale_describes = 1.
+        book.take(HandoverInput::End);
+        assert!(!book.is_asking());
+        assert!(book.has_stale_describes());
+
+        // Demand #2 sends Describe #2 while Describe #1's failure is still in flight.
+        book.take(HandoverInput::Ask {
+            free: 0,
+            need: GIB,
+            retires: true,
+        });
+        assert_eq!(
+            crate::machine::drain(&mut book),
+            vec![HandoverOutput::Describe { need: GIB }]
+        );
+        assert!(book.is_asking());
+        assert!(book.has_stale_describes());
+
+        // Describe #1 fails on the FIFO wire: absorbed as StaleFailure while keeping Describe #2
+        // live.
+        book.take(HandoverInput::Failed);
+        assert_eq!(
+            crate::machine::drain(&mut book),
+            vec![HandoverOutput::StaleFailure]
+        );
+        assert!(book.is_asking());
+        assert!(!book.has_stale_describes());
+
+        // Describe #2's ReleasePlan arrives and is accepted cleanly.
+        book.take(HandoverInput::Declare {
+            steps: vec![now(11, GIB)],
+            complete: true,
+            lends: Vec::new(),
+            held: 16 * GIB,
+        });
+        assert!(crate::machine::drain(&mut book).is_empty());
+        assert!(!book.is_asking());
+        assert!(book.is_declared());
+
+        // If a Release command on that live plan fails, Failed clears the declared plan and
+        // outstanding release count cleanly without creating a stale_describes tombstone.
+        book.take(HandoverInput::Ask {
+            free: 0,
+            need: GIB,
+            retires: true,
+        });
+        assert_eq!(
+            crate::machine::drain(&mut book),
+            vec![HandoverOutput::Release { objects: vec![11] }]
+        );
+        assert_eq!(book.releasing(), 1);
+
+        book.take(HandoverInput::Failed);
+        assert!(crate::machine::drain(&mut book).is_empty());
+        assert!(!book.is_declared());
+        assert!(!book.is_asking());
+        assert!(!book.has_stale_describes());
+        assert_eq!(book.releasing(), 0);
+        assert!(book.is_settled());
     }
 }

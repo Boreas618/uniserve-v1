@@ -66,7 +66,7 @@ impl Plans {
     }
 
     /// Whether a leaving epoch of `deployment` actively answers demands on `gpu` by its plan
-    /// (excluding idle tombstones kept only to drop stale `ReleasePlan` replies).
+    /// (excluding idle tombstones kept only to drop stale `ReleasePlan` / `ReclaimFailed` replies).
     pub(super) fn answers_on(&self, gpu: LocationId, deployment: DeploymentId) -> bool {
         self.plans
             .range((gpu, deployment, 0)..=(gpu, deployment, u64::MAX))
@@ -76,9 +76,10 @@ impl Plans {
     /// Ends the active plan of `leaving` and the commands not yet done for it.
     ///
     /// If a `DescribeRelease` question was already in flight to the leaving epoch's head, the
-    /// book stays in `self.plans` until the stale `ReleasePlan` arrives (or the epoch retires /
-    /// head disconnects) so a subsequent demand's `HandoverBook` drops the stale reply in FIFO
-    /// order instead of treating it as a malformed plan.
+    /// book stays in `self.plans` until the stale `ReleasePlan` or `ReclaimFailed` reply arrives
+    /// (or the epoch retires / head disconnects) so a subsequent demand's `HandoverBook` drops
+    /// the stale reply in FIFO order instead of treating it as a malformed plan or failing a new
+    /// demand.
     fn end(&mut self, leaving: Leaving) -> bool {
         self.commands
             .retain(|_, command| command.leaving != leaving);
@@ -244,7 +245,9 @@ impl Server {
                     );
                     let _ = self.note_plan_progress(head, gpu, true);
                 }
-                HandoverOutput::StalePlan | HandoverOutput::Rejected => {}
+                HandoverOutput::StalePlan
+                | HandoverOutput::StaleFailure
+                | HandoverOutput::Rejected => {}
             }
         }
     }
@@ -395,6 +398,52 @@ impl Server {
         let need = self.standing_plan_need(gpu, deployment, epoch).unwrap_or(0);
         self.answer_plan(head, key, gpu_uuid, need);
         Ok(Handling::ok(Response::ReclaimNoted))
+    }
+
+    /// Records a wire [`Request::ReclaimFailed`](::storage::protocol::Request::ReclaimFailed)
+    /// from the head of `(deployment, epoch)` against its release-plan [`HandoverBook`].
+    ///
+    /// Returns `true` when the failure answered a stale `DescribeRelease` from a plan that
+    /// already ended and was absorbed as [`HandoverOutput::StaleFailure`], so the caller must not
+    /// fail any current demand on `gpu_uuid`. Otherwise the failed active plan and its outstanding
+    /// commands are cleared immediately so `Plans::is_quiet()` never leaks even if `reclaim_failed`
+    /// defers or skips `LiftReclaim`.
+    pub(super) fn plan_reclaim_failed(
+        &mut self,
+        (deployment, epoch): (&str, u64),
+        gpu_uuid: [u8; 16],
+    ) -> Result<bool, (ErrorKind, String)> {
+        let gpu = self
+            .store
+            .names
+            .location_id(::storage::protocol::Location::Device { gpu: gpu_uuid })?;
+        let Some(deployment) = self.store.names.find_deployment(deployment) else {
+            return Ok(false);
+        };
+        let key = (gpu, deployment, epoch);
+        let (stale, remove_idle) = {
+            let Some(book) = self.reclaim.plans.plans.get_mut(&key) else {
+                return Ok(false);
+            };
+            book.take(HandoverInput::Failed);
+            let outputs = hlse_core::machine::drain(book);
+            let stale = outputs
+                .iter()
+                .any(|output| matches!(output, HandoverOutput::StaleFailure));
+            let remove_idle =
+                !book.is_declared() && !book.is_asking() && !book.has_stale_describes();
+            (stale, remove_idle)
+        };
+        if !stale {
+            self.reclaim
+                .plans
+                .commands
+                .retain(|_, command| command.leaving != key);
+        }
+        if remove_idle {
+            self.reclaim.plans.plans.remove(&key);
+        }
+        Ok(stale)
     }
 
     /// Handles [`Request::CommandDone`](::storage::protocol::Request::CommandDone) from the head

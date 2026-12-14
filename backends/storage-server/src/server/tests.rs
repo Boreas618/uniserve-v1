@@ -1744,3 +1744,384 @@ fn segments_rpc_does_not_block_main_loop_while_pool_thread_is_busy() {
         }
     }
 }
+
+/// Regression: a wire `Request::ReclaimFailed` answering an in-flight `Event::DescribeRelease`
+/// (either before or after `Event::LiftReclaim` ends the plan) must clear the `HandoverBook`'s
+/// `asking` / `stale_describes` tracking so `Plans::is_quiet()` and `Reclaim::prove_empty()`
+/// return quiescent for Storage Server live handover instead of blocking succession forever.
+#[test]
+fn reclaim_failed_during_and_after_describe_keeps_reclaim_quiescent_for_handover() {
+    use ::storage::protocol::{Event, Request, Response, ServerMessage, StorageTag};
+
+    use super::ledger::Input;
+    use super::succession::MustBeEmpty as _;
+
+    const GPU: [u8; 16] = [0x44; 16];
+
+    let dir = tempfile::tempdir().unwrap();
+    let (listener, _lock) = bound(&dir.path().join("storage-reclaim-failed-quiescent.sock"));
+    let mut server = server_on(listener);
+    let dep = server.store.names.deployment_id("model");
+    let scope = Scope {
+        deployment: "model".into(),
+        group: "text".into(),
+        rank: 0,
+    };
+    let scope_id = server.store.names.scope_id(&scope);
+
+    // Claim and publish epoch 1, then claim epoch 2 so epoch 1 is leaving.
+    let _ = server.take(Input::HeadConnect {
+        head: 1,
+        deployment: dep,
+    });
+    let _ = server.take(Input::Claim {
+        head: 1,
+        claimant: 0,
+        scopes: vec![scope_id],
+        epoch: 1,
+        retire: Vec::new(),
+        secret: 501,
+    });
+    let _ = server.take(Input::Publish {
+        head: 1,
+        epochs: vec![1],
+    });
+    let _ = server.take(Input::Claim {
+        head: 1,
+        claimant: 0,
+        scopes: vec![scope_id],
+        epoch: 2,
+        retire: Vec::new(),
+        secret: 501,
+    });
+    let claim = Claim(501_u128.to_le_bytes());
+
+    let own_pid = rustix::process::getpid();
+    let pid = own_pid.as_raw_nonzero().get();
+    let pidfd = Arc::new(
+        rustix::process::pidfd_open(own_pid, rustix::process::PidfdFlags::empty()).unwrap(),
+    );
+
+    // Connect epoch 1's head (speaking THIS_BUILD / RELEASE_PLANS).
+    let (head_srv, head_cli) = std::os::unix::net::UnixStream::pair().unwrap();
+    head_cli
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let head_role = Role::Head {
+        deployment: "model".into(),
+        epoch: 1,
+        generation: 1,
+        claim: Some(claim),
+    };
+    let mut head_client = super::connections::admit_unix(head_srv).unwrap();
+    head_client.version = ::storage::protocol::VERSIONS.newest();
+    head_client.role = Some(head_role.clone());
+    head_client.pid = pid;
+    head_client.pidfd = Some(Arc::clone(&pidfd));
+    server.connections.clients.insert(2, head_client);
+    let mut head_conn = service::Connection::new(head_cli).unwrap();
+    server.enter_ledger(2, &head_role, (pid, Arc::clone(&pidfd)));
+
+    // Connect epoch 1's worker and reserve 900/1000 bytes on GPU so epoch 1 owns the GPU.
+    let (w1_srv, w1_cli) = std::os::unix::net::UnixStream::pair().unwrap();
+    w1_cli
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let w1_role = Role::Worker {
+        scope: scope.clone(),
+        generation: 1,
+        claim,
+        epoch: 1,
+    };
+    let mut w1_client = super::connections::admit_unix(w1_srv).unwrap();
+    w1_client.version = ::storage::protocol::VERSIONS.newest();
+    w1_client.role = Some(w1_role.clone());
+    w1_client.pid = pid;
+    w1_client.pidfd = Some(Arc::clone(&pidfd));
+    server.connections.clients.insert(3, w1_client);
+    let mut w1_conn = service::Connection::new(w1_cli).unwrap();
+    server.enter_ledger(3, &w1_role, (pid, Arc::clone(&pidfd)));
+    server
+        .connections
+        .clients
+        .get_mut(&3)
+        .unwrap()
+        .push_request(
+            1,
+            Request::Quota {
+                gpu: GPU,
+                total: 2000,
+                limit: Some(1000),
+                outside_limit: None,
+                reservations: vec![(StorageTag::Private, 900)],
+            },
+            Vec::new(),
+        );
+    server.serve_high_queues();
+    let _ = server.serve_one(3, false);
+    server.drain_freed_gpus();
+    server.send_events();
+    server.flush_and_reap();
+    match w1_conn
+        .try_recv_with::<ServerMessage>()
+        .unwrap()
+        .expect("expected flushed message")
+        .0
+    {
+        ServerMessage::Response {
+            id: 1,
+            response: Response::Usage(_),
+        } => {}
+        other => panic!("expected worker 1 initial Quota response, got {other:?}"),
+    }
+
+    // Connect epoch 2's worker that will demand 300 bytes on GPU (200 bytes short).
+    let (w2_srv, w2_cli) = std::os::unix::net::UnixStream::pair().unwrap();
+    w2_cli
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let w2_role = Role::Worker {
+        scope,
+        generation: 1,
+        claim,
+        epoch: 2,
+    };
+    let mut w2_client = super::connections::admit_unix(w2_srv).unwrap();
+    w2_client.version = ::storage::protocol::VERSIONS.newest();
+    w2_client.role = Some(w2_role.clone());
+    w2_client.pid = pid;
+    w2_client.pidfd = Some(Arc::clone(&pidfd));
+    server.connections.clients.insert(4, w2_client);
+    let mut w2_conn = service::Connection::new(w2_cli).unwrap();
+    server.enter_ledger(4, &w2_role, (pid, pidfd));
+
+    // Case 1: Request::ReclaimFailed arrives BEFORE LiftReclaim while DescribeRelease is in flight.
+    server
+        .connections
+        .clients
+        .get_mut(&4)
+        .unwrap()
+        .push_request(
+            1,
+            Request::Quota {
+                gpu: GPU,
+                total: 2000,
+                limit: Some(1000),
+                outside_limit: None,
+                reservations: vec![(StorageTag::Private, 300)],
+            },
+            Vec::new(),
+        );
+    server.serve_high_queues();
+    let _ = server.serve_one(4, false);
+    server.flush_and_reap();
+    match head_conn
+        .try_recv_with::<ServerMessage>()
+        .unwrap()
+        .expect("expected flushed message")
+        .0
+    {
+        ServerMessage::Event(Event::DescribeRelease { gpu, need }) => {
+            assert_eq!((gpu, need), (GPU, 200));
+        }
+        other => panic!("expected DescribeRelease, got {other:?}"),
+    }
+    assert!(
+        !server.reclaim.plans.is_quiet(),
+        "in-flight DescribeRelease must keep plans non-quiet"
+    );
+    assert!(server.reclaim.prove_empty().is_none());
+
+    server
+        .connections
+        .clients
+        .get_mut(&2)
+        .unwrap()
+        .push_request(
+            10,
+            Request::ReclaimFailed {
+                gpu: GPU,
+                reason: "demote_unheld shortage".into(),
+            },
+            Vec::new(),
+        );
+    server.serve_high_queues();
+    server.flush_and_reap();
+
+    // Drain ReclaimNoted + LiftReclaim on head and QuotaExceeded error on worker 2.
+    let mut saw_lift = false;
+    for _ in 0..2 {
+        match head_conn
+            .try_recv_with::<ServerMessage>()
+            .unwrap()
+            .expect("expected flushed message")
+            .0
+        {
+            ServerMessage::Response {
+                id: 10,
+                response: Response::ReclaimNoted,
+            } => {}
+            ServerMessage::Event(Event::LiftReclaim { gpu }) => {
+                assert_eq!(gpu, GPU);
+                saw_lift = true;
+            }
+            other => panic!("unexpected head message: {other:?}"),
+        }
+    }
+    assert!(
+        saw_lift,
+        "head must receive LiftReclaim after ReclaimFailed"
+    );
+    match w2_conn
+        .try_recv_with::<ServerMessage>()
+        .unwrap()
+        .expect("expected flushed message")
+        .0
+    {
+        ServerMessage::Response {
+            id: 1,
+            response: Response::Error { .. },
+        } => {}
+        other => panic!("expected worker 2 quota refusal, got {other:?}"),
+    }
+
+    assert!(
+        server.reclaim.plans.is_quiet(),
+        "ReclaimFailed during DescribeRelease must not leak stale_describes"
+    );
+    assert!(
+        server.reclaim.prove_empty().is_some(),
+        "Reclaim must be quiescent for Storage Server handover after ReclaimFailed"
+    );
+
+    // Case 2: Demand settles -> LiftReclaim records stale_describes = 1 -> stale ReclaimFailed
+    // arrives and restores quiescence cleanly.
+    server
+        .connections
+        .clients
+        .get_mut(&4)
+        .unwrap()
+        .push_request(
+            2,
+            Request::Quota {
+                gpu: GPU,
+                total: 2000,
+                limit: Some(1000),
+                outside_limit: None,
+                reservations: vec![(StorageTag::Private, 300)],
+            },
+            Vec::new(),
+        );
+    server.serve_high_queues();
+    let _ = server.serve_one(4, false);
+    server.flush_and_reap();
+    match head_conn
+        .try_recv_with::<ServerMessage>()
+        .unwrap()
+        .expect("expected flushed message")
+        .0
+    {
+        ServerMessage::Event(Event::DescribeRelease { gpu, need }) => {
+            assert_eq!((gpu, need), (GPU, 200));
+        }
+        other => panic!("expected second DescribeRelease, got {other:?}"),
+    }
+
+    // Predecessor frees private storage -> worker 2 settles -> LiftReclaim -> stale_describes = 1.
+    server
+        .connections
+        .clients
+        .get_mut(&3)
+        .unwrap()
+        .push_request(
+            2,
+            Request::Quota {
+                gpu: GPU,
+                total: 2000,
+                limit: Some(1000),
+                outside_limit: None,
+                reservations: vec![(StorageTag::Private, 700)],
+            },
+            Vec::new(),
+        );
+    server.serve_high_queues();
+    let _ = server.serve_one(3, false);
+    server.drain_freed_gpus();
+    server.send_events();
+    server.flush_and_reap();
+    match w1_conn
+        .try_recv_with::<ServerMessage>()
+        .unwrap()
+        .expect("expected flushed message")
+        .0
+    {
+        ServerMessage::Response {
+            id: 2,
+            response: Response::Usage(_),
+        } => {}
+        other => panic!("expected worker 1 release Quota response, got {other:?}"),
+    }
+    match head_conn
+        .try_recv_with::<ServerMessage>()
+        .unwrap()
+        .expect("expected flushed message")
+        .0
+    {
+        ServerMessage::Event(Event::LiftReclaim { gpu }) => assert_eq!(gpu, GPU),
+        other => panic!("expected LiftReclaim after early settle, got {other:?}"),
+    }
+    match w2_conn
+        .try_recv_with::<ServerMessage>()
+        .unwrap()
+        .expect("expected flushed message")
+        .0
+    {
+        ServerMessage::Response {
+            id: 2,
+            response: Response::Usage(_),
+        } => {}
+        other => panic!("expected Quota response after private release, got {other:?}"),
+    }
+    assert!(
+        !server.reclaim.plans.is_quiet(),
+        "unanswered lifted DescribeRelease must stay non-quiet until stale reply arrives"
+    );
+    assert!(server.reclaim.prove_empty().is_none());
+
+    // Stale ReclaimFailed arrives -> consumes stale_describes and removes the tombstone.
+    server
+        .connections
+        .clients
+        .get_mut(&2)
+        .unwrap()
+        .push_request(
+            11,
+            Request::ReclaimFailed {
+                gpu: GPU,
+                reason: "late describe failure".into(),
+            },
+            Vec::new(),
+        );
+    server.serve_high_queues();
+    server.flush_and_reap();
+    match head_conn
+        .try_recv_with::<ServerMessage>()
+        .unwrap()
+        .expect("expected flushed message")
+        .0
+    {
+        ServerMessage::Response {
+            id: 11,
+            response: Response::ReclaimNoted,
+        } => {}
+        other => panic!("expected ReclaimNoted for stale ReclaimFailed, got {other:?}"),
+    }
+    assert!(
+        server.reclaim.plans.is_quiet(),
+        "stale ReclaimFailed must clear stale_describes tombstone"
+    );
+    assert!(
+        server.reclaim.prove_empty().is_some(),
+        "Reclaim must return quiescent once stale ReclaimFailed is absorbed"
+    );
+}
