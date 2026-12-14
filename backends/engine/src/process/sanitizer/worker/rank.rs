@@ -575,6 +575,62 @@ pub(super) fn init_golden_ranks(
     outcomes.into_iter().collect()
 }
 
+/// Teardown discipline for sanitizer ranks ([`teardown_ranks`] and [`super::session::Session::teardown`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TeardownMode {
+    /// Every participating host agreed to orderly teardown on healthy GPUs: synchronizes
+    /// sanitizer streams, runs collective `UnionMember::release` and `ops::Group::destroy`
+    /// (`ncclCommDestroy`), quiesces scoped streams, flushes deferred VMM unmaps, and retires
+    /// accounting guards.
+    Orderly,
+    /// Local GPUs are healthy, but teardown was triggered without a cluster-wide orderly shutdown
+    /// agreement (for example cancellation, peer loss, broken channel, failed `Shutdown` relay,
+    /// or early error unwind on a multi-host session): drops `UnionMember` and runs non-collective
+    /// `ops::Group::abort` (`ncclCommAbort`) without blocking on a peer host or pre-abort stream
+    /// sync, then still quiesces scoped streams, flushes deferred VMM unmaps, and retires
+    /// accounting guards so zero GPU memory leaks in the resident engine process.
+    AbortCollective,
+    /// Sticky local GPU hardware fault: runs non-collective `ops::Group::abort`, skips stream
+    /// synchronization, scoped quiesce, and VMM reclaim flush on the faulted context, and retires
+    /// outside-quota accounting guards.
+    Faulted,
+}
+
+impl TeardownMode {
+    /// Whether this teardown must use non-collective `ncclCommAbort` instead of collective
+    /// `ncclCommDestroy`.
+    pub(super) const fn aborts_communicators(self) -> bool {
+        !matches!(self, Self::Orderly)
+    }
+
+    /// Whether the local GPU context is still healthy enough for post-abort scoped stream quiesce
+    /// and deferred VMM unmap flush.
+    pub(super) const fn reclaims_local_gpu(self) -> bool {
+        !matches!(self, Self::Faulted)
+    }
+}
+
+/// Selects the exact [`TeardownMode`] for a sanitizer exit path:
+/// - Any sticky GPU hardware fault (`gpu_faulted`) selects [`TeardownMode::Faulted`].
+/// - Any multi-host exit (`spans_hosts`) that did NOT complete an agreed orderly shutdown
+///   (`!orderly_agreed`) MUST select [`TeardownMode::AbortCollective`] so this host never hangs
+///   permanently inside collective `ncclCommDestroy` waiting on a cancelled, stuck, or lost peer.
+/// - Single-host exits on healthy GPUs and agreed multi-host `SanitizerRequest::Shutdown` exits
+///   select [`TeardownMode::Orderly`].
+pub(super) const fn teardown_mode_for_exit(
+    spans_hosts: bool,
+    orderly_agreed: bool,
+    gpu_faulted: bool,
+) -> TeardownMode {
+    if gpu_faulted {
+        TeardownMode::Faulted
+    } else if spans_hosts && !orderly_agreed {
+        TeardownMode::AbortCollective
+    } else {
+        TeardownMode::Orderly
+    }
+}
+
 /// Tears down every rank's GPU resources in parallel because `UnionMember::release` and
 /// `ops::Group::destroy` (`ncclCommDestroy`) are collective across ranks.
 ///
@@ -584,12 +640,13 @@ pub(super) fn init_golden_ranks(
 pub(super) fn teardown_ranks(
     background: &Background,
     ranks: Vec<GoldenRank>,
-    poisoned: bool,
+    mode: TeardownMode,
 ) -> Vec<Arc<crate::storage::client::AccountingGuard>> {
+    let abort_comm = mode.aborts_communicators();
     let guards = Mutex::new(Vec::with_capacity(ranks.len()));
     run_rank_tasks(background, ranks, "teardown", |background, mut rank| {
         let device = rank.device;
-        if !poisoned {
+        if !abort_comm {
             let _ = rank.stream.synchronize();
         }
         let (member, groups) = {
@@ -609,7 +666,7 @@ pub(super) fn teardown_ranks(
         drop(rank.readback);
         drop(rank.store);
 
-        if !poisoned {
+        if !abort_comm {
             if let Some(member) = member
                 && let Err(error) = member.release(background)
             {
@@ -631,10 +688,11 @@ pub(super) fn teardown_ranks(
                 }
             }
         } else {
-            // In-process poisoned teardown cannot rely on child process exit to reclaim CUDA/NCCL
-            // handles: abort every owned communicator locally (non-collective `ncclCommAbort`) so
-            // NCCL buffers, proxy threads, and `/dev/shm/nccl-*` files never leak into the
-            // resident engine process.
+            // Unagreed multi-host teardown and sticky-fault teardown cannot enter collective
+            // `ncclCommDestroy` (a cancelled, stuck, or lost peer would hang this host forever):
+            // abort every owned communicator locally (non-collective `ncclCommAbort`) so NCCL
+            // buffers, proxy threads, and `/dev/shm/nccl-*` files never leak into the resident
+            // engine process.
             drop(member);
             for group in groups {
                 if let Some(group) = Arc::into_inner(group)
@@ -642,8 +700,9 @@ pub(super) fn teardown_ranks(
                 {
                     tracing::warn!(
                         device = device.0,
+                        ?mode,
                         %error,
-                        "sanitizer communicator abort failed during poisoned teardown"
+                        "sanitizer communicator abort failed during non-collective teardown"
                     );
                 }
             }

@@ -1283,6 +1283,139 @@ pub(super) fn with_quiescent_serving_devices<T>(
     bail!("sanitizer quiescent slot exceeded {MAX_SLOT_RETRIES} Phase-1 retries without consensus")
 }
 
+/// Per-host selection-preload report exchanged before shadow bucket planning.
+#[derive(Serialize, Deserialize)]
+struct HostSelectionPreload {
+    needs_plan: bool,
+    roots: Option<(Vec<String>, String)>,
+    modules: Vec<String>,
+}
+
+/// Cluster-wide selection-preload plan agreed before shadow bucket planning.
+#[derive(Serialize, Deserialize)]
+struct ClusterSelectionPreload {
+    any_needs_plan: bool,
+    shared_roots: bool,
+    union_modules: Vec<String>,
+}
+
+/// Preloads published kernel selections for shadow graph planning with zero duplicate shared-FS
+/// traversal across sibling hosts:
+/// - When all hosts share the same selection roots (`read_only` + `writable`, e.g. shared Lustre),
+///   ONLY the leader reads the union of bound modules from disk and broadcasts the in-memory
+///   selection map over `peers.agree`, so peer members perform zero filesystem I/O and never hit
+///   cross-host metadata lock stalls.
+/// - On single-host sessions or multi-host sessions with disjoint local selection roots, each
+///   host with uncached buckets preloads its own local roots directly.
+///
+/// Returns `Ok(true)` when at least one host has uncached buckets to plan.
+pub(super) fn preload_selections_with(
+    peers: &Peers,
+    local_needs_plan: bool,
+    local_roots: Option<(Vec<String>, String)>,
+    local_modules: Vec<String>,
+    preload_disk: impl FnOnce(&[String]) -> Result<usize>,
+    snapshot_mem: impl FnOnce(&[String]) -> Vec<(String, String, Vec<u8>)>,
+    import_mem: impl FnOnce(Vec<(String, String, Vec<u8>)>) -> usize,
+) -> Result<bool> {
+    let plan = peers
+        .agree(
+            HostSelectionPreload {
+                needs_plan: local_needs_plan,
+                roots: local_roots,
+                modules: local_modules.clone(),
+            },
+            |parts| {
+                let any_needs_plan = parts.iter().any(|part| part.needs_plan);
+                let shared_roots = parts
+                    .first()
+                    .and_then(|first| first.roots.as_ref())
+                    .is_some_and(|first| {
+                        parts.iter().all(|part| part.roots.as_ref() == Some(first))
+                    });
+                let mut union_modules: Vec<String> =
+                    parts.into_iter().flat_map(|part| part.modules).collect();
+                union_modules.sort();
+                union_modules.dedup();
+                ClusterSelectionPreload {
+                    any_needs_plan,
+                    shared_roots,
+                    union_modules,
+                }
+            },
+        )
+        .map_err(|failure| anyhow!(failure.reason))?;
+
+    if !plan.any_needs_plan {
+        return Ok(false);
+    }
+
+    if peers.spans_hosts() && plan.shared_roots {
+        let is_leader = peers.as_member().is_none();
+        let broadcast = if is_leader {
+            let began = Instant::now();
+            match preload_disk(&plan.union_modules) {
+                Ok(loaded) => {
+                    tracing::info!(
+                        modules = plan.union_modules.len(),
+                        loaded,
+                        elapsed_ms = began.elapsed().as_millis() as u64,
+                        "sanitizer leader preloaded shared kernel selections for cluster broadcast"
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "preloading shared kernel selections on sanitizer leader failed; \
+                         continuing with in-memory choices"
+                    );
+                }
+            }
+            snapshot_mem(&plan.union_modules)
+        } else {
+            Vec::new()
+        };
+        let entries = peers
+            .agree(broadcast, |mut parts| {
+                // `Peers::agree` places the leader's local contribution first (`parts[0]`).
+                if parts.is_empty() {
+                    Vec::new()
+                } else {
+                    parts.swap_remove(0)
+                }
+            })
+            .map_err(|failure| anyhow!(failure.reason))?;
+        if !is_leader {
+            let imported = import_mem(entries);
+            tracing::debug!(
+                imported,
+                modules = plan.union_modules.len(),
+                "sanitizer member imported leader kernel selections without disk I/O"
+            );
+        }
+    } else if local_needs_plan {
+        let began = Instant::now();
+        match preload_disk(&local_modules) {
+            Ok(loaded) => {
+                tracing::debug!(
+                    modules = local_modules.len(),
+                    loaded,
+                    elapsed_ms = began.elapsed().as_millis() as u64,
+                    "sanitizer preloaded local kernel selections"
+                );
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "preloading kernel selections before sanitizer planning failed; continuing in memory"
+                );
+            }
+        }
+    }
+
+    Ok(true)
+}
+
 /// Captures CUDA graphs on each sanitizer rank's least-priority primary-context stream for every
 /// decode or repeated bucket in `plan`, returning the set of bucket indices captured cleanly by
 /// every participating rank across all hosts.
@@ -1371,20 +1504,33 @@ fn capture_shadow_buckets(
 
     let mut planned_buckets_per_rank: Vec<Vec<usize>> = vec![Vec::new(); targets.len()];
     let local_initial_needs_plan = pending_per_rank.iter().any(|pending| !pending.is_empty());
-    let any_initial_needs_plan = peers
-        .agree(local_initial_needs_plan, |parts| {
-            parts.into_iter().any(|need| need)
-        })
-        .map_err(|failure| anyhow!(failure.reason))?;
-    if local_initial_needs_plan && let Err(error) = ops::selection::preload_bound_modules() {
-        tracing::warn!(
-            %error,
-            "preloading kernel selections before sanitizer planning failed; continuing in memory"
-        );
+    for rank in ranks.iter() {
+        rank.watch.phase("capture_shadow_buckets");
+        rank.watch.step("preload_selections".to_owned());
     }
+    let local_roots = ops::selection::roots().map(|(read_only, writable)| {
+        (
+            read_only
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect(),
+            writable.display().to_string(),
+        )
+    });
+    let any_initial_needs_plan = preload_selections_with(
+        peers,
+        local_initial_needs_plan,
+        local_roots,
+        ops::selection::bound_modules(),
+        |modules| Ok(ops::selection::preload_modules(modules)?),
+        ops::selection::snapshot_modules,
+        ops::selection::import_cached,
+    )?;
 
     if any_initial_needs_plan {
+        let mut plan_round = 0_usize;
         loop {
+            plan_round += 1;
             let local_needs_plan = pending_per_rank.iter().any(|pending| !pending.is_empty());
             let any_needs_plan = peers
                 .agree(local_needs_plan, |parts| parts.into_iter().any(|need| need))
@@ -1395,6 +1541,10 @@ fn capture_shadow_buckets(
             peers
                 .check_cancelled()
                 .map_err(|failure| anyhow!(failure.reason))?;
+            for rank in ranks.iter() {
+                rank.watch
+                    .step(format!("plan_shadow_bucket_round_{plan_round}"));
+            }
 
             // Pop at most one uncached bucket per rank per quiescent micro-window so live serving
             // resumes between buckets instead of waiting for an entire phase's bucket list.

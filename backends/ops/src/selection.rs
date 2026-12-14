@@ -36,7 +36,7 @@
 //! may be called while the module's stream is capturing. A choice is opaque bytes to the table:
 //! the module states what it means and checks that a choice it reads still fits its problem.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -260,6 +260,34 @@ pub fn agree(module: &str, problem: &[u8], proposal: &[u8]) -> Result<Vec<u8>> {
     Ok(insert_or_get(key, choice))
 }
 
+/// Sorted list of module keys currently bound in [`TABLES`].
+pub fn bound_modules() -> Vec<String> {
+    let tables = TABLES.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut modules: Vec<String> = tables
+        .as_ref()
+        .map(|map| map.keys().cloned().collect())
+        .unwrap_or_default();
+    modules.sort();
+    modules
+}
+
+/// Preloads already-published selection files for every module in `modules` from the configured
+/// selection roots into in-memory [`CHOSEN`], skipping keys already cached, and returns the count
+/// of newly loaded entries.
+///
+/// Call this strictly outside any quiescent serving window so [`defer_disk_io`] windows see warm
+/// selections from peer hosts or earlier epochs without touching the filesystem.
+///
+/// # Errors
+///
+/// [`Error::Metadata`] when an existing selection directory or file cannot be read.
+pub fn preload_modules(modules: &[String]) -> Result<usize> {
+    let Some(roots) = ROOTS.get() else {
+        return Ok(0);
+    };
+    preload_modules_from_roots(modules, &roots.read_only, &roots.writable)
+}
+
 /// Preloads already-published selection files for every currently bound selecting module from the
 /// configured selection roots into in-memory [`CHOSEN`], skipping keys already cached.
 ///
@@ -270,17 +298,50 @@ pub fn agree(module: &str, problem: &[u8], proposal: &[u8]) -> Result<Vec<u8>> {
 ///
 /// [`Error::Metadata`] when an existing selection directory or file cannot be read.
 pub fn preload_bound_modules() -> Result<()> {
-    let Some(roots) = ROOTS.get() else {
-        return Ok(());
-    };
-    let modules: Vec<String> = {
-        let tables = TABLES.lock().unwrap_or_else(PoisonError::into_inner);
-        tables
-            .as_ref()
-            .map(|map| map.keys().cloned().collect())
-            .unwrap_or_default()
-    };
-    preload_modules_from_roots(&modules, &roots.read_only, &roots.writable)
+    preload_modules(&bound_modules()).map(|_| ())
+}
+
+/// Returns a deterministic sorted snapshot of all in-memory [`CHOSEN`] entries belonging to any
+/// module in `modules`, without performing any disk I/O.
+///
+/// Used by multi-host sanitizer leaders sharing a selection root to broadcast preloaded choices
+/// to peer members over TCP so members avoid redundant shared-filesystem metadata walks.
+pub fn snapshot_modules(modules: &[String]) -> Vec<(String, String, Vec<u8>)> {
+    if modules.is_empty() {
+        return Vec::new();
+    }
+    let wanted: BTreeSet<&str> = modules.iter().map(String::as_str).collect();
+    let chosen = CHOSEN.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut entries: Vec<(String, String, Vec<u8>)> = chosen
+        .as_ref()
+        .map(|map| {
+            map.iter()
+                .filter(|((module, _), _)| wanted.contains(module.as_str()))
+                .map(|((module, name), bytes)| (module.clone(), name.clone(), bytes.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    entries
+}
+
+/// Imports preloaded `(module, problem_name, bytes)` entries into in-memory [`CHOSEN`] without
+/// touching the filesystem, preserving any already-recorded entry (first-writer-wins) and
+/// returning the count of newly inserted entries.
+pub fn import_cached(entries: Vec<(String, String, Vec<u8>)>) -> usize {
+    if entries.is_empty() {
+        return 0;
+    }
+    let mut chosen = CHOSEN.lock().unwrap_or_else(PoisonError::into_inner);
+    let chosen = chosen.get_or_insert_with(HashMap::new);
+    let mut inserted = 0_usize;
+    for (module, name, bytes) in entries {
+        if let std::collections::hash_map::Entry::Vacant(slot) = chosen.entry((module, name)) {
+            slot.insert(bytes);
+            inserted += 1;
+        }
+    }
+    inserted
 }
 
 /// Drains proposals queued while [`defer_disk_io`] was active and, when `persist_to_disk` is true,
@@ -417,23 +478,49 @@ fn read_from_roots_by_name(module: &str, name: &str) -> Result<Option<Vec<u8>>> 
 }
 
 /// Scans `read_only` and `writable` for already-published selection files of `modules` and loads
-/// any entries absent from [`CHOSEN`].
+/// any entries absent from [`CHOSEN`], returning the count of newly inserted entries.
 fn preload_modules_from_roots(
     modules: &[String],
     read_only: &[PathBuf],
     writable: &Path,
-) -> Result<()> {
+) -> Result<usize> {
+    let mut inserted = 0_usize;
     for module in modules {
         validate_module(module)?;
+        // Snapshot already-cached problem names for `module` once so `read_module_selections`
+        // does not acquire `CHOSEN` per directory entry while traversing the filesystem.
+        let mut known: HashSet<String> = {
+            let chosen = CHOSEN.lock().unwrap_or_else(PoisonError::into_inner);
+            chosen
+                .as_ref()
+                .map(|map| {
+                    map.keys()
+                        .filter(|(m, _)| m == module)
+                        .map(|(_, name)| name.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
         let loaded = builder::Cache::read_module_selections(read_only, writable, module, |name| {
-            cached(&(module.clone(), name.to_owned())).is_some()
+            known.contains(name)
         })
         .map_err(|error| Error::Metadata(format!("kernel selection {error}")))?;
+        if loaded.is_empty() {
+            continue;
+        }
+        let mut chosen = CHOSEN.lock().unwrap_or_else(PoisonError::into_inner);
+        let chosen = chosen.get_or_insert_with(HashMap::new);
         for (name, bytes) in loaded {
-            let _ = insert_or_get((module.clone(), name), bytes);
+            known.insert(name.clone());
+            if let std::collections::hash_map::Entry::Vacant(slot) =
+                chosen.entry((module.clone(), name))
+            {
+                slot.insert(bytes);
+                inserted += 1;
+            }
         }
     }
-    Ok(())
+    Ok(inserted)
 }
 
 /// Publishes deferred `(module, name) -> proposal` entries to `writable` when not already recorded
@@ -908,5 +995,41 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_and_import_cached_preserve_first_writer_and_avoid_disk_io() {
+        let module = "snapshot-import-module";
+        let other = "snapshot-other-module";
+        let existing_name = problem_name(b"existing-problem");
+        let imported_name = problem_name(b"imported-problem");
+        let other_name = problem_name(b"other-problem");
+
+        let _ = insert_or_get(
+            (module.to_owned(), existing_name.clone()),
+            b"local".to_vec(),
+        );
+        let _ = insert_or_get((other.to_owned(), other_name.clone()), b"other".to_vec());
+
+        // Importing preserves existing entries (first-writer-wins) and inserts unseen ones.
+        let added = import_cached(vec![
+            (
+                module.to_owned(),
+                existing_name.clone(),
+                b"overwrite-attempt".to_vec(),
+            ),
+            (
+                module.to_owned(),
+                imported_name.clone(),
+                b"from-leader".to_vec(),
+            ),
+        ]);
+        assert_eq!(added, 1);
+
+        let snap = snapshot_modules(&[module.to_owned()]);
+        assert_eq!(snap.len(), 2);
+        assert!(snap.contains(&(module.to_owned(), existing_name, b"local".to_vec())));
+        assert!(snap.contains(&(module.to_owned(), imported_name, b"from-leader".to_vec())));
+        assert!(!snap.iter().any(|(m, _, _)| m == other));
     }
 }
