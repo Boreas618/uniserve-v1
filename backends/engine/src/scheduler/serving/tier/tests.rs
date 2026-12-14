@@ -7231,7 +7231,21 @@ fn alone_decoding_request_defers_and_expands_when_dual_rw_full_and_ro_unpinned()
     );
     sched.step();
     let _ = drain_requests(&mut pool);
-    let _ = out_rx.try_iter().count();
+    // Cancel any proactive prefill-time `ExpandArena` without pinning `kv_ro` so the test
+    // exercises the reactive `relieve` shortage path cleanly with `in_flight == None`.
+    for out in out_rx.try_iter() {
+        if let crate::scheduler::Output::ExpandArena {
+            target, flight_id, ..
+        } = out
+        {
+            sched.apply(Message::CancelExpand {
+                target,
+                flight_id,
+                free_units: None,
+                donor_pinned: false,
+            });
+        }
+    }
 
     sched.relieve(ProtoRequestId(1), 0, 65, Default::default(), "shortage");
     assert!(

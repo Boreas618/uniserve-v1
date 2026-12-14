@@ -12564,3 +12564,98 @@ fn fenced_kv_ro_bound_compact_evacuates_tail_pages_below_floor_and_keeps_fence()
         "completing BoundMode::Compact must leave the handover fence standing until Message::Unfence"
     );
 }
+
+/// Regression for `#1259 (C)` (`W3_2p2d` `534.15ms` decode `kv_rw` shortage cascade):
+/// when running streams owe multi-segment upcoming `kv_rw` working set (`dual_rw_reserve_bytes`),
+/// both shortage-triggered `expand_dual_mutable_for_shortage` and proactive `reserve.rs` lookahead
+/// must size `RoToRw` expansion to cover the full active writable working-set reserve rather than
+/// trickling 1-segment migrations per step.
+#[test]
+fn proactive_and_shortage_ro_to_rw_size_to_multi_stream_rw_working_reserve() {
+    let DualSchedulerFixture {
+        mut sched,
+        mut pool,
+        outputs: out_rx,
+        stamped,
+        ..
+    } = transfer_scheduler(true);
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+    while out_rx.try_recv().is_ok() {}
+
+    // Admit a 1024-token prompt (64 blocks = 64 pages): `writable_next_block_places` owes 65
+    // pages through the next block boundary (`1024 + 1 = 1025`), exceeding `kv_rw`'s 64-page
+    // capacity even while `step_demand` is only 4 pages (64 tokens).
+    let id = proto::request::RequestId(1);
+    sched.apply(Message::AddRequest(
+        gen_req(id.0, 1024, false),
+        std::num::NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    let _ = pump_pool_for_transfer(&mut sched, &mut pool, &stamped, 8);
+    let view = sched
+        .serving
+        .view(id)
+        .expect("request 1 must be admitted mid-chunked-prefill");
+    assert!(
+        view.in_flight > 0 && view.computed + view.in_flight < view.prompt,
+        "request 1 must be mid-chunked-prefill, view={view:?}",
+    );
+
+    // 1. Proactive `reserve.rs` path (`free_pool == 0`): proactive lookahead must already have
+    //    emitted `RoToRw` BEFORE `rw_free` hits zero, because `dual_rw_reserve_bytes` exceeds
+    //    `rw_free` even though single-step demand (`4 * PAGE`) fits easily.
+    let (proactive_units, proactive_flight) = std::iter::from_fn(|| out_rx.try_recv().ok())
+        .find_map(|out| match out {
+            Output::ExpandArena {
+                target: 0,
+                donor: 1,
+                units,
+                flight_id,
+                ..
+            } => Some((units, flight_id)),
+            _ => None,
+        })
+        .expect(
+            "proactive reserve lookahead must emit RoToRw when rw_free < dual_rw_reserve_bytes",
+        );
+    assert!(
+        proactive_units >= 1,
+        "proactive RoToRw must request at least one segment, got {proactive_units}"
+    );
+
+    // Cancel the proactive flight cleanly (no donor pin) so the reactive shortage path can fire.
+    sched.apply(Message::CancelExpand {
+        target: 0,
+        flight_id: proactive_flight,
+        free_units: None,
+        donor_pinned: false,
+    });
+    while out_rx.try_recv().is_ok() {}
+
+    let reserve = sched.dual_rw_reserve_bytes(0);
+    assert!(
+        reserve >= 60 * PAGE,
+        "dual_rw_reserve_bytes must reflect remaining multi-page writable working set, got {reserve}"
+    );
+
+    // 2. Reactive shortage path: a single-page shortage (`PAGE`) on `kv_rw` must request
+    //    `PAGE + reserve` in one `RoToRw` flight (not a 1-page trickle).
+    let mut shortage = serving::Places::default();
+    shortage.add((0, PAGE, PAGE), 1);
+    sched
+        .expand_dual_mutable_for_shortage(0, &shortage)
+        .expect("shortage expansion succeeds");
+    let shortage_units = match out_rx.try_recv() {
+        Ok(Output::ExpandArena {
+            target: 0,
+            donor: 1,
+            units,
+            ..
+        }) => units,
+        other => panic!("expected Output::ExpandArena(target=0, donor=1), got {other:?}"),
+    };
+    assert!(
+        shortage_units > 1,
+        "shortage RoToRw must size past 1-page trickle to cover active reserve ({reserve} B), got {shortage_units} units"
+    );
+}

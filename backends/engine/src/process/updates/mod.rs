@@ -1767,4 +1767,92 @@ mod program_occupancy_tests {
             hlse_core::epoch::Lifecycle::Failed
         );
     }
+
+    /// Regression for `#1259 (A)`: while an epoch is `Starting`, `Parked`, or `is_promoting()`,
+    /// `EpochLoop::expand_arena` must NOT dispatch asynchronous `Lane::Scheduler` `ExpandArena`
+    /// jobs (which previously blocked on `ready_promotion` for 6s and then queued 4×16-segment
+    /// growths ahead of `Promote`'s `scheduler_barriers()`, turning promotion into a 2.5s stall).
+    /// Instead it must cancel the flight immediately with `donor_pinned: false` and leave
+    /// `scheduler_barriers()` completely clear.
+    #[test]
+    fn expand_arena_while_starting_or_parked_cancels_without_blocking_promote() {
+        let (mut main, _daemon_requests, _daemon_process) = test_epoch_loop();
+        // Reset from `test_epoch_loop()`'s `Serving` helper state back to the initial `Starting`
+        // lifecycle so we exercise `Starting`, `Parked`, and `is_promoting()` transitions.
+        main.control = hlse_core::epoch::EpochControl::new();
+        let done = main.jobs.completions();
+
+        let (inbox_tx, inbox_rx) = crossbeam_channel::unbounded();
+        let (_out_tx, out_rx) = crossbeam_channel::unbounded();
+        let thread = std::thread::spawn(|| {});
+        main.engine.as_mut().unwrap().schedulers.threads.push(
+            crate::process::topology::start::SchedulerThread {
+                inbox: inbox_tx,
+                outputs: out_rx,
+                thread,
+            },
+        );
+
+        // Connect a live StorageServer head (with no open session) so any dispatched
+        // `epoch::expand_arena` job would immediately execute and emit a completion on `done`.
+        let server = testkit::serving::StorageServer::start();
+        let head = crate::storage::client::StorageClient::connect_head(
+            &server.socket,
+            testkit::serving::DEPLOYMENT,
+            1,
+            1,
+            server.claim(1),
+            crate::storage::client::StorageContext::default(),
+        )
+        .expect("connect test head");
+        main.engine.as_mut().unwrap().execution.head = Some(head);
+
+        // 1. In `Lifecycle::Starting`, `expand_arena` cancels immediately with `donor_pinned=false`.
+        assert_eq!(
+            main.control.lifecycle(),
+            hlse_core::epoch::Lifecycle::Starting
+        );
+        let fid_start = crate::scheduler::ExpandFlightId::Policy(1);
+        main.expand_arena(0, 15, 16, 16, fid_start);
+        assert!(matches!(
+            inbox_rx.try_recv(),
+            Ok(crate::scheduler::Message::CancelExpand {
+                target: 15,
+                flight_id,
+                free_units: None,
+                donor_pinned: false,
+            }) if flight_id == fid_start
+        ));
+        assert!(
+            done.try_recv().is_err(),
+            "Starting expand_arena must not dispatch a Lane::Scheduler job"
+        );
+
+        // 2. In `Lifecycle::Parked`, `expand_arena` also cancels immediately without queueing work.
+        let _ = main.step_control(hlse_core::epoch::EpochInput::Park);
+        assert_eq!(
+            main.control.lifecycle(),
+            hlse_core::epoch::Lifecycle::Parked
+        );
+        let fid_parked = crate::scheduler::ExpandFlightId::Policy(2);
+        main.expand_arena(0, 15, 16, 16, fid_parked);
+        assert!(matches!(
+            inbox_rx.try_recv(),
+            Ok(crate::scheduler::Message::CancelExpand {
+                target: 15,
+                flight_id,
+                free_units: None,
+                donor_pinned: false,
+            }) if flight_id == fid_parked
+        ));
+        for barrier in main.jobs.scheduler_barriers() {
+            barrier
+                .recv_timeout(LONG)
+                .expect("scheduler barriers must stay immediately clear for Promote");
+        }
+        assert!(
+            done.try_recv().is_err(),
+            "Parked expand_arena must not dispatch a Lane::Scheduler job"
+        );
+    }
 }
