@@ -765,6 +765,36 @@ fn holders_of(
     })
 }
 
+/// Returns the lowest segment to compact past in a Tier 1 KV region when the releasable suffix
+/// above any foreign owner (`ascending` sorted ascending, matching `queried`) contains at least
+/// one live running request (`import == false`), or `None` when no running request holds any
+/// releasable tail segment.
+///
+/// When no foreign owner interrupts `ascending`, returns `floor` (the lowest segment planned on
+/// the region across all GPUs) so compaction matches the region's active fence; when a foreign
+/// owner cuts the chain, returns only the lowest releasable segment strictly above it so
+/// unreleasable segments below the foreign cut are neither demoted nor compacted.
+fn releasable_compact_floor(
+    ascending: &[usize],
+    queried: &[SegmentHolders],
+    floor: usize,
+) -> Option<usize> {
+    let lowest = *ascending.first()?;
+    let mut releasable_from = None;
+    let mut has_running_holder = false;
+    for (&segment, found) in ascending.iter().zip(queried).rev() {
+        if found.foreign {
+            break;
+        }
+        releasable_from = Some(segment);
+        if found.holders.iter().any(|&(_, import)| !import) {
+            has_running_holder = true;
+        }
+    }
+    let from = releasable_from.filter(|_| has_running_holder)?;
+    Some(if from == lowest { floor } else { from })
+}
+
 /// Fences `region` at the byte start of segment `segment`: no page is placed and no cached block
 /// mapped there from now on.
 fn fence(parts: &Parts<'_>, region: &Region, segment: usize) -> Result<()> {
@@ -913,7 +943,38 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
         fence(parts, region, floor)?;
         let mut ascending = candidates.clone();
         ascending.reverse();
-        for (segment, found) in ascending.iter().zip(holders_of(parts, region, &ascending)?) {
+        let mut queried = holders_of(parts, region, &ascending)?;
+        if let Some(compact_floor) = releasable_compact_floor(&ascending, &queried, floor) {
+            let kept = region.kept_units(compact_floor);
+            if kept > 0 {
+                // Preserve unheld cached blocks past `kept` in switch host memory before
+                // `BoundMode::Compact` submits `SetTarget`, matching `release_segments` so
+                // `BufferPool::evict_past` drops no unheld prefix cache.
+                demote_unheld(
+                    parts,
+                    gpu,
+                    (region.scheduler, region.number, &region.name),
+                    kept,
+                )?;
+                let inbox = parts
+                    .schedulers
+                    .get(region.scheduler)
+                    .ok_or_else(|| stopped(region.scheduler))?;
+                let outcome = ask_one(inbox, region.scheduler, |reply| {
+                    Message::Bound(region.number, kept, None, BoundMode::Compact, reply)
+                })?;
+                tracing::info!(
+                    gpu = %platform::DeviceUuid(gpu),
+                    region = region.number,
+                    from = compact_floor,
+                    kept,
+                    ?outcome,
+                    "compacted held pages out of planned KV tail before reporting holders"
+                );
+                queried = holders_of(parts, region, &ascending)?;
+            }
+        }
+        for (segment, found) in ascending.iter().zip(queried) {
             holders.insert((*at, *segment), found);
         }
     }
@@ -1994,5 +2055,79 @@ mod tests {
         assert_eq!(&later_names[..2], &[names[0], names[2]]);
         assert_eq!(later_names.len(), 4);
         assert!(!later_names.contains(&names[1]));
+    }
+
+    fn holders(entries: &[(u64, bool)], foreign: bool) -> SegmentHolders {
+        SegmentHolders {
+            holders: entries
+                .iter()
+                .map(|&(request, import)| (RequestKey { origin: 1, request }, import))
+                .collect(),
+            foreign,
+        }
+    }
+
+    #[test]
+    fn releasable_compact_floor_selects_exact_floor_for_running_holders_and_respects_foreign_cuts()
+    {
+        let ascending = [10, 11, 12];
+
+        // No holders, or only already-lent (`import == true`) holders: no compaction needed.
+        assert_eq!(
+            releasable_compact_floor(
+                &ascending,
+                &[
+                    holders(&[], false),
+                    holders(&[(1, true)], false),
+                    holders(&[], false)
+                ],
+                8,
+            ),
+            None
+        );
+
+        // Live running holder (`import == false`) with no foreign owner: compacts to cross-GPU `floor`.
+        assert_eq!(
+            releasable_compact_floor(
+                &ascending,
+                &[
+                    holders(&[], false),
+                    holders(&[(2, false)], false),
+                    holders(&[], false)
+                ],
+                8,
+            ),
+            Some(8)
+        );
+
+        // Live running holder above a foreign owner at segment 10: compacts only `[11..)` above
+        // the foreign cut, never demoting or compacting below segment 10.
+        assert_eq!(
+            releasable_compact_floor(
+                &ascending,
+                &[
+                    holders(&[(3, false)], true),
+                    holders(&[], false),
+                    holders(&[(4, false)], false)
+                ],
+                8,
+            ),
+            Some(11)
+        );
+
+        // Running holder exists only below a foreign cut at segment 11 while segment 12 is empty:
+        // releasable suffix `[12..)` has no running holders, so skip compaction.
+        assert_eq!(
+            releasable_compact_floor(
+                &ascending,
+                &[
+                    holders(&[(3, false)], false),
+                    holders(&[], true),
+                    holders(&[], false)
+                ],
+                8,
+            ),
+            None
+        );
     }
 }

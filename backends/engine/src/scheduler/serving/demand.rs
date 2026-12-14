@@ -31,8 +31,13 @@ impl Scheduler {
 
     /// Whether `arena`, or the read-only partner a dual arena's writable half takes its bytes
     /// from, currently has an unanswered cross-epoch [`Output::Demand`].
-    pub(super) fn arena_demanding(&self, arena: u32) -> bool {
-        self.arenas.demands.contains_key(&self.demand_arena(arena))
+    ///
+    /// Checks both `arena` itself and `demand_arena(arena)` so an in-flight demand emitted
+    /// directly on `kv_rw` while `kv_ro` was shared remains recognized even if `RegionSessions`
+    /// drops back to single-session before `Message::Answered` arrives.
+    pub(in crate::scheduler) fn arena_demanding(&self, arena: u32) -> bool {
+        self.arenas.demands.contains_key(&arena)
+            || self.arenas.demands.contains_key(&self.demand_arena(arena))
     }
 
     /// Whether an arena of `needs` (bytes by arena number), or the read-only partner a dual
@@ -41,12 +46,16 @@ impl Scheduler {
         needs.keys().any(|&arena| self.arena_demanding(arena))
     }
 
-    /// The arena a demand for bytes of `arena` asks for. The writable half of a dual arena is
-    /// not split into segments of its own: its bytes are segments of the read-only half, which
-    /// the dual expansion shifts across the frontier once the read-only half holds them.
+    /// The arena a demand for bytes of `arena` asks for.
+    ///
+    /// When a dual arena's read-only partner (`ro`) is unshared (`region_sessions(ro) <= 1`),
+    /// demands for the writable half (`rw`) target `ro` so dual expansion shifts newly granted
+    /// segments across the frontier. When `ro` is shared across epochs (`region_sessions(ro) > 1`),
+    /// `DualExpandPolicy` forbids `RoToRw` migration across the shared partner, so `rw` demands
+    /// its own epoch-private `DualPool(Mutable)` segments directly.
     fn demand_arena(&self, arena: u32) -> u32 {
         match self.dual_pair(arena) {
-            Some((rw, ro)) if arena == rw => ro,
+            Some((rw, ro)) if arena == rw && self.region_sessions(ro) <= 1 => ro,
             _ => arena,
         }
     }
@@ -103,11 +112,11 @@ impl Scheduler {
                 continue;
             };
             let baseline = match self.dual_pair(arena) {
-                Some((rw, ro)) => self
+                Some((rw, ro)) if arena == ro => self
                     .allocator
                     .bytes(rw)
                     .saturating_add(self.allocator.bytes(ro)),
-                None => self.allocator.bytes(arena),
+                _ => self.allocator.bytes(arena),
             };
             tracing::info!(
                 region,

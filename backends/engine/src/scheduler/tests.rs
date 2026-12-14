@@ -8325,6 +8325,84 @@ fn demand_room_demands_slab_shortage_when_raw_free_bytes_cover_need() {
     assert!(out_rx.try_iter().next().is_none());
 }
 
+/// Regression for shared-`kv_ro` cross-epoch `Output::Demand`: when `kv_ro` (region 1) is shared
+/// with a co-resident epoch (`region_sessions(1) > 1`), `DualExpandPolicy` forbids `RoToRw`
+/// migration across `kv_ro`, so a `kv_rw` (region 0) shortfall must demand directly on epoch-private
+/// `kv_rw` with `baseline == bytes(0)` instead of demanding on `kv_ro`. If `region_sessions(1)`
+/// later drops to `1` while that `kv_rw` demand is still unanswered, `arena_demanding(0)` must
+/// remain `true` until `Message::Answered { region: 0, .. }` arrives.
+#[test]
+fn demand_room_targets_rw_directly_when_kv_ro_is_shared_and_tracks_demand_across_session_drop() {
+    let (mut sched, _pool, out_rx, _owner, _) = short_continuation();
+    sched.arenas.demands.clear();
+    let _ = out_rx.try_iter().collect::<Vec<_>>();
+
+    // Mark `kv_ro` (region 1) as shared across two co-resident epochs (`region_sessions == 2`).
+    sched.apply(Message::RegionSessions(1, 2, 1));
+
+    let needs = HashMap::from([(0u32, PAGE)]);
+    let in_flight = HashMap::new();
+    let shortage = HashMap::from([(0u32, PAGE)]);
+
+    assert!(sched.demand_room(&needs, &in_flight, Some(&shortage)));
+    let demands: Vec<(u8, u64, u64)> = out_rx
+        .try_iter()
+        .filter_map(|out| match out {
+            Output::Demand {
+                region,
+                bytes,
+                baseline,
+            } => Some((region, bytes, baseline)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        demands,
+        vec![(0, PAGE, 2 * PAGE)],
+        "shared kv_ro must emit Output::Demand on epoch-private kv_rw (region 0) with rw-only baseline"
+    );
+    assert!(sched.arena_demanding(0));
+
+    // Even if `kv_ro` becomes unshared before `region 0`'s demand is answered, `arena_demanding(0)`
+    // still sees the in-flight `kv_rw` demand.
+    sched.apply(Message::RegionSessions(1, 1, 2));
+    assert!(
+        sched.arena_demanding(0),
+        "in-flight kv_rw demand must remain visible after RegionSessions drops to 1"
+    );
+
+    // Once `region 0` is answered, `region 0` is removed from `demands` and waking the short
+    // continuation under now-unshared `kv_ro` (`region_sessions(1) == 1`) routes the fresh demand
+    // to `kv_ro` (region 1) with the combined dual baseline `bytes(0) + bytes(1)`.
+    sched.apply(Message::Answered {
+        region: 0,
+        refusal: None,
+    });
+    assert!(
+        !sched.arenas.demands.contains_key(&0),
+        "Message::Answered(0) must clear region 0's pending demand"
+    );
+    let unshared_demands: Vec<(u8, u64, u64)> = out_rx
+        .try_iter()
+        .filter_map(|out| match out {
+            Output::Demand {
+                region,
+                bytes,
+                baseline,
+            } => Some((region, bytes, baseline)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        unshared_demands.len(),
+        1,
+        "waking the short continuation after region 0 answered must emit one unshared demand: {unshared_demands:?}"
+    );
+    assert_eq!(unshared_demands[0].0, 1);
+    assert_eq!(unshared_demands[0].2, 3 * PAGE);
+    assert!(sched.arena_demanding(0));
+}
+
 /// A refused demand states its exact shortfall and fails the update (`Output::DrainFailed`, so
 /// `EpochLoop` reports `FaultKind::Drain` and the update rolls back); the import no room will
 /// hold then submits a zero-page `Request::Import { tables: [] }` that returns the lender's
@@ -12265,4 +12343,147 @@ fn fenced_dual_arena_suppresses_expand_arena_until_unfence() {
         out_rx.try_recv(),
         Ok(Output::ExpandArena { target: 0, .. })
     ));
+}
+
+/// Regression for P0 #2 (`handover::describe_release` Tier 1 tail compaction): while a release
+/// plan's `Message::Fence` stands on `kv_ro` at `[floor_bytes, u64::MAX)`, issuing
+/// `Message::Bound(1, kept, None, BoundMode::Compact)` must evacuate held pages past `floor_bytes`
+/// into unfenced slots strictly below `floor_bytes` via `migrate(&[])`, answer `Bounded::Reached`,
+/// and keep the active fence intact until `Message::Unfence`.
+#[test]
+fn fenced_kv_ro_bound_compact_evacuates_tail_pages_below_floor_and_keeps_fence() {
+    // Two 2 MiB slab cells on `kv_ro` (arena 1): 1 free cell below `floor = SEG` and 1 live page
+    // sitting in the tail past `floor`.
+    const SEG: u64 = 2 << 20;
+    let slab_units = u32::try_from(SEG / PAGE).unwrap().max(1);
+    let floor_bytes = u64::from(slab_units) * PAGE;
+    let (mut sched, mut pool, _out_rx) = make_dual_scheduler(slab_units, 2 * slab_units);
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    // Place a held page past `floor_bytes` in `kv_ro` (arena 1).
+    let tail_page = storage::runtime::Page {
+        arena: 1,
+        offset: floor_bytes,
+        bytes: PAGE,
+    };
+    push_completion(
+        &mut pool,
+        storage::runtime::RequestId(0),
+        Completion::Upcall {
+            question: 1,
+            migrate: false,
+            arena: Some(1),
+            demands: Vec::new(),
+            held: Some(vec![tail_page]),
+        },
+    );
+    sched.step();
+    let _ = drain_requests(&mut pool);
+
+    // Arm the handover fence at `[floor_bytes, u64::MAX)` and run `BoundMode::Compact` to
+    // `kept = slab_units` (exactly as `describe_release` does before reporting holders).
+    sched.apply(Message::Fence(1, vec![(floor_bytes, u64::MAX)]));
+    let (bound_tx, bound_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Bound(
+        1,
+        slab_units,
+        None,
+        BoundMode::Compact,
+        bound_tx,
+    ));
+    sched.step();
+
+    // Initial `SetTarget` reports `2 * floor_bytes` because `tail_page` still sits past `floor`.
+    let set_target_1 = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(id, req)| matches!(req, Request::SetTarget { arena: 1, .. }).then_some(id))
+        .expect("BoundMode::Compact must issue initial SetTarget on fenced kv_ro");
+    push_completion(
+        &mut pool,
+        set_target_1,
+        Completion::Resized {
+            bytes: 2 * floor_bytes,
+        },
+    );
+    sched.step();
+    for (id, req) in drain_requests(&mut pool) {
+        if matches!(req, Request::List) {
+            push_completion(&mut pool, id, Completion::Listing { keys: Vec::new() });
+        }
+    }
+    sched.step();
+    let _ = drain_requests(&mut pool);
+
+    // Deliver the pool's `migrate(&[])` upcall: `Slabs::evacuate_tail` must move `tail_page`
+    // strictly below `floor_bytes` (outside the fenced tail).
+    push_completion(
+        &mut pool,
+        storage::runtime::RequestId(0),
+        Completion::Upcall {
+            question: 2,
+            migrate: true,
+            arena: Some(1),
+            demands: Vec::new(),
+            held: None,
+        },
+    );
+    sched.step();
+    let moves = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(_, req)| match req {
+            Request::Reply {
+                question: 2, moves, ..
+            } => Some(moves),
+            _ => None,
+        })
+        .expect("migrate upcall must reply with evacuation moves");
+    assert_eq!(
+        moves.len(),
+        1,
+        "expected tail_page to be evacuated below floor"
+    );
+    let (src, dst) = match moves[0] {
+        (src, storage::runtime::Location::Page(dst)) => (src, dst),
+        ref other => panic!("expected intra-arena page move, got {other:?}"),
+    };
+    assert_eq!(src, tail_page);
+    assert_eq!(dst.arena, 1);
+    assert!(
+        dst.offset.saturating_add(dst.bytes) <= floor_bytes,
+        "evacuated destination {dst:?} must land strictly below fenced floor {floor_bytes}"
+    );
+
+    // Complete the move (`Freed` releases `tail_page` past the floor) and answer the follow-up
+    // `SetTarget` at `floor_bytes`.
+    push_completion(
+        &mut pool,
+        storage::runtime::RequestId(0),
+        Completion::Freed {
+            pages: vec![tail_page],
+        },
+    );
+    sched.step();
+    let set_target_2 = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(id, req)| {
+            matches!(req, Request::SetTarget { arena: 1, bytes } if bytes == floor_bytes)
+                .then_some(id)
+        })
+        .expect("evacuating tail_page below floor must trigger follow-up SetTarget(floor_bytes)");
+    push_completion(
+        &mut pool,
+        set_target_2,
+        Completion::Resized { bytes: floor_bytes },
+    );
+    sched.step();
+
+    assert_eq!(
+        bound_rx.try_recv(),
+        Ok(Bounded::Reached(slab_units)),
+        "BoundMode::Compact on fenced kv_ro must settle Bounded::Reached once tail clears"
+    );
+    assert!(
+        sched.arenas.fences.contains_key(&1),
+        "completing BoundMode::Compact must leave the handover fence standing until Message::Unfence"
+    );
 }
