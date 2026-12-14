@@ -66,6 +66,10 @@ pub fn run(args: &Args, levels: &logging::Levels) -> Result<()> {
     }
     exit_reason::take();
     service::shm::take();
+    // Spawn the lightweight pre-CUDA toolchain spawner helper while this process is still
+    // single-threaded and holds zero CUDA/VMM mappings so live kernel compilation never calls
+    // `fork(2)` inside a multi-hundred-GiB GPU engine process.
+    builder::child::init_spawner().context("starting the pre-CUDA toolchain spawner helper")?;
     let ended = serve(args, levels);
     if let Err(error) = &ended {
         exit_reason::state(&format!("{error:#}"));
